@@ -1,0 +1,244 @@
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { props, closeOverlay, spaces } from "herdr";
+import { C, UI, getState, getAllProjects, resolveEffectiveProject, settleThread, formatRelativeAge, openExternalUrl, isScratchFolder, isHomeFolder, locKey, listMachinePrs, zedBtn, zedIconBtn, zedDlgHead, zedDlgFoot, zedDialogFrame, getSettings, t } from "./keep_core.js";
+
+const FILTERS = ["OPEN", "MERGED", "CLOSED", "ALL"];
+const FILTER_LABEL_KEYS = {
+  OPEN: "prs.filterOpen",
+  MERGED: "prs.filterMerged",
+  CLOSED: "prs.filterClosed",
+  ALL: "prs.filterAll",
+};
+
+export default class KeepPullRequests extends View {
+  init(_props, cx) {
+    this._closed = false;
+    this.filter = "OPEN";
+    this.loading = true;
+    this.prs = [];
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+    cx.spawn(async (cx) => {
+      await this.loadPrs();
+      if (!this._closed) cx.notify();
+    });
+  }
+
+  close() {
+    this._closed = true;
+    this.handle?.release();
+  }
+
+  async loadPrs() {
+    this.loading = true;
+    const st = getState();
+    const seenLocs = new Map();
+    for (const sp of spaces()) {
+      const m = sp.machine ?? null;
+      const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
+      if (!sp.folder || isScratchFolder(sp.folder, null, m) || sp.name === "No project" || (isHomeFolder(sp.folder) && !gi?.isGit && !gi?.commonDir)) continue;
+      if (gi && gi.isGit === false) continue;
+      const k = `${m || "local"}::${gi?.commonDir || sp.folder}`;
+      if (!seenLocs.has(k)) seenLocs.set(k, { dir: gi?.root || sp.folder, machine: m });
+    }
+    const locs = Array.from(seenLocs.values());
+    this.prs = locs.length > 0 ? await listMachinePrs(locs).catch(() => []) : [];
+    this.loading = false;
+  }
+
+  render(_cx) {
+    const c = C();
+    const st = getState();
+    const shown = this.prs.filter((p) => this.filter === "ALL" || p.state === this.filter);
+
+    return zedDialogFrame(c, {
+      id: "keep-prs-card",
+      width: 740,
+      height: 540,
+      onClose: () => closeOverlay(props()?.overlay),
+      focusHandle: this.handle,
+      onKeyDown: (ev) => {
+        if (ev.key === "escape" || ev.key === "Escape") closeOverlay(props()?.overlay);
+      },
+      child: v_flex()
+        .size_full()
+        .bg(c.popover)
+        .overflow_hidden()
+        .child(
+          zedDlgHead(c, {
+            icon: "git-pull-request",
+            title: t("prs.title"),
+            rightEl: h_flex()
+              .h_full()
+              .p(0)
+              .gap(0)
+              .items_center()
+              .child(
+                div()
+                  .px(12)
+                  .font_family("JetBrains Mono")
+                  .text_size(UI.fsMeta)
+                  .text_color(c.dim)
+                  .child(t("prs.shownCount", { n: shown.length }))
+              )
+              .child(
+                zedIconBtn(c, {
+                  id: "prs-refresh",
+                  icon: "refresh-cw",
+                  tip: t("prs.refreshTip"),
+                  flush: true,
+                  size: UI.dlgHeadH,
+                  iconSize: UI.icon,
+                  onClick: (_e, c2) => {
+                    c2.spawn(async (c3) => {
+                      await this.loadPrs();
+                      c3.notify();
+                    });
+                  },
+                })
+              ),
+            onClose: () => closeOverlay(props()?.overlay),
+            closeId: "prs-close",
+          })
+        )
+      // Flush Sub-Tabbar (Monotone Step Bleed)
+      .child(
+        h_flex()
+          .flex_none()
+          .w_full()
+          .h(38)
+          .p(0)
+          .gap(0)
+          .bg(c.chrome)
+          .items_stretch()
+          .children(
+            FILTERS.map((f) => {
+              const on = this.filter === f;
+              return div()
+                .id(`prs-flt-${f}`)
+                .flex_1()
+                .h_full()
+                .bg(on ? c.popover : c.chrome)
+                .border_b(on ? 2 : 0)
+                .border_color(c.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(UI.fsControl)
+                .font_medium()
+                .text_color(on ? c.fg : c.muted)
+                .hover((sh) => {
+                  if (!on) sh.bg(c.hover).text_color(c.fg);
+                })
+                .on_click((_e, cx) => {
+                  this.filter = f;
+                  cx.notify();
+                })
+                .child(t(FILTER_LABEL_KEYS[f] || "prs.filterAll"));
+            })
+          )
+      )
+      // Borderless zebra list body
+      .child(
+        v_flex()
+          .flex_1()
+          .min_h(0)
+          .bg(c.popover)
+          .overflow_y_scrollbar()
+          .gap(0)
+          .when(this.loading, (el) => el.child(div().px(16).py(18).text_size(UI.fsBody).text_color(c.dim).child(t("prs.loading"))))
+          .when(!this.loading && shown.length === 0, (el) =>
+            el.child(div().px(16).py(18).text_size(UI.fsBody).text_color(c.dim).child(t("prs.empty")))
+          )
+          .children(
+            shown.map((pr, idx) => {
+              const col = pr.state === "MERGED" ? c.violet : pr.state === "CLOSED" ? c.error : c.done;
+              let matchTabId = null;
+              const bySnap = Object.values(st.threads || {}).find((m) => !m.settled && (m.snapshot?.branch === pr.headRefName || m.branch === pr.headRefName));
+              if (bySnap?.id) {
+                matchTabId = bySnap.id;
+              } else if (pr.headRefName) {
+                for (const sp of spaces()) {
+                  const m = sp.machine ?? null;
+                  const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
+                  const branch = gi?.branch || sp.branch || null;
+                  if (branch !== pr.headRefName) continue;
+                  const liveTab = (sp.tabs || []).find((tb) => !st.threads?.[tb.id]?.settled);
+                  if (liveTab?.id) {
+                    matchTabId = liveTab.id;
+                    break;
+                  }
+                }
+              }
+              const subMeta = [pr.machine ? `@${pr.machine}` : null, pr.headRefName, t("time.updatedAgo", { age: formatRelativeAge(Date.parse(pr.updatedAt)) })]
+                .filter(Boolean)
+                .join(" · ");
+              const dimRow = pr.state !== "OPEN";
+              return div()
+                .opacity(dimRow ? 0.72 : 1)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .px(16)
+                    .py(12)
+                    .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .hover((sh) => sh.bg(c.hover))
+                    .child(
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(4)
+                        .child(
+                          h_flex()
+                            .gap(8)
+                            .items_center()
+                            .child(div().font_family("JetBrains Mono").text_size(UI.fsSub).font_semibold().text_color(col).flex_none().child(`#${pr.number}`))
+                            .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).truncate().child(pr.title))
+                        )
+                        .child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(subMeta))
+                    )
+                    .child(
+                      h_flex()
+                        .flex_none()
+                        .gap(6)
+                        .items_center()
+                        .when(Boolean(matchTabId), (el) =>
+                          el.child(
+                            zedBtn(c, {
+                              id: `pr-stl-${pr.number}`,
+                              label: t("common.settle"),
+                              variant: "primary",
+                              size: "sm",
+                              minW: 76,
+                              onClick: () => settleThread(matchTabId, "pr_dialog"),
+                            })
+                          )
+                        )
+                        .child(
+                          zedBtn(c, {
+                            id: `pr-open-${pr.number}`,
+                            label: t("common.open"),
+                            size: "sm",
+                            minW: 72,
+                            onClick: (_e, c2) => openExternalUrl(pr.url, c2),
+                          })
+                        )
+                    )
+                );
+            })
+          )
+      )
+      .child(
+        zedDlgFoot(c, {
+          leftEl: div().text_size(UI.fsSub).text_color(c.dim).child(t("prs.totalCount", { n: shown.length })),
+          rightEl: zedBtn(c, { id: "prs-done", label: t("common.close"), flush: true, minW: 88, onClick: () => closeOverlay(props()?.overlay) }),
+        })
+      ),
+    });
+  }
+}

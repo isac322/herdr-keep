@@ -1,0 +1,470 @@
+import { div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
+import { I, UI, t, parentDir, listMachineDirectories, zedIconBtn, zedBtn, zedColHead, zedDlgFoot } from "./keep_core.js";
+
+const PAGE_LIMIT = 100;
+
+/**
+ * Shared GPUI remote/local folder browser controller with time-budgeted dynamic pagination and filter.
+ */
+export class FolderBrowserController {
+  constructor() {
+    this.machine = null;
+    this.cwd = "~";
+    this.prevCwd = null;
+    this.isGit = false;
+    this.dirs = [];
+    this.total = 0;
+    this.hasMore = false;
+    this.partial = false;
+    this.loading = false;
+    this.loadingMore = false;
+    this.showLoading = false;
+    this.navGen = 0;
+    this.filterGen = 0;
+    this.filterQuery = "";
+    this._settingFilter = false;
+    this.error = null;
+    this.showHidden = false;
+    this.pathInput = InputState.new({ placeholder: t("browser.pathPlaceholder") });
+    this.filterInput = InputState.new({ placeholder: t("browser.filterPlaceholder") });
+    this.filterInput.on("change", (_e, c2) => {
+      if (this._settingFilter) return;
+      this.filterQuery = this.filterInput.value();
+      const fg = ++this.filterGen;
+      if (c2?.timer?.after) {
+        c2.timer.after(120, (cT) => {
+          if (this.filterGen === fg) {
+            this.navigate(this.cwd, cT, { resetFilter: false });
+          }
+        });
+      } else {
+        c2?.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
+      }
+    });
+  }
+
+  release() {
+    this.pathInput?.release();
+    this.filterInput?.release();
+  }
+
+  clearFilter(cx) {
+    if (!this.filterQuery && !this.filterInput.value()) return;
+    this.filterQuery = "";
+    this.filterGen++;
+    this._settingFilter = true;
+    this.filterInput.set_value("");
+    this._settingFilter = false;
+    cx.spawn(async (c2) => this.navigate(this.cwd, c2, { resetFilter: false }));
+  }
+
+  open(machine, initialPath, cx) {
+    this.machine = machine || null;
+    this.error = null;
+    this.prevCwd = null;
+    this.dirs = [];
+    this.total = 0;
+    this.hasMore = false;
+    this.partial = false;
+    this.loadingMore = false;
+    this.filterQuery = "";
+    this._settingFilter = true;
+    this.filterInput.set_value("");
+    this._settingFilter = false;
+    const start = initialPath && String(initialPath).trim() ? String(initialPath).trim() : "~";
+    this.cwd = start;
+    this.pathInput.set_value(start);
+    cx.spawn(async (c2) => {
+      await this.navigate(start, c2, { resetFilter: false });
+    });
+  }
+
+  async navigate(targetPath, cx, { resetFilter = true } = {}) {
+    const prev = this.cwd;
+    const gen = ++this.navGen;
+    const nextTarget = targetPath && String(targetPath).trim() ? String(targetPath).trim() : "~";
+    if (resetFilter && this.filterQuery) {
+      this.filterQuery = "";
+      this.filterGen++;
+      this._settingFilter = true;
+      this.filterInput.set_value("");
+      this._settingFilter = false;
+    }
+    this.loading = true;
+    this.loadingMore = false;
+    this.showLoading = false;
+    this.error = null;
+
+    cx?.timer?.after?.(180, (cT) => {
+      if (this.navGen === gen && this.loading) {
+        this.showLoading = true;
+        cT.notify();
+      }
+    });
+
+    const res = await listMachineDirectories(nextTarget, this.machine, this.showHidden, {
+      offset: 0,
+      limit: PAGE_LIMIT,
+      query: this.filterQuery,
+    });
+    if (this.navGen !== gen) return;
+
+    this.loading = false;
+    this.showLoading = false;
+    const resolvedCwd = res.cwd || nextTarget;
+    if (prev && prev !== resolvedCwd) {
+      this.prevCwd = prev;
+    }
+    this.cwd = resolvedCwd;
+    this.isGit = Boolean(res.isGit);
+    this.dirs = res.dirs || [];
+    this.total = Number.isFinite(res.total) ? res.total : this.dirs.length;
+    this.hasMore = Boolean(res.hasMore);
+    this.partial = Boolean(res.partial);
+    this.error = res.error || null;
+    this.pathInput.set_value(this.cwd);
+    cx?.notify();
+  }
+
+  async loadMore(cx) {
+    if (this.loading || this.loadingMore || !this.hasMore) return;
+    const gen = this.navGen;
+    this.loadingMore = true;
+    cx?.notify();
+
+    const res = await listMachineDirectories(this.cwd, this.machine, this.showHidden, {
+      offset: this.dirs.length,
+      limit: PAGE_LIMIT,
+      query: this.filterQuery,
+    });
+    if (this.navGen !== gen) return;
+
+    this.loadingMore = false;
+    if (res.error) {
+      this.error = res.error;
+    } else if (Array.isArray(res.dirs) && res.dirs.length > 0) {
+      const seen = new Set(this.dirs.map((d) => d.path));
+      const merged = [...this.dirs];
+      for (const d of res.dirs) {
+        if (!seen.has(d.path)) {
+          seen.add(d.path);
+          merged.push(d);
+        }
+      }
+      this.dirs = merged;
+      this.total = Number.isFinite(res.total) ? Math.max(this.total, res.total) : merged.length;
+      this.hasMore = Boolean(res.hasMore);
+      this.partial = Boolean(res.partial);
+    } else {
+      this.hasMore = false;
+    }
+    cx?.notify();
+  }
+
+  render(c, { onCancel, onSelect }, _cx) {
+    const machineLabel = this.machine || t("common.thisComputer");
+    const totalTxt = this.partial ? `${this.total}+` : String(this.total);
+    const rightCount =
+      this.showLoading || this.loadingMore
+        ? t("browser.countLoading")
+        : this.hasMore
+          ? t("browser.countOf", { shown: this.dirs.length, total: totalTxt })
+          : t("browser.countTotal", { total: this.dirs.length });
+
+    const displayItems = this.hasMore
+      ? [...this.dirs, { __loadMore: true, path: "__LOAD_MORE__", name: this.loadingMore ? t("browser.loadingMoreRow") : t("browser.loadMoreRow") }]
+      : this.dirs;
+    const showList = this.dirs.length > 0 && (this.loading || !this.error);
+
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .bg(c.popover)
+      // Single unified top path bar (flush Monotone Step Bleed)
+      .child(
+        h_flex()
+          .flex_none()
+          .h(46)
+          .p(0)
+          .gap(0)
+          .bg(c.chrome)
+          .items_center()
+          .child(
+            zedIconBtn(c, {
+              id: "fb-home",
+              icon: "home",
+              tip: t("browser.homeTip"),
+              flush: true,
+              size: 40,
+              iconSize: 15,
+              onClick: (_e, c2) => c2.spawn(async (c3) => this.navigate("~", c3)),
+            })
+          )
+          .child(
+            zedIconBtn(c, {
+              id: "fb-up",
+              icon: "arrow-up",
+              tip: t("browser.upTip"),
+              flush: true,
+              size: 40,
+              iconSize: 15,
+              onClick: (_e, c2) => {
+                const up = parentDir(this.cwd);
+                c2.spawn(async (c3) => this.navigate(up, c3));
+              },
+            })
+          )
+          .child(Input.new(this.pathInput).flex_1().min_w(0).px(10).text_size(UI.fsControl).text_color(c.fg))
+          .child(
+            zedBtn(c, {
+              id: "fb-go",
+              label: t("browser.go"),
+              size: "sm",
+              flush: true,
+              minW: 54,
+              onClick: (_e, c2) => {
+                const target = this.pathInput.value().trim() || "~";
+                c2.spawn(async (c3) => this.navigate(target, c3));
+              },
+            })
+          )
+          .child(
+            zedIconBtn(c, {
+              id: "fb-hidden",
+              icon: this.showHidden ? "eye" : "eye-off",
+              tip: this.showHidden ? t("browser.hideHiddenTip") : t("browser.showHiddenTip"),
+              active: this.showHidden,
+              flush: true,
+              size: 40,
+              iconSize: 15,
+              onClick: (_e, c2) => {
+                this.showHidden = !this.showHidden;
+                c2.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
+              },
+            })
+          )
+          .child(
+            zedIconBtn(c, {
+              id: "fb-refresh",
+              icon: "refresh-cw",
+              tip: t("common.refresh"),
+              flush: true,
+              size: 40,
+              iconSize: 15,
+              onClick: (_e, c2) => c2.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false })),
+            })
+          )
+          .child(
+            zedIconBtn(c, {
+              id: "fb-close",
+              icon: "x",
+              tip: t("browser.closeTip"),
+              flush: true,
+              bg: c.raised,
+              size: 46,
+              iconSize: 15,
+              onClick: (_e, c2) => onCancel?.(c2),
+            })
+          )
+      )
+      // Live filter bar (monotone step contrast)
+      .child(
+        h_flex()
+          .id("fb-filter-wrap")
+          .flex_none()
+          .h(38)
+          .px(12)
+          .gap(8)
+          .bg(c.raised)
+          .items_center()
+          .on_key_down((ev, c2) => {
+            if (ev.key === "escape" && this.filterQuery) {
+              c2.stop_propagation();
+              this.clearFilter(c2);
+            }
+          })
+          .child(svg(I("search")).w(14).h(14).flex_none().text_color(c.dim))
+          .child(Input.new(this.filterInput).flex_1().min_w(0).text_size(UI.fsControl).text_color(c.fg))
+          .when(Boolean(this.filterQuery), (el) =>
+            el.child(
+              zedIconBtn(c, {
+                id: "fb-filter-clear",
+                icon: "x",
+                tip: t("browser.clearFilterTip"),
+                flush: true,
+                size: 36,
+                iconSize: 13,
+                onClick: (_e, c2) => this.clearFilter(c2),
+              })
+            )
+          )
+      )
+      .child(zedColHead(c, machineLabel, rightCount))
+      // Virtualized dynamic directory list
+      .child(
+        div()
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .bg(c.popover)
+          .when(this.showLoading && this.dirs.length === 0, (el) =>
+            el.child(div().px(14).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("browser.loadingOn", { host: machineLabel })))
+          )
+          .when(!this.loading && Boolean(this.error), (el) =>
+            el.child(
+              h_flex()
+                .w_full()
+                .px(14)
+                .py(12)
+                .gap(8)
+                .bg(c.errorSurface)
+                .items_center()
+                .justify_between()
+                .child(div().flex_1().min_w(0).text_size(UI.fsControl).text_color(c.error).truncate().child(this.error))
+                .when(Boolean(this.prevCwd && this.prevCwd !== this.cwd), (e2) =>
+                  e2.child(
+                    zedBtn(c, {
+                      id: "fb-err-back",
+                      label: t("browser.back"),
+                      icon: "chevron-left",
+                      size: "xs",
+                      onClick: (_e, c2) => c2.spawn(async (c3) => this.navigate(this.prevCwd, c3)),
+                    })
+                  )
+                )
+            )
+          )
+          .when(!this.loading && !this.error && this.dirs.length === 0, (el) =>
+            el.child(
+              div()
+                .px(14)
+                .py(14)
+                .text_size(UI.fsControl)
+                .text_color(c.dim)
+                .child(this.filterQuery ? t("browser.emptyFilter", { q: this.filterQuery }) : t("browser.emptyDir"))
+            )
+          )
+          .when(showList, (el) =>
+            el
+              .child(
+                v_virtual_list(
+                  "fb-dir-list",
+                  displayItems.length,
+                  UI.rowH,
+                  (i) => displayItems[i]?.path || String(i),
+                  (range) =>
+                    displayItems.slice(range.start, range.end).map((d, offset) => {
+                      const idx = range.start + offset;
+                      if (d.__loadMore) {
+                        return h_flex()
+                          .w_full()
+                          .h(UI.rowH)
+                          .px(14)
+                          .bg(c.chrome)
+                          .items_center()
+                          .justify_center()
+                          .cursor_pointer()
+                          .hover((sh) => sh.bg(c.hover))
+                          .child(div().text_size(UI.fsControl).font_medium().text_color(c.accent).child(d.name));
+                      }
+                      return h_flex()
+                        .w_full()
+                        .h(UI.rowH)
+                        .px(14)
+                        .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                        .items_center()
+                        .justify_between()
+                        .gap(10)
+                        .cursor_pointer()
+                        .hover((sh) => sh.bg(c.hover))
+                        .child(
+                          h_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .gap(10)
+                            .items_center()
+                            .child(svg(I("folder")).w(16).h(16).text_color(d.isGit ? c.accent : c.muted))
+                            .child(div().text_size(UI.fsBody).text_color(c.fg).truncate().child(d.name))
+                        )
+                        .child(
+                          h_flex()
+                            .flex_none()
+                            .gap(8)
+                            .items_center()
+                            .when(d.isGit, (e2) =>
+                              e2.child(
+                                div()
+                                  .px(8)
+                                  .h(22)
+                                  .bg(c.raised)
+                                  .flex()
+                                  .items_center()
+                                  .text_size(UI.fsMeta)
+                                  .text_color(c.done)
+                                  .child(t("browser.gitPill"))
+                              )
+                            )
+                            .child(svg(I("chevron-right")).w(14).h(14).text_color(c.dim))
+                        );
+                    })
+                )
+                  .size_full()
+                  .opacity(this.showLoading ? 0.55 : 1)
+                  .on_item_click((key, c2) => {
+                    if (key === "__LOAD_MORE__") {
+                      c2.spawn(async (c3) => this.loadMore(c3));
+                    } else if (key) {
+                      c2.spawn(async (c3) => this.navigate(key, c3));
+                    }
+                  })
+              )
+              .child(Scrollbar.vertical("fb-dir-list").viewport_from_layout().absolute().inset_0())
+          )
+      )
+      // Clean Flush Footer
+      .child(
+        zedDlgFoot(c, {
+          leftEl: h_flex()
+            .gap(8)
+            .items_center()
+            .min_w(0)
+            .when(this.isGit, (el) =>
+              el.child(
+                div()
+                  .px(8)
+                  .h(22)
+                  .bg(c.raised)
+                  .flex()
+                  .items_center()
+                  .text_size(UI.fsMeta)
+                  .text_color(c.done)
+                  .child(t("browser.gitRepoPill"))
+              )
+            )
+            .when(this.hasMore, (el) =>
+              el.child(
+                zedBtn(c, {
+                  id: "fb-load-more",
+                  label: this.loadingMore ? t("common.loading") : t("browser.loadMore"),
+                  size: "xs",
+                  disabled: this.loadingMore,
+                  onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
+                })
+              )
+            )
+            .when(!this.isGit && !this.hasMore, (el) =>
+              el.child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(this.machine ? t("browser.remoteFs", { machine: this.machine }) : t("browser.localFs")))
+            ),
+          rightEl: h_flex()
+            .h_full()
+            .p(0)
+            .gap(0)
+            .items_center()
+            .child(zedBtn(c, { id: "fb-cancel", label: t("common.cancel"), flush: true, minW: 88, onClick: (_e, c2) => onCancel?.(c2) }))
+            .child(zedBtn(c, { id: "fb-select", label: t("browser.selectFolder"), variant: "primary", flush: true, minW: 120, onClick: (_e, c2) => onSelect?.(this.cwd, c2) })),
+        })
+      );
+  }
+}

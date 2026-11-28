@@ -1,0 +1,288 @@
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { focused, spaces, panes, terminals, agents, layout } from "herdr";
+import {
+  C,
+  I,
+  UI,
+  getState,
+  getSettings,
+  getPanelAnim,
+  isPanelOpen,
+  findLayoutNode,
+  classifyThread,
+  unloadThread,
+  resumeThread,
+  formatRelativeAge,
+  formatTimeClock,
+  copyToClipboard,
+  middleTruncate,
+  openExternalUrl,
+  openLocalFolder,
+  showToast,
+  zedBtn,
+  zedIconBtn,
+  t,
+} from "./keep_core.js";
+
+export default class KeepDetails extends View {
+  init(_props, _cx) {
+    this.collapsed = { state: false, workspace: false };
+  }
+
+  sectionHead(c, key, label, _borderTop) {
+    const col = Boolean(this.collapsed[key]);
+    return h_flex()
+      .id(`dt-hdr-${key}`)
+      .flex_none()
+      .w_full()
+      .h(32)
+      .px(14)
+      .bg(c.raised)
+      .items_center()
+      .justify_between()
+      .cursor_pointer()
+      .hover((sh) => sh.bg(c.hover))
+      .on_click((_e, c2) => {
+        this.collapsed[key] = !this.collapsed[key];
+        c2.notify();
+      })
+      .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).truncate().child(label))
+      .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).text_color(c.dim));
+  }
+
+  kv(c, k, v, { valColor = null, actions = null, alt = false } = {}) {
+    return h_flex()
+      .w_full()
+      .h(UI.rowH)
+      .px(14)
+      .bg(alt ? c.rowAlt : "#00000000")
+      .items_center()
+      .justify_between()
+      .gap(10)
+      .child(div().text_size(UI.fsSub).text_color(c.dim).flex_none().child(k))
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .justify_end()
+          .items_center()
+          .gap(6)
+          .child(div().min_w(0).text_size(UI.fsControl).text_color(valColor || c.fg).truncate().child(v))
+          .when(Boolean(actions), (el) => el.child(h_flex().flex_none().items_center().gap(4).child(actions)))
+      );
+  }
+
+  render(_cx) {
+    const lTree = layout();
+    const panelActive = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
+    if (!isPanelOpen("panel") || panelActive !== "details") {
+      return div();
+    }
+
+    const c = C();
+    const s = getSettings();
+    const st = getState();
+    const f = focused();
+    const sp = spaces().find((x) => x.id === f?.space) || spaces().find((x) => x.active);
+    const tab = sp?.tabs?.find((t) => t.id === f?.tab) || sp?.tabs?.find((t) => t.active);
+    const panelOut = getPanelAnim() !== "open";
+
+    if (!sp || !tab) {
+      return div().size_full().bg(c.chrome).p(16).text_size(UI.fsControl).text_color(c.dim).child(t("details.empty"));
+    }
+    const tabPanes = panes().filter((p) => p.tab === tab.id);
+    const termMap = new Map(terminals().map((t) => [t.address, t]));
+    const agentMap = new Map(agents().map((a) => [a.address, a]));
+    const info = classifyThread(tab, sp, st.threads[tab.id], s, st, tabPanes, termMap, Date.now(), agentMap, c);
+    const snap = info.meta?.snapshot;
+    const liveTerm = tabPanes.find((p) => p.terminal);
+    const termObj = liveTerm ? termMap.get(liveTerm.terminal) : null;
+    const sid = snap?.sessionId || termObj?.labels?.["keep.session_id"] || "";
+
+    const stateRows = [];
+    if (info.badge?.label) {
+      stateRows.push((alt) => this.kv(c, t("details.badge"), info.badge.label, { valColor: info.badge.color, alt }));
+    }
+    if (info.settled) {
+      stateRows.push((alt) => this.kv(c, t("details.settled"), t("details.settledYes", { age: formatRelativeAge(info.settledAt) }), { alt }));
+      if (info.meta?.settledReason) {
+        stateRows.push((alt) => this.kv(c, t("details.settledReason"), info.meta.settledReason, { alt }));
+      }
+    }
+    if (info.snoozedActive) {
+      stateRows.push((alt) =>
+        this.kv(c, t("details.snoozed"), t("details.snoozedUntil", { time: formatTimeClock(info.snoozedUntil, s.timestampFormat) }), {
+          valColor: c.blocked,
+          alt,
+        })
+      );
+    }
+    if (info.pinned) {
+      stateRows.push((alt) => this.kv(c, t("details.pinned"), t("details.pinnedYes", { age: formatRelativeAge(info.pinnedAt) }), { alt }));
+    }
+    stateRows.push((alt) =>
+      this.kv(c, t("details.memory"), info.isUnloaded ? t("details.memUnloaded") : t("details.memLive", { n: tabPanes.length }), {
+        valColor: info.isUnloaded ? c.done : c.working,
+        alt,
+        actions: zedBtn(c, {
+          id: "dt-mem",
+          label: info.isUnloaded ? t("common.resume") : t("common.unload"),
+          size: "xs",
+          onClick: () => {
+            if (info.isUnloaded) resumeThread(tab.id, snap);
+            else unloadThread(tab.id);
+          },
+        }),
+      })
+    );
+
+    const wsRows = [];
+    wsRows.push((alt) => this.kv(c, t("details.machine"), sp.machine ? `@${sp.machine}` : t("common.thisComputer"), { valColor: sp.machine ? c.accent : c.fg, alt }));
+    wsRows.push((alt) => this.kv(c, t("details.agent"), info.agent.name, { alt }));
+    if (sid) {
+      wsRows.push((alt) =>
+        this.kv(c, t("details.sessionId"), middleTruncate(sid, 18), {
+          alt,
+          actions: zedIconBtn(c, {
+            id: "dt-copy-sid",
+            icon: "copy",
+            tip: t("dormant.copyId"),
+            size: 26,
+            iconSize: 14,
+            onClick: (_e, cx) => {
+              copyToClipboard(sid, cx);
+              showToast(t("common.copied"));
+            },
+          }),
+        })
+      );
+    }
+    if (info.cwd) {
+      const wsActions = h_flex()
+        .items_center()
+        .gap(2)
+        .when(!sp.machine, (el) =>
+          el.child(
+            zedIconBtn(c, {
+              id: "dt-open-ws",
+              icon: "folder-open",
+              tip: t("details.openFolder"),
+              size: 26,
+              iconSize: 14,
+              onClick: () => openLocalFolder(info.cwd, sp.machine ?? null),
+            })
+          )
+        )
+        .child(
+          zedIconBtn(c, {
+            id: "dt-copy-ws",
+            icon: "copy",
+            tip: t("ctx.copyPath"),
+            size: 26,
+            iconSize: 14,
+            onClick: (_e, cx) => {
+              copyToClipboard(info.cwd, cx);
+              showToast(t("toast.pathCopied"));
+            },
+          })
+        );
+      wsRows.push((alt) => this.kv(c, t("details.workspace"), middleTruncate(info.cwd, 24), { actions: wsActions, alt }));
+    }
+    if (info.branch) {
+      wsRows.push((alt) =>
+        this.kv(c, t("details.branch"), middleTruncate(info.branch, 22), {
+          alt,
+          actions: zedIconBtn(c, {
+            id: "dt-copy-br",
+            icon: "copy",
+            tip: t("details.copyBranch"),
+            size: 26,
+            iconSize: 14,
+            onClick: (_e, cx) => {
+              copyToClipboard(info.branch, cx);
+              showToast(t("common.copied"));
+            },
+          }),
+        })
+      );
+    }
+    if (info.gitInfo?.isGit) {
+      wsRows.push((alt) => this.kv(c, t("details.gitWorktree"), info.gitInfo?.isWorktree ? t("details.wtLinked") : t("details.wtMain"), { alt }));
+    }
+    if (info.pr && !info.pr.none) {
+      wsRows.push((alt) =>
+        this.kv(c, t("details.pullRequest"), `#${info.pr.number} (${info.pr.state})`, {
+          alt,
+          actions: info.pr.url
+            ? zedIconBtn(c, {
+                id: "dt-open-pr",
+                icon: "external-link",
+                tip: t("details.openPr"),
+                size: 26,
+                iconSize: 14,
+                onClick: (_e, cx) => openExternalUrl(info.pr.url, cx),
+              })
+            : null,
+        })
+      );
+    }
+
+    const stateOpen = !this.collapsed.state;
+    const wsOpen = !this.collapsed.workspace;
+    const renderedState = stateRows.map((fn, idx) => fn(idx % 2 === 1));
+    const renderedWs = wsRows.map((fn, idx) => fn(idx % 2 === 1));
+
+    return div()
+      .size_full()
+      .bg(c.chrome)
+      .overflow_hidden()
+      .child(
+        v_flex()
+          .id("panel-details-anim")
+          .size_full()
+          .min_h(0)
+          .relative()
+          .left(panelOut ? 18 : 0)
+          .opacity(panelOut ? 0 : 1)
+          .spring("left", { response: 200, damping: 0.92 })
+          .transition("opacity", { duration: 140, easing: "ease-out" })
+          .bg(c.chrome)
+          .child(
+            v_flex()
+              .flex_1()
+              .min_h(0)
+              .overflow_y_scrollbar()
+              .gap(0)
+              .child(this.sectionHead(c, "state", t("details.stateMachine"), false))
+              .child(
+                v_flex()
+                  .id("dt-sec-state")
+                  .w_full()
+                  .flex_none()
+                  .h(stateOpen ? renderedState.length * UI.rowH : 0)
+                  .opacity(stateOpen ? 1 : 0)
+                  .overflow_hidden()
+                  .gap(0)
+                  .transition("height", { duration: 180, easing: "ease-out" })
+                  .transition("opacity", { duration: 150, easing: "ease-out" })
+                  .children(renderedState)
+              )
+              .child(this.sectionHead(c, "workspace", t("details.agentWorkspace"), stateOpen))
+              .child(
+                v_flex()
+                  .id("dt-sec-ws")
+                  .w_full()
+                  .flex_none()
+                  .h(wsOpen ? renderedWs.length * UI.rowH : 0)
+                  .opacity(wsOpen ? 1 : 0)
+                  .overflow_hidden()
+                  .gap(0)
+                  .transition("height", { duration: 180, easing: "ease-out" })
+                  .transition("opacity", { duration: 150, easing: "ease-out" })
+                  .children(renderedWs)
+              )
+          )
+      );
+  }
+}

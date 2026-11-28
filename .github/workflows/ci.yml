@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check-linux:
+    name: Lint & Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "server -> target"
+          shared-key: "ci-linux"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run linters & parity checks
+        run: |
+          cargo fmt --manifest-path server/Cargo.toml -- --check
+          cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          for f in src/*.js mods/*/main.js tests/*.mjs; do node --check "$f"; done
+          python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py
+          for f in bin/*.sh; do sh -n "$f"; done
+          python3 - <<'PY'
+          import json, pathlib, re
+          schema = json.loads(pathlib.Path("protocol/schema_version.json").read_text())
+          manifest = json.loads(pathlib.Path("manifest.json").read_text())
+          cargo = pathlib.Path("server/Cargo.toml").read_text()
+          js_ver = pathlib.Path("src/keep_schema_version.js").read_text()
+          assert manifest["version"] == schema["client"]["release_version"], "manifest version mismatch"
+          assert manifest["clientSchemaVersion"] == schema["client"]["schema_version"], "manifest clientSchemaVersion mismatch"
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
+          assert m and m.group(1) == schema["server"]["release_version"], "Cargo.toml version mismatch"
+          assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]};' in js_ver
+          assert f'CLIENT_RELEASE_VERSION = "{schema["client"]["release_version"]}";' in js_ver
+          print("Version & schema parity OK:", schema)
+          PY
+
+      - name: Run Rust tests & debug build
+        run: |
+          cargo test --manifest-path server/Cargo.toml
+          cargo build --manifest-path server/Cargo.toml
+
+      - name: Run Node unit, UI, E2E & install tests
+        env:
+          HERDR_KEEPD_BIN: server/target/debug/herdr-keepd
+        run: |
+          node tests/test_keep_core.mjs
+          node tests/test_ui_interactions.mjs
+          node tests/test_e2e_daemon.mjs
+          node tests/test_install_fallback.mjs
+
+  check-macos:
+    name: Test (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "server -> target"
+          shared-key: "ci-macos"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Rust tests & debug build
+        run: |
+          cargo test --manifest-path server/Cargo.toml
+          cargo build --manifest-path server/Cargo.toml
+
+      - name: Run Node unit, UI, E2E & install tests
+        env:
+          HERDR_KEEPD_BIN: server/target/debug/herdr-keepd
+        run: |
+          node tests/test_keep_core.mjs
+          node tests/test_ui_interactions.mjs
+          node tests/test_e2e_daemon.mjs
+          node tests/test_install_fallback.mjs

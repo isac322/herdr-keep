@@ -1,0 +1,615 @@
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { props, openOverlay, run, panes } from "herdr";
+import {
+  C,
+  I,
+  UI,
+  getState,
+  getSettings,
+  pinThread,
+  unpinThread,
+  settleThread,
+  unsettleThread,
+  wakeThread,
+  markUnread,
+  archiveThread,
+  unarchiveThread,
+  deleteThread,
+  unloadThread,
+  resumeThread,
+  resetAutoTitle,
+  openNewThreadDialog,
+  openLocalFolder,
+  renameProject,
+  setProjectColor,
+  removeProject,
+  renderProjectIcon,
+  PROJECT_QUICK_SWATCHES,
+  openRightPanel,
+  showToast,
+  buildShortcutMap,
+  copyToClipboard,
+  markPopupOpened,
+  markPopupClosed,
+  closePopupAction,
+  zedRailRow,
+  zedIconBtn,
+  zedBtn,
+  zedKbd,
+  zedPopupFrame,
+  t,
+} from "./keep_core.js";
+
+const TRIAGE_IDS = new Set(["pin", "snooze", "settle", "mem"]);
+
+export default class KeepContextMenu extends View {
+  init(_props, cx) {
+    this.at = 0;
+    this._busy = false;
+    this._settingRename = false;
+    this._renameCancelled = false;
+    this.handle = cx.focus_handle();
+    const p = props();
+    if (p?.mode === "project") {
+      this.renameInput = InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") });
+      this._settingRename = true;
+      this.renameInput.set_value(p.projectName || "");
+      this._settingRename = false;
+      this.renameInput.on("submit", (_e, c2) => this.commitProjectRename(c2, true));
+    } else {
+      this.renameInput = null;
+    }
+    this.handle.focus();
+    if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
+  }
+
+  commitProjectRename(cx = null, closeAfter = false) {
+    const p = props();
+    if (p?.mode !== "project" || !this.renameInput || this._renameCancelled) return false;
+    const nextVal = String(this.renameInput.value() || "").trim();
+    const curVal = String(p.projectName || "").trim();
+    if (nextVal && nextVal !== curVal && p.projectKey) {
+      renameProject(p.projectKey, nextVal);
+    }
+    if (closeAfter) {
+      closePopupAction(p);
+    } else {
+      cx?.notify?.();
+    }
+    return true;
+  }
+
+  invokeItem(item, cx) {
+    if (!item || this._busy) return;
+    if (item.directAsync) {
+      this._busy = true;
+      if (cx?.spawn) {
+        cx.spawn(async () => {
+          try {
+            await item.run(cx);
+          } finally {
+            this._busy = false;
+            closePopupAction(props());
+          }
+        });
+      } else {
+        Promise.resolve(item.run(cx)).finally(() => {
+          this._busy = false;
+          closePopupAction(props());
+        });
+      }
+      return;
+    }
+    closePopupAction(props());
+    item.run(cx);
+  }
+
+  close() {
+    const p = props();
+    if (p?.mode === "project" && !this._renameCancelled) {
+      this.commitProjectRename(null, false);
+    }
+    this.renameInput?.release?.();
+    this.renameInput = null;
+    markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
+    this.handle?.release();
+  }
+
+  buildItems(shortcut) {
+    const p = props() || {};
+    const tabId = p.tabId;
+    const s = getSettings();
+    const st = getState();
+    const meta = tabId ? st.threads[tabId] : null;
+    const now = Date.now();
+    const isPinned = meta?.pinnedAt != null;
+    const isSnoozed = meta?.snoozedUntil != null && meta.snoozedUntil > now && !meta?.wokeFromSnooze;
+    const isSettled = Boolean(meta?.settled);
+    const isArchived = meta?.archivedAt != null;
+    const isUnloaded = Boolean(meta?.unloaded) && panes().filter((x) => x.tab === tabId).every((x) => !x.terminal);
+    const isUnread = Boolean(meta?.unread);
+
+    return {
+      title: meta?.title || t("common.thread"),
+      isPinned,
+      items: [
+        {
+          id: "pin",
+          label: isPinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
+          shortLabel: isPinned ? t("common.unpin") : t("common.pin"),
+          icon: isPinned ? "pin-off" : "pin",
+          shortcut: shortcut("keep-sidebar.toggle_pin"),
+          run: () => (isPinned ? unpinThread(tabId) : pinThread(tabId)),
+        },
+        {
+          id: "snooze",
+          label: isSnoozed ? t("common.wakeNow") : `${t("common.snooze")}...`,
+          shortLabel: isSnoozed ? t("common.wake") : t("common.snooze"),
+          icon: isSnoozed ? "bell" : "alarm-clock",
+          shortcut: shortcut("keep-sidebar.open_snooze"),
+          run: () => {
+            if (isSnoozed) wakeThread(tabId);
+            else {
+              const id = openOverlay({ mod: "keep-snooze", kind: "popup", frame: "none", width: 324 + UI.popupPad * 2, props: { tabId, triggerId: "cm-snooze" } });
+              markPopupOpened("cm-snooze", id);
+            }
+          },
+        },
+        {
+          id: "settle",
+          label: isSettled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
+          shortLabel: isSettled ? t("common.unsettle") : t("common.settle"),
+          icon: isSettled ? "rotate-ccw" : "moon",
+          shortcut: shortcut("keep-sidebar.toggle_settle"),
+          run: () => (isSettled ? unsettleThread(tabId) : settleThread(tabId, "manual")),
+        },
+        {
+          id: "mem",
+          label: isUnloaded ? t("ctx.memResume") : t("ctx.memUnload"),
+          shortLabel: isUnloaded ? t("common.resume") : t("common.unload"),
+          icon: isUnloaded ? "play" : "cpu",
+          directAsync: !isUnloaded,
+          run: () => (isUnloaded ? resumeThread(tabId) : unloadThread(tabId)),
+        },
+        { sep: true },
+        {
+          id: "unread",
+          label: isUnread ? t("ctx.markRead") : t("ctx.markUnread"),
+          icon: "circle-check",
+          run: () => markUnread(tabId, !isUnread),
+        },
+        {
+          id: "rename",
+          label: t("ctx.renameThread"),
+          icon: "edit",
+          shortcut: shortcut("tab.rename", "F2"),
+          run: () => run("tab.rename", { id: tabId }),
+        },
+        ...(meta?.titleSource === "manual"
+          ? [
+              {
+                id: "reset-title",
+                label: t("ctx.resetAutoTitle"),
+                icon: "rotate-ccw",
+                run: () => resetAutoTitle(tabId),
+              },
+            ]
+          : []),
+        {
+          id: "changes",
+          label: t("ctx.viewChanges"),
+          icon: "file-diff",
+          shortcut: shortcut("keep-sidebar.toggle_panel"),
+          run: () => openRightPanel("diff"),
+        },
+        {
+          id: "details",
+          label: t("ctx.threadDetails"),
+          icon: "info",
+          run: () => openRightPanel("details"),
+        },
+        { sep: true },
+        {
+          id: "copy-id",
+          label: t("ctx.copyThreadId"),
+          icon: "copy",
+          run: (c2) => {
+            copyToClipboard(String(tabId || ""), c2);
+            showToast(t("toast.copiedThreadId"));
+          },
+        },
+        {
+          id: "archive",
+          label: isArchived ? t("ctx.restoreArchive") : t("ctx.archiveThread"),
+          icon: isArchived ? "archive-restore" : "archive",
+          run: () => (isArchived ? unarchiveThread(tabId) : archiveThread(tabId)),
+        },
+        {
+          id: "delete",
+          label: t("ctx.deleteThread"),
+          icon: "trash",
+          danger: true,
+          directAsync: !s.confirmThreadDelete,
+          run: () => deleteThread(tabId),
+        },
+      ],
+    };
+  }
+
+  renderMenuRow(c, item, idx, actIdx) {
+    const sel = actIdx === this.at;
+    return zedRailRow(c, {
+      id: `cm-${item.id}-${idx}`,
+      h: 36,
+      px: 12,
+      railColor: sel ? (item.danger ? c.error : c.selRail) : "#00000000",
+      bg: sel ? (item.danger ? c.errorSurface : c.selected) : idx % 2 === 1 ? c.rowAlt : "#00000000",
+      hoverBg: item.danger ? c.errorSurface : c.hover,
+      onHover: (hov, cx) => {
+        if (hov && this.at !== actIdx) {
+          this.at = actIdx;
+          cx.notify();
+        }
+      },
+      onClick: (_e, c2) => {
+        this.invokeItem(item, c2);
+      },
+      child: h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(8)
+        .child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .min_w(0)
+            .child(svg(I(item.icon)).w(15).h(15).text_color(item.danger ? c.error : sel ? c.fg : c.muted))
+            .child(div().text_size(UI.fsControl).font_medium().text_color(item.danger ? c.error : sel ? c.fg : c.muted).truncate().child(item.label))
+        )
+        .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut))),
+    });
+  }
+
+  renderProjectMenu(c, p, cx) {
+    const st = getState();
+    const persisted = (p.projectKey && st.projects?.[p.projectKey]) || null;
+    const curName = persisted?.name || p.projectName || t("common.project");
+    const curColor = persisted?.color || p.color || null;
+    const isCustomColor = Boolean(persisted?.customColor);
+    const curFav = persisted?.faviconPath || p.faviconPath || "";
+    const actions = [
+      {
+        id: "proj-new",
+        label: t("sidebar.newThread"),
+        icon: "plus",
+        run: () =>
+          openNewThreadDialog({
+            projectKey: p.projectKey,
+            projectSpaceId: p.spaceId || null,
+            folder: p.folder || "",
+            machine: p.machine ?? null,
+          }),
+      },
+      ...(!p.machine && p.folder
+        ? [
+            {
+              id: "proj-open",
+              label: t("ctx.openInFinder"),
+              icon: "folder-open",
+              run: () => openLocalFolder(p.folder, p.machine ?? null),
+            },
+          ]
+        : []),
+      ...(p.folder
+        ? [
+            {
+              id: "proj-copy",
+              label: t("ctx.copyPath"),
+              icon: "copy",
+              run: (c2) => {
+                copyToClipboard(p.folder, c2);
+                showToast(t("toast.pathCopied"));
+              },
+            },
+          ]
+        : []),
+      { sep: true },
+      {
+        id: "proj-remove",
+        label: t("sidebar.removeProj"),
+        icon: "trash",
+        danger: true,
+        run: () => {
+          this._renameCancelled = true;
+          removeProject(p.projectKey, { closeSpaces: false });
+          showToast(t("toast.projectRemoved"));
+        },
+      },
+    ];
+    const actionable = actions.filter((a) => !a.sep);
+
+    return zedPopupFrame(c, {
+      id: "keep-context-menu-popup",
+      width: 308,
+      onDismiss: () => {
+        this._renameCancelled = true;
+        closePopupAction(p);
+      },
+      focusHandle: this.handle,
+      onKeyDown: (ev, c2) => {
+        if (ev.key === "escape" || ev.key === "Escape") {
+          this._renameCancelled = true;
+          return closePopupAction(p);
+        }
+        if (this.renameInput?.is_focused?.()) return;
+        if (ev.key === "down" || ev.key === "ArrowDown") {
+          this.at = (this.at + 1) % actionable.length;
+          c2.notify();
+        } else if (ev.key === "up" || ev.key === "ArrowUp") {
+          this.at = (this.at - 1 + actionable.length) % actionable.length;
+          c2.notify();
+        } else if (ev.key === "enter" || ev.key === "Enter") {
+          this.invokeItem(actionable[this.at], c2);
+        }
+      },
+      child: v_flex()
+        .w_full()
+        .bg(c.popover)
+        .child(
+          h_flex()
+            .h(42)
+            .px(12)
+            .bg(c.chrome)
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(8)
+                .items_center()
+                .child(renderProjectIcon(curName, { size: 16, c, color: curColor, faviconPath: curFav }))
+                .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).truncate().child(curName))
+                .when(Boolean(p.machine), (el) =>
+                  el.child(div().font_family("JetBrains Mono").text_size(UI.fsMeta).text_color(c.accent).flex_none().child(`@${p.machine}`))
+                )
+            )
+            .child(zedKbd(c, t("ctx.projectMenuTag")))
+        )
+        .child(
+          v_flex()
+            .px(12)
+            .py(10)
+            .gap(8)
+            .bg(c.raised)
+            .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.projectColor")))
+            .child(
+              h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(4)
+                .child(
+                  h_flex()
+                    .gap(5)
+                    .items_center()
+                    .children(
+                      PROJECT_QUICK_SWATCHES.map((hex, i) => {
+                        const sel = isCustomColor && curColor && curColor.toLowerCase() === hex.toLowerCase();
+                        return div()
+                          .id(`cm-proj-col-${i}`)
+                          .w(18)
+                          .h(18)
+                          .rounded_full()
+                          .bg(hex)
+                          .border_1()
+                          .border_color(sel ? c.fg : "#00000000")
+                          .cursor_pointer()
+                          .hover((sh) => sh.border_color(c.fg))
+                          .on_click((_e, c2) => {
+                            setProjectColor(p.projectKey, hex);
+                            c2.notify();
+                          });
+                      })
+                    )
+                )
+                .child(
+                  zedBtn(c, {
+                    id: "cm-proj-col-auto",
+                    label: t("ctx.colorAuto"),
+                    size: "xs",
+                    variant: !isCustomColor ? "primary" : "default",
+                    onClick: (_e, c2) => {
+                      setProjectColor(p.projectKey, null);
+                      c2.notify();
+                    },
+                  })
+                )
+            )
+        )
+        .when(Boolean(this.renameInput), (el) =>
+          el.child(
+            v_flex()
+              .px(12)
+              .py(9)
+              .gap(6)
+              .bg(c.popover)
+              .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.renameProjectLabel")))
+              .child(
+                h_flex()
+                  .w_full()
+                  .h(32)
+                  .p(0)
+                  .gap(0)
+                  .bg(c.chrome)
+                  .items_center()
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .h_full()
+                      .px(9)
+                      .flex()
+                      .items_center()
+                      .child(Input.new(this.renameInput).w_full().text_size(UI.fsControl).text_color(c.fg))
+                  )
+                  .child(
+                    zedIconBtn(c, {
+                      id: "cm-proj-rename-ok",
+                      icon: "check",
+                      tip: t("common.confirm"),
+                      flush: true,
+                      bg: c.raised,
+                      size: 32,
+                      iconSize: 14,
+                      onClick: (_e, c2) => this.commitProjectRename(c2, true),
+                    })
+                  )
+              )
+          )
+        )
+        .child(
+          v_flex()
+            .py(4)
+            .gap(0)
+            .children(
+              actions.map((item, idx) => {
+                if (item.sep) return div().my(4).h(1).bg(c.raised);
+                return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
+              })
+            )
+        ),
+    });
+  }
+
+  render(cx) {
+    const p = props() || {};
+    const c = C();
+    if (p.mode === "project") {
+      return this.renderProjectMenu(c, p, cx);
+    }
+    const s = getSettings();
+    const shortcut = buildShortcutMap();
+    const { title, isPinned, items } = this.buildItems(shortcut);
+    const actionable = items.filter((x) => !x.sep);
+    const triageItems = items.filter((x) => !x.sep && TRIAGE_IDS.has(x.id));
+    const utilityItems = items.filter((x) => !TRIAGE_IDS.has(x.id));
+    const showTriageGrid = Boolean(s.uxGroupAttention);
+
+    return zedPopupFrame(c, {
+      id: "keep-context-menu-popup",
+      width: 308,
+      onDismiss: () => closePopupAction(props()),
+      focusHandle: this.handle,
+      onKeyDown: (ev, cx) => {
+        if (ev.key === "escape" || ev.key === "Escape") return closePopupAction(props());
+        if (ev.key === "down") {
+          this.at = (this.at + 1) % actionable.length;
+          cx.notify();
+        } else if (ev.key === "up") {
+          this.at = (this.at - 1 + actionable.length) % actionable.length;
+          cx.notify();
+        } else if (ev.key === "enter") {
+          const item = actionable[this.at];
+          this.invokeItem(item, cx);
+        }
+      },
+      child: v_flex()
+        .w_full()
+        .bg(c.popover)
+        .when(showTriageGrid, (el) =>
+          el
+            .child(
+              v_flex()
+                .w_full()
+                .p(0)
+                .gap(0)
+                .bg(c.raised)
+                .children(
+                  [0, 2].map((start) =>
+                    h_flex()
+                      .w_full()
+                      .p(0)
+                      .gap(0)
+                      .children(
+                        triageItems.slice(start, start + 2).map((it, colIdx) => {
+                          const actIdx = actionable.indexOf(it);
+                          const sel = actIdx === this.at;
+                          const altCell = (start === 0 ? 0 : 1) ^ (colIdx % 2);
+                          return h_flex()
+                            .id(`cm-grid-${it.id}`)
+                            .flex_1()
+                            .h(40)
+                            .px(12)
+                            .gap(6)
+                            .items_center()
+                            .justify_between()
+                            .bg(sel ? c.selected : altCell ? c.chrome : c.raised)
+                            .cursor_pointer()
+                            .hover((sh) => sh.bg(c.hover))
+                            .on_hover((hov, cx) => {
+                              if (hov && this.at !== actIdx) {
+                                this.at = actIdx;
+                                cx.notify();
+                              }
+                            })
+                            .on_click((_e, c2) => {
+                              this.invokeItem(it, c2);
+                            })
+                            .child(
+                              h_flex()
+                                .gap(6)
+                                .items_center()
+                                .min_w(0)
+                                .child(svg(I(it.icon)).w(15).h(15).text_color(sel ? c.fg : c.muted))
+                                .child(div().text_size(UI.fsControl).font_medium().text_color(sel ? c.fg : c.muted).truncate().child(it.shortLabel))
+                            )
+                            .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut)));
+                        })
+                      )
+                  )
+                )
+            )
+            .child(
+              v_flex()
+                .py(4)
+                .gap(0)
+                .children(
+                  utilityItems.map((item, idx) => {
+                    if (item.sep) return idx === 0 ? div() : div().my(4).h(1).bg(c.raised);
+                    return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
+                  })
+                )
+            )
+        )
+        .when(!showTriageGrid, (el) =>
+          el.child(
+            v_flex()
+              .py(4)
+              .gap(0)
+              .children(
+                items.map((item, idx) => {
+                  if (item.sep) return div().my(4).h(1).bg(c.raised);
+                  return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
+                })
+              )
+          )
+        )
+        // Stepped footer strip
+        .child(
+          h_flex()
+            .h(34)
+            .px(12)
+            .bg(c.chrome)
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(title))
+            .child(zedKbd(c, isPinned ? t("ctx.pinnedTag") : t("ctx.menuTag")))
+        ),
+    });
+  }
+}

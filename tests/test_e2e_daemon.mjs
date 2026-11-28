@@ -1,0 +1,597 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import vm from "node:vm";
+
+const execFileAsync = promisify(execFile);
+
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const BIN_NAME = process.platform === "win32" ? "herdr-keepd.exe" : "herdr-keepd";
+const DAEMON_BIN = path.resolve(
+  REPO_ROOT,
+  process.env.HERDR_KEEPD_BIN || path.join("server", "target", "release", BIN_NAME)
+);
+
+assert.ok(fs.existsSync(DAEMON_BIN), `Missing herdr-keepd binary: ${DAEMON_BIN}`);
+
+function sleep(ms) {
+  return new Promise((res) => setTimeout(res, ms));
+}
+
+async function waitForFile(filePath, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) {
+      const txt = fs.readFileSync(filePath, "utf8").trim();
+      if (txt) return txt;
+    }
+    await sleep(40);
+  }
+  throw new Error(`Timed out waiting for ${filePath}`);
+}
+
+function startMockCore(sockPath, state = {}) {
+  const spaces = state.spaces || [];
+  const panes = state.panes || [];
+  const terminals = state.terminals || [];
+  const machines = state.machines || [];
+  const sockets = new Set();
+
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+    let buf = "";
+    sock.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      for (;;) {
+        const idx = buf.indexOf("\n");
+        if (idx < 0) break;
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const id = msg.id ?? null;
+        let result = { ok: true };
+        if (msg.method === "hello") {
+          result = { core: { id: state.coreId || "core-e2e-local", name: "e2e-host", version: "0.1.22" } };
+        } else if (msg.method === "machine.list") {
+          result = { machines };
+        } else if (msg.method === "terminal.list") {
+          result = { terminals };
+        } else if (msg.method === "doc.get") {
+          result = { version: 1, value: { spaces, panes, layout: {} } };
+        } else if (msg.method === "events.subscribe") {
+          result = { channel: null, seq: 0, terminals };
+        } else if (msg.method === "terminal.read") {
+          result = { text: "line a\nline b\n" };
+        } else if (msg.method === "terminal.get") {
+          result = { cwd: state.cwd || "/tmp", labels: {} };
+        }
+        if (id !== null && id !== undefined) {
+          sock.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+        }
+      }
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(sockPath, () => {
+      resolve({
+        close: () =>
+          new Promise((res) => {
+            for (const s of sockets) s.destroy();
+            server.close(() => res());
+          }),
+      });
+    });
+  });
+}
+
+function connectHerdrAdapter(url) {
+  return new Promise((resolve, reject) => {
+    const raw = new globalThis.WebSocket(url);
+    const queue = [];
+    const waiters = [];
+    let closedErr = null;
+    let opened = false;
+
+    raw.addEventListener("open", () => {
+      opened = true;
+      resolve({
+        write(data) {
+          return new Promise((res, rej) => {
+            try {
+              raw.send(typeof data === "string" ? data : String(data));
+              res();
+            } catch (e) {
+              rej(e);
+            }
+          });
+        },
+        read() {
+          if (queue.length > 0) return Promise.resolve(queue.shift());
+          if (closedErr) return Promise.reject(closedErr);
+          return new Promise((res, rej) => waiters.push({ res, rej }));
+        },
+        close() {
+          try {
+            raw.close();
+          } catch {}
+          return Promise.resolve();
+        },
+      });
+    });
+
+    raw.addEventListener("message", (ev) => {
+      const txt = typeof ev.data === "string" ? ev.data : String(ev.data ?? "");
+      if (waiters.length > 0) {
+        waiters.shift().res(txt);
+      } else {
+        queue.push(txt);
+      }
+    });
+
+    raw.addEventListener("close", (ev) => {
+      closedErr = new Error(`WebSocket closed (${ev.code})`);
+      if (!opened) {
+        reject(closedErr);
+      } else {
+        while (waiters.length > 0) waiters.shift().rej(closedErr);
+      }
+    });
+
+    raw.addEventListener("error", () => {
+      const err = new Error("WebSocket error");
+      if (!opened) reject(err);
+    });
+  });
+}
+
+function loadSdkClient(fakeHome) {
+  const schemaSrc = fs.readFileSync(path.join(REPO_ROOT, "src", "keep_schema_version.js"), "utf8");
+  const clientSrc = fs.readFileSync(path.join(REPO_ROOT, "src", "keep_client.js"), "utf8");
+
+  const runModule = (src, filePath, mods) => {
+    const names = [];
+    let code = src
+      .replace(/^import\s+\*\s+as\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm, (_m, n, mod) => `const ${n} = __import(${JSON.stringify(mod)});`)
+      .replace(/^import\s*\{([\s\S]*?)\}\s*from\s*["']([^"']+)["'];?/gm, (_m, specs, mod) => {
+        const mapped = specs.split(",").map((s) => s.trim()).filter(Boolean).map((s) => s.replace(/\s+as\s+/g, ": ")).join(", ");
+        return `const { ${mapped} } = __import(${JSON.stringify(mod)});`;
+      })
+      .replace(/^export\s+\{([^}]+)\};?/gm, (_m, specs) => {
+        for (const s of specs.split(",").map((x) => x.trim()).filter(Boolean)) names.push(s);
+        return "";
+      })
+      .replace(/^export\s+(async\s+)?function\s+(\w+)/gm, (_m, a, n) => {
+        names.push(n);
+        return `${a || ""}function ${n}`;
+      })
+      .replace(/^export\s+class\s+(\w+)/gm, (_m, n) => {
+        names.push(n);
+        return `class ${n}`;
+      })
+      .replace(/^export\s+const\s+(\w+)/gm, (_m, n) => {
+        names.push(n);
+        return `const ${n}`;
+      });
+    code += `\n;__exports = { ${names.join(", ")} };\n`;
+    const sb = {
+      __import: (m) => {
+        if (!(m in mods)) throw new Error(`Unexpected SDK import ${m}`);
+        return mods[m];
+      },
+      __exports: {},
+      Map,
+      Set,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      JSON,
+      Promise,
+      Error,
+      RegExp,
+      TextDecoder,
+      Uint8Array,
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    vm.runInNewContext(code, sb, { filename: filePath });
+    return sb.__exports;
+  };
+
+  const schemaMod = runModule(schemaSrc, "keep_schema_version.js", {});
+  return runModule(clientSrc, "keep_client.js", {
+    "./keep_schema_version.js": schemaMod,
+    "fs/promises": fsp,
+    herdr: { home: () => fakeHome },
+    websocket: { WebSocket: { connect: connectHerdrAdapter } },
+  });
+}
+
+async function rawWsProbe(url, firstFrameObj) {
+  return new Promise((resolve, reject) => {
+    const ws = new globalThis.WebSocket(url);
+    const frames = [];
+    let settled = false;
+    const finish = (closeCode, closeReason) => {
+      if (settled) return;
+      settled = true;
+      resolve({ frames, closeCode, closeReason });
+    };
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify(firstFrameObj));
+    });
+    ws.addEventListener("message", (ev) => {
+      try {
+        frames.push(JSON.parse(String(ev.data)));
+      } catch {
+        frames.push(String(ev.data));
+      }
+    });
+    ws.addEventListener("close", (ev) => finish(ev.code, ev.reason));
+    ws.addEventListener("error", () => {
+      if (!settled) reject(new Error("rawWsProbe socket error"));
+    });
+    setTimeout(() => {
+      try { ws.close(); } catch {}
+      finish(1006, "timeout");
+    }, 3000);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Execute all 10 isolated E2E tests against compiled release herdr-keepd
+// ---------------------------------------------------------------------------
+const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keepd-e2e-"));
+const fakeHome = path.join(rootTmp, "home");
+const stateBase = path.join(rootTmp, "state");
+const appHome = path.join(rootTmp, "app-home");
+const coreSock = path.join(rootTmp, "core.sock");
+const workRepo = path.join(rootTmp, "sample-repo");
+
+fs.mkdirSync(fakeHome, { recursive: true });
+fs.mkdirSync(stateBase, { recursive: true });
+fs.mkdirSync(appHome, { recursive: true });
+fs.mkdirSync(workRepo, { recursive: true });
+
+// Create a small real git repository with an unstaged edit for fs.diff E2E
+execFileSync("git", ["init", "-q", "-b", "main"], { cwd: workRepo });
+execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workRepo });
+execFileSync("git", ["config", "user.name", "Test"], { cwd: workRepo });
+fs.writeFileSync(path.join(workRepo, "hello.txt"), "one\n");
+execFileSync("git", ["add", "hello.txt"], { cwd: workRepo });
+execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "--no-gpg-sign", "-m", "init"], { cwd: workRepo });
+fs.writeFileSync(path.join(workRepo, "hello.txt"), "one\ntwo\n");
+
+const env = {
+  ...process.env,
+  HOME: fakeHome,
+  HERDR_KEEPD_STATE_DIR: stateBase,
+  HERDR_CORE_SOCK: coreSock,
+  HERDR_APP_HOME: appHome,
+};
+
+let mockCore = null;
+let mockCoreLegacy = null;
+
+try {
+  // 0. Binary version metadata check
+  const verOut = execFileSync(DAEMON_BIN, ["version", "--json"], { env, encoding: "utf8" });
+  const verJson = JSON.parse(verOut);
+  assert.deepEqual(verJson.schema_range, { min: 1, max: 1 }, "version --json reports server schema range [1..=1]");
+  console.log(`PASS E2E-0: version --json (${verJson.version}, schema [${verJson.schema_range.min}..=${verJson.schema_range.max}])`);
+
+  mockCore = await startMockCore(coreSock, { coreId: "core-e2e-local", cwd: workRepo });
+
+  // Launch isolated daemon with serve --daemon (async so mockCore event loop stays responsive)
+  await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env });
+  const wsJsonPath = path.join(stateBase, "ws.json");
+  const wsCfg = JSON.parse(await waitForFile(wsJsonPath));
+  assert.ok(wsCfg.url && wsCfg.token, "ws.json contains url and token");
+
+  // 1. Rejects non-hello first frame (handshake_required)
+  const nonHello = await rawWsProbe(wsCfg.url, { type: "req", id: "x1", method: "state.snapshot", params: {} });
+  assert.equal(nonHello.frames[0]?.type, "hello_error");
+  assert.equal(nonHello.frames[0]?.code, "handshake_required");
+  assert.equal(nonHello.closeCode, 4408);
+  console.log("PASS E2E-1: non-hello frame 1 rejected with handshake_required (4408)");
+
+  // 2. Rejects wrong auth token (unauthorized)
+  const badTok = await rawWsProbe(wsCfg.url, {
+    type: "hello",
+    id: "x2",
+    token: "invalid-token",
+    client: { kind: "test", name: "e2e", version: "0.1.0", schema_version: 1 },
+  });
+  assert.equal(badTok.frames[0]?.type, "hello_error");
+  assert.equal(badTok.frames[0]?.code, "unauthorized");
+  assert.equal(badTok.closeCode, 4403);
+  console.log("PASS E2E-2: bad token rejected with unauthorized (4403)");
+
+  // 3. Rejects client schema > server max (server_too_old, 4400)
+  const tooNew = await rawWsProbe(wsCfg.url, {
+    type: "hello",
+    id: "x3",
+    token: wsCfg.token,
+    client: { kind: "test", name: "e2e", version: "0.9.0", schema_version: 2 },
+  });
+  assert.equal(tooNew.frames[0]?.type, "hello_error");
+  assert.equal(tooNew.frames[0]?.code, "server_too_old");
+  assert.equal(tooNew.closeCode, 4400);
+  console.log("PASS E2E-3: newer client schema rejected with server_too_old (4400)");
+
+  // 4. Rejects client schema < server min (client_too_old, 4401)
+  const tooOld = await rawWsProbe(wsCfg.url, {
+    type: "hello",
+    id: "x4",
+    token: wsCfg.token,
+    client: { kind: "test", name: "e2e", version: "0.0.1", schema_version: 0 },
+  });
+  assert.equal(tooOld.frames[0]?.type, "hello_error");
+  assert.equal(tooOld.frames[0]?.code, "client_too_old");
+  assert.equal(tooOld.closeCode, 4401);
+  console.log("PASS E2E-4: older client schema rejected with client_too_old (4401)");
+
+  // 5. SDK KeepClient defensive client-side refusal when spoofed welcome claims lower max
+  const { KeepClient, CLIENT_SCHEMA_VERSION } = loadSdkClient(fakeHome);
+  const badServerClient = new KeepClient({
+    autoReconnect: false,
+    readWsConfig: async () => ({ url: "ws://127.0.0.1:9999/ws", port: 9999, token: "t" }),
+    connectSocket: async () => {
+      let step = 0;
+      return {
+        write: async () => {},
+        read: async () => {
+          if (step++ === 0) {
+            return JSON.stringify({
+              type: "welcome",
+              id: "hello-1",
+              ok: true,
+              negotiated_schema: CLIENT_SCHEMA_VERSION,
+              server_schema_range: { min: 1, max: 0 },
+              server_version: "0.0.9",
+            });
+          }
+          await sleep(200);
+          throw new Error("closed");
+        },
+        close: async () => {},
+      };
+    },
+  });
+  await assert.rejects(() => badServerClient.connect(), (err) => err?.code === "server_too_old");
+  assert.equal(badServerClient.getStatus().status, "incompatible");
+  await badServerClient.disconnect();
+  console.log("PASS E2E-5: KeepClient defensively refuses welcome with lower server max");
+
+  // 6. Valid KeepClient RPCs (describe, snapshot, fs.dirs/files/stat/diff, probe_agents, prepare_thread)
+  const clientA = new KeepClient({
+    autoReconnect: false,
+    readWsConfig: async () => JSON.parse(await fsp.readFile(wsJsonPath, "utf8")),
+  });
+  const clientB = new KeepClient({
+    autoReconnect: false,
+    readWsConfig: async () => JSON.parse(await fsp.readFile(wsJsonPath, "utf8")),
+  });
+
+  const statusA = await clientA.connect();
+  assert.equal(statusA.status, "connected");
+  assert.equal(statusA.negotiatedSchema, 1);
+  await clientB.connect();
+
+  const desc = await clientA.describe();
+  assert.equal(desc.schema_version, 1);
+  assert.ok(desc.methods.includes("fs.diff") && desc.methods.includes("pr.list"));
+
+  const snap0 = await clientA.getSnapshot(null);
+  assert.equal(snap0.local_core_id, "core-e2e-local");
+
+  const dirsRes = await clientA.fsDirs({ path: rootTmp, showHidden: false, offset: 0, limit: 50, query: "" });
+  assert.equal(dirsRes.error, null);
+  assert.ok(dirsRes.dirs.some((d) => d.name === "sample-repo" && d.isGit === true));
+
+  const filesRes = await clientA.fsFiles({ path: workRepo, offset: 0, limit: 50, query: "" });
+  assert.ok(filesRes.entries.includes("hello.txt"));
+
+  const statRes = await clientA.fsStat(workRepo);
+  assert.equal(statRes.isDir, true);
+
+  const diffRes = await clientA.fsDiff(workRepo);
+  assert.equal(fs.realpathSync(diffRes.repoRoot), fs.realpathSync(workRepo));
+  assert.ok(diffRes.statusLines.some((l) => l.includes("hello.txt")));
+  assert.ok(diffRes.diffLines.some((l) => l.kind === "+" && l.text.includes("two")));
+
+  const probeRes = await clientA.probeAgents();
+  assert.ok(Array.isArray(probeRes.agents) && Boolean(probeRes.home));
+
+  const prepScratch = await clientA.prepareThread({ folder: "", is_scratch: true, agent: "codex", name: "quick test" });
+  assert.equal(prepScratch.ok, true);
+  assert.deepEqual(prepScratch.argv, ["codex", "--no-daemon"]);
+  console.log("PASS E2E-6: valid handshake + protocol.describe + fs/diff/probe/prepare RPCs");
+
+  // 7. Two-client real-time WebSocket state.patch broadcast
+  const receivedEvents = [];
+  clientB.onEvent((ev) => receivedEvents.push(ev));
+
+  const t0 = Date.now();
+  await clientA.pinThread("tb-sync-1", true);
+  await clientA.upsertProject({ folder: workRepo, name: "Sync Repo", custom_name: true });
+
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    const hasPin = receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_thread" && e.data?.entity_id === "tb-sync-1");
+    const hasProj = receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_project");
+    if (hasPin && hasProj) break;
+    await sleep(15);
+  }
+  const syncMs = Date.now() - t0;
+  assert.ok(
+    receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_thread" && e.data?.payload?.pinnedAt != null),
+    "Client B receives state.patch for thread.pin"
+  );
+  assert.ok(
+    receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_project" && e.data?.payload?.name === "Sync Repo"),
+    "Client B receives state.patch for project.upsert"
+  );
+  console.log(`PASS E2E-7: real-time state.patch multi-client broadcast (${syncMs}ms)`);
+
+  // 8. Persistence across daemon stop & restart
+  await clientA.disconnect();
+  await clientB.disconnect();
+  await execFileAsync(DAEMON_BIN, ["stop"], { env });
+  await sleep(150);
+
+  await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env });
+  await waitForFile(wsJsonPath);
+
+  const clientC = new KeepClient({
+    autoReconnect: false,
+    readWsConfig: async () => JSON.parse(await fsp.readFile(wsJsonPath, "utf8")),
+  });
+  await clientC.connect();
+  const snapAfterRestart = await clientC.getSnapshot(null);
+  const localSnap = snapAfterRestart.machines[snapAfterRestart.local_core_id];
+  assert.ok(localSnap.threads["tb-sync-1"]?.pinnedAt != null, "Pinned thread persisted across restart");
+  assert.ok(Object.values(localSnap.projects).some((p) => p.name === "Sync Repo"), "Project persisted across restart");
+  await clientC.disconnect();
+  console.log("PASS E2E-8: SQLite WAL persistence verified across stop/restart");
+
+  // 9. herdr-keepd connect --no-autostart stdio NDJSON peer tunnel & sync.since replay
+  const runPeerDialog = (framesToSend) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(DAEMON_BIN, ["connect", "--no-autostart"], { env, stdio: ["pipe", "pipe", "pipe"] });
+      const lines = [];
+      let buf = "";
+      let errText = "";
+      child.stderr.on("data", (d) => { errText += d.toString("utf8"); });
+      child.stdout.on("data", (d) => {
+        buf += d.toString("utf8");
+        for (;;) {
+          const i = buf.indexOf("\n");
+          if (i < 0) break;
+          const raw = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (raw) {
+            try { lines.push(JSON.parse(raw)); } catch {}
+          }
+        }
+      });
+      child.once("error", reject);
+      for (const f of framesToSend) {
+        child.stdin.write(`${JSON.stringify(f)}\n`);
+      }
+      setTimeout(() => {
+        child.stdin.end();
+      }, 250);
+      child.once("close", () => resolve({ lines, errText }));
+    });
+
+  const validPeer = await runPeerDialog([
+    { type: "peer_hello", id: "ph-1", peer_core_id: "remote-core", peer_version: "0.1.0", schema_range: { min: 1, max: 1 } },
+    { type: "req", id: "sync-1", method: "sync.since", params: { after_seq: 0 } },
+  ]);
+  assert.equal(validPeer.lines[0]?.type, "peer_welcome");
+  assert.equal(validPeer.lines[0]?.ok, true);
+  assert.equal(validPeer.lines[0]?.negotiated_schema, 1);
+  const syncResFrame = validPeer.lines.find((l) => l.type === "res" && l.id === "sync-1");
+  assert.equal(syncResFrame?.ok, true);
+  assert.equal(syncResFrame?.result?.mode, "delta");
+  assert.ok(syncResFrame.result.events.some((e) => e.entity_id === "tb-sync-1"));
+
+  const badPeer = await runPeerDialog([
+    { type: "peer_hello", id: "ph-2", peer_core_id: "future-core", peer_version: "0.9.0", schema_range: { min: 2, max: 3 } },
+  ]);
+  assert.equal(badPeer.lines[0]?.type, "peer_welcome");
+  assert.equal(badPeer.lines[0]?.ok, false);
+  assert.equal(badPeer.lines[0]?.error?.code, "peer_version_incompatible");
+  console.log("PASS E2E-9: herdr-keepd connect stdio NDJSON negotiation + sync.since delta replay");
+
+  await execFileAsync(DAEMON_BIN, ["stop"], { env });
+
+  // 10. One-time legacy shared.json & keep-settings.json import in clean isolated env
+  const legRoot = path.join(rootTmp, "legacy");
+  const legState = path.join(legRoot, "state");
+  const legApp = path.join(legRoot, "app");
+  const legSock = path.join(legRoot, "core.sock");
+  fs.mkdirSync(legState, { recursive: true });
+  fs.mkdirSync(legApp, { recursive: true });
+  fs.writeFileSync(
+    path.join(legApp, "keep-settings.json"),
+    JSON.stringify({ unloadGraceSeconds: 42, prPollSeconds: 95 }, null, 2)
+  );
+  fs.writeFileSync(
+    path.join(legApp, "shared.json"),
+    JSON.stringify({
+      "keep.state": {
+        projects: {
+          "local::/tmp/legacy-proj": {
+            key: "local::/tmp/legacy-proj",
+            folder: "/tmp/legacy-proj",
+            name: "Legacy Imported",
+            createdAt: 1000,
+            updatedAt: 2000,
+          },
+        },
+        threads: {
+          "tb-legacy-1": {
+            id: "tb-legacy-1",
+            spaceId: "sp-legacy",
+            title: "Imported Thread",
+            pinnedAt: 12345,
+          },
+        },
+      },
+    })
+  );
+
+  const legEnv = {
+    ...process.env,
+    HOME: fakeHome,
+    HERDR_KEEPD_STATE_DIR: legState,
+    HERDR_CORE_SOCK: legSock,
+    HERDR_APP_HOME: legApp,
+  };
+  mockCoreLegacy = await startMockCore(legSock, { coreId: "core-legacy" });
+  await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: legEnv });
+  const legWsPath = path.join(legState, "ws.json");
+  await waitForFile(legWsPath);
+
+  const legClient = new KeepClient({
+    autoReconnect: false,
+    readWsConfig: async () => JSON.parse(await fsp.readFile(legWsPath, "utf8")),
+  });
+  await legClient.connect();
+  const legSnapAll = await legClient.getSnapshot(null);
+  const legSnap = legSnapAll.machines[legSnapAll.local_core_id];
+  assert.equal(legSnap.settings.unloadGraceSeconds, 42);
+  assert.equal(legSnap.projects["local::/tmp/legacy-proj"]?.name, "Legacy Imported");
+  assert.equal(legSnap.threads["tb-legacy-1"]?.title, "Imported Thread");
+  await legClient.disconnect();
+  await execFileAsync(DAEMON_BIN, ["stop"], { env: legEnv });
+  console.log("PASS E2E-10: one-time legacy shared.json & keep-settings.json SQLite import");
+
+  console.log("\nALL 10 E2E HERDR-KEEPD DAEMON TESTS PASSED!");
+} finally {
+  try { await execFileAsync(DAEMON_BIN, ["stop"], { env }); } catch {}
+  try { await mockCore?.close(); } catch {}
+  try { await mockCoreLegacy?.close(); } catch {}
+  fs.rmSync(rootTmp, { recursive: true, force: true });
+}

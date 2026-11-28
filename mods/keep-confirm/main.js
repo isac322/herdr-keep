@@ -1,0 +1,115 @@
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { props, closeOverlay } from "herdr";
+import { C, UI, t, unpinThread, archiveThread, deleteThread, removeProject, zedBtn, zedDlgHead, zedDlgFoot, zedDialogFrame } from "./keep_core.js";
+
+export default class KeepConfirm extends View {
+  init(_props, cx) {
+    this._submitting = false;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+  }
+
+  close() {
+    this.handle?.release();
+  }
+
+  async confirm(cx = null) {
+    if (this._submitting) return;
+    const p = props() || {};
+    const act = p.action || {};
+    if (act.type === "delete" && act.tabId) {
+      this._submitting = true;
+      cx?.notify?.();
+      try {
+        await deleteThread(act.tabId, true);
+      } finally {
+        this._submitting = false;
+        closeOverlay(p.overlay);
+      }
+      return;
+    }
+    closeOverlay(p.overlay);
+    if (act.type === "unpin" && act.tabId) unpinThread(act.tabId, true);
+    else if (act.type === "archive" && act.tabId) archiveThread(act.tabId, true);
+    else if (act.type === "remove_project" && act.projectKey) removeProject(act.projectKey, { closeSpaces: Boolean(act.closeSpaces) });
+  }
+
+  render(_cx) {
+    const c = C();
+    const p = props() || {};
+    const triggerConfirm = (c2) => {
+      if (this._submitting) return;
+      if (c2?.spawn) c2.spawn((c3) => this.confirm(c3));
+      else this.confirm(c2);
+    };
+    return zedDialogFrame(c, {
+      id: "keep-confirm-card",
+      width: 480,
+      height: 224,
+      modal: true,
+      onClose: () => {
+        if (!this._submitting) closeOverlay(p.overlay);
+      },
+      focusHandle: this.handle,
+      onKeyDown: (ev, c2) => {
+        if ((ev.key === "escape" || ev.key === "Escape") && !this._submitting) closeOverlay(p.overlay);
+        else if (ev.key === "enter" || ev.key === "Enter") triggerConfirm(c2);
+      },
+      child: v_flex()
+        .size_full()
+        .bg(c.popover)
+        .overflow_hidden()
+        .child(
+          zedDlgHead(c, {
+            icon: p.destructive ? "alert-triangle" : "info",
+            iconColor: p.destructive ? c.error : c.muted,
+            title: p.title || t("confirm.defaultTitle"),
+            onClose: () => {
+              if (!this._submitting) closeOverlay(p.overlay);
+            },
+            closeId: "confirm-close",
+          })
+        )
+        .child(
+          v_flex()
+            .flex_1()
+            .px(18)
+            .py(16)
+            .bg(c.popover)
+            .justify_center()
+            .child(div().text_size(UI.fsBody).text_color(c.muted).child(p.message || t("confirm.defaultMsg")))
+        )
+        .child(
+          zedDlgFoot(c, {
+            rightEl: h_flex()
+              .h_full()
+              .p(0)
+              .gap(0)
+              .items_center()
+              .child(
+                zedBtn(c, {
+                  id: "confirm-cancel",
+                  label: t("common.cancel"),
+                  flush: true,
+                  minW: 88,
+                  disabled: this._submitting,
+                  onClick: () => closeOverlay(p.overlay),
+                })
+              )
+              .child(
+                zedBtn(c, {
+                  id: "confirm-ok",
+                  label: p.confirmLabel || t("common.confirm"),
+                  variant: p.destructive ? "danger" : "primary",
+                  flush: true,
+                  minW: 104,
+                  disabled: this._submitting,
+                  onClick: (_e, c2) => triggerConfirm(c2),
+                })
+              ),
+          })
+        ),
+    });
+  }
+}

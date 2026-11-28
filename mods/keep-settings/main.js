@@ -1,0 +1,1924 @@
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { props, closeOverlay, knownAgents, pickFolder, run, hc, updates, checking } from "herdr";
+import { FolderBrowserController } from "./keep_folder_browser.js";
+import {
+  C,
+  I,
+  UI,
+  AGENT_DEFS,
+  renderAgentIcon,
+  DEFAULT_SETTINGS,
+  DEFAULT_WORKTREE_CLEANUP,
+  getSettings,
+  getMachineSettings,
+  hasMachineOverride,
+  updateSettings,
+  updateMachineSettings,
+  resetSettingKey,
+  resetMachineSettings,
+  getState,
+  unarchiveThread,
+  deleteThread,
+  runStorageCleanup,
+  formatRelativeAge,
+  formatSnoozePresetItem,
+  refreshMachinesList,
+  getMachineOptions,
+  probeMachineAgents,
+  getDaemonStatus,
+  getDaemonPeers,
+  reconnectDaemon,
+  CLIENT_SCHEMA_VERSION,
+  CLIENT_RELEASE_VERSION,
+  buildShortcutMap,
+  getHerdrAppearance,
+  readHerdrAppearance,
+  setHerdrAppearance,
+  copyToClipboard,
+  zedIconBtn,
+  zedBtn,
+  zedRailRow,
+  zedPill,
+  zedKbd,
+  zedColHead,
+  zedDlgHead,
+  zedDialogFrame,
+  zedSwitch,
+  zedSeg,
+  zedStepper,
+  t,
+  getActiveLocale,
+  getLanguageSetting,
+  detectSystemLocale,
+} from "./keep_core.js";
+
+const LOCAL_NAV_ITEMS = [
+  { id: "general", labelKey: "settings.navGeneral", icon: "sidebar" },
+  { id: "threads", labelKey: "settings.navThreads", icon: "alarm-clock" },
+  { id: "archived", labelKey: "settings.navArchived", icon: "archive" },
+];
+
+const MACHINE_NAV_ITEMS = [
+  { id: "storage", labelKey: "settings.navStorage", icon: "hard-drive" },
+  { id: "memory", labelKey: "settings.navMemory", icon: "cpu" },
+  { id: "machines", labelKey: "settings.navMachines", icon: "server" },
+  { id: "agents", labelKey: "settings.navAgents", icon: "sparkles" },
+];
+
+const NAV_ITEMS = [...LOCAL_NAV_ITEMS, ...MACHINE_NAV_ITEMS];
+
+export default class KeepSettings extends View {
+  init(_props, cx) {
+    this._closed = false;
+    this._locSyncPending = false;
+    this._locLocale = getActiveLocale();
+    const p = props() || {};
+    this.tab = p.tab || "general";
+    this.agentsInfo = [];
+    this.agentsLoaded = false;
+    this.cliAgentSet = new Set();
+    this.targetMachine = p.machine ?? null;
+    this.agentMachine = this.targetMachine;
+    this.machineNotice = null;
+    this.machineBusy = {};
+    this.confirmRmMachine = null;
+    this.copiedLogin = null;
+    this._syncingLocInputs = false;
+    const initMs = getMachineSettings(this.targetMachine);
+    const mkLocInput = (key, placeholder, val = initMs[key] || "") => {
+      const inp = InputState.new({ value: val, placeholder });
+      inp.on("change", (_e, c2) => {
+        if (this._syncingLocInputs) return;
+        updateMachineSettings(this.targetMachine, { [key]: inp.value().trim() });
+        c2?.notify?.();
+      });
+      return inp;
+    };
+    this._mkLocInput = mkLocInput;
+    this.projectsDirInput = mkLocInput("projectsBaseDir", t("settings.locProjectsPlaceholder"));
+    this.worktreeDirInput = mkLocInput("worktreeBaseDir", "~/.keep-worktrees");
+    this.scratchDirInput = mkLocInput("scratchBaseDir", "~/.herdr/scratch");
+    this.browsingLoc = null;
+    this.browser = new FolderBrowserController();
+    this.handle = cx.focus_handle();
+    this.browser.pathInput.on("submit", (_e, c2) => {
+      const target = this.browser.pathInput.value().trim() || "~";
+      (c2 || cx).spawn(async (c3) => this.browser.navigate(target, c3));
+    });
+    this.handle.focus();
+    if (!checking()) {
+      cx.spawn(async (c2) => {
+        await detectSystemLocale();
+        await readHerdrAppearance();
+        await refreshMachinesList();
+        await this.refreshAgentsCheck();
+        if (!this._closed) c2.notify();
+      });
+    }
+  }
+
+  syncLocationLocale() {
+    if (this._closed) return;
+    const loc = getActiveLocale();
+    if (loc === this._locLocale) return;
+    const old = this.projectsDirInput;
+    const prevVal = old?.value?.() ?? getMachineSettings(this.targetMachine)?.projectsBaseDir ?? "";
+    const wasFocused = old?.is_focused?.() ?? false;
+    let next = null;
+    try {
+      next = this._mkLocInput("projectsBaseDir", t("settings.locProjectsPlaceholder"), prevVal);
+    } catch {
+      next?.release?.();
+      return;
+    }
+    this.projectsDirInput = next;
+    this._locLocale = loc;
+    if (wasFocused) next.focus();
+    old?.release();
+  }
+
+  syncLocationInputsForMachine() {
+    const ms = getMachineSettings(this.targetMachine);
+    this._syncingLocInputs = true;
+    try {
+      this.projectsDirInput?.set_value(ms.projectsBaseDir || "");
+      this.worktreeDirInput?.set_value(ms.worktreeBaseDir || "");
+      this.scratchDirInput?.set_value(ms.scratchBaseDir || "");
+    } finally {
+      this._syncingLocInputs = false;
+    }
+  }
+
+  selectTargetMachine(machineName, cx = null) {
+    this.targetMachine = machineName || null;
+    this.agentMachine = this.targetMachine;
+    this.browsingLoc = null;
+    this.syncLocationInputsForMachine();
+    if (this.tab === "agents") {
+      this.agentsLoaded = false;
+      cx?.spawn?.(async (c2) => {
+        await this.refreshAgentsCheck();
+        c2?.notify?.();
+      });
+    }
+    cx?.notify?.();
+  }
+
+  async refreshAgentsCheck() {
+    this.agentsLoaded = false;
+    const [ka, probeRes] = await Promise.all([
+      knownAgents({ on: this.targetMachine }).catch(() => []),
+      probeMachineAgents(this.targetMachine).catch(() => null),
+    ]);
+    if (this._closed) return;
+    this.agentsInfo = Array.isArray(ka) ? ka : [];
+    const nextCli = new Set();
+    for (const k of probeRes?.agents || []) {
+      const clean = String(k || "").trim();
+      if (clean) nextCli.add(clean);
+    }
+    this.cliAgentSet = nextCli;
+    this.agentsLoaded = true;
+  }
+
+  close() {
+    this._closed = true;
+    this.projectsDirInput?.release();
+    this.worktreeDirInput?.release();
+    this.scratchDirInput?.release();
+    this.browser?.release();
+    this.handle?.release();
+  }
+
+  setLocationSetting(key, inputRef, val, cx = null) {
+    const clean = String(val || "").trim();
+    updateMachineSettings(this.targetMachine, { [key]: clean });
+    this._syncingLocInputs = true;
+    inputRef?.set_value(clean);
+    this._syncingLocInputs = false;
+    cx?.notify?.();
+  }
+
+  renderMachineScopeBar(c, s, { showOverrideBadge = true } = {}) {
+    const machineOpts = getMachineOptions();
+    const isRemote = Boolean(this.targetMachine);
+    const hasCustom = isRemote && hasMachineOverride(this.targetMachine, null, s);
+
+    return h_flex()
+      .w_full()
+      .h(44)
+      .px(14)
+      .py(0)
+      .bg(c.chrome)
+      .items_center()
+      .justify_between()
+      .gap(12)
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .h_full()
+          .gap(10)
+          .items_center()
+          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.dim).flex_none().child(t("settings.machineTarget")))
+          .child(
+            h_flex()
+              .h_full()
+              .p(0)
+              .gap(0)
+              .items_center()
+              .children(
+                machineOpts.map((m) => {
+                  const on = (this.targetMachine ?? null) === m.name;
+                  return h_flex()
+                    .id(`set-scope-${m.name || "local"}`)
+                    .h_full()
+                    .px(12)
+                    .gap(6)
+                    .items_center()
+                    .bg(on ? c.selected : c.chrome)
+                    .border_b(on ? 2 : 0)
+                    .border_color(c.accent)
+                    .cursor_pointer()
+                    .hover((sh) => {
+                      if (!on) sh.bg(c.hover);
+                    })
+                    .on_click((_e, c2) => this.selectTargetMachine(m.name, c2))
+                    .child(svg(I(m.name ? "server" : "monitor")).w(13).h(13).text_color(on ? c.accent : c.muted))
+                    .child(div().text_size(UI.fsControl).font_medium().text_color(on ? c.fg : c.muted).child(m.label));
+                })
+              )
+          )
+      )
+      .when(showOverrideBadge && isRemote, (el) =>
+        el.child(
+          h_flex()
+            .flex_none()
+            .h_full()
+            .gap(8)
+            .items_center()
+            .child(
+              zedPill(c, {
+                label: hasCustom ? t("settings.machineCustom") : t("settings.machineUsingDefault"),
+                tone: hasCustom ? "accent" : "neutral",
+              })
+            )
+            .when(hasCustom, (el2) =>
+              el2.child(
+                zedBtn(c, {
+                  id: "set-scope-reset",
+                  label: t("settings.machineReset"),
+                  size: "xs",
+                  flush: true,
+                  onClick: (_e, c2) => {
+                    resetMachineSettings(this.targetMachine);
+                    this.syncLocationInputsForMachine();
+                    c2?.notify?.();
+                  },
+                })
+              )
+            )
+        )
+      );
+  }
+
+  row(c, idPrefix, title, desc, control, { resetAction = null, modified = false, dimOff = false, highlightNeeds = true, bg = null } = {}) {
+    const showReset = Boolean(resetAction);
+    const railColor = modified || showReset ? c.selRail : "#00000000";
+
+    return div()
+      .opacity(highlightNeeds && dimOff ? 0.68 : 1)
+      .child(
+        zedRailRow(c, {
+          minH: 54,
+          px: 16,
+          py: 11,
+          railColor,
+          bg: bg || c.popover,
+          child: h_flex()
+            .w_full()
+            .gap(16)
+            .items_center()
+            .justify_between()
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(4)
+                .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).truncate().child(title))
+                .when(Boolean(desc), (el) => el.child(div().text_size(UI.fsSub).text_color(c.dim).child(desc)))
+            )
+            .child(
+              h_flex()
+                .flex_none()
+                .gap(10)
+                .items_center()
+                .child(
+                  div()
+                    .w(28)
+                    .h(28)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(showReset, (el) =>
+                      el.child(
+                        zedIconBtn(c, {
+                          id: `${idPrefix}-reset`,
+                          icon: "rotate-ccw",
+                          tip: t("common.resetToDefault"),
+                          size: 28,
+                          iconSize: 14,
+                          onClick: resetAction,
+                        })
+                      )
+                    )
+                )
+                .child(control)
+            ),
+        })
+      );
+  }
+
+  renderGeneral(c, s, _cx) {
+    const hl = s.uxHighlightNeedsYou !== false;
+    const appearance = getHerdrAppearance();
+
+    return v_flex()
+      .w_full()
+      .gap(0)
+      .child(zedColHead(c, t("settings.secAppearanceSidebar")))
+      .child(
+        this.row(
+          c,
+          "set-appearance",
+          t("settings.appearanceTitle"),
+          t("settings.appearanceDesc"),
+          zedSeg(
+            c,
+            "appearance",
+            [
+              { value: "system", label: t("lang.system") },
+              { value: "dark", label: t("settings.appearanceDark") },
+              { value: "light", label: t("settings.appearanceLight") },
+            ],
+            appearance,
+            (v, c2) => {
+              c2.spawn(async (c3) => {
+                await setHerdrAppearance(v);
+                c3.notify();
+              });
+            }
+          ),
+          {
+            modified: appearance !== "system",
+            highlightNeeds: hl,
+            resetAction:
+              appearance !== "system"
+                ? (_e, c2) => {
+                    c2.spawn(async (c3) => {
+                      await setHerdrAppearance("system");
+                      c3.notify();
+                    });
+                  }
+                : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-language",
+          t("settings.languageTitle"),
+          t("settings.languageDesc"),
+          zedSeg(
+            c,
+            "lang",
+            [
+              { value: "system", label: t("lang.system") },
+              { value: "en", label: t("lang.en") },
+              { value: "ko", label: t("lang.ko") },
+            ],
+            getLanguageSetting(),
+            (v) => updateSettings({ language: v })
+          ),
+          {
+            modified: getLanguageSetting() !== DEFAULT_SETTINGS.language,
+            highlightNeeds: hl,
+            resetAction: getLanguageSetting() !== DEFAULT_SETTINGS.language ? () => resetSettingKey("language") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-ux-attn",
+          t("settings.attnTitle"),
+          t("settings.attnDesc"),
+          zedSwitch(c, "set-ux-attn", s.uxGroupAttention, () => updateSettings({ uxGroupAttention: !s.uxGroupAttention })),
+          {
+            modified: s.uxGroupAttention !== DEFAULT_SETTINGS.uxGroupAttention,
+            dimOff: !s.uxGroupAttention,
+            highlightNeeds: hl,
+            resetAction: s.uxGroupAttention !== DEFAULT_SETTINGS.uxGroupAttention ? () => resetSettingKey("uxGroupAttention") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-ux-hl",
+          t("settings.hlTitle"),
+          t("settings.hlDesc"),
+          zedSwitch(c, "set-ux-hl", s.uxHighlightNeedsYou, () => updateSettings({ uxHighlightNeedsYou: !s.uxHighlightNeedsYou })),
+          {
+            modified: s.uxHighlightNeedsYou !== DEFAULT_SETTINGS.uxHighlightNeedsYou,
+            dimOff: !s.uxHighlightNeedsYou,
+            highlightNeeds: hl,
+            resetAction: s.uxHighlightNeedsYou !== DEFAULT_SETTINGS.uxHighlightNeedsYou ? () => resetSettingKey("uxHighlightNeedsYou") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-ux-sel",
+          t("settings.selTitle"),
+          t("settings.selDesc"),
+          zedSeg(
+            c,
+            "uxsel",
+            [
+              { value: "rail", label: t("settings.selRail") },
+              { value: "surface", label: t("settings.selSurface") },
+              { value: "ring", label: t("settings.selRing") },
+            ],
+            s.uxSelectionStyle,
+            (v) => updateSettings({ uxSelectionStyle: v })
+          ),
+          {
+            modified: s.uxSelectionStyle !== DEFAULT_SETTINGS.uxSelectionStyle,
+            highlightNeeds: hl,
+            resetAction: s.uxSelectionStyle !== DEFAULT_SETTINGS.uxSelectionStyle ? () => resetSettingKey("uxSelectionStyle") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-ux-cmp",
+          t("settings.cmpTitle"),
+          t("settings.cmpDesc"),
+          zedSwitch(c, "set-ux-cmp", s.uxCompactRows, () => updateSettings({ uxCompactRows: !s.uxCompactRows })),
+          {
+            modified: s.uxCompactRows !== DEFAULT_SETTINGS.uxCompactRows,
+            dimOff: !s.uxCompactRows,
+            highlightNeeds: hl,
+            resetAction: s.uxCompactRows !== DEFAULT_SETTINGS.uxCompactRows ? () => resetSettingKey("uxCompactRows") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-ux-quiet",
+          t("settings.quietTitle"),
+          t("settings.quietDesc"),
+          zedSwitch(c, "set-ux-quiet", s.uxQuietChrome, () => updateSettings({ uxQuietChrome: !s.uxQuietChrome })),
+          {
+            modified: s.uxQuietChrome !== DEFAULT_SETTINGS.uxQuietChrome,
+            dimOff: !s.uxQuietChrome,
+            highlightNeeds: hl,
+            resetAction: s.uxQuietChrome !== DEFAULT_SETTINGS.uxQuietChrome ? () => resetSettingKey("uxQuietChrome") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-fav",
+          t("settings.favTitle"),
+          t("settings.favDesc"),
+          zedSwitch(c, "set-fav", s.showRepoFavicons !== false, () => updateSettings({ showRepoFavicons: !(s.showRepoFavicons !== false) })),
+          {
+            modified: (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons,
+            dimOff: s.showRepoFavicons === false,
+            highlightNeeds: hl,
+            resetAction: (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons ? () => resetSettingKey("showRepoFavicons") : null,
+          }
+        )
+      )
+      .child(zedColHead(c, t("settings.secSidebar"), null, true))
+      .child(
+        this.row(
+          c,
+          "set-wshelf",
+          t("settings.wshelfTitle"),
+          t("settings.wshelfDesc"),
+          zedSwitch(c, "set-wshelf", s.sidebarWorkingShelfEnabled, () => updateSettings({ sidebarWorkingShelfEnabled: !s.sidebarWorkingShelfEnabled })),
+          {
+            modified: s.sidebarWorkingShelfEnabled !== DEFAULT_SETTINGS.sidebarWorkingShelfEnabled,
+            dimOff: !s.sidebarWorkingShelfEnabled,
+            highlightNeeds: hl,
+            resetAction: s.sidebarWorkingShelfEnabled !== DEFAULT_SETTINGS.sidebarWorkingShelfEnabled ? () => resetSettingKey("sidebarWorkingShelfEnabled") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-boring",
+          t("settings.boringTitle"),
+          t("settings.boringDesc"),
+          zedSwitch(c, "set-boring", s.boringSidebarEnabled, () => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled })),
+          {
+            modified: s.boringSidebarEnabled !== DEFAULT_SETTINGS.boringSidebarEnabled,
+            dimOff: !s.boringSidebarEnabled,
+            highlightNeeds: hl,
+            resetAction: s.boringSidebarEnabled !== DEFAULT_SETTINGS.boringSidebarEnabled ? () => resetSettingKey("boringSidebarEnabled") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-ml",
+          t("settings.mlTitle"),
+          t("settings.mlDesc"),
+          zedSwitch(c, "set-ml", s.boringSidebarMultilineRows, () => updateSettings({ boringSidebarMultilineRows: !s.boringSidebarMultilineRows })),
+          {
+            modified: s.boringSidebarMultilineRows !== DEFAULT_SETTINGS.boringSidebarMultilineRows,
+            dimOff: !s.boringSidebarMultilineRows,
+            highlightNeeds: hl,
+            resetAction: s.boringSidebarMultilineRows !== DEFAULT_SETTINGS.boringSidebarMultilineRows ? () => resetSettingKey("boringSidebarMultilineRows") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-pgroup",
+          t("settings.pgroupTitle"),
+          t("settings.pgroupDesc"),
+          zedSeg(
+            c,
+            "pgroup",
+            [
+              { value: "repository", label: t("settings.pgroupRepo") },
+              { value: "repository_path", label: t("settings.pgroupRepoPath") },
+              { value: "separate", label: t("settings.pgroupSep") },
+            ],
+            s.sidebarProjectGroupingMode,
+            (v) => updateSettings({ sidebarProjectGroupingMode: v })
+          ),
+          {
+            modified: s.sidebarProjectGroupingMode !== DEFAULT_SETTINGS.sidebarProjectGroupingMode,
+            highlightNeeds: hl,
+            resetAction: s.sidebarProjectGroupingMode !== DEFAULT_SETTINGS.sidebarProjectGroupingMode ? () => resetSettingKey("sidebarProjectGroupingMode") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-tsort",
+          t("settings.tsortTitle"),
+          t("settings.tsortDesc"),
+          zedSeg(
+            c,
+            "tsort",
+            [
+              { value: "updated_at", label: t("settings.tsortActivity") },
+              { value: "created_at", label: t("settings.tsortCreated") },
+            ],
+            s.sidebarThreadSortOrder,
+            (v) => updateSettings({ sidebarThreadSortOrder: v })
+          ),
+          {
+            modified: s.sidebarThreadSortOrder !== DEFAULT_SETTINGS.sidebarThreadSortOrder,
+            highlightNeeds: hl,
+            resetAction: s.sidebarThreadSortOrder !== DEFAULT_SETTINGS.sidebarThreadSortOrder ? () => resetSettingKey("sidebarThreadSortOrder") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-tsfmt",
+          t("settings.tsfmtTitle"),
+          t("settings.tsfmtDesc"),
+          zedSeg(
+            c,
+            "tsfmt",
+            [
+              { value: "relative", label: t("settings.tsfmtRelative") },
+              { value: "12h", label: t("settings.tsfmt12h") },
+              { value: "24h", label: t("settings.tsfmt24h") },
+            ],
+            s.timestampFormat,
+            (v) => updateSettings({ timestampFormat: v })
+          ),
+          {
+            modified: s.timestampFormat !== DEFAULT_SETTINGS.timestampFormat,
+            highlightNeeds: hl,
+            resetAction: s.timestampFormat !== DEFAULT_SETTINGS.timestampFormat ? () => resetSettingKey("timestampFormat") : null,
+          }
+        )
+      )
+      .child(zedColHead(c, t("settings.secConfirms"), null, true))
+      .child(
+        this.row(
+          c,
+          "set-cunpin",
+          t("settings.cunpinTitle"),
+          t("settings.cunpinDesc"),
+          zedSwitch(c, "set-cunpin", s.confirmThreadUnpin, () => updateSettings({ confirmThreadUnpin: !s.confirmThreadUnpin })),
+          {
+            modified: s.confirmThreadUnpin !== DEFAULT_SETTINGS.confirmThreadUnpin,
+            dimOff: !s.confirmThreadUnpin,
+            highlightNeeds: hl,
+            resetAction: s.confirmThreadUnpin !== DEFAULT_SETTINGS.confirmThreadUnpin ? () => resetSettingKey("confirmThreadUnpin") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-carch",
+          t("settings.carchTitle"),
+          t("settings.carchDesc"),
+          zedSwitch(c, "set-carch", s.confirmThreadArchive, () => updateSettings({ confirmThreadArchive: !s.confirmThreadArchive })),
+          {
+            modified: s.confirmThreadArchive !== DEFAULT_SETTINGS.confirmThreadArchive,
+            dimOff: !s.confirmThreadArchive,
+            highlightNeeds: hl,
+            resetAction: s.confirmThreadArchive !== DEFAULT_SETTINGS.confirmThreadArchive ? () => resetSettingKey("confirmThreadArchive") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-cdel",
+          t("settings.cdelTitle"),
+          t("settings.cdelDesc"),
+          zedSwitch(c, "set-cdel", s.confirmThreadDelete, () => updateSettings({ confirmThreadDelete: !s.confirmThreadDelete })),
+          {
+            modified: s.confirmThreadDelete !== DEFAULT_SETTINGS.confirmThreadDelete,
+            dimOff: !s.confirmThreadDelete,
+            highlightNeeds: hl,
+            resetAction: s.confirmThreadDelete !== DEFAULT_SETTINGS.confirmThreadDelete ? () => resetSettingKey("confirmThreadDelete") : null,
+          }
+        )
+      );
+  }
+
+  renderThreads(c, s) {
+    const hl = s.uxHighlightNeedsYou !== false;
+    const autoSteps = [null, 1, 3, 7, 14, 30, 60, 90];
+    const autoIdx = autoSteps.indexOf(s.sidebarAutoSettleAfterDays);
+    const stepDays = (dir) => {
+      const cur = autoIdx === -1 ? 3 : autoIdx;
+      const next = autoSteps[Math.max(0, Math.min(autoSteps.length - 1, cur + dir))];
+      updateSettings({ sidebarAutoSettleAfterDays: next });
+    };
+
+    const presets = s.snoozePresets || [];
+    const addQuickPreset = (preset) => {
+      if (presets.length >= 8) return;
+      updateSettings({ snoozePresets: [...presets, preset] });
+    };
+    const removePreset = (idx) => {
+      updateSettings({ snoozePresets: presets.filter((_, i) => i !== idx) });
+    };
+
+    return v_flex()
+      .w_full()
+      .gap(0)
+      .child(zedColHead(c, t("settings.secAutoSettle")))
+      .child(
+        this.row(
+          c,
+          "set-automerge",
+          t("settings.automergeTitle"),
+          t("settings.automergeDesc"),
+          zedSwitch(c, "set-automerge", s.sidebarAutoSettleOnMerge, () => updateSettings({ sidebarAutoSettleOnMerge: !s.sidebarAutoSettleOnMerge })),
+          {
+            modified: s.sidebarAutoSettleOnMerge !== DEFAULT_SETTINGS.sidebarAutoSettleOnMerge,
+            dimOff: !s.sidebarAutoSettleOnMerge,
+            highlightNeeds: hl,
+            resetAction: s.sidebarAutoSettleOnMerge !== DEFAULT_SETTINGS.sidebarAutoSettleOnMerge ? () => resetSettingKey("sidebarAutoSettleOnMerge") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-as-days",
+          t("settings.asDaysTitle"),
+          t("settings.asDaysDesc"),
+          zedStepper(c, "set-as", s.sidebarAutoSettleAfterDays == null ? t("common.off") : t("time.daysCount", { n: s.sidebarAutoSettleAfterDays }), () => stepDays(-1), () => stepDays(1)),
+          {
+            modified: s.sidebarAutoSettleAfterDays !== DEFAULT_SETTINGS.sidebarAutoSettleAfterDays,
+            highlightNeeds: hl,
+            resetAction: s.sidebarAutoSettleAfterDays !== DEFAULT_SETTINGS.sidebarAutoSettleAfterDays ? () => resetSettingKey("sidebarAutoSettleAfterDays") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "set-keeppr",
+          t("settings.keepPrTitle"),
+          t("settings.keepPrDesc"),
+          zedSwitch(c, "set-keeppr", s.sidebarAutoSettleKeepPullRequests, () =>
+            updateSettings({ sidebarAutoSettleKeepPullRequests: !s.sidebarAutoSettleKeepPullRequests })
+          ),
+          {
+            modified: s.sidebarAutoSettleKeepPullRequests !== DEFAULT_SETTINGS.sidebarAutoSettleKeepPullRequests,
+            dimOff: !s.sidebarAutoSettleKeepPullRequests,
+            highlightNeeds: hl,
+            resetAction:
+              s.sidebarAutoSettleKeepPullRequests !== DEFAULT_SETTINGS.sidebarAutoSettleKeepPullRequests
+                ? () => resetSettingKey("sidebarAutoSettleKeepPullRequests")
+                : null,
+          }
+        )
+      )
+      .child(
+        zedColHead(
+          c,
+          t("settings.secSnoozePresets", { count: presets.length }),
+          div()
+            .id("set-snz-reset")
+            .cursor_pointer()
+            .text_size(UI.fsMeta)
+            .text_color(c.muted)
+            .hover((sh) => sh.text_color(c.fg))
+            .on_click(() => resetSettingKey("snoozePresets"))
+            .child(t("common.resetDefaults")),
+          true
+        )
+      )
+      .children(
+        presets.map((p, idx) => {
+          const item = formatSnoozePresetItem(p, Date.now(), s.timestampFormat);
+          const desc = p.kind === "after" ? t("snooze.afterMin", { n: p.minutes }) : t("snooze.atDayTime", { day: p.day, time: p.time });
+          return h_flex()
+            .w_full()
+            .h(42)
+            .px(16)
+            .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+            .items_center()
+            .justify_between()
+            .child(
+              h_flex()
+                .gap(10)
+                .items_center()
+                .child(svg(I("clock")).w(15).h(15).text_color(c.muted))
+                .child(div().text_size(UI.fsBody).text_color(c.fg).child(item ? `${item.label} (${item.sub})` : desc))
+            )
+            .child(zedIconBtn(c, { id: `snz-del-${idx}`, icon: "x", tip: t("snooze.removePreset"), size: 28, iconSize: 13, onClick: () => removePreset(idx) }));
+        })
+      )
+      .when(presets.length < 8, (el) =>
+        el.child(
+          h_flex()
+            .px(16)
+            .py(10)
+            .flex_wrap()
+            .gap(6)
+            .bg(c.chrome)
+            .children([
+              [t("snooze.quick15m"), { kind: "after", minutes: 15 }],
+              [t("snooze.quick30m"), { kind: "after", minutes: 30 }],
+              [t("snooze.quick2h"), { kind: "after", minutes: 120 }],
+              [t("snooze.quickToday21"), { kind: "at", day: "today", time: "21:00" }],
+              [t("snooze.quickTomorrow09"), { kind: "at", day: "tomorrow", time: "09:00" }],
+            ].map(([lbl, preset], i) =>
+              zedBtn(c, { id: `snz-add-${i}`, label: lbl, size: "xs", onClick: () => addQuickPreset(preset) })
+            ))
+        )
+      );
+  }
+
+  renderStorage(c, s, cx) {
+    const hl = s.uxHighlightNeedsYou !== false;
+    const ms = getMachineSettings(this.targetMachine, s);
+    const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+    const baseAction = this.targetMachine ? s.settledThreadCleanupAction || "delete_thread" : DEFAULT_SETTINGS.settledThreadCleanupAction;
+    const baseWc = this.targetMachine ? s.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP : DEFAULT_WORKTREE_CLEANUP;
+    const st = getState();
+    const lastRun = st.cleanup?.lastRun;
+    const running = Boolean(st.cleanup?.running);
+    const updateWc = (patch) => updateMachineSettings(this.targetMachine, { worktreeCleanup: { ...wc, ...patch } });
+
+    const settledDayOpts = [null, 0, 1, 3, 7, 14, 30];
+    const afterDayOpts = [null, 1, 3, 7, 14, 30, 90];
+    const stepList = (list, cur, dir) => {
+      const i = list.indexOf(cur);
+      const idx = i === -1 ? 0 : i;
+      return list[Math.max(0, Math.min(list.length - 1, idx + dir))];
+    };
+
+    const renderLocRow = ({ idPrefix, key, title, desc, inputRef }) => {
+      const curVal = String(ms[key] || "");
+      const isMod = this.targetMachine ? hasMachineOverride(this.targetMachine, key, s) : Boolean(curVal);
+      return this.row(
+        c,
+        idPrefix,
+        title,
+        desc,
+        h_flex()
+          .h(32)
+          .p(0)
+          .gap(0)
+          .items_center()
+          .child(
+            Input.new(inputRef)
+              .w(224)
+              .h_full()
+              .px(10)
+              .bg(c.raised)
+              .font_family("JetBrains Mono")
+              .text_size(UI.fsSub)
+              .text_color(c.fg)
+          )
+          .child(
+            zedBtn(c, {
+              id: `${idPrefix}-pick`,
+              label: this.targetMachine ? t("newProject.browseRemoteBtn") : t("settings.locPickBtn"),
+              size: "sm",
+              flush: true,
+              onClick: (_e, c2) => {
+                if (!this.targetMachine) {
+                  (c2 || cx)?.spawn?.(async (c3) => {
+                    const picked = await pickFolder({ prompt: t("settings.locPickPrompt") }).catch(() => null);
+                    if (!this._closed && picked) this.setLocationSetting(key, inputRef, picked, c3);
+                  });
+                } else {
+                  const targetCx = c2 || cx;
+                  this.browsingLoc = { key, inputRef, title };
+                  this.browser.open(this.targetMachine, curVal || "~", targetCx);
+                  this.browser.filterInput.focus();
+                  targetCx?.notify?.();
+                }
+              },
+            })
+          ),
+        {
+          modified: isMod,
+          highlightNeeds: hl,
+          resetAction: isMod
+            ? (_e, c2) => {
+                if (this.targetMachine) {
+                  resetMachineSettings(this.targetMachine, key);
+                  this.syncLocationInputsForMachine();
+                  (c2 || cx)?.notify?.();
+                } else {
+                  this.setLocationSetting(key, inputRef, "", c2 || cx);
+                }
+              }
+            : null,
+        }
+      );
+    };
+
+    return v_flex()
+      .w_full()
+      .gap(0)
+      .child(this.renderMachineScopeBar(c, s))
+      .child(zedColHead(c, t("settings.secLocations")))
+      .child(
+        renderLocRow({
+          idPrefix: "set-loc-projects",
+          key: "projectsBaseDir",
+          title: t("settings.locProjectsTitle"),
+          desc: t("settings.locProjectsDesc"),
+          inputRef: this.projectsDirInput,
+        })
+      )
+      .child(
+        renderLocRow({
+          idPrefix: "set-loc-worktrees",
+          key: "worktreeBaseDir",
+          title: t("settings.locWorktreesTitle"),
+          desc: t("settings.locWorktreesDesc"),
+          inputRef: this.worktreeDirInput,
+        })
+      )
+      .child(
+        renderLocRow({
+          idPrefix: "set-loc-scratch",
+          key: "scratchBaseDir",
+          title: t("settings.locScratchTitle"),
+          desc: t("settings.locScratchDesc"),
+          inputRef: this.scratchDirInput,
+        })
+      )
+      .child(zedColHead(c, t("settings.secStorage"), null, true))
+      .child(
+        this.row(
+          c,
+          "wc-mode",
+          t("settings.wcModeTitle"),
+          t("settings.wcModeDesc"),
+          zedSeg(
+            c,
+            "wcmode",
+            [
+              { value: "custom", label: t("settings.wcCustom") },
+              { value: "off", label: t("common.off") },
+            ],
+            wc.mode,
+            (v) => updateWc({ mode: v })
+          ),
+          {
+            modified: wc.mode !== baseWc.mode,
+            highlightNeeds: hl,
+            resetAction: wc.mode !== baseWc.mode ? () => updateWc({ mode: baseWc.mode }) : null,
+          }
+        )
+      )
+      .when(wc.mode === "custom", (el) =>
+        el
+          .child(
+            this.row(
+              c,
+              "wc-del",
+              t("settings.wcDelTitle"),
+              t("settings.wcDelDesc"),
+              zedSwitch(c, "wc-del", wc.worktreeOnDelete, () => updateWc({ worktreeOnDelete: !wc.worktreeOnDelete })),
+              {
+                modified: wc.worktreeOnDelete !== baseWc.worktreeOnDelete,
+                dimOff: !wc.worktreeOnDelete,
+                highlightNeeds: hl,
+                resetAction: wc.worktreeOnDelete !== baseWc.worktreeOnDelete ? () => updateWc({ worktreeOnDelete: baseWc.worktreeOnDelete }) : null,
+              }
+            )
+          )
+          .child(
+            this.row(
+              c,
+              "wc-mrg",
+              t("settings.wcMrgTitle"),
+              t("settings.wcMrgDesc"),
+              zedSwitch(c, "wc-mrg", wc.worktreeOnMerge, () => updateWc({ worktreeOnMerge: !wc.worktreeOnMerge })),
+              {
+                modified: wc.worktreeOnMerge !== baseWc.worktreeOnMerge,
+                dimOff: !wc.worktreeOnMerge,
+                highlightNeeds: hl,
+                resetAction: wc.worktreeOnMerge !== baseWc.worktreeOnMerge ? () => updateWc({ worktreeOnMerge: baseWc.worktreeOnMerge }) : null,
+              }
+            )
+          )
+          .child(
+            this.row(
+              c,
+              "wc-stld",
+              t("settings.wcStldTitle"),
+              t("settings.wcStldDesc"),
+              zedStepper(
+                c,
+                "wc-stld",
+                wc.worktreeSettledAfterDays == null ? t("common.off") : wc.worktreeSettledAfterDays === 0 ? t("time.zeroDaysNow") : t("time.daysCount", { n: wc.worktreeSettledAfterDays }),
+                () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, -1) }),
+                () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, 1) }),
+                76
+              ),
+              {
+                modified: wc.worktreeSettledAfterDays !== baseWc.worktreeSettledAfterDays,
+                highlightNeeds: hl,
+                resetAction:
+                  wc.worktreeSettledAfterDays !== baseWc.worktreeSettledAfterDays
+                    ? () => updateWc({ worktreeSettledAfterDays: baseWc.worktreeSettledAfterDays })
+                    : null,
+              }
+            )
+          )
+          .child(
+            this.row(
+              c,
+              "wc-inact",
+              t("settings.wcInactTitle"),
+              t("settings.wcInactDesc"),
+              zedStepper(
+                c,
+                "wc-inact",
+                wc.worktreeAfterDays == null ? t("common.off") : t("time.daysCount", { n: wc.worktreeAfterDays }),
+                () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, wc.worktreeAfterDays, -1) }),
+                () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, wc.worktreeAfterDays, 1) }),
+                76
+              ),
+              {
+                modified: wc.worktreeAfterDays !== baseWc.worktreeAfterDays,
+                highlightNeeds: hl,
+                resetAction:
+                  wc.worktreeAfterDays !== baseWc.worktreeAfterDays
+                    ? () => updateWc({ worktreeAfterDays: baseWc.worktreeAfterDays })
+                    : null,
+              }
+            )
+          )
+          .child(
+            this.row(
+              c,
+              "wc-unch",
+              t("settings.wcUnchTitle"),
+              t("settings.wcUnchDesc"),
+              zedSwitch(c, "wc-unch", wc.worktreeUnchanged, () => updateWc({ worktreeUnchanged: !wc.worktreeUnchanged })),
+              {
+                modified: wc.worktreeUnchanged !== baseWc.worktreeUnchanged,
+                dimOff: !wc.worktreeUnchanged,
+                highlightNeeds: hl,
+                resetAction:
+                  wc.worktreeUnchanged !== baseWc.worktreeUnchanged
+                    ? () => updateWc({ worktreeUnchanged: baseWc.worktreeUnchanged })
+                    : null,
+              }
+            )
+          )
+          .child(
+            this.row(
+              c,
+              "wc-keep",
+              t("settings.wcKeepTitle"),
+              t("settings.wcKeepDesc"),
+              zedSeg(
+                c,
+                "wckeep",
+                [
+                  { value: "any-local-files", label: t("settings.wcKeepAny") },
+                  { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                  { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+                ],
+                wc.worktreeKeepWhen,
+                (v) => updateWc({ worktreeKeepWhen: v })
+              ),
+              {
+                modified: wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen,
+                highlightNeeds: hl,
+                resetAction:
+                  wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen
+                    ? () => updateWc({ worktreeKeepWhen: baseWc.worktreeKeepWhen })
+                    : null,
+              }
+            )
+          )
+          .child(
+            this.row(
+              c,
+              "wc-act",
+              t("settings.wcActTitle"),
+              t("settings.wcActDesc"),
+              zedSeg(
+                c,
+                "wcact",
+                [
+                  { value: "delete_thread", label: t("settings.wcActDel") },
+                  { value: "archive_thread", label: t("settings.wcActArch") },
+                  { value: "worktree_only", label: t("settings.wcActWtOnly") },
+                ],
+                ms.settledThreadCleanupAction || "delete_thread",
+                (v) => updateMachineSettings(this.targetMachine, { settledThreadCleanupAction: v })
+              ),
+              {
+                modified: (ms.settledThreadCleanupAction || "delete_thread") !== baseAction,
+                highlightNeeds: hl,
+                resetAction:
+                  (ms.settledThreadCleanupAction || "delete_thread") !== baseAction
+                    ? () => resetMachineSettings(this.targetMachine, "settledThreadCleanupAction")
+                    : null,
+              }
+            )
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .px(16)
+          .py(12)
+          .bg(c.chrome)
+          .items_center()
+          .justify_between()
+          .gap(12)
+          .child(
+            v_flex()
+              .gap(3)
+              .min_w(0)
+              .child(div().text_size(UI.fsBody).font_semibold().text_color(c.fg).child(t("settings.cleanupRunTitle")))
+              .child(
+                div()
+                  .text_size(UI.fsSub)
+                  .text_color(c.muted)
+                  .truncate()
+                  .child(
+                    lastRun
+                      ? t("settings.cleanupLastRun", {
+                          age: formatRelativeAge(lastRun.finishedAt),
+                          removed: lastRun.counts.removed,
+                          kept: lastRun.counts.kept,
+                          failed: lastRun.counts.failed,
+                        })
+                      : t("settings.cleanupNever")
+                  )
+              )
+          )
+          .child(
+            zedBtn(c, {
+              id: "set-delete-now",
+              label: running ? t("settings.cleanupRunning") : t("settings.cleanupBtn"),
+              variant: running ? "default" : "primary",
+              disabled: running,
+              minW: 96,
+              onClick: (_e, cx) => {
+                if (running) return;
+                cx.spawn(async (c2) => {
+                  await runStorageCleanup({ force: true });
+                  c2.notify();
+                });
+              },
+            })
+          )
+      )
+      .when(Boolean(lastRun?.entries?.length), (el) =>
+        el
+          .child(zedColHead(c, t("settings.secLastCleanup")))
+          .children(
+            lastRun.entries.slice(0, 8).map((en, idx) => {
+              const outLabel =
+                en.outcome === "kept"
+                  ? t("settings.outcomeKept")
+                  : en.outcome === "archived"
+                    ? t("settings.outcomeArchived")
+                    : en.outcome === "deleted"
+                      ? t("settings.outcomeDeleted")
+                      : en.outcome === "worktree_removed"
+                        ? t("settings.outcomeWtRemoved")
+                        : en.outcome;
+              return h_flex()
+                .px(16)
+                .py(7)
+                .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                .justify_between()
+                .gap(10)
+                .text_size(UI.fsSub)
+                .child(div().text_color(c.fg).truncate().child(en.title || en.tabId))
+                .child(div().text_color(c.muted).flex_none().child(`${outLabel} (${en.reason})`));
+            })
+          )
+      );
+  }
+
+  renderMemory(c, s) {
+    const hl = s.uxHighlightNeedsYou !== false;
+    const ms = getMachineSettings(this.targetMachine, s);
+    const baseRef = this.targetMachine ? s : DEFAULT_SETTINGS;
+    const graceOpts = [1, 2, 3, 5, 10, 30, 60];
+    const stepGrace = (dir) => {
+      const i = graceOpts.indexOf(ms.unloadGraceSeconds);
+      const idx = i === -1 ? 4 : i;
+      updateMachineSettings(this.targetMachine, { unloadGraceSeconds: graceOpts[Math.max(0, Math.min(graceOpts.length - 1, idx + dir))] });
+    };
+
+    return v_flex()
+      .w_full()
+      .gap(0)
+      .child(this.renderMachineScopeBar(c, s))
+      .child(zedColHead(c, t("settings.secMemory")))
+      .child(
+        this.row(
+          c,
+          "mem-unload",
+          t("settings.memUnloadTitle"),
+          t("settings.memUnloadDesc"),
+          zedSwitch(c, "mem-unload", ms.unloadSettledWhenIdle, () => updateMachineSettings(this.targetMachine, { unloadSettledWhenIdle: !ms.unloadSettledWhenIdle })),
+          {
+            modified: ms.unloadSettledWhenIdle !== baseRef.unloadSettledWhenIdle,
+            dimOff: !ms.unloadSettledWhenIdle,
+            highlightNeeds: hl,
+            resetAction: ms.unloadSettledWhenIdle !== baseRef.unloadSettledWhenIdle ? () => resetMachineSettings(this.targetMachine, "unloadSettledWhenIdle") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "mem-grace",
+          t("settings.memGraceTitle"),
+          t("settings.memGraceDesc"),
+          zedStepper(c, "mem-g", t("time.secondsShort", { n: ms.unloadGraceSeconds }), () => stepGrace(-1), () => stepGrace(1), 58),
+          {
+            modified: ms.unloadGraceSeconds !== baseRef.unloadGraceSeconds,
+            highlightNeeds: hl,
+            resetAction: ms.unloadGraceSeconds !== baseRef.unloadGraceSeconds ? () => resetMachineSettings(this.targetMachine, "unloadGraceSeconds") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "mem-snz",
+          t("settings.memSnzTitle"),
+          t("settings.memSnzDesc"),
+          zedSwitch(c, "mem-snz", ms.unloadSnoozedWhenIdle, () => updateMachineSettings(this.targetMachine, { unloadSnoozedWhenIdle: !ms.unloadSnoozedWhenIdle })),
+          {
+            modified: ms.unloadSnoozedWhenIdle !== baseRef.unloadSnoozedWhenIdle,
+            dimOff: !ms.unloadSnoozedWhenIdle,
+            highlightNeeds: hl,
+            resetAction: ms.unloadSnoozedWhenIdle !== baseRef.unloadSnoozedWhenIdle ? () => resetMachineSettings(this.targetMachine, "unloadSnoozedWhenIdle") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "mem-res",
+          t("settings.memResTitle"),
+          t("settings.memResDesc"),
+          zedSwitch(c, "mem-res", ms.autoResumeOnUnsettle, () => updateMachineSettings(this.targetMachine, { autoResumeOnUnsettle: !ms.autoResumeOnUnsettle })),
+          {
+            modified: ms.autoResumeOnUnsettle !== baseRef.autoResumeOnUnsettle,
+            dimOff: !ms.autoResumeOnUnsettle,
+            highlightNeeds: hl,
+            resetAction: ms.autoResumeOnUnsettle !== baseRef.autoResumeOnUnsettle ? () => resetMachineSettings(this.targetMachine, "autoResumeOnUnsettle") : null,
+          }
+        )
+      )
+      .child(
+        this.row(
+          c,
+          "mem-omo",
+          t("settings.memOmoTitle"),
+          t("settings.memOmoDesc"),
+          zedSwitch(c, "mem-omo", ms.omoCloseDaemonOnUnload, () => updateMachineSettings(this.targetMachine, { omoCloseDaemonOnUnload: !ms.omoCloseDaemonOnUnload })),
+          {
+            modified: ms.omoCloseDaemonOnUnload !== baseRef.omoCloseDaemonOnUnload,
+            dimOff: !ms.omoCloseDaemonOnUnload,
+            highlightNeeds: hl,
+            resetAction: ms.omoCloseDaemonOnUnload !== baseRef.omoCloseDaemonOnUnload ? () => resetMachineSettings(this.targetMachine, "omoCloseDaemonOnUnload") : null,
+          }
+        )
+      );
+  }
+
+  renderArchived(c) {
+    const st = getState();
+    const list = Object.values(st.threads || {})
+      .filter((m) => m.archivedAt != null)
+      .sort((a, b) => (b.archivedAt || 0) - (a.archivedAt || 0));
+
+    return v_flex()
+      .w_full()
+      .gap(0)
+      .child(zedColHead(c, t("settings.secArchived", { count: list.length })))
+      .when(list.length === 0, (el) =>
+        el.child(div().px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("settings.noArchived")))
+      )
+      .children(
+        list.map((m, idx) =>
+          h_flex()
+            .w_full()
+            .px(16)
+            .py(12)
+            .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+            .items_center()
+            .justify_between()
+            .gap(12)
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(3)
+                .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).truncate().child(m.title || m.id))
+                .child(
+                  div()
+                    .text_size(UI.fsSub)
+                    .text_color(c.dim)
+                    .truncate()
+                    .child(
+                      [m.snapshot?.agent || "shell", m.snapshot?.cwd, t("settings.archivedAt", { age: formatRelativeAge(m.archivedAt) })]
+                        .filter(Boolean)
+                        .join(" · ")
+                    )
+                )
+            )
+            .child(
+              h_flex()
+                .flex_none()
+                .gap(8)
+                .child(zedBtn(c, { id: `arch-rest-${m.id}`, label: t("common.restore"), size: "xs", minW: 72, onClick: () => unarchiveThread(m.id) }))
+                .child(zedBtn(c, { id: `arch-del-${m.id}`, label: t("common.delete"), variant: "dangerGhost", size: "xs", minW: 68, onClick: () => deleteThread(m.id, true) }))
+            )
+        )
+      );
+  }
+
+  renderMachines(c) {
+    const coreVer = updates()?.core?.version;
+    const opts = getMachineOptions();
+    const remotes = opts.filter((m) => m.name !== null);
+    const dStatus = getDaemonStatus();
+    const dPeers = getDaemonPeers();
+    const rng = dStatus.serverSchemaRange;
+    const daemonStatusText =
+      dStatus.status === "connected"
+        ? t("daemon.connected", {
+            version: dStatus.serverVersion || CLIENT_RELEASE_VERSION,
+            schema: dStatus.negotiatedSchema ?? CLIENT_SCHEMA_VERSION,
+          })
+        : dStatus.status === "connecting"
+          ? t("daemon.connecting")
+          : dStatus.status === "incompatible"
+            ? dStatus.errorCode === "client_too_old"
+              ? t("daemon.clientTooOld", {
+                  min: rng?.min ?? "?",
+                  max: rng?.max ?? "?",
+                  client: dStatus.clientSchema || CLIENT_SCHEMA_VERSION,
+                })
+              : t("daemon.serverTooOld", {
+                  min: rng?.min ?? "?",
+                  max: rng?.max ?? "?",
+                  client: dStatus.clientSchema || CLIENT_SCHEMA_VERSION,
+                })
+            : t("daemon.offline");
+    const daemonTone = dStatus.status === "connected" ? "done" : dStatus.status === "connecting" ? "working" : "blocked";
+    const peerByName = new Map(dPeers.filter((p) => p?.name).map((p) => [p.name, p]));
+
+    const stateLabel = (st) => {
+      if (st === "connected") return t("settings.machineStateConnected");
+      if (st === "connecting") return t("settings.machineStateConnecting");
+      if (st === "needs_login") return t("settings.machineStateNeedsLogin");
+      if (st === "unreachable") return t("settings.machineStateUnreachable");
+      if (st === "offline") return t("settings.machineStateOffline");
+      return String(st || "").replace(/_/g, " ");
+    };
+
+    return v_flex()
+      .w_full()
+      .gap(0)
+      .child(
+        zedColHead(
+          c,
+          t("settings.secMachines"),
+          zedBtn(c, {
+            id: "set-m-refresh",
+            label: t("common.refresh"),
+            icon: "refresh-cw",
+            size: "xs",
+            onClick: (_e, cx) => {
+              cx.spawn(async (c2) => {
+                await refreshMachinesList();
+                c2.notify();
+              });
+            },
+          })
+        )
+      )
+      // Local computer & herdr-keepd daemon status row
+      .child(
+        h_flex()
+          .w_full()
+          .px(16)
+          .py(12)
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            h_flex()
+              .gap(10)
+              .items_center()
+              .min_w(0)
+              .child(svg(I("monitor")).w(16).h(16).flex_none().text_color(c.muted))
+              .child(
+                v_flex()
+                  .gap(2)
+                  .min_w(0)
+                  .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).child(t("common.thisComputer")))
+                  .child(
+                    div()
+                      .text_size(UI.fsSub)
+                      .text_color(dStatus.status === "incompatible" ? c.error || c.blocked : c.dim)
+                      .truncate()
+                      .child(`${t("settings.connectedCore", { ver: coreVer ? `hc ${coreVer}` : "local" })} · ${t("daemon.statusLabel")}: ${daemonStatusText}`)
+                  )
+              )
+          )
+          .child(
+            h_flex()
+              .flex_none()
+              .gap(6)
+              .items_center()
+              .when(dStatus.status !== "connected", (el) =>
+                el.child(
+                  zedBtn(c, {
+                    id: "set-daemon-reconnect",
+                    label: t("daemon.reconnect"),
+                    size: "xs",
+                    minW: 78,
+                    onClick: (_e, cx) => {
+                      cx.spawn(async (c2) => {
+                        await reconnectDaemon();
+                        c2.notify();
+                      });
+                    },
+                  })
+                )
+              )
+              .child(zedPill(c, { label: t("settings.online"), tone: daemonTone, dot: true }))
+          )
+      )
+      .when(remotes.length === 0, (el) =>
+        el.child(
+          div()
+            .px(16)
+            .py(14)
+            .bg(c.rowAlt)
+            .text_size(UI.fsControl)
+            .text_color(c.dim)
+            .child(t("settings.noRemoteMachines"))
+        )
+      )
+      .children(
+        remotes.map((m, idx) => {
+          const peer = peerByName.get(m.name);
+          const protoMismatch = Boolean(m.protocolMismatch || peer?.protocol_mismatch);
+          const daemonVer = m.daemonVersion || peer?.daemon_version || null;
+          const protoVer = m.protocolVersion ?? peer?.protocol_version ?? null;
+          const errCode = m.daemonErrorCode || peer?.error_code || "incompatible";
+          const isOnline = !protoMismatch && (m.state === "connected" || m.layout === "ready");
+          const tone = protoMismatch ? "blocked" : isOnline ? "done" : m.state === "connecting" ? "working" : "blocked";
+          const busy = Boolean(this.machineBusy[m.name]);
+          const needsLogin = m.state === "needs_login";
+          const loginCmd = `hc machine login ${m.name}`;
+          const askRm = this.confirmRmMachine === m.name;
+          const daemonSuffix = daemonVer ? ` · keepd ${daemonVer} (v${protoVer ?? "?"})` : "";
+
+          return v_flex()
+            .w_full()
+            .px(16)
+            .py(12)
+            .bg(idx % 2 === 0 ? c.rowAlt : "#00000000")
+            .gap(8)
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(10)
+                .child(
+                  h_flex()
+                    .gap(10)
+                    .items_center()
+                    .min_w(0)
+                    .child(svg(I("server")).w(16).h(16).text_color(isOnline ? c.accent : c.muted))
+                    .child(
+                      v_flex()
+                        .gap(2)
+                        .min_w(0)
+                        .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).truncate().child(m.name))
+                        .child(
+                          div()
+                            .text_size(UI.fsSub)
+                            .text_color(c.dim)
+                            .truncate()
+                            .child(`${m.target || "ssh"} · ${stateLabel(m.state || "offline")}${m.version ? ` · hc ${m.version}` : ""}${daemonSuffix}`)
+                        )
+                    )
+                )
+                .child(
+                  h_flex()
+                    .flex_none()
+                    .gap(6)
+                    .items_center()
+                    .child(zedPill(c, { label: protoMismatch ? errCode : isOnline ? t("settings.machineStateConnected") : stateLabel(m.state || "offline"), tone, dot: true }))
+                    .when(!askRm && !busy, (el) =>
+                      el.child(
+                        zedBtn(c, {
+                          id: `set-m-rm-${m.name}`,
+                          label: t("common.remove"),
+                          size: "xs",
+                          minW: 66,
+                          onClick: (_e, cx) => {
+                            this.confirmRmMachine = m.name;
+                            cx.notify();
+                          },
+                        })
+                      )
+                    )
+                    .when(busy, (el) => el.child(div().text_size(UI.fsMeta).text_color(c.muted).child(t("settings.agentWorking"))))
+                )
+            )
+            .when(protoMismatch, (el) =>
+              el.child(
+                h_flex()
+                  .px(10)
+                  .py(8)
+                  .bg(c.blockedSurface)
+                  .items_center()
+                  .gap(8)
+                  .child(
+                    div()
+                      .text_size(UI.fsSub)
+                      .text_color(c.blocked)
+                      .truncate()
+                      .child(t("daemon.peerIncompatible", { name: m.name, code: errCode }))
+                  )
+              )
+            )
+            .when(needsLogin, (el) =>
+              el.child(
+                h_flex()
+                  .px(10)
+                  .py(8)
+                  .bg(c.blockedSurface)
+                  .items_center()
+                  .justify_between()
+                  .gap(8)
+                  .child(div().text_size(UI.fsSub).text_color(c.blocked).truncate().child(t("settings.loginRequired", { cmd: loginCmd })))
+                  .child(
+                    zedBtn(c, {
+                      id: `set-m-copy-${m.name}`,
+                      label: this.copiedLogin === loginCmd ? t("common.copied") : t("common.copy"),
+                      size: "xs",
+                      minW: 58,
+                      onClick: (_e, cx) => {
+                        copyToClipboard(loginCmd, cx);
+                        this.copiedLogin = loginCmd;
+                        cx.notify();
+                      },
+                    })
+                  )
+              )
+            )
+            .when(askRm && !busy, (el) =>
+              el.child(
+                h_flex()
+                  .justify_between()
+                  .items_center()
+                  .pt(2)
+                  .child(div().text_size(UI.fsMeta).text_color(c.muted).child(t("settings.removeMachineConfirm", { name: m.name })))
+                  .child(
+                    h_flex()
+                      .gap(6)
+                      .child(
+                        zedBtn(c, {
+                          id: `set-m-rm-cancel-${m.name}`,
+                          label: t("common.cancel"),
+                          size: "xs",
+                          onClick: (_e, cx) => {
+                            this.confirmRmMachine = null;
+                            cx.notify();
+                          },
+                        })
+                      )
+                      .child(
+                        zedBtn(c, {
+                          id: `set-m-rm-ok-${m.name}`,
+                          label: t("settings.confirmRemoveMachine"),
+                          variant: "dangerGhost",
+                          size: "xs",
+                          onClick: (_e, cx) => {
+                            this.machineBusy[m.name] = true;
+                            this.confirmRmMachine = null;
+                            cx.notify();
+                            cx.spawn(async (c2) => {
+                              await hc(["machine", "rm", m.name]).catch(() => {});
+                              delete this.machineBusy[m.name];
+                              this.machineNotice = t("settings.removedMachineNotice", { name: m.name });
+                              await refreshMachinesList();
+                              c2.notify();
+                            });
+                          },
+                        })
+                      )
+                  )
+              )
+            );
+        })
+      )
+      .when(Boolean(this.machineNotice), (el) =>
+        el.child(div().px(12).py(6).text_size(11).text_color(c.done).child(this.machineNotice))
+      )
+      .child(
+        h_flex()
+          .px(12)
+          .py(10)
+          .gap(8)
+          .child(
+            zedBtn(c, {
+              id: "set-m-add",
+              label: t("settings.addMachine"),
+              icon: "plus",
+              variant: "primary",
+              onClick: () => {
+                closeOverlay(props()?.overlay);
+                run("mod.open", { name: "machine-add" });
+              },
+            })
+          )
+          .child(
+            zedBtn(c, {
+              id: "set-m-manage-native",
+              label: t("settings.manageHerdr"),
+              onClick: () => {
+                closeOverlay(props()?.overlay);
+                run("app.settings", { section: "machines" });
+              },
+            })
+          )
+      );
+  }
+
+  renderAgents(c, s) {
+    const syncDesc = t("settings.agentSessionSync");
+    const agentRows = [
+      { key: "agy", name: "Antigravity", desc: syncDesc },
+      { key: "claude", name: "Claude Code", desc: syncDesc },
+      { key: "codex", name: "Codex", desc: syncDesc },
+      { key: "omp", name: "oh-my-pi", desc: syncDesc },
+      { key: "omo", name: "OmO", desc: syncDesc },
+    ];
+    return v_flex()
+      .w_full()
+      .gap(0)
+      .child(this.renderMachineScopeBar(c, s, { showOverrideBadge: false }))
+      .child(zedColHead(c, t("settings.secAgents")))
+      .children(
+        agentRows.map((h, idx) => {
+          const found = this.agentsInfo.find((a) => JSON.stringify(a).toLowerCase().includes(h.key));
+          const ok = Boolean((found && found.installed) || this.cliAgentSet?.has(h.key));
+          const def = AGENT_DEFS[h.key];
+          const statusLabel = !this.agentsLoaded ? t("settings.agentChecking") : ok ? t("settings.agentReady") : t("settings.agentNotFound");
+          const statusTone = !this.agentsLoaded ? "neutral" : ok ? "done" : "error";
+          return h_flex()
+            .w_full()
+            .px(16)
+            .py(12)
+            .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+            .items_center()
+            .justify_between()
+            .gap(12)
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(12)
+                .items_center()
+                .when(Boolean(def), (el) =>
+                  el.child(
+                    div()
+                      .w(30)
+                      .h(30)
+                      .flex_none()
+                      .bg(c.raised)
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .child(renderAgentIcon(def, 18, { c }))
+                  )
+                )
+                .child(
+                  v_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(3)
+                    .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).child(h.name))
+                    .child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(h.desc))
+                )
+            )
+            .child(zedPill(c, { label: statusLabel, tone: statusTone }));
+        })
+      );
+  }
+
+  render(cx) {
+    const c = C();
+    const s = getSettings();
+    const shortcut = buildShortcutMap();
+    const activeLocale = getActiveLocale();
+    if (!checking() && activeLocale !== this._locLocale && !this._locSyncPending) {
+      this._locSyncPending = true;
+      cx?.spawn?.(async (c2) => {
+        await c2.sleep?.(0);
+        this._locSyncPending = false;
+        if (this._closed) return;
+        this.syncLocationLocale();
+        c2?.notify?.();
+      });
+    }
+
+    let body = null;
+    if (this.tab === "general") body = this.renderGeneral(c, s, cx);
+    else if (this.tab === "threads") body = this.renderThreads(c, s);
+    else if (this.tab === "storage") body = this.renderStorage(c, s, cx);
+    else if (this.tab === "memory") body = this.renderMemory(c, s);
+    else if (this.tab === "machines") body = this.renderMachines(c);
+    else if (this.tab === "archived") body = this.renderArchived(c);
+    else body = this.renderAgents(c, s);
+
+    const nativeLink = (id, icon, label, section) =>
+      zedRailRow(c, {
+        id,
+        h: 34,
+        px: 14,
+        hoverBg: c.hover,
+        onClick: () => {
+          closeOverlay(props()?.overlay);
+          run("app.settings", section ? { section } : {});
+        },
+        child: h_flex()
+          .gap(9)
+          .items_center()
+          .child(svg(I(icon)).w(15).h(15).text_color(c.muted))
+          .child(div().text_size(UI.fsSub).text_color(c.muted).child(label)),
+      });
+
+    const tabSummaryKeys = {
+      general: "settings.summaryGeneral",
+      threads: "settings.summaryThreads",
+      storage: "settings.summaryStorage",
+      memory: "settings.summaryMemory",
+      machines: "settings.summaryMachines",
+      archived: "settings.summaryArchived",
+      agents: "settings.summaryAgents",
+    };
+    const showSummary = Boolean(s.uxGroupAttention);
+    const activeNav = NAV_ITEMS.find((x) => x.id === this.tab);
+
+    const renderNavRow = (item) => {
+      const on = this.tab === item.id;
+      return zedRailRow(c, {
+        id: `set-nav-${item.id}`,
+        h: UI.rowH,
+        px: 14,
+        railColor: on ? c.selRail : "#00000000",
+        bg: on ? c.selected : "#00000000",
+        hoverBg: on ? c.selected : c.hover,
+        onClick: (_e, c2) => {
+          this.tab = item.id;
+          if (item.id === "machines") {
+            c2.spawn(async (c3) => {
+              await refreshMachinesList();
+              c3.notify();
+            });
+          } else {
+            c2.notify();
+          }
+        },
+        child: h_flex()
+          .w_full()
+          .gap(10)
+          .items_center()
+          .child(svg(I(item.icon)).w(16).h(16).text_color(on ? c.fg : c.muted))
+          .child(div().text_size(UI.fsControl).font_medium().text_color(on ? c.fg : c.muted).truncate().child(t(item.labelKey))),
+      });
+    };
+
+    if (this.browsingLoc) {
+      const locMeta = this.browsingLoc;
+      return zedDialogFrame(c, {
+        id: "keep-settings-card",
+        width: 880,
+        height: 620,
+        onClose: () => {
+          this.browsingLoc = null;
+          this.handle.focus();
+          cx.notify();
+        },
+        focusHandle: this.handle,
+        onKeyDown: (ev, c2) => {
+          if (ev.key === "escape" || ev.key === "Escape") {
+            c2?.stop_propagation?.();
+            this.browsingLoc = null;
+            this.handle.focus();
+            (c2 || cx).notify();
+          }
+        },
+        child: this.browser.render(
+          c,
+          {
+            onCancel: (c2) => {
+              this.browsingLoc = null;
+              this.handle.focus();
+              (c2 || cx).notify();
+            },
+            onSelect: (chosen, c2) => {
+              this.browsingLoc = null;
+              if (chosen) this.setLocationSetting(locMeta.key, locMeta.inputRef, chosen, c2 || cx);
+              this.handle.focus();
+              (c2 || cx).notify();
+            },
+          },
+          cx
+        ),
+      });
+    }
+
+    return zedDialogFrame(c, {
+      id: "keep-settings-card",
+      width: 880,
+      height: 620,
+      onClose: () => closeOverlay(props()?.overlay),
+      focusHandle: this.handle,
+      onKeyDown: (ev) => {
+        if (ev.key === "escape" || ev.key === "Escape") closeOverlay(props()?.overlay);
+      },
+      child: v_flex()
+        .size_full()
+        .bg(c.popover)
+        .overflow_hidden()
+        .child(
+          zedDlgHead(c, {
+            icon: "settings",
+            title: activeNav ? t(activeNav.labelKey) : t("sidebar.settings"),
+            rightEl: shortcut("mod.open:keep-settings") ? div().px(12).child(zedKbd(c, shortcut("mod.open:keep-settings"))) : null,
+            onClose: () => closeOverlay(props()?.overlay),
+            closeId: "set-close-btn",
+          })
+        )
+        .child(
+          h_flex()
+            .flex_1()
+            .min_h(0)
+            .items_stretch()
+            // Left Flush Settings Navigation Rail (borderless Monotone Step Bleed)
+            .child(
+              v_flex()
+                .w(224)
+                .flex_none()
+                .h_full()
+                .min_h(0)
+                .bg(c.chrome)
+                .justify_between()
+                .child(
+                  v_flex()
+                    .flex_1()
+                    .min_h(0)
+                    .overflow_y_scrollbar()
+                    .py(8)
+                    .gap(0)
+                    .child(div().px(14).pt(4).pb(6).text_size(UI.fsMeta).font_semibold().text_color(c.dim).child(t("settings.groupLocal")))
+                    .children(LOCAL_NAV_ITEMS.map(renderNavRow))
+                    .child(
+                      div()
+                        .mt(10)
+                        .pt(8)
+                        .px(14)
+                        .pb(6)
+                        .text_size(UI.fsMeta)
+                        .font_semibold()
+                        .text_color(c.dim)
+                        .child(t("settings.groupMachine"))
+                    )
+                    .children(MACHINE_NAV_ITEMS.map(renderNavRow))
+                )
+                .child(
+                  v_flex()
+                    .flex_none()
+                    .bg(c.chrome)
+                    .py(8)
+                    .gap(0)
+                    .child(div().px(14).py(6).text_size(UI.fsMeta).font_semibold().text_color(c.dim).child(t("settings.herdrApp")))
+                    .child(nativeLink("set-herdr-look", "palette", t("settings.herdrLook"), "look"))
+                    .child(nativeLink("set-herdr-alerts", "bell", t("settings.herdrAlerts"), "alerts"))
+                    .child(
+                      nativeLink(
+                        "set-herdr-all",
+                        "sliders",
+                        shortcut("app.settings") ? t("settings.herdrAllWithKey", { key: shortcut("app.settings") }) : t("settings.herdrAll"),
+                        null
+                      )
+                    )
+                )
+            )
+            // Right Scrollable Flush Settings Pane
+            .child(
+              v_flex()
+                .flex_1()
+                .h_full()
+                .min_h(0)
+                .min_w(0)
+                .bg(c.popover)
+                .overflow_y_scrollbar()
+                .p(0)
+                .when(showSummary, (el) =>
+                  el.child(
+                    h_flex()
+                      .flex_none()
+                      .w_full()
+                      .px(16)
+                      .py(10)
+                      .gap(8)
+                      .items_center()
+                      .bg(c.indigoSoft)
+                      .child(svg(I("sparkles")).w(15).h(15).flex_none().text_color(c.indigo))
+                      .child(div().text_size(UI.fsSub).text_color(c.fg).truncate().child(t(tabSummaryKeys[this.tab] || "settings.summaryGeneral")))
+                  )
+                )
+                .child(body)
+            )
+        ),
+    });
+  }
+}

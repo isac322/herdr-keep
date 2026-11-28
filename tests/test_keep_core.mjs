@@ -1,0 +1,1781 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import vm from "node:vm";
+
+const execFileAsync = promisify(execFile);
+
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const SCHEMA_PATH = fileURLToPath(new URL("../src/keep_schema_version.js", import.meta.url));
+const CLIENT_PATH = fileURLToPath(new URL("../src/keep_client.js", import.meta.url));
+const CORE_PATH = fileURLToPath(new URL("../src/keep_core.js", import.meta.url));
+const I18N_PATH = fileURLToPath(new URL("../src/keep_i18n.js", import.meta.url));
+const rawSchemaSrc = fs.readFileSync(SCHEMA_PATH, "utf8");
+const rawClientSrc = fs.readFileSync(CLIENT_PATH, "utf8");
+const rawSrc = fs.readFileSync(CORE_PATH, "utf8");
+const rawI18nSrc = fs.readFileSync(I18N_PATH, "utf8");
+
+let overlaySeq = 0;
+
+// Mock mutable Herdr host state
+const host = {
+  appHome: "/Users/tester/.config/herdr-app",
+  home: "/Users/tester",
+  settings: { font_size: 14, ui_font_size: 13, zoom: 1 },
+  window: { platform: "macos", titlebar: "none", buttons: false, maximized: false, fullscreen: false, active: true },
+  keys: [],
+  spaces: [],
+  panes: [],
+  terminals: [],
+  agents: [],
+  focused: { space: null, tab: null, pane: null },
+  machines: [{ name: null, status: "connected" }],
+  layout: {
+    id: "root",
+    traffic_lights: [12, 13],
+    children: [
+      { id: "banner", hidden: true },
+      { id: "active-tab", children: [] },
+      { id: "panel", hidden: true, children: [{ id: "panel-body", active: "diff", children: [] }] },
+    ],
+  },
+  execImpl: async () => ({ code: 1, stdout: "", stderr: "" }),
+  readTextFileImpl: async () => null,
+  writeTextFileImpl: async () => {},
+  rpcHandler: async () => ({}),
+  helloOverride: null,
+  wsMockActive: false,
+  _activeWsPush: null,
+  pushWsEvent: (evObj) => host._activeWsPush?.(evObj),
+  shared: new Map(),
+  runs: [],
+  badges: [],
+  titles: [],
+  overlays: [],
+  closedOverlays: [],
+};
+
+const chainProxy = () => {
+  const fn = () => proxy;
+  const proxy = new Proxy(fn, {
+    get: (_t, prop) => (prop === "then" ? undefined : fn),
+    apply: () => proxy,
+  });
+  return proxy;
+};
+
+const themeMock = new Proxy(
+  { dark: true },
+  {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      if (typeof prop === "string") return "#888888";
+      return undefined;
+    },
+  }
+);
+
+function loadI18n() {
+  const exportNames = [];
+  const src =
+    rawI18nSrc
+      .replace(/^export\s+function\s+(\w+)/gm, (_m, name) => {
+        exportNames.push(name);
+        return `function ${name}`;
+      })
+      .replace(/^export\s+const\s+(\w+)/gm, (_m, name) => {
+        exportNames.push(name);
+        return `const ${name}`;
+      }) + `\n;__exports = { ${exportNames.join(", ")} };\n`;
+  const sandbox = { __exports: {}, Map, Set, Object, Array, String, Number, Boolean, RegExp, JSON };
+  vm.runInNewContext(src, sandbox, { filename: I18N_PATH });
+  return sandbox.__exports;
+}
+
+const i18nMod = loadI18n();
+
+const mockModules = {
+  "./keep_i18n.js": i18nMod,
+  "gpui-kit": {
+    div: chainProxy,
+    svg: chainProxy,
+    image: chainProxy,
+  },
+  "gpui-base": {
+    h_flex: chainProxy,
+    v_flex: chainProxy,
+  },
+  "fs/promises": {
+    ...fsp,
+    readFile: async (p, enc) => {
+      if (String(p).endsWith("/ws.json") || String(p).endsWith("\\ws.json")) {
+        if (host.wsMockActive) {
+          return JSON.stringify({
+            host: "127.0.0.1",
+            port: 4444,
+            url: "ws://127.0.0.1:4444/ws",
+            token: "mock-tok",
+          });
+        }
+        const err = new Error("ENOENT: daemon ws.json mocked offline");
+        err.code = "ENOENT";
+        throw err;
+      }
+      return fsp.readFile(p, enc);
+    },
+    exists: async (p) => {
+      if (String(p).endsWith("/ws.json") || String(p).endsWith("\\ws.json")) {
+        return Boolean(host.wsMockActive);
+      }
+      try {
+        await fsp.access(p);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  },
+  websocket: {
+    WebSocket: {
+      connect: async (_url) => {
+        if (!host.wsMockActive) throw new Error("mock daemon offline");
+        const queue = [];
+        const waiters = [];
+        let closed = false;
+        const push = (obj) => {
+          if (closed) return;
+          const line = typeof obj === "string" ? obj : JSON.stringify(obj);
+          if (waiters.length > 0) waiters.shift().resolve(line);
+          else queue.push(line);
+        };
+        host._activeWsPush = push;
+        return {
+          write: async (line) => {
+            if (closed) throw new Error("ws closed");
+            const msg = JSON.parse(String(line));
+            if (msg.type === "hello") {
+              const reply = host.helloOverride
+                ? host.helloOverride(msg)
+                : {
+                    type: "welcome",
+                    id: msg.id,
+                    ok: true,
+                    negotiated_schema: msg.client?.schema_version ?? 1,
+                    server_schema_range: { min: 1, max: 1 },
+                    server_version: "0.1.0",
+                    local_core_id: "local-1",
+                    session: "default",
+                  };
+              queueMicrotask(() => push(reply));
+            } else if (msg.type === "req") {
+              Promise.resolve()
+                .then(() => host.rpcHandler(msg.method, msg.params || {}))
+                .then((result) => push({ type: "res", id: msg.id, ok: true, result: result ?? {} }))
+                .catch((err) =>
+                  push({
+                    type: "res",
+                    id: msg.id,
+                    ok: false,
+                    error: { code: err?.code || "rpc_error", message: err?.message || String(err) },
+                  })
+                );
+            }
+          },
+          read: () => {
+            if (queue.length > 0) return Promise.resolve(queue.shift());
+            if (closed) return Promise.reject(new Error("ws closed"));
+            return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+          },
+          close: async () => {
+            closed = true;
+            if (host._activeWsPush === push) host._activeWsPush = null;
+            while (waiters.length > 0) waiters.shift().reject(new Error("ws closed"));
+          },
+        };
+      },
+    },
+  },
+  herdr: {
+    spaces: () => host.spaces,
+    panes: () => host.panes,
+    agents: () => host.agents,
+    terminals: () => host.terminals,
+    focused: () => host.focused,
+    machines: () => host.machines,
+    layout: () => host.layout,
+    theme: () => themeMock,
+    settings: () => host.settings,
+    window: () => host.window,
+    keys: () => host.keys,
+    knownAgents: () => [],
+    run: (cmd, args) => {
+      host.runs.push({ cmd, args });
+    },
+    openOverlay: (spec) => {
+      const id = `ov-${++overlaySeq}`;
+      host.overlays.push({ id, spec });
+      return id;
+    },
+    closeOverlay: (id) => {
+      host.closedOverlays.push(id);
+    },
+    notify: () => {},
+    exec: (cmd, args, opts) => host.execImpl(cmd, args, opts),
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    readTextFile: (p, opts) => host.readTextFileImpl(p, opts),
+    writeTextFile: (p, c, opts) => host.writeTextFileImpl(p, c, opts),
+    home: () => host.home,
+    appHome: () => host.appHome,
+    shared: (k) => (host.shared.has(k) ? host.shared.get(k) : undefined),
+    setShared: (k, v) => {
+      host.shared.set(k, v);
+      return null;
+    },
+    setWindowTitle: (t) => host.titles.push(t),
+    setBadge: (b) => host.badges.push(b),
+    checking: () => false,
+  },
+};
+
+function loadEsmInVm(filePath, extraImports = {}) {
+  let src = fs.readFileSync(filePath, "utf8")
+    .replace(
+      /^import\s+\*\s+as\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
+      (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
+    )
+    .replace(
+      /^import\s*\{([\s\S]*?)\}\s*from\s*["']([^"']+)["'];?/gm,
+      (_m, specs, mod) => {
+        const mapped = specs
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => s.replace(/\s+as\s+/g, ": "))
+          .join(", ");
+        return `const { ${mapped} } = __import(${JSON.stringify(mod)});`;
+      }
+    )
+    .replace(
+      /^import\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
+      (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
+    );
+
+  const exportNames = [];
+  src = src
+    .replace(/^export\s+async\s+function\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `async function ${name}`;
+    })
+    .replace(/^export\s+function\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `function ${name}`;
+    })
+    .replace(/^export\s+class\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `class ${name}`;
+    })
+    .replace(/^export\s+const\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `const ${name}`;
+    })
+    .replace(/^export\s+let\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `let ${name}`;
+    })
+    .replace(/^export\s*\{([^}]+)\};?/gm, (_m, specs) => {
+      const binds = [];
+      for (const s of specs.split(",").map((x) => x.trim()).filter(Boolean)) {
+        const m = s.match(/^(\w+)\s+as\s+(\w+)$/);
+        if (m) {
+          exportNames.push(m[2]);
+          binds.push(`const ${m[2]} = ${m[1]};`);
+        } else {
+          exportNames.push(s);
+        }
+      }
+      return binds.join(" ");
+    });
+
+  src += `\n;__exports = { ${exportNames.join(", ")}, __sandbox: globalThis };\n`;
+
+  const imports = { ...mockModules, ...extraImports };
+  const sandbox = {
+    __import: (m) => {
+      if (!(m in imports)) throw new Error(`Unexpected module import: ${m} in ${filePath}`);
+      return imports[m];
+    },
+    __exports: {},
+    globalThis: {},
+    Map,
+    Set,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    RegExp,
+    Uint8Array,
+    TextDecoder,
+    console,
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(src, sandbox, { filename: filePath });
+  return sandbox.__exports;
+}
+
+const schemaMod = loadEsmInVm(path.join(REPO_ROOT, "src", "keep_schema_version.js"));
+mockModules["./keep_schema_version.js"] = schemaMod;
+const clientMod = loadEsmInVm(path.join(REPO_ROOT, "src", "keep_client.js"), { "./keep_schema_version.js": schemaMod });
+mockModules["./keep_client.js"] = clientMod;
+
+function loadCore() {
+  return loadEsmInVm(CORE_PATH);
+}
+
+const core = loadCore();
+assert.equal(typeof core.classifyThread, "function", "classifyThread exported");
+assert.equal(typeof core.reconcileLiveStateSync, "function", "reconcileLiveStateSync exported");
+assert.equal(typeof core.startDaemonSync, "function", "startDaemonSync exported");
+assert.equal(typeof core.stopDaemonSync, "function", "stopDaemonSync exported");
+assert.equal(typeof core.statMachinePath, "function", "statMachinePath exported");
+assert.equal(typeof core.fetchGitDiff, "function", "fetchGitDiff exported");
+assert.equal(typeof core.probeMachineAgents, "function", "probeMachineAgents exported");
+assert.equal(typeof core.listMachinePrs, "function", "listMachinePrs exported");
+assert.equal(core.CLIENT_SCHEMA_VERSION, 1, "CLIENT_SCHEMA_VERSION === 1");
+
+// ---------------------------------------------------------------------------
+// Part A: classifyThread asymmetric hysteresis & badge checks
+// ---------------------------------------------------------------------------
+const baseSettings = {
+  workingHysteresisMs: 2000,
+  sidebarWorkingShelfEnabled: true,
+};
+const baseSt = { gitCache: {}, prCache: {}, threads: {} };
+const mkSpace = (id = "sp1") => ({ id, name: "repo", folder: "/tmp/repo", machine: null, tabs: [] });
+const mkTab = (overrides = {}) => ({
+  id: "tb1",
+  index: 1,
+  name: "Thread 1",
+  named: true,
+  active: true,
+  settled: false,
+  ...overrides,
+});
+const mkPane = (terminal = "t1", status = "idle", turn = 1) => ({
+  pane: "p1",
+  tab: "tb1",
+  terminal,
+  status,
+  cwd: "/tmp/repo",
+});
+const mkTermMap = (address, status, turn = 1) => new Map([[address, { address, status, turn }]]);
+const mkAgentMap = (address, status) => new Map([[address, { address, status }]]);
+
+const t0 = 1_700_000_000_000;
+
+// 1. active -> working (0ms, exact "Working" badge with no duration seconds)
+{
+  const res = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    { id: "tb1", lastStatus: "idle", settled: false },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "working")],
+    mkTermMap("t1", "working"),
+    t0,
+    mkAgentMap("t1", "working")
+  );
+  assert.equal(res.isWorkingNow, true);
+  assert.equal(res.shelf, "working");
+  assert.equal(res.badge?.id, "working");
+  assert.equal(res.badge?.label, "Working");
+}
+
+// 2. settled -> working (frame-0 instant auto-unsettle)
+{
+  const res = core.classifyThread(
+    mkTab({ settled: true, working_since: t0 }),
+    mkSpace(),
+    { id: "tb1", lastStatus: "idle", settled: true, settledAt: t0 - 5000, settledWhileWorking: false },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "working")],
+    mkTermMap("t1", "working"),
+    t0,
+    mkAgentMap("t1", "working")
+  );
+  assert.equal(res.settled, false);
+  assert.equal(res.isWorkingNow, true);
+  assert.equal(res.shelf, "working");
+}
+
+// 3. snoozed -> working (frame-0 instant auto-wake)
+{
+  const res = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    { id: "tb1", lastStatus: "idle", snoozedUntil: t0 + 60_000, snoozedAt: t0 - 5000, wokeFromSnooze: false },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "working")],
+    mkTermMap("t1", "working"),
+    t0,
+    mkAgentMap("t1", "working")
+  );
+  assert.equal(res.snoozedActive, false);
+  assert.equal(res.wokeFromSnooze, true);
+  assert.equal(res.shelf, "working");
+}
+
+// 4. working -> idle within hysteresis (< 2000ms) stays in working shelf
+{
+  const res = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    { id: "tb1", lastStatus: "idle", workingLeftAt: t0 - 1000 },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "idle")],
+    mkTermMap("t1", "idle"),
+    t0,
+    mkAgentMap("t1", "idle")
+  );
+  assert.equal(res.isWorkingNow, false);
+  assert.equal(res.withinHysteresis, true);
+  assert.equal(res.shelf, "working");
+}
+
+// 5. working -> idle after hysteresis expiry (>= 2000ms) moves back to active
+{
+  const res = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    { id: "tb1", lastStatus: "idle", workingLeftAt: t0 - 2000 },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "idle")],
+    mkTermMap("t1", "idle"),
+    t0,
+    mkAgentMap("t1", "idle")
+  );
+  assert.equal(res.withinHysteresis, false);
+  assert.equal(res.shelf, "active");
+}
+
+// 6. working -> blocked ("pending_approval") exits hysteresis immediately (blocked priority)
+{
+  const res = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    { id: "tb1", lastStatus: "working", workingLeftAt: null },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "blocked")],
+    mkTermMap("t1", "blocked"),
+    t0,
+    mkAgentMap("t1", "blocked")
+  );
+  assert.equal(res.withinHysteresis, false);
+  assert.equal(res.isBlocked, true);
+  assert.equal(res.shelf, "active");
+  assert.equal(res.badge?.id, "pending_approval");
+}
+
+// 7a. settledWhileWorking same-turn stays settled
+{
+  const res = core.classifyThread(
+    mkTab({ settled: true, working_since: t0 - 5000 }),
+    mkSpace(),
+    { id: "tb1", lastStatus: "working", settled: true, settledAt: t0 - 1000, settledWhileWorking: true },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "working")],
+    mkTermMap("t1", "working"),
+    t0,
+    mkAgentMap("t1", "working")
+  );
+  assert.equal(res.settled, true);
+  assert.equal(res.shelf, "settled");
+}
+
+// 7b. settledWhileWorking new turn (working_since > settledAt) auto-unsettles immediately
+{
+  const res = core.classifyThread(
+    mkTab({ settled: true, working_since: t0 }),
+    mkSpace(),
+    { id: "tb1", lastStatus: "working", settled: true, settledAt: t0 - 1000, settledWhileWorking: true },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "working")],
+    mkTermMap("t1", "working"),
+    t0,
+    mkAgentMap("t1", "working")
+  );
+  assert.equal(res.settled, false);
+  assert.equal(res.shelf, "working");
+}
+
+console.log("PASS Part A: 8/8 classifyThread assertions");
+
+// ---------------------------------------------------------------------------
+// Part B: reconcileLiveStateSync() exact deadline & zero-wakeup idle checks
+// ---------------------------------------------------------------------------
+function resetHost({
+  tab = mkTab({ active: true }),
+  agentStatus = "idle",
+  metaOverride = null,
+  settingsOverride = null,
+  toast = null,
+  hasTerminal = true,
+} = {}) {
+  host.shared.clear();
+  host.runs.length = 0;
+  host.spaces = [{ id: "sp1", name: "repo", folder: "/tmp/repo", machine: null, tabs: [tab] }];
+  host.panes = [
+    {
+      pane: "p1",
+      tab: tab.id,
+      terminal: hasTerminal ? "t1" : null,
+      status: agentStatus,
+      cwd: "/tmp/repo",
+    },
+  ];
+  host.terminals = hasTerminal ? [{ address: "t1", status: agentStatus, turn: 1 }] : [];
+  host.agents = hasTerminal ? [{ address: "t1", status: agentStatus }] : [];
+  host.focused = { space: "sp1", tab: tab.id, pane: "p1" };
+
+  if (settingsOverride) core.updateSettings(settingsOverride);
+  else {
+    core.updateSettings({
+      workingHysteresisMs: 2000,
+      unloadGraceSeconds: 10,
+      unloadSettledWhenIdle: false,
+      unloadSnoozedWhenIdle: false,
+      sidebarAutoSettleAfterDays: null,
+    });
+  }
+
+  core.mutateState((d) => {
+    d.threads = {};
+    if (metaOverride) {
+      d.threads[tab.id] = {
+        id: tab.id,
+        spaceId: "sp1",
+        title: "Thread 1",
+        createdAt: Date.now() - 10_000,
+        updatedAt: Date.now() - 10_000,
+        lastActivityAt: Date.now() - 10_000,
+        lastStatus: "idle",
+        workingSince: null,
+        workingLeftAt: null,
+        settled: false,
+        settledAt: null,
+        settledReason: null,
+        settledWhileWorking: false,
+        snoozedUntil: null,
+        snoozedAt: null,
+        wokeFromSnooze: false,
+        pinnedAt: null,
+        archivedAt: null,
+        seenTurn: 1,
+        lastTurn: 1,
+        unread: false,
+        unloaded: false,
+        snapshot: null,
+        ...metaOverride,
+      };
+    }
+    d.ui.toast = toast;
+  });
+}
+
+// B1: Completely idle -> nextDeadlineAt === null (0 timers needed when idle)
+{
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: { lastStatus: "idle" },
+  });
+  const res = core.reconcileLiveStateSync();
+  assert.equal(res.nextDeadlineAt, null, "idle state schedules no future timer");
+  assert.equal(res.workingCount, 0);
+}
+
+// B2: working -> idle schedules exact hysteresis deadline (~now + 2000), then expires cleanly to null
+{
+  const before = Date.now();
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: { lastStatus: "working", workingSince: before - 5000 },
+  });
+  const res1 = core.reconcileLiveStateSync();
+  const after = Date.now();
+  assert.deepEqual([...res1.finishedWorkingTabs], ["tb1"]);
+  assert.ok(
+    res1.nextDeadlineAt != null && res1.nextDeadlineAt >= before + 2000 && res1.nextDeadlineAt <= after + 2000,
+    `expected hysteresis deadline in [${before + 2000}, ${after + 2000}], got ${res1.nextDeadlineAt}`
+  );
+
+  // Simulate hysteresis already expired
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: { lastStatus: "idle", workingLeftAt: Date.now() - 2500 },
+  });
+  const res2 = core.reconcileLiveStateSync();
+  assert.equal(res2.nextDeadlineAt, null, "expired hysteresis leaves no future deadline");
+  assert.equal(core.getState().threads.tb1.workingLeftAt, null, "workingLeftAt cleared on expiry");
+}
+
+// B3: snoozed tab schedules exact snoozedUntil deadline, wakes cleanly when due
+{
+  const wakeAt = Date.now() + 45_000;
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: { snoozedUntil: wakeAt, snoozedAt: Date.now() - 5000, wokeFromSnooze: false },
+  });
+  const res1 = core.reconcileLiveStateSync();
+  assert.equal(res1.nextDeadlineAt, wakeAt);
+
+  // Now past wakeAt
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: { snoozedUntil: Date.now() - 500, snoozedAt: Date.now() - 10_000, wokeFromSnooze: false },
+  });
+  const res2 = core.reconcileLiveStateSync();
+  assert.equal(res2.nextDeadlineAt, null);
+  assert.equal(core.getState().threads.tb1.wokeFromSnooze, true);
+  assert.ok(host.runs.some((r) => r.cmd === "tab.unsettle" && r.args?.id === "tb1"));
+}
+
+// B4: Strategy A unload grace schedules settledAt + graceMs, then flags toUnloadDue once elapsed
+{
+  const settledAt = Date.now() - 3000;
+  resetHost({
+    tab: mkTab({ settled: true, settled_at: settledAt }),
+    agentStatus: "idle",
+    metaOverride: { settled: true, settledAt },
+    settingsOverride: {
+      workingHysteresisMs: 2000,
+      unloadGraceSeconds: 10,
+      unloadSettledWhenIdle: true,
+      unloadSnoozedWhenIdle: false,
+    },
+  });
+  const res1 = core.reconcileLiveStateSync();
+  assert.equal(res1.nextDeadlineAt, settledAt + 10_000);
+  assert.deepEqual([...res1.toUnloadDue], []);
+
+  const pastSettledAt = Date.now() - 11_000;
+  resetHost({
+    tab: mkTab({ settled: true, settled_at: pastSettledAt }),
+    agentStatus: "idle",
+    metaOverride: { settled: true, settledAt: pastSettledAt },
+    settingsOverride: {
+      workingHysteresisMs: 2000,
+      unloadGraceSeconds: 10,
+      unloadSettledWhenIdle: true,
+      unloadSnoozedWhenIdle: false,
+    },
+  });
+  const res2 = core.reconcileLiveStateSync();
+  assert.deepEqual([...res2.toUnloadDue], ["tb1"]);
+  assert.equal(res2.nextDeadlineAt, null);
+}
+
+// B5: Active toast schedules createdAt + 5000 and picks earliest when combined with snooze
+{
+  const now = Date.now();
+  const toastAt = now - 1200;
+  const snoozeAt = now + 30_000;
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: { snoozedUntil: snoozeAt, snoozedAt: now - 2000 },
+    toast: { id: "toast-1", label: "Done", createdAt: toastAt },
+  });
+  const res1 = core.reconcileLiveStateSync();
+  assert.equal(res1.nextDeadlineAt, toastAt + 5000, "picks earliest of toast(+5s) and snooze(+30s)");
+
+  // Expired toast clears and falls back to snooze deadline
+  resetHost({
+    agentStatus: "idle",
+    metaOverride: { snoozedUntil: snoozeAt, snoozedAt: now - 2000 },
+    toast: { id: "toast-1", label: "Done", createdAt: now - 5500 },
+  });
+  const res2 = core.reconcileLiveStateSync();
+  assert.equal(core.getState().ui.toast, null, "expired toast cleared");
+  assert.equal(res2.nextDeadlineAt, snoozeAt);
+}
+
+console.log("PASS Part B: 5/5 reconcileLiveStateSync deadline & zero-idle assertions");
+
+// ---------------------------------------------------------------------------
+// Part C: cross-machine portability helpers
+// ---------------------------------------------------------------------------
+{
+  host.appHome = "/Users/tester/.config/herdr-app";
+  assert.equal(core.getClaudePluginDir(), "/Users/tester/.config/herdr-app/agent-hooks/claude-plugin");
+  host.appHome = "/home/alice/custom-herdr/";
+  assert.equal(core.getClaudePluginDir(), "/home/alice/custom-herdr/agent-hooks/claude-plugin");
+  host.appHome = "/Users/tester/.config/herdr-app";
+}
+
+console.log("PASS Part C: 2/2 cross-machine portability assertions");
+
+// ---------------------------------------------------------------------------
+// Part D: persistent projects, anchored popups, cross-platform shortcuts,
+//         official logos, and fast directory listing benchmark
+// ---------------------------------------------------------------------------
+{
+  // D1: Persistent projects survive closing last terminal/space
+  host.shared.clear();
+  host.runs.length = 0;
+  host.spaces = [];
+  host.panes = [];
+  host.terminals = [];
+  host.agents = [];
+  const p = core.registerProject({ name: "my-repo", folder: "/tmp/my-repo/", machine: null });
+  assert.equal(p.folder, "/tmp/my-repo");
+  const list1 = core.getAllProjects();
+  assert.equal(list1.length, 1);
+  assert.equal(list1[0].name, "my-repo");
+  assert.equal(list1[0].persisted, true);
+  assert.deepEqual([...list1[0].spaceIds], []);
+
+  // Open space -> auto-registered; close space -> still persists in projects!
+  host.spaces = [{ id: "sp-auto", name: "auto-proj", folder: "/tmp/auto-proj", machine: "devbox", tabs: [] }];
+  core.reconcileLiveStateSync();
+  host.spaces = [];
+  const list2 = core.getAllProjects();
+  assert.equal(list2.length, 2);
+  assert.ok(list2.some((x) => x.name === "auto-proj" && x.machine === "devbox"));
+
+  // Explicitly remove persisted project -> gone
+  core.removeProject(p.key);
+  const list3 = core.getAllProjects();
+  assert.equal(list3.length, 1);
+  assert.ok(!list3.some((x) => x.name === "my-repo"));
+
+  // D2: Button-anchored popup placement across resolutions (1280, 1920, 3840)
+  assert.equal(core.popupAnchor(null, 256, "right"), undefined);
+  assert.deepEqual({ ...core.popupAnchor({ x: 1246, y: 7, width: 24, height: 24 }, 256, "right") }, { x: 1014, y: 35 });
+  assert.deepEqual({ ...core.popupAnchor({ x: 1886, y: 7, width: 24, height: 24 }, 256, "right") }, { x: 1654, y: 35 });
+  assert.deepEqual({ ...core.popupAnchor({ x: 3806, y: 7, width: 24, height: 24 }, 256, "right") }, { x: 3574, y: 35 });
+  assert.deepEqual({ ...core.popupAnchor({ x: 180, y: 40, width: 22, height: 22 }, 260, "left") }, { x: 180, y: 66 });
+
+  // D3: Cross-platform shortcuts (prefer layout:keep over global)
+  host.keys = [
+    { section: "global", keys: "cmd-t", action: "tab.new" },
+    { section: "layout:keep", keys: "cmd-shift-n", action: "mod.open:keep-new-thread" },
+    { section: "layout:keep", keys: "cmd-b", action: "keep-header.toggle_sidebar" },
+  ];
+  host.window = { platform: "macos", titlebar: "none", buttons: false, maximized: false, fullscreen: false, active: true };
+  assert.equal(core.formatShortcut("mod.open:keep-new-thread"), "⇧⌘N");
+  assert.equal(core.titlebarLeftPadding(), 76);
+  host.window = { platform: "macos", titlebar: "none", buttons: false, maximized: false, fullscreen: true, active: true };
+  assert.equal(core.titlebarLeftPadding(), 8);
+
+  host.keys = [
+    { section: "layout:keep", keys: "alt-shift-n", action: "mod.open:keep-new-thread" },
+    { section: "layout:keep", keys: "alt-shift-b", action: "keep-header.toggle_sidebar" },
+  ];
+  host.window = { platform: "linux", titlebar: "none", buttons: true, maximized: false, fullscreen: false, active: true };
+  assert.equal(core.formatShortcut("mod.open:keep-new-thread"), "Alt+Shift+N");
+  assert.equal(core.formatShortcut("keep-header.toggle_sidebar"), "Alt+Shift+B");
+  assert.equal(core.titlebarLeftPadding(), 8);
+  assert.equal(core.primaryEnterHint(), "Ctrl+↵");
+
+  // D4: Official agent logo definitions & non-terminal UI scale constants
+  assert.equal(core.AGENT_DEFS.claude.tint, true);
+  assert.equal(core.AGENT_DEFS.claude.icon, "mods/keep-sidebar/icons/harness-claude.svg");
+  assert.equal(core.AGENT_DEFS.claude.color, "#d97757");
+  assert.equal(core.AGENT_DEFS.codex.tint, true);
+  assert.equal(core.AGENT_DEFS.codex.icon, "mods/keep-sidebar/icons/harness-codex.svg");
+  assert.equal(core.AGENT_DEFS.agy.tint, false);
+  assert.equal(core.AGENT_DEFS.agy.icon, "mods/keep-sidebar/icons/harness-antigravity.png");
+  assert.equal(core.AGENT_DEFS.omp.tint, false);
+  assert.equal(core.AGENT_DEFS.omp.icon, "mods/keep-sidebar/icons/harness-omp.png");
+  assert.equal(core.AGENT_DEFS.omo.icon, "mods/keep-sidebar/icons/omo-native.svg");
+  assert.equal(core.AGENT_DEFS.omo.tint, true);
+  assert.equal(core.AGENT_DEFS.omo.tile, undefined);
+  assert.equal(core.UI.fsBody, 14);
+  assert.equal(core.UI.barH, 46);
+  assert.equal(core.UI.popupPad, 18);
+  assert.equal(core.detectAgentKind("oh-my-openagent"), "omo");
+  assert.equal(core.detectAgentKind("omo"), "omo");
+  assert.equal(core.detectAgentKind("oh-my-pi"), "omp");
+
+  // D5: Fast directory listing over daemon WebSocket RPC on 2,500 files + 10 subdirs
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-fast-list-"));
+  try {
+    for (let i = 0; i < 2500; i++) {
+      fs.closeSync(fs.openSync(path.join(tmpRoot, `file-${i}.txt`), "w"));
+    }
+    for (let i = 0; i < 10; i++) {
+      fs.mkdirSync(path.join(tmpRoot, `sub-${i}`));
+    }
+    fs.mkdirSync(path.join(tmpRoot, "sub-0", ".git"));
+
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.dirs") {
+        const reqPath = params.path;
+        if (!fs.existsSync(reqPath)) {
+          return { cwd: reqPath, isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: "Directory not found" };
+        }
+        const entries = fs.readdirSync(reqPath, { withFileTypes: true })
+          .filter((e) => e.isDirectory())
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((e) => ({ name: e.name, isGit: fs.existsSync(path.join(reqPath, e.name, ".git")) }));
+        return { cwd: fs.realpathSync(reqPath), isGit: fs.existsSync(path.join(reqPath, ".git")), dirs: entries, total: entries.length, hasMore: false, truncated: false, partial: false, error: null };
+      }
+      return {};
+    };
+
+    const tStart = Date.now();
+    const listed = await core.listMachineDirectories(tmpRoot, null, false);
+    const elapsed = Date.now() - tStart;
+    assert.equal(listed.error, null);
+    assert.equal(listed.cwd, fs.realpathSync(tmpRoot));
+    assert.equal(listed.dirs.length, 10);
+    assert.equal(listed.dirs.find((d) => d.name === "sub-0")?.isGit, true);
+    assert.ok(elapsed < 500, `Expected < 500ms for 2500-file folder via RPC, took ${elapsed}ms`);
+
+    // Missing subdir must still update cwd to the attempted path on error!
+    const badSub = path.join(tmpRoot, "does-not-exist");
+    const badRes = await core.listMachineDirectories(badSub, null, false);
+    assert.ok(badRes.error);
+    assert.equal(badRes.cwd, badSub);
+
+    console.log(`PASS Part D: 6/6 UX, portability & fast-dir RPC assertions (2500 files listed in ${elapsed}ms)`);
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Part E: Zero-Python runtime, daemon FS benchmark (15,000+ entries),
+//         3-tier dir/file browsing, popup toggle state machine, & perf
+// ---------------------------------------------------------------------------
+{
+  // E1: Zero-Python runtime audit across src/*.js, mods/*/main.js, bin/*.sh, agent-hooks/**/*.tmpl
+  const runtimeFiles = [
+    ...fs.readdirSync(path.join(REPO_ROOT, "src")).filter((f) => f.endsWith(".js")).map((f) => path.join(REPO_ROOT, "src", f)),
+    ...fs.readdirSync(path.join(REPO_ROOT, "mods")).map((m) => path.join(REPO_ROOT, "mods", m, "main.js")).filter((p) => fs.existsSync(p)),
+    ...fs.readdirSync(path.join(REPO_ROOT, "bin")).filter((f) => f.endsWith(".sh")).map((f) => path.join(REPO_ROOT, "bin", f)),
+    path.join(REPO_ROOT, "agent-hooks", "claude-plugin", "hooks", "hooks.json.tmpl"),
+  ];
+  for (const rf of runtimeFiles) {
+    const content = fs.readFileSync(rf, "utf8");
+    assert.equal(/\bpython3?\b/.test(content), false, `Runtime file must not reference python/python3: ${rf}`);
+  }
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, "bin", "herdr-hook-json.py")), false, "herdr-hook-json.py must be deleted");
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, "mods", "keep-home")), false, "mods/keep-home must not exist");
+
+  // E2-E4: Legacy native helper deleted, daemon WS RPC pagination/target routing, & schema mismatch detection
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, "native")), false, "legacy native/ directory must be deleted");
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, "server", "src", "main.rs")), true, "herdr-keepd Rust daemon must exist");
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, "protocol", "schema_version.json")), true, "protocol/schema_version.json must exist");
+
+  try {
+    // Offline fallback returns daemon.offline cleanly
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    const offlineDirs = await core.listMachineDirectories("/tmp", null, false);
+    assert.ok(Boolean(offlineDirs.error), "Offline listMachineDirectories surfaces daemon error");
+
+    // Connected local & remote ("devbox") RPC forwarding + pagination
+    host.wsMockActive = true;
+    const rpcLog = [];
+    host.rpcHandler = async (method, params) => {
+      rpcLog.push({ method, params });
+      if (method === "fs.dirs") {
+        if (String(params.path).endsWith("/nope")) {
+          return { cwd: params.path, isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: "Not found" };
+        }
+        const all = Array.from({ length: 150 }, (_, i) => ({ name: `sub-${String(i).padStart(3, "0")}`, isGit: i < 2 }));
+        const q = String(params.query || "").toLowerCase();
+        const filtered = q ? all.filter((d) => d.name.toLowerCase().includes(q)) : all;
+        const off = params.offset || 0;
+        const lim = params.limit || 50;
+        const slice = filtered.slice(off, off + lim);
+        return { cwd: params.path, isGit: false, dirs: slice, total: filtered.length, hasMore: off + slice.length < filtered.length, truncated: false, partial: false, error: null };
+      }
+      if (method === "fs.files") {
+        const q = String(params.query || "");
+        const entries = Array.from({ length: 10 }, (_, i) => `sub-00${i}/`).filter((e) => !q || e.includes(q));
+        return { cwd: params.path, entries, total: entries.length, hasMore: false, partial: false, error: null };
+      }
+      return {};
+    };
+
+    const t1Dirs = await core.listMachineDirectories("/srv/bench", null, false, { offset: 0, limit: 40, query: "" });
+    assert.equal(t1Dirs.error, null);
+    assert.equal(t1Dirs.total, 150);
+    assert.equal(t1Dirs.hasMore, true);
+    assert.equal(t1Dirs.dirs.length, 40);
+
+    const keepDirs = await core.listMachineDirectories("/srv/bench", "devbox", false, { offset: 0, limit: 50, query: "" });
+    assert.equal(keepDirs.error, null);
+    assert.equal(keepDirs.dirs.find((d) => d.name === "sub-000")?.isGit, true);
+    assert.equal(rpcLog.at(-1)?.params?.machine, "devbox", "Remote machine routes via target.machine='devbox'");
+
+    const keepFiles = await core.listMachineFiles("/srv/bench", "devbox", { offset: 0, limit: 10, query: "sub-00" });
+    assert.equal(keepFiles.error, null);
+    assert.equal(keepFiles.entries.length, 10);
+    assert.ok(keepFiles.entries.includes("sub-000/"));
+
+    const keepMiss = await core.listMachineDirectories("/srv/bench/nope", "devbox", false);
+    assert.ok(keepMiss.error);
+
+    // Schema incompatibility sets keep.daemonStatus.status === 'incompatible'
+    core.stopDaemonSync({ disconnect: true });
+    host.helloOverride = (msg) => ({
+      type: "hello_error",
+      id: msg.id,
+      code: "server_too_old",
+      message: "Upgrade daemon",
+      server_schema_range: { min: 0, max: 0 },
+      server_version: "0.0.1",
+    });
+    const incompDirs = await core.listMachineDirectories("/tmp", null, false);
+    assert.ok(Boolean(incompDirs.error));
+    assert.equal(core.getDaemonStatus().status, "incompatible");
+    assert.equal(core.getDaemonStatus().errorCode, "server_too_old");
+
+    console.log("PASS Part E2-E4: daemon WS RPC dir/file browsing, remote target routing, & schema mismatch status");
+  } finally {
+    host.helloOverride = null;
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+  }
+
+  // E5: Popup toggle state machine 6 scenarios
+  {
+    host.shared.clear();
+    host.overlays.length = 0;
+    host.closedOverlays.length = 0;
+
+    // 1. Open popup via press + toggle
+    const p1 = core.capturePopupTriggerPress("hdr-more", { bounds: { x: 800, y: 10, width: 24, height: 24 } });
+    assert.equal(p1.suppressOpen, false);
+    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-more", pressState: p1, mod: "keep-context-menu", width: 280 }), true);
+    assert.equal(host.overlays.length, 1);
+    assert.equal(host.overlays[0].spec.frame, "none", "toggleAnchoredPopup opens frame:'none' popup for transparent shadow gutter");
+    assert.equal(host.overlays[0].spec.width, 280 + core.UI.popupPad * 2, "toggleAnchoredPopup pads overlay width for popup shadow gutter");
+    const ov1 = host.overlays[0].id;
+    assert.equal(host.shared.get("keep.activePopup")?.open, true);
+
+    // 2. Click while open (on_mouse_down before View.close) -> closes & suppresses reopen
+    const p2 = core.capturePopupTriggerPress("hdr-more", { bounds: { x: 800, y: 10, width: 24, height: 24 } });
+    assert.equal(p2.suppressOpen, true);
+    assert.ok(host.closedOverlays.includes(ov1));
+    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-more", pressState: p2, mod: "keep-context-menu", width: 280 }), false);
+    assert.equal(host.overlays.length, 1);
+
+    // 3. Reopen, then simulate backdrop dismiss (<280ms) before button press/click -> suppressed!
+    const p3 = core.capturePopupTriggerPress("hdr-more", { bounds: { x: 800, y: 10, width: 24, height: 24 } });
+    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-more", pressState: p3, mod: "keep-context-menu", width: 280 }), true);
+    const ov2 = host.overlays[1].id;
+    core.markPopupClosed("hdr-more", ov2, "dismiss");
+    const p3DismissClick = core.capturePopupTriggerPress("hdr-more", { bounds: { x: 800, y: 10, width: 24, height: 24 } });
+    assert.equal(p3DismissClick.suppressOpen, true);
+    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-more", pressState: p3DismissClick, mod: "keep-context-menu", width: 280 }), false);
+    assert.equal(host.overlays.length, 2);
+
+    // 4. Open, menu item invokes closePopupAction (reason: "action"), immediate click reopens!
+    const p4 = core.capturePopupTriggerPress("hdr-more", { bounds: { x: 800, y: 10, width: 24, height: 24 } });
+    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-more", pressState: p4, mod: "keep-context-menu", width: 280 }), true);
+    const ov3 = host.overlays[2].id;
+    core.closePopupAction({ triggerId: "hdr-more", overlay: ov3 });
+    core.markPopupClosed("hdr-more", ov3, "dismiss"); // View.close after action must NOT overwrite "action"
+    const p4Reopen = core.capturePopupTriggerPress("hdr-more", { bounds: { x: 800, y: 10, width: 24, height: 24 } });
+    assert.equal(p4Reopen.suppressOpen, false);
+    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-more", pressState: p4Reopen, mod: "keep-context-menu", width: 280 }), true);
+
+    // 5. Escape calls closePopupAction -> immediate reopen works!
+    const ov4 = host.overlays[3].id;
+    core.closePopupAction({ triggerId: "hdr-more", overlay: ov4 });
+    const p5 = core.capturePopupTriggerPress("hdr-more", { bounds: { x: 800, y: 10, width: 24, height: 24 } });
+    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-more", pressState: p5, mod: "keep-context-menu", width: 280 }), true);
+
+    // 6. Switching to a different trigger closes previous popup and opens the new one
+    const ov5 = host.overlays[4].id;
+    const p6 = core.capturePopupTriggerPress("hdr-snooze", { bounds: { x: 740, y: 10, width: 24, height: 24 } });
+    assert.equal(p6.suppressOpen, false);
+    assert.ok(host.closedOverlays.includes(ov5));
+    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-snooze", pressState: p6, mod: "keep-snooze", width: 324 }), true);
+    assert.equal(host.overlays.at(-1).spec.frame, "none");
+    assert.equal(host.overlays.at(-1).spec.width, 324 + core.UI.popupPad * 2);
+    assert.equal(host.shared.get("keep.activePopup")?.triggerId, "hdr-snooze");
+    assert.equal(host.shared.get("keep.activePopup")?.open, true);
+  }
+
+  // E6: C() memoization, buildShortcutMap(), shallow mutateState immutability, & refreshGitInfo batch
+  {
+    const c1 = core.C();
+    const c2 = core.C();
+    assert.equal(c1, c2, "C() must return memoized palette object reference");
+    themeMock.background = "#111111";
+    const c3 = core.C();
+    assert.notEqual(c3, c1, "C() must invalidate when theme colors change");
+    themeMock.background = "#888888";
+
+    host.keys = [
+      { section: "global", action: "tab.new", keys: "cmd-t" },
+      { section: "layout:keep", action: "tab.new", keys: "cmd-shift-n" },
+    ];
+    host.window = { platform: "macos", titlebar: "none", buttons: false, maximized: false, fullscreen: false, active: true };
+    const shortcut = core.buildShortcutMap();
+    assert.equal(typeof shortcut, "function");
+    assert.equal(shortcut("tab.new"), "⇧⌘N", "buildShortcutMap prefers layout:keep over global");
+
+    core.mutateState((d) => {
+      d.threads = {
+        a: { id: "a", title: "Alpha" },
+        b: { id: "b", title: "Beta" },
+      };
+    });
+    const stBefore = core.getState();
+    const bBefore = stBefore.threads.b;
+    const stAfter = core.mutateState((d) => {
+      d.threads.a.title = "Alpha-2";
+    });
+    assert.equal(stBefore.threads.a.title, "Alpha", "mutateState must not mutate prior snapshot");
+    assert.equal(stAfter.threads.b.id, bBefore.id);
+    assert.equal(stAfter.threads.b.title, bBefore.title);
+
+    let gitCalls = [];
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      gitCalls.push({ method, params });
+      if (method === "git.refresh") return { gitCount: 1, prCount: 0 };
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          snapshot: {
+            git_cache: {
+              "local::/tmp/repo": {
+                cwd: "/tmp/repo",
+                isGit: true,
+                root: "/tmp/repo",
+                commonDir: "/tmp/repo/.git",
+                branch: "feat/perf",
+                dirty: true,
+                aheadCount: 2,
+                behindCount: 0,
+                checkedAt: Date.now(),
+              },
+            },
+          },
+        };
+      }
+      return {};
+    };
+    try {
+      const gi = await core.refreshGitInfo("/tmp/repo", null, { force: true, deferCommit: true });
+      assert.equal(gitCalls.filter((c) => c.method === "git.refresh").length, 1, "refreshGitInfo should invoke git.refresh RPC");
+      assert.equal(gi.branch, "feat/perf");
+      assert.equal(gi.dirty, true);
+      assert.equal(gi.aheadCount, 2);
+      assert.equal(core.getState().gitCache["local::/tmp/repo"], undefined, "deferCommit skips immediate mutateState");
+      core.batchMutateCache({ gitUpdates: { "local::/tmp/repo": gi } });
+      assert.equal(core.getState().gitCache["local::/tmp/repo"].branch, "feat/perf");
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = false;
+      host.rpcHandler = async () => ({});
+    }
+
+    // Verify all 5 official harness icon assets exist on disk and OmO SVG uses valid currentColor artwork
+    for (const rel of ["harness-antigravity.png", "harness-omp.png", "harness-claude.svg", "harness-codex.svg", "omo-native.svg"]) {
+      const fp = path.join(REPO_ROOT, "src/icons", rel);
+      assert.ok(fs.existsSync(fp), `Expected icon asset src/icons/${rel}`);
+      assert.ok(fs.statSync(fp).size > 200, `src/icons/${rel} must be non-empty`);
+    }
+    const omoSvg = fs.readFileSync(path.join(REPO_ROOT, "src/icons/omo-native.svg"), "utf8");
+    assert.ok(omoSvg.includes('viewBox="0 0 24 24"'), "src/icons/omo-native.svg must use normalized 24x24 viewBox");
+    assert.ok(omoSvg.includes('fill-rule="evenodd"'), "src/icons/omo-native.svg must include fill-rule='evenodd'");
+    assert.ok(omoSvg.includes('fill="currentColor"'), "src/icons/omo-native.svg must use currentColor for svg() tinting");
+    assert.ok(omoSvg.length > 1500, "src/icons/omo-native.svg must contain detailed oh-my-openagent artwork");
+    assert.ok(!omoSvg.includes("<circle"), "src/icons/omo-native.svg must not be a generic monochrome smiley fallback");
+  }
+
+  console.log("PASS Part E: runtime zero-python, 15k benchmark, 3-tier dir/file, popup 6/6, memoization & git batch");
+}
+
+// ---------------------------------------------------------------------------
+// Part F: Real Herdr Keep Parity — Scratch (No project), Monograms, & 3L/2L Auto
+// ---------------------------------------------------------------------------
+{
+  host.shared.clear();
+  assert.equal(core.isScratchFolder("/Users/tester/.herdr/scratch/2026-11-25-foo-abc123"), true);
+  assert.equal(core.isScratchFolder("/Users/tester/.keep/scratch/quick-1"), true);
+  assert.equal(core.isScratchFolder("/tmp/alpha"), false);
+
+  const scratchSpace = { id: "sp-scr", name: "No project", folder: "/Users/tester/.herdr/scratch/2026-11-25-note-11", machine: null, tabs: [] };
+  const effScratch = core.resolveEffectiveProject(scratchSpace, null, "repository");
+  assert.equal(effScratch.key, core.SCRATCH_PROJECT_KEY);
+  assert.equal(effScratch.name, "No project");
+  assert.equal(effScratch.isScratch, true);
+
+  // Scratch space must NOT auto-persist into st.projects during reconcileLiveStateSync()
+  host.spaces = [scratchSpace];
+  host.panes = [];
+  host.terminals = [];
+  host.agents = [];
+  core.mutateState((d) => {
+    d.projects = {};
+    d.threads = {};
+  });
+  core.reconcileLiveStateSync();
+  assert.deepEqual(Object.keys(core.getState().projects || {}), []);
+
+  assert.equal(core.projectMonogram("next-dashboard").code, "ND");
+  assert.equal(core.projectMonogram("herdr-keep").code, "HK");
+  const mt = core.middleTruncate("feat/very-long-branch-name-exceeding-limit", 20);
+  assert.ok(mt.length <= 20 && mt.includes("…"));
+
+  // Exact Herdr Keep mn auto-3L vs auto-2L switching
+  assert.equal(core.isTwoLineCard({ branch: null, isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), true);
+  assert.equal(core.isTwoLineCard({ branch: "main", isScratch: false, pr: null, panes: [{ terminal: "t1" }] }), false);
+  assert.equal(core.isTwoLineCard({ branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] }), false);
+  assert.equal(core.isTwoLineCard({ branch: null, isScratch: false, pr: { number: 9, additions: 0, deletions: 0 }, panes: [] }), false);
+  assert.equal(core.isTwoLineCard({ branch: null, isScratch: false, pr: null, panes: [{ terminal: "t1" }, { terminal: "t2" }] }), false);
+
+  // Clean P4 preview parity defaults + compact non-modal New Thread Command Launcher dialog
+  assert.equal(core.DEFAULT_SETTINGS.uxHighlightNeedsYou, false);
+  host.overlays.length = 0;
+  host.closedOverlays.length = 0;
+  assert.equal(core.isNewThreadDraftOpen(), false);
+  const ovId = core.openNewThreadDialog({ isScratch: true });
+  assert.equal(host.overlays.length, 1, "openNewThreadDialog opens compact centered dialog");
+  assert.equal(host.overlays[0].spec.mod, "keep-new-thread");
+  assert.equal(host.overlays[0].spec.kind, "dialog");
+  assert.equal(host.overlays[0].spec.modal, undefined, "keep-new-thread is non-modal dialog");
+  assert.equal(host.overlays[0].spec.frame, "none");
+  assert.equal(host.overlays[0].spec.width, 1);
+  assert.equal(host.overlays[0].spec.height, 1);
+  assert.equal(host.overlays[0].spec.props?.isScratch, true);
+  core.closeNewThreadDraft(ovId);
+  assert.ok(host.closedOverlays.includes(ovId));
+
+  // Worktree canonical identity, non-persistence of worktrees, & /private/tmp macOS deduplication
+  const wtSpace = { id: "sp-wt-q", name: "feat-qa-wt", folder: "/Users/tester/.keep-worktrees/repo-alpha/feat-qa-wt", machine: null, tabs: [] };
+  const wtGit = { isGit: true, isWorktree: true, root: "/Users/tester/.keep-worktrees/repo-alpha/feat-qa-wt", commonDir: "/tmp/keep-live-qa/repo-alpha/.git", branch: "feat/qa-wt" };
+  const wtEff = core.resolveEffectiveProject(wtSpace, wtGit, "repository");
+  assert.equal(wtEff.name, "repo-alpha", "Worktree resolves canonical parent repo name");
+  assert.equal(wtEff.folder, "/tmp/keep-live-qa/repo-alpha", "Worktree resolves canonical parent repo folder");
+  const wtEffNoGit = core.resolveEffectiveProject(wtSpace, null, "repository");
+  assert.equal(wtEffNoGit.name, "repo-alpha", "Worktree path infers parent repo name before gitCache resolves");
+
+  host.spaces = [
+    { id: "sp-priv", name: "repo-alpha", folder: "/private/tmp/keep-live-qa/repo-alpha", machine: null, tabs: [] },
+    wtSpace,
+  ];
+  core.mutateState((d) => {
+    d.projects = { "local::/tmp/keep-live-qa/repo-alpha": { key: "local::/tmp/keep-live-qa/repo-alpha", name: "repo-alpha", folder: "/tmp/keep-live-qa/repo-alpha", machine: null, createdAt: 1, updatedAt: 1 } };
+    d.gitCache = {};
+    d.threads = {};
+  });
+  core.reconcileLiveStateSync();
+  const projKeysAfter = Object.keys(core.getState().projects || {});
+  assert.deepEqual(projKeysAfter, ["local::/tmp/keep-live-qa/repo-alpha"], "reconcileLiveStateSync deduplicates /private/tmp and skips worktree persistence even with empty gitCache");
+
+  // createNewThread in worktree mode keeps parent repo name instead of branch leaf name
+  host.runs.length = 0;
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, _params) => {
+    if (method === "workspace.prepare_thread") {
+      return {
+        ok: true,
+        folder: "/Users/tester/.keep-worktrees/repo-alpha/feat-qa-wt",
+        baseProjectFolder: "/tmp/keep-live-qa/repo-alpha",
+        isWorktree: true,
+        argv: ["claude", "--plugin-dir", "/Users/tester/.config/herdr-app/agent-hooks/claude-plugin"],
+        warning: null,
+      };
+    }
+    return {};
+  };
+  try {
+    await core.createNewThread({
+      projectSpaceId: "sp-priv",
+      projectName: "repo-alpha",
+      folder: "/tmp/keep-live-qa/repo-alpha",
+      worktreeMode: "worktree",
+      branchName: "feat/qa-wt",
+      agentKind: "claude",
+    });
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+  }
+  const spNewCmd = host.runs.find((c) => c.cmd === "space.new");
+  assert.equal(spNewCmd?.args?.name, "repo-alpha", "createNewThread names new worktree space after parent repo");
+  assert.equal(core.getState().ui?.lastAgent, "claude", "createNewThread stores lastAgent preference");
+
+  console.log("PASS Part F: Scratch (No project), monogram/middleTruncate, automatic 3L/2L, & inline draft");
+}
+
+// ---------------------------------------------------------------------------
+// Part G: i18n Parity (EN/KO), Locale Auto-Sync Precedence, & Formatters
+// ---------------------------------------------------------------------------
+{
+  const enKeys = Object.keys(i18nMod.MESSAGES.en).sort();
+  const koKeys = Object.keys(i18nMod.MESSAGES.ko).sort();
+  assert.deepEqual(koKeys, enKeys, "EN and KO dictionaries must have 100% identical key sets");
+
+  const extractPlaceholders = (str) => [...str.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+  for (const key of enKeys) {
+    const enVal = i18nMod.MESSAGES.en[key];
+    const koVal = i18nMod.MESSAGES.ko[key];
+    assert.equal(typeof enVal, "string");
+    assert.equal(typeof koVal, "string");
+    assert.ok(enVal.trim().length > 0, `Empty EN translation for ${key}`);
+    assert.ok(koVal.trim().length > 0, `Empty KO translation for ${key}`);
+    assert.deepEqual(
+      extractPlaceholders(koVal),
+      extractPlaceholders(enVal),
+      `Placeholder mismatch between EN and KO for ${key}`
+    );
+  }
+
+  assert.equal(core.normalizeLocale("ko-KR"), "ko");
+  assert.equal(core.normalizeLocale("ko_KR.UTF-8"), "ko");
+  assert.equal(core.normalizeLocale("en_US.UTF-8"), "en");
+  assert.equal(core.normalizeLocale("fr-FR"), null);
+  assert.equal(core.normalizeLocale(null), null);
+
+  // Clean slate with language === "system" and no OS/Herdr signals -> deterministic "en"
+  host.shared.clear();
+  const tmpAppHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-i18n-"));
+  const origAppHome = host.appHome;
+  const origSettings = host.settings;
+  const origExecImpl = host.execImpl;
+  const origReadTextFileImpl = host.readTextFileImpl;
+  try {
+    host.appHome = tmpAppHome;
+    host.settings = { font_size: 14, ui_font_size: 13, zoom: 1 };
+    host.execImpl = async () => ({ code: 1, stdout: "", stderr: "" });
+    host.readTextFileImpl = async (p) => fsp.readFile(p, "utf8").catch(() => null);
+    assert.equal(core.getLanguageSetting(), "system");
+    assert.equal(await core.detectSystemLocale(), "en");
+    assert.equal(core.getActiveLocale(), "en");
+
+    // OS AppleLanguages detection (macOS defaults read)
+    host.window = { platform: "macos", titlebar: "none", buttons: false, maximized: false, fullscreen: false, active: true };
+    host.execImpl = async (cmd, args) => {
+      if (cmd === "defaults" && args.includes("AppleLanguages")) {
+        return { code: 0, stdout: '(\n    "ko-KR",\n    "en-US"\n)\n', stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    };
+    assert.equal(await core.detectSystemLocale(), "ko");
+    assert.equal(core.getActiveLocale(), "ko");
+
+    // Herdr settings.json overrides OS when language === "system"
+    fs.writeFileSync(path.join(tmpAppHome, "settings.json"), JSON.stringify({ language: "en", theme_mode: "light" }));
+    await core.readHerdrAppearance();
+    assert.equal(core.getHerdrHostLanguage(), "en");
+    assert.equal(core.getActiveLocale(), "en");
+
+    // Live host.settings().language overrides settings.json and OS
+    host.settings = { font_size: 14, ui_font_size: 13, zoom: 1, language: "ko-KR" };
+    assert.equal(core.getHerdrHostLanguage(), "ko");
+    assert.equal(core.getActiveLocale(), "ko");
+
+    // Explicit user override beats system / Herdr
+    core.updateSettings({ language: "en" });
+    assert.equal(core.getLanguageSetting(), "en");
+    assert.equal(core.getActiveLocale(), "en");
+
+    core.updateSettings({ language: "ko" });
+    assert.equal(core.getActiveLocale(), "ko");
+
+    // Korean formatters & badges + preserved "No project" sentinel
+    const now = Date.now();
+    assert.equal(core.formatDurationCompact(45000), "45초");
+    assert.equal(core.formatDurationCompact(125000), "2분 5초");
+    assert.equal(core.formatRelativeAge(now - 3600000, "relative", now), "1시간");
+    assert.equal(core.formatTimeLeft(120000), "2분");
+    assert.equal(core.getLocalHostLabel(), "이 컴퓨터");
+
+    const tmItem = core.formatSnoozePresetItem({ kind: "at", day: "tomorrow", time: "09:00" }, now, "24h");
+    assert.equal(tmItem.label, "내일");
+    assert.ok(tmItem.sub.includes("09:00"));
+
+    const scrSp = { id: "sp-ko-scr", name: "No project", folder: "/tmp/s", machine: null, tabs: [] };
+    const effKo = core.resolveEffectiveProject(scrSp, null, "repository");
+    assert.equal(effKo.isScratch, true);
+    assert.equal(effKo.name, "No project");
+
+    const termMap = new Map([["tm-w", { address: "tm-w", status: "working", turn: 1 }]]);
+    const agentMap = new Map();
+    const clsWork = core.classifyThread(
+      { id: "tb-w", name: "Working", settled: false },
+      { id: "sp-w", name: "repo", folder: "/tmp/repo", tabs: [] },
+      {},
+      core.getSettings(),
+      core.getState(),
+      [{ pane: "pw", tab: "tb-w", terminal: "tm-w", status: "working" }],
+      termMap,
+      now,
+      agentMap,
+      core.C()
+    );
+    assert.equal(clsWork.badge?.label, "작업 중");
+
+    core.resetSettingKey("language");
+    assert.equal(core.getLanguageSetting(), "system");
+  } finally {
+    host.appHome = origAppHome;
+    host.settings = origSettings;
+    host.execImpl = origExecImpl;
+    host.readTextFileImpl = origReadTextFileImpl;
+    host.shared.clear();
+    fs.rmSync(tmpAppHome, { recursive: true, force: true });
+  }
+
+  console.log(`PASS Part G: i18n parity (${enKeys.length} keys), locale sync precedence, Korean formatters & badges`);
+}
+
+// ---------------------------------------------------------------------------
+// Part H: Storage Locations (SSD/Custom Paths), Git Clone Parsing, & Worktree-Free Repo Discovery
+// ---------------------------------------------------------------------------
+{
+  // parseGitCloneUrl variants
+  assert.deepEqual({ ...core.parseGitCloneUrl("https://github.com/org/demo-repo.git") }, {
+    url: "https://github.com/org/demo-repo.git",
+    repoName: "demo-repo",
+  });
+  assert.deepEqual({ ...core.parseGitCloneUrl("git@github.com:org/my-tool.git") }, {
+    url: "git@github.com:org/my-tool.git",
+    repoName: "my-tool",
+  });
+  assert.deepEqual({ ...core.parseGitCloneUrl("ssh://git@example.com/team/app/") }, {
+    url: "ssh://git@example.com/team/app/",
+    repoName: "app",
+  });
+  assert.deepEqual({ ...core.parseGitCloneUrl("file:///tmp/bare-demo.git") }, {
+    url: "file:///tmp/bare-demo.git",
+    repoName: "bare-demo",
+  });
+  assert.equal(core.parseGitCloneUrl("demo-drive"), null);
+  assert.equal(core.parseGitCloneUrl("/Volumes/SSD/projects/app"), null);
+
+  // Configurable storage locations (including external SSD local paths vs remote hosts)
+  const prevHome = host.home;
+  host.home = "/Users/tester";
+  try {
+    core.updateSettings({
+      projectsBaseDir: "/Volumes/FastSSD/repos",
+      worktreeBaseDir: "/Volumes/FastSSD/worktrees",
+      scratchBaseDir: "/Volumes/FastSSD/scratch",
+    });
+
+    assert.equal(core.resolveWorktreeBaseDir(null, "/Users/tester"), "/Volumes/FastSSD/worktrees");
+    assert.equal(core.resolveScratchBaseDir(null, "/Users/tester"), "/Volumes/FastSSD/scratch");
+    assert.equal(await core.resolveProjectsBaseDir(null, "/Users/tester"), "/Volumes/FastSSD/repos");
+
+    // Local macOS absolute SSD path must NOT be pushed to remote Linux SSH hosts
+    assert.equal(core.resolveWorktreeBaseDir("vps", "/home/alice"), "/home/alice/.keep-worktrees");
+    assert.equal(core.resolveScratchBaseDir("vps", "/home/alice"), "/home/alice/.herdr/scratch");
+
+    // Tilde custom path applies consistently across both local and remote hosts
+    assert.equal(core.resolveConfiguredBaseDir("~/ssd-wt", ".keep-worktrees", "vps", "/home/alice"), "/home/alice/ssd-wt");
+
+    assert.equal(core.isScratchFolder("/Volumes/FastSSD/scratch/2026-11-25-foo"), true);
+    assert.equal(core.isManagedWorktreePath("/Volumes/FastSSD/worktrees/app-x/feat-1"), true);
+    const customWtEff = core.resolveEffectiveProject(
+      { id: "sp-ssd-wt", name: "feat-1", folder: "/Volumes/FastSSD/worktrees/app-x/feat-1", machine: null, tabs: [] },
+      null,
+      "repository"
+    );
+    assert.equal(customWtEff.name, "app-x", "extractWorktreeRepoName infers parent repo under custom SSD worktreeBaseDir");
+
+    // createNewThread delegates workspace creation to daemon workspace.prepare_thread RPC
+    host.runs.length = 0;
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "workspace.prepare_thread") {
+        if (params.is_scratch) {
+          return {
+            ok: true,
+            folder: "/Volumes/FastSSD/scratch/keep-note",
+            baseProjectFolder: "",
+            isWorktree: false,
+            argv: null,
+            warning: null,
+          };
+        }
+        return {
+          ok: true,
+          folder: "/Volumes/FastSSD/worktrees/app-x/feat-ssd",
+          baseProjectFolder: "/Volumes/FastSSD/repos/app-x",
+          isWorktree: true,
+          argv: ["claude", "--plugin-dir", "/Users/tester/.config/herdr-app/agent-hooks/claude-plugin"],
+          warning: null,
+        };
+      }
+      return {};
+    };
+    await core.createNewThread({
+      projectName: "app-x",
+      folder: "/Volumes/FastSSD/repos/app-x",
+      worktreeMode: "worktree",
+      branchName: "feat/ssd",
+      agentKind: "claude",
+    });
+    const wtAddCall = host.runs.find((c) => c.cmd === "space.new");
+    assert.equal(wtAddCall?.args?.folder, "/Volumes/FastSSD/worktrees/app-x/feat-ssd", "createNewThread places new worktree under worktreeBaseDir");
+
+    host.runs.length = 0;
+    await core.createNewThread({ isScratch: true, agentKind: "shell", name: "note" });
+    const scrAddCall = host.runs.find((c) => c.cmd === "space.new");
+    assert.ok(scrAddCall?.args?.folder?.startsWith("/Volumes/FastSSD/scratch/"), "createNewThread places scratch folder under scratchBaseDir");
+
+    // discoverMachineRepos sends search roots to fs.repos RPC and excludes already-registered repos
+    const tmpScan = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-discover-"));
+    try {
+      const ssdRoot = path.join(tmpScan, "ssd");
+      const registeredMain = path.join(ssdRoot, "registered-repo");
+      const unregisteredMain = path.join(ssdRoot, "fresh-repo");
+      const nestedGroup = path.join(ssdRoot, "org", "nested-repo");
+      fs.mkdirSync(ssdRoot, { recursive: true });
+
+      core.updateSettings({ projectsBaseDir: ssdRoot, worktreeBaseDir: "", scratchBaseDir: "" });
+      core.mutateState((d) => {
+        d.projects = {
+          [`local::${registeredMain}`]: { key: `local::${registeredMain}`, name: "registered-repo", folder: registeredMain, machine: null, createdAt: 1, updatedAt: 1 },
+        };
+      });
+      host.rpcHandler = async (method, _params) => {
+        if (method === "fs.repos") {
+          return {
+            repos: [
+              { path: registeredMain, displayPath: registeredMain, name: "registered-repo", branch: "main", mtimeMs: 100 },
+              { path: unregisteredMain, displayPath: unregisteredMain, name: "fresh-repo", branch: "main", mtimeMs: 90 },
+              { path: nestedGroup, displayPath: nestedGroup, name: "nested-repo", branch: "main", mtimeMs: 80 },
+            ],
+          };
+        }
+        return {};
+      };
+
+      const found = await core.discoverMachineRepos(null, { limit: 20 });
+      const foundPaths = found.map((r) => core.canonicalComparePath(r.path));
+      assert.ok(foundPaths.includes(core.canonicalComparePath(unregisteredMain)), "discovers unregistered main repo via fs.repos RPC");
+      assert.ok(foundPaths.includes(core.canonicalComparePath(nestedGroup)), "discovers nested repo via fs.repos RPC");
+      assert.ok(!foundPaths.includes(core.canonicalComparePath(registeredMain)), "excludes already-registered main repo");
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = false;
+      host.rpcHandler = async () => ({});
+      fs.rmSync(tmpScan, { recursive: true, force: true });
+    }
+  } finally {
+    core.updateSettings({ projectsBaseDir: "", worktreeBaseDir: "", scratchBaseDir: "" });
+    host.home = prevHome;
+  }
+
+  console.log("PASS Part H: Storage locations (SSD/tilde), Git clone URL parser, & worktree-free repo discovery");
+}
+
+// =========================================================================
+// Part I: UX v2 Upgrade (Per-Machine Settings, 1x1 Dialogs, Auto-Titles, Remote Dormant, 32-Color OKLCH, No-$HOME)
+// =========================================================================
+{
+  core.mutateState(() => ({ threads: {}, projects: {}, ui: {}, cleanup: { lastRun: null, running: false }, prCache: {}, gitCache: {}, machines: [] }));
+  core.updateSettings({ ...core.DEFAULT_SETTINGS });
+
+  // #01: Per-machine settings isolation + local inheritance + reset
+  core.updateSettings({ unloadGraceSeconds: 15, worktreeBaseDir: "" });
+  core.updateMachineSettings("devbox", { unloadGraceSeconds: 45, worktreeBaseDir: "/remote/wt" });
+  assert.equal(core.getSettings().unloadGraceSeconds, 15, "Local grace setting stays 15");
+  assert.equal(core.getMachineSettings("devbox").unloadGraceSeconds, 45, "Remote machine overrides grace to 45");
+  assert.equal(core.hasMachineOverride("devbox", "unloadGraceSeconds"), true);
+  assert.equal(core.hasMachineOverride(null, "unloadGraceSeconds"), false);
+  assert.equal(core.resolveWorktreeBaseDir("devbox", "/home/u"), "/remote/wt");
+  assert.equal(core.resolveWorktreeBaseDir(null, "/Users/tester"), "/Users/tester/.keep-worktrees");
+  core.resetMachineSettings("devbox");
+  assert.equal(core.hasMachineOverride("devbox"), false);
+  assert.equal(core.getMachineSettings("devbox").unloadGraceSeconds, 15, "Reset remote falls back to local default");
+
+  // #02: Dialog specs use frame: 'none' + 1x1 and modal: true only on keep-confirm
+  host.overlays.length = 0;
+  core.openSettingsDialog({ tab: "general" });
+  core.openPrsDialog({});
+  core.openNewProjectDialog({});
+  core.openConfirmDialog({ title: "x" });
+  assert.equal(host.overlays[0].spec.frame, "none");
+  assert.equal(host.overlays[0].spec.width, 1);
+  assert.equal(host.overlays[1].spec.frame, "none");
+  assert.equal(host.overlays[2].spec.modal, undefined);
+  assert.equal(host.overlays[3].spec.modal, true);
+  assert.equal(host.overlays[3].spec.frame, "none");
+
+  // #03: Harness title cleanup, Frame-0 OSC auto-tracking, F2 lock, & resetAutoTitle
+  assert.equal(core.cleanHarnessTitle("π > Fix auth bug"), "Fix auth bug");
+  assert.equal(core.cleanHarnessTitle("claude: Refactor sidebar"), "Refactor sidebar");
+  assert.equal(core.cleanHarnessTitle("⠋ codex · Streaming diffs"), "Streaming diffs");
+  assert.equal(core.cleanHarnessTitle("alice@dev:/Users/alice/repo"), "");
+  assert.equal(core.cleanHarnessTitle("Thread 1"), "");
+  assert.equal(core.cleanHarnessTitle("Claude Code"), "");
+  assert.equal(core.cleanHarnessTitle("keep-dormant"), "");
+  assert.equal(core.cleanHarnessTitle("✓ keep-q7k2m9xd", { cwd: "/Users/tester/.keep-worktrees/web-app/keep-q7k2m9xd" }), "");
+  assert.equal(core.cleanHarnessTitle("π > keep-mwvrcua0", { cwd: "/Users/tester/.keep-worktrees/demo-lb/keep-mwvrcua0" }), "");
+  assert.equal(
+    core.cleanHarnessTitle("✓ Fix login timeout", { cwd: "/Users/tester/.keep-worktrees/web-app/keep-q7k2m9xd" }),
+    "Fix login timeout"
+  );
+  assert.equal(
+    core.cleanHarnessTitle("π > demo-drive", { cwd: "/Users/tester/dev/demo-drive", spaceFolder: "/Users/tester/dev/demo-drive" }),
+    ""
+  );
+  assert.equal(
+    core.extractSessionTitleFromPane([{ pane: "p-mod", mod: "keep-dormant", terminal: null, title: "keep-dormant" }], new Map()),
+    ""
+  );
+
+  host.spaces = [
+    {
+      id: "sp-title",
+      index: 1,
+      name: "alpha",
+      folder: "/tmp/alpha",
+      machine: null,
+      active: true,
+      tabs: [{ id: "tb-t1", index: 1, name: "Thread 1", named: true, active: true, settled: false }],
+    },
+  ];
+  host.panes = [{ pane: "p-t1", tab: "tb-t1", terminal: "term-t1", cwd: "/tmp/alpha", program: "claude", title: "π > Fix login race" }];
+  host.terminals = [{ address: "term-t1", status: "idle", turn: 1 }];
+  host.agents = [];
+  core.reconcileLiveStateSync();
+  let tMeta = core.getState().threads["tb-t1"];
+  assert.equal(tMeta.title, "Fix login race");
+  assert.equal(tMeta.titleSource, "auto");
+
+  host.panes[0].title = "claude: Add OAuth PKCE";
+  core.reconcileLiveStateSync();
+  assert.equal(core.getState().threads["tb-t1"].title, "Add OAuth PKCE", "OSC title change updates auto title at Frame 0");
+
+  // F2 manual rename locks titleSource = 'manual'
+  host.spaces[0].tabs[0].name = "My Custom Task";
+  core.reconcileLiveStateSync();
+  assert.equal(core.getState().threads["tb-t1"].title, "My Custom Task");
+  assert.equal(core.getState().threads["tb-t1"].titleSource, "manual");
+  host.panes[0].title = "π > Should not overwrite manual";
+  core.reconcileLiveStateSync();
+  assert.equal(core.getState().threads["tb-t1"].title, "My Custom Task", "Manual title stays locked across OSC updates");
+
+  core.resetAutoTitle("tb-t1");
+  assert.equal(core.getState().threads["tb-t1"].titleSource, "auto");
+  assert.equal(core.getState().threads["tb-t1"].title, "Should not overwrite manual", "resetAutoTitle restores live tracking");
+
+  // Daemon WS sync, state.patch event ingestion, dormant pane swap, & local-vs-synced settings split
+  const writtenFiles = new Map();
+  const prevWriteFile = host.writeTextFileImpl;
+  const syncRpcCalls = [];
+  core.stopDaemonSync({ disconnect: true });
+  await new Promise((r) => setTimeout(r, 10));
+  host.wsMockActive = true;
+  host.writeTextFileImpl = async (p, c) => {
+    writtenFiles.set(p, c);
+  };
+  host.rpcHandler = async (method, params) => {
+    syncRpcCalls.push({ method, params });
+    if (method === "state.snapshot") {
+      return {
+        local_core_id: "local-1",
+        snapshot: { threads: {}, projects: {}, git_cache: {}, pr_cache: {}, settings: {} },
+        machines: { "local-1": { threads: {}, projects: {}, git_cache: {}, pr_cache: {}, settings: {} } },
+        peers: [],
+      };
+    }
+    return { ok: true };
+  };
+  try {
+    host.spaces = [
+      {
+        id: "sp-agy-live",
+        index: 1,
+        name: "web-app",
+        folder: "/Users/tester/.keep-worktrees/web-app/keep-q7k2m9xd",
+        machine: null,
+        active: true,
+        tabs: [{ id: "tb-agy-live", index: 1, name: "1", named: false, active: true, settled: false }],
+      },
+      {
+        id: "sp-agy-dorm",
+        index: 2,
+        name: "infra",
+        folder: "/Users/tester/.keep-worktrees/infra/keep-p3h8t5wz",
+        machine: null,
+        active: false,
+        tabs: [{ id: "tb-agy-dorm", index: 1, name: "1", named: false, active: false, settled: true }],
+      },
+    ];
+    host.panes = [
+      {
+        pane: "p-agy-live",
+        tab: "tb-agy-live",
+        terminal: "term-agy-live",
+        cwd: "/Users/tester/.keep-worktrees/web-app/keep-q7k2m9xd",
+        title: "✓ keep-q7k2m9xd",
+      },
+      {
+        pane: "p-agy-dorm",
+        tab: "tb-agy-dorm",
+        terminal: "term-agy-dorm",
+        cwd: "/Users/tester/.keep-worktrees/infra/keep-p3h8t5wz",
+        title: "term-dorm",
+      },
+    ];
+    host.terminals = [
+      { address: "term-agy-live", status: "idle", turn: 2, labels: {} },
+      { address: "term-agy-dorm", status: "idle", turn: 1, labels: {} },
+    ];
+    host.agents = [{ address: "term-agy-live", app: "antigravity", title: "✓ keep-q7k2m9xd" }];
+    host.runs.length = 0;
+
+    core.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(core.getDaemonStatus().status, "connected", "startDaemonSync reaches connected status");
+
+    host.pushWsEvent({
+      type: "event",
+      seq: 1,
+      core_id: "local-1",
+      event: "state.patch",
+      data: {
+        kind: "upsert_thread",
+        entity_id: "tb-agy-live",
+        payload: {
+          id: "tb-agy-live",
+          spaceId: "sp-agy-live",
+          title: "Fix login timeout",
+          titleSource: "auto",
+          snapshot: { agent: "agy", sessionId: "33333333-4444-4555-8666-777777777777" },
+        },
+      },
+    });
+    host.pushWsEvent({
+      type: "event",
+      seq: 2,
+      core_id: "local-1",
+      event: "state.patch",
+      data: {
+        kind: "upsert_thread",
+        entity_id: "tb-agy-dorm",
+        payload: {
+          id: "tb-agy-dorm",
+          spaceId: "sp-agy-dorm",
+          title: "Infra apply hangs",
+          titleSource: "auto",
+          unloaded: true,
+          settled: true,
+          snapshot: { agent: "agy", sessionId: "44444444-5555-4666-8777-888888888888", cwd: "/Users/tester/.keep-worktrees/infra/keep-p3h8t5wz" },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(core.getState().threads["tb-agy-live"].title, "Fix login timeout");
+    assert.equal(core.getState().threads["tb-agy-live"].snapshot?.sessionId, "33333333-4444-4555-8666-777777777777");
+    assert.equal(core.getState().threads["tb-agy-dorm"].title, "Infra apply hangs");
+    assert.ok(host.runs.some((r) => r.cmd === "pane.split" && r.args?.mod === "keep-dormant"), "reconcileDormantPanes splits unloaded thread pane with keep-dormant");
+
+    // Local view prefs go to keep-local-prefs.json while core settings sync to daemon
+    core.updateSettings({ language: "ko", uxCompactRows: true, unloadGraceSeconds: 45 });
+    await new Promise((r) => setTimeout(r, 40));
+    const localPrefsEntry = Array.from(writtenFiles.entries()).find(([p]) => p.endsWith("keep-local-prefs.json"));
+    assert.ok(localPrefsEntry, "Local view prefs save to keep-local-prefs.json");
+    const parsedLocalPrefs = JSON.parse(localPrefsEntry[1]);
+    assert.equal(parsedLocalPrefs.language, "ko");
+    assert.equal(parsedLocalPrefs.uxCompactRows, true);
+    assert.equal(parsedLocalPrefs.unloadGraceSeconds, undefined, "Core settings must not be persisted into keep-local-prefs.json");
+    assert.ok(syncRpcCalls.some((c) => c.method === "settings.update"), "Core settings sync via settings.update RPC");
+  } finally {
+    core.updateSettings({ language: "system", uxCompactRows: false });
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+    host.writeTextFileImpl = prevWriteFile;
+  }
+
+  // #04: Remote Dormant tab ID normalization & embedded snapshot recovery
+  assert.equal(core.normalizeTabId("devbox/tb-r9"), "tb-r9");
+  assert.equal(core.normalizeTabId("tb-r9"), "tb-r9");
+  assert.equal(core.lookupThreadMeta({ "tb-r9": { id: "tb-r9", title: "Remote hit" } }, "devbox/tb-r9")?.title, "Remote hit");
+
+  host.runs.length = 0;
+  host.spaces = [{ id: "sp-rem", index: 1, name: "remote-app", folder: "/srv/remote-app", machine: "devbox", active: true, tabs: [{ id: "devbox/tb-r9", index: 1, name: "R9", named: true, active: true, settled: false }] }];
+  host.panes = [{ pane: "devbox/p-r9", tab: "devbox/tb-r9", mod: "keep-dormant", cwd: "/srv/remote-app" }];
+  host.terminals = [];
+  core.resumeThread("devbox/tb-r9", { cwd: "/srv/remote-app", machine: "devbox", agent: "codex", sessionId: "cdx-99", sessionFileExists: true });
+  const splitCmd = host.runs.find((r) => r.cmd === "pane.split");
+  assert.ok(splitCmd?.args?.argv?.join(" ").includes("cdx-99"), "resumeThread works from embedded fallback snapshot");
+
+  // #05: OKLCH 32-color palette non-collision, setProjectColor, & renameProject
+  assert.match(core.oklchToHex(0.5, 0.14, 210), /^#[0-9a-f]{6}$/i);
+  assert.equal(core.PROJECT_RING1_COLORS.length, 16);
+  assert.equal(core.PROJECT_RING2_COLORS.length, 16);
+  assert.equal(core.PROJECT_PALETTE.length, 32);
+  const pickedSet = [];
+  for (let i = 0; i < 32; i++) {
+    pickedSet.push(core.pickDistinctProjectColor(pickedSet, `proj-${i}`));
+  }
+  assert.equal(new Set(pickedSet).size, 32, "pickDistinctProjectColor assigns 32 unique OKLCH colors without collision");
+
+  const regA = core.registerProject({ name: "proj-a", folder: "/tmp/proj-a", machine: null });
+  core.setProjectColor(regA.key, core.PROJECT_QUICK_SWATCHES[3]);
+  assert.equal(core.getState().projects[regA.key].color, core.PROJECT_QUICK_SWATCHES[3]);
+  assert.equal(core.getState().projects[regA.key].customColor, true);
+  core.renameProject(regA.key, "Proj A Renamed");
+  assert.equal(core.getState().projects[regA.key].name, "Proj A Renamed");
+  assert.equal(core.getState().projects[regA.key].customName, true);
+
+  // #10: $HOME / Home excluded from Projects -> unified No project & stale $HOME pruned
+  assert.equal(core.isHomeFolder("/Users/tester"), true);
+  assert.equal(core.isHomeFolder("~"), true);
+  assert.equal(core.isHomeFolder("/Users/tester/dev"), false);
+
+  const homeSp = { id: "sp-home", index: 1, name: "tester", folder: "/Users/tester", machine: null, active: true, tabs: [{ id: "tb-h1", index: 1, name: "t", named: false, active: true }] };
+  assert.equal(core.resolveEffectiveProject(homeSp, null, "repository").key, core.SCRATCH_PROJECT_KEY, "Non-git $HOME maps to No project");
+  assert.equal(core.resolveEffectiveProject(homeSp, { isGit: true, commonDir: "/Users/tester/.git", root: "/Users/tester" }, "repository").isScratch, false, "Git repo at $HOME remains a project");
+  assert.equal(core.registerProject({ name: "tester", folder: "/Users/tester", machine: null }), null, "Refuses auto-registering non-git $HOME");
+
+  // Seed stale local::/Users/tester and verify reconcileLiveStateSync prunes it
+  core.mutateState((d) => {
+    d.projects["local::/Users/tester"] = { key: "local::/Users/tester", name: "tester", folder: "/Users/tester", machine: null, createdAt: 1, updatedAt: 1 };
+  });
+  host.spaces = [homeSp];
+  host.panes = [];
+  core.reconcileLiveStateSync();
+  assert.equal(core.getState().projects["local::/Users/tester"], undefined, "reconcileLiveStateSync prunes stale non-git $HOME project");
+  assert.equal(core.getAllProjects().filter((p) => p.folder === "/Users/tester").length, 0);
+
+  console.log("PASS Part I: All 10 UX v2 core requirements verified");
+}

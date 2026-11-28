@@ -1,0 +1,1932 @@
+use crate::config::{home_dir, DaemonPaths};
+use crate::core_client::{CoreClient, CoreUpdate};
+use crate::protocol::domain::{
+    DomainEvent, DomainRequest, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PeerStatusInfo,
+    PrInfoRecord, ProjectRecord, SchemaRange, TargetSpec, ThreadRecord, ThreadSnapshot,
+};
+use crate::protocol::{
+    codec_for, negotiate_peer, server_schema_range, EventBus, RpcResult, WireCodec,
+};
+use crate::store::{
+    default_synced_settings_map, now_ms, CachedSyncOutcome, Store, DEFAULT_WORKTREE_CLEANUP_JSON,
+};
+use crate::workers::fs_api::{
+    clone_repo, detect_project_favicon, discover_repos, git_diff_for_dir_async, list_dirs,
+    list_files, prepare_thread_workspace, probe_agents, stat_path,
+};
+use crate::workers::git_pr::GitPrWorker;
+use crate::workers::reconciler::{
+    build_resume_command, is_home_folder, is_scratch_folder, normalize_folder, pick_distinct_color,
+    unload_local_thread,
+};
+use crate::workers::scheduler::{run_storage_cleanup, spawn_background_loop};
+use crate::workers::sessions::clean_display_path;
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
+use tokio::time::Duration;
+use tracing::Instrument;
+
+#[derive(Serialize)]
+struct LocalSnapshotBorrowed<'a> {
+    core_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<&'a str>,
+    head_seq: i64,
+    projects: &'a BTreeMap<String, ProjectRecord>,
+    threads: &'a BTreeMap<String, ThreadRecord>,
+    settings: &'a Value,
+    git_cache: &'a BTreeMap<String, GitInfoRecord>,
+    pr_cache: &'a BTreeMap<String, PrInfoRecord>,
+    machines: &'a [Value],
+    cleanup: &'a Value,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum MachineEntry<'a> {
+    Local(LocalSnapshotBorrowed<'a>),
+    Remote(Cow<'a, MachineStateSnapshot>),
+}
+
+#[derive(Serialize)]
+struct AllSnapshotsResp<'a> {
+    local_core_id: &'a str,
+    machines: BTreeMap<&'a str, MachineEntry<'a>>,
+    peers: Vec<PeerStatusInfo>,
+}
+
+#[derive(Serialize)]
+struct SingleSnapshotResp<'a> {
+    local_core_id: &'a str,
+    snapshot: LocalSnapshotBorrowed<'a>,
+}
+
+#[derive(Serialize)]
+struct SyncDeltaResp<'a> {
+    mode: &'static str,
+    core_id: &'a str,
+    head_seq: i64,
+    events: &'a [EventLogEntry],
+}
+
+#[derive(Serialize)]
+struct SyncSnapshotResp<'a> {
+    mode: &'static str,
+    core_id: &'a str,
+    head_seq: i64,
+    snapshot: LocalSnapshotBorrowed<'a>,
+}
+
+fn encode_direct_result<T: Serialize>(codec: &dyn WireCodec, payload: &T) -> RpcResult {
+    if codec.schema_version() == 1 {
+        if let Ok(raw) = serde_json::value::to_raw_value(payload) {
+            return RpcResult::Raw(raw);
+        }
+    }
+    RpcResult::Json(serde_json::to_value(payload).unwrap_or(Value::Null))
+}
+
+#[derive(Debug, Clone)]
+pub struct RpcErr {
+    pub code: String,
+    pub message: String,
+    pub details: Option<Value>,
+}
+
+impl RpcErr {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details: None,
+        }
+    }
+}
+
+type PeerRpcRequest = (
+    String,
+    String,
+    Value,
+    oneshot::Sender<Result<Value, RpcErr>>,
+);
+
+struct PeerConnection {
+    #[allow(dead_code)]
+    core_id: String,
+    local_alias: String,
+    req_tx: mpsc::UnboundedSender<PeerRpcRequest>,
+    stop_tx: watch::Sender<bool>,
+}
+
+pub struct Hub {
+    pub paths: DaemonPaths,
+    pub store: Arc<Store>,
+    pub core_client: Arc<CoreClient>,
+    pub git_pr: Arc<GitPrWorker>,
+    pub events: EventBus,
+    local_core_id: RwLock<String>,
+    peer_conns: Mutex<BTreeMap<String, PeerConnection>>,
+    peer_statuses: RwLock<BTreeMap<String, PeerStatusInfo>>,
+    remote_snapshots: RwLock<BTreeMap<String, MachineStateSnapshot>>,
+    alias_to_core: RwLock<BTreeMap<String, String>>,
+    core_to_alias: RwLock<BTreeMap<String, String>>,
+    last_cleanup: RwLock<Value>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl Hub {
+    pub async fn start(paths: DaemonPaths) -> Result<Arc<Self>, String> {
+        paths
+            .ensure_state_dir()
+            .map_err(|e| format!("Failed to create state dir: {}", e))?;
+        let store = Arc::new(
+            Store::open(&paths.db_path).map_err(|e| format!("Failed to open state.db: {}", e))?,
+        );
+        let _ = store.import_legacy_if_needed(&paths.app_home);
+
+        let core_client = CoreClient::new(paths.core_sock_path.clone());
+        let _ = core_client.refresh_all().await;
+        let snap = core_client.snapshot().await;
+        let initial_cid = store
+            .ensure_local_core_id(snap.core_id.as_deref())
+            .map_err(|e| format!("Failed to resolve core_id: {}", e))?;
+
+        let events = EventBus::new(512);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let cid_holder = Arc::new(std::sync::RwLock::new(initial_cid.clone()));
+        let cid_holder_cb = Arc::clone(&cid_holder);
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(move || cid_holder_cb.read().unwrap().clone()),
+        );
+
+        let hub = Arc::new(Self {
+            paths: paths.clone(),
+            store: Arc::clone(&store),
+            core_client: Arc::clone(&core_client),
+            git_pr: Arc::clone(&git_pr),
+            events: events.clone(),
+            local_core_id: RwLock::new(initial_cid.clone()),
+            peer_conns: Mutex::new(BTreeMap::new()),
+            peer_statuses: RwLock::new(BTreeMap::new()),
+            remote_snapshots: RwLock::new(BTreeMap::new()),
+            alias_to_core: RwLock::new(BTreeMap::new()),
+            core_to_alias: RwLock::new(BTreeMap::new()),
+            last_cleanup: RwLock::new(json!({ "running": false, "lastRun": null })),
+            shutdown_tx,
+        });
+
+        core_client.spawn_listeners(shutdown_rx.clone());
+
+        let hub_bg_cid = Arc::clone(&hub);
+        spawn_background_loop(
+            store,
+            Arc::clone(&core_client),
+            git_pr,
+            events,
+            Arc::new(move || {
+                // Fast sync lookup from std lock kept updated by hub
+                cid_holder.read().unwrap().clone()
+            }),
+            paths.app_home.clone(),
+            shutdown_rx.clone(),
+        );
+
+        // Watch CoreUpdates for core_id changes and machine list changes -> SSH peer management
+        let hub_peer_mgr = Arc::clone(&hub_bg_cid);
+        let mut peer_stop = shutdown_rx;
+        tokio::spawn(async move {
+            let mut rx = hub_peer_mgr.core_client.subscribe_updates();
+            hub_peer_mgr.reconcile_peers().await;
+            loop {
+                tokio::select! {
+                    _ = peer_stop.changed() => {
+                        if *peer_stop.borrow() {
+                            break;
+                        }
+                    }
+                    ev = rx.recv() => {
+                        match ev {
+                            Ok(CoreUpdate::Synced)
+                            | Ok(CoreUpdate::MachinesChanged)
+                            | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let cs = hub_peer_mgr.core_client.snapshot().await;
+                                if let Some(cid) = cs.core_id {
+                                    if let Ok(resolved) = hub_peer_mgr.store.ensure_local_core_id(Some(&cid)) {
+                                        *hub_peer_mgr.local_core_id.write().await = resolved;
+                                    }
+                                }
+                                hub_peer_mgr.reconcile_peers().await;
+                            }
+                            Ok(CoreUpdate::Disconnected { reason }) => {
+                                let cid = hub_peer_mgr.local_core_id().await;
+                                let _ = hub_peer_mgr.events.send(DomainEvent::CoreDisconnected {
+                                    core_id: cid,
+                                    reason,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(hub)
+    }
+
+    pub async fn local_core_id(&self) -> String {
+        self.local_core_id.read().await.clone()
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub async fn resolve_target_core(&self, target: &TargetSpec) -> Result<Option<String>, RpcErr> {
+        let local_cid = self.local_core_id().await;
+        if !target.is_explicit_remote(&local_cid) {
+            return Ok(None);
+        }
+        if let Some(ref tc) = target.target_core {
+            let trimmed = tc.trim();
+            if !trimmed.is_empty() && trimmed != "local" && trimmed != local_cid {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        if let Some(ref alias) = target.machine {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty() && trimmed != "local" {
+                if let Some(cid) = self.alias_to_core.read().await.get(trimmed).cloned() {
+                    return Ok(Some(cid));
+                }
+                return Err(RpcErr::new(
+                    "target_offline",
+                    format!("Unknown or disconnected remote machine '{}'", trimmed),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn handle_local_request(
+        self: &Arc<Self>,
+        codec: &dyn WireCodec,
+        req: DomainRequest,
+    ) -> Result<RpcResult, RpcErr> {
+        let method = req.method_name();
+        let span = tracing::info_span!(
+            "hub.handle_request",
+            rpc.method = method,
+            rpc.routed_remote = tracing::field::Empty
+        );
+        async move {
+            if let Some(target) = req.target() {
+                if let Some(remote_cid) = self.resolve_target_core(target).await? {
+                    tracing::Span::current().record("rpc.routed_remote", true);
+                    return self
+                        .forward_to_peer(&remote_cid, &req)
+                        .await
+                        .map(RpcResult::Json);
+                }
+            }
+            tracing::Span::current().record("rpc.routed_remote", false);
+            self.execute_local(codec, req).await
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn forward_to_peer(
+        &self,
+        remote_cid: &str,
+        req: &DomainRequest,
+    ) -> Result<Value, RpcErr> {
+        let span = tracing::info_span!(
+            "hub.forward_to_peer",
+            rpc.method = req.method_name(),
+            peer.core_id = %remote_cid
+        );
+        async move {
+            let (req_tx, alias) = {
+                let conns = self.peer_conns.lock().await;
+                let Some(p) = conns.get(remote_cid) else {
+                    return Err(RpcErr::new(
+                        "target_offline",
+                        format!("Remote peer '{}' is not connected", remote_cid),
+                    ));
+                };
+                (p.req_tx.clone(), p.local_alias.clone())
+            };
+
+            let (method, mut params) = encode_domain_request_v1(req);
+            if let Some(obj) = params.as_object_mut() {
+                // Strip routing hint so remote daemon executes on its own local store
+                obj.remove("target_core");
+                obj.remove("targetCore");
+                obj.remove("machine");
+                obj.remove("on");
+            }
+            let req_id = format!("fwd-{}", now_ms());
+            let (tx, rx) = oneshot::channel();
+            req_tx
+                .send((req_id, method, params, tx))
+                .map_err(|_| RpcErr::new("target_offline", "Peer request channel closed"))?;
+            let mut res = tokio::time::timeout(Duration::from_secs(120), rx)
+                .await
+                .map_err(|_| RpcErr::new("target_offline", "Remote peer request timed out"))?
+                .map_err(|_| RpcErr::new("target_offline", "Remote peer dropped response"))??;
+
+            // Stamp local alias onto single-machine snapshot responses when applicable
+            if let Some(obj) = res.as_object_mut() {
+                if let Some(snap_val) = obj.get_mut("snapshot") {
+                    if let Ok(mut snap) =
+                        serde_json::from_value::<MachineStateSnapshot>(snap_val.clone())
+                    {
+                        stamp_machine_alias(&mut snap, &alias);
+                        *snap_val = serde_json::to_value(snap).unwrap_or_else(|_| snap_val.clone());
+                    }
+                }
+            }
+            Ok(res)
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn execute_local(
+        self: &Arc<Self>,
+        codec: &dyn WireCodec,
+        req: DomainRequest,
+    ) -> Result<RpcResult, RpcErr> {
+        let method = req.method_name();
+        let span = tracing::info_span!("hub.execute_local", rpc.method = method);
+        async move {
+            let core_id = self.local_core_id().await;
+            match req {
+                DomainRequest::StateSnapshot { target } => {
+                    let snap_span = tracing::info_span!(
+                        "hub.state_snapshot",
+                        threads = tracing::field::Empty,
+                        projects = tracing::field::Empty,
+                        remotes = tracing::field::Empty
+                    );
+                    async move {
+                        let cs = self.core_client.snapshot().await;
+                        let cleanup = self.last_cleanup.read().await.clone();
+                        let tables = self
+                            .store
+                            .cached_tables_for_snapshot()
+                            .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+
+                        let mut total_threads = tables.threads.len() as i64;
+                        let mut total_projects = tables.projects.len() as i64;
+                        let local_borrowed = LocalSnapshotBorrowed {
+                            core_id: &core_id,
+                            machine: None,
+                            head_seq: tables.head_seq,
+                            projects: &tables.projects,
+                            threads: &tables.threads,
+                            settings: &tables.settings,
+                            git_cache: &tables.git_cache,
+                            pr_cache: &tables.pr_cache,
+                            machines: &cs.machines,
+                            cleanup: &cleanup,
+                        };
+
+                        if target.target_core.as_deref() == Some("all")
+                            || (target.target_core.is_none() && target.machine.is_none())
+                        {
+                            let peers: Vec<PeerStatusInfo> =
+                                self.peer_statuses.read().await.values().cloned().collect();
+                            let remotes = self.remote_snapshots.read().await;
+                            let aliases = self.core_to_alias.read().await;
+                            let remote_count = remotes.len() as i64;
+
+                            let mut machines_map: BTreeMap<&str, MachineEntry<'_>> =
+                                BTreeMap::new();
+                            machines_map
+                                .insert(core_id.as_str(), MachineEntry::Local(local_borrowed));
+
+                            for (rcid, rsnap) in remotes.iter() {
+                                total_threads += rsnap.threads.len() as i64;
+                                total_projects += rsnap.projects.len() as i64;
+                                let entry = if let Some(alias) = aliases.get(rcid) {
+                                    if rsnap.machine.as_deref() == Some(alias.as_str()) {
+                                        Cow::Borrowed(rsnap)
+                                    } else {
+                                        let mut cloned = rsnap.clone();
+                                        stamp_machine_alias(&mut cloned, alias);
+                                        Cow::Owned(cloned)
+                                    }
+                                } else {
+                                    Cow::Borrowed(rsnap)
+                                };
+                                machines_map.insert(rcid.as_str(), MachineEntry::Remote(entry));
+                            }
+                            tracing::Span::current().record("threads", total_threads);
+                            tracing::Span::current().record("projects", total_projects);
+                            tracing::Span::current().record("remotes", remote_count);
+                            Ok(encode_direct_result(
+                                codec,
+                                &AllSnapshotsResp {
+                                    local_core_id: &core_id,
+                                    machines: machines_map,
+                                    peers,
+                                },
+                            ))
+                        } else {
+                            tracing::Span::current().record("threads", total_threads);
+                            tracing::Span::current().record("projects", total_projects);
+                            tracing::Span::current().record("remotes", 0_i64);
+                            Ok(encode_direct_result(
+                                codec,
+                                &SingleSnapshotResp {
+                                    local_core_id: &core_id,
+                                    snapshot: local_borrowed,
+                                },
+                            ))
+                        }
+                    }
+                    .instrument(snap_span)
+                    .await
+                }
+                DomainRequest::SyncSince { after_seq, .. } => {
+                    match self
+                        .store
+                        .sync_since_cached(after_seq)
+                        .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
+                    {
+                        CachedSyncOutcome::Delta { head_seq, events } => Ok(encode_direct_result(
+                            codec,
+                            &SyncDeltaResp {
+                                mode: "delta",
+                                core_id: &core_id,
+                                head_seq,
+                                events: &events,
+                            },
+                        )),
+                        CachedSyncOutcome::FullSnapshotRequired { tables } => {
+                            let cs = self.core_client.snapshot().await;
+                            let cleanup = self.last_cleanup.read().await.clone();
+                            let local_borrowed = LocalSnapshotBorrowed {
+                                core_id: &core_id,
+                                machine: None,
+                                head_seq: tables.head_seq,
+                                projects: &tables.projects,
+                                threads: &tables.threads,
+                                settings: &tables.settings,
+                                git_cache: &tables.git_cache,
+                                pr_cache: &tables.pr_cache,
+                                machines: &cs.machines,
+                                cleanup: &cleanup,
+                            };
+                            Ok(encode_direct_result(
+                                codec,
+                                &SyncSnapshotResp {
+                                    mode: "snapshot",
+                                    core_id: &core_id,
+                                    head_seq: tables.head_seq,
+                                    snapshot: local_borrowed,
+                                },
+                            ))
+                        }
+                    }
+                }
+                other => self
+                    .execute_local_json(codec, core_id, other)
+                    .await
+                    .map(RpcResult::Json),
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn execute_local_json(
+        self: &Arc<Self>,
+        codec: &dyn WireCodec,
+        core_id: String,
+        req: DomainRequest,
+    ) -> Result<Value, RpcErr> {
+        match req {
+            DomainRequest::ProtocolDescribe => Ok(codec.describe()),
+            DomainRequest::PeerRefresh => {
+                let _ = self.core_client.list_machines().await;
+                self.reconcile_peers().await;
+                let peers: Vec<PeerStatusInfo> =
+                    self.peer_statuses.read().await.values().cloned().collect();
+                Ok(json!({ "peers": peers }))
+            }
+            DomainRequest::StateSnapshot { .. } | DomainRequest::SyncSince { .. } => {
+                unreachable!("handled in execute_local")
+            }
+            DomainRequest::ThreadPin { tab_id, pinned, .. } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                if pinned {
+                    m.pinned_at = Some(now);
+                    m.snoozed_until = None;
+                    m.snoozed_at = None;
+                    m.woke_from_snooze = false;
+                    m.settled = false;
+                    m.settled_at = None;
+                    m.settled_reason = None;
+                    m.settled_while_working = false;
+                } else {
+                    m.pinned_at = None;
+                }
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                Ok(json!({ "seq": ev.seq, "thread": m }))
+            }
+            DomainRequest::ThreadSettle {
+                tab_id,
+                settled,
+                reason,
+                ..
+            } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                if settled {
+                    m.settled = true;
+                    m.settled_at = Some(now);
+                    m.settled_reason = Some(reason.unwrap_or_else(|| "manual".to_string()));
+                    m.settled_while_working = m.last_status == "working";
+                    m.snoozed_until = None;
+                    m.snoozed_at = None;
+                    m.woke_from_snooze = false;
+                    m.pinned_at = None;
+                } else {
+                    m.settled = false;
+                    m.settled_at = None;
+                    m.settled_reason = None;
+                    m.settled_while_working = false;
+                }
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                Ok(json!({ "seq": ev.seq, "thread": m }))
+            }
+            DomainRequest::ThreadSnooze {
+                tab_id, until_ms, ..
+            } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                m.snoozed_until = Some(until_ms);
+                m.snoozed_at = Some(now);
+                m.woke_from_snooze = false;
+                m.settled = false;
+                m.settled_at = None;
+                m.settled_reason = None;
+                m.settled_while_working = false;
+                m.pinned_at = None;
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+
+                let settings = self.store.get_settings_map().unwrap_or_default();
+                if settings
+                    .get("unloadSnoozedWhenIdle")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    let _ = unload_local_thread(
+                        &self.store,
+                        &self.core_client,
+                        &self.events,
+                        &core_id,
+                        &tab_id,
+                        false,
+                    )
+                    .await;
+                }
+                Ok(
+                    json!({ "seq": ev.seq, "thread": self.store.get_thread(&tab_id).ok().flatten().unwrap_or(m) }),
+                )
+            }
+            DomainRequest::ThreadWake { tab_id, .. } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                m.snoozed_until = None;
+                m.snoozed_at = None;
+                m.woke_from_snooze = false;
+                m.settled = false;
+                m.settled_at = None;
+                m.settled_reason = None;
+                m.settled_while_working = false;
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                Ok(json!({ "seq": ev.seq, "thread": m }))
+            }
+            DomainRequest::ThreadDismissWoke { tab_id, .. } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                m.woke_from_snooze = false;
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                Ok(json!({ "seq": ev.seq, "thread": m }))
+            }
+            DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                m.unread = unread;
+                if !unread {
+                    m.seen_turn = m.last_turn;
+                }
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                Ok(json!({ "seq": ev.seq, "thread": m }))
+            }
+            DomainRequest::ThreadMarkSeen {
+                tab_id, seen_turn, ..
+            } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                m.unread = false;
+                m.seen_turn = seen_turn.max(m.last_turn);
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                Ok(json!({ "seq": ev.seq, "thread": m }))
+            }
+            DomainRequest::ThreadRename { tab_id, title, .. } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                if let Some(clean) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    m.title = clean.to_string();
+                    m.title_source = "manual".to_string();
+                } else {
+                    m.title_source = "auto".to_string();
+                }
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                Ok(json!({ "seq": ev.seq, "thread": m }))
+            }
+            DomainRequest::ThreadArchive {
+                tab_id, archived, ..
+            } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                if archived {
+                    m.archived_at = Some(now);
+                    m.settled = true;
+                    if m.settled_at.is_none() {
+                        m.settled_at = Some(now);
+                    }
+                    m.pinned_at = None;
+                    m.snoozed_until = None;
+                } else {
+                    m.archived_at = None;
+                    m.settled = false;
+                    m.settled_at = None;
+                }
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                if archived {
+                    let _ = unload_local_thread(
+                        &self.store,
+                        &self.core_client,
+                        &self.events,
+                        &core_id,
+                        &tab_id,
+                        true,
+                    )
+                    .await;
+                }
+                Ok(
+                    json!({ "seq": ev.seq, "thread": self.store.get_thread(&tab_id).ok().flatten().unwrap_or(m) }),
+                )
+            }
+            DomainRequest::ThreadDelete { tab_id, .. } => {
+                let cs = self.core_client.snapshot().await;
+                for p in cs.panes.iter().filter(|p| p.tab == tab_id) {
+                    if let Some(ref tid) = p.terminal {
+                        let _ = self.core_client.kill_terminal(tid).await;
+                        let _ = self.core_client.rm_terminal(tid).await;
+                    }
+                }
+                if let Some(ev) = self
+                    .store
+                    .delete_thread(&tab_id)
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
+                {
+                    let _ = self.events.send(DomainEvent::StatePatch {
+                        core_id: core_id.clone(),
+                        machine: None,
+                        seq: ev.seq,
+                        kind: ev.kind,
+                        entity_id: ev.entity_id,
+                        payload: ev.payload,
+                    });
+                    Ok(json!({ "seq": ev.seq, "deleted": true }))
+                } else {
+                    Ok(json!({ "deleted": false }))
+                }
+            }
+            DomainRequest::ThreadUnload { tab_id, force, .. } => {
+                let unloaded = unload_local_thread(
+                    &self.store,
+                    &self.core_client,
+                    &self.events,
+                    &core_id,
+                    &tab_id,
+                    force,
+                )
+                .await;
+                Ok(json!({
+                    "unloaded": unloaded,
+                    "thread": self.store.get_thread(&tab_id).ok().flatten(),
+                }))
+            }
+            DomainRequest::ThreadAckDormantPane { tab_id, .. } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                m.dormant_pane_synced = true;
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                Ok(json!({ "seq": ev.seq, "thread": m }))
+            }
+            DomainRequest::ThreadResume {
+                tab_id,
+                fallback_snapshot,
+                ..
+            } => {
+                let now = now_ms();
+                let mut m = self.get_or_init_thread(&tab_id, now);
+                let mut snap = m.snapshot.clone().unwrap_or_else(|| ThreadSnapshot {
+                    tab_id: tab_id.clone(),
+                    agent: "shell".into(),
+                    machine: None,
+                    session_id: String::new(),
+                    session_file: String::new(),
+                    session_file_exists: false,
+                    cwd: clean_display_path(&home_dir()),
+                    branch: None,
+                    is_scratch: false,
+                    title: m.title.clone(),
+                    preview_lines: vec![],
+                    captured_at: now,
+                });
+                if let Some(fb) = fallback_snapshot.as_ref().and_then(|v| v.as_object()) {
+                    if snap.cwd.is_empty() {
+                        if let Some(c) = fb.get("cwd").and_then(|v| v.as_str()) {
+                            snap.cwd = c.to_string();
+                        }
+                    }
+                    if snap.agent == "shell" || snap.agent.is_empty() {
+                        if let Some(a) = fb.get("agent").and_then(|v| v.as_str()) {
+                            snap.agent = a.to_string();
+                        }
+                    }
+                    if snap.session_id.is_empty() {
+                        if let Some(sid) = fb.get("sessionId").and_then(|v| v.as_str()) {
+                            snap.session_id = sid.to_string();
+                        }
+                    }
+                    if snap.session_file.is_empty() {
+                        if let Some(sf) = fb.get("sessionFile").and_then(|v| v.as_str()) {
+                            snap.session_file = sf.to_string();
+                            snap.session_file_exists = std::path::Path::new(sf).is_file();
+                        }
+                    }
+                }
+                let argv = build_resume_command(&snap, &self.paths.app_home);
+                m.unloaded = false;
+                m.dormant_pane_synced = true;
+                m.snapshot = Some(snap.clone());
+                m.updated_at = now;
+                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                Ok(json!({
+                    "seq": ev.seq,
+                    "argv": argv,
+                    "cwd": snap.cwd,
+                    "snapshot": snap,
+                    "thread": m,
+                }))
+            }
+            DomainRequest::ProjectUpsert {
+                folder,
+                name,
+                custom_name,
+                color,
+                custom_color,
+                allow_home_git,
+                ..
+            } => {
+                let norm = normalize_folder(&folder);
+                let settings = self.store.get_settings_map().unwrap_or_default();
+                if norm.is_empty() || is_scratch_folder(&norm, &settings) {
+                    return Ok(json!({ "skipped": true }));
+                }
+                if is_home_folder(&norm) && !allow_home_git {
+                    let is_git = self
+                        .store
+                        .get_git_cache(&norm)
+                        .ok()
+                        .flatten()
+                        .map(|g| g.is_git || g.common_dir.is_some())
+                        .unwrap_or(false);
+                    if !is_git {
+                        return Ok(json!({ "skipped": true }));
+                    }
+                }
+                let key = format!("local::{}", norm);
+                let existing = self.store.list_projects().unwrap_or_default();
+                let prev = existing.get(&key).cloned();
+                let now = now_ms();
+                let other_colors: Vec<String> = existing
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != key)
+                    .filter_map(|(_, v)| v.color.clone())
+                    .collect();
+                let fallback_name = std::path::Path::new(&norm)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Project")
+                    .to_string();
+                let resolved_name = if custom_name == Some(true) {
+                    name.unwrap_or(fallback_name)
+                } else if let Some(ref p) = prev {
+                    if p.custom_name {
+                        p.name.clone()
+                    } else {
+                        name.unwrap_or(fallback_name)
+                    }
+                } else {
+                    name.unwrap_or(fallback_name)
+                };
+                let resolved_color = color
+                    .or_else(|| prev.as_ref().and_then(|p| p.color.clone()))
+                    .unwrap_or_else(|| pick_distinct_color(&other_colors, &norm));
+                let rec = ProjectRecord {
+                    key: key.clone(),
+                    folder: norm.clone(),
+                    machine: None,
+                    name: resolved_name,
+                    custom_name: custom_name
+                        .unwrap_or_else(|| prev.as_ref().map(|p| p.custom_name).unwrap_or(false)),
+                    color: Some(resolved_color),
+                    custom_color: custom_color
+                        .unwrap_or_else(|| prev.as_ref().map(|p| p.custom_color).unwrap_or(false)),
+                    favicon_path: prev
+                        .as_ref()
+                        .map(|p| p.favicon_path.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| detect_project_favicon(&norm, &self.paths.app_home)),
+                    favicon_checked_at: prev.as_ref().map(|p| p.favicon_checked_at).unwrap_or(now),
+                    sort_order: prev
+                        .as_ref()
+                        .map(|p| p.sort_order)
+                        .unwrap_or(existing.len() as i32),
+                    created_at: prev.as_ref().map(|p| p.created_at).unwrap_or(now),
+                    updated_at: now,
+                    archived_at: None,
+                };
+                let (seq, ev) = self
+                    .store
+                    .upsert_project(&rec)
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                let _ = self.events.send(DomainEvent::StatePatch {
+                    core_id: core_id.clone(),
+                    machine: None,
+                    seq,
+                    kind: ev.kind,
+                    entity_id: ev.entity_id,
+                    payload: ev.payload,
+                });
+                Ok(json!({ "seq": seq, "project": rec }))
+            }
+            DomainRequest::ProjectRename { key, name, .. } => {
+                let Some(mut rec) = self.store.get_project(&key).ok().flatten() else {
+                    return Err(RpcErr::new(
+                        "not_found",
+                        format!("Project not found: {}", key),
+                    ));
+                };
+                rec.name = name;
+                rec.custom_name = true;
+                rec.updated_at = now_ms();
+                let (seq, ev) = self
+                    .store
+                    .upsert_project(&rec)
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                let _ = self.events.send(DomainEvent::StatePatch {
+                    core_id: core_id.clone(),
+                    machine: None,
+                    seq,
+                    kind: ev.kind,
+                    entity_id: ev.entity_id,
+                    payload: ev.payload,
+                });
+                Ok(json!({ "seq": seq, "project": rec }))
+            }
+            DomainRequest::ProjectSetColor { key, color, .. } => {
+                let mut rec = if color.is_some() {
+                    let Some(r) = self.store.get_project(&key).ok().flatten() else {
+                        return Err(RpcErr::new(
+                            "not_found",
+                            format!("Project not found: {}", key),
+                        ));
+                    };
+                    r
+                } else {
+                    let existing = self.store.list_projects().unwrap_or_default();
+                    let Some(mut r) = existing.get(&key).cloned() else {
+                        return Err(RpcErr::new(
+                            "not_found",
+                            format!("Project not found: {}", key),
+                        ));
+                    };
+                    let other_colors: Vec<String> = existing
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != key)
+                        .filter_map(|(_, v)| v.color.clone())
+                        .collect();
+                    r.color = Some(pick_distinct_color(&other_colors, &r.folder));
+                    r
+                };
+                if color.is_some() {
+                    rec.color = color.clone();
+                }
+                rec.custom_color = color.is_some();
+                rec.updated_at = now_ms();
+                let (seq, ev) = self
+                    .store
+                    .upsert_project(&rec)
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                let _ = self.events.send(DomainEvent::StatePatch {
+                    core_id: core_id.clone(),
+                    machine: None,
+                    seq,
+                    kind: ev.kind,
+                    entity_id: ev.entity_id,
+                    payload: ev.payload,
+                });
+                Ok(json!({ "seq": seq, "project": rec }))
+            }
+            DomainRequest::ProjectReorder { order, .. } => {
+                let mut patch = Map::new();
+                patch.insert("projectOrder".into(), json!(order));
+                let ev = self
+                    .store
+                    .update_settings_patch(&patch)
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                let _ = self.events.send(DomainEvent::StatePatch {
+                    core_id: core_id.clone(),
+                    machine: None,
+                    seq: ev.seq,
+                    kind: ev.kind,
+                    entity_id: ev.entity_id,
+                    payload: ev.payload.clone(),
+                });
+                Ok(json!({ "seq": ev.seq, "settings": ev.payload }))
+            }
+            DomainRequest::ProjectRemove { key, .. } => {
+                if let Some(ev) = self
+                    .store
+                    .remove_project(&key)
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
+                {
+                    let _ = self.events.send(DomainEvent::StatePatch {
+                        core_id: core_id.clone(),
+                        machine: None,
+                        seq: ev.seq,
+                        kind: ev.kind,
+                        entity_id: ev.entity_id,
+                        payload: ev.payload,
+                    });
+                    Ok(json!({ "seq": ev.seq, "removed": true }))
+                } else {
+                    Ok(json!({ "removed": false }))
+                }
+            }
+            DomainRequest::SettingsUpdate { patch, .. } => {
+                let ev = self
+                    .store
+                    .update_settings_patch(&patch)
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                let _ = self.events.send(DomainEvent::StatePatch {
+                    core_id: core_id.clone(),
+                    machine: None,
+                    seq: ev.seq,
+                    kind: ev.kind,
+                    entity_id: ev.entity_id,
+                    payload: ev.payload.clone(),
+                });
+                Ok(json!({ "seq": ev.seq, "settings": ev.payload }))
+            }
+            DomainRequest::SettingsResetMachine { key, .. } => {
+                let ev = if let Some(ref k) = key {
+                    if k == "worktreeCleanup" {
+                        let mut p = Map::new();
+                        p.insert(
+                            "worktreeCleanup".into(),
+                            serde_json::from_str(DEFAULT_WORKTREE_CLEANUP_JSON)
+                                .unwrap_or(json!({})),
+                        );
+                        self.store.update_settings_patch(&p)
+                    } else {
+                        self.store.reset_settings_keys(&[k.as_str()])
+                    }
+                } else {
+                    let defaults = default_synced_settings_map();
+                    self.store.update_settings_patch(&defaults)
+                }
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+
+                let _ = self.events.send(DomainEvent::StatePatch {
+                    core_id: core_id.clone(),
+                    machine: None,
+                    seq: ev.seq,
+                    kind: ev.kind,
+                    entity_id: ev.entity_id,
+                    payload: ev.payload.clone(),
+                });
+                Ok(json!({ "seq": ev.seq, "settings": ev.payload }))
+            }
+            DomainRequest::FsDirs {
+                path,
+                show_hidden,
+                offset,
+                limit,
+                query,
+                ..
+            } => {
+                let res = tokio::task::spawn_blocking(move || {
+                    list_dirs(&path, show_hidden, offset, limit, &query)
+                })
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(serde_json::to_value(res).unwrap_or(Value::Null))
+            }
+            DomainRequest::FsFiles {
+                path,
+                offset,
+                limit,
+                query,
+                ..
+            } => {
+                let res =
+                    tokio::task::spawn_blocking(move || list_files(&path, offset, limit, &query))
+                        .await
+                        .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(serde_json::to_value(res).unwrap_or(Value::Null))
+            }
+            DomainRequest::FsRepos {
+                limit,
+                mut root_specs,
+                ..
+            } => {
+                if root_specs.is_empty() {
+                    let s = self.store.get_settings_map().unwrap_or_default();
+                    if let Some(base) = s.get("projectsBaseDir").and_then(|v| v.as_str()) {
+                        let tr = base.trim();
+                        if !tr.is_empty() {
+                            root_specs.push(format!("2:{}", tr));
+                        }
+                    }
+                    for rel in [
+                        "workspace",
+                        "Projects",
+                        "projects",
+                        "code",
+                        "dev",
+                        "src",
+                        "repos",
+                    ] {
+                        root_specs.push(format!("2:~/{}", rel));
+                    }
+                    root_specs.push("1:~".to_string());
+                }
+                let items = tokio::task::spawn_blocking(move || discover_repos(limit, &root_specs))
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(json!({ "repos": items }))
+            }
+            DomainRequest::FsStat { path, .. } => {
+                let res = tokio::task::spawn_blocking(move || stat_path(&path))
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(res)
+            }
+            DomainRequest::FsClone {
+                url, dest_folder, ..
+            } => {
+                let res = tokio::task::spawn_blocking(move || clone_repo(&url, &dest_folder))
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(res)
+            }
+            DomainRequest::FsDiff { cwd, .. } => Ok(git_diff_for_dir_async(&cwd).await),
+            DomainRequest::EnvProbeAgents { .. } => {
+                let res = tokio::task::spawn_blocking(probe_agents)
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(res)
+            }
+            DomainRequest::WorkspacePrepareThread {
+                folder,
+                worktree_mode,
+                branch_name,
+                is_scratch,
+                agent,
+                name,
+                prompt_text,
+                ..
+            } => {
+                let settings = self.store.get_settings_map().unwrap_or_default();
+                let app_home = self.paths.app_home.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    prepare_thread_workspace(
+                        &folder,
+                        worktree_mode.as_deref(),
+                        branch_name.as_deref(),
+                        is_scratch,
+                        agent.as_deref(),
+                        name.as_deref(),
+                        prompt_text.as_deref(),
+                        &settings,
+                        &app_home,
+                    )
+                })
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(res)
+            }
+            DomainRequest::GitRefresh { folders, force, .. } => {
+                let poll_secs = self
+                    .store
+                    .get_settings_map()
+                    .ok()
+                    .and_then(|m| m.get("prPollSeconds").and_then(|v| v.as_i64()))
+                    .unwrap_or(60)
+                    .clamp(10, 3600);
+                let res = self
+                    .git_pr
+                    .refresh_folders_detailed(
+                        &self.store,
+                        &self.events,
+                        &core_id,
+                        folders,
+                        force,
+                        poll_secs,
+                    )
+                    .await;
+                Ok(json!({
+                    "gitCount": res.git_changed,
+                    "prCount": res.pr_changed,
+                    "git": res.git_records,
+                }))
+            }
+            DomainRequest::PrList { folders, .. } => Ok(self.git_pr.list_prs(folders).await),
+            DomainRequest::CleanupRun { force, .. } => {
+                let res = run_storage_cleanup(
+                    &self.store,
+                    &self.core_client,
+                    &self.events,
+                    &core_id,
+                    force,
+                )
+                .await;
+                *self.last_cleanup.write().await = res.clone();
+                Ok(res)
+            }
+        }
+    }
+
+    fn get_or_init_thread(&self, tab_id: &str, now: i64) -> ThreadRecord {
+        if let Ok(Some(m)) = self.store.get_thread(tab_id) {
+            return m;
+        }
+        ThreadRecord {
+            id: tab_id.to_string(),
+            space_id: String::new(),
+            title: "Thread".into(),
+            title_source: "auto".into(),
+            _last_seen_tab_name: String::new(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
+            created_at: now,
+            updated_at: now,
+            last_activity_at: now,
+            last_status: "idle".into(),
+            working_since: None,
+            working_left_at: None,
+            settled: false,
+            settled_at: None,
+            settled_reason: None,
+            settled_while_working: false,
+            snoozed_until: None,
+            snoozed_at: None,
+            woke_from_snooze: false,
+            pinned_at: None,
+            archived_at: None,
+            seen_turn: 0,
+            last_turn: 0,
+            unread: false,
+            unloaded: false,
+            unloaded_at: None,
+            dormant_pane_synced: true,
+            pending_close_panes: vec![],
+            snapshot: None,
+        }
+    }
+
+    fn save_and_emit_thread(
+        &self,
+        core_id: &str,
+        rec: &ThreadRecord,
+    ) -> Result<crate::protocol::domain::EventLogEntry, RpcErr> {
+        let ev = self
+            .store
+            .upsert_thread(rec)
+            .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+        let _ = self.events.send(DomainEvent::StatePatch {
+            core_id: core_id.to_string(),
+            machine: None,
+            seq: ev.seq,
+            kind: ev.kind.clone(),
+            entity_id: ev.entity_id.clone(),
+            payload: ev.payload.clone(),
+        });
+        Ok(ev)
+    }
+
+    pub async fn reconcile_peers(self: &Arc<Self>) {
+        let span = tracing::info_span!("hub.reconcile_peers");
+        async move {
+            let snap = self.core_client.snapshot().await;
+            let mut desired: BTreeMap<String, (String, String, bool, Option<String>, String)> =
+                BTreeMap::new();
+
+            {
+                let mut a2c = self.alias_to_core.write().await;
+                let mut c2a = self.core_to_alias.write().await;
+                a2c.clear();
+                c2a.clear();
+                for m in &snap.machines {
+                    let cid = m.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let target = m
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let via = m.get("via").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let session = m
+                        .get("session")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string());
+                    let hc_state = m.get("state").and_then(|v| v.as_str()).unwrap_or("unknown");
+                    if cid.is_empty() || name.is_empty() || target.is_empty() {
+                        continue;
+                    }
+                    a2c.insert(name.to_string(), cid.to_string());
+                    c2a.insert(cid.to_string(), name.to_string());
+                    desired.insert(
+                        cid.to_string(),
+                        (
+                            name.to_string(),
+                            target.to_string(),
+                            via,
+                            session,
+                            hc_state.to_string(),
+                        ),
+                    );
+                }
+            }
+
+            let mut conns = self.peer_conns.lock().await;
+            let existing_keys: Vec<String> = conns.keys().cloned().collect();
+            for k in existing_keys {
+                if !desired.contains_key(&k) {
+                    if let Some(old) = conns.remove(&k) {
+                        let _ = old.stop_tx.send(true);
+                    }
+                    self.peer_statuses.write().await.remove(&k);
+                    self.remote_snapshots.write().await.remove(&k);
+                }
+            }
+
+            for (cid, (name, target, via, session, hc_state)) in desired {
+                if hc_state == "unreachable" || hc_state == "needs_login" {
+                    continue;
+                }
+                if conns.contains_key(&cid) {
+                    continue;
+                }
+                let (req_tx, req_rx) = mpsc::unbounded_channel();
+                let (stop_tx, stop_rx) = watch::channel(false);
+                conns.insert(
+                    cid.clone(),
+                    PeerConnection {
+                        core_id: cid.clone(),
+                        local_alias: name.clone(),
+                        req_tx,
+                        stop_tx,
+                    },
+                );
+                let hub = Arc::clone(self);
+                tokio::spawn(async move {
+                    run_ssh_peer_loop(hub, cid, name, target, via, session, req_rx, stop_rx).await;
+                });
+            }
+        }
+        .instrument(span)
+        .await
+    }
+}
+
+fn stamp_machine_alias(snap: &mut MachineStateSnapshot, alias: &str) {
+    snap.machine = Some(alias.to_string());
+    for proj in snap.projects.values_mut() {
+        proj.machine = Some(alias.to_string());
+    }
+    for tr in snap.threads.values_mut() {
+        if let Some(ref mut sn) = tr.snapshot {
+            sn.machine = Some(alias.to_string());
+        }
+    }
+    for gi in snap.git_cache.values_mut() {
+        gi.machine = Some(alias.to_string());
+    }
+    for pr in snap.pr_cache.values_mut() {
+        pr.machine = Some(alias.to_string());
+    }
+}
+
+fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ssh_peer_loop(
+    hub: Arc<Hub>,
+    core_id: String,
+    local_alias: String,
+    target: String,
+    via: bool,
+    session: Option<String>,
+    mut req_rx: mpsc::UnboundedReceiver<PeerRpcRequest>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut backoff_ms = 1000u64;
+    let mut last_seq: i64 = 0;
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        update_peer_status(
+            &hub,
+            PeerStatusInfo {
+                core_id: core_id.clone(),
+                name: local_alias.clone(),
+                target: target.clone(),
+                via,
+                state: "connecting".into(),
+                daemon_version: None,
+                protocol_version: None,
+                protocol_mismatch: false,
+                error_code: None,
+                message: None,
+                head_seq: last_seq,
+            },
+        )
+        .await;
+
+        let connect_args = match session.as_deref() {
+            Some(s) if !s.is_empty() => {
+                format!("herdr-keepd connect --session {}", shell_quote_single(s))
+            }
+            _ => "herdr-keepd connect".to_string(),
+        };
+        let remote_script = format!(
+            "PATH=\"$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:$HOME/.local/bin:$HOME/.config/herdr-app/bin:$PATH\"; exec {}",
+            connect_args
+        );
+        let remote_cmd = format!("sh -c {}", shell_quote_single(&remote_script));
+
+        let mut cmd = if via {
+            let parts: Vec<&str> = target.split_whitespace().collect();
+            if parts.is_empty() {
+                break;
+            }
+            let mut c = Command::new(parts[0]);
+            for arg in &parts[1..] {
+                c.arg(arg);
+            }
+            c.arg(&remote_cmd);
+            c
+        } else {
+            let mut c = Command::new("ssh");
+            c.args([
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=4",
+                &target,
+                &remote_cmd,
+            ]);
+            c
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                update_peer_status(
+                    &hub,
+                    PeerStatusInfo {
+                        core_id: core_id.clone(),
+                        name: local_alias.clone(),
+                        target: target.clone(),
+                        via,
+                        state: "unreachable".into(),
+                        daemon_version: None,
+                        protocol_version: None,
+                        protocol_mismatch: false,
+                        error_code: Some("spawn_failed".into()),
+                        message: Some(e.to_string()),
+                        head_seq: last_seq,
+                    },
+                )
+                .await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    _ = stop_rx.changed() => { break; }
+                }
+                backoff_ms = (backoff_ms * 2).min(30_000);
+                continue;
+            }
+        };
+
+        let Some(mut stdin) = child.stdin.take() else {
+            break;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            break;
+        };
+        let mut reader = BufReader::new(stdout);
+
+        let local_cid = hub.local_core_id().await;
+        let local_range = server_schema_range();
+        let peer_hello = json!({
+            "type": "peer_hello",
+            "id": "ph-1",
+            "peer_core_id": local_cid,
+            "peer_version": crate::protocol::SERVER_RELEASE_VERSION,
+            "schema_range": local_range,
+        });
+        let mut line = serde_json::to_string(&peer_hello).unwrap_or_default();
+        line.push('\n');
+        if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+            let _ = child.kill().await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                _ = stop_rx.changed() => { break; }
+            }
+            continue;
+        }
+
+        let mut welcome_buf = String::new();
+        let read_ok =
+            tokio::time::timeout(Duration::from_secs(12), reader.read_line(&mut welcome_buf)).await;
+        let Ok(Ok(n)) = read_ok else {
+            let _ = child.kill().await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                _ = stop_rx.changed() => { break; }
+            }
+            backoff_ms = (backoff_ms * 2).min(30_000);
+            continue;
+        };
+        if n == 0 {
+            let _ = child.kill().await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                _ = stop_rx.changed() => { break; }
+            }
+            backoff_ms = (backoff_ms * 2).min(30_000);
+            continue;
+        }
+
+        let welcome: Value = serde_json::from_str(welcome_buf.trim()).unwrap_or(Value::Null);
+        if welcome.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let code = welcome
+                .pointer("/error/code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("peer_version_incompatible")
+                .to_string();
+            let msg = welcome
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Incompatible remote herdr-keepd")
+                .to_string();
+            update_peer_status(
+                &hub,
+                PeerStatusInfo {
+                    core_id: core_id.clone(),
+                    name: local_alias.clone(),
+                    target: target.clone(),
+                    via,
+                    state: "incompatible".into(),
+                    daemon_version: welcome
+                        .get("local_version")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    protocol_version: None,
+                    protocol_mismatch: true,
+                    error_code: Some(code),
+                    message: Some(msg),
+                    head_seq: last_seq,
+                },
+            )
+            .await;
+            let _ = child.kill().await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                _ = stop_rx.changed() => { break; }
+            }
+            continue;
+        }
+
+        let remote_range = welcome
+            .get("schema_range")
+            .and_then(|v| serde_json::from_value::<SchemaRange>(v.clone()).ok())
+            .unwrap_or(local_range);
+        let negotiated = match negotiate_peer(local_range, remote_range) {
+            Ok(v) if codec_for(v).is_some() => v,
+            Ok(_) | Err(_) => {
+                update_peer_status(
+                    &hub,
+                    PeerStatusInfo {
+                        core_id: core_id.clone(),
+                        name: local_alias.clone(),
+                        target: target.clone(),
+                        via,
+                        state: "incompatible".into(),
+                        daemon_version: welcome
+                            .get("local_version")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        protocol_version: None,
+                        protocol_mismatch: true,
+                        error_code: Some("peer_version_incompatible".into()),
+                        message: Some("Peer schema ranges do not overlap".into()),
+                        head_seq: last_seq,
+                    },
+                )
+                .await;
+                let _ = child.kill().await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = stop_rx.changed() => { break; }
+                }
+                continue;
+            }
+        };
+
+        backoff_ms = 1000;
+        let daemon_version = welcome
+            .get("local_version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        // Hydrate via state.snapshot or sync.since
+        let init_req = if last_seq > 0 {
+            json!({ "type": "req", "id": "sync-init", "method": "sync.since", "params": { "after_seq": last_seq } })
+        } else {
+            json!({ "type": "req", "id": "sync-init", "method": "state.snapshot", "params": {} })
+        };
+        let mut init_line = serde_json::to_string(&init_req).unwrap_or_default();
+        init_line.push('\n');
+        let _ = stdin.write_all(init_line.as_bytes()).await;
+        let _ = stdin.flush().await;
+
+        let mut pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>> = HashMap::new();
+        loop {
+            let mut rbuf = String::new();
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        let _ = child.kill().await;
+                        return;
+                    }
+                }
+                Some((id, method, params, tx)) = req_rx.recv() => {
+                    pending.insert(id.clone(), tx);
+                    let frame = json!({ "type": "req", "id": id, "method": method, "params": params });
+                    let mut out = serde_json::to_string(&frame).unwrap_or_default();
+                    out.push('\n');
+                    if stdin.write_all(out.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                        break;
+                    }
+                }
+                read_res = reader.read_line(&mut rbuf) => {
+                    let Ok(rn) = read_res else { break };
+                    if rn == 0 {
+                        break;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(rbuf.trim()) else { continue };
+                    let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    if typ == "res" {
+                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                        if id == "sync-init" {
+                            if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                                let res = v.get("result").cloned().unwrap_or(Value::Null);
+                                if let Some(snap_val) = res.get("snapshot") {
+                                    if let Ok(mut ms) = serde_json::from_value::<MachineStateSnapshot>(snap_val.clone()) {
+                                        last_seq = ms.head_seq;
+                                        stamp_machine_alias(&mut ms, &local_alias);
+                                        hub.remote_snapshots.write().await.insert(core_id.clone(), ms.clone());
+                                        let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: ms });
+                                    }
+                                } else if res.get("mode").and_then(|x| x.as_str()) == Some("delta") {
+                                    if let Some(hseq) = res.get("head_seq").and_then(|x| x.as_i64()) {
+                                        last_seq = hseq;
+                                    }
+                                    if let Some(arr) = res.get("events").and_then(|x| x.as_array()) {
+                                        for ev_val in arr {
+                                            if let Some(seq) = ev_val.get("seq").and_then(|x| x.as_i64()) {
+                                                let kind = ev_val.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                                let eid = ev_val.get("entity_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                                let payload = ev_val.get("payload").cloned().unwrap_or(Value::Null);
+                                                let _ = hub.events.send(DomainEvent::StatePatch {
+                                                    core_id: core_id.clone(),
+                                                    machine: Some(local_alias.clone()),
+                                                    seq,
+                                                    kind,
+                                                    entity_id: eid,
+                                                    payload,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                update_peer_status(&hub, PeerStatusInfo {
+                                    core_id: core_id.clone(),
+                                    name: local_alias.clone(),
+                                    target: target.clone(),
+                                    via,
+                                    state: "connected".into(),
+                                    daemon_version: daemon_version.clone(),
+                                    protocol_version: Some(negotiated),
+                                    protocol_mismatch: false,
+                                    error_code: None,
+                                    message: None,
+                                    head_seq: last_seq,
+                                }).await;
+                            }
+                        } else if let Some(tx) = pending.remove(id) {
+                            if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                                let _ = tx.send(Ok(v.get("result").cloned().unwrap_or(Value::Null)));
+                            } else {
+                                let code = v.pointer("/error/code").and_then(|x| x.as_str()).unwrap_or("internal_error");
+                                let msg = v.pointer("/error/message").and_then(|x| x.as_str()).unwrap_or("Remote error");
+                                let _ = tx.send(Err(RpcErr::new(code, msg)));
+                            }
+                        }
+                    } else if typ == "event" {
+                        let ev_name = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                        if ev_name == "state.patch" {
+                            if let Some(data) = v.get("data") {
+                                let seq = v.get("seq").and_then(|x| x.as_i64()).or_else(|| data.get("seq").and_then(|x| x.as_i64())).unwrap_or(0);
+                                if seq > last_seq {
+                                    last_seq = seq;
+                                }
+                                let kind = data.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let entity_id = data.get("entity_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let mut payload = data.get("payload").cloned().unwrap_or(Value::Null);
+                                if let Some(obj) = payload.as_object_mut() {
+                                    if kind == "upsert_project" || kind == "upsert_git_cache" || kind == "upsert_pr_cache" {
+                                        obj.insert("machine".into(), Value::String(local_alias.clone()));
+                                    }
+                                    if let Some(snap_obj) = obj.get_mut("snapshot").and_then(|s| s.as_object_mut()) {
+                                        snap_obj.insert("machine".into(), Value::String(local_alias.clone()));
+                                    }
+                                }
+                                let _ = hub.events.send(DomainEvent::StatePatch {
+                                    core_id: core_id.clone(),
+                                    machine: Some(local_alias.clone()),
+                                    seq,
+                                    kind,
+                                    entity_id,
+                                    payload,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = child.kill().await;
+        update_peer_status(
+            &hub,
+            PeerStatusInfo {
+                core_id: core_id.clone(),
+                name: local_alias.clone(),
+                target: target.clone(),
+                via,
+                state: "reconnecting".into(),
+                daemon_version: None,
+                protocol_version: None,
+                protocol_mismatch: false,
+                error_code: None,
+                message: None,
+                head_seq: last_seq,
+            },
+        )
+        .await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            _ = stop_rx.changed() => { break; }
+        }
+        backoff_ms = (backoff_ms * 2).min(30_000);
+    }
+}
+
+async fn update_peer_status(hub: &Hub, status: PeerStatusInfo) {
+    hub.peer_statuses
+        .write()
+        .await
+        .insert(status.core_id.clone(), status.clone());
+    let _ = hub.events.send(DomainEvent::PeerStatusChanged(status));
+}
+
+pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
+    match req {
+        DomainRequest::ProtocolDescribe => ("protocol.describe".into(), json!({})),
+        DomainRequest::StateSnapshot { .. } => ("state.snapshot".into(), json!({})),
+        DomainRequest::SyncSince { after_seq, .. } => {
+            ("sync.since".into(), json!({ "after_seq": after_seq }))
+        }
+        DomainRequest::ThreadPin { tab_id, pinned, .. } => (
+            "thread.pin".into(),
+            json!({ "tab_id": tab_id, "pinned": pinned }),
+        ),
+        DomainRequest::ThreadSettle {
+            tab_id,
+            settled,
+            reason,
+            ..
+        } => (
+            "thread.settle".into(),
+            json!({ "tab_id": tab_id, "settled": settled, "reason": reason }),
+        ),
+        DomainRequest::ThreadSnooze {
+            tab_id, until_ms, ..
+        } => (
+            "thread.snooze".into(),
+            json!({ "tab_id": tab_id, "until_ms": until_ms }),
+        ),
+        DomainRequest::ThreadWake { tab_id, .. } => {
+            ("thread.wake".into(), json!({ "tab_id": tab_id }))
+        }
+        DomainRequest::ThreadDismissWoke { tab_id, .. } => {
+            ("thread.dismiss_woke".into(), json!({ "tab_id": tab_id }))
+        }
+        DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => (
+            "thread.mark_unread".into(),
+            json!({ "tab_id": tab_id, "unread": unread }),
+        ),
+        DomainRequest::ThreadMarkSeen {
+            tab_id, seen_turn, ..
+        } => (
+            "thread.mark_seen".into(),
+            json!({ "tab_id": tab_id, "seen_turn": seen_turn }),
+        ),
+        DomainRequest::ThreadRename { tab_id, title, .. } => (
+            "thread.rename".into(),
+            json!({ "tab_id": tab_id, "title": title }),
+        ),
+        DomainRequest::ThreadArchive {
+            tab_id, archived, ..
+        } => (
+            "thread.archive".into(),
+            json!({ "tab_id": tab_id, "archived": archived }),
+        ),
+        DomainRequest::ThreadDelete { tab_id, .. } => {
+            ("thread.delete".into(), json!({ "tab_id": tab_id }))
+        }
+        DomainRequest::ThreadUnload { tab_id, force, .. } => (
+            "thread.unload".into(),
+            json!({ "tab_id": tab_id, "force": force }),
+        ),
+        DomainRequest::ThreadAckDormantPane { tab_id, .. } => (
+            "thread.ack_dormant_pane".into(),
+            json!({ "tab_id": tab_id }),
+        ),
+        DomainRequest::ThreadResume {
+            tab_id,
+            fallback_snapshot,
+            ..
+        } => (
+            "thread.resume".into(),
+            json!({ "tab_id": tab_id, "fallback_snapshot": fallback_snapshot }),
+        ),
+        DomainRequest::ProjectUpsert {
+            folder,
+            name,
+            custom_name,
+            color,
+            custom_color,
+            allow_home_git,
+            ..
+        } => (
+            "project.upsert".into(),
+            json!({ "folder": folder, "name": name, "custom_name": custom_name, "color": color, "custom_color": custom_color, "allow_home_git": allow_home_git }),
+        ),
+        DomainRequest::ProjectRename { key, name, .. } => {
+            ("project.rename".into(), json!({ "key": key, "name": name }))
+        }
+        DomainRequest::ProjectSetColor { key, color, .. } => (
+            "project.set_color".into(),
+            json!({ "key": key, "color": color }),
+        ),
+        DomainRequest::ProjectReorder { order, .. } => {
+            ("project.reorder".into(), json!({ "order": order }))
+        }
+        DomainRequest::ProjectRemove { key, .. } => {
+            ("project.remove".into(), json!({ "key": key }))
+        }
+        DomainRequest::SettingsUpdate { patch, .. } => {
+            ("settings.update".into(), json!({ "patch": patch }))
+        }
+        DomainRequest::SettingsResetMachine { key, .. } => {
+            ("settings.reset_machine".into(), json!({ "key": key }))
+        }
+        DomainRequest::FsDirs {
+            path,
+            show_hidden,
+            offset,
+            limit,
+            query,
+            ..
+        } => (
+            "fs.dirs".into(),
+            json!({ "path": path, "show_hidden": show_hidden, "offset": offset, "limit": limit, "query": query }),
+        ),
+        DomainRequest::FsFiles {
+            path,
+            offset,
+            limit,
+            query,
+            ..
+        } => (
+            "fs.files".into(),
+            json!({ "path": path, "offset": offset, "limit": limit, "query": query }),
+        ),
+        DomainRequest::FsRepos {
+            limit, root_specs, ..
+        } => (
+            "fs.repos".into(),
+            json!({ "limit": limit, "root_specs": root_specs }),
+        ),
+        DomainRequest::FsStat { path, .. } => ("fs.stat".into(), json!({ "path": path })),
+        DomainRequest::FsClone {
+            url, dest_folder, ..
+        } => (
+            "fs.clone".into(),
+            json!({ "url": url, "dest_folder": dest_folder }),
+        ),
+        DomainRequest::FsDiff { cwd, .. } => ("fs.diff".into(), json!({ "cwd": cwd })),
+        DomainRequest::EnvProbeAgents { .. } => ("env.probe_agents".into(), json!({})),
+        DomainRequest::WorkspacePrepareThread {
+            folder,
+            worktree_mode,
+            branch_name,
+            is_scratch,
+            agent,
+            name,
+            prompt_text,
+            ..
+        } => (
+            "workspace.prepare_thread".into(),
+            json!({ "folder": folder, "worktree_mode": worktree_mode, "branch_name": branch_name, "is_scratch": is_scratch, "agent": agent, "name": name, "prompt_text": prompt_text }),
+        ),
+        DomainRequest::GitRefresh { folders, force, .. } => (
+            "git.refresh".into(),
+            json!({ "folders": folders, "force": force }),
+        ),
+        DomainRequest::PrList { folders, .. } => ("pr.list".into(), json!({ "folders": folders })),
+        DomainRequest::CleanupRun { force, .. } => {
+            ("cleanup.run".into(), json!({ "force": force }))
+        }
+        DomainRequest::PeerRefresh => ("peer.refresh".into(), json!({})),
+    }
+}
