@@ -441,3 +441,13 @@ async fn main() {
         std::process::exit(code);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_version_command_parses() {
+        assert!(Cli::try_parse_from(["herdr-keepd", "version", "--json"]).is_ok());
+    }
+}

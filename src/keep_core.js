@@ -4976,3 +4976,5 @@ export async function createNewThread({ projectSpaceId, projectName = null, mach
     });
   }
 }
+
+// End of core module
