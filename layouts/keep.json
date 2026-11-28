@@ -1,0 +1,175 @@
+{
+  "id": "root",
+  "type": "row",
+  "titlebar": "none",
+  "traffic_lights": [12, 17],
+  "theme": {
+    "dark": "keep",
+    "light": "keep-light"
+  },
+  "background": "canvas",
+  "terminal_padding": [14, 12],
+  "divider": {
+    "width": 0,
+    "color": "border"
+  },
+  "children": [
+    {
+      "id": "sidebar",
+      "type": "column",
+      "size": {
+        "px": 312
+      },
+      "min": 252,
+      "max": 480,
+      "background": "chrome",
+      "resizable": false,
+      "children": [
+        {
+          "id": "side-head",
+          "type": "block",
+          "size": {
+            "px": 46
+          },
+          "window_drag": true,
+          "content": {
+            "mod": "keep-side-head"
+          }
+        },
+        {
+          "id": "threads-list",
+          "type": "block",
+          "size": {
+            "weight": 1
+          },
+          "content": {
+            "mod": "keep-sidebar"
+          }
+        }
+      ]
+    },
+    {
+      "id": "work",
+      "type": "column",
+      "background": "surface",
+      "resizable": false,
+      "children": [
+        {
+          "id": "header",
+          "type": "block",
+          "size": {
+            "px": 46
+          },
+          "window_drag": true,
+          "content": {
+            "mod": "keep-header"
+          }
+        },
+        {
+          "id": "banner",
+          "type": "block",
+          "size": {
+            "px": 40
+          },
+          "hidden": true,
+          "content": {
+            "mod": "keep-banner"
+          }
+        },
+        {
+          "id": "work-body",
+          "type": "row",
+          "padding": 0,
+          "gap": 0,
+          "divider": {
+            "width": 0,
+            "color": "border"
+          },
+          "children": [
+            {
+              "id": "active-tab",
+              "type": "block",
+              "content": {
+                "tab": "active",
+                "pane": {
+                  "gap": 4,
+                  "radius": 6,
+                  "background": "background",
+                  "lone": false,
+                  "border": {
+                    "width": 0,
+                    "color": "border"
+                  },
+                  "focus": {
+                    "width": 1,
+                    "color": "accent"
+                  },
+                  "header": {
+                    "content": {
+                      "mod": "pane"
+                    },
+                    "height": 34,
+                    "position": "top",
+                    "reveal": "hover"
+                  }
+                }
+              }
+            },
+            {
+              "id": "panel",
+              "type": "column",
+              "hidden": true,
+              "size": {
+                "px": 436
+              },
+              "min": 300,
+              "max": 840,
+              "background": "chrome",
+              "resizable": false,
+              "children": [
+                {
+                  "id": "panel-head",
+                  "type": "block",
+                  "size": {
+                    "px": 42
+                  },
+                  "content": {
+                    "mod": "keep-panel-head"
+                  }
+                },
+                {
+                  "id": "panel-body",
+                  "type": "stack",
+                  "active": "diff",
+                  "children": [
+                    {
+                      "id": "diff",
+                      "type": "block",
+                      "content": {
+                        "mod": "keep-diff"
+                      }
+                    },
+                    {
+                      "id": "files",
+                      "type": "block",
+                      "content": {
+                        "mod": "keep-files"
+                      }
+                    },
+                    {
+                      "id": "details",
+                      "type": "block",
+                      "content": {
+                        "mod": "keep-details"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

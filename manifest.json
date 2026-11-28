@@ -1,0 +1,35 @@
+{
+  "name": "herdr-keep",
+  "version": "0.1.0",
+  "description": "Persistent workspace keep-alive daemon (herdr-keepd), SQLite WAL state store, schema-versioned single-WebSocket SDK (KeepClient), themes, and event-driven workspace mods for Herdr.",
+  "minHerdrVersion": "0.1.17",
+  "clientSchemaVersion": 1,
+  "serverSchemaRange": {
+    "min": 1,
+    "max": 1
+  },
+  "layout": "keep",
+  "themes": [
+    "keep",
+    "keep-light"
+  ],
+  "mods": [
+    { "name": "keep-side-head", "manifest": { "place": "none" } },
+    { "name": "keep-sidebar", "manifest": { "place": "none" } },
+    { "name": "keep-header", "manifest": { "place": "none" } },
+    { "name": "keep-banner", "manifest": { "place": "none" } },
+    { "name": "keep-dormant", "manifest": { "place": "none", "focusable": true } },
+    { "name": "keep-panel-head", "manifest": { "place": "none" } },
+    { "name": "keep-diff", "manifest": { "place": "none" } },
+    { "name": "keep-files", "manifest": { "place": "none" } },
+    { "name": "keep-details", "manifest": { "place": "none" } },
+    { "name": "keep-snooze", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 360 } } },
+    { "name": "keep-project-filter", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 332 } } },
+    { "name": "keep-new-thread", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } } },
+    { "name": "keep-new-project", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } }, "folderBrowser": true },
+    { "name": "keep-context-menu", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 344 } } },
+    { "name": "keep-settings", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } }, "folderBrowser": true },
+    { "name": "keep-prs", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } } },
+    { "name": "keep-confirm", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "modal": true, "width": 1, "height": 1 } } }
+  ]
+}

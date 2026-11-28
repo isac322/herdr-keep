@@ -1,0 +1,226 @@
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { props, focused } from "herdr";
+import {
+  C,
+  I,
+  UI,
+  t,
+  getSettings,
+  getState,
+  buildSnoozePresetOptions,
+  snoozeThread,
+  wakeThread,
+  formatTimeLeft,
+  markPopupOpened,
+  markPopupClosed,
+  closePopupAction,
+  openSettingsDialog,
+  zedBtn,
+  zedRailRow,
+  zedPopupFrame,
+} from "./keep_core.js";
+
+export default class KeepSnooze extends View {
+  init(_props, cx) {
+    this.customText = "45m";
+    this.invalid = false;
+    this.input = InputState.new({ placeholder: t("snooze.placeholder"), value: "45m" });
+    this.input.on("change", (_e, c2) => {
+      this.customText = this.input.value();
+      this.invalid = false;
+      c2.notify();
+    });
+    this.input.on("submit", (_e, c2) => this.applyCustom(c2));
+    this.handle = cx.focus_handle();
+    this.input.focus();
+    const p = props();
+    if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
+  }
+
+  close() {
+    const p = props();
+    markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
+    this.input?.release();
+    this.handle?.release();
+  }
+
+  tabId() {
+    return props()?.tabId || focused()?.tab || null;
+  }
+
+  parseCustomMs(raw) {
+    const str = String(raw || "").trim().toLowerCase();
+    if (!str) return null;
+    const dur = str.match(/^(\d+(?:\.\d+)?)\s*(m|min|mins|분|h|hr|hrs|시간|d|day|days|일)?$/);
+    if (dur) {
+      const val = Number(dur[1]);
+      if (!Number.isFinite(val) || val <= 0) return null;
+      const u = dur[2] || "m";
+      const mins = u.startsWith("d") || u === "일" ? val * 1440 : u.startsWith("h") || u === "시간" ? val * 60 : val;
+      return Date.now() + Math.min(43200, Math.max(1, mins)) * 60000;
+    }
+    const clk = str.match(/^(\d{1,2}):(\d{2})$/);
+    if (clk) {
+      const hh = Number(clk[1]);
+      const mm = Number(clk[2]);
+      if (hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
+        const d = new Date();
+        d.setHours(hh, mm, 0, 0);
+        if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
+        return d.getTime();
+      }
+    }
+    return null;
+  }
+
+  applyCustom(cx = null) {
+    const id = this.tabId();
+    const until = this.parseCustomMs(this.customText);
+    if (id && until) {
+      snoozeThread(id, until);
+      closePopupAction(props());
+    } else if (cx) {
+      this.invalid = true;
+      cx.notify();
+    }
+  }
+
+  render(_cx) {
+    const c = C();
+    const s = getSettings();
+    const st = getState();
+    const id = this.tabId();
+    const meta = id ? st.threads[id] : null;
+    const isSnoozed = meta?.snoozedUntil != null && meta.snoozedUntil > Date.now() && !meta.wokeFromSnooze;
+    const options = buildSnoozePresetOptions(s.snoozePresets, Date.now(), s.timestampFormat);
+
+    return zedPopupFrame(c, {
+      id: "keep-snooze-popup",
+      width: 324,
+      onDismiss: () => closePopupAction(props()),
+      focusHandle: this.handle,
+      onKeyDown: (ev) => {
+        if (ev.key === "escape" || ev.key === "Escape") closePopupAction(props());
+      },
+      child: v_flex()
+        .w_full()
+        .bg(c.popover)
+        // Flush Picker Input Bar at top
+        .child(
+          h_flex()
+            .w_full()
+            .h(44)
+            .p(0)
+            .gap(0)
+            .bg(this.invalid ? c.errorSurface : c.chrome)
+            .items_center()
+            .child(
+              h_flex()
+                .flex_none()
+                .w(38)
+                .h_full()
+                .items_center()
+                .justify_center()
+                .child(svg(I("alarm-clock")).w(15).h(15).text_color(this.invalid ? c.error : c.dim))
+            )
+            .child(Input.new(this.input).flex_1().min_w(0).pr(8).text_size(UI.fsControl).text_color(c.fg))
+            .child(
+              zedBtn(c, {
+                id: "snz-custom-go",
+                label: t("snooze.set"),
+                variant: "primary",
+                flush: true,
+                minW: 58,
+                onClick: (_e, c2) => this.applyCustom(c2),
+              })
+            )
+        )
+        .when(this.invalid, (el) =>
+          el.child(div().px(12).py(6).bg(c.errorSurface).text_size(UI.fsMeta).text_color(c.error).child(t("snooze.invalidHint")))
+        )
+        // Borderless preset rows
+        .child(
+          v_flex()
+            .py(4)
+            .gap(0)
+            .when(isSnoozed, (el) =>
+              el.child(
+                zedRailRow(c, {
+                  id: "snz-wake-now",
+                  h: 38,
+                  px: 12,
+                  railColor: c.blocked,
+                  bg: c.blockedSurface,
+                  hoverBg: c.blockedSurface,
+                  onClick: () => {
+                    if (id) wakeThread(id);
+                    closePopupAction(props());
+                  },
+                  child: h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                      h_flex()
+                        .gap(8)
+                        .items_center()
+                        .child(svg(I("bell")).w(15).h(15).text_color(c.blocked))
+                        .child(div().text_size(UI.fsControl).font_medium().text_color(c.blocked).child(t("common.wakeNow")))
+                    )
+                    .child(div().text_size(UI.fsMeta).text_color(c.blocked).child(t("time.left", { time: formatTimeLeft(meta.snoozedUntil - Date.now()) }))),
+                })
+              )
+            )
+            .children(
+              options.map((opt, idx) =>
+                zedRailRow(c, {
+                  id: `snz-opt-${idx}`,
+                  h: 36,
+                  px: 12,
+                  bg: idx % 2 === 1 ? c.rowAlt : "#00000000",
+                  hoverBg: c.hover,
+                  onClick: () => {
+                    if (id) snoozeThread(id, opt.until);
+                    closePopupAction(props());
+                  },
+                  child: h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .child(
+                      h_flex()
+                        .gap(8)
+                        .items_center()
+                        .min_w(0)
+                        .child(svg(I("clock")).w(14).h(14).text_color(c.muted))
+                        .child(div().text_size(UI.fsControl).text_color(c.fg).truncate().child(opt.label))
+                    )
+                    .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(opt.sub)),
+                })
+              )
+            )
+        )
+        // Stepped footer row
+        .child(
+          zedRailRow(c, {
+            id: "snz-edit-options",
+            h: 38,
+            px: 12,
+            bg: c.chrome,
+            hoverBg: c.hover,
+            onClick: () => {
+              closePopupAction(props());
+              openSettingsDialog({ tab: "threads" });
+            },
+            child: h_flex()
+              .gap(8)
+              .items_center()
+              .child(svg(I("sliders")).w(15).h(15).text_color(c.muted))
+              .child(div().text_size(UI.fsSub).text_color(c.muted).child(t("snooze.editOptions"))),
+          })
+        ),
+    });
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "description": "Record Claude session ID into Herdr terminal labels",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{HOOK_COMMAND}}",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

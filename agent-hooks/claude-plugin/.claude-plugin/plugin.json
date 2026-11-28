@@ -1,0 +1,5 @@
+{
+  "name": "herdr-session",
+  "version": "1.0.0",
+  "description": "Record Claude Code session ID and transcript path into Herdr terminal labels for Strategy A unload/resume"
+}

@@ -1,0 +1,382 @@
+use super::domain::{DomainEvent, DomainRequest, TargetSpec};
+use super::{ProtocolError, WireCodec};
+use serde::Serialize;
+use serde_json::{json, value::RawValue, Map, Value};
+
+pub struct V1Codec;
+
+fn target_from_val(v: &Value) -> TargetSpec {
+    let target_core = v
+        .get("target_core")
+        .or_else(|| v.get("targetCore"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let machine = v
+        .get("machine")
+        .or_else(|| v.get("on"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    TargetSpec {
+        target_core,
+        machine,
+    }
+}
+
+fn req_str(v: &Value, keys: &[&str]) -> Result<String, ProtocolError> {
+    for &k in keys {
+        if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+            let tr = s.trim();
+            if !tr.is_empty() {
+                return Ok(tr.to_string());
+            }
+        }
+    }
+    Err(ProtocolError::InvalidParams(format!(
+        "Missing required string field ({})",
+        keys.join(" | ")
+    )))
+}
+
+fn opt_str(v: &Value, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(val) = v.get(k) {
+            if let Some(s) = val.as_str() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn opt_bool(v: &Value, keys: &[&str]) -> Option<bool> {
+    for &k in keys {
+        if let Some(b) = v.get(k).and_then(|x| x.as_bool()) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn opt_i64(v: &Value, keys: &[&str]) -> Option<i64> {
+    for &k in keys {
+        if let Some(n) = v.get(k).and_then(|x| x.as_i64()) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn opt_str_vec(v: &Value, keys: &[&str]) -> Vec<String> {
+    for &k in keys {
+        if let Some(arr) = v.get(k).and_then(|x| x.as_array()) {
+            return arr
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+impl WireCodec for V1Codec {
+    fn schema_version(&self) -> u32 {
+        1
+    }
+
+    fn decode_request(&self, method: &str, params: Value) -> Result<DomainRequest, ProtocolError> {
+        let target = target_from_val(&params);
+        match method {
+            "protocol.describe" => Ok(DomainRequest::ProtocolDescribe),
+            "state.snapshot" => Ok(DomainRequest::StateSnapshot { target }),
+            "sync.since" => Ok(DomainRequest::SyncSince {
+                target,
+                after_seq: opt_i64(&params, &["after_seq", "afterSeq"]).unwrap_or(0),
+            }),
+            "thread.pin" => Ok(DomainRequest::ThreadPin {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                pinned: opt_bool(&params, &["pinned"]).unwrap_or(true),
+            }),
+            "thread.settle" => Ok(DomainRequest::ThreadSettle {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                settled: opt_bool(&params, &["settled"]).unwrap_or(true),
+                reason: opt_str(&params, &["reason"]),
+            }),
+            "thread.snooze" => Ok(DomainRequest::ThreadSnooze {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                until_ms: opt_i64(&params, &["until_ms", "untilMs"])
+                    .ok_or_else(|| ProtocolError::InvalidParams("until_ms is required".into()))?,
+            }),
+            "thread.wake" => Ok(DomainRequest::ThreadWake {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+            }),
+            "thread.dismiss_woke" => Ok(DomainRequest::ThreadDismissWoke {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+            }),
+            "thread.mark_unread" => Ok(DomainRequest::ThreadMarkUnread {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                unread: opt_bool(&params, &["unread"]).unwrap_or(true),
+            }),
+            "thread.mark_seen" => Ok(DomainRequest::ThreadMarkSeen {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                seen_turn: opt_i64(&params, &["seen_turn", "seenTurn"]).unwrap_or(0),
+            }),
+            "thread.rename" => Ok(DomainRequest::ThreadRename {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                title: opt_str(&params, &["title"]).filter(|s| !s.trim().is_empty()),
+            }),
+            "thread.archive" => Ok(DomainRequest::ThreadArchive {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                archived: opt_bool(&params, &["archived"]).unwrap_or(true),
+            }),
+            "thread.delete" => Ok(DomainRequest::ThreadDelete {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+            }),
+            "thread.unload" => Ok(DomainRequest::ThreadUnload {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                force: opt_bool(&params, &["force"]).unwrap_or(false),
+            }),
+            "thread.ack_dormant_pane" => Ok(DomainRequest::ThreadAckDormantPane {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+            }),
+            "thread.resume" => Ok(DomainRequest::ThreadResume {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                fallback_snapshot: params
+                    .get("fallback_snapshot")
+                    .or_else(|| params.get("fallbackSnapshot"))
+                    .cloned(),
+            }),
+            "project.upsert" => Ok(DomainRequest::ProjectUpsert {
+                target,
+                folder: req_str(&params, &["folder"])?,
+                name: opt_str(&params, &["name"]),
+                custom_name: opt_bool(&params, &["custom_name", "customName"]),
+                color: opt_str(&params, &["color"]),
+                custom_color: opt_bool(&params, &["custom_color", "customColor"]),
+                allow_home_git: opt_bool(&params, &["allow_home_git", "allowHomeGit"])
+                    .unwrap_or(false),
+            }),
+            "project.rename" => Ok(DomainRequest::ProjectRename {
+                target,
+                key: req_str(&params, &["key"])?,
+                name: req_str(&params, &["name"])?,
+            }),
+            "project.set_color" => Ok(DomainRequest::ProjectSetColor {
+                target,
+                key: req_str(&params, &["key"])?,
+                color: opt_str(&params, &["color"]).filter(|s| !s.trim().is_empty()),
+            }),
+            "project.reorder" => Ok(DomainRequest::ProjectReorder {
+                target,
+                order: opt_str_vec(&params, &["order"]),
+            }),
+            "project.remove" => Ok(DomainRequest::ProjectRemove {
+                target,
+                key: req_str(&params, &["key"])?,
+            }),
+            "settings.update" => {
+                let patch_val = params
+                    .get("patch")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                let patch = patch_val.as_object().cloned().ok_or_else(|| {
+                    ProtocolError::InvalidParams("patch must be an object".into())
+                })?;
+                Ok(DomainRequest::SettingsUpdate { target, patch })
+            }
+            "settings.reset_machine" => Ok(DomainRequest::SettingsResetMachine {
+                target,
+                key: opt_str(&params, &["key"]).filter(|s| !s.trim().is_empty()),
+            }),
+            "fs.dirs" => Ok(DomainRequest::FsDirs {
+                target,
+                path: opt_str(&params, &["path"]).unwrap_or_else(|| "~".to_string()),
+                show_hidden: opt_bool(&params, &["show_hidden", "showHidden"]).unwrap_or(false),
+                offset: opt_i64(&params, &["offset"]).unwrap_or(0).max(0) as usize,
+                limit: opt_i64(&params, &["limit"]).unwrap_or(100).clamp(1, 1000) as usize,
+                query: opt_str(&params, &["query"]).unwrap_or_default(),
+            }),
+            "fs.files" => Ok(DomainRequest::FsFiles {
+                target,
+                path: opt_str(&params, &["path"]).unwrap_or_else(|| "~".to_string()),
+                offset: opt_i64(&params, &["offset"]).unwrap_or(0).max(0) as usize,
+                limit: opt_i64(&params, &["limit"]).unwrap_or(120).clamp(1, 2000) as usize,
+                query: opt_str(&params, &["query"]).unwrap_or_default(),
+            }),
+            "fs.repos" => Ok(DomainRequest::FsRepos {
+                target,
+                limit: opt_i64(&params, &["limit"]).unwrap_or(40).clamp(1, 200) as usize,
+                root_specs: opt_str_vec(&params, &["root_specs", "rootSpecs"]),
+            }),
+            "fs.stat" => Ok(DomainRequest::FsStat {
+                target,
+                path: req_str(&params, &["path"])?,
+            }),
+            "fs.clone" => Ok(DomainRequest::FsClone {
+                target,
+                url: req_str(&params, &["url"])?,
+                dest_folder: req_str(&params, &["dest_folder", "destFolder"])?,
+            }),
+            "fs.diff" => Ok(DomainRequest::FsDiff {
+                target,
+                cwd: req_str(&params, &["cwd"])?,
+            }),
+            "env.probe_agents" => Ok(DomainRequest::EnvProbeAgents { target }),
+            "workspace.prepare_thread" => Ok(DomainRequest::WorkspacePrepareThread {
+                target,
+                folder: opt_str(&params, &["folder"]).unwrap_or_default(),
+                worktree_mode: opt_str(&params, &["worktree_mode", "worktreeMode"]),
+                branch_name: opt_str(&params, &["branch_name", "branchName"]),
+                is_scratch: opt_bool(&params, &["is_scratch", "isScratch"]).unwrap_or(false),
+                agent: opt_str(&params, &["agent", "agentKind"]),
+                name: opt_str(&params, &["name"]),
+                prompt_text: opt_str(&params, &["prompt_text", "promptText"]),
+            }),
+            "git.refresh" => Ok(DomainRequest::GitRefresh {
+                target,
+                folders: opt_str_vec(&params, &["folders"]),
+                force: opt_bool(&params, &["force"]).unwrap_or(false),
+            }),
+            "pr.list" => Ok(DomainRequest::PrList {
+                target,
+                folders: opt_str_vec(&params, &["folders"]),
+            }),
+            "cleanup.run" => Ok(DomainRequest::CleanupRun {
+                target,
+                force: opt_bool(&params, &["force"]).unwrap_or(false),
+            }),
+            "peer.refresh" => Ok(DomainRequest::PeerRefresh),
+            other => Err(ProtocolError::UnknownMethod(other.to_string())),
+        }
+    }
+
+    fn encode_response(&self, id: &str, result: Value) -> Value {
+        json!({
+            "type": "res",
+            "id": id,
+            "ok": true,
+            "result": result,
+        })
+    }
+
+    fn encode_response_raw(&self, id: &str, result: &RawValue) -> Option<String> {
+        #[derive(Serialize)]
+        struct RawResponseEnvelope<'a> {
+            #[serde(rename = "type")]
+            typ: &'static str,
+            id: &'a str,
+            ok: bool,
+            result: &'a RawValue,
+        }
+        serde_json::to_string(&RawResponseEnvelope {
+            typ: "res",
+            id,
+            ok: true,
+            result,
+        })
+        .ok()
+    }
+
+    fn encode_error(&self, id: &str, code: &str, message: &str, details: Option<Value>) -> Value {
+        let mut err = json!({
+            "code": code,
+            "message": message,
+        });
+        if let Some(d) = details {
+            err["details"] = d;
+        }
+        json!({
+            "type": "res",
+            "id": id,
+            "ok": false,
+            "error": err,
+        })
+    }
+
+    fn encode_event(&self, event: &DomainEvent) -> Value {
+        let ev_val = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
+        let data = ev_val.get("data").cloned().unwrap_or_else(|| json!({}));
+        let mut frame = json!({
+            "type": "event",
+            "event": event.event_name(),
+            "core_id": event.core_id(),
+            "data": data,
+        });
+        if let Some(seq) = event.seq() {
+            frame["seq"] = json!(seq);
+        }
+        frame
+    }
+
+    fn describe(&self) -> Value {
+        json!({
+            "schema_version": 1,
+            "server_schema_range": {
+                "min": super::SERVER_MIN_SCHEMA_VERSION,
+                "max": super::SERVER_MAX_SCHEMA_VERSION,
+            },
+            "server_version": super::SERVER_RELEASE_VERSION,
+            "methods": [
+                "protocol.describe",
+                "state.snapshot",
+                "sync.since",
+                "thread.pin",
+                "thread.settle",
+                "thread.snooze",
+                "thread.wake",
+                "thread.dismiss_woke",
+                "thread.mark_unread",
+                "thread.mark_seen",
+                "thread.rename",
+                "thread.archive",
+                "thread.delete",
+                "thread.unload",
+                "thread.ack_dormant_pane",
+                "thread.resume",
+                "project.upsert",
+                "project.rename",
+                "project.set_color",
+                "project.reorder",
+                "project.remove",
+                "settings.update",
+                "settings.reset_machine",
+                "fs.dirs",
+                "fs.files",
+                "fs.repos",
+                "fs.stat",
+                "fs.clone",
+                "fs.diff",
+                "env.probe_agents",
+                "workspace.prepare_thread",
+                "git.refresh",
+                "pr.list",
+                "cleanup.run",
+                "peer.refresh"
+            ],
+            "events": [
+                "state.patch",
+                "state.snapshot",
+                "peer.status",
+                "git_pr.updated",
+                "cleanup.status",
+                "core.disconnected"
+            ],
+        })
+    }
+}

@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": 1,
+  "title": "herdr-keepd Wire Protocol v1",
+  "transport": [
+    "WebSocket (ws://127.0.0.1:<port>/ws, text frames, single reader, serialized writes)",
+    "NDJSON over stdin/stdout (ssh <target> herdr-keepd connect)",
+    "NDJSON over Unix Domain Socket (~/.local/state/herdr-keepd/<session>/daemon.sock)"
+  ],
+  "envelopes": {
+    "hello": {
+      "required": ["type", "id", "client"],
+      "fields": {
+        "type": "hello",
+        "id": "string",
+        "token": "string (required on WebSocket; omitted on trusted 0600 daemon.sock)",
+        "client": {
+          "kind": "herdr-app | cli | test",
+          "name": "string",
+          "version": "string",
+          "schema_version": "integer (>= 1)"
+        }
+      }
+    },
+    "welcome": {
+      "fields": {
+        "type": "welcome",
+        "id": "string",
+        "ok": true,
+        "negotiated_schema": 1,
+        "server_schema_range": { "min": 1, "max": 1 },
+        "server_version": "string",
+        "local_core_id": "string",
+        "session": "string",
+        "capabilities": ["ssh-hub", "fs-rpc", "sqlite-wal", "protocol-describe"]
+      }
+    },
+    "hello_error": {
+      "fields": {
+        "type": "hello_error",
+        "id": "string",
+        "ok": false,
+        "code": "handshake_required | unauthorized | server_too_old | client_too_old | peer_version_incompatible",
+        "message": "string",
+        "client_schema": "integer",
+        "server_schema_range": { "min": 1, "max": 1 },
+        "server_version": "string"
+      },
+      "ws_close_codes": {
+        "server_too_old": 4400,
+        "client_too_old": 4401,
+        "unauthorized": 4403,
+        "handshake_required": 4408
+      }
+    },
+    "peer_hello": {
+      "fields": {
+        "type": "peer_hello",
+        "id": "string",
+        "peer_core_id": "string",
+        "peer_version": "string",
+        "schema_range": { "min": "integer", "max": "integer" }
+      }
+    },
+    "peer_welcome": {
+      "fields": {
+        "type": "peer_welcome",
+        "id": "string",
+        "ok": "boolean",
+        "negotiated_schema": "integer (when ok=true)",
+        "local_core_id": "string",
+        "local_version": "string",
+        "schema_range": { "min": "integer", "max": "integer" },
+        "error": "{ code, message } (when ok=false)"
+      }
+    },
+    "req": {
+      "required": ["type", "id", "method"],
+      "fields": {
+        "type": "req",
+        "id": "string",
+        "method": "string",
+        "params": "object"
+      }
+    },
+    "res": {
+      "required": ["type", "id", "ok"],
+      "fields": {
+        "type": "res",
+        "id": "string",
+        "ok": "boolean",
+        "result": "object (when ok=true)",
+        "error": "{ code, message, details? } (when ok=false)"
+      }
+    },
+    "event": {
+      "required": ["type", "event", "core_id", "data"],
+      "fields": {
+        "type": "event",
+        "event": "state.patch | state.snapshot | peer.status | git_pr.updated | cleanup.status | core.disconnected",
+        "core_id": "string",
+        "seq": "integer (optional)",
+        "data": "object"
+      }
+    }
+  },
+  "methods": [
+    "protocol.describe",
+    "state.snapshot",
+    "sync.since",
+    "thread.pin",
+    "thread.settle",
+    "thread.snooze",
+    "thread.wake",
+    "thread.dismiss_woke",
+    "thread.mark_unread",
+    "thread.mark_seen",
+    "thread.rename",
+    "thread.archive",
+    "thread.delete",
+    "thread.unload",
+    "thread.ack_dormant_pane",
+    "thread.resume",
+    "project.upsert",
+    "project.rename",
+    "project.set_color",
+    "project.reorder",
+    "project.remove",
+    "settings.update",
+    "settings.reset_machine",
+    "fs.dirs",
+    "fs.files",
+    "fs.repos",
+    "fs.stat",
+    "fs.clone",
+    "fs.diff",
+    "env.probe_agents",
+    "workspace.prepare_thread",
+    "git.refresh",
+    "pr.list",
+    "cleanup.run",
+    "peer.refresh"
+  ],
+  "errors": [
+    "handshake_required",
+    "unauthorized",
+    "server_too_old",
+    "client_too_old",
+    "peer_version_incompatible",
+    "unknown_method",
+    "invalid_params",
+    "target_offline",
+    "not_found",
+    "internal_error"
+  ]
+}

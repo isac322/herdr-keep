@@ -1,0 +1,32 @@
+{
+  "programs": {
+    "antigravity": {
+      "icon": "mods/keep-sidebar/icons/harness-antigravity.png",
+      "tint": false
+    },
+    "claude": {
+      "name": "Claude Code",
+      "icon": "mods/keep-sidebar/icons/harness-claude.svg",
+      "tint": true,
+      "tile": "#1c1d21",
+      "color": "#d97757",
+      "match": ["claude-code"],
+      "run": ["claude", "--plugin-dir", "{{APP_HOME}}/agent-hooks/claude-plugin"]
+    },
+    "codex": {
+      "icon": "mods/keep-sidebar/icons/harness-codex.svg",
+      "tint": true
+    },
+    "omp": {
+      "icon": "mods/keep-sidebar/icons/harness-omp.png",
+      "tint": false
+    },
+    "omo": {
+      "name": "OmO",
+      "icon": "mods/keep-sidebar/icons/omo-native.svg",
+      "tint": true,
+      "match": ["omo", "oh-my-opencode", "oh-my-openagent"],
+      "run": ["omo"]
+    }
+  }
+}

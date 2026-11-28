@@ -1,0 +1,551 @@
+// Layout-agnostic, schema-versioned WebSocket SDK for herdr-keepd.
+// Usable by any Herdr mod/layout, or from CLI/test harnesses via injected transport hooks.
+
+import { WebSocket } from "websocket";
+import * as fs from "fs/promises";
+import { home } from "herdr";
+import { CLIENT_RELEASE_VERSION, CLIENT_SCHEMA_VERSION } from "./keep_schema_version.js";
+
+export { CLIENT_SCHEMA_VERSION, CLIENT_RELEASE_VERSION };
+
+const SLOW_RETRY_INCOMPATIBLE_MS = 15000;
+const MIN_RECONNECT_MS = 500;
+const MAX_RECONNECT_MS = 10000;
+const DEFAULT_RPC_TIMEOUT_MS = 15000;
+
+export function defaultWsJsonPath(session = "default") {
+  const h = typeof home === "function" ? String(home() || "").replace(/\/+$/, "") : "";
+  const sess = String(session || "default").trim() || "default";
+  return `${h}/.local/state/herdr-keepd/${sess}/ws.json`;
+}
+
+export async function defaultReadWsConfig(session = "default") {
+  const path = defaultWsJsonPath(session);
+  const raw = await fs.readFile(path, "utf8");
+  return JSON.parse(raw);
+}
+
+function decodeMessageText(raw) {
+  if (typeof raw === "string") return raw;
+  if (raw instanceof Uint8Array) {
+    return new TextDecoder().decode(raw);
+  }
+  return String(raw ?? "");
+}
+
+function toTargetParams(target) {
+  if (!target) return {};
+  if (typeof target === "string") {
+    return target === "local" ? {} : { machine: target };
+  }
+  if (typeof target === "object") {
+    const out = {};
+    if (target.targetCore) out.target_core = target.targetCore;
+    if (target.target_core) out.target_core = target.target_core;
+    if (target.machine) out.machine = target.machine;
+    return out;
+  }
+  return {};
+}
+
+export class KeepClientError extends Error {
+  constructor(code, message, details = null) {
+    super(message || code);
+    this.name = "KeepClientError";
+    this.code = code || "client_error";
+    this.details = details;
+  }
+}
+
+export class KeepClient {
+  constructor(opts = {}) {
+    this.session = opts.session || "default";
+    this.clientKind = opts.clientKind || "herdr-app";
+    this.clientName = opts.clientName || "herdr-keep";
+    this.clientVersion = opts.clientVersion || CLIENT_RELEASE_VERSION;
+    this.schemaVersion = Number.isInteger(opts.schemaVersion) ? opts.schemaVersion : CLIENT_SCHEMA_VERSION;
+    this.readWsConfig = opts.readWsConfig || (() => defaultReadWsConfig(this.session));
+    this.connectSocket = opts.connectSocket || ((url) => WebSocket.connect(url));
+    this.autoReconnect = opts.autoReconnect !== false;
+
+    this._ws = null;
+    this._closed = false;
+    this._gen = 0;
+    this._nextId = 1;
+    this._writeChain = Promise.resolve();
+    this._pending = new Map();
+    this._eventListeners = new Set();
+    this._statusListeners = new Set();
+    this._connectWaiters = [];
+    this._reconnectTimer = null;
+    this._backoffMs = MIN_RECONNECT_MS;
+
+    this.statusInfo = {
+      status: "disconnected", // disconnected | connecting | connected | incompatible | error
+      errorCode: null,
+      message: null,
+      clientSchema: this.schemaVersion,
+      serverSchemaRange: null,
+      negotiatedSchema: null,
+      serverVersion: null,
+      localCoreId: null,
+      session: this.session,
+    };
+  }
+
+  getStatus() {
+    return { ...this.statusInfo };
+  }
+
+  isConnected() {
+    return this.statusInfo.status === "connected" && Boolean(this._ws);
+  }
+
+  onEvent(fn) {
+    this._eventListeners.add(fn);
+    return () => this._eventListeners.delete(fn);
+  }
+
+  onStatus(fn) {
+    this._statusListeners.add(fn);
+    return () => this._statusListeners.delete(fn);
+  }
+
+  _setStatus(patch) {
+    this.statusInfo = { ...this.statusInfo, ...patch };
+    const snap = this.getStatus();
+    for (const fn of this._statusListeners) {
+      try {
+        fn(snap);
+      } catch {}
+    }
+  }
+
+  _resolveConnectWaiters(err = null) {
+    const waiters = this._connectWaiters.splice(0, this._connectWaiters.length);
+    for (const w of waiters) {
+      if (err) w.reject(err);
+      else w.resolve(this.getStatus());
+    }
+  }
+
+  _rejectAllPending(code, message) {
+    for (const [, p] of this._pending) {
+      clearTimeout(p.timer);
+      p.reject(new KeepClientError(code, message));
+    }
+    this._pending.clear();
+  }
+
+  _enqueueWrite(ws, obj) {
+    const line = typeof obj === "string" ? obj : JSON.stringify(obj);
+    this._writeChain = this._writeChain.then(async () => {
+      if (this._ws !== ws) throw new KeepClientError("disconnected", "WebSocket replaced");
+      await ws.write(line);
+    });
+    return this._writeChain;
+  }
+
+  async connect() {
+    this._closed = false;
+    if (this.statusInfo.status === "connected" && this._ws) {
+      return this.getStatus();
+    }
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+
+    const gen = ++this._gen;
+    const waitPromise = new Promise((resolve, reject) => {
+      this._connectWaiters.push({ resolve, reject });
+    });
+
+    this._runLifecycle(gen);
+    return waitPromise;
+  }
+
+  async reconnect() {
+    this._backoffMs = MIN_RECONNECT_MS;
+    await this.disconnect({ keepReconnectFalse: false });
+    return this.connect();
+  }
+
+  async disconnect({ keepReconnectFalse = true } = {}) {
+    if (keepReconnectFalse) this._closed = true;
+    this._gen++;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    const ws = this._ws;
+    this._ws = null;
+    this._rejectAllPending("disconnected", "Client disconnected");
+    this._resolveConnectWaiters(new KeepClientError("disconnected", "Client disconnected"));
+    if (ws) {
+      try {
+        await ws.close();
+      } catch {}
+    }
+    if (keepReconnectFalse) {
+      this._setStatus({ status: "disconnected", errorCode: null, message: null });
+    }
+  }
+
+  async _runLifecycle(gen) {
+    if (this._closed || gen !== this._gen) return;
+    this._setStatus({ status: "connecting", errorCode: null, message: null });
+
+    let cfg;
+    try {
+      cfg = await this.readWsConfig();
+    } catch (e) {
+      const msg = e?.message || "herdr-keepd ws.json not found (daemon offline)";
+      this._setStatus({ status: "disconnected", errorCode: "daemon_offline", message: msg });
+      this._resolveConnectWaiters(new KeepClientError("daemon_offline", msg));
+      this._scheduleRetry(gen, this._backoffMs);
+      return;
+    }
+    if (this._closed || gen !== this._gen) return;
+
+    const url = cfg?.url || `ws://${cfg?.host || "127.0.0.1"}:${cfg?.port}/ws`;
+    const token = cfg?.token || "";
+    if (!cfg?.port && !cfg?.url) {
+      const err = new KeepClientError("daemon_offline", "Invalid ws.json: missing port/url");
+      this._setStatus({ status: "disconnected", errorCode: "daemon_offline", message: err.message });
+      this._resolveConnectWaiters(err);
+      this._scheduleRetry(gen, this._backoffMs);
+      return;
+    }
+
+    let ws;
+    try {
+      ws = await this.connectSocket(url);
+    } catch (e) {
+      const msg = e?.message || `Failed to connect to ${url}`;
+      this._setStatus({ status: "disconnected", errorCode: "connect_failed", message: msg });
+      this._resolveConnectWaiters(new KeepClientError("connect_failed", msg));
+      this._scheduleRetry(gen, this._backoffMs);
+      return;
+    }
+
+    if (this._closed || gen !== this._gen) {
+      try { await ws.close(); } catch {}
+      return;
+    }
+
+    this._ws = ws;
+    this._writeChain = Promise.resolve();
+
+    // Frame 1 MUST be version-first hello handshake (never send token in headers)
+    const helloId = `hello-${this._nextId++}`;
+    try {
+      await this._enqueueWrite(ws, {
+        type: "hello",
+        id: helloId,
+        token,
+        client: {
+          kind: this.clientKind,
+          name: this.clientName,
+          version: this.clientVersion,
+          schema_version: this.schemaVersion,
+        },
+      });
+    } catch (e) {
+      this._ws = null;
+      try { await ws.close(); } catch {}
+      this._setStatus({ status: "disconnected", errorCode: "handshake_failed", message: e?.message || "Send failed" });
+      this._resolveConnectWaiters(new KeepClientError("handshake_failed", e?.message || "Send failed"));
+      this._scheduleRetry(gen, this._backoffMs);
+      return;
+    }
+
+    // Strict single outstanding ws.read() loop
+    let incompatible = false;
+    try {
+      while (!this._closed && gen === this._gen && this._ws === ws) {
+        const raw = await ws.read();
+        const txt = decodeMessageText(raw).trim();
+        if (!txt) continue;
+        let msg;
+        try {
+          msg = JSON.parse(txt);
+        } catch {
+          continue;
+        }
+
+        if (msg.type === "welcome") {
+          const sRange = msg.server_schema_range || { min: 0, max: 0 };
+          // Defensive client check: refuse lower server max schema
+          if (msg.negotiated_schema !== this.schemaVersion || sRange.max < this.schemaVersion || sRange.min > this.schemaVersion) {
+            incompatible = true;
+            const err = new KeepClientError(
+              "server_too_old",
+              `Incompatible schema: client=${this.schemaVersion}, server=[${sRange.min}..${sRange.max}]`,
+              msg
+            );
+            this._setStatus({
+              status: "incompatible",
+              errorCode: "server_too_old",
+              message: err.message,
+              serverSchemaRange: sRange,
+              serverVersion: msg.server_version || null,
+              negotiatedSchema: null,
+            });
+            this._resolveConnectWaiters(err);
+            try { await ws.close(); } catch {}
+            break;
+          }
+
+          this._backoffMs = MIN_RECONNECT_MS;
+          this._setStatus({
+            status: "connected",
+            errorCode: null,
+            message: null,
+            serverSchemaRange: sRange,
+            negotiatedSchema: msg.negotiated_schema,
+            serverVersion: msg.server_version || null,
+            localCoreId: msg.local_core_id || null,
+            session: msg.session || this.session,
+          });
+          this._resolveConnectWaiters(null);
+          continue;
+        }
+
+        if (msg.type === "hello_error") {
+          const code = msg.code || "incompatible";
+          const isVersion = code === "server_too_old" || code === "client_too_old";
+          if (isVersion) incompatible = true;
+          const err = new KeepClientError(code, msg.message || code, msg);
+          this._setStatus({
+            status: isVersion ? "incompatible" : "error",
+            errorCode: code,
+            message: msg.message || code,
+            serverSchemaRange: msg.server_schema_range || null,
+            serverVersion: msg.server_version || null,
+            negotiatedSchema: null,
+          });
+          this._resolveConnectWaiters(err);
+          try { await ws.close(); } catch {}
+          break;
+        }
+
+        if (msg.type === "res" && msg.id != null) {
+          const pending = this._pending.get(String(msg.id));
+          if (pending) {
+            this._pending.delete(String(msg.id));
+            clearTimeout(pending.timer);
+            if (msg.ok) {
+              pending.resolve(msg.result);
+            } else {
+              const eObj = msg.error || {};
+              pending.reject(new KeepClientError(eObj.code || "rpc_error", eObj.message || "RPC failed", eObj.details));
+            }
+          }
+          continue;
+        }
+
+        if (msg.type === "event") {
+          for (const fn of this._eventListeners) {
+            try {
+              fn(msg);
+            } catch {}
+          }
+        }
+      }
+    } catch (e) {
+      if (!this._closed && gen === this._gen && this.statusInfo.status === "connecting") {
+        this._resolveConnectWaiters(new KeepClientError("disconnected", e?.message || "Connection closed during handshake"));
+      }
+    } finally {
+      if (this._ws === ws) {
+        this._ws = null;
+      }
+      this._rejectAllPending("disconnected", "Connection closed");
+      if (!this._closed && gen === this._gen) {
+        if (!incompatible) {
+          this._setStatus({ status: "disconnected" });
+        }
+        this._scheduleRetry(gen, incompatible ? SLOW_RETRY_INCOMPATIBLE_MS : this._backoffMs);
+      }
+    }
+  }
+
+  _scheduleRetry(gen, delayMs) {
+    if (!this.autoReconnect || this._closed || gen !== this._gen) return;
+    if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
+    this._backoffMs = Math.min(MAX_RECONNECT_MS, Math.max(MIN_RECONNECT_MS, this._backoffMs * 2));
+    this._reconnectTimer = setTimeout(() => {
+      if (!this._closed && gen === this._gen) {
+        this._runLifecycle(gen);
+      }
+    }, delayMs);
+  }
+
+  async request(method, params = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
+    if (!this.isConnected()) {
+      await this.connect();
+    }
+    const ws = this._ws;
+    if (!ws || !this.isConnected()) {
+      throw new KeepClientError(this.statusInfo.errorCode || "disconnected", this.statusInfo.message || "Not connected");
+    }
+    const id = `r-${this._nextId++}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._pending.delete(id);
+        reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this._pending.set(id, { resolve, reject, timer });
+      this._enqueueWrite(ws, { type: "req", id, method, params }).catch((err) => {
+        if (this._pending.has(id)) {
+          clearTimeout(timer);
+          this._pending.delete(id);
+          reject(err);
+        }
+      });
+    });
+  }
+
+  // ── Stable Domain RPC Convenience API (layout-agnostic) ──
+
+  describe() {
+    return this.request("protocol.describe", {});
+  }
+
+  getSnapshot(target = null) {
+    return this.request("state.snapshot", toTargetParams(target));
+  }
+
+  syncSince(target = null, afterSeq = 0) {
+    return this.request("sync.since", { ...toTargetParams(target), after_seq: afterSeq });
+  }
+
+  pinThread(tabId, pinned = true, target = null) {
+    return this.request("thread.pin", { ...toTargetParams(target), tab_id: tabId, pinned });
+  }
+
+  settleThread(tabId, settled = true, reason = "manual", target = null) {
+    return this.request("thread.settle", { ...toTargetParams(target), tab_id: tabId, settled, reason });
+  }
+
+  snoozeThread(tabId, untilMs, target = null) {
+    return this.request("thread.snooze", { ...toTargetParams(target), tab_id: tabId, until_ms: untilMs });
+  }
+
+  wakeThread(tabId, target = null) {
+    return this.request("thread.wake", { ...toTargetParams(target), tab_id: tabId });
+  }
+
+  dismissWoke(tabId, target = null) {
+    return this.request("thread.dismiss_woke", { ...toTargetParams(target), tab_id: tabId });
+  }
+
+  markUnread(tabId, unread = true, target = null) {
+    return this.request("thread.mark_unread", { ...toTargetParams(target), tab_id: tabId, unread });
+  }
+
+  markSeen(tabId, seenTurn = 0, target = null) {
+    return this.request("thread.mark_seen", { ...toTargetParams(target), tab_id: tabId, seen_turn: seenTurn });
+  }
+
+  renameThread(tabId, title = null, target = null) {
+    return this.request("thread.rename", { ...toTargetParams(target), tab_id: tabId, title });
+  }
+
+  archiveThread(tabId, archived = true, target = null) {
+    return this.request("thread.archive", { ...toTargetParams(target), tab_id: tabId, archived });
+  }
+
+  deleteThread(tabId, target = null) {
+    return this.request("thread.delete", { ...toTargetParams(target), tab_id: tabId });
+  }
+
+  unloadThread(tabId, force = false, target = null) {
+    return this.request("thread.unload", { ...toTargetParams(target), tab_id: tabId, force });
+  }
+
+  ackDormantPane(tabId, target = null) {
+    return this.request("thread.ack_dormant_pane", { ...toTargetParams(target), tab_id: tabId });
+  }
+
+  resumeThread(tabId, fallbackSnapshot = null, target = null) {
+    return this.request("thread.resume", { ...toTargetParams(target), tab_id: tabId, fallback_snapshot: fallbackSnapshot });
+  }
+
+  upsertProject(proj, target = null) {
+    return this.request("project.upsert", { ...toTargetParams(target), ...proj });
+  }
+
+  renameProject(key, name, target = null) {
+    return this.request("project.rename", { ...toTargetParams(target), key, name });
+  }
+
+  setProjectColor(key, color = null, target = null) {
+    return this.request("project.set_color", { ...toTargetParams(target), key, color });
+  }
+
+  reorderProjects(order, target = null) {
+    return this.request("project.reorder", { ...toTargetParams(target), order });
+  }
+
+  removeProject(key, target = null) {
+    return this.request("project.remove", { ...toTargetParams(target), key });
+  }
+
+  updateMachineSettings(patch, target = null) {
+    return this.request("settings.update", { ...toTargetParams(target), patch });
+  }
+
+  resetMachineSettings(key = null, target = null) {
+    return this.request("settings.reset_machine", { ...toTargetParams(target), key });
+  }
+
+  fsDirs({ path = "~", showHidden = false, offset = 0, limit = 100, query = "", target = null } = {}) {
+    return this.request("fs.dirs", { ...toTargetParams(target), path, show_hidden: showHidden, offset, limit, query });
+  }
+
+  fsFiles({ path = "~", offset = 0, limit = 120, query = "", target = null } = {}) {
+    return this.request("fs.files", { ...toTargetParams(target), path, offset, limit, query });
+  }
+
+  fsRepos({ limit = 40, rootSpecs = [], target = null } = {}) {
+    return this.request("fs.repos", { ...toTargetParams(target), limit, root_specs: rootSpecs });
+  }
+
+  fsStat(path, target = null) {
+    return this.request("fs.stat", { ...toTargetParams(target), path });
+  }
+
+  fsClone(url, destFolder, target = null) {
+    return this.request("fs.clone", { ...toTargetParams(target), url, dest_folder: destFolder }, { timeoutMs: 120000 });
+  }
+
+  fsDiff(cwd, target = null) {
+    return this.request("fs.diff", { ...toTargetParams(target), cwd });
+  }
+
+  probeAgents(target = null) {
+    return this.request("env.probe_agents", toTargetParams(target));
+  }
+
+  prepareThread(params, target = null) {
+    return this.request("workspace.prepare_thread", { ...toTargetParams(target), ...params });
+  }
+
+  refreshGit(folders = [], force = false, target = null) {
+    return this.request("git.refresh", { ...toTargetParams(target), folders, force });
+  }
+
+  prList(folders = [], target = null) {
+    return this.request("pr.list", { ...toTargetParams(target), folders });
+  }
+
+  runCleanup(force = false, target = null) {
+    return this.request("cleanup.run", { ...toTargetParams(target), force });
+  }
+
+  refreshPeers() {
+    return this.request("peer.refresh", {});
+  }
+}

@@ -1,0 +1,2248 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+// ---------------------------------------------------------------------------
+// 1. Structural & Manifest/Layout/Program Integrity Invariants
+// ---------------------------------------------------------------------------
+const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"), "utf8"));
+const layoutJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
+const programsJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
+
+assert.equal(manifest.mods.length, 17, "Expected exactly 17 mods");
+assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
+
+const modalMods = manifest.mods.filter((m) => m.manifest?.overlay?.modal === true).map((m) => m.name);
+assert.deepEqual(modalMods, ["keep-confirm"], "ONLY keep-confirm may have overlay.modal: true");
+
+const collectLayoutIds = (node, acc = {}) => {
+  if (!node || typeof node !== "object") return acc;
+  if (node.id) acc[node.id] = node;
+  if (Array.isArray(node.children)) node.children.forEach((c) => collectLayoutIds(c, acc));
+  return acc;
+};
+const layoutStr = JSON.stringify(layoutJson);
+assert.equal(layoutStr.includes("main-stack"), false, "layouts/keep.json must not reference main-stack");
+assert.equal(layoutStr.includes("keep-home"), false, "layouts/keep.json must not reference keep-home");
+const lNodes = collectLayoutIds(layoutJson);
+assert.equal(lNodes.sidebar?.resizable, false, "sidebar must set resizable: false");
+assert.equal(lNodes.work?.resizable, false, "work must set resizable: false");
+assert.equal(lNodes.panel?.resizable, false, "panel must set resizable: false");
+assert.equal(lNodes["work-stack"], undefined, "work-body must NOT use full-window work-stack");
+assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block removed in favor of centered dialog");
+assert.equal(lNodes["active-tab"]?.content?.tab, "active", "active-tab renders directly inside work-body");
+const ntManifest = manifest.mods.find((m) => m.name === "keep-new-thread")?.manifest?.overlay;
+assert.deepEqual(ntManifest, { kind: "dialog", frame: "none", width: 1, height: 1 }, "keep-new-thread manifest uses frameless 1x1 overlay");
+const npManifest = manifest.mods.find((m) => m.name === "keep-new-project")?.manifest?.overlay;
+assert.deepEqual(npManifest, { kind: "dialog", frame: "none", width: 1, height: 1 }, "keep-new-project manifest uses frameless 1x1 overlay");
+const setModEntry = manifest.mods.find((m) => m.name === "keep-settings");
+const setManifest = setModEntry?.manifest?.overlay;
+assert.deepEqual(setManifest, { kind: "dialog", frame: "none", width: 1, height: 1 }, "keep-settings manifest uses frameless 1x1 overlay");
+assert.equal(setModEntry?.folderBrowser, true, "keep-settings enables folderBrowser for remote location picking");
+const prsManifest = manifest.mods.find((m) => m.name === "keep-prs")?.manifest?.overlay;
+assert.deepEqual(prsManifest, { kind: "dialog", frame: "none", width: 1, height: 1 }, "keep-prs manifest uses frameless 1x1 overlay");
+const cfManifest = manifest.mods.find((m) => m.name === "keep-confirm")?.manifest?.overlay;
+assert.deepEqual(cfManifest, { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }, "keep-confirm manifest keeps modal: true with frameless 1x1 overlay");
+
+const snzManifest = manifest.mods.find((m) => m.name === "keep-snooze")?.manifest?.overlay;
+assert.deepEqual(snzManifest, { kind: "popup", frame: "none", width: 360 }, "keep-snooze manifest uses frameless shadow-gutter popup");
+const pfManifest = manifest.mods.find((m) => m.name === "keep-project-filter")?.manifest?.overlay;
+assert.deepEqual(pfManifest, { kind: "popup", frame: "none", width: 332 }, "keep-project-filter manifest uses frameless shadow-gutter popup");
+const cmManifest = manifest.mods.find((m) => m.name === "keep-context-menu")?.manifest?.overlay;
+assert.deepEqual(cmManifest, { kind: "popup", frame: "none", width: 344 }, "keep-context-menu manifest uses frameless shadow-gutter popup");
+
+const darkThemeJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", "keep.json"), "utf8"));
+assert.equal(darkThemeJson.colors?.chrome, "#0e1016", "Dark theme Monotone Step Bleed chrome #0e1016");
+assert.equal(darkThemeJson.colors?.surface, "#08090b", "Dark theme keeps terminal surface #08090b");
+assert.equal(darkThemeJson.colors?.popover, "#141821", "Dark theme Monotone Step Bleed popover #141821");
+assert.equal(darkThemeJson.colors?.raised, "#1a202d", "Dark theme Monotone Step Bleed raised #1a202d");
+assert.equal(lNodes.panel?.background, "chrome", "Right panel matches sidebar chrome background");
+
+for (const iconName of ["harness-antigravity.png", "harness-omp.png", "harness-claude.svg", "harness-codex.svg", "omo-native.svg"]) {
+  assert.ok(fs.existsSync(path.join(REPO_ROOT, "src", "icons", iconName)), `Official harness icon src/icons/${iconName} must exist`);
+}
+const omoSvg = fs.readFileSync(path.join(REPO_ROOT, "src", "icons", "omo-native.svg"), "utf8");
+assert.ok(omoSvg.includes("<svg") && omoSvg.includes('fill-rule="evenodd"') && omoSvg.length > 1500, "src/icons/omo-native.svg must be valid detailed vector SVG");
+assert.equal(programsJson.programs?.antigravity?.icon, "mods/keep-sidebar/icons/harness-antigravity.png");
+assert.equal(programsJson.programs?.claude?.icon, "mods/keep-sidebar/icons/harness-claude.svg");
+assert.equal(programsJson.programs?.codex?.icon, "mods/keep-sidebar/icons/harness-codex.svg");
+assert.equal(programsJson.programs?.omp?.icon, "mods/keep-sidebar/icons/harness-omp.png");
+assert.equal(programsJson.programs?.omo?.tint, true);
+assert.equal(programsJson.programs?.omo?.tile, undefined, "OmO program entry uses transparent vector SVG without tile box");
+assert.equal(programsJson.programs?.omo?.icon, "mods/keep-sidebar/icons/omo-native.svg");
+assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
+
+console.log("PASS UI-Struct: manifest (17 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, no keep-home), 5 harness assets");
+
+// ---------------------------------------------------------------------------
+// 2. Recording GPUI + Herdr Harness
+// ---------------------------------------------------------------------------
+const stats = {
+  inputCreated: 0,
+  inputReleased: 0,
+  editorCreated: 0,
+  editorReleased: 0,
+  focusCreated: 0,
+  focusReleased: 0,
+  watchCreated: 0,
+  watchCanceled: 0,
+};
+
+class MockElement {
+  constructor(tag, initProps = {}) {
+    this._meta = {
+      tag,
+      id: initProps.id || null,
+      children: [],
+      handlers: {},
+      tooltip: null,
+      hoverFn: null,
+      stopPropOnMouseDown: false,
+      props: { ...initProps },
+    };
+    const proxy = new Proxy(this, {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (prop === "then") return undefined;
+        return (...args) => {
+          const m = target._meta;
+          if (prop === "id") {
+            m.id = args[0];
+          } else if (prop === "tooltip") {
+            m.tooltip = args[0];
+          } else if (prop === "child") {
+            if (args[0] !== null && args[0] !== undefined && args[0] !== false) m.children.push(args[0]);
+          } else if (prop === "children") {
+            for (const c of args[0] || []) {
+              if (c !== null && c !== undefined && c !== false) m.children.push(c);
+            }
+          } else if (prop === "when") {
+            if (args[0] && typeof args[1] === "function") {
+              const res = args[1](proxy);
+              if (res) return res;
+            }
+          } else if (prop === "on_click") {
+            m.handlers.click = args[0];
+          } else if (prop === "on_mouse_down") {
+            m.handlers[`mousedown_${args[0]}`] = args[1];
+          } else if (prop === "on_hover") {
+            m.handlers.hover = args[0];
+          } else if (prop === "on_key_down") {
+            m.handlers.keydown = args[0];
+          } else if (prop === "on_item_click") {
+            m.handlers.item_click = args[0];
+          } else if (prop === "on_size_change") {
+            m.handlers.size_change = args[0];
+          } else if (prop === "track_focus") {
+            m.props.focusHandle = args[0];
+          } else {
+            m.props[prop] = args.length <= 1 ? args[0] : args;
+          }
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  }
+}
+
+let inRender = false;
+
+class MockInputState {
+  constructor(opts = {}) {
+    stats.inputCreated++;
+    this._val = opts.value ?? "";
+    this.placeholder = opts.placeholder ?? "";
+    this._listeners = {};
+    this.focused = false;
+    this.released = false;
+  }
+  static new(opts) {
+    if (inRender) throw new Error("InputState.new() cannot be called during render");
+    return new MockInputState(opts);
+  }
+  value() {
+    return this._val;
+  }
+  set_value(v) {
+    this._val = String(v ?? "");
+  }
+  on(ev, fn) {
+    if (inRender) throw new Error("InputState.on() cannot be called during render");
+    this._listeners[ev] = fn;
+  }
+  focus() {
+    this.focused = true;
+  }
+  is_focused() {
+    return this.focused;
+  }
+  release() {
+    if (inRender) throw new Error("InputState.release() cannot be called during render");
+    if (!this.released) {
+      this.released = true;
+      stats.inputReleased++;
+    }
+  }
+  emit(ev, payload = {}, cx = null) {
+    return this._listeners[ev]?.(payload, cx);
+  }
+}
+
+class MockEditorState {
+  constructor(opts = {}) {
+    stats.editorCreated++;
+    this.opts = opts;
+    this.released = false;
+  }
+  static new(opts) {
+    if (inRender) throw new Error("EditorState.new() cannot be called during render");
+    return new MockEditorState(opts);
+  }
+  release() {
+    if (inRender) throw new Error("EditorState.release() cannot be called during render");
+    if (!this.released) {
+      this.released = true;
+      stats.editorReleased++;
+    }
+  }
+}
+
+class MockView {}
+
+const themeMock = new Proxy(
+  { dark: true, ansi1: "#e06c75", ansi2: "#98c379", ansi3: "#e5c07b", ansi4: "#61afef", ansi5: "#c678dd", ansi6: "#56b6c2" },
+  { get: (t, p) => (p in t ? t[p] : typeof p === "string" ? "#888888" : undefined) }
+);
+
+let ovSeq = 0;
+const host = {
+  appHome: "/Users/tester/.config/herdr-app",
+  home: "/Users/tester",
+  settings: { font_size: 14, ui_font_size: 13, zoom: 1, dark: true, font_family: "JetBrains Mono" },
+  window: { platform: "macos", titlebar: "none", buttons: true, maximized: false, fullscreen: false, active: true },
+  keys: [
+    { section: "layout:keep", action: "keep-header.toggle_sidebar", keys: "cmd-b" },
+    { section: "layout:keep", action: "mod.open:keep-new-thread", keys: "cmd-shift-n" },
+    { section: "layout:keep", action: "mod.open:keep-new-project", keys: "cmd-shift-o" },
+    { section: "layout:keep", action: "mod.open:keep-settings", keys: "cmd-shift-," },
+    { section: "layout:keep", action: "keep-sidebar.toggle_panel", keys: "cmd-shift-b" },
+    { section: "layout:keep", action: "keep-sidebar.toggle_settle", keys: "cmd-shift-s" },
+    { section: "layout:keep", action: "keep-sidebar.open_snooze", keys: "cmd-shift-z" },
+    { section: "layout:keep", action: "keep-sidebar.toggle_pin", keys: "cmd-alt-p" },
+    { section: "global", action: "app.settings", keys: "cmd-," },
+    { section: "global", action: "app.help", keys: "f1" },
+  ],
+  spaces: [],
+  panes: [],
+  terminals: [],
+  agents: [],
+  focused: { space: "sp1", tab: "tb1", pane: "p1" },
+  machines: [{ name: null, status: "connected" }, { name: "gpu-box", status: "connected", layout: "ready" }],
+  layout: null,
+  shared: new Map(),
+  runs: [],
+  overlays: [],
+  closedOverlays: [],
+  props: {},
+  commandQueue: [],
+  execImpl: async () => ({ code: 1, stdout: "", stderr: "" }),
+  readTextFileImpl: async () => "line 1\nline 2",
+  writeTextFileImpl: async () => {},
+  wsMockActive: false,
+  helloOverride: null,
+  rpcHandler: async () => ({}),
+  _activeWsPush: null,
+  pushWsEvent(ev) {
+    this._activeWsPush?.(ev);
+  },
+  pickFolderResult: "/Users/tester/picked-repo",
+  clipboard: [],
+  openedUrls: [],
+  asyncTasks: [],
+};
+
+const resetLayout = ({ sideHidden = false, panelHidden = false, panelTab = "diff", bannerHidden = false } = {}) => {
+  host.layout = {
+    id: "root",
+    traffic_lights: [12, 14],
+    children: [
+      { id: "sidebar", hidden: sideHidden, anim: sideHidden ? "closed" : "open" },
+      { id: "banner", hidden: bannerHidden },
+      { id: "active-tab", children: [] },
+      { id: "panel", hidden: panelHidden, anim: panelHidden ? "closed" : "open", children: [{ id: "panel-body", active: panelTab, children: [] }] },
+    ],
+  };
+};
+resetLayout();
+
+const makeCx = () => {
+  let stopped = false;
+  const cx = {
+    focus_handle() {
+      if (inRender) throw new Error("cx.focus_handle() cannot be called during render");
+      stats.focusCreated++;
+      let released = false;
+      return {
+        focus() {},
+        release() {
+          if (!released) {
+            released = true;
+            stats.focusReleased++;
+          }
+        },
+      };
+    },
+    notify() {},
+    stop_propagation() {
+      stopped = true;
+    },
+    get _stopped() {
+      return stopped;
+    },
+    resetStop() {
+      stopped = false;
+    },
+    spawn(fn) {
+      const p = Promise.resolve().then(() => fn(cx)).catch(() => {});
+      host.asyncTasks.push(p);
+    },
+    timer: {
+      after(ms, fn) {
+        if (ms > 500) return;
+        host.asyncTasks.push(
+          new Promise((res) =>
+            setTimeout(() => {
+              try {
+                fn(cx);
+              } catch {}
+              res();
+            }, 0)
+          )
+        );
+      },
+    },
+    sleep: async () => {},
+    write_to_clipboard: (v) => host.clipboard.push(v),
+    open_url: (u) => host.openedUrls.push(u),
+  };
+  return cx;
+};
+
+const gpuiKitMock = {
+  View: MockView,
+  div: () => new MockElement("div"),
+  svg: (p) => new MockElement("svg", { src: p }),
+  image: (p) => new MockElement("image", { src: p }),
+};
+
+const gpuiBaseMock = {
+  v_flex: () => new MockElement("v_flex"),
+  h_flex: () => new MockElement("h_flex"),
+  InputState: MockInputState,
+  Input: { new: (s) => new MockElement("Input", { state: s }) },
+  EditorState: MockEditorState,
+  Editor: { new: (s) => new MockElement("Editor", { state: s }) },
+  Scrollbar: { vertical: (id) => new MockElement("Scrollbar", { id }) },
+  v_virtual_list: (id, count, rowH, keyFn, renderRange) => {
+    const el = new MockElement("v_virtual_list", { id, count, rowH });
+    const rendered = count > 0 ? renderRange({ start: 0, end: Math.min(count, 20) }) : [];
+    for (let i = 0; i < rendered.length; i++) {
+      if (rendered[i]) {
+        rendered[i]._meta.props.__itemKey = keyFn(i);
+        el._meta.children.push(rendered[i]);
+      }
+    }
+    return el;
+  },
+};
+
+const herdrMock = {
+  spaces: () => host.spaces,
+  panes: () => host.panes,
+  agents: () => host.agents,
+  terminals: () => host.terminals,
+  focused: () => host.focused,
+  machines: () => host.machines,
+  layout: () => host.layout,
+  theme: () => themeMock,
+  settings: () => host.settings,
+  window: () => host.window,
+  keys: () => host.keys,
+  knownAgents: async () => [
+    { name: "claude", installed: true },
+    { name: "codex", installed: true },
+    { name: "omo", installed: true },
+  ],
+  run: (cmd, args) => {
+    host.runs.push({ cmd, args });
+    if (cmd === "layout.select" && args?.stack === "work-stack" && args?.child) {
+      const ws = host.layout.children.find((c) => c.id === "work-stack");
+      if (ws) ws.active = args.child;
+    } else if (cmd === "layout.select" && args?.stack === "panel-body" && args?.child) {
+      const pn = host.layout.children.find((c) => c.id === "panel");
+      const pb = pn?.children?.find((c) => c.id === "panel-body");
+      if (pb) pb.active = args.child;
+    }
+  },
+  openOverlay: (spec) => {
+    const id = `ov-${++ovSeq}`;
+    host.overlays.push({ id, spec });
+    return id;
+  },
+  closeOverlay: (id) => {
+    host.closedOverlays.push(id);
+  },
+  notify: () => {},
+  exec: (cmd, args, opts) => host.execImpl(cmd, args, opts),
+  hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+  readTextFile: (p, opts) => host.readTextFileImpl(p, opts),
+  writeTextFile: (p, c, opts) => host.writeTextFileImpl(p, c, opts),
+  watchFolder: () => {
+    stats.watchCreated++;
+    let canceled = false;
+    let resFn = null;
+    const p = new Promise((res) => {
+      resFn = res;
+    });
+    p.cancel = () => {
+      if (!canceled) {
+        canceled = true;
+        stats.watchCanceled++;
+        resFn?.([]);
+      }
+    };
+    return p;
+  },
+  pickFolder: async () => host.pickFolderResult,
+  nextCommand: async () => host.commandQueue.shift() || null,
+  updates: () => ({ core: { version: "0.1.0" } }),
+  home: () => host.home,
+  appHome: () => host.appHome,
+  shared: (k) => (host.shared.has(k) ? host.shared.get(k) : undefined),
+  setShared: (k, v) => {
+    host.shared.set(k, v);
+    return null;
+  },
+  setWindowTitle: () => {},
+  setBadge: () => {},
+  checking: () => false,
+  props: () => host.props,
+};
+
+function loadModuleFile(filePath, extraImports = {}) {
+  let src = fs.readFileSync(filePath, "utf8");
+  src = src
+    .replace(
+      /^import\s+\*\s+as\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
+      (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
+    )
+    .replace(
+      /^import\s*\{([\s\S]*?)\}\s*from\s*["']([^"']+)["'];?/gm,
+      (_m, specs, mod) => {
+        const mapped = specs
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => s.replace(/\s+as\s+/g, ": "))
+          .join(", ");
+        return `const { ${mapped} } = __import(${JSON.stringify(mod)});`;
+      }
+    )
+    .replace(
+      /^import\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
+      (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
+    );
+
+  const exportNames = [];
+  let hasDefaultClass = null;
+  src = src
+    .replace(/^export\s+default\s+class\s+(\w+)(\s+extends\s+\w+)?/gm, (_m, name, ext) => {
+      hasDefaultClass = name;
+      return `class ${name}${ext || ""}`;
+    })
+    .replace(/^export\s+async\s+function\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `async function ${name}`;
+    })
+    .replace(/^export\s+function\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `function ${name}`;
+    })
+    .replace(/^export\s+class\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `class ${name}`;
+    })
+    .replace(/^export\s+const\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `const ${name}`;
+    })
+    .replace(/^export\s+let\s+(\w+)/gm, (_m, name) => {
+      exportNames.push(name);
+      return `let ${name}`;
+    })
+    .replace(/^export\s*\{([^}]+)\};?/gm, (_m, specs) => {
+      const binds = [];
+      for (const s of specs.split(",").map((x) => x.trim()).filter(Boolean)) {
+        const m = s.match(/^(\w+)\s+as\s+(\w+)$/);
+        if (m) {
+          exportNames.push(m[2]);
+          binds.push(`const ${m[2]} = ${m[1]};`);
+        } else {
+          exportNames.push(s);
+        }
+      }
+      return binds.join(" ");
+    });
+
+  if (hasDefaultClass) {
+    src += `\n;__exports = { default: ${hasDefaultClass}, ${exportNames.join(", ")} };\n`;
+  } else {
+    src += `\n;__exports = { ${exportNames.join(", ")}, __sandbox: globalThis };\n`;
+  }
+
+  const mods = {
+    "gpui-kit": gpuiKitMock,
+    "gpui-base": gpuiBaseMock,
+    herdr: herdrMock,
+    "fs/promises": {
+      ...fsp,
+      readFile: async (p, enc) => {
+        if (String(p).endsWith("/ws.json") || String(p).endsWith("\\ws.json")) {
+          if (host.wsMockActive) {
+            return JSON.stringify({
+              host: "127.0.0.1",
+              port: 4444,
+              url: "ws://127.0.0.1:4444/ws",
+              token: "mock-tok",
+            });
+          }
+          const err = new Error("ENOENT: daemon ws.json mocked offline");
+          err.code = "ENOENT";
+          throw err;
+        }
+        return fsp.readFile(p, enc);
+      },
+      exists: async (p) => {
+        if (String(p).endsWith("/ws.json") || String(p).endsWith("\\ws.json")) {
+          return Boolean(host.wsMockActive);
+        }
+        try {
+          await fsp.access(p);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    },
+    websocket: {
+      WebSocket: {
+        connect: async (_url) => {
+          if (!host.wsMockActive) throw new Error("mock daemon offline");
+          const queue = [];
+          const waiters = [];
+          let closed = false;
+          const push = (obj) => {
+            if (closed) return;
+            const line = typeof obj === "string" ? obj : JSON.stringify(obj);
+            if (waiters.length > 0) waiters.shift().resolve(line);
+            else queue.push(line);
+          };
+          host._activeWsPush = push;
+          return {
+            write: async (line) => {
+              if (closed) throw new Error("ws closed");
+              const msg = JSON.parse(String(line));
+              if (msg.type === "hello") {
+                const reply = host.helloOverride
+                  ? host.helloOverride(msg)
+                  : {
+                      type: "welcome",
+                      id: msg.id,
+                      ok: true,
+                      negotiated_schema: msg.client?.schema_version ?? 1,
+                      server_schema_range: { min: 1, max: 1 },
+                      server_version: "0.1.0",
+                      local_core_id: "local-1",
+                      session: "default",
+                    };
+                queueMicrotask(() => push(reply));
+              } else if (msg.type === "req") {
+                Promise.resolve()
+                  .then(() => host.rpcHandler(msg.method, msg.params || {}))
+                  .then((result) => push({ type: "res", id: msg.id, ok: true, result: result ?? {} }))
+                  .catch((err) =>
+                    push({
+                      type: "res",
+                      id: msg.id,
+                      ok: false,
+                      error: { code: err?.code || "rpc_error", message: err?.message || String(err) },
+                    })
+                  );
+              }
+            },
+            read: () => {
+              if (queue.length > 0) return Promise.resolve(queue.shift());
+              if (closed) return Promise.reject(new Error("ws closed"));
+              return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+            },
+            close: async () => {
+              closed = true;
+              if (host._activeWsPush === push) host._activeWsPush = null;
+              while (waiters.length > 0) waiters.shift().reject(new Error("ws closed"));
+            },
+          };
+        },
+      },
+    },
+    ...extraImports,
+  };
+
+  const sandbox = {
+    __import: (m) => {
+      if (!(m in mods)) throw new Error(`Unexpected import ${m} in ${filePath}`);
+      return mods[m];
+    },
+    __exports: {},
+    globalThis: {},
+    Map,
+    Set,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    RegExp,
+    Uint8Array,
+    TextDecoder,
+    console,
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(src, sandbox, { filename: filePath });
+  return sandbox.__exports;
+}
+
+const schemaMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_schema_version.js"));
+const clientMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_client.js"), { "./keep_schema_version.js": schemaMod });
+const i18nMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_i18n.js"));
+const core = loadModuleFile(path.join(REPO_ROOT, "src", "keep_core.js"), {
+  "./keep_i18n.js": i18nMod,
+  "./keep_schema_version.js": schemaMod,
+  "./keep_client.js": clientMod,
+});
+const browserMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_folder_browser.js"), { "./keep_core.js": core });
+const modClasses = {};
+for (const entry of manifest.mods) {
+  const loaded = loadModuleFile(path.join(REPO_ROOT, "mods", entry.name, "main.js"), {
+    "./keep_core.js": core,
+    "./keep_folder_browser.js": browserMod,
+    "./keep_i18n.js": i18nMod,
+    "./keep_schema_version.js": schemaMod,
+    "./keep_client.js": clientMod,
+  });
+  assert.equal(typeof loaded.default, "function", `${entry.name} must export default View class`);
+  modClasses[entry.name] = loaded.default;
+}
+
+// ---------------------------------------------------------------------------
+// Tree inspection & interaction helpers
+// ---------------------------------------------------------------------------
+function walkTree(node, fn, parent = null) {
+  if (!node || typeof node !== "object") return;
+  fn(node, parent);
+  const children = node._meta?.children || [];
+  for (const ch of children) {
+    walkTree(ch, fn, node);
+  }
+}
+
+function collectIds(tree) {
+  const out = [];
+  walkTree(tree, (n) => {
+    if (n._meta?.id) out.push(n._meta.id);
+  });
+  return out;
+}
+
+function findById(tree, id) {
+  let found = null;
+  let foundPath = [];
+  const visit = (node, ancestors) => {
+    if (!node || typeof node !== "object" || found) return;
+    if (node._meta?.id === id) {
+      found = node;
+      foundPath = [...ancestors, node];
+      return;
+    }
+    for (const ch of node._meta?.children || []) {
+      visit(ch, [...ancestors, node]);
+    }
+  };
+  visit(tree, []);
+  return { node: found, path: foundPath };
+}
+
+function collectTooltips(tree) {
+  const map = new Map();
+  walkTree(tree, (n) => {
+    if (n._meta?.id && n._meta?.tooltip) map.set(n._meta.id, n._meta.tooltip);
+  });
+  return map;
+}
+
+function collectText(node, acc = []) {
+  if (node == null || node === false) return acc;
+  if (typeof node === "string" || typeof node === "number") {
+    acc.push(String(node));
+    return acc;
+  }
+  for (const ch of node._meta?.children || []) collectText(ch, acc);
+  return acc;
+}
+
+function clickElement(tree, id, opts = {}) {
+  const { node, path: elPath } = findById(tree, id);
+  assert.ok(node, `Expected element id "${id}" in rendered tree`);
+  const cx = makeCx();
+  const ev = {
+    bounds: opts.bounds || { x: 400, y: 12, width: 28, height: 28 },
+    position: opts.position || { x: 414, y: 26 },
+    click_count: opts.clickCount || 1,
+  };
+  // Dispatch mouse down inner -> outer until stop_propagation
+  for (let i = elPath.length - 1; i >= 0; i--) {
+    const md = elPath[i]._meta?.handlers?.mousedown_left;
+    if (md) {
+      md(ev, cx);
+      if (cx._stopped) break;
+    }
+  }
+  cx.resetStop();
+  for (let i = elPath.length - 1; i >= 0; i--) {
+    const clk = elPath[i]._meta?.handlers?.click;
+    if (clk) {
+      clk(ev, cx);
+      if (cx._stopped) break;
+    }
+  }
+  return { node, cx };
+}
+
+function hoverElement(tree, id, hov = true) {
+  const { node } = findById(tree, id);
+  assert.ok(node, `Expected hover element "${id}"`);
+  assert.equal(typeof node._meta?.handlers?.hover, "function", `Expected on_hover on "${id}"`);
+  node._meta.handlers.hover(hov, makeCx());
+}
+
+function pressKey(tree, id, key, modifiers = {}) {
+  const target = id != null ? findById(tree, id).node || tree : tree;
+  const cx = makeCx();
+  target._meta?.handlers?.keydown?.({ key, modifiers }, cx);
+  return cx;
+}
+
+async function flushAsync() {
+  for (let i = 0; i < 6; i++) {
+    const pending = host.asyncTasks.splice(0, host.asyncTasks.length);
+    await Promise.race([
+      Promise.all(pending),
+      new Promise((r) => setTimeout(r, 15)),
+    ]);
+    await new Promise((r) => setTimeout(r, 2));
+    if (host.asyncTasks.length === 0) break;
+  }
+}
+
+// Seed realistic fixture workspace state
+function seedWorkspace() {
+  host.shared.clear();
+  host.runs.length = 0;
+  host.overlays.length = 0;
+  host.closedOverlays.length = 0;
+  host.props = {};
+  resetLayout({ sideHidden: false, panelHidden: false, panelTab: "diff", bannerHidden: false });
+
+  host.spaces = [
+    {
+      id: "sp1",
+      name: "alpha",
+      folder: "/tmp/alpha",
+      machine: null,
+      active: true,
+      tabs: [
+        { id: "tb1", index: 1, name: "Active Thread", named: true, active: true, settled: false },
+        { id: "tb2", index: 2, name: "Working Thread", named: true, active: false, settled: false },
+        { id: "tb3", index: 3, name: "Settled Thread", named: true, active: false, settled: true },
+        { id: "tb4", index: 4, name: "Snoozed Thread", named: true, active: false, settled: false },
+      ],
+    },
+  ];
+  host.panes = [
+    { pane: "p1", tab: "tb1", terminal: "term1", status: "idle", cwd: "/tmp/alpha", program: "claude" },
+    { pane: "p2", tab: "tb2", terminal: "term2", status: "working", cwd: "/tmp/alpha", program: "omo" },
+    { pane: "p3", tab: "tb3", mod: "keep-dormant", cwd: "/tmp/alpha" },
+    { pane: "p4", tab: "tb4", terminal: "term4", status: "idle", cwd: "/tmp/alpha", program: "codex" },
+  ];
+  host.terminals = [
+    { address: "term1", status: "idle", turn: 2, labels: { "keep.session_id": "sid-abc" } },
+    { address: "term2", status: "working", turn: 3 },
+    { address: "term4", status: "idle", turn: 1 },
+  ];
+  host.agents = [
+    { address: "term1", status: "idle" },
+    { address: "term2", status: "working" },
+    { address: "term4", status: "idle" },
+  ];
+  host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+
+  core.mutateState((d) => {
+    const now = Date.now();
+    d.projects = {
+      "local::/tmp/alpha": { key: "local::/tmp/alpha", name: "alpha", folder: "/tmp/alpha", machine: null, createdAt: now - 10000, updatedAt: now },
+      "local::/tmp/idle-proj": { key: "local::/tmp/idle-proj", name: "idle-proj", folder: "/tmp/idle-proj", machine: null, createdAt: now - 20000, updatedAt: now - 5000 },
+    };
+    d.gitCache = {
+      "local::/tmp/alpha": { checkedAt: now, isGit: true, root: "/tmp/alpha", commonDir: "/tmp/alpha/.git", branch: "feat/ui", isWorktree: true, dirty: true, aheadCount: 1 },
+    };
+    d.prCache = {
+      "local::/tmp/alpha:feat/ui": { checkedAt: now, number: 42, title: "Scale UI", url: "https://github.com/org/repo/pull/42", state: "OPEN", additions: 10, deletions: 2 },
+    };
+    d.threads = {
+      tb1: { id: "tb1", spaceId: "sp1", title: "Active Thread", lastStatus: "idle", lastActivityAt: now, createdAt: now - 5000, updatedAt: now },
+      tb2: { id: "tb2", spaceId: "sp1", title: "Working Thread", lastStatus: "working", workingSince: now - 2000, lastActivityAt: now, createdAt: now - 4000, updatedAt: now },
+      tb3: { id: "tb3", spaceId: "sp1", title: "Settled Thread", settled: true, settledAt: now - 60000, unloaded: true, unloadedAt: now - 30000, lastActivityAt: now - 60000, snapshot: { agent: "claude", title: "Settled Thread", cwd: "/tmp/alpha", branch: "old", sessionId: "sid-old", previewLines: ["done"] } },
+      tb4: { id: "tb4", spaceId: "sp1", title: "Snoozed Thread", snoozedUntil: now + 3600000, snoozedAt: now - 1000, wokeFromSnooze: false, lastActivityAt: now - 1000 },
+    };
+    d.ui.toast = { id: "t1", message: "Settled 1 thread", undoAction: { type: "unsettle", tabId: "tb3" }, createdAt: now };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 3. Instantiate, Render & Click Every Interactive Element Across All 17 Mods
+// ---------------------------------------------------------------------------
+const activeViews = [];
+function mountView(name, propsObj = {}) {
+  host.props = { overlay: `self-${name}`, ...propsObj };
+  const cx = makeCx();
+  const Cls = modClasses[name];
+  const view = new Cls();
+  if (typeof view.render === "function") {
+    const origRender = view.render.bind(view);
+    view.render = (...args) => {
+      const prevInRender = inRender;
+      inRender = true;
+      try {
+        return origRender(...args);
+      } finally {
+        inRender = prevInRender;
+      }
+    };
+  }
+  view.init?.(host.props, cx);
+  activeViews.push({ view, props: host.props });
+  return { view, cx, props: host.props };
+}
+
+seedWorkspace();
+
+// Helper to test popup toggle in BOTH event orders
+function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts = {}) {
+  // Order A: open -> on_mouse_down fires BEFORE dismiss -> click closes & does not reopen
+  const preOverlays = host.overlays.length;
+  clickElement(renderTreeFn(), triggerId);
+  assert.equal(host.overlays.length, preOverlays + 1, `${triggerId}: first click opens ${expectedMod}`);
+  assert.equal(host.overlays.at(-1).spec.mod, expectedMod);
+  assert.equal(host.overlays.at(-1).spec.modal, undefined, `${expectedMod} is a popup, not modal`);
+  const openedId1 = host.overlays.at(-1).id;
+
+  // Click same trigger again while popup open
+  clickElement(renderTreeFn(), triggerId);
+  assert.ok(host.closedOverlays.includes(openedId1), `${triggerId}: second click closes popup`);
+  assert.equal(host.overlays.length, preOverlays + 1, `${triggerId}: second click must NOT reopen popup (order A)`);
+
+  // Order B: open -> host dismisses on backdrop click -> immediately delivers click to trigger (<280ms)
+  clickElement(renderTreeFn(), triggerId);
+  assert.equal(host.overlays.length, preOverlays + 2, `${triggerId}: reopens cleanly after toggle close`);
+  const openedId2 = host.overlays.at(-1).id;
+  core.markPopupClosed(opts.internalTriggerId || triggerId, openedId2, "dismiss");
+  clickElement(renderTreeFn(), triggerId);
+  assert.equal(host.overlays.length, preOverlays + 2, `${triggerId}: backdrop-dismiss-first click must NOT reopen popup (order B)`);
+
+  // Reset cooldown via closePopupAction so subsequent actions work
+  core.markPopupClosed(opts.internalTriggerId || triggerId, openedId2, "action");
+}
+
+// --- (1) keep-panel-head: no #ph-active-bar green flash + tab switching + close + hidden fast path ---
+{
+  const { view, cx } = mountView("keep-panel-head");
+  const tree = view.render(cx);
+  const ids = collectIds(tree);
+  assert.ok(!ids.includes("ph-active-bar"), "keep-panel-head must NOT render #ph-active-bar");
+  for (const tid of ["ph-tab-diff", "ph-tab-files", "ph-tab-details"]) clickElement(tree, tid);
+  clickElement(tree, "ph-close");
+  await flushAsync();
+  assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "panel"));
+
+  resetLayout({ panelHidden: true });
+  assert.deepEqual(collectIds(view.render(cx)), [], "keep-panel-head hidden fast-path returns empty div");
+  resetLayout({ panelHidden: false });
+}
+
+// --- (2) keep-side-head: toggle sidebar (with shortcut tooltip), prev/next thread, hidden fast path ---
+{
+  const { view, cx } = mountView("keep-side-head");
+  const tree = view.render(cx);
+  const tips = collectTooltips(tree);
+  assert.ok(tips.get("side-toggle-btn")?.includes("⌘B"), "side-head uses buildShortcutMap() shortcut");
+  let hasJustifyStart = false;
+  walkTree(tree, (n) => {
+    if ("justify_start" in (n._meta?.props || {})) hasJustifyStart = true;
+  });
+  assert.ok(hasJustifyStart, "keep-side-head left-aligns toggle button for 0.0px lock");
+  const navOrder = collectIds(tree).filter((id) => ["side-toggle-btn", "side-nav-back", "side-nav-fwd"].includes(id));
+  assert.deepEqual(navOrder, ["side-toggle-btn", "side-nav-back", "side-nav-fwd"], "keep-side-head places toggle at left edge before back/fwd");
+  const animNode = findById(tree, "side-head-anim").node;
+  assert.ok(!collectIds(animNode).includes("side-toggle-btn"), "side-toggle-btn stays outside side-head-anim slide container");
+  clickElement(tree, "side-nav-back");
+  clickElement(tree, "side-nav-fwd");
+  clickElement(tree, "side-toggle-btn");
+  assert.ok(host.runs.some((r) => r.cmd === "tab.prev"));
+  assert.ok(host.runs.some((r) => r.cmd === "tab.next"));
+
+  resetLayout({ sideHidden: true });
+  assert.deepEqual(collectIds(view.render(cx)), [], "keep-side-head hidden fast-path returns empty div");
+  resetLayout({ sideHidden: false });
+}
+
+// --- (3) keep-header: all buttons, window controls, breadcrumb (regular dialog), popup toggles BOTH orders ---
+{
+  const { view, cx } = mountView("keep-header");
+  const getTree = () => view.render(cx);
+  const tree = getTree();
+  const tips = collectTooltips(tree);
+  assert.ok(tips.get("hdr-pin")?.includes("⌥⌘P"));
+  assert.ok(tips.get("hdr-snooze")?.includes("⇧⌘Z"));
+  assert.ok(tips.get("hdr-settle")?.includes("⇧⌘S"));
+  assert.ok(tips.get("hdr-diff")?.includes("⇧⌘B"));
+
+  // Popup toggles on header buttons: hdr-more, hdr-snooze, hdr-thread-title-btn
+  assertPopupToggleBothOrders(getTree, "hdr-more", "keep-context-menu");
+  assertPopupToggleBothOrders(getTree, "hdr-snooze", "keep-snooze");
+  assertPopupToggleBothOrders(getTree, "hdr-thread-title-btn", "keep-context-menu", { internalTriggerId: "hdr-title" });
+
+  // Double-click title triggers tab.rename
+  clickElement(getTree(), "hdr-thread-title-btn", { clickCount: 2 });
+  assert.ok(host.runs.some((r) => r.cmd === "tab.rename"));
+
+  // Breadcrumb opens compact centered keep-new-thread non-modal dialog
+  const preOv = host.overlays.length;
+  clickElement(getTree(), "hdr-project-crumb");
+  assert.equal(host.overlays.length, preOv + 1, "hdr-project-crumb opens keep-new-thread dialog");
+  assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
+  assert.equal(host.overlays.at(-1).spec.kind, "dialog");
+  assert.equal(host.overlays.at(-1).spec.modal, undefined, "keep-new-thread dialog is non-modal");
+  assert.equal(host.overlays.at(-1).spec.frame, "none");
+  assert.equal(host.overlays.at(-1).spec.width, 1);
+  assert.equal(host.overlays.at(-1).spec.height, 1);
+
+  core.updateSettings({ uxGroupAttention: true });
+  clickElement(getTree(), "hdr-primary-act");
+
+  // Responsive headerBucket via keep-header-root.on_size_change (xs < 540, sm < 680, md)
+  const hdrRoot = findById(getTree(), "keep-header-root").node;
+  assert.equal(typeof hdrRoot?._meta?.handlers?.size_change, "function", "keep-header-root wires on_size_change");
+  hdrRoot._meta.handlers.size_change({ width: 500, height: 42 }, cx);
+  assert.equal(view.headerBucket, "xs", "width < 540 sets headerBucket='xs'");
+  const xsIds = collectIds(getTree());
+  assert.ok(!xsIds.includes("hdr-primary-act"), "xs width hides hdr-primary-act");
+  assert.ok(xsIds.includes("hdr-settle"), "xs width falls back to hdr-settle icon");
+  hdrRoot._meta.handlers.size_change({ width: 800, height: 42 }, cx);
+  assert.equal(view.headerBucket, "md", "width >= 680 restores headerBucket='md'");
+  core.updateSettings({ uxGroupAttention: false });
+
+  for (const id of ["hdr-pin", "hdr-settle", "hdr-split-term", "hdr-diff", "hdr-files", "hdr-details", "hdr-pr-badge", "hdr-win-min", "hdr-win-max", "hdr-win-close"]) {
+    clickElement(getTree(), id);
+  }
+  resetLayout({ sideHidden: true });
+  clickElement(getTree(), "hdr-show-sidebar");
+  resetLayout({ sideHidden: false });
+  // Restore tb1 back to active shelf after exercising hdr-pin / hdr-settle
+  core.unpinThread("tb1", true);
+  core.unsettleThread("tb1");
+}
+
+// --- (4) keep-sidebar: search filter + escape + submit, filter popup toggle, add proj/thread (non-modal), hover row, collapsible sections ---
+{
+  const { view, cx } = mountView("keep-sidebar");
+  const getTree = () => view.render(cx);
+
+  // Check shortcut tooltips built via buildShortcutMap()
+  const tips = collectTooltips(getTree());
+  assert.ok(tips.get("sb-add-proj")?.includes("⇧⌘O"));
+  assert.ok(tips.get("sb-new-thread")?.includes("⇧⌘N"));
+  assert.ok(tips.get("sb-footer-settings")?.includes("⇧⌘,"));
+
+  // Popup toggle on sb-filter-proj
+  assertPopupToggleBothOrders(getTree, "sb-filter-proj", "keep-project-filter");
+
+  // Hover tb1 -> reveals all 3 rail actions: ra-pin-tb1, ra-snz-tb1 & ra-stl-tb1
+  hoverElement(getTree(), "th-item-tb1", true);
+  assert.ok(collectIds(getTree()).includes("ra-pin-tb1"), "Hover rail includes Pin button (preview parity)");
+  clickElement(getTree(), "ra-pin-tb1");
+  core.unpinThread("tb1", true);
+  assertPopupToggleBothOrders(getTree, "ra-snz-tb1", "keep-snooze");
+  clickElement(getTree(), "ra-stl-tb1");
+  // Restore tb1 unsettled
+  core.unsettleThread("tb1");
+
+  // Canonical P4 × Herdr Keep Inbox: Headerless Pinned & Active, NO pinned-divider, bottom docked shelves, clean P4 row visuals
+  assert.equal(core.getSettings().uxHighlightNeedsYou, false, "Clean P4 preview default disables full-row attention tints");
+  const initIds = collectIds(getTree());
+  assert.ok(!initIds.includes("sec-hdr-pinned"), "Inbox mode has headerless Pinned (no sec-hdr-pinned)");
+  assert.ok(!initIds.includes("sec-hdr-active"), "Inbox mode has headerless Active (no sec-hdr-active)");
+  assert.ok(!initIds.includes("sec-hdr-projects"), "Inbox mode must NOT invent sec-hdr-projects");
+  assert.ok(!initIds.includes("pinned-divider"), "P4 Inbox removes 7px pinned-divider gap");
+  assert.ok(initIds.includes("sb-bottom-shelves"), "Bottom shelves dock in sb-bottom-shelves container");
+  assert.ok(initIds.includes("sb-footer-mode"), "ZU footer includes Inbox / By Project mode chip");
+  assert.ok(initIds.includes("sec-hdr-working") && initIds.includes("sec-hdr-snoozed") && initIds.includes("sec-hdr-settled"));
+
+  // Bottom shelves start collapsed by default -> background rows stay skipped until expanded
+  assert.ok(!initIds.includes("th-item-tb2"), "Working shelf starts collapsed by default");
+  assert.ok(!initIds.includes("th-item-tb3"), "Settled shelf starts collapsed by default");
+  assert.ok(!initIds.includes("th-item-tb4"), "Snoozed shelf starts collapsed by default");
+  clickElement(getTree(), "sec-hdr-working");
+  assert.ok(collectIds(getTree()).includes("th-item-tb2"), "Clicking sec-hdr-working expands Working shelf");
+  clickElement(getTree(), "sec-hdr-working");
+  assert.ok(!collectIds(getTree()).includes("th-item-tb2"), "Re-clicking sec-hdr-working collapses Working shelf");
+
+  // Automatic 3-line (84px for branch/PR/scratch+machine) vs 2-line (62px for bare non-git row) at 13px UI scale
+  assert.equal(findById(getTree(), "th-item-tb1").node._meta.props.h, 84, "Git/PR thread uses 84px 3-line card");
+  const prevSpaces = [...host.spaces];
+  const prevPanes = [...host.panes];
+  const prevTerms = [...host.terminals];
+  host.spaces.push({
+    id: "sp-plain",
+    name: "plain-notes",
+    folder: "/tmp/plain-notes",
+    machine: null,
+    active: false,
+    tabs: [{ id: "tb-2l", index: 1, name: "Bare Non-Git Thread", named: true, active: false, settled: false }],
+  });
+  host.panes.push({ pane: "p-2l", tab: "tb-2l", terminal: "term-2l", status: "idle", cwd: "/tmp/plain-notes", program: "claude" });
+  host.terminals.push({ address: "term-2l", status: "idle", turn: 1 });
+  assert.equal(findById(getTree(), "th-item-tb-2l").node._meta.props.h, 62, "Bare non-git/non-scratch thread auto-switches to 62px 2-line card");
+  host.spaces = prevSpaces;
+  host.panes = prevPanes;
+  host.terminals = prevTerms;
+
+  // Grouping mode toggle via footer chip (Inbox <-> By Project) -> pg-hdr-* & pg-new-* & pg-rm-*
+  const alphaKey = core.getAllProjects().find((p) => p.name === "alpha").key;
+  clickElement(getTree(), "sb-footer-mode");
+  assert.equal(core.getSettings().boringSidebarEnabled, true, "sb-footer-mode switches to By Project mode");
+  const prePgOv = host.overlays.length;
+  clickElement(getTree(), `pg-new-${alphaKey}`);
+  assert.equal(host.overlays.length, prePgOv + 1, "pg-new opens keep-new-thread non-modal dialog");
+  assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
+  assert.equal(host.overlays.at(-1).spec.modal, undefined, "pg-new keep-new-thread must be non-modal");
+  clickElement(getTree(), `pg-menu-${alphaKey}`);
+  assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
+  assert.equal(host.overlays.at(-1).spec.props?.mode, "project", "pg-menu opens project context menu");
+  clickElement(getTree(), `pg-hdr-${alphaKey}`); // collapse group
+  clickElement(getTree(), "sb-footer-mode");
+  assert.equal(core.getSettings().boringSidebarEnabled, false, "sb-footer-mode toggles back to Inbox");
+
+  // Search typing + Escape clear + submit open first match
+  view.search.set_value("Active");
+  view.search.emit("change", {}, cx);
+  let sTree = getTree();
+  assert.ok(collectIds(sTree).includes("sb-search-clear"));
+  view.search.emit("submit", {}, cx);
+  assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb1"));
+  pressKey(sTree, "sb-search-wrap", "escape");
+  assert.equal(view.searchQuery, "", "Escape clears sidebar search");
+
+  // Project filter uses compact filter icon badge only (NO sb-filter-strip bar) & footer buttons + dialog assertions
+  core.setUi({ projectFilter: alphaKey });
+  sTree = getTree();
+  assert.ok(!collectIds(sTree).includes("sb-filter-strip"), "Must NOT render sb-filter-strip bar");
+  core.setUi({ projectFilter: null });
+  const preNtOv = host.overlays.length;
+  clickElement(getTree(), "sb-new-thread");
+  assert.equal(host.overlays.length, preNtOv + 1, "sb-new-thread opens centered keep-new-thread dialog");
+  assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
+  assert.equal(host.overlays.at(-1).spec.modal, undefined, "sb-new-thread opens non-modal dialog");
+  for (const id of ["sb-add-proj", "sb-toast-undo", "sb-toast-x", "sb-footer-settings", "sb-footer-machines", "sb-footer-prs", "sb-footer-keys"]) {
+    clickElement(getTree(), id);
+  }
+  const dlgOverlays = host.overlays.filter((o) => ["keep-new-thread", "keep-new-project", "keep-settings", "keep-prs"].includes(o.spec.mod));
+  assert.ok(dlgOverlays.length >= 4 && dlgOverlays.every((o) => o.spec.modal !== true), "Regular dialogs never set modal: true");
+
+  // Responsive bottom-shelf height: snug exact h when fitting (no scrollbar dead void) + capped h & scrollbar when overflowing
+  const sbRoot = findById(getTree(), "keep-sidebar-root").node;
+  assert.equal(typeof sbRoot?._meta?.handlers?.size_change, "function", "keep-sidebar-root wires on_size_change");
+  sbRoot._meta.handlers.size_change({ width: 230, height: 600 }, cx);
+  assert.equal(view.viewH, 600, "keep-sidebar records viewH from size_change");
+  const snugTree = getTree();
+  const snugBot = findById(snugTree, "sb-bottom-shelves").node;
+  assert.equal(snugBot?._meta?.props?.h, 98, "Collapsed Working/Snoozed/Settled shelves hug exact 98px height (no 280px dead void)");
+  assert.equal("overflow_y_scrollbar" in (snugBot?._meta?.props || {}), false, "Fitting bottom shelves omit overflow_y_scrollbar");
+
+  // Expand all bottom shelves (+1 working tab) so botTotalH > 280 -> caps at 179 (600px) and 280 (900px) with scrollbar
+  const prevSpWork = [...host.spaces[0].tabs];
+  const prevPnWork = [...host.panes];
+  const prevTmWork = [...host.terminals];
+  const prevAgWork = [...host.agents];
+  try {
+    host.spaces[0].tabs.push({ id: "tb-work2", index: 5, name: "Working Thread 2", named: true, active: false, settled: false });
+    host.panes.push({ pane: "p-work2", tab: "tb-work2", terminal: "term-work2", status: "working", cwd: "/tmp/alpha", program: "claude" });
+    host.terminals.push({ address: "term-work2", status: "working", turn: 1 });
+    host.agents.push({ address: "term-work2", status: "working" });
+    core.mutateState((d) => {
+      const now = Date.now();
+      d.threads["tb-work2"] = { id: "tb-work2", spaceId: "sp1", title: "Working Thread 2", lastStatus: "working", workingSince: now - 1000, lastActivityAt: now, createdAt: now - 2000, updatedAt: now };
+    });
+    for (const secId of ["sec-hdr-working", "sec-hdr-snoozed", "sec-hdr-settled"]) {
+      clickElement(getTree(), secId);
+    }
+    const compactExpBot = findById(getTree(), "sb-bottom-shelves").node;
+    assert.equal(compactExpBot?._meta?.props?.h, 179, "Overflowing expanded bottom shelves cap h at 179 at 600px height");
+    assert.ok("overflow_hidden" in (compactExpBot?._meta?.props || {}), "sb-bottom-shelves sets overflow_hidden");
+    assert.ok("overflow_y_scrollbar" in (compactExpBot?._meta?.props || {}), "Overflowing bottom shelves enable overflow_y_scrollbar");
+
+    sbRoot._meta.handlers.size_change({ width: 280, height: 900 }, cx);
+    const tallExpBot = findById(getTree(), "sb-bottom-shelves").node;
+    assert.equal(tallExpBot?._meta?.props?.h, 280, "Overflowing expanded bottom shelves cap h at 280 on tall viewports");
+    assert.ok("overflow_y_scrollbar" in (tallExpBot?._meta?.props || {}), "Tall overflowing bottom shelves enable overflow_y_scrollbar");
+  } finally {
+    host.spaces[0].tabs = prevSpWork;
+    host.panes = prevPnWork;
+    host.terminals = prevTmWork;
+    host.agents = prevAgWork;
+    core.mutateState((d) => {
+      delete d.threads["tb-work2"];
+      d.ui.collapsedSections = { working: true, snoozed: true, settled: true };
+    });
+  }
+
+  // Live 1s working timer: schedules tick ONLY when working threads exist & sidebar visible; cancels when hidden
+  let workNotifyCount = 0;
+  const scheduledWorkTimers = [];
+  const timerCx = {
+    ...cx,
+    notify() {
+      workNotifyCount++;
+    },
+    timer: {
+      after(ms, fn) {
+        scheduledWorkTimers.push({ ms, fn });
+      },
+    },
+  };
+  view.workTickScheduled = false;
+  view.workTickGen++;
+  view.render(timerCx);
+  assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
+  assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
+  assert.ok(scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050, `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`);
+  scheduledWorkTimers[0].fn(timerCx);
+  assert.equal(view.workTickScheduled, false, "Timer callback clears workTickScheduled");
+  assert.equal(workNotifyCount, 1, "Timer callback triggers notify() when window is visible");
+
+  resetLayout({ sideHidden: true });
+  view.render(timerCx);
+  assert.equal(view.workTickScheduled, false, "Hidden sidebar cancels working timer (zero idle CPU)");
+  resetLayout({ sideHidden: false });
+
+  const tb1Row = findById(getTree(), "th-item-tb1").node;
+  assert.equal(typeof tb1Row?._meta?.handlers?.mousedown_right, "function", "Sidebar row wires right-click context menu");
+  const preCmOv = host.overlays.length;
+  tb1Row._meta.handlers.mousedown_right({ position: { x: 120, y: 140 }, bounds: { x: 0, y: 120, width: 230, height: 74 } }, cx);
+  assert.equal(host.overlays.length, preCmOv + 1, "Right-click opens sidebar context menu");
+  assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
+  assert.equal(host.overlays.at(-1).spec.frame, "none", "Sidebar context menu uses frame: 'none' for shadow gutter");
+  assert.equal(host.overlays.at(-1).spec.width, 308 + core.UI.popupPad * 2, "Sidebar context menu includes shadow gutter width");
+  core.markPopupClosed("ctx-tb1", host.overlays.at(-1).id, "action");
+
+  // Hidden fast-path
+  resetLayout({ sideHidden: true });
+  assert.deepEqual(collectIds(view.render(cx)), [], "keep-sidebar hidden fast-path returns empty div");
+  resetLayout({ sideHidden: false });
+}
+
+// --- (5) keep-banner: snoozed / settled / woke states & buttons + hidden fast-path ---
+{
+  const { view, cx } = mountView("keep-banner");
+  host.focused = { space: "sp1", tab: "tb3", pane: "p3" }; // settled & unloaded
+  const tree = view.render(cx);
+  clickElement(tree, "banner-resume-keep");
+  clickElement(tree, "banner-primary-act");
+  host.focused = { space: "sp1", tab: "tb4", pane: "p4" }; // snoozed
+  clickElement(view.render(cx), "banner-primary-act");
+  resetLayout({ bannerHidden: true });
+  assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner hidden fast-path");
+  host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+  resetLayout({ bannerHidden: false });
+}
+
+// --- (6) keep-details: section collapsibles & inline row actions (#09 Option A) ---
+{
+  const { view, cx } = mountView("keep-details");
+  resetLayout({ panelTab: "details" });
+  const getTree = () => view.render(cx);
+  const dtTree = getTree();
+  const dtIds = collectIds(dtTree);
+  assert.ok(!dtIds.includes("dt-status-band") && !dtIds.includes("dt-primary"), "keep-details removes top status header band");
+  assert.ok(!dtIds.includes("dt-pin") && !dtIds.includes("dt-snz") && !dtIds.includes("dt-cln"), "keep-details removes bottom triage footer and global storage cleanup");
+  assert.ok(dtIds.includes("dt-mem") && dtIds.includes("dt-copy-ws") && dtIds.includes("dt-open-ws") && dtIds.includes("dt-copy-br"), "keep-details renders inline memory & copy/open buttons");
+  assert.ok(!collectText(dtTree).some((s) => s.includes("상단 헤더에서 바로 제어")), "keep-details must not render preview hint copy");
+  for (const id of ["dt-hdr-state", "dt-hdr-workspace", "dt-mem", "dt-copy-ws"]) {
+    clickElement(getTree(), id);
+  }
+  resetLayout({ panelTab: "diff", panelHidden: true });
+  assert.deepEqual(collectIds(view.render(cx)), [], "keep-details hidden fast-path");
+  resetLayout({ panelHidden: false });
+}
+
+// --- (7) keep-diff: async daemon RPC refresh, section toggle, virtual list, stopWatch on hidden ---
+{
+  const diffCalls = [];
+  core.stopDaemonSync({ disconnect: true });
+  await flushAsync();
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    if (method === "fs.diff") {
+      diffCalls.push(params);
+      return {
+        cwd: params.cwd,
+        repoRoot: "/tmp/alpha",
+        statusLines: [" M src/app.js", "A  src/staged.js"],
+        diffLines: [
+          { kind: "meta", text: "diff --git a/x b/x" },
+          { kind: "hunk", text: "@@ -1 +1 @@" },
+          { kind: "del", text: "-old" },
+          { kind: "add", text: "+new" },
+        ],
+      };
+    }
+    return {};
+  };
+  try {
+    const { view, cx } = mountView("keep-diff");
+    let tree = view.render(cx);
+    await flushAsync();
+    assert.ok(diffCalls.some((p) => p.cwd === "/tmp/alpha"), "keep-diff queries fs.diff RPC via herdr-keepd");
+    tree = view.render(cx);
+    assert.ok(collectIds(tree).includes("diff-hdr-files"));
+    clickElement(tree, "diff-hdr-files");
+    clickElement(tree, "diff-hdr-diff");
+    clickElement(tree, "diff-refresh");
+    await flushAsync();
+    resetLayout({ panelHidden: true });
+    assert.deepEqual(collectIds(view.render(cx)), [], "keep-diff hidden fast-path stops watcher");
+    resetLayout({ panelHidden: false });
+
+    // Unborn HEAD / combined staged + unstaged response returned from fs.diff RPC
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.diff") {
+        return {
+          cwd: params.cwd,
+          repoRoot: "/tmp/alpha",
+          statusLines: ["A  staged.ts", " M unstaged.ts"],
+          diffLines: [
+            { kind: "meta", text: "diff --git a/staged.ts b/staged.ts" },
+            { kind: "add", text: "+const s = 1;" },
+            { kind: "meta", text: "diff --git a/unstaged.ts b/unstaged.ts" },
+            { kind: "add", text: "+const u = 2;" },
+          ],
+        };
+      }
+      return {};
+    };
+    const { view: dfFbView, cx: dfFbCx } = mountView("keep-diff");
+    dfFbView.render(dfFbCx);
+    await flushAsync();
+    const dfFbText = collectText(dfFbView.render(dfFbCx)).join("\n");
+    assert.ok(dfFbText.includes("staged.ts") && dfFbText.includes("unstaged.ts"), "keep-diff renders staged + unstaged diffs from fs.diff RPC");
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+  }
+}
+
+// --- (8) keep-files: paginated virtual list, Load more, dir nav, EditorState file preview & release, _closed guard ---
+{
+  const tmpFilesDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-files-"));
+  fs.mkdirSync(path.join(tmpFilesDir, "subdir"));
+  fs.writeFileSync(path.join(tmpFilesDir, "subdir", "nested.txt"), "nested");
+  for (let i = 0; i < 130; i++) fs.writeFileSync(path.join(tmpFilesDir, `file-${String(i).padStart(3, "0")}.js`), `const x = ${i};\n`);
+  try {
+    host.spaces[0].folder = tmpFilesDir;
+    host.panes[0].cwd = tmpFilesDir;
+    host.home = path.dirname(tmpFilesDir);
+    host.readTextFileImpl = async (p) => (p.endsWith(".js") ? "const hello = 1;" : null);
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.files") {
+        const dir = params.path === "~" ? host.home : params.path;
+        if (!fs.existsSync(dir)) return { cwd: dir, entries: [], total: 0, hasMore: false, partial: false, error: "Not found" };
+        const ents = fs.readdirSync(dir, { withFileTypes: true });
+        const dirs = ents.filter((e) => e.isDirectory()).map((e) => `${e.name}/`).sort();
+        const files = ents.filter((e) => !e.isDirectory()).map((e) => e.name).sort();
+        const all = [...dirs, ...files].filter((name) => !params.query || name.toLowerCase().includes(String(params.query).toLowerCase()));
+        const off = params.offset || 0;
+        const lim = params.limit || 120;
+        const slice = all.slice(off, off + lim);
+        return { cwd: fs.realpathSync(dir), entries: slice, total: all.length, hasMore: off + slice.length < all.length, partial: false, error: null };
+      }
+      return {};
+    };
+
+    resetLayout({ panelTab: "files" });
+    const { view, cx } = mountView("keep-files");
+    view.render(cx);
+    await flushAsync();
+    let tree = view.render(cx);
+    assert.equal(view.hasMore, true, "keep-files paginates > 120 files");
+    await view.loadMore(cx);
+    tree = view.render(cx);
+    assert.equal(view.entries.length, 131);
+    const listNode = findById(tree, "keep-files-list").node;
+    assert.ok(listNode?._meta?.handlers?.item_click, "v_virtual_list item_click wired");
+    listNode._meta.handlers.item_click("file-000.js", cx);
+    await flushAsync();
+    assert.ok(view.editorState, "EditorState created for file preview");
+    const previewTexts = collectText(view.render(cx));
+    assert.ok(previewTexts.includes("file-000.js"), "keep-files preview header preserves exact filename case");
+    clickElement(view.render(cx), "files-preview-close");
+    assert.equal(view.editorState, null, "Closing preview releases EditorState immediately");
+    clickElement(view.render(cx), "files-up");
+    clickElement(view.render(cx), "files-refresh");
+    await flushAsync();
+
+    // Closing keep-files while openPreview read is in flight must not create/leak EditorState
+    let resolveLateRead;
+    host.readTextFileImpl = () => new Promise((res) => { resolveLateRead = res; });
+    const { view: flClosedView, cx: flClosedCx } = mountView("keep-files");
+    flClosedView.render(flClosedCx);
+    await flushAsync();
+    const flClosedList = findById(flClosedView.render(flClosedCx), "keep-files-list").node;
+    const preEditorCreated = stats.editorCreated;
+    flClosedList._meta.handlers.item_click("file-000.js", flClosedCx);
+    flClosedView.close();
+    assert.equal(flClosedView._closed, true, "keep-files close() marks _closed=true");
+    resolveLateRead?.("const late = 1;");
+    await flushAsync();
+    assert.equal(stats.editorCreated, preEditorCreated, "Closed keep-files ignores late openPreview resolution without creating EditorState");
+    assert.equal(flClosedView.editorState, null);
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+    host.spaces[0].folder = "/tmp/alpha";
+    host.panes[0].cwd = "/tmp/alpha";
+    host.home = "/Users/tester";
+    host.readTextFileImpl = async () => "line 1\nline 2";
+    fs.rmSync(tmpFilesDir, { recursive: true, force: true });
+  }
+}
+
+// --- (9) keep-context-menu, keep-snooze, keep-project-filter popups ---
+{
+  const { view: cmView, cx: cmCx } = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1", triggerId: "hdr-more" });
+  const cmFlatTree = cmView.render(cmCx);
+  clickElement(cmFlatTree, "cm-pin-0");
+  // Opening right panel from context menu must transition panelAnim straight to 'open' (not stuck 'entering')
+  const cmFlatChgTree = cmView.render(cmCx);
+  const cmChangesId = collectIds(cmFlatChgTree).find((id) => id.startsWith("cm-changes-"));
+  assert.ok(cmChangesId, "Flat context menu includes cm-changes-* action");
+  clickElement(cmFlatChgTree, cmChangesId);
+  assert.equal(host.shared.get("keep.panelAnim"), "open", "Context menu cm-changes sets keep.panelAnim='open' cleanly");
+
+  core.updateSettings({ uxGroupAttention: true });
+  const cmGridTree = cmView.render(cmCx);
+  clickElement(cmGridTree, "cm-grid-pin");
+  core.updateSettings({ uxGroupAttention: false });
+  assert.equal(host.shared.get("keep.activePopup")?.reason, "action");
+
+  // cm-mem-* awaits unloadThread before closing popup
+  const { view: cmMemView, cx: cmMemCx, props: cmMemProps } = mountView("keep-context-menu", { overlay: "ov-cm-mem-async", tabId: "tb1", spaceId: "sp1", triggerId: "hdr-more" });
+  const cmMemTree = cmMemView.render(cmMemCx);
+  const cmMemId = collectIds(cmMemTree).find((id) => id.startsWith("cm-mem-"));
+  assert.ok(cmMemId, "Context menu includes cm-mem-* action");
+  clickElement(cmMemTree, cmMemId);
+  assert.equal(host.closedOverlays.includes(cmMemProps.overlay), false, "cm-mem-* awaits unloadThread before closing overlay");
+  await flushAsync();
+  assert.ok(host.closedOverlays.includes(cmMemProps.overlay), "cm-mem-* closes overlay after unloadThread resolves");
+  core.mutateState((d) => {
+    if (d.threads.tb1) {
+      d.threads.tb1.unloaded = false;
+      d.threads.tb1.unloadedAt = null;
+      d.threads.tb1.settled = false;
+      d.threads.tb1.settledAt = null;
+    }
+  });
+  host.spaces[0].tabs[0].settled = false;
+
+  pressKey(cmGridTree, null, "escape");
+
+  const { view: snzView, cx: snzCx } = mountView("keep-snooze", { tabId: "tb1", triggerId: "hdr-snooze" });
+  const snzTree = snzView.render(snzCx);
+  clickElement(snzTree, "snz-opt-0");
+  snzView.input.set_value("invalid!");
+  snzView.input.emit("change", {}, snzCx);
+  snzView.input.emit("submit", {}, snzCx);
+  assert.equal(snzView.invalid, true);
+  snzView.input.set_value("30m");
+  snzView.input.emit("change", {}, snzCx);
+  clickElement(snzView.render(snzCx), "snz-custom-go");
+  clickElement(snzView.render(snzCx), "snz-edit-options");
+
+  const { view: pfView, cx: pfCx } = mountView("keep-project-filter", { triggerId: "sb-filter-proj" });
+  const pfTree = pfView.render(pfCx);
+  const pfListProps = findById(pfTree, "pf-list").node?._meta?.props || {};
+  assert.equal("overflow_y_scrollbar" in pfListProps, false, "Small project filter list omits overflow_y_scrollbar (no empty void)");
+  assert.equal(pfListProps.h, undefined, "Small project filter list lets natural content size apply");
+  const manyProjects = Array.from({ length: 15 }, (_, idx) => ({
+    key: `local::/tmp/p-${idx}`,
+    name: `proj-${idx}`,
+    folder: `/tmp/p-${idx}`,
+    machine: null,
+  }));
+  const { view: pfBigView, cx: pfBigCx } = mountView("keep-project-filter", { triggerId: "sb-filter-proj", projects: manyProjects });
+  const pfBigProps = findById(pfBigView.render(pfBigCx), "pf-list").node?._meta?.props || {};
+  assert.equal(pfBigProps.h, 380, "Large project filter list (>380px) caps height at 380");
+  assert.ok("overflow_y_scrollbar" in pfBigProps, "Large project filter list (>380px) enables overflow_y_scrollbar");
+  pressKey(pfTree, null, "down");
+  pressKey(pfTree, null, "up");
+  clickElement(pfTree, "pf-all");
+  const pfAlphaKey = core.getAllProjects().find((p) => p.name === "alpha")?.key || "local::/tmp/alpha";
+  clickElement(pfTree, `pf-${pfAlphaKey}`);
+  core.setUi({ projectFilter: null });
+}
+
+// --- (10) keep-new-thread, keep-new-project, FolderBrowserController (pagination + filter + Esc), keep-prs, keep-confirm, keep-settings, keep-dormant ---
+{
+  const tmpBrowse = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-browser-"));
+  for (let i = 0; i < 120; i++) fs.mkdirSync(path.join(tmpBrowse, `dir-${String(i).padStart(3, "0")}`));
+  host.home = tmpBrowse;
+  try {
+    // Centered Command Launcher Dialog (Proposal A: zero promptInput/titleInput bloat)
+    const prevNtGitCache = { ...(core.getState().gitCache || {}) };
+    core.mutateState((d) => {
+      d.gitCache = { ...(d.gitCache || {}), [core.locKey(null, "/tmp/alpha")]: { checkedAt: Date.now(), isGit: true, commonDir: "/tmp/alpha/.git", branch: "main", root: "/tmp/alpha" } };
+    });
+    const { view: ntView, cx: ntCx, props: ntProps } = mountView("keep-new-thread", {});
+    await flushAsync();
+    assert.equal(ntView.promptInput, undefined, "Proposal A removes promptInput completely");
+    assert.equal(ntView.titleInput, undefined, "Proposal A removes titleInput completely");
+    let ntTree = ntView.render(ntCx);
+    const alphaRowId = `nt-pr-${core.getAllProjects().find((p) => !p.isScratch).key}`;
+    assert.ok(collectIds(ntTree).includes(alphaRowId));
+    assert.ok(collectIds(ntTree).includes("nt-no-project"));
+    assert.ok(collectIds(ntTree).includes("nt-agent-toggle"));
+    assert.ok(collectIds(ntTree).includes("nt-start") && collectIds(ntTree).includes("nt-close"));
+    assert.ok(!collectIds(ntTree).includes("nt-ag-omo"), "Agent strip starts collapsed until nt-agent-toggle clicked");
+
+    // Toggle floating agent selector menu & pick OmO (zero layout shift on parent bands)
+    clickElement(ntTree, "nt-agent-toggle");
+    ntTree = ntView.render(ntCx);
+    assert.ok(collectIds(ntTree).includes("nt-agent-popover"), "Clicking nt-agent-toggle mounts floating nt-agent-popover");
+    assert.ok(collectIds(ntTree).includes("nt-ag-omo"), "Floating agent popover contains all 6 agent choices");
+    clickElement(ntTree, "nt-ag-omo");
+    assert.equal(ntView.agent, "omo");
+    assert.equal(ntView.showAgents, false, "Selecting an agent collapses floating agent popover");
+
+    // Tab cycles agents forward and back
+    pressKey(ntView.render(ntCx), null, "tab");
+    assert.equal(ntView.agent, "agy");
+    pressKey(ntView.render(ntCx), null, "tab", { shift: true });
+    assert.equal(ntView.agent, "omo");
+
+    // Git mode Local <-> Worktree toggles branchInput cleanly; Scratch disables Worktree in place (Zero-Shift)
+    ntView.isGit = true;
+    ntTree = ntView.render(ntCx);
+    assert.ok(collectIds(ntTree).includes("nt-mode-worktree"));
+    clickElement(ntTree, "nt-mode-worktree");
+    assert.equal(ntView.worktreeMode, "worktree");
+    ntView.branchInput.set_value("feat/launcher");
+    clickElement(ntView.render(ntCx), "nt-no-project");
+    ntTree = ntView.render(ntCx);
+    assert.equal(ntView.isScratch, true);
+    assert.equal(ntView.isGit, false);
+    assert.ok(
+      collectIds(ntTree).includes("nt-mode-local") && collectIds(ntTree).includes("nt-mode-worktree"),
+      "Zero-Shift: mode buttons remain mounted in Scratch mode"
+    );
+    assert.equal(findById(ntTree, "nt-mode-slot")?.node?._meta?.props?.opacity, 0.35, "Scratch mode dims Worktree slot in place");
+    assert.equal(findById(ntTree, "nt-mode-worktree")?.node?._meta?.handlers?.click, undefined, "Scratch mode disables nt-mode-worktree click");
+    clickElement(ntTree, alphaRowId);
+
+    // Search filtering + no-match guard + clear + Escape clearing query before close
+    ntView.searchInput.set_value("scratch");
+    ntView.searchInput.emit("change", {}, ntCx);
+    ntTree = ntView.render(ntCx);
+    assert.equal(ntView.isScratch, true, "Filtering to Scratch selects it automatically");
+    assert.ok(collectIds(ntTree).includes("nt-search-clear"));
+    clickElement(ntTree, "nt-search-clear");
+    assert.equal(ntView.query, "", "nt-search-clear resets query");
+
+    const ovBeforeEmptySubmit = host.closedOverlays.length;
+    ntView.searchInput.set_value("no-such-project-xyz");
+    ntView.searchInput.emit("change", {}, ntCx);
+    ntTree = ntView.render(ntCx);
+    assert.ok(collectIds(ntTree).includes("nt-mode-worktree"), "Zero-Shift: empty search keeps mode controls mounted");
+    assert.equal(findById(ntTree, "nt-mode-slot")?.node?._meta?.props?.opacity, 0.35, "Empty search dims mode slot in place");
+    assert.equal(findById(ntTree, "nt-mode-worktree")?.node?._meta?.handlers?.click, undefined, "Empty search disables worktree click");
+    await ntView.submit(ntCx);
+    assert.equal(host.closedOverlays.length, ovBeforeEmptySubmit, "submit() is a no-op when search matches 0 targets");
+
+    pressKey(ntView.render(ntCx), null, "escape");
+    assert.equal(ntView.query, "", "First Escape clears active search query instead of closing dialog");
+    assert.equal(ntView.searchInput.value(), "");
+
+    // Arrow down / up navigation moves target highlight step-by-step
+    const targets = ntView.getTargetItems();
+    assert.ok(targets.length >= 2);
+    clickElement(ntView.render(ntCx), alphaRowId);
+    const startIdx = targets.findIndex((x) => x.key === ntView.selectedProjKey);
+    pressKey(ntView.render(ntCx), null, "down");
+    assert.equal(ntView.selectedProjKey, targets[(startIdx + 1) % targets.length].key, "Arrow Down moves to next target");
+    pressKey(ntView.render(ntCx), null, "up");
+    assert.equal(ntView.selectedProjKey, targets[startIdx].key, "Arrow Up moves back to previous target");
+
+    // Re-clicking / double-clicking already-selected project preserves worktreeMode
+    ntView.isGit = true;
+    clickElement(ntView.render(ntCx), "nt-mode-worktree");
+    assert.equal(ntView.worktreeMode, "worktree");
+    clickElement(ntView.render(ntCx), alphaRowId);
+    assert.equal(ntView.worktreeMode, "worktree", "Clicking already-selected project keeps worktreeMode");
+
+    // Worktree-backed project with commonDir (main repo uncached) immediately enables Git toggle on frame 1
+    const prevSpaces = host.spaces;
+    const prevGitCache = { ...(core.getState().gitCache || {}) };
+    host.spaces = [
+      ...prevSpaces,
+      { id: "sp-wt-only", name: "wt1", folder: "/Users/test/.keep-worktrees/repo-wt-only/wt1", machine: null, active: false, tabs: [] },
+    ];
+    core.mutateState((d) => {
+      d.gitCache = {
+        ...prevGitCache,
+        [core.locKey(null, "/Users/test/.keep-worktrees/repo-wt-only/wt1")]: {
+          isGit: true,
+          isWorktree: true,
+          commonDir: "/tmp/repo-wt-only/.git",
+          root: "/Users/test/.keep-worktrees/repo-wt-only/wt1",
+          branch: "wt1",
+        },
+      };
+    });
+    const { view: ntWtView, cx: ntWtCx, props: ntWtProps } = mountView("keep-new-thread", { projectKey: "repo:local:/tmp/repo-wt-only/.git" });
+    assert.equal(ntWtView.isGit, true, "commonDir marks worktree-backed project as isGit immediately on init");
+    assert.ok(collectIds(ntWtView.render(ntWtCx)).includes("nt-mode-worktree"), "nt-mode-worktree renders on frame 1 from commonDir");
+    await flushAsync();
+    clickElement(ntWtView.render(ntWtCx), "nt-close");
+    host.spaces = prevSpaces;
+    core.mutateState((d) => { d.gitCache = prevGitCache; });
+
+    // Add project row & Close button
+    clickElement(ntView.render(ntCx), "nt-add-proj-link");
+    assert.equal(host.overlays.at(-1).spec.mod, "keep-new-project");
+    assert.equal(host.overlays.at(-1).spec.modal, undefined, "nt-add-proj-link opens non-modal dialog");
+    clickElement(ntView.render(ntCx), "nt-close");
+    assert.ok(host.closedOverlays.includes(ntProps.overlay));
+
+    // Double-submit guard & awaits createNewThread before closeOverlay + lastAgent persistence
+    const { view: nt2, cx: nt2Cx } = mountView("keep-new-thread", { isScratch: true, agent: "omo" });
+    await flushAsync();
+    const runsBeforeNt2 = host.runs.length;
+    const p1 = nt2.submit(nt2Cx);
+    const p2 = nt2.submit(nt2Cx);
+    await Promise.all([p1, p2]);
+    await flushAsync();
+    const nt2Creates = host.runs.slice(runsBeforeNt2).filter((r) => r.cmd === "space.new" || r.cmd === "tab.new");
+    assert.equal(nt2Creates.length, 1, "KeepNewThread.submit guards against double-submit");
+    assert.equal(core.getState().ui?.lastAgent, "omo", "Successful launch persists lastAgent");
+    core.mutateState((d) => { d.gitCache = prevNtGitCache; });
+
+    // KeepNewProject A2: FolderBrowserController pagination, filter, Escape, & immediate selection registration
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.dirs") {
+        const raw = params.path || "~";
+        const dir = raw === "~" ? host.home : raw;
+        if (!fs.existsSync(dir)) {
+          return { cwd: dir, isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: "Not found" };
+        }
+        const q = String(params.query || "").toLowerCase();
+        const showHid = Boolean(params.show_hidden);
+        const realDir = fs.realpathSync(dir);
+        const all = fs.readdirSync(dir, { withFileTypes: true })
+          .filter((e) => e.isDirectory() && (showHid || !e.name.startsWith(".")))
+          .filter((e) => !q || e.name.toLowerCase().includes(q))
+          .map((e) => ({ name: e.name, path: path.join(realDir, e.name), isGit: fs.existsSync(path.join(dir, e.name, ".git")) }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        const off = params.offset || 0;
+        const lim = params.limit || 100;
+        const slice = all.slice(off, off + lim);
+        return {
+          cwd: realDir,
+          isGit: fs.existsSync(path.join(dir, ".git")),
+          dirs: slice,
+          total: all.length,
+          hasMore: off + slice.length < all.length,
+          truncated: false,
+          partial: false,
+          error: null,
+        };
+      }
+      if (method === "fs.repos") return { repos: [] };
+      if (method === "env.probe_agents") return { agents: ["claude", "codex", "omo"], home: host.home };
+      if (method === "fs.stat") {
+        const p = params.path === "~" ? host.home : params.path;
+        return { path: params.path, expanded: p, canonical: p, exists: fs.existsSync(p), isDir: true, home: host.home };
+      }
+      return {};
+    };
+    const { view: npBrowseView, cx: npBrowseCx } = mountView("keep-new-project", { openBrowser: true });
+    await flushAsync();
+    let npTree = npBrowseView.render(npBrowseCx);
+    assert.equal(npBrowseView.browser.hasMore, true, "FolderBrowserController paginates > 100 subdirs");
+    const fbList = findById(npTree, "fb-dir-list").node;
+    assert.ok(fbList?._meta?.handlers?.item_click, "fb-dir-list virtual list wired");
+    fbList._meta.handlers.item_click("__LOAD_MORE__", npBrowseCx);
+    await flushAsync();
+    assert.equal(npBrowseView.browser.dirs.length, 120);
+    npBrowseView.browser.filterInput.set_value("dir-01");
+    npBrowseView.browser.filterInput.emit("change", {}, npBrowseCx);
+    await flushAsync();
+    assert.equal(npBrowseView.browser.dirs.length, 10, "FolderBrowser filter narrows dirs");
+    pressKey(npBrowseView.render(npBrowseCx), "fb-filter-wrap", "escape");
+    await flushAsync();
+    assert.equal(npBrowseView.browser.filterQuery, "", "Escape inside filter clears filter before closing browser");
+    clickElement(npBrowseView.render(npBrowseCx), "fb-up");
+    await flushAsync();
+    clickElement(npBrowseView.render(npBrowseCx), "fb-home");
+    await flushAsync();
+    clickElement(npBrowseView.render(npBrowseCx), "fb-hidden");
+    await flushAsync();
+    clickElement(npBrowseView.render(npBrowseCx), "fb-refresh");
+    await flushAsync();
+    const ovClosedBeforePick = host.closedOverlays.length;
+    clickElement(npBrowseView.render(npBrowseCx), "fb-select");
+    await flushAsync();
+    assert.equal(host.closedOverlays.length, ovClosedBeforePick + 1, "Remote FolderBrowser fb-select immediately registers and closes without bouncing to form");
+
+    // KeepNewProject A2 Command Launcher: fixed top host strip, search/path/Git URL clone, zero confirmation Finder pick
+    const { view: npView, cx: npCx, props: npProps } = mountView("keep-new-project", {});
+    await flushAsync();
+    npView.cloneBase = "/Users/tester/workspace";
+    npView.discoveredRepos = [
+      { name: "fresh-alpha", path: "/Users/tester/workspace/fresh-alpha", displayPath: "~/workspace/fresh-alpha", branch: "main", mtimeMs: 200 },
+      { name: "fresh-beta", path: "/Users/tester/workspace/fresh-beta", displayPath: "~/workspace/fresh-beta", branch: "feat/x", mtimeMs: 100 },
+    ];
+    let a2Tree = npView.render(npCx);
+    const a2Ids = collectIds(a2Tree);
+    assert.ok(a2Ids.includes("np-m-local") && a2Ids.includes("np-m-gpu-box") && a2Ids.includes("np-m-add"), "A2 renders fixed top host bar");
+    assert.ok(a2Ids.includes("np-repo-0") && a2Ids.includes("np-repo-1") && a2Ids.includes("np-browse") && a2Ids.includes("np-open-tab") && a2Ids.includes("np-submit"));
+
+    // Keyboard nav & search filtering
+    pressKey(a2Tree, null, "down");
+    assert.equal(npView.selectedIdx, 1, "Arrow Down moves selection in A2 list");
+    pressKey(npView.render(npCx), null, "up");
+    assert.equal(npView.selectedIdx, 0, "Arrow Up moves back");
+
+    npView.queryInput.set_value("beta");
+    npView.queryInput.emit("change", {}, npCx);
+    a2Tree = npView.render(npCx);
+    assert.equal(npView.getItems().length, 1);
+    assert.ok(collectIds(a2Tree).includes("np-query-clear"));
+    clickElement(a2Tree, "np-query-clear");
+    assert.equal(npView.query, "");
+
+    // Open-after-add toggle
+    clickElement(npView.render(npCx), "np-open-tab");
+    assert.equal(npView.openTabNow, true);
+
+    // Local Finder pick registers immediately without extra confirm step
+    const prevPick = host.pickFolderResult;
+    host.pickFolderResult = "/Users/tester/picked-immediate";
+    const runsPrePick = host.runs.length;
+    await npView.browse(npCx);
+    const pickedProjKey = core.projectStorageKey(null, "/Users/tester/picked-immediate");
+    assert.ok(core.getState().projects[pickedProjKey], "Local Finder selection registers project immediately without confirm dialog");
+    assert.ok(host.runs.slice(runsPrePick).some((r) => r.cmd === "space.new" && r.args?.folder === "/Users/tester/picked-immediate"), "Open-after-add launches space immediately on Finder pick");
+    host.pickFolderResult = prevPick;
+
+    // Git URL clone + double-submit guard
+    const { view: npCloneView, cx: npCloneCx, props: npCloneProps } = mountView("keep-new-project", {});
+    await flushAsync();
+    npCloneView.cloneBase = "/Users/tester/workspace";
+    npCloneView.queryInput.set_value("https://github.com/org/demo-clone.git");
+    npCloneView.queryInput.emit("change", {}, npCloneCx);
+    const cloneTree = npCloneView.render(npCloneCx);
+    assert.ok(collectIds(cloneTree).includes("np-item-clone"), "Git URL morphs list to clone action row");
+    const cloneCmds = [];
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.stat") {
+        if (String(params.path).includes("missing")) {
+          return { path: params.path, expanded: params.path, canonical: params.path, exists: false, isDir: false, home: "/Users/tester" };
+        }
+        return { path: params.path, expanded: params.path, canonical: params.path, exists: false, isDir: false, home: "/Users/tester" };
+      }
+      if (method === "fs.clone") {
+        cloneCmds.push(params);
+        return { ok: true, folder: params.dest_folder };
+      }
+      if (method === "fs.dirs") {
+        return { cwd: params.path || "/Users/tester", isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: null };
+      }
+      return {};
+    };
+    try {
+      await Promise.all([npCloneView.submit(npCloneCx), npCloneView.submit(npCloneCx)]);
+      assert.equal(cloneCmds.length, 1, "KeepNewProject.submit clones once under double-submit guard via fs.clone RPC");
+      const clonedKey = core.projectStorageKey(null, "/Users/tester/workspace/demo-clone");
+      assert.ok(core.getState().projects[clonedKey], "Successful git clone registers cloned project");
+      assert.ok(host.closedOverlays.includes(npCloneProps.overlay), "Successful clone closes overlay");
+
+      // Invalid direct path keeps overlay open & renders inline error
+      const { view: npErrView, cx: npErrCx } = mountView("keep-new-project", {});
+      await flushAsync();
+      npErrView.queryInput.set_value("/nonexistent/ssd/missing");
+      npErrView.queryInput.emit("change", {}, npErrCx);
+      const ovBeforeErr = host.closedOverlays.length;
+      await npErrView.submit(npErrCx);
+      assert.equal(host.closedOverlays.length, ovBeforeErr, "Missing path keeps dialog open");
+      assert.ok(Boolean(npErrView.error), "Missing path shows inline error");
+      clickElement(npErrView.render(npErrCx), "np-close");
+      clickElement(npView.render(npCx), "np-close");
+      assert.ok(host.closedOverlays.includes(npProps.overlay));
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = false;
+      host.rpcHandler = async () => ({});
+    }
+  } finally {
+    host.home = "/Users/tester";
+    fs.rmSync(tmpBrowse, { recursive: true, force: true });
+  }
+
+  // keep-prs (via pr.list RPC)
+  const prevPrGitCache = { ...(core.getState().gitCache || {}) };
+  core.mutateState((d) => {
+    const lk = core.locKey(null, "/tmp/alpha");
+    d.gitCache = { ...(d.gitCache || {}), [lk]: { ...(d.gitCache?.[lk] || {}), isGit: true, root: "/tmp/alpha", commonDir: "/tmp/alpha/.git", branch: "feat/ui" } };
+  });
+  core.stopDaemonSync({ disconnect: true });
+  await flushAsync();
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, _params) => {
+    if (method === "pr.list") {
+      return {
+        prs: [{ number: 7, title: "Fix", url: "https://example.com/7", state: "OPEN", headRefName: "feat/ui", updatedAt: new Date().toISOString() }],
+      };
+    }
+    return {};
+  };
+  const { view: prView, cx: prCx } = mountView("keep-prs");
+  await flushAsync();
+  const prTree = prView.render(prCx);
+  assert.ok(collectIds(prTree).includes("pr-stl-7"), "keep-prs matches unsettled live space git branch and renders pr-stl-7");
+  assert.equal(collectTooltips(prTree).get("prs-close"), "Close", "zedDlgHead uses localized t('common.close') tooltip");
+  for (const id of ["prs-flt-OPEN", "prs-flt-MERGED", "prs-flt-CLOSED", "prs-flt-ALL", "pr-open-7", "prs-done", "prs-close"]) {
+    clickElement(prTree, id);
+  }
+
+  clickElement(prTree, "prs-refresh");
+  await flushAsync();
+
+  let resolvePrRpc;
+  host.rpcHandler = (method, _params) =>
+    method === "pr.list"
+      ? new Promise((res) => { resolvePrRpc = res; })
+      : Promise.resolve({});
+  const { view: prClosedView } = mountView("keep-prs");
+  prClosedView.close();
+  assert.equal(prClosedView._closed, true, "keep-prs close() sets _closed=true");
+  resolvePrRpc?.({ prs: [{ number: 99, title: "Late", url: "https://example.com/99", state: "OPEN", headRefName: "feat/ui", updatedAt: new Date().toISOString() }] });
+  await flushAsync();
+  assert.equal(prClosedView.prs.length, 0, "Closed keep-prs skips late pr.list RPC results");
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = false;
+  host.rpcHandler = async () => ({});
+  core.mutateState((d) => { d.gitCache = prevPrGitCache; });
+
+  // keep-confirm (the ONLY alert dialog)
+  const { view: cfView, cx: cfCx } = mountView("keep-confirm", { title: "Delete?", destructive: true, action: { type: "unpin", tabId: "tb1" } });
+  const cfTree = cfView.render(cfCx);
+  clickElement(cfTree, "confirm-cancel");
+  clickElement(cfTree, "confirm-ok");
+  clickElement(cfTree, "confirm-close");
+
+  // keep-confirm async delete awaits deleteThread before closing overlay
+  const prevDelTabs = [...host.spaces[0].tabs];
+  const prevDelPanes = [...host.panes];
+  const prevDelTerms = [...host.terminals];
+  try {
+    host.spaces[0].tabs.push({ id: "tb-del-qa", index: 6, name: "Delete QA", named: true, active: false, settled: false });
+    host.panes.push({ pane: "p-del-qa", tab: "tb-del-qa", terminal: "term-del-qa", status: "idle", cwd: "/tmp/alpha", program: "claude" });
+    host.terminals.push({ address: "term-del-qa", status: "idle", turn: 1 });
+    core.mutateState((d) => {
+      const now = Date.now();
+      d.threads["tb-del-qa"] = { id: "tb-del-qa", spaceId: "sp1", title: "Delete QA", lastStatus: "idle", lastActivityAt: now, createdAt: now, updatedAt: now };
+    });
+    const { view: cfDelView, cx: cfDelCx, props: cfDelProps } = mountView("keep-confirm", {
+      overlay: "ov-cf-del-async",
+      title: "Delete?",
+      destructive: true,
+      action: { type: "delete", tabId: "tb-del-qa" },
+    });
+    const cfDelTree = cfDelView.render(cfDelCx);
+    clickElement(cfDelTree, "confirm-ok");
+    assert.equal(host.closedOverlays.includes(cfDelProps.overlay), false, "keep-confirm awaits deleteThread before closing");
+    await flushAsync();
+    assert.ok(host.closedOverlays.includes(cfDelProps.overlay), "keep-confirm closes overlay after deleteThread completes");
+    assert.ok(host.runs.some((r) => r.cmd === "tab.close" && r.args?.id === "tb-del-qa"), "keep-confirm ran tab.close for deleted thread");
+  } finally {
+    host.spaces[0].tabs = prevDelTabs;
+    host.panes = prevDelPanes;
+    host.terminals = prevDelTerms;
+    core.mutateState((d) => {
+      delete d.threads["tb-del-qa"];
+    });
+  }
+
+  // keep-settings (all 7 tabs + controls + shortcut badge + daemon RPC agent probe & remote folder browser)
+  core.stopDaemonSync({ disconnect: true });
+  await flushAsync();
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    if (method === "env.probe_agents") {
+      return { agents: ["claude", "codex", "omo"], home: params.machine ? "/home/remote" : "/Users/tester" };
+    }
+    if (method === "fs.dirs") {
+      return {
+        cwd: params.path && params.path !== "~" ? params.path : "/home/remote",
+        isGit: false,
+        dirs: [{ name: "wt-dir", isGit: false }],
+        total: 1,
+        hasMore: false,
+        truncated: false,
+        partial: false,
+        error: null,
+      };
+    }
+    return {};
+  };
+  const { view: setView, cx: setCx } = mountView("keep-settings");
+  await flushAsync();
+  for (const navId of ["general", "threads", "storage", "memory", "machines", "archived", "agents"]) {
+    clickElement(setView.render(setCx), `set-nav-${navId}`);
+    await flushAsync();
+  }
+  // Storage Locations settings controls (SSD/custom project, worktree, scratch paths + reset)
+  clickElement(setView.render(setCx), "set-nav-storage");
+  const stIds = collectIds(setView.render(setCx));
+  assert.ok(
+    stIds.includes("set-loc-projects-pick") && stIds.includes("set-loc-worktrees-pick") && stIds.includes("set-loc-scratch-pick"),
+    "Storage tab renders pick buttons for projects, worktrees, and scratch locations"
+  );
+  setView.worktreeDirInput.set_value("/Volumes/FastSSD/wt");
+  setView.worktreeDirInput.emit("change", {}, setCx);
+  assert.equal(core.getSettings().worktreeBaseDir, "/Volumes/FastSSD/wt");
+  const modifiedLocTree = setView.render(setCx);
+  assert.ok(collectIds(modifiedLocTree).includes("set-loc-worktrees-reset"), "Modified worktree location shows Reset button");
+  clickElement(modifiedLocTree, "set-loc-worktrees-reset");
+  assert.equal(core.getSettings().worktreeBaseDir, "", "Resetting worktree location clears back to default");
+  assert.equal(setView.worktreeDirInput.value(), "");
+
+  clickElement(setView.render(setCx), "set-nav-agents");
+  await flushAsync();
+  const agTabTree = setView.render(setCx);
+  const agTexts = collectText(agTabTree);
+  assert.ok(agTexts.some((t) => t.toLowerCase().includes("omo")), "Agents tab lists OmO");
+  assert.ok(
+    !agTexts.some((t) => t.includes("~/.gemini") || t.includes("--plugin-dir") || t.includes("Strategy A")),
+    "Agents tab hides internal hook paths and jargon"
+  );
+  assert.equal(setView.agentsLoaded, true, "keep-settings marks agentsLoaded after async env.probe_agents RPC");
+
+  // 2-group left rail + machine scope bar & override/reset + showRepoFavicons toggle
+  const setTexts = collectText(agTabTree);
+  assert.ok(setTexts.includes("THIS APP (LOCAL)") && setTexts.includes("PER MACHINE (ENVIRONMENT)"), "Settings left rail shows Local vs Per-Machine groups");
+  host.machines = [{ name: "devbox", layout: "ready" }];
+  clickElement(setView.render(setCx), "set-nav-storage");
+  clickElement(setView.render(setCx), "set-scope-devbox");
+  assert.equal(setView.targetMachine, "devbox");
+  const remoteStorageIds = collectIds(setView.render(setCx));
+  assert.ok(
+    remoteStorageIds.includes("set-loc-projects-pick") &&
+      remoteStorageIds.includes("set-loc-worktrees-pick") &&
+      remoteStorageIds.includes("set-loc-scratch-pick"),
+    "Remote machine scope in Storage tab still renders folder browser pick buttons"
+  );
+  clickElement(setView.render(setCx), "set-loc-worktrees-pick");
+  await flushAsync();
+  assert.equal(setView.browsingLoc?.key, "worktreeBaseDir", "Clicking remote worktree pick opens remote FolderBrowserController");
+  const fbSettingsTree = setView.render(setCx);
+  assert.ok(collectIds(fbSettingsTree).includes("fb-select"), "Remote settings folder browser renders fb-select");
+  pressKey(fbSettingsTree, "keep-settings-card-wrap", "escape");
+  assert.equal(setView.browsingLoc, null, "Escape closes FolderBrowserController back to Settings");
+  clickElement(setView.render(setCx), "set-loc-worktrees-pick");
+  await flushAsync();
+  const pickedRemotePath = setView.browser.cwd;
+  assert.ok(Boolean(pickedRemotePath), "Remote folder browser resolves cwd on devbox");
+  clickElement(setView.render(setCx), "fb-select");
+  assert.equal(setView.browsingLoc, null, "fb-select closes folder browser");
+  assert.equal(core.getMachineSettings("devbox").worktreeBaseDir, pickedRemotePath, "Remote fb-select saves chosen path to machine settings");
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = false;
+  host.rpcHandler = async () => ({});
+
+  // keep-banner: schema incompatibility & daemon_offline banners surface banner-daemon-reconnect
+  {
+    const prevDaemonStatus = host.shared.get("keep.daemonStatus");
+    const { view: dBnView, cx: dBnCx } = mountView("keep-banner");
+    host.shared.set("keep.daemonStatus", {
+      status: "incompatible",
+      errorCode: "server_too_old",
+      clientSchema: 1,
+      serverSchemaRange: { min: 0, max: 0 },
+    });
+    const incompTree = dBnView.render(dBnCx);
+    assert.ok(collectIds(incompTree).includes("banner-daemon-reconnect"), "keep-banner renders reconnect button on incompatible schema");
+
+    host.shared.set("keep.daemonStatus", {
+      status: "disconnected",
+      errorCode: "daemon_offline",
+      clientSchema: 1,
+      serverSchemaRange: null,
+    });
+    const offlineTree = dBnView.render(dBnCx);
+    assert.ok(collectIds(offlineTree).includes("banner-daemon-reconnect"), "keep-banner renders reconnect button when daemon is offline");
+
+    if (prevDaemonStatus === undefined) host.shared.delete("keep.daemonStatus");
+    else host.shared.set("keep.daemonStatus", prevDaemonStatus);
+  }
+  assert.equal(setView.worktreeDirInput.value(), pickedRemotePath);
+  setView.worktreeDirInput.set_value("/srv/devbox-wt");
+  setView.worktreeDirInput.emit("change", {}, setCx);
+  assert.equal(core.getMachineSettings("devbox").worktreeBaseDir, "/srv/devbox-wt");
+  assert.equal(core.getSettings().worktreeBaseDir, "", "Per-machine worktree override leaves local default untouched");
+  clickElement(setView.render(setCx), "set-scope-reset");
+  assert.equal(core.hasMachineOverride("devbox"), false, "set-scope-reset clears per-machine overrides");
+  assert.equal(setView.worktreeDirInput.value(), "");
+  clickElement(setView.render(setCx), "set-scope-local");
+  host.machines = [{ name: null, status: "connected" }];
+
+  clickElement(setView.render(setCx), "set-nav-general");
+  clickElement(setView.render(setCx), "set-fav");
+  assert.equal(core.getSettings().showRepoFavicons, false, "set-fav toggles showRepoFavicons");
+  clickElement(setView.render(setCx), "set-fav-reset");
+  assert.equal(core.getSettings().showRepoFavicons, true, "set-fav-reset restores default true");
+
+  clickElement(setView.render(setCx), "set-ux-attn");
+  const modifiedGeneralTree = setView.render(setCx);
+  assert.ok(collectIds(modifiedGeneralTree).includes("set-ux-attn-reset"), "Modified General setting shows Reset button even when uxHighlightNeedsYou=false");
+
+  // zedDialogFrame: scrim closes non-modal dialogs, does NOT close modal keep-confirm
+  const preScrimClosed = host.closedOverlays.length;
+  clickElement(setView.render(setCx), "keep-settings-card-scrim");
+  assert.equal(host.closedOverlays.length, preScrimClosed + 1, "Scrim click closes non-modal zedDialogFrame");
+  const cfPreScrim = host.closedOverlays.length;
+  clickElement(cfTree, "keep-confirm-card-scrim");
+  assert.equal(host.closedOverlays.length, cfPreScrim, "Modal keep-confirm scrim click does NOT dismiss dialog");
+
+  // keep-project-filter renders pf-menu-* only on non-scratch rows
+  const { view: pfOnlyView, cx: pfOnlyCx } = mountView("keep-project-filter", { projects: core.getAllProjects() });
+  const pfIds = collectIds(pfOnlyView.render(pfOnlyCx));
+  assert.ok(pfIds.some((id) => id.startsWith("pf-menu-")), "keep-project-filter renders single overflow menu button on projects");
+  assert.ok(!pfIds.includes(`pf-menu-${core.SCRATCH_PROJECT_KEY}`), "keep-project-filter omits overflow menu on No project");
+
+  // keep-context-menu mode:'project' (palette swatch, inline rename, open, copy) + cm-reset-title
+  const alphaProj = core.getAllProjects().find((p) => p.name === "alpha");
+  const { view: cmProjView, cx: cmProjCx } = mountView("keep-context-menu", {
+    mode: "project",
+    projectKey: alphaProj.persistedKey || alphaProj.key,
+    projectName: alphaProj.name,
+    folder: alphaProj.folder,
+    machine: null,
+    spaceId: alphaProj.spaceIds?.[0] || "sp1",
+    color: alphaProj.color,
+  });
+  let cmProjTree = cmProjView.render(cmProjCx);
+  assert.ok(collectIds(cmProjTree).includes("cm-proj-col-2"), "Project menu renders 8 OKLCH swatches");
+  clickElement(cmProjTree, "cm-proj-col-2");
+  assert.equal(core.getAllProjects().find((p) => p.folder === alphaProj.folder).color, core.PROJECT_QUICK_SWATCHES[2]);
+  cmProjView.renameInput.set_value("Alpha Renamed");
+  clickElement(cmProjTree, "cm-proj-rename-ok");
+  assert.equal(core.getAllProjects().find((p) => p.folder === alphaProj.folder).name, "Alpha Renamed");
+
+  // Thread context menu shows cm-reset-title only when titleSource === 'manual'
+  core.mutateState((d) => {
+    d.threads.tb1 = { ...(d.threads.tb1 || { id: "tb1" }), titleSource: "manual", title: "Locked" };
+  });
+  const { view: cmManualView, cx: cmManualCx } = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1" });
+  assert.ok(collectIds(cmManualView.render(cmManualCx)).some((id) => id.startsWith("cm-reset-title")), "Context menu shows Restore auto title when manual");
+
+  // keep-dormant recovers remote cwd/branch/title from props().snapshot & space fallback even when st.threads lacks prefixed key
+  const { view: dmRemView, cx: dmRemCx } = mountView("keep-dormant", {
+    tabId: "devbox/tb-remote-missing",
+    snapshot: { cwd: "/srv/my-remote-repo", branch: "feat/remote-dormant", title: "Remote Dormant Task", machine: "devbox", agent: "claude" },
+  });
+  const dmRemText = collectText(dmRemView.render(dmRemCx)).join(" ");
+  assert.ok(dmRemText.includes("/srv/my-remote-repo") && dmRemText.includes("Remote Dormant Task"), "keep-dormant displays embedded snapshot folder and title");
+
+  // keep-header hides duplicate hdr-settle icon when uxGroupAttention promotes hdr-primary-act (Settle/Un-settle)
+  core.wakeThread("tb1");
+  core.unsettleThread("tb1");
+  core.updateSettings({ uxGroupAttention: true });
+  const { view: hdAttnView, cx: hdAttnCx } = mountView("keep-header");
+  const hdAttnIds = collectIds(hdAttnView.render(hdAttnCx));
+  assert.ok(hdAttnIds.includes("hdr-primary-act"), "Header renders promoted primary action when uxGroupAttention=true");
+  assert.ok(!hdAttnIds.includes("hdr-settle"), "Header omits duplicate hdr-settle when hdr-primary-act is shown");
+  core.updateSettings({ uxGroupAttention: false });
+
+  // keep-dormant
+  core.settleThread("tb3", "manual");
+  const { view: dmView, cx: dmCx } = mountView("keep-dormant", { tabId: "tb3" });
+  const dmTree = dmView.render(dmCx);
+  for (const id of ["dormant-copy-sid", "dormant-resume-primary", "dormant-resume-keep", "dormant-delete"]) {
+    clickElement(dmTree, id);
+  }
+}
+
+// --- (11) i18n Live Multi-Mod Switching (ko <-> en <-> system + Herdr host sync, 0 input leaks) ---
+{
+  host.execImpl = async () => ({ code: 1, stdout: "", stderr: "" });
+  host.settings = { font_size: 14, ui_font_size: 13, zoom: 1, dark: true, font_family: "JetBrains Mono" };
+  seedWorkspace();
+  core.settleThread("tb3", "manual");
+
+  const setM = mountView("keep-settings");
+  const sbM = mountView("keep-sidebar");
+  const hdM = mountView("keep-header");
+  const shM = mountView("keep-side-head");
+  const phM = mountView("keep-panel-head");
+  const dtM = mountView("keep-details");
+  const dfM = mountView("keep-diff");
+  const flM = mountView("keep-files");
+  const bnM = mountView("keep-banner");
+  const snM = mountView("keep-snooze", { tabId: "tb1", title: "Active Thread" });
+  const pfM = mountView("keep-project-filter", { projects: core.getAllProjects() });
+  const cmM = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1" });
+  const cfM = mountView("keep-confirm", { title: "확인", message: "테스트", action: { type: "unpin", tabId: "tb1" } });
+  const prM = mountView("keep-prs");
+  const npM = mountView("keep-new-project");
+  const dmM = mountView("keep-dormant", { tabId: "tb3" });
+  await flushAsync();
+  core.stopDaemonSync({ disconnect: true });
+
+  const textStr = (m) => {
+    host.props = m.props;
+    return collectText(m.view.render(m.cx)).join("\n");
+  };
+
+  // Switch to Korean via Settings segmented button -> all mods re-render in Korean
+  host.props = setM.props;
+  clickElement(setM.view.render(setM.cx), "lang-ko");
+  assert.equal(core.getLanguageSetting(), "ko");
+  assert.equal(core.getActiveLocale(), "ko");
+
+  assert.ok(textStr(setM).includes("사이드바 및 일반"));
+  assert.ok(textStr(setM).includes("언어"));
+  assert.ok(collectIds(setM.view.render(setM.cx)).includes("set-language-reset"));
+
+  const sbKo = textStr(sbM);
+  assert.ok(sbKo.includes("받은함"), "keep-sidebar footer mode shows Korean 받은함");
+
+  const ntKoM = mountView("keep-new-thread", { isScratch: true });
+  const ntKo = textStr(ntKoM);
+  assert.ok(ntKo.includes("프로젝트 없음") && ntKo.includes("새 프로젝트 추가...") && ntKo.includes("시작"), "keep-new-thread launcher renders Korean");
+  assert.equal(ntKoM.view.searchInput.placeholder, "프로젝트 검색 (↑/↓ 이동 · Enter 시작)...");
+  await flushAsync();
+  assert.equal(sbM.view.search.placeholder, "검색", "keep-sidebar search InputState placeholder switches to Korean");
+  assert.ok(textStr(sbM).includes("받은함"), "keep-sidebar renders cleanly after search InputState sync");
+
+  assert.ok(textStr(phM).includes("변경 사항") && textStr(phM).includes("세부 정보"), "keep-panel-head renders Korean");
+  resetLayout({ panelTab: "details" });
+  const dtKoTxt = textStr(dtM);
+  assert.ok(dtKoTxt.includes("스레드 상태") && !dtKoTxt.includes("상태 머신") && !dtKoTxt.includes("상단 헤더에서 바로 제어"), "keep-details renders clean Korean without jargon or hint");
+  resetLayout({ panelTab: "diff" });
+  assert.ok(textStr(dfM).includes("작업 트리가 깨끗합니다"), "keep-diff renders Korean");
+  resetLayout({ panelTab: "files" });
+  host.props = flM.props;
+  const flTreeKo = flM.view.render(flM.cx);
+  const flTxtKo = collectText(flTreeKo).join("\n");
+  assert.ok(flTxtKo.includes("작업 공간 없음") || flTxtKo.includes("파일") || flTxtKo.includes("폴더"), "keep-files renders Korean");
+  assert.equal(collectTooltips(flTreeKo).get("files-refresh"), "새로고침");
+  resetLayout({ panelTab: "diff" });
+
+  host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
+  assert.ok(textStr(bnM).includes("데몬"), "keep-banner renders Korean daemon offline alert");
+  host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
+  assert.ok(textStr(bnM).includes("정리됨"), "keep-banner renders Korean settled thread banner when connected");
+  host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+
+  const snKo = textStr(snM);
+  assert.ok(snKo.includes("다시 알림 옵션 편집...") && snKo.includes("설정"), "keep-snooze renders Korean");
+  assert.ok(textStr(pfM).includes("프로젝트 필터") && textStr(pfM).includes("모든 프로젝트"), "keep-project-filter renders Korean");
+  assert.ok(textStr(cmM).includes("스레드 고정") && textStr(cmM).includes("스레드 삭제"), "keep-context-menu renders Korean");
+  assert.ok(textStr(cfM).includes("취소"), "keep-confirm renders Korean");
+  assert.ok(textStr(prM).includes("Pull Request") && textStr(prM).includes("닫기"), "keep-prs renders Korean");
+  host.props = prM.props;
+  assert.equal(collectTooltips(prM.view.render(prM.cx)).get("prs-close"), "닫기", "zedDlgHead close tooltip renders Korean '닫기'");
+  const npKoTxt = textStr(npM);
+  assert.ok(npKoTxt.includes("추가 후 바로 열기") && npKoTxt.includes("호스트") && !npKoTxt.includes("newProject."), "keep-new-project A2 renders Korean without raw i18n keys");
+  const dmKo = textStr(dmM);
+  assert.ok(dmKo.includes("다시 열기 및 재개") && dmKo.includes("여기서 재개"), "keep-dormant renders Korean");
+  host.props = shM.props;
+  assert.ok(collectTooltips(shM.view.render(shM.cx)).get("side-toggle-btn")?.includes("사이드바 토글"), "keep-side-head tooltip renders Korean");
+
+  // Switch back to English via Settings segmented button
+  host.props = setM.props;
+  clickElement(setM.view.render(setM.cx), "lang-en");
+  assert.equal(core.getActiveLocale(), "en");
+  assert.ok(textStr(setM).includes("Sidebar & General"));
+  assert.ok(textStr(sbM).includes("Inbox"));
+  const ntEnM = mountView("keep-new-thread", {});
+  const ntEn = textStr(ntEnM);
+  await flushAsync();
+  assert.equal(sbM.view.search.placeholder, "Search");
+  assert.equal(ntEnM.view.searchInput.placeholder, "Search projects (↑/↓ · Enter to start)...");
+  assert.ok(ntEn.includes("No project") && ntEn.includes("Add new project...") && ntEn.includes("Start"), "keep-new-thread launcher renders English");
+  assert.ok(textStr(sbM).includes("Inbox"), "keep-sidebar renders cleanly after English InputState sync");
+  assert.ok(textStr(phM).includes("Changes") && textStr(phM).includes("Details"));
+
+  // Reset to System & verify sync with host.settings().language
+  host.props = setM.props;
+  clickElement(setM.view.render(setM.cx), "set-language-reset");
+  assert.equal(core.getLanguageSetting(), "system");
+  host.settings = { ...host.settings, language: "ko" };
+  assert.equal(core.getActiveLocale(), "ko");
+  assert.ok(textStr(sbM).includes("받은함"), "language: system follows Herdr host settings language=ko");
+  host.settings = { font_size: 14, ui_font_size: 13, zoom: 1, dark: true, font_family: "JetBrains Mono" };
+}
+
+// --- (12) scripts/install.py atomic mod ordering, qa_shim cleanup, duplicated layout state recovery, and --reset-layout-state ---
+{
+  const tmpInstallHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-install-"));
+  try {
+    const stateDir = path.join(tmpInstallHome, "layouts", ".state");
+    const stateFile = path.join(stateDir, "keep.json");
+    const shimDir = path.join(tmpInstallHome, "mods", "keep-sidebar");
+    const staleShim = path.join(shimDir, "qa_shim.js");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(shimDir, { recursive: true });
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({ id: "root", children: [{ id: "dup-1", content: { mod: "keep-sidebar" } }, { id: "dup-2", content: { mod: "keep-sidebar" } }] })
+    );
+    fs.writeFileSync(staleShim, "// stale shim");
+
+    execFileSync(
+      "python3",
+      [path.join(REPO_ROOT, "scripts", "install.py"), "--app-home", tmpInstallHome, "--no-native", "--no-check", "--no-keys", "--no-programs"],
+      { cwd: REPO_ROOT }
+    );
+    assert.equal(fs.existsSync(stateFile), false, "install.py removes corrupted layouts/.state/keep.json with duplicate mods");
+    assert.equal(fs.existsSync(staleShim), false, "install.py removes leftover qa_shim.js");
+    for (const m of manifest.mods) {
+      const modJson = JSON.parse(fs.readFileSync(path.join(tmpInstallHome, "mods", m.name, "mod.json"), "utf8"));
+      assert.equal(modJson.place, "none", `${m.name}/mod.json keeps place='none'`);
+    }
+
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify({ id: "root", children: [] }));
+    execFileSync(
+      "python3",
+      [path.join(REPO_ROOT, "scripts", "install.py"), "--app-home", tmpInstallHome, "--no-native", "--no-check", "--no-keys", "--no-programs", "--reset-layout-state"],
+      { cwd: REPO_ROOT }
+    );
+    assert.equal(fs.existsSync(stateFile), false, "install.py --reset-layout-state removes existing layouts/.state/keep.json");
+  } finally {
+    fs.rmSync(tmpInstallHome, { recursive: true, force: true });
+  }
+}
+
+// --- (13) Regression Guards: Normal-Flow By-Project Sidebar & Universal Unclipped Elevation Shadows ---
+{
+  const prevBoring = core.getSettings().boringSidebarEnabled;
+  core.updateSettings({ boringSidebarEnabled: true });
+  const { view: sbBpView, cx: sbBpCx } = mountView("keep-sidebar");
+  const bpTree = sbBpView.render(sbBpCx);
+  const bpIds = collectIds(bpTree);
+  assert.ok(bpIds.some((id) => id.startsWith("pg-grp-")), "By-Project sidebar wraps each project group in normal-flow pg-grp-*");
+  assert.ok(bpIds.some((id) => id.startsWith("pg-hdr-")), "By-Project sidebar renders project group headers");
+  assert.ok(!bpIds.some((id) => id.startsWith("sb-hdr-proj-")), "By-Project sidebar eliminates absolute sb-hdr-proj-* collision wrappers");
+  assert.ok(!bpIds.some((id) => id.startsWith("sb-pos-")), "By-Project sidebar renders rows in sequential flow without sb-pos-* absolute nodes");
+  core.updateSettings({ boringSidebarEnabled: Boolean(prevBoring) });
+
+  const assertUnclippedShadows = (tree, label) => {
+    let shadow2xlCount = 0;
+    walkTree(tree, (n) => {
+      const p = n._meta?.props || {};
+      const hasShadow = "shadow_2xl" in p || "shadow_xl" in p || "shadow_lg" in p;
+      if ("shadow_2xl" in p) shadow2xlCount++;
+      assert.ok(!(hasShadow && "overflow_hidden" in p), `${label}: shadow_* must never share a div with overflow_hidden`);
+    });
+    assert.ok(shadow2xlCount >= 1, `${label}: expected multi-layer shadow_2xl wrapper`);
+  };
+
+  for (const [mod, p] of [
+    ["keep-new-thread", { agent: "claude" }],
+    ["keep-new-project", {}],
+    ["keep-settings", { tab: "agents" }],
+    ["keep-prs", {}],
+    ["keep-confirm", { title: "Delete", message: "Sure?" }],
+    ["keep-dormant", { tabId: "tb3" }],
+    ["keep-snooze", { tabId: "tb1" }],
+    ["keep-project-filter", { projects: core.getAllProjects() }],
+    ["keep-context-menu", { tabId: "tb1", spaceId: "sp1" }],
+  ]) {
+    const { view: v, cx: c2 } = mountView(mod, p);
+    assertUnclippedShadows(v.render(c2), mod);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Close ALL Mounted Views & Assert ZERO Leaked Handles
+// ---------------------------------------------------------------------------
+for (const { view, props: p } of activeViews) {
+  host.props = p;
+  view.close?.();
+}
+core.stopDaemonSync({ disconnect: true });
+host.wsMockActive = false;
+
+assert.equal(stats.inputReleased, stats.inputCreated, `Leaked InputState handles: created=${stats.inputCreated} released=${stats.inputReleased}`);
+assert.equal(stats.editorReleased, stats.editorCreated, `Leaked EditorState handles: created=${stats.editorCreated} released=${stats.editorReleased}`);
+assert.equal(stats.focusReleased, stats.focusCreated, `Leaked FocusHandle handles: created=${stats.focusCreated} released=${stats.focusReleased}`);
+assert.equal(stats.watchCanceled, stats.watchCreated, `Leaked watchFolder handles: created=${stats.watchCreated} canceled=${stats.watchCanceled}`);
+
+console.log(
+  `PASS UI-All-17-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled})`
+);

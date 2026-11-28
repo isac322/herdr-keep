@@ -1,0 +1,2091 @@
+use crate::protocol::domain::{
+    EventLogEntry, GitInfoRecord, MachineStateSnapshot, PendingClosePane, PrInfoRecord,
+    ProjectRecord, SyncSinceOutcome, ThreadRecord, ThreadSnapshot,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+const EVENT_LOG_RING_LIMIT: i64 = 2000;
+
+pub const DEFAULT_WORKTREE_CLEANUP_JSON: &str = r#"{
+  "mode": "off",
+  "worktreeOnMerge": false,
+  "worktreeAfterDays": null,
+  "worktreeSettledAfterDays": null,
+  "worktreeUnchanged": false,
+  "worktreeKeepWhen": "uncommitted-changes"
+}"#;
+
+pub const DEFAULT_SNOOZE_PRESETS_JSON: &str = r#"[
+  {"id":"p-1h","kind":"after","minutes":60},
+  {"id":"p-4h","kind":"after","minutes":240},
+  {"id":"p-18","kind":"at","day":"today","time":"18:00"},
+  {"id":"p-tom","kind":"at","day":"tomorrow","time":"09:00"},
+  {"id":"p-mon","kind":"at","day":"monday","time":"09:00"}
+]"#;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn default_synced_settings_map() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("sidebarAutoSettleOnMerge".into(), Value::Bool(true));
+    m.insert("sidebarAutoSettleAfterDays".into(), json!(7));
+    m.insert(
+        "sidebarAutoSettleKeepPullRequests".into(),
+        Value::Bool(false),
+    );
+    m.insert(
+        "snoozePresets".into(),
+        serde_json::from_str(DEFAULT_SNOOZE_PRESETS_JSON).unwrap_or(json!([])),
+    );
+    m.insert(
+        "worktreeCleanup".into(),
+        serde_json::from_str(DEFAULT_WORKTREE_CLEANUP_JSON).unwrap_or(json!({})),
+    );
+    m.insert("projectCleanupOverrides".into(), json!({}));
+    m.insert("settledThreadCleanupAction".into(), json!("delete_thread"));
+    m.insert("unloadSettledWhenIdle".into(), Value::Bool(true));
+    m.insert("unloadGraceSeconds".into(), json!(10));
+    m.insert("unloadSnoozedWhenIdle".into(), Value::Bool(false));
+    m.insert("autoResumeOnUnsettle".into(), Value::Bool(true));
+    m.insert("omoCloseDaemonOnUnload".into(), Value::Bool(true));
+    m.insert("projectOrder".into(), json!([]));
+    m.insert("prPollSeconds".into(), json!(60));
+    m.insert("workingHysteresisMs".into(), json!(2000));
+    m.insert("projectsBaseDir".into(), json!(""));
+    m.insert("worktreeBaseDir".into(), json!(""));
+    m.insert("scratchBaseDir".into(), json!(""));
+    m
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedTables {
+    pub head_seq: i64,
+    pub projects: BTreeMap<String, ProjectRecord>,
+    pub threads: BTreeMap<String, ThreadRecord>,
+    pub settings: Value,
+    pub git_cache: BTreeMap<String, GitInfoRecord>,
+    pub pr_cache: BTreeMap<String, PrInfoRecord>,
+}
+
+#[derive(Clone, Debug)]
+pub enum CachedSyncOutcome {
+    Delta {
+        head_seq: i64,
+        events: Vec<EventLogEntry>,
+    },
+    FullSnapshotRequired {
+        tables: Arc<CachedTables>,
+    },
+}
+
+#[derive(Default)]
+struct StoreReadCache {
+    head_seq: i64,
+    events: VecDeque<EventLogEntry>,
+    cached_tables: Option<Arc<CachedTables>>,
+    write_epoch: u64,
+}
+
+impl StoreReadCache {
+    fn push_event(&mut self, ev: EventLogEntry) {
+        self.head_seq = self.head_seq.max(ev.seq);
+        self.events.push_back(ev);
+        while self.events.len() > EVENT_LOG_RING_LIMIT as usize {
+            self.events.pop_front();
+        }
+        self.cached_tables = None;
+        self.write_epoch = self.write_epoch.wrapping_add(1);
+    }
+
+    fn invalidate_tables(&mut self) {
+        self.cached_tables = None;
+        self.write_epoch = self.write_epoch.wrapping_add(1);
+    }
+}
+
+#[inline]
+fn parse_json_vec_or_empty<T: serde::de::DeserializeOwned>(s: &str) -> Vec<T> {
+    if s.is_empty() || s == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str(s).unwrap_or_default()
+    }
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    cache: RwLock<StoreReadCache>,
+}
+
+impl Store {
+    fn lock_timed(&self) -> (std::sync::MutexGuard<'_, Connection>, i64) {
+        let t0 = Instant::now();
+        let guard = self.conn.lock().unwrap();
+        let wait_us = t0.elapsed().as_micros().min(i64::MAX as u128) as i64;
+        (guard, wait_us)
+    }
+
+    pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(db_path)?;
+        conn.set_prepared_statement_cache_capacity(64);
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            cache: RwLock::new(StoreReadCache::default()),
+        };
+        store.init_schema()?;
+        store.hydrate_cache()?;
+        Ok(store)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        conn.set_prepared_statement_cache_capacity(64);
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            cache: RwLock::new(StoreReadCache::default()),
+        };
+        store.init_schema()?;
+        store.hydrate_cache()?;
+        Ok(store)
+    }
+
+    fn hydrate_cache(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let head_seq = Self::head_seq_conn(&conn)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq, kind, entity_id, payload_json, created_at
+             FROM event_log ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let pjson: String = r.get(3)?;
+            let payload: Value = serde_json::from_str(&pjson).unwrap_or(Value::Null);
+            Ok(EventLogEntry {
+                seq: r.get(0)?,
+                kind: r.get(1)?,
+                entity_id: r.get(2)?,
+                payload,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut events = VecDeque::new();
+        for row in rows {
+            events.push_back(row?);
+        }
+        let mut cache = self.cache.write().unwrap();
+        cache.head_seq = head_seq;
+        cache.events = events;
+        cache.cached_tables = None;
+        cache.write_epoch = 0;
+        Ok(())
+    }
+
+    fn init_schema(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS projects (
+                key                TEXT PRIMARY KEY,
+                folder             TEXT NOT NULL,
+                name               TEXT NOT NULL,
+                custom_name        INTEGER NOT NULL DEFAULT 0,
+                color              TEXT,
+                custom_color       INTEGER NOT NULL DEFAULT 0,
+                favicon_path       TEXT NOT NULL DEFAULT '',
+                favicon_checked_at INTEGER NOT NULL DEFAULT 0,
+                sort_order         INTEGER NOT NULL DEFAULT 0,
+                created_at         INTEGER NOT NULL,
+                updated_at         INTEGER NOT NULL,
+                archived_at        INTEGER
+             );
+
+             CREATE TABLE IF NOT EXISTS threads (
+                tab_id                        TEXT PRIMARY KEY,
+                space_id                      TEXT NOT NULL DEFAULT '',
+                title                         TEXT NOT NULL,
+                title_source                  TEXT NOT NULL DEFAULT 'auto',
+                last_seen_tab_name            TEXT NOT NULL DEFAULT '',
+                jsonl_title                   TEXT NOT NULL DEFAULT '',
+                jsonl_title_checked_at        INTEGER NOT NULL DEFAULT 0,
+                session_discovery_checked_at  INTEGER NOT NULL DEFAULT 0,
+                created_at                    INTEGER NOT NULL,
+                updated_at                    INTEGER NOT NULL,
+                last_activity_at              INTEGER NOT NULL,
+                last_status                   TEXT NOT NULL DEFAULT 'idle',
+                working_since                 INTEGER,
+                working_left_at               INTEGER,
+                settled                       INTEGER NOT NULL DEFAULT 0,
+                settled_at                    INTEGER,
+                settled_reason                TEXT,
+                settled_while_working         INTEGER NOT NULL DEFAULT 0,
+                snoozed_until                 INTEGER,
+                snoozed_at                    INTEGER,
+                woke_from_snooze              INTEGER NOT NULL DEFAULT 0,
+                pinned_at                     INTEGER,
+                archived_at                   INTEGER,
+                seen_turn                     INTEGER NOT NULL DEFAULT 0,
+                last_turn                     INTEGER NOT NULL DEFAULT 0,
+                unread                        INTEGER NOT NULL DEFAULT 0,
+                unloaded                      INTEGER NOT NULL DEFAULT 0,
+                unloaded_at                   INTEGER,
+                dormant_pane_synced           INTEGER NOT NULL DEFAULT 1,
+                pending_close_panes_json      TEXT NOT NULL DEFAULT '[]'
+             );
+             CREATE INDEX IF NOT EXISTS idx_threads_space ON threads(space_id);
+
+             CREATE TABLE IF NOT EXISTS thread_snapshots (
+                tab_id              TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE,
+                agent               TEXT NOT NULL,
+                session_id          TEXT NOT NULL DEFAULT '',
+                session_file        TEXT NOT NULL DEFAULT '',
+                session_file_exists INTEGER NOT NULL DEFAULT 0,
+                cwd                 TEXT NOT NULL DEFAULT '',
+                branch              TEXT,
+                is_scratch          INTEGER NOT NULL DEFAULT 0,
+                title               TEXT NOT NULL DEFAULT '',
+                preview_lines_json  TEXT NOT NULL DEFAULT '[]',
+                captured_at         INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS machine_settings (
+                key        TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS git_cache (
+                cwd         TEXT PRIMARY KEY,
+                checked_at  INTEGER NOT NULL,
+                is_git      INTEGER NOT NULL DEFAULT 0,
+                root        TEXT NOT NULL DEFAULT '',
+                common_dir  TEXT,
+                branch      TEXT,
+                is_worktree INTEGER NOT NULL DEFAULT 0,
+                dirty       INTEGER NOT NULL DEFAULT 0,
+                ahead_count INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE TABLE IF NOT EXISTS pr_cache (
+                root          TEXT NOT NULL,
+                branch        TEXT NOT NULL,
+                checked_at    INTEGER NOT NULL,
+                none          INTEGER NOT NULL DEFAULT 1,
+                number        INTEGER,
+                title         TEXT,
+                url           TEXT,
+                state         TEXT,
+                is_draft      INTEGER,
+                head_ref_name TEXT,
+                base_ref_name TEXT,
+                additions     INTEGER,
+                deletions     INTEGER,
+                PRIMARY KEY (root, branch)
+             );
+
+             CREATE TABLE IF NOT EXISTS event_log (
+                seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind         TEXT NOT NULL,
+                entity_id    TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at   INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_event_log_created ON event_log(created_at);",
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_local_core_id(&self, observed: Option<&str>) -> Result<String, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(cid) = observed.map(str::trim).filter(|s| !s.is_empty()) {
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('core_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![cid],
+            )?;
+            return Ok(cid.to_string());
+        }
+        let existing: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'core_id'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(val) = existing.filter(|s| !s.trim().is_empty()) {
+            return Ok(val);
+        }
+        let mut bytes = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+        let generated = hex::encode(bytes);
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('core_id', ?1)",
+            params![generated],
+        )?;
+        Ok(generated)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    fn append_event_tx(
+        tx: &rusqlite::Transaction<'_>,
+        kind: &str,
+        entity_id: &str,
+        payload: &Value,
+        ts: i64,
+    ) -> Result<i64, StoreError> {
+        let span = tracing::info_span!(
+            "store.append_event",
+            event.kind = kind,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let payload_json = serde_json::to_string(payload)?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO event_log(kind, entity_id, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            ins.execute(params![kind, entity_id, payload_json, ts])?;
+        }
+        let seq = tx.last_insert_rowid();
+        span.record("seq", seq);
+        if seq > EVENT_LOG_RING_LIMIT {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM event_log WHERE seq <= (
+                    SELECT seq FROM event_log ORDER BY seq DESC LIMIT 1 OFFSET ?1
+                 )",
+            )?;
+            del.execute(params![EVENT_LOG_RING_LIMIT])?;
+        }
+        Ok(seq)
+    }
+
+    #[allow(dead_code)]
+    pub fn head_seq(&self) -> Result<i64, StoreError> {
+        Ok(self.cache.read().unwrap().head_seq)
+    }
+
+    fn head_seq_conn(conn: &Connection) -> Result<i64, rusqlite::Error> {
+        conn.prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM event_log")?
+            .query_row([], |r| r.get(0))
+    }
+
+    fn row_to_project_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecord> {
+        Ok(ProjectRecord {
+            key: r.get(0)?,
+            folder: r.get(1)?,
+            machine: None,
+            name: r.get(2)?,
+            custom_name: r.get::<_, i64>(3)? != 0,
+            color: r.get(4)?,
+            custom_color: r.get::<_, i64>(5)? != 0,
+            favicon_path: r.get(6)?,
+            favicon_checked_at: r.get(7)?,
+            sort_order: r.get(8)?,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+            archived_at: r.get(11)?,
+        })
+    }
+
+    pub fn list_projects(&self) -> Result<BTreeMap<String, ProjectRecord>, StoreError> {
+        let span = tracing::info_span!(
+            "store.list_projects",
+            db.lock_wait_us = tracing::field::Empty,
+            rows = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let out = Self::list_projects_conn(&conn)?;
+        span.record("rows", out.len() as i64);
+        Ok(out)
+    }
+
+    fn list_projects_conn(
+        conn: &Connection,
+    ) -> Result<BTreeMap<String, ProjectRecord>, StoreError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
+             FROM projects WHERE archived_at IS NULL ORDER BY sort_order ASC, key ASC",
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], Self::row_to_project_record)?;
+        for row in rows {
+            let rec = row?;
+            out.insert(rec.key.clone(), rec);
+        }
+        Ok(out)
+    }
+
+    pub fn get_project(&self, key: &str) -> Result<Option<ProjectRecord>, StoreError> {
+        let span = tracing::info_span!(
+            "store.get_project",
+            db.lock_wait_us = tracing::field::Empty,
+            found = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let mut stmt = conn.prepare_cached(
+            "SELECT key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
+             FROM projects WHERE key = ?1 AND archived_at IS NULL",
+        )?;
+        let found = stmt
+            .query_row(params![key], Self::row_to_project_record)
+            .optional()?;
+        span.record("found", found.is_some());
+        Ok(found)
+    }
+
+    pub fn list_threads(&self) -> Result<BTreeMap<String, ThreadRecord>, StoreError> {
+        let span = tracing::info_span!(
+            "store.list_threads",
+            db.lock_wait_us = tracing::field::Empty,
+            rows = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let out = Self::list_threads_conn(&conn)?;
+        span.record("rows", out.len() as i64);
+        Ok(out)
+    }
+
+    fn row_to_thread_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSnapshot> {
+        let pjson: String = r.get(9)?;
+        let preview_lines: Vec<String> = parse_json_vec_or_empty(&pjson);
+        Ok(ThreadSnapshot {
+            tab_id: r.get(0)?,
+            agent: r.get(1)?,
+            machine: None,
+            session_id: r.get(2)?,
+            session_file: r.get(3)?,
+            session_file_exists: r.get::<_, i64>(4)? != 0,
+            cwd: r.get(5)?,
+            branch: r.get(6)?,
+            is_scratch: r.get::<_, i64>(7)? != 0,
+            title: r.get(8)?,
+            preview_lines,
+            captured_at: r.get(10)?,
+        })
+    }
+
+    fn row_to_thread_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord> {
+        let tab_id: String = r.get(0)?;
+        let pending_json: String = r.get(29)?;
+        let pending_close_panes: Vec<PendingClosePane> = parse_json_vec_or_empty(&pending_json);
+        Ok(ThreadRecord {
+            id: tab_id,
+            space_id: r.get(1)?,
+            title: r.get(2)?,
+            title_source: r.get(3)?,
+            _last_seen_tab_name: r.get(4)?,
+            jsonl_title: r.get(5)?,
+            jsonl_title_checked_at: r.get(6)?,
+            session_discovery_checked_at: r.get(7)?,
+            created_at: r.get(8)?,
+            updated_at: r.get(9)?,
+            last_activity_at: r.get(10)?,
+            last_status: r.get(11)?,
+            working_since: r.get(12)?,
+            working_left_at: r.get(13)?,
+            settled: r.get::<_, i64>(14)? != 0,
+            settled_at: r.get(15)?,
+            settled_reason: r.get(16)?,
+            settled_while_working: r.get::<_, i64>(17)? != 0,
+            snoozed_until: r.get(18)?,
+            snoozed_at: r.get(19)?,
+            woke_from_snooze: r.get::<_, i64>(20)? != 0,
+            pinned_at: r.get(21)?,
+            archived_at: r.get(22)?,
+            seen_turn: r.get(23)?,
+            last_turn: r.get(24)?,
+            unread: r.get::<_, i64>(25)? != 0,
+            unloaded: r.get::<_, i64>(26)? != 0,
+            unloaded_at: r.get(27)?,
+            dormant_pane_synced: r.get::<_, i64>(28)? != 0,
+            pending_close_panes,
+            snapshot: None,
+        })
+    }
+
+    fn list_threads_conn(conn: &Connection) -> Result<BTreeMap<String, ThreadRecord>, StoreError> {
+        let mut snap_stmt = conn.prepare_cached(
+            "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at
+             FROM thread_snapshots",
+        )?;
+        let mut snap_map: BTreeMap<String, ThreadSnapshot> = BTreeMap::new();
+        let srows = snap_stmt.query_map([], Self::row_to_thread_snapshot)?;
+        for s in srows {
+            let snap = s?;
+            snap_map.insert(snap.tab_id.clone(), snap);
+        }
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
+                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json
+             FROM threads",
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], Self::row_to_thread_record)?;
+        for row in rows {
+            let mut rec = row?;
+            rec.snapshot = snap_map.remove(&rec.id);
+            out.insert(rec.id.clone(), rec);
+        }
+        Ok(out)
+    }
+
+    pub fn get_thread(&self, tab_id: &str) -> Result<Option<ThreadRecord>, StoreError> {
+        let span = tracing::info_span!(
+            "store.get_thread",
+            db.lock_wait_us = tracing::field::Empty,
+            found = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let mut stmt = conn.prepare_cached(
+            "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
+                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json
+             FROM threads WHERE tab_id = ?1",
+        )?;
+        let mut rec = stmt
+            .query_row(params![tab_id], Self::row_to_thread_record)
+            .optional()?;
+        if let Some(ref mut thread) = rec {
+            let mut snap_stmt = conn.prepare_cached(
+                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at
+                 FROM thread_snapshots WHERE tab_id = ?1",
+            )?;
+            thread.snapshot = snap_stmt
+                .query_row(params![tab_id], Self::row_to_thread_snapshot)
+                .optional()?;
+        }
+        span.record("found", rec.is_some());
+        Ok(rec)
+    }
+
+    pub fn get_settings_map(&self) -> Result<Map<String, Value>, StoreError> {
+        let span = tracing::info_span!(
+            "store.get_settings_map",
+            db.lock_wait_us = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        Self::get_settings_map_conn(&conn)
+    }
+
+    fn get_settings_map_conn(conn: &Connection) -> Result<Map<String, Value>, StoreError> {
+        let mut map = default_synced_settings_map();
+        let mut stmt = conn.prepare_cached("SELECT key, value_json FROM machine_settings")?;
+        let rows = stmt.query_map([], |r| {
+            let k: String = r.get(0)?;
+            let vj: String = r.get(1)?;
+            Ok((k, vj))
+        })?;
+        for row in rows {
+            let (k, vj) = row?;
+            if let Ok(v) = serde_json::from_str::<Value>(&vj) {
+                map.insert(k, v);
+            }
+        }
+        Ok(map)
+    }
+
+    fn row_to_git_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<GitInfoRecord> {
+        Ok(GitInfoRecord {
+            cwd: r.get(0)?,
+            machine: None,
+            checked_at: r.get(1)?,
+            is_git: r.get::<_, i64>(2)? != 0,
+            root: r.get(3)?,
+            common_dir: r.get(4)?,
+            branch: r.get(5)?,
+            is_worktree: r.get::<_, i64>(6)? != 0,
+            dirty: r.get::<_, i64>(7)? != 0,
+            ahead_count: r.get(8)?,
+        })
+    }
+
+    pub fn list_git_cache(&self) -> Result<BTreeMap<String, GitInfoRecord>, StoreError> {
+        let span = tracing::info_span!(
+            "store.list_git_cache",
+            db.lock_wait_us = tracing::field::Empty,
+            rows = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let out = Self::list_git_cache_conn(&conn)?;
+        span.record("rows", out.len() as i64);
+        Ok(out)
+    }
+
+    fn list_git_cache_conn(
+        conn: &Connection,
+    ) -> Result<BTreeMap<String, GitInfoRecord>, StoreError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count FROM git_cache",
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], Self::row_to_git_record)?;
+        for row in rows {
+            let rec = row?;
+            out.insert(format!("local::{}", rec.cwd), rec);
+        }
+        Ok(out)
+    }
+
+    pub fn get_git_cache(&self, cwd: &str) -> Result<Option<GitInfoRecord>, StoreError> {
+        let span = tracing::info_span!(
+            "store.get_git_cache",
+            db.lock_wait_us = tracing::field::Empty,
+            found = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let mut stmt = conn.prepare_cached(
+            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count FROM git_cache WHERE cwd = ?1",
+        )?;
+        let found = stmt
+            .query_row(params![cwd], Self::row_to_git_record)
+            .optional()?;
+        span.record("found", found.is_some());
+        Ok(found)
+    }
+
+    fn row_to_pr_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrInfoRecord> {
+        Ok(PrInfoRecord {
+            root: r.get(0)?,
+            branch: r.get(1)?,
+            machine: None,
+            checked_at: r.get(2)?,
+            none: r.get::<_, i64>(3)? != 0,
+            number: r.get(4)?,
+            title: r.get(5)?,
+            url: r.get(6)?,
+            state: r.get(7)?,
+            is_draft: r.get::<_, Option<i64>>(8)?.map(|n| n != 0),
+            head_ref_name: r.get(9)?,
+            base_ref_name: r.get(10)?,
+            additions: r.get(11)?,
+            deletions: r.get(12)?,
+        })
+    }
+
+    pub fn list_pr_cache(&self) -> Result<BTreeMap<String, PrInfoRecord>, StoreError> {
+        let span = tracing::info_span!(
+            "store.list_pr_cache",
+            db.lock_wait_us = tracing::field::Empty,
+            rows = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let out = Self::list_pr_cache_conn(&conn)?;
+        span.record("rows", out.len() as i64);
+        Ok(out)
+    }
+
+    fn list_pr_cache_conn(conn: &Connection) -> Result<BTreeMap<String, PrInfoRecord>, StoreError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT root, branch, checked_at, none, number, title, url, state, is_draft, head_ref_name, base_ref_name, additions, deletions FROM pr_cache",
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], Self::row_to_pr_record)?;
+        for row in rows {
+            let rec = row?;
+            let k = format!("local::{}::{}", rec.root, rec.branch);
+            out.insert(k, rec);
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn get_pr_cache(
+        &self,
+        root: &str,
+        branch: &str,
+    ) -> Result<Option<PrInfoRecord>, StoreError> {
+        let span = tracing::info_span!(
+            "store.get_pr_cache",
+            db.lock_wait_us = tracing::field::Empty,
+            found = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let mut stmt = conn.prepare_cached(
+            "SELECT root, branch, checked_at, none, number, title, url, state, is_draft, head_ref_name, base_ref_name, additions, deletions FROM pr_cache WHERE root = ?1 AND branch = ?2",
+        )?;
+        let found = stmt
+            .query_row(params![root, branch], Self::row_to_pr_record)
+            .optional()?;
+        span.record("found", found.is_some());
+        Ok(found)
+    }
+
+    /// Strict lock DAG: conn -> cache (never acquire conn while holding cache lock).
+    fn load_or_get_tables_inner(&self) -> Result<(Arc<CachedTables>, i64, bool), StoreError> {
+        if let Some(arc) = self.cache.read().unwrap().cached_tables.clone() {
+            return Ok((arc, 0, true));
+        }
+        let (conn, wait_us) = self.lock_timed();
+        if let Some(arc) = self.cache.read().unwrap().cached_tables.clone() {
+            return Ok((arc, wait_us, true));
+        }
+        let epoch_before = self.cache.read().unwrap().write_epoch;
+        let head_seq = Self::head_seq_conn(&conn)?;
+        let projects = Self::list_projects_conn(&conn)?;
+        let threads = Self::list_threads_conn(&conn)?;
+        let settings = Value::Object(Self::get_settings_map_conn(&conn)?);
+        let git_cache = Self::list_git_cache_conn(&conn)?;
+        let pr_cache = Self::list_pr_cache_conn(&conn)?;
+        let tables = Arc::new(CachedTables {
+            head_seq,
+            projects,
+            threads,
+            settings,
+            git_cache,
+            pr_cache,
+        });
+        {
+            let mut cache = self.cache.write().unwrap();
+            if cache.write_epoch == epoch_before {
+                cache.head_seq = head_seq;
+                cache.cached_tables = Some(Arc::clone(&tables));
+            }
+        }
+        Ok((tables, wait_us, false))
+    }
+
+    pub fn cached_tables_for_snapshot(&self) -> Result<Arc<CachedTables>, StoreError> {
+        let span = tracing::info_span!(
+            "store.snapshot",
+            db.lock_wait_us = tracing::field::Empty,
+            cache_hit = tracing::field::Empty,
+            threads = tracing::field::Empty,
+            projects = tracing::field::Empty,
+            git_cache = tracing::field::Empty,
+            pr_cache = tracing::field::Empty,
+            head_seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (tables, wait_us, cache_hit) = self.load_or_get_tables_inner()?;
+        span.record("db.lock_wait_us", wait_us);
+        span.record("cache_hit", cache_hit);
+        span.record("head_seq", tables.head_seq);
+        span.record("projects", tables.projects.len() as i64);
+        span.record("threads", tables.threads.len() as i64);
+        span.record("git_cache", tables.git_cache.len() as i64);
+        span.record("pr_cache", tables.pr_cache.len() as i64);
+        Ok(tables)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn snapshot(
+        &self,
+        core_id: &str,
+        machines: Vec<Value>,
+        cleanup: Value,
+    ) -> Result<MachineStateSnapshot, StoreError> {
+        let tables = self.cached_tables_for_snapshot()?;
+        Ok(MachineStateSnapshot {
+            core_id: core_id.to_string(),
+            machine: None,
+            head_seq: tables.head_seq,
+            projects: tables.projects.clone(),
+            threads: tables.threads.clone(),
+            settings: tables.settings.clone(),
+            git_cache: tables.git_cache.clone(),
+            pr_cache: tables.pr_cache.clone(),
+            machines,
+            cleanup,
+        })
+    }
+
+    pub fn upsert_project(&self, rec: &ProjectRecord) -> Result<(i64, EventLogEntry), StoreError> {
+        let span = tracing::info_span!(
+            "store.upsert_project",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO projects(
+                    key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(key) DO UPDATE SET
+                    folder = excluded.folder,
+                    name = excluded.name,
+                    custom_name = excluded.custom_name,
+                    color = excluded.color,
+                    custom_color = excluded.custom_color,
+                    favicon_path = excluded.favicon_path,
+                    favicon_checked_at = excluded.favicon_checked_at,
+                    sort_order = excluded.sort_order,
+                    updated_at = excluded.updated_at,
+                    archived_at = excluded.archived_at",
+            )?;
+            stmt.execute(params![
+                rec.key,
+                rec.folder,
+                rec.name,
+                if rec.custom_name { 1 } else { 0 },
+                rec.color,
+                if rec.custom_color { 1 } else { 0 },
+                rec.favicon_path,
+                rec.favicon_checked_at,
+                rec.sort_order,
+                rec.created_at,
+                rec.updated_at,
+                rec.archived_at,
+            ])?;
+        }
+        let payload = serde_json::to_value(rec)?;
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "upsert_project", &rec.key, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "upsert_project".to_string(),
+            entity_id: rec.key.clone(),
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        span.record("seq", seq);
+        Ok((seq, ev))
+    }
+
+    pub fn remove_project(&self, key: &str) -> Result<Option<EventLogEntry>, StoreError> {
+        let span = tracing::info_span!(
+            "store.remove_project",
+            db.lock_wait_us = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        let affected = {
+            let mut stmt = tx.prepare_cached("DELETE FROM projects WHERE key = ?1")?;
+            stmt.execute(params![key])?
+        };
+        if affected == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let payload = json!({ "key": key });
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "remove_project", key, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "remove_project".to_string(),
+            entity_id: key.to_string(),
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        Ok(Some(ev))
+    }
+
+    pub fn upsert_thread(&self, rec: &ThreadRecord) -> Result<EventLogEntry, StoreError> {
+        let span = tracing::info_span!(
+            "store.upsert_thread",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        let pending_json = serde_json::to_string(&rec.pending_close_panes)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO threads(
+                    tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
+                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                    ?24, ?25, ?26, ?27, ?28, ?29, ?30
+                 )
+                 ON CONFLICT(tab_id) DO UPDATE SET
+                    space_id = excluded.space_id,
+                    title = excluded.title,
+                    title_source = excluded.title_source,
+                    last_seen_tab_name = excluded.last_seen_tab_name,
+                    jsonl_title = excluded.jsonl_title,
+                    jsonl_title_checked_at = excluded.jsonl_title_checked_at,
+                    session_discovery_checked_at = excluded.session_discovery_checked_at,
+                    updated_at = excluded.updated_at,
+                    last_activity_at = excluded.last_activity_at,
+                    last_status = excluded.last_status,
+                    working_since = excluded.working_since,
+                    working_left_at = excluded.working_left_at,
+                    settled = excluded.settled,
+                    settled_at = excluded.settled_at,
+                    settled_reason = excluded.settled_reason,
+                    settled_while_working = excluded.settled_while_working,
+                    snoozed_until = excluded.snoozed_until,
+                    snoozed_at = excluded.snoozed_at,
+                    woke_from_snooze = excluded.woke_from_snooze,
+                    pinned_at = excluded.pinned_at,
+                    archived_at = excluded.archived_at,
+                    seen_turn = excluded.seen_turn,
+                    last_turn = excluded.last_turn,
+                    unread = excluded.unread,
+                    unloaded = excluded.unloaded,
+                    unloaded_at = excluded.unloaded_at,
+                    dormant_pane_synced = excluded.dormant_pane_synced,
+                    pending_close_panes_json = excluded.pending_close_panes_json",
+            )?;
+            stmt.execute(params![
+                rec.id,
+                rec.space_id,
+                rec.title,
+                rec.title_source,
+                rec._last_seen_tab_name,
+                rec.jsonl_title,
+                rec.jsonl_title_checked_at,
+                rec.session_discovery_checked_at,
+                rec.created_at,
+                rec.updated_at,
+                rec.last_activity_at,
+                rec.last_status,
+                rec.working_since,
+                rec.working_left_at,
+                if rec.settled { 1 } else { 0 },
+                rec.settled_at,
+                rec.settled_reason,
+                if rec.settled_while_working { 1 } else { 0 },
+                rec.snoozed_until,
+                rec.snoozed_at,
+                if rec.woke_from_snooze { 1 } else { 0 },
+                rec.pinned_at,
+                rec.archived_at,
+                rec.seen_turn,
+                rec.last_turn,
+                if rec.unread { 1 } else { 0 },
+                if rec.unloaded { 1 } else { 0 },
+                rec.unloaded_at,
+                if rec.dormant_pane_synced { 1 } else { 0 },
+                pending_json,
+            ])?;
+        }
+        if let Some(ref snap) = rec.snapshot {
+            let lines_json = serde_json::to_string(&snap.preview_lines)?;
+            let mut sstmt = tx.prepare_cached(
+                "INSERT INTO thread_snapshots(
+                    tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(tab_id) DO UPDATE SET
+                    agent = excluded.agent,
+                    session_id = excluded.session_id,
+                    session_file = excluded.session_file,
+                    session_file_exists = excluded.session_file_exists,
+                    cwd = excluded.cwd,
+                    branch = excluded.branch,
+                    is_scratch = excluded.is_scratch,
+                    title = excluded.title,
+                    preview_lines_json = excluded.preview_lines_json,
+                    captured_at = excluded.captured_at",
+            )?;
+            sstmt.execute(params![
+                rec.id,
+                snap.agent,
+                snap.session_id,
+                snap.session_file,
+                if snap.session_file_exists { 1 } else { 0 },
+                snap.cwd,
+                snap.branch,
+                if snap.is_scratch { 1 } else { 0 },
+                snap.title,
+                lines_json,
+                snap.captured_at,
+            ])?;
+        }
+        let payload = serde_json::to_value(rec)?;
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "upsert_thread", &rec.id, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "upsert_thread".to_string(),
+            entity_id: rec.id.clone(),
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        span.record("seq", seq);
+        Ok(ev)
+    }
+
+    pub fn delete_thread(&self, tab_id: &str) -> Result<Option<EventLogEntry>, StoreError> {
+        let span = tracing::info_span!(
+            "store.delete_thread",
+            db.lock_wait_us = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        let affected = {
+            let mut stmt = tx.prepare_cached("DELETE FROM threads WHERE tab_id = ?1")?;
+            stmt.execute(params![tab_id])?
+        };
+        if affected == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let payload = json!({ "id": tab_id });
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "delete_thread", tab_id, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "delete_thread".to_string(),
+            entity_id: tab_id.to_string(),
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        Ok(Some(ev))
+    }
+
+    pub fn update_settings_patch(
+        &self,
+        patch: &Map<String, Value>,
+    ) -> Result<EventLogEntry, StoreError> {
+        let span = tracing::info_span!(
+            "store.update_settings_patch",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        let ts = now_ms();
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO machine_settings(key, value_json, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            )?;
+            for (k, v) in patch {
+                let vj = serde_json::to_string(v)?;
+                stmt.execute(params![k, vj, ts])?;
+            }
+        }
+        let full = Self::get_settings_map_conn(&tx)?;
+        let payload = Value::Object(full);
+        let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "update_settings".to_string(),
+            entity_id: "settings".to_string(),
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        span.record("seq", seq);
+        Ok(ev)
+    }
+
+    pub fn reset_settings_keys(&self, keys: &[&str]) -> Result<EventLogEntry, StoreError> {
+        let span = tracing::info_span!(
+            "store.update_settings_patch",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        let ts = now_ms();
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM machine_settings WHERE key = ?1")?;
+            for k in keys {
+                stmt.execute(params![k])?;
+            }
+        }
+        let full = Self::get_settings_map_conn(&tx)?;
+        let payload = Value::Object(full);
+        let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "update_settings".to_string(),
+            entity_id: "settings".to_string(),
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        span.record("seq", seq);
+        Ok(ev)
+    }
+
+    #[allow(dead_code)]
+    pub fn upsert_git_cache(&self, rec: &GitInfoRecord) -> Result<EventLogEntry, StoreError> {
+        let span = tracing::info_span!(
+            "store.upsert_git_cache",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty,
+            changed = true
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        Self::write_git_cache_row(&tx, rec)?;
+        let key = format!("local::{}", rec.cwd);
+        let payload = serde_json::to_value(rec)?;
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "upsert_git_cache", &key, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "upsert_git_cache".to_string(),
+            entity_id: key,
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        span.record("seq", seq);
+        Ok(ev)
+    }
+
+    fn write_git_cache_row(
+        tx: &rusqlite::Transaction<'_>,
+        rec: &GitInfoRecord,
+    ) -> Result<(), StoreError> {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO git_cache(cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(cwd) DO UPDATE SET
+                checked_at = excluded.checked_at,
+                is_git = excluded.is_git,
+                root = excluded.root,
+                common_dir = excluded.common_dir,
+                branch = excluded.branch,
+                is_worktree = excluded.is_worktree,
+                dirty = excluded.dirty,
+                ahead_count = excluded.ahead_count",
+        )?;
+        stmt.execute(params![
+            rec.cwd,
+            rec.checked_at,
+            if rec.is_git { 1 } else { 0 },
+            rec.root,
+            rec.common_dir,
+            rec.branch,
+            if rec.is_worktree { 1 } else { 0 },
+            if rec.dirty { 1 } else { 0 },
+            rec.ahead_count,
+        ])?;
+        Ok(())
+    }
+
+    pub fn upsert_git_cache_if_changed(
+        &self,
+        rec: &GitInfoRecord,
+    ) -> Result<(GitInfoRecord, bool, Option<EventLogEntry>), StoreError> {
+        let span = tracing::info_span!(
+            "store.upsert_git_cache",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty,
+            changed = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        let existing = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count
+                 FROM git_cache WHERE cwd = ?1",
+            )?;
+            stmt.query_row(params![rec.cwd], Self::row_to_git_record)
+                .optional()?
+        };
+        if let Some(mut cur) = existing {
+            if cur.semantic_eq(rec) {
+                let effective_checked_at = cur.checked_at.max(rec.checked_at);
+                if effective_checked_at > cur.checked_at {
+                    let mut upd =
+                        tx.prepare_cached("UPDATE git_cache SET checked_at = ?2 WHERE cwd = ?1")?;
+                    upd.execute(params![rec.cwd, effective_checked_at])?;
+                }
+                tx.commit()?;
+                self.cache.write().unwrap().invalidate_tables();
+                cur.checked_at = effective_checked_at;
+                span.record("changed", false);
+                return Ok((cur, false, None));
+            }
+        }
+        Self::write_git_cache_row(&tx, rec)?;
+        let key = format!("local::{}", rec.cwd);
+        let payload = serde_json::to_value(rec)?;
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "upsert_git_cache", &key, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "upsert_git_cache".to_string(),
+            entity_id: key,
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        span.record("seq", seq);
+        span.record("changed", true);
+        Ok((rec.clone(), true, Some(ev)))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn touch_git_cache_checked_at(&self, cwd: &str, checked_at: i64) -> Result<(), StoreError> {
+        let span = tracing::info_span!(
+            "store.touch_git_cache",
+            db.lock_wait_us = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let affected = conn
+            .prepare_cached("UPDATE git_cache SET checked_at = MAX(checked_at, ?2) WHERE cwd = ?1")?
+            .execute(params![cwd, checked_at])?;
+        if affected > 0 {
+            self.cache.write().unwrap().invalidate_tables();
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn upsert_pr_cache(&self, rec: &PrInfoRecord) -> Result<EventLogEntry, StoreError> {
+        let span = tracing::info_span!(
+            "store.upsert_pr_cache",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty,
+            changed = true
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        Self::write_pr_cache_row(&tx, rec)?;
+        let key = format!("local::{}::{}", rec.root, rec.branch);
+        let payload = serde_json::to_value(rec)?;
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "upsert_pr_cache", &key, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "upsert_pr_cache".to_string(),
+            entity_id: key,
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        span.record("seq", seq);
+        Ok(ev)
+    }
+
+    fn write_pr_cache_row(
+        tx: &rusqlite::Transaction<'_>,
+        rec: &PrInfoRecord,
+    ) -> Result<(), StoreError> {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO pr_cache(root, branch, checked_at, none, number, title, url, state, is_draft, head_ref_name, base_ref_name, additions, deletions)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(root, branch) DO UPDATE SET
+                checked_at = excluded.checked_at,
+                none = excluded.none,
+                number = excluded.number,
+                title = excluded.title,
+                url = excluded.url,
+                state = excluded.state,
+                is_draft = excluded.is_draft,
+                head_ref_name = excluded.head_ref_name,
+                base_ref_name = excluded.base_ref_name,
+                additions = excluded.additions,
+                deletions = excluded.deletions",
+        )?;
+        stmt.execute(params![
+            rec.root,
+            rec.branch,
+            rec.checked_at,
+            if rec.none { 1 } else { 0 },
+            rec.number,
+            rec.title,
+            rec.url,
+            rec.state,
+            rec.is_draft.map(|b| if b { 1 } else { 0 }),
+            rec.head_ref_name,
+            rec.base_ref_name,
+            rec.additions,
+            rec.deletions,
+        ])?;
+        Ok(())
+    }
+
+    pub fn upsert_pr_cache_if_changed(
+        &self,
+        rec: &PrInfoRecord,
+    ) -> Result<(PrInfoRecord, bool, Option<EventLogEntry>), StoreError> {
+        let span = tracing::info_span!(
+            "store.upsert_pr_cache",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty,
+            changed = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction()?;
+        let existing = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT root, branch, checked_at, none, number, title, url, state, is_draft, head_ref_name, base_ref_name, additions, deletions
+                 FROM pr_cache WHERE root = ?1 AND branch = ?2",
+            )?;
+            stmt.query_row(params![rec.root, rec.branch], Self::row_to_pr_record)
+                .optional()?
+        };
+        if let Some(mut cur) = existing {
+            if cur.semantic_eq(rec) {
+                let effective_checked_at = cur.checked_at.max(rec.checked_at);
+                if effective_checked_at > cur.checked_at {
+                    let mut upd = tx.prepare_cached(
+                        "UPDATE pr_cache SET checked_at = ?3 WHERE root = ?1 AND branch = ?2",
+                    )?;
+                    upd.execute(params![rec.root, rec.branch, effective_checked_at])?;
+                }
+                tx.commit()?;
+                self.cache.write().unwrap().invalidate_tables();
+                cur.checked_at = effective_checked_at;
+                span.record("changed", false);
+                return Ok((cur, false, None));
+            }
+        }
+        Self::write_pr_cache_row(&tx, rec)?;
+        let key = format!("local::{}::{}", rec.root, rec.branch);
+        let payload = serde_json::to_value(rec)?;
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "upsert_pr_cache", &key, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "upsert_pr_cache".to_string(),
+            entity_id: key,
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        span.record("seq", seq);
+        span.record("changed", true);
+        Ok((rec.clone(), true, Some(ev)))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn touch_pr_cache_checked_at(
+        &self,
+        root: &str,
+        branch: &str,
+        checked_at: i64,
+    ) -> Result<(), StoreError> {
+        let span = tracing::info_span!(
+            "store.touch_pr_cache",
+            db.lock_wait_us = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let affected = conn
+            .prepare_cached(
+                "UPDATE pr_cache SET checked_at = MAX(checked_at, ?3) WHERE root = ?1 AND branch = ?2",
+            )?
+            .execute(params![root, branch, checked_at])?;
+        if affected > 0 {
+            self.cache.write().unwrap().invalidate_tables();
+        }
+        Ok(())
+    }
+
+    pub fn sync_since_cached(&self, after_seq: i64) -> Result<CachedSyncOutcome, StoreError> {
+        let span = tracing::info_span!(
+            "store.sync_since",
+            db.lock_wait_us = tracing::field::Empty,
+            cache_hit = tracing::field::Empty,
+            after_seq = after_seq,
+            events_count = tracing::field::Empty,
+            reset_required = tracing::field::Empty
+        );
+        let _g = span.enter();
+        {
+            let cache = self.cache.read().unwrap();
+            let head_seq = cache.head_seq;
+            if after_seq == head_seq {
+                span.record("db.lock_wait_us", 0_i64);
+                span.record("cache_hit", true);
+                span.record("events_count", 0_i64);
+                span.record("reset_required", false);
+                return Ok(CachedSyncOutcome::Delta {
+                    head_seq,
+                    events: Vec::new(),
+                });
+            }
+            let can_delta = match cache.events.front().map(|e| e.seq) {
+                Some(oldest) => after_seq >= oldest.saturating_sub(1) && after_seq <= head_seq,
+                None => after_seq == 0 && head_seq == 0,
+            };
+            if can_delta {
+                let idx = cache.events.partition_point(|e| e.seq <= after_seq);
+                let events: Vec<EventLogEntry> = cache.events.range(idx..).cloned().collect();
+                span.record("db.lock_wait_us", 0_i64);
+                span.record("cache_hit", true);
+                span.record("reset_required", false);
+                span.record("events_count", events.len() as i64);
+                return Ok(CachedSyncOutcome::Delta { head_seq, events });
+            }
+        }
+        let (tables, wait_us, cache_hit) = self.load_or_get_tables_inner()?;
+        span.record("db.lock_wait_us", wait_us);
+        span.record("cache_hit", cache_hit);
+        span.record("reset_required", true);
+        span.record("events_count", 0_i64);
+        Ok(CachedSyncOutcome::FullSnapshotRequired { tables })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn sync_since(
+        &self,
+        core_id: &str,
+        after_seq: i64,
+        machines: Vec<Value>,
+        cleanup: Value,
+    ) -> Result<SyncSinceOutcome, StoreError> {
+        match self.sync_since_cached(after_seq)? {
+            CachedSyncOutcome::Delta { head_seq, events } => {
+                Ok(SyncSinceOutcome::Delta { head_seq, events })
+            }
+            CachedSyncOutcome::FullSnapshotRequired { tables } => {
+                Ok(SyncSinceOutcome::FullSnapshotRequired {
+                    snapshot: Box::new(MachineStateSnapshot {
+                        core_id: core_id.to_string(),
+                        machine: None,
+                        head_seq: tables.head_seq,
+                        projects: tables.projects.clone(),
+                        threads: tables.threads.clone(),
+                        settings: tables.settings.clone(),
+                        git_cache: tables.git_cache.clone(),
+                        pr_cache: tables.pr_cache.clone(),
+                        machines,
+                        cleanup,
+                    }),
+                })
+            }
+        }
+    }
+
+    pub fn import_legacy_if_needed(&self, app_home: &Path) -> Result<bool, StoreError> {
+        if self.get_meta("legacy_imported")?.as_deref() == Some("1") {
+            return Ok(false);
+        }
+        let has_existing = !self.list_threads()?.is_empty() || !self.list_projects()?.is_empty();
+        if has_existing {
+            self.set_meta("legacy_imported", "1")?;
+            return Ok(false);
+        }
+
+        let mut imported_any = false;
+        let shared_path = app_home.join("shared.json");
+        if shared_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&shared_path) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(keep_state) = parsed.get("keep.state") {
+                        if let Some(projects) =
+                            keep_state.get("projects").and_then(|x| x.as_object())
+                        {
+                            for (k, v) in projects {
+                                if let Some(machine) = v.get("machine").and_then(|m| m.as_str()) {
+                                    if !machine.trim().is_empty() && machine != "local" {
+                                        continue;
+                                    }
+                                }
+                                let folder = v
+                                    .get("folder")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if folder.is_empty() {
+                                    continue;
+                                }
+                                let rec = ProjectRecord {
+                                    key: k.clone(),
+                                    folder,
+                                    machine: None,
+                                    name: v
+                                        .get("name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("Project")
+                                        .to_string(),
+                                    custom_name: v
+                                        .get("customName")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false),
+                                    color: v
+                                        .get("color")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::to_string),
+                                    custom_color: v
+                                        .get("customColor")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false),
+                                    favicon_path: v
+                                        .get("faviconPath")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    favicon_checked_at: v
+                                        .get("faviconCheckedAt")
+                                        .and_then(|x| x.as_i64())
+                                        .unwrap_or(0),
+                                    sort_order: v
+                                        .get("sortOrder")
+                                        .and_then(|x| x.as_i64())
+                                        .unwrap_or(0)
+                                        as i32,
+                                    created_at: v
+                                        .get("createdAt")
+                                        .and_then(|x| x.as_i64())
+                                        .unwrap_or_else(now_ms),
+                                    updated_at: v
+                                        .get("updatedAt")
+                                        .and_then(|x| x.as_i64())
+                                        .unwrap_or_else(now_ms),
+                                    archived_at: None,
+                                };
+                                let _ = self.upsert_project(&rec);
+                                imported_any = true;
+                            }
+                        }
+
+                        if let Some(threads) = keep_state.get("threads").and_then(|x| x.as_object())
+                        {
+                            for (tid, v) in threads {
+                                if let Some(snap_m) =
+                                    v.pointer("/snapshot/machine").and_then(|m| m.as_str())
+                                {
+                                    if !snap_m.trim().is_empty() && snap_m != "local" {
+                                        continue;
+                                    }
+                                }
+                                if let Ok(mut rec) =
+                                    serde_json::from_value::<ThreadRecord>(v.clone())
+                                {
+                                    if rec.id.is_empty() {
+                                        rec.id = tid.clone();
+                                    }
+                                    if let Some(ref mut sn) = rec.snapshot {
+                                        sn.tab_id = rec.id.clone();
+                                        sn.machine = None;
+                                    }
+                                    let _ = self.upsert_thread(&rec);
+                                    imported_any = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let settings_path = app_home.join("keep-settings.json");
+        if settings_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&settings_path) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(obj) = parsed.as_object() {
+                        let sync_keys = [
+                            "sidebarAutoSettleOnMerge",
+                            "sidebarAutoSettleAfterDays",
+                            "sidebarAutoSettleKeepPullRequests",
+                            "snoozePresets",
+                            "worktreeCleanup",
+                            "projectCleanupOverrides",
+                            "settledThreadCleanupAction",
+                            "unloadSettledWhenIdle",
+                            "unloadGraceSeconds",
+                            "unloadSnoozedWhenIdle",
+                            "autoResumeOnUnsettle",
+                            "omoCloseDaemonOnUnload",
+                            "projectOrder",
+                            "prPollSeconds",
+                            "workingHysteresisMs",
+                            "projectsBaseDir",
+                            "worktreeBaseDir",
+                            "scratchBaseDir",
+                        ];
+                        let mut patch = Map::new();
+                        for k in sync_keys {
+                            if let Some(val) = obj.get(k) {
+                                patch.insert(k.to_string(), val.clone());
+                            }
+                        }
+                        if let Some(local_ms) = obj
+                            .get("machineSettings")
+                            .and_then(|m| m.get("local"))
+                            .and_then(|x| x.as_object())
+                        {
+                            for (k, val) in local_ms {
+                                patch.insert(k.clone(), val.clone());
+                            }
+                        }
+                        if !patch.is_empty() {
+                            let _ = self.update_settings_patch(&patch);
+                            imported_any = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.set_meta("legacy_imported", "1")?;
+        Ok(imported_any)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::write_atomic_private;
+    use tempfile::TempDir;
+
+    #[test]
+    fn sqlite_wal_crud_and_sync_since() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let cid = store.ensure_local_core_id(Some("core-1")).unwrap();
+        assert_eq!(cid, "core-1");
+
+        let p = ProjectRecord {
+            key: "local::/repo".into(),
+            folder: "/repo".into(),
+            machine: None,
+            name: "repo".into(),
+            custom_name: false,
+            color: Some("#3B82F6".into()),
+            custom_color: false,
+            favicon_path: String::new(),
+            favicon_checked_at: 0,
+            sort_order: 0,
+            created_at: 100,
+            updated_at: 100,
+            archived_at: None,
+        };
+        let (s1, _) = store.upsert_project(&p).unwrap();
+        assert_eq!(s1, 1);
+
+        let tr = ThreadRecord {
+            id: "tab_1".into(),
+            space_id: "sp_1".into(),
+            title: "Fix protocol".into(),
+            title_source: "manual".into(),
+            _last_seen_tab_name: String::new(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
+            created_at: 100,
+            updated_at: 100,
+            last_activity_at: 100,
+            last_status: "idle".into(),
+            working_since: None,
+            working_left_at: None,
+            settled: true,
+            settled_at: Some(200),
+            settled_reason: Some("manual".into()),
+            settled_while_working: false,
+            snoozed_until: None,
+            snoozed_at: None,
+            woke_from_snooze: false,
+            pinned_at: Some(150),
+            archived_at: None,
+            seen_turn: 2,
+            last_turn: 2,
+            unread: false,
+            unloaded: true,
+            unloaded_at: Some(250),
+            dormant_pane_synced: false,
+            pending_close_panes: vec![],
+            snapshot: Some(ThreadSnapshot {
+                tab_id: "tab_1".into(),
+                agent: "claude".into(),
+                machine: None,
+                session_id: "sess-abc".into(),
+                session_file: "/tmp/sess.jsonl".into(),
+                session_file_exists: true,
+                cwd: "/repo".into(),
+                branch: Some("main".into()),
+                is_scratch: false,
+                title: "Fix protocol".into(),
+                preview_lines: vec!["line 1".into(), "line 2".into()],
+                captured_at: 250,
+            }),
+        };
+        let ev2 = store.upsert_thread(&tr).unwrap();
+        assert_eq!(ev2.seq, 2);
+
+        match store.sync_since("core-1", 1, vec![], json!({})).unwrap() {
+            SyncSinceOutcome::Delta { head_seq, events } => {
+                assert_eq!(head_seq, 2);
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].seq, 2);
+                assert_eq!(events[0].kind, "upsert_thread");
+            }
+            _ => panic!("Expected Delta"),
+        }
+
+        // Deleting thread cascades snapshot
+        let ev3 = store.delete_thread("tab_1").unwrap().unwrap();
+        assert_eq!(ev3.seq, 3);
+        assert!(store.get_thread("tab_1").unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_json_one_time_import() {
+        let dir = TempDir::new().unwrap();
+        let app_home = dir.path().join("herdr-app");
+        let shared = json!({
+            "keep.state": {
+                "projects": {
+                    "local::/tmp/demo": { "folder": "/tmp/demo", "name": "Demo", "color": "#112233" }
+                },
+                "threads": {
+                    "tab_x": {
+                        "id": "tab_x",
+                        "spaceId": "sp_x",
+                        "title": "Migrated thread",
+                        "titleSource": "manual",
+                        "settled": true,
+                        "createdAt": 10,
+                        "updatedAt": 20
+                    }
+                }
+            }
+        });
+        write_atomic_private(
+            &app_home.join("shared.json"),
+            serde_json::to_string(&shared).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let keep_settings = json!({
+            "unloadGraceSeconds": 25,
+            "language": "ko"
+        });
+        write_atomic_private(
+            &app_home.join("keep-settings.json"),
+            serde_json::to_string(&keep_settings).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let imported = store.import_legacy_if_needed(&app_home).unwrap();
+        assert!(imported);
+        assert!(store
+            .list_projects()
+            .unwrap()
+            .contains_key("local::/tmp/demo"));
+        assert_eq!(
+            store.get_thread("tab_x").unwrap().unwrap().title,
+            "Migrated thread"
+        );
+        let sm = store.get_settings_map().unwrap();
+        assert_eq!(
+            sm.get("unloadGraceSeconds").and_then(|v| v.as_i64()),
+            Some(25)
+        );
+        // Second call is no-op
+        assert!(!store.import_legacy_if_needed(&app_home).unwrap());
+    }
+
+    #[test]
+    fn point_lookups_match_list_and_skip_archived_projects() {
+        let store = Store::open_in_memory().unwrap();
+        let active = ProjectRecord {
+            key: "local::/tmp/a".into(),
+            folder: "/tmp/a".into(),
+            machine: None,
+            name: "A".into(),
+            custom_name: false,
+            color: Some("#112233".into()),
+            custom_color: false,
+            favicon_path: "".into(),
+            favicon_checked_at: 0,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+            archived_at: None,
+        };
+        let archived = ProjectRecord {
+            key: "local::/tmp/b".into(),
+            archived_at: Some(99),
+            ..active.clone()
+        };
+        store.upsert_project(&active).unwrap();
+        store.upsert_project(&archived).unwrap();
+
+        assert_eq!(store.get_project("local::/tmp/a").unwrap(), Some(active));
+        assert_eq!(store.get_project("local::/tmp/b").unwrap(), None);
+        assert_eq!(store.get_project("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn sync_since_ring_buffer_parity_across_overflow_and_reopen() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("store.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            for i in 1..=2005_i64 {
+                let tr = ThreadRecord {
+                    id: format!("tab_{i}"),
+                    space_id: "sp".into(),
+                    title: format!("T{i}"),
+                    title_source: "auto".into(),
+                    _last_seen_tab_name: String::new(),
+                    jsonl_title: String::new(),
+                    jsonl_title_checked_at: 0,
+                    session_discovery_checked_at: 0,
+                    created_at: i,
+                    updated_at: i,
+                    last_activity_at: i,
+                    last_status: "idle".into(),
+                    working_since: None,
+                    working_left_at: None,
+                    settled: false,
+                    settled_at: None,
+                    settled_reason: None,
+                    settled_while_working: false,
+                    snoozed_until: None,
+                    snoozed_at: None,
+                    woke_from_snooze: false,
+                    pinned_at: None,
+                    archived_at: None,
+                    seen_turn: 0,
+                    last_turn: 0,
+                    unread: false,
+                    unloaded: false,
+                    unloaded_at: None,
+                    dormant_pane_synced: true,
+                    pending_close_panes: vec![],
+                    snapshot: None,
+                };
+                store.upsert_thread(&tr).unwrap();
+            }
+            assert_eq!(store.head_seq().unwrap(), 2005);
+            match store.sync_since("c", 5, vec![], json!({})).unwrap() {
+                SyncSinceOutcome::Delta { head_seq, events } => {
+                    assert_eq!(head_seq, 2005);
+                    assert_eq!(events.len(), 2000);
+                    assert_eq!(events[0].seq, 6);
+                }
+                _ => panic!("expected delta from seq 5"),
+            }
+            match store.sync_since("c", 4, vec![], json!({})).unwrap() {
+                SyncSinceOutcome::FullSnapshotRequired { snapshot } => {
+                    assert_eq!(snapshot.head_seq, 2005);
+                    assert_eq!(snapshot.threads.len(), 2005);
+                }
+                _ => panic!("expected full snapshot for seq 4"),
+            }
+        }
+        // Reopen from disk and verify cache hydration matches SQLite
+        let reopened = Store::open(&db_path).unwrap();
+        match reopened.sync_since("c", 5, vec![], json!({})).unwrap() {
+            SyncSinceOutcome::Delta { head_seq, events } => {
+                assert_eq!(head_seq, 2005);
+                assert_eq!(events.len(), 2000);
+                assert_eq!(events[0].seq, 6);
+            }
+            _ => panic!("expected delta after reopen"),
+        }
+        match reopened.sync_since("c", 2005, vec![], json!({})).unwrap() {
+            SyncSinceOutcome::Delta { head_seq, events } => {
+                assert_eq!(head_seq, 2005);
+                assert!(events.is_empty());
+            }
+            _ => panic!("expected empty delta at head_seq"),
+        }
+    }
+
+    #[test]
+    fn git_and_pr_if_changed_dedup_and_invalidate_snapshot_cache() {
+        let store = Store::open_in_memory().unwrap();
+        let g1 = GitInfoRecord {
+            cwd: "/tmp/repo".into(),
+            machine: None,
+            checked_at: 100,
+            is_git: true,
+            root: "/tmp/repo".into(),
+            common_dir: Some("/tmp/repo/.git".into()),
+            branch: Some("main".into()),
+            is_worktree: false,
+            dirty: false,
+            ahead_count: 0,
+        };
+        let (eff1, ch1, ev1) = store.upsert_git_cache_if_changed(&g1).unwrap();
+        assert!(ch1);
+        assert!(ev1.is_some());
+        assert_eq!(eff1.checked_at, 100);
+        assert_eq!(store.head_seq().unwrap(), 1);
+        assert_eq!(
+            store.snapshot("c", vec![], json!({})).unwrap().git_cache["local::/tmp/repo"]
+                .checked_at,
+            100
+        );
+
+        // Unchanged semantics with bumped checked_at: no event appended, cache invalidated for snapshot
+        let g2 = GitInfoRecord {
+            checked_at: 200,
+            ..g1.clone()
+        };
+        let (eff2, ch2, ev2) = store.upsert_git_cache_if_changed(&g2).unwrap();
+        assert!(!ch2);
+        assert!(ev2.is_none());
+        assert_eq!(eff2.checked_at, 200);
+        assert_eq!(store.head_seq().unwrap(), 1);
+        assert_eq!(
+            store.snapshot("c", vec![], json!({})).unwrap().git_cache["local::/tmp/repo"]
+                .checked_at,
+            200
+        );
+
+        // Silent touch bumps checked_at and invalidates snapshot cache
+        store.touch_git_cache_checked_at("/tmp/repo", 250).unwrap();
+        assert_eq!(store.head_seq().unwrap(), 1);
+        assert_eq!(
+            store.snapshot("c", vec![], json!({})).unwrap().git_cache["local::/tmp/repo"]
+                .checked_at,
+            250
+        );
+
+        // Semantic change appends event
+        let g3 = GitInfoRecord {
+            checked_at: 300,
+            dirty: true,
+            ..g1
+        };
+        let (_, ch3, ev3) = store.upsert_git_cache_if_changed(&g3).unwrap();
+        assert!(ch3);
+        assert_eq!(ev3.unwrap().seq, 2);
+
+        // Same contract for PrInfoRecord
+        let p1 = PrInfoRecord {
+            root: "/tmp/repo".into(),
+            branch: "main".into(),
+            machine: None,
+            checked_at: 100,
+            none: false,
+            number: Some(12),
+            title: Some("PR".into()),
+            url: Some("https://example/pr/12".into()),
+            state: Some("OPEN".into()),
+            is_draft: Some(false),
+            head_ref_name: Some("main".into()),
+            base_ref_name: Some("master".into()),
+            additions: Some(10),
+            deletions: Some(2),
+        };
+        assert!(store.upsert_pr_cache_if_changed(&p1).unwrap().1);
+        assert_eq!(store.head_seq().unwrap(), 3);
+        let p2 = PrInfoRecord {
+            checked_at: 200,
+            ..p1.clone()
+        };
+        assert!(!store.upsert_pr_cache_if_changed(&p2).unwrap().1);
+        assert_eq!(store.head_seq().unwrap(), 3);
+        assert_eq!(
+            store.snapshot("c", vec![], json!({})).unwrap().pr_cache["local::/tmp/repo::main"]
+                .checked_at,
+            200
+        );
+        store
+            .touch_pr_cache_checked_at("/tmp/repo", "main", 250)
+            .unwrap();
+        assert_eq!(store.head_seq().unwrap(), 3);
+        assert_eq!(
+            store.snapshot("c", vec![], json!({})).unwrap().pr_cache["local::/tmp/repo::main"]
+                .checked_at,
+            250
+        );
+    }
+}
