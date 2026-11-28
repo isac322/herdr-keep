@@ -79,8 +79,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust release build
+        id: rust_cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "server -> target"
+          shared-key: "release-${{ matrix.target }}"
+
       - name: Install musl C toolchain (Linux static targets)
-        if: matrix.musl
+        if: matrix.musl && steps.rust_cache.outputs.cache-hit != 'true'
         run: |
           if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
             sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0"
@@ -88,17 +100,6 @@ jobs:
             sudo apt-get update
           fi
           sudo apt-get install -y --no-install-recommends musl-tools
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Rust release build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "server -> target"
-          shared-key: "release-${{ matrix.target }}"
 
       - name: Build LTO release binary
         env:
