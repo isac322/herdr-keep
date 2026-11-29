@@ -167,9 +167,8 @@ mod imp {
                     }
                 }
             }
-            Err(last_err.unwrap_or_else(|| {
-                io::Error::new(io::ErrorKind::Other, "failed to create named pipe instance")
-            }))
+            Err(last_err
+                .unwrap_or_else(|| io::Error::other("failed to create named pipe instance")))
         }
     }
 
