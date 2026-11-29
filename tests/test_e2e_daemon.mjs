@@ -304,7 +304,7 @@ async function rawWsProbe(url, firstFrameObj) {
 // ---------------------------------------------------------------------------
 // Keep Unix domain socket paths well below macOS's 104-byte sun_path limit.
 const shortTmpBase = fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
-const rootTmp = fs.realpathSync(fs.mkdtempSync(path.join(shortTmpBase, "hke2e-")));
+const rootTmp = fs.realpathSync.native(fs.mkdtempSync(path.join(shortTmpBase, "hke2e-")));
 const fakeHome = path.join(rootTmp, "home");
 const stateBase = path.join(rootTmp, "state");
 const appHome = path.join(rootTmp, "app-home");
@@ -486,7 +486,11 @@ try {
   assert.equal(statRes.isDir, true);
 
   const diffRes = await clientA.fsDiff(workRepo);
-  assert.equal(fs.realpathSync(diffRes.repoRoot), fs.realpathSync(workRepo));
+  const canonPath = (p) => {
+    const r = fs.realpathSync.native(p);
+    return IS_WIN ? r.toLowerCase() : r;
+  };
+  assert.equal(canonPath(diffRes.repoRoot), canonPath(workRepo));
   assert.ok(diffRes.statusLines.some((l) => l.includes("hello.txt")));
   assert.ok(diffRes.diffLines.some((l) => l.kind === "+" && l.text.includes("two")));
 
@@ -916,5 +920,7 @@ try {
   try { await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 }); } catch {}
   try { await mockCore?.close(); } catch {}
   try { await mockCoreLegacy?.close(); } catch {}
-  fs.rmSync(rootTmp, { recursive: true, force: true });
+  try {
+    fs.rmSync(rootTmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch {}
 }
