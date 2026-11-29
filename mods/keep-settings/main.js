@@ -84,6 +84,7 @@ export default class KeepSettings extends View {
     this.machineBusy = {};
     this.confirmRmMachine = null;
     this.copiedLogin = null;
+    this.copiedKeepdPrompt = null;
     this._syncingLocInputs = false;
     const initMs = getMachineSettings(this.targetMachine);
     const mkLocInput = (key, placeholder, val = initMs[key] || "") => {
@@ -1351,6 +1352,7 @@ export default class KeepSettings extends View {
       if (st === "connecting") return t("settings.machineStateConnecting");
       if (st === "needs_login") return t("settings.machineStateNeedsLogin");
       if (st === "unreachable") return t("settings.machineStateUnreachable");
+      if (st === "not_installed") return t("settings.machineStateNotInstalled");
       if (st === "offline") return t("settings.machineStateOffline");
       return String(st || "").replace(/_/g, " ");
     };
@@ -1444,14 +1446,21 @@ export default class KeepSettings extends View {
         remotes.map((m, idx) => {
           const peer = peerByName.get(m.name);
           const protoMismatch = Boolean(m.protocolMismatch || peer?.protocol_mismatch);
+          const notInstalled = Boolean(
+            m.daemonState === "not_installed" ||
+              m.daemonErrorCode === "not_installed" ||
+              peer?.state === "not_installed" ||
+              peer?.error_code === "not_installed"
+          );
           const daemonVer = m.daemonVersion || peer?.daemon_version || null;
           const protoVer = m.protocolVersion ?? peer?.protocol_version ?? null;
           const errCode = m.daemonErrorCode || peer?.error_code || "incompatible";
-          const isOnline = !protoMismatch && (m.state === "connected" || m.layout === "ready");
-          const tone = protoMismatch ? "blocked" : isOnline ? "done" : m.state === "connecting" ? "working" : "blocked";
+          const isOnline = !protoMismatch && !notInstalled && (m.state === "connected" || m.layout === "ready");
+          const tone = protoMismatch || notInstalled ? "blocked" : isOnline ? "done" : m.state === "connecting" ? "working" : "blocked";
           const busy = Boolean(this.machineBusy[m.name]);
           const needsLogin = m.state === "needs_login";
           const loginCmd = `hc machine login ${m.name}`;
+          const installPrompt = `Read https://raw.githubusercontent.com/isac322/herdr-keep/main/RECIPE.md and install herdr-keepd (--daemon-only) on remote machine ${m.name} (${m.target || m.name}), then verify with herdr-keepd status --json.`;
           const askRm = this.confirmRmMachine === m.name;
           const daemonSuffix = daemonVer ? ` · keepd ${daemonVer} (v${protoVer ?? "?"})` : "";
 
@@ -1491,7 +1500,19 @@ export default class KeepSettings extends View {
                     .flex_none()
                     .gap(6)
                     .items_center()
-                    .child(zedPill(c, { label: protoMismatch ? errCode : isOnline ? t("settings.machineStateConnected") : stateLabel(m.state || "offline"), tone, dot: true }))
+                    .child(
+                      zedPill(c, {
+                        label: protoMismatch
+                          ? errCode
+                          : notInstalled
+                            ? t("settings.machineStateNotInstalled")
+                            : isOnline
+                              ? t("settings.machineStateConnected")
+                              : stateLabel(m.state || "offline"),
+                        tone,
+                        dot: true,
+                      })
+                    )
                     .when(!askRm && !busy, (el) =>
                       el.child(
                         zedBtn(c, {
@@ -1523,6 +1544,37 @@ export default class KeepSettings extends View {
                       .text_color(c.blocked)
                       .truncate()
                       .child(t("daemon.peerIncompatible", { name: m.name, code: errCode }))
+                  )
+              )
+            )
+            .when(notInstalled && !protoMismatch, (el) =>
+              el.child(
+                h_flex()
+                  .px(10)
+                  .py(8)
+                  .bg(c.blockedSurface)
+                  .items_center()
+                  .justify_between()
+                  .gap(8)
+                  .child(
+                    div()
+                      .text_size(UI.fsSub)
+                      .text_color(c.blocked)
+                      .truncate()
+                      .child(t("daemon.peerNotInstalledHint", { name: m.name }))
+                  )
+                  .child(
+                    zedBtn(c, {
+                      id: `set-m-copy-keepd-${m.name}`,
+                      label: this.copiedKeepdPrompt === m.name ? t("common.copied") : t("daemon.copyInstallPrompt"),
+                      size: "xs",
+                      minW: 96,
+                      onClick: (_e, cx) => {
+                        copyToClipboard(installPrompt, cx);
+                        this.copiedKeepdPrompt = m.name;
+                        cx.notify();
+                      },
+                    })
                   )
               )
             )

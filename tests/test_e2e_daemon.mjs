@@ -588,7 +588,209 @@ try {
   await execFileAsync(DAEMON_BIN, ["stop"], { env: legEnv });
   console.log("PASS E2E-10: one-time legacy shared.json & keep-settings.json SQLite import");
 
-  console.log("\nALL 10 E2E HERDR-KEEPD DAEMON TESTS PASSED!");
+  // 11. Multi-remote hub: 1 local + 2 connected remotes (remote-a, remote-b) + 1 not_installed remote (remote-missing)
+  const multiRoot = path.join(rootTmp, "multi");
+  const remARoot = path.join(multiRoot, "remote-a");
+  const remBRoot = path.join(multiRoot, "remote-b");
+  const missRoot = path.join(multiRoot, "remote-missing");
+  const hubRoot = path.join(multiRoot, "hub");
+  const projLocal = path.join(multiRoot, "proj-local");
+  const projA = path.join(multiRoot, "proj-a");
+  const projB = path.join(multiRoot, "proj-b");
+  for (const d of [remARoot, remBRoot, missRoot, hubRoot, projLocal, projA, projB]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+
+  const setupRemoteHost = async (dir, coreId) => {
+    const rHome = path.join(dir, "home");
+    const rBinDir = path.join(rHome, ".local", "bin");
+    const rState = path.join(dir, "state");
+    const rApp = path.join(dir, "app");
+    const rSock = path.join(dir, "core.sock");
+    fs.mkdirSync(rBinDir, { recursive: true });
+    fs.mkdirSync(rState, { recursive: true });
+    fs.mkdirSync(rApp, { recursive: true });
+    fs.symlinkSync(DAEMON_BIN, path.join(rBinDir, BIN_NAME));
+    const viaScript = path.join(dir, "via.sh");
+    fs.writeFileSync(
+      viaScript,
+      [
+        "#!/bin/sh",
+        `export HOME=${JSON.stringify(rHome)}`,
+        'export USER="herdr-test-remote"',
+        `export HERDR_KEEPD_STATE_DIR=${JSON.stringify(rState)}`,
+        `export HERDR_CORE_SOCK=${JSON.stringify(rSock)}`,
+        `export HERDR_APP_HOME=${JSON.stringify(rApp)}`,
+        `export PATH=${JSON.stringify(`${rBinDir}:/usr/bin:/bin`)}`,
+        'eval "exec $1"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+    const rEnv = {
+      ...process.env,
+      HOME: rHome,
+      USER: "herdr-test-remote",
+      HERDR_KEEPD_STATE_DIR: rState,
+      HERDR_CORE_SOCK: rSock,
+      HERDR_APP_HOME: rApp,
+    };
+    const rMock = await startMockCore(rSock, { coreId });
+    await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: rEnv });
+    await waitForFile(path.join(rState, "ws.json"));
+    return { rEnv, rMock, viaScript };
+  };
+
+  let remA = null;
+  let remB = null;
+  let mockHub = null;
+  let hubEnv = null;
+  let hubClient1 = null;
+  let hubClient2 = null;
+
+  try {
+    remA = await setupRemoteHost(remARoot, "core-remote-a");
+    remB = await setupRemoteHost(remBRoot, "core-remote-b");
+
+    const missHome = path.join(missRoot, "empty-home");
+    fs.mkdirSync(missHome, { recursive: true });
+    const missViaScript = path.join(missRoot, "via.sh");
+    fs.writeFileSync(
+      missViaScript,
+      [
+        "#!/bin/sh",
+        `export HOME=${JSON.stringify(missHome)}`,
+        'export USER="herdr-test-missing"',
+        'export PATH="/usr/bin:/bin"',
+        'eval "exec $1"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+
+    const hubState = path.join(hubRoot, "state");
+    const hubApp = path.join(hubRoot, "app");
+    const hubSock = path.join(hubRoot, "core.sock");
+    fs.mkdirSync(hubState, { recursive: true });
+    fs.mkdirSync(hubApp, { recursive: true });
+
+    mockHub = await startMockCore(hubSock, {
+      coreId: "core-multi-hub",
+      machines: [
+        { id: "core-remote-a", name: "remote-a", target: `/bin/sh ${remA.viaScript}`, via: true, state: "connected" },
+        { id: "core-remote-b", name: "remote-b", target: `/bin/sh ${remB.viaScript}`, via: true, state: "connected" },
+        { id: "core-remote-missing", name: "remote-missing", target: `/bin/sh ${missViaScript}`, via: true, state: "connected" },
+      ],
+    });
+
+    hubEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      HERDR_KEEPD_STATE_DIR: hubState,
+      HERDR_CORE_SOCK: hubSock,
+      HERDR_APP_HOME: hubApp,
+    };
+    await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: hubEnv });
+    const hubWsPath = path.join(hubState, "ws.json");
+    await waitForFile(hubWsPath);
+
+    hubClient1 = new KeepClient({
+      autoReconnect: false,
+      readWsConfig: async () => JSON.parse(await fsp.readFile(hubWsPath, "utf8")),
+    });
+    await hubClient1.connect();
+
+    // Wait for both connected remotes + not_installed detection on remote-missing
+    let peers = [];
+    const peerDeadline = Date.now() + 8000;
+    while (Date.now() < peerDeadline) {
+      const snap = await hubClient1.getSnapshot(null);
+      peers = snap.peers || [];
+      const pA = peers.find((p) => p.name === "remote-a");
+      const pB = peers.find((p) => p.name === "remote-b");
+      const pM = peers.find((p) => p.name === "remote-missing");
+      if (pA?.state === "connected" && pB?.state === "connected" && pM?.state === "not_installed") {
+        break;
+      }
+      await sleep(80);
+    }
+
+    const peerA = peers.find((p) => p.name === "remote-a");
+    const peerB = peers.find((p) => p.name === "remote-b");
+    const peerM = peers.find((p) => p.name === "remote-missing");
+    assert.equal(peerA?.state, "connected", "remote-a reaches connected state");
+    assert.equal(peerB?.state, "connected", "remote-b reaches connected state");
+    assert.equal(peerM?.state, "not_installed", "remote-missing reaches not_installed state");
+    assert.equal(peerM?.error_code, "not_installed", "remote-missing sets error_code=not_installed");
+    assert.equal(peerM?.protocol_mismatch, false, "remote-missing does not set protocol_mismatch=true");
+
+    // Listen for live state.patch events across local + multiple remotes
+    const multiPatches = [];
+    hubClient1.onEvent((ev) => {
+      if (ev?.event === "state.patch") multiPatches.push(ev);
+    });
+
+    // Issue concurrent RPCs to local, remote-a, and remote-b (verifies collision-free fwd IDs + routing)
+    await Promise.all([
+      hubClient1.upsertProject({ folder: projLocal, name: "Local Proj", custom_name: true }, null),
+      hubClient1.upsertProject({ folder: projA, name: "Remote A Proj", custom_name: true }, { machine: "remote-a" }),
+      hubClient1.pinThread("tb-ra-1", true, { machine: "remote-a" }),
+      hubClient1.upsertProject({ folder: projB, name: "Remote B Proj", custom_name: true }, { machine: "remote-b" }),
+    ]);
+
+    const patchDeadline = Date.now() + 3000;
+    while (Date.now() < patchDeadline) {
+      const hasLocal = multiPatches.some((e) => (e.data?.machine ?? null) === null && e.data?.kind === "upsert_project");
+      const hasRemAProj = multiPatches.some((e) => e.data?.machine === "remote-a" && e.data?.kind === "upsert_project");
+      const hasRemAThread = multiPatches.some((e) => e.data?.machine === "remote-a" && e.data?.kind === "upsert_thread" && e.data?.entity_id === "tb-ra-1");
+      const hasRemBProj = multiPatches.some((e) => e.data?.machine === "remote-b" && e.data?.kind === "upsert_project");
+      if (hasLocal && hasRemAProj && hasRemAThread && hasRemBProj) break;
+      await sleep(25);
+    }
+
+    assert.ok(
+      multiPatches.some((e) => (e.data?.machine ?? null) === null && e.data?.payload?.name === "Local Proj"),
+      "Hub receives state.patch for local machine"
+    );
+    assert.ok(
+      multiPatches.some((e) => e.data?.machine === "remote-a" && e.data?.payload?.name === "Remote A Proj"),
+      "Hub receives state.patch stamped with machine='remote-a'"
+    );
+    assert.ok(
+      multiPatches.some((e) => e.data?.machine === "remote-b" && e.data?.payload?.name === "Remote B Proj"),
+      "Hub receives state.patch stamped with machine='remote-b'"
+    );
+
+    // A fresh client joining later must get ALL 3 machines with updated remote snapshots intact
+    hubClient2 = new KeepClient({
+      autoReconnect: false,
+      readWsConfig: async () => JSON.parse(await fsp.readFile(hubWsPath, "utf8")),
+    });
+    await hubClient2.connect();
+    const freshSnap = await hubClient2.getSnapshot(null);
+
+    const locSnap = freshSnap.machines["core-multi-hub"];
+    const remASnap = freshSnap.machines["core-remote-a"];
+    const remBSnap = freshSnap.machines["core-remote-b"];
+    assert.ok(locSnap && remASnap && remBSnap, "Fresh getSnapshot returns local + remote-a + remote-b simultaneously");
+    assert.ok(Object.values(locSnap.projects).some((p) => p.name === "Local Proj"), "Local snapshot contains Local Proj");
+    assert.ok(Object.values(remASnap.projects).some((p) => p.name === "Remote A Proj"), "remote-a cached snapshot reflects Remote A Proj patch");
+    assert.ok(remASnap.threads["tb-ra-1"]?.pinnedAt != null, "remote-a cached snapshot reflects tb-ra-1 pin patch");
+    assert.ok(Object.values(remBSnap.projects).some((p) => p.name === "Remote B Proj"), "remote-b cached snapshot reflects Remote B Proj patch");
+
+    console.log("PASS E2E-11: multi-remote hub (1 local + 2 remotes + 1 not_installed) concurrent sync & fresh snapshot verified");
+  } finally {
+    try { await hubClient1?.disconnect(); } catch {}
+    try { await hubClient2?.disconnect(); } catch {}
+    if (hubEnv) try { await execFileAsync(DAEMON_BIN, ["stop"], { env: hubEnv }); } catch {}
+    if (remA?.rEnv) try { await execFileAsync(DAEMON_BIN, ["stop"], { env: remA.rEnv }); } catch {}
+    if (remB?.rEnv) try { await execFileAsync(DAEMON_BIN, ["stop"], { env: remB.rEnv }); } catch {}
+    try { await mockHub?.close(); } catch {}
+    try { await remA?.rMock?.close(); } catch {}
+    try { await remB?.rMock?.close(); } catch {}
+  }
+
+  console.log("\nALL 11 E2E HERDR-KEEPD DAEMON TESTS PASSED!");
 } finally {
   try { await execFileAsync(DAEMON_BIN, ["stop"], { env }); } catch {}
   try { await mockCore?.close(); } catch {}

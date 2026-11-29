@@ -1922,9 +1922,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
 
-  // keep-banner: schema incompatibility & daemon_offline banners surface banner-daemon-reconnect
+  // keep-banner: schema incompatibility, daemon_offline & peer not_installed banners + keep-settings/keep-sidebar alerts
   {
     const prevDaemonStatus = host.shared.get("keep.daemonStatus");
+    const prevDaemonPeers = host.shared.get("keep.daemonPeers");
+    const prevMachines = host.machines;
     const { view: dBnView, cx: dBnCx } = mountView("keep-banner");
     host.shared.set("keep.daemonStatus", {
       status: "incompatible",
@@ -1944,8 +1946,68 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     const offlineTree = dBnView.render(dBnCx);
     assert.ok(collectIds(offlineTree).includes("banner-daemon-reconnect"), "keep-banner renders reconnect button when daemon is offline");
 
+    host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
+    host.shared.set("keep.daemonPeers", [
+      { core_id: "c-miss1", name: "vps1", target: "vps1", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
+    ]);
+    const notInstSingleTree = dBnView.render(dBnCx);
+    const notInstSingleIds = collectIds(notInstSingleTree);
+    const notInstSingleText = collectText(notInstSingleTree).join(" ");
+    assert.ok(notInstSingleIds.includes("banner-open-machines"), "keep-banner renders Machines button on not_installed peer");
+    assert.ok(notInstSingleIds.includes("banner-refresh-peers"), "keep-banner renders Refresh button on not_installed peer");
+    assert.ok(notInstSingleText.includes("vps1") && notInstSingleText.includes("herdr-keepd"), "keep-banner names not_installed peer");
+    const prevOvLen = host.overlays.length;
+    clickElement(notInstSingleTree, "banner-open-machines");
+    assert.equal(host.overlays.length, prevOvLen + 1);
+    assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-settings");
+    assert.equal(host.overlays.at(-1)?.spec?.props?.tab, "machines");
+
+    host.shared.set("keep.daemonPeers", [
+      { core_id: "c-miss1", name: "vps1", target: "vps1", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
+      { core_id: "c-miss2", name: "vps2", target: "vps2", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
+    ]);
+    const notInstMultiText = collectText(dBnView.render(dBnCx)).join(" ");
+    assert.ok(notInstMultiText.includes("vps1") && notInstMultiText.includes("vps2"), "keep-banner lists multiple not_installed peers");
+
+    // keep-settings (tab: machines): not_installed pill + hint + copy-install-prompt button
+    host.machines = [{ name: null, status: "connected" }, { name: "vps1", state: "connected", target: "ssh://vps1" }];
+    const { view: setMissView, cx: setMissCx } = mountView("keep-settings", { tab: "machines" });
+    const setMissTree = setMissView.render(setMissCx);
+    const setMissText = collectText(setMissTree).join(" ");
+    assert.ok(setMissText.includes("keepd not installed"), "keep-settings renders keepd not installed status pill");
+    assert.ok(setMissText.includes("Install herdr-keepd (--daemon-only) on vps1"), "keep-settings renders not_installed hint");
+    assert.ok(collectIds(setMissTree).includes("set-m-copy-keepd-vps1"), "keep-settings renders copy install prompt button");
+    clickElement(setMissTree, "set-m-copy-keepd-vps1");
+    assert.ok(host.clipboard.at(-1)?.includes("--daemon-only") && host.clipboard.at(-1)?.includes("RECIPE.md"), "Copy install prompt puts RECIPE.md --daemon-only prompt onto clipboard");
+    const setMissCopiedText = collectText(setMissView.render(setMissCx)).join(" ");
+    assert.ok(setMissCopiedText.includes("Copied"), "Copy install prompt button transitions to Copied state");
+
+    // keep-sidebar footer: sb-footer-machines shows blocked notif dot when a remote peer is not_installed
+    const { view: sbMissView, cx: sbMissCx } = mountView("keep-sidebar");
+    const findById = (node, id) => {
+      let found = null;
+      walkTree(node, (n) => {
+        if (!found && (n._meta?.id === id || n._meta?.props?.id === id)) found = n;
+      });
+      return found;
+    };
+    const badgeWithMiss = findById(sbMissView.render(sbMissCx), "sb-footer-machines");
+    assert.ok(
+      badgeWithMiss?._meta?.children?.some((ch) => "rounded_full" in (ch?._meta?.props || {})),
+      "keep-sidebar sb-footer-machines shows attention dot when remote peer is not_installed"
+    );
+
     if (prevDaemonStatus === undefined) host.shared.delete("keep.daemonStatus");
     else host.shared.set("keep.daemonStatus", prevDaemonStatus);
+    if (prevDaemonPeers === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", prevDaemonPeers);
+    host.machines = prevMachines;
+
+    const badgeClean = findById(sbMissView.render(sbMissCx), "sb-footer-machines");
+    assert.ok(
+      !badgeClean?._meta?.children?.some((ch) => "rounded_full" in (ch?._meta?.props || {})),
+      "keep-sidebar sb-footer-machines clears attention dot once peers/machines are healthy"
+    );
   }
   assert.equal(setView.worktreeDirInput.value(), pickedRemotePath);
   setView.worktreeDirInput.set_value("/srv/devbox-wt");
@@ -2104,6 +2166,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
   assert.ok(textStr(bnM).includes("데몬"), "keep-banner renders Korean daemon offline alert");
   host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
+  host.shared.set("keep.daemonPeers", [
+    { core_id: "c-ko-miss", name: "vps1", target: "vps1", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
+  ]);
+  assert.ok(textStr(bnM).includes("원격 머신 vps1에 herdr-keepd가 설치되어 있지 않습니다"), "keep-banner renders Korean not_installed peer alert");
+  host.shared.delete("keep.daemonPeers");
   assert.ok(textStr(bnM).includes("정리됨"), "keep-banner renders Korean settled thread banner when connected");
   host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
 

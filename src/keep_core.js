@@ -1905,7 +1905,9 @@ function applySingleMachineSnapshot(coreId, mSnap) {
       if ((v?.machine ?? null) === mAlias) delete d.prCache[k];
     }
     if (isLocal) {
-      d.threads = {};
+      for (const k of Object.keys(d.threads)) {
+        if (!k.includes("/")) delete d.threads[k];
+      }
     } else if (mAlias) {
       for (const k of Object.keys(d.threads)) {
         if (k.startsWith(`${mAlias}/`)) delete d.threads[k];
@@ -4699,13 +4701,21 @@ export function reconcileLiveStateSync() {
     if (wm?.unloaded && wakeMs.autoResumeOnUnsettle) resumeThread(wakeId);
   }
 
-  // Sync banner only when state differs
+  // Sync banner only when state differs (thread banners or daemon/peer alerts)
+  const dStatus = getDaemonStatus();
+  const dPeers = getDaemonPeers();
+  const daemonBannerNeeded =
+    dStatus.status === "incompatible" ||
+    (dStatus.status === "disconnected" &&
+      (dStatus.errorCode === "daemon_offline" || dStatus.errorCode === "connect_failed")) ||
+    dPeers.some((p) => p?.protocol_mismatch || p?.state === "not_installed" || p?.error_code === "not_installed");
   const curMeta = activeFocused?.tab ? nextState.threads[activeFocused.tab] : null;
   const bannerNeeded = Boolean(
-    curMeta &&
-      (curMeta.settled ||
-        (curMeta.snoozedUntil && curMeta.snoozedUntil > now && !curMeta.wokeFromSnooze) ||
-        curMeta.wokeFromSnooze)
+    daemonBannerNeeded ||
+      (curMeta &&
+        (curMeta.settled ||
+          (curMeta.snoozedUntil && curMeta.snoozedUntil > now && !curMeta.wokeFromSnooze) ||
+          curMeta.wokeFromSnooze))
   );
   const lTree = layout();
   const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
