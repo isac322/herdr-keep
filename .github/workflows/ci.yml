@@ -174,17 +174,26 @@ jobs:
                   "peer_version": "0.1.2",
                   "schema_range": {"min": 1, "max": 1},
               }) + "\n"
-              conn = subprocess.run(
+              proc = subprocess.Popen(
                   [bin_path, "connect", "--no-autostart"],
-                  input=hello,
-                  capture_output=True,
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
                   text=True,
                   env=env,
-                  timeout=10,
               )
-              assert conn.returncode == 0, conn.stderr
-              welcome = json.loads(conn.stdout.splitlines()[0])
-              assert welcome.get("type") == "peer_welcome" and welcome.get("ok") is True, welcome
+              try:
+                  assert proc.stdin is not None and proc.stdout is not None
+                  proc.stdin.write(hello)
+                  proc.stdin.flush()
+                  line = proc.stdout.readline()
+                  assert line, f"empty connect stdout; stderr={proc.stderr.read() if proc.stderr else ''}"
+                  welcome = json.loads(line)
+                  assert welcome.get("type") == "peer_welcome" and welcome.get("ok") is True, welcome
+              finally:
+                  if proc.stdin:
+                      proc.stdin.close()
+                  proc.wait(timeout=10)
 
               subprocess.check_call([bin_path, "stop"], env=env)
               st_after = json.loads(subprocess.check_output([bin_path, "status", "--json"], env=env, text=True))
