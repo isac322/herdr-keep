@@ -9,8 +9,8 @@ use crate::protocol::{
 };
 use crate::store::{now_ms, CachedSyncOutcome, Store};
 use crate::workers::fs_api::{
-    clone_repo, detect_project_favicon, discover_repos, git_diff_for_dir_async, list_dirs,
-    list_files, prepare_thread_workspace, probe_agents, read_file_text, stat_path,
+    clone_repo, detect_project_favicon, discover_repos_with_warnings, git_diff_for_dir_async,
+    list_dirs, list_files, prepare_thread_workspace, probe_agents, read_file_text, stat_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
@@ -24,11 +24,11 @@ use crate::workers::sessions::{clean_display_path, expand_tilde};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify, RwLock};
 use tokio::time::Duration;
@@ -354,12 +354,13 @@ impl Hub {
             peer.core_id = %remote_cid
         );
         async move {
-            if let Some(st) = self.peer_statuses.read().await.get(remote_cid).cloned() {
+            let peer_st = self.peer_statuses.read().await.get(remote_cid).cloned();
+            if let Some(ref st) = peer_st {
                 if st.state == "not_installed" || st.error_code.as_deref() == Some("not_installed")
                 {
                     return Err(RpcErr::new(
                         "peer_not_installed",
-                        st.message.unwrap_or_else(|| {
+                        st.message.clone().unwrap_or_else(|| {
                             format!("herdr-keepd is not installed on remote peer '{}'", st.name)
                         }),
                     ));
@@ -367,7 +368,7 @@ impl Hub {
                 if st.state == "incompatible" || st.protocol_mismatch {
                     return Err(RpcErr::new(
                         "peer_version_incompatible",
-                        st.message.unwrap_or_else(|| {
+                        st.message.clone().unwrap_or_else(|| {
                             format!(
                                 "Remote peer '{}' has incompatible protocol version",
                                 st.name
@@ -378,14 +379,15 @@ impl Hub {
                 if matches!(st.state.as_str(), "unreachable" | "needs_login") {
                     return Err(RpcErr::new(
                         "target_offline",
-                        st.message.unwrap_or_else(|| {
+                        st.message.clone().unwrap_or_else(|| {
                             format!("Remote peer '{}' is {}", st.name, st.state)
                         }),
                     ));
                 }
             }
+            let is_connected = peer_st.as_ref().is_some_and(|st| st.state == "connected");
 
-            let (req_tx, alias, negotiated_ver) = {
+            let (req_tx, alias, negotiated_ver, retry_notify) = {
                 let conns = self.peer_conns.lock().await;
                 let Some(p) = conns.get(remote_cid) else {
                     return Err(RpcErr::new(
@@ -397,8 +399,12 @@ impl Hub {
                     p.req_tx.clone(),
                     p.local_alias.clone(),
                     p.negotiated_schema.load(Ordering::Relaxed),
+                    Arc::clone(&p.retry_notify),
                 )
             };
+            if !is_connected {
+                retry_notify.notify_one();
+            }
 
             let codec = codec_for(negotiated_ver)
                 .or_else(|| codec_for(1))
@@ -436,7 +442,12 @@ impl Hub {
             req_tx
                 .send((req_id, method, params, tx))
                 .map_err(|_| RpcErr::new("target_offline", "Peer request channel closed"))?;
-            let mut res = tokio::time::timeout(Duration::from_secs(120), rx)
+            let wait_timeout = if is_connected {
+                Duration::from_secs(120)
+            } else {
+                Duration::from_secs(15)
+            };
+            let mut res = tokio::time::timeout(wait_timeout, rx)
                 .await
                 .map_err(|_| RpcErr::new("target_offline", "Remote peer request timed out"))?
                 .map_err(|_| RpcErr::new("target_offline", "Remote peer dropped response"))??;
@@ -942,7 +953,28 @@ impl Hub {
             DomainRequest::ThreadAckDormantPane { tab_id, .. } => {
                 let now = now_ms();
                 let mut m = self.get_or_init_thread(&tab_id, now);
+                let cs = self.core_client.snapshot().await;
+                let mut terms_to_rm: BTreeSet<String> = m
+                    .pending_close_panes
+                    .iter()
+                    .filter_map(|p| p.terminal.clone())
+                    .collect();
+                for p in cs.panes.iter().filter(|p| p.tab == tab_id) {
+                    if let Some(ref tid) = p.terminal {
+                        if cs
+                            .terminals
+                            .get(tid)
+                            .is_some_and(|t| t.term_state == "finished")
+                        {
+                            terms_to_rm.insert(tid.clone());
+                        }
+                    }
+                }
+                for tid in terms_to_rm {
+                    let _ = self.core_client.rm_terminal(&tid).await;
+                }
                 m.dormant_pane_synced = true;
+                m.pending_close_panes.clear();
                 m.updated_at = now;
                 let ev = self.save_and_emit_thread(&core_id, &m)?;
                 Ok(json!({ "seq": ev.seq, "thread": m }))
@@ -954,6 +986,22 @@ impl Hub {
             } => {
                 let now = now_ms();
                 let mut m = self.get_or_init_thread(&tab_id, now);
+                if !m.pending_close_panes.is_empty() {
+                    let cs = self.core_client.snapshot().await;
+                    let pending = std::mem::take(&mut m.pending_close_panes);
+                    for pcp in pending {
+                        if let Some(ref tid) = pcp.terminal {
+                            let should_rm = cs
+                                .terminals
+                                .get(tid)
+                                .map(|t| t.term_state == "finished")
+                                .unwrap_or(true);
+                            if should_rm {
+                                let _ = self.core_client.rm_terminal(tid).await;
+                            }
+                        }
+                    }
+                }
                 let mut snap = m.snapshot.clone().unwrap_or_else(|| ThreadSnapshot {
                     tab_id: tab_id.clone(),
                     agent: "shell".into(),
@@ -995,6 +1043,13 @@ impl Hub {
                             .unwrap_or(false);
                         }
                     }
+                }
+                if !snap.session_file.is_empty() && !snap.session_file_exists {
+                    let sf_owned = snap.session_file.clone();
+                    snap.session_file_exists =
+                        tokio::task::spawn_blocking(move || expand_tilde(&sf_owned).is_file())
+                            .await
+                            .unwrap_or(false);
                 }
                 let argv = build_resume_command(&snap, &self.paths.app_home);
                 m.unloaded = false;
@@ -1321,10 +1376,12 @@ impl Hub {
                     }
                     root_specs.push("1:~".to_string());
                 }
-                let items = tokio::task::spawn_blocking(move || discover_repos(limit, &root_specs))
-                    .await
-                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                Ok(json!({ "repos": items }))
+                let (items, warnings) = tokio::task::spawn_blocking(move || {
+                    discover_repos_with_warnings(limit, &root_specs)
+                })
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(json!({ "repos": items, "warnings": warnings }))
             }
             DomainRequest::FsStat { path, .. } => {
                 let res = tokio::task::spawn_blocking(move || stat_path(&path))
@@ -1781,7 +1838,7 @@ fn build_remote_connect_script(session: Option<&str>) -> String {
         _ => "herdr-keepd connect".to_string(),
     };
     format!(
-        "PATH=\"$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:$HOME/.local/bin:$HOME/.config/herdr-app/bin:$PATH\"; \
+        "PATH=\"$HOME/.local/libexec/herdr-keepd:$HOME/.nix-profile/bin:/etc/profiles/per-user/${{USER:-$(id -un 2>/dev/null)}}/bin:/run/current-system/sw/bin:$HOME/.local/bin:$HOME/.config/herdr-app/bin:$PATH\"; \
          if ! command -v herdr-keepd >/dev/null 2>&1; then \
            printf '%s\\n' '{{\"type\":\"peer_welcome\",\"ok\":false,\"error\":{{\"code\":\"not_installed\",\"message\":\"herdr-keepd is not installed on remote host\"}}}}'; \
            exit 127; \
@@ -1789,6 +1846,26 @@ fn build_remote_connect_script(session: Option<&str>) -> String {
          exec {}",
         connect_args
     )
+}
+
+fn drain_queued_peer_requests(
+    req_rx: &mut mpsc::UnboundedReceiver<PeerRpcRequest>,
+    code: &str,
+    msg: &str,
+) {
+    while let Ok((_, _, _, tx)) = req_rx.try_recv() {
+        let _ = tx.send(Err(RpcErr::new(code, msg)));
+    }
+}
+
+async fn collect_stderr_snippet(mut handle: tokio::task::JoinHandle<String>) -> String {
+    match tokio::time::timeout(Duration::from_millis(500), &mut handle).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            handle.abort();
+            String::new()
+        }
+    }
 }
 
 async fn wait_retry_or_stop(
@@ -1881,6 +1958,8 @@ async fn run_ssh_peer_loop(
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                let err_msg = e.to_string();
+                drain_queued_peer_requests(&mut req_rx, "target_offline", &err_msg);
                 update_peer_status(
                     &hub,
                     PeerStatusInfo {
@@ -1893,7 +1972,7 @@ async fn run_ssh_peer_loop(
                         protocol_version: None,
                         protocol_mismatch: false,
                         error_code: Some("spawn_failed".into()),
-                        message: Some(e.to_string()),
+                        message: Some(err_msg),
                         head_seq: last_seq,
                     },
                 )
@@ -1912,14 +1991,35 @@ async fn run_ssh_peer_loop(
             }
         };
 
+        let stderr_pipe = child.stderr.take();
+        let stderr_task = tokio::spawn(async move {
+            let mut out = String::new();
+            if let Some(mut s) = stderr_pipe {
+                let mut raw = vec![0u8; 2048];
+                let mut total = 0usize;
+                while total < raw.len() {
+                    match s.read(&mut raw[total..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => total += n,
+                    }
+                }
+                out = String::from_utf8_lossy(&raw[..total]).trim().to_string();
+            }
+            out
+        });
+
         let Some(mut stdin) = child.stdin.take() else {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            stderr_task.abort();
+            drain_queued_peer_requests(&mut req_rx, "target_offline", "Peer stdin unavailable");
             break;
         };
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            stderr_task.abort();
+            drain_queued_peer_requests(&mut req_rx, "target_offline", "Peer stdout unavailable");
             break;
         };
         let mut reader = BufReader::new(stdout);
@@ -1938,24 +2038,30 @@ async fn run_ssh_peer_loop(
         if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            if wait_retry_or_stop(
-                Duration::from_millis(backoff_ms),
-                &retry_notify,
-                &mut stop_rx,
+            let stderr_msg = collect_stderr_snippet(stderr_task).await;
+            let err_msg = if stderr_msg.is_empty() {
+                format!("Failed to write peer handshake to '{}'", local_alias)
+            } else {
+                stderr_msg
+            };
+            drain_queued_peer_requests(&mut req_rx, "target_offline", &err_msg);
+            update_peer_status(
+                &hub,
+                PeerStatusInfo {
+                    core_id: core_id.clone(),
+                    name: local_alias.clone(),
+                    target: target.clone(),
+                    via,
+                    state: "unreachable".into(),
+                    daemon_version: None,
+                    protocol_version: None,
+                    protocol_mismatch: false,
+                    error_code: Some("ssh_failed".into()),
+                    message: Some(err_msg),
+                    head_seq: last_seq,
+                },
             )
-            .await
-            {
-                break;
-            }
-            continue;
-        }
-
-        let mut welcome_buf = String::new();
-        let read_ok =
-            tokio::time::timeout(Duration::from_secs(12), reader.read_line(&mut welcome_buf)).await;
-        let Ok(Ok(n)) = read_ok else {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            .await;
             if wait_retry_or_stop(
                 Duration::from_millis(backoff_ms),
                 &retry_notify,
@@ -1967,6 +2073,60 @@ async fn run_ssh_peer_loop(
             }
             backoff_ms = (backoff_ms * 2).min(30_000);
             continue;
+        }
+
+        let mut welcome_buf = String::new();
+        let read_ok =
+            tokio::time::timeout(Duration::from_secs(12), reader.read_line(&mut welcome_buf)).await;
+        let n = match read_ok {
+            Ok(Ok(n)) => n,
+            timed_or_err => {
+                let is_timeout = timed_or_err.is_err();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let stderr_msg = collect_stderr_snippet(stderr_task).await;
+                let err_code = if is_timeout {
+                    "handshake_timeout"
+                } else {
+                    "ssh_failed"
+                };
+                let err_msg = if !stderr_msg.is_empty() {
+                    stderr_msg
+                } else if is_timeout {
+                    format!("Timed out connecting to remote peer '{}'", local_alias)
+                } else {
+                    format!("SSH handshake failed for remote peer '{}'", local_alias)
+                };
+                drain_queued_peer_requests(&mut req_rx, "target_offline", &err_msg);
+                update_peer_status(
+                    &hub,
+                    PeerStatusInfo {
+                        core_id: core_id.clone(),
+                        name: local_alias.clone(),
+                        target: target.clone(),
+                        via,
+                        state: "unreachable".into(),
+                        daemon_version: None,
+                        protocol_version: None,
+                        protocol_mismatch: false,
+                        error_code: Some(err_code.into()),
+                        message: Some(err_msg),
+                        head_seq: last_seq,
+                    },
+                )
+                .await;
+                if wait_retry_or_stop(
+                    Duration::from_millis(backoff_ms),
+                    &retry_notify,
+                    &mut stop_rx,
+                )
+                .await
+                {
+                    break;
+                }
+                backoff_ms = (backoff_ms * 2).min(30_000);
+                continue;
+            }
         };
         if n == 0 {
             let exit_code = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
@@ -1977,7 +2137,10 @@ async fn run_ssh_peer_loop(
                     None
                 }
             };
+            let stderr_msg = collect_stderr_snippet(stderr_task).await;
             if exit_code == Some(127) {
+                let err_msg = "herdr-keepd is not installed on remote host".to_string();
+                drain_queued_peer_requests(&mut req_rx, "peer_not_installed", &err_msg);
                 update_peer_status(
                     &hub,
                     PeerStatusInfo {
@@ -1990,7 +2153,7 @@ async fn run_ssh_peer_loop(
                         protocol_version: None,
                         protocol_mismatch: false,
                         error_code: Some("not_installed".into()),
-                        message: Some("herdr-keepd is not installed on remote host".into()),
+                        message: Some(err_msg),
                         head_seq: last_seq,
                     },
                 )
@@ -2000,6 +2163,32 @@ async fn run_ssh_peer_loop(
                 }
                 continue;
             }
+            let err_msg = if !stderr_msg.is_empty() {
+                stderr_msg
+            } else {
+                format!(
+                    "SSH peer '{}' closed connection cleanly without welcome",
+                    local_alias
+                )
+            };
+            drain_queued_peer_requests(&mut req_rx, "target_offline", &err_msg);
+            update_peer_status(
+                &hub,
+                PeerStatusInfo {
+                    core_id: core_id.clone(),
+                    name: local_alias.clone(),
+                    target: target.clone(),
+                    via,
+                    state: "unreachable".into(),
+                    daemon_version: None,
+                    protocol_version: None,
+                    protocol_mismatch: false,
+                    error_code: Some("ssh_failed".into()),
+                    message: Some(err_msg),
+                    head_seq: last_seq,
+                },
+            )
+            .await;
             if wait_retry_or_stop(
                 Duration::from_millis(backoff_ms),
                 &retry_notify,
@@ -2026,6 +2215,15 @@ async fn run_ssh_peer_loop(
                 .unwrap_or("Incompatible remote herdr-keepd")
                 .to_string();
             let is_not_installed = code == "not_installed";
+            drain_queued_peer_requests(
+                &mut req_rx,
+                if is_not_installed {
+                    "peer_not_installed"
+                } else {
+                    "peer_version_incompatible"
+                },
+                &msg,
+            );
             update_peer_status(
                 &hub,
                 PeerStatusInfo {
@@ -2052,6 +2250,7 @@ async fn run_ssh_peer_loop(
             .await;
             let _ = child.kill().await;
             let _ = child.wait().await;
+            stderr_task.abort();
             let wait_dur = if is_not_installed {
                 Duration::from_secs(30)
             } else {
@@ -2067,6 +2266,11 @@ async fn run_ssh_peer_loop(
             .get("schema_range")
             .and_then(|v| serde_json::from_value::<SchemaRange>(v.clone()).ok())
         else {
+            drain_queued_peer_requests(
+                &mut req_rx,
+                "peer_version_incompatible",
+                "Peer omitted valid schema_range",
+            );
             update_peer_status(
                 &hub,
                 PeerStatusInfo {
@@ -2089,6 +2293,7 @@ async fn run_ssh_peer_loop(
             .await;
             let _ = child.kill().await;
             let _ = child.wait().await;
+            stderr_task.abort();
             if wait_retry_or_stop(Duration::from_secs(60), &retry_notify, &mut stop_rx).await {
                 break;
             }
@@ -2097,6 +2302,11 @@ async fn run_ssh_peer_loop(
         let negotiated = match negotiate_peer(local_range, remote_range) {
             Ok(v) if codec_for(v).is_some() => v,
             Ok(_) | Err(_) => {
+                drain_queued_peer_requests(
+                    &mut req_rx,
+                    "peer_version_incompatible",
+                    "Peer schema ranges do not overlap",
+                );
                 update_peer_status(
                     &hub,
                     PeerStatusInfo {
@@ -2119,6 +2329,7 @@ async fn run_ssh_peer_loop(
                 .await;
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                stderr_task.abort();
                 if wait_retry_or_stop(Duration::from_secs(60), &retry_notify, &mut stop_rx).await {
                     break;
                 }
@@ -2145,13 +2356,15 @@ async fn run_ssh_peer_loop(
         let _ = stdin.flush().await;
 
         let mut pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>> = HashMap::new();
+        let mut rbuf = String::new();
         loop {
-            let mut rbuf = String::new();
             tokio::select! {
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
+                        drain_queued_peer_requests(&mut req_rx, "target_offline", "Hub shutting down");
                         let _ = child.kill().await;
                         let _ = child.wait().await;
+                        stderr_task.abort();
                         return;
                     }
                 }
@@ -2169,7 +2382,8 @@ async fn run_ssh_peer_loop(
                     if rn == 0 {
                         break;
                     }
-                    let Ok(v) = serde_json::from_str::<Value>(rbuf.trim()) else { continue };
+                    let raw = std::mem::take(&mut rbuf);
+                    let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else { continue };
                     let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
                     if typ == "res" {
                         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
@@ -2248,8 +2462,20 @@ async fn run_ssh_peer_loop(
             }
         }
 
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(RpcErr::new(
+                "target_offline",
+                format!("Remote peer '{}' disconnected", local_alias),
+            )));
+        }
+        drain_queued_peer_requests(
+            &mut req_rx,
+            "target_offline",
+            &format!("Remote peer '{}' disconnected", local_alias),
+        );
         let _ = child.kill().await;
         let _ = child.wait().await;
+        let stderr_msg = collect_stderr_snippet(stderr_task).await;
         update_peer_status(
             &hub,
             PeerStatusInfo {
@@ -2262,7 +2488,11 @@ async fn run_ssh_peer_loop(
                 protocol_version: None,
                 protocol_mismatch: false,
                 error_code: None,
-                message: None,
+                message: if stderr_msg.is_empty() {
+                    None
+                } else {
+                    Some(stderr_msg)
+                },
                 head_seq: last_seq,
             },
         )
@@ -2318,13 +2548,15 @@ mod tests {
             Some("not_installed")
         );
 
-        // When herdr-keepd exists under ~/.local/bin, it is invoked with connect --session <name>
         let bin_dir = tmp.path().join(".local").join("bin");
         fs::create_dir_all(&bin_dir).expect("mkdir bin");
         let fake_bin = bin_dir.join("herdr-keepd");
         fs::write(&fake_bin, "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n").expect("write fake bin");
         fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
         let script_sess = build_remote_connect_script(Some("work"));
+        assert!(script_sess.contains("$HOME/.local/libexec/herdr-keepd"));
+        assert!(script_sess.contains("${USER:-$(id -un 2>/dev/null)}"));
+        assert!(script_sess.contains("/run/current-system/sw/bin"));
         let ok_out = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(&script_sess)
@@ -2338,6 +2570,36 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&ok_out.stdout).trim(),
             "ARGS:connect --session work"
+        );
+
+        // Stable libexec path takes precedence cleanly when installed
+        let libexec_dir = tmp
+            .path()
+            .join(".local")
+            .join("libexec")
+            .join("herdr-keepd");
+        fs::create_dir_all(&libexec_dir).expect("mkdir libexec");
+        let fake_libexec_bin = libexec_dir.join("herdr-keepd");
+        fs::write(
+            &fake_libexec_bin,
+            "#!/bin/sh\nprintf 'LIBEXEC:%s\\n' \"$*\"\n",
+        )
+        .expect("write fake libexec bin");
+        fs::set_permissions(&fake_libexec_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod libexec");
+        let libexec_out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script_sess)
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("USER", "nobody_herdr_test")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("spawn sh with libexec bin");
+        assert!(libexec_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&libexec_out.stdout).trim(),
+            "LIBEXEC:connect --session work"
         );
     }
 

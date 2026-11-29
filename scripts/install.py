@@ -269,6 +269,7 @@ def try_download_prebuilt_daemon(
     daemon_dest: Path,
     target_platform: str,
     daemon_env: dict | None = None,
+    stop_existing: bool = True,
 ) -> tuple[bool, str]:
     base = base_url.rstrip("/")
     sums_url = f"{base}/SHA256SUMS.txt"
@@ -345,7 +346,7 @@ def try_download_prebuilt_daemon(
         if not ok:
             return False, f"downloaded binary failed smoke check ({reason})"
 
-        if daemon_dest.is_file():
+        if stop_existing and daemon_dest.is_file():
             subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
         copy_file_atomic(tmp_bin, daemon_dest)
         if target_platform != "windows":
@@ -456,7 +457,7 @@ def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
         return
     client_cfg = schema_cfg.get("client") or {}
     schema_v = int(client_cfg.get("schema_version", 1))
-    rel_v = str(client_cfg.get("release_version") or "0.1.5")
+    rel_v = str(client_cfg.get("release_version") or "0.1.6")
     content = (
         "// Auto-synced from protocol/schema_version.json by scripts/install.py.\n"
         "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.\n\n"
@@ -483,6 +484,7 @@ def main() -> int:
     parser.add_argument("--use-path-daemon", action="store_true", help="Use herdr-keepd resolved from PATH (e.g. Nix profile) instead of copying into <app-home>/bin")
     parser.add_argument("--daemon-only", action="store_true", help="Install/configure only herdr-keepd daemon and agent hooks (skip GUI mods, themes, layout, keys, programs)")
     parser.add_argument("--start-daemon", action="store_true", help="Restart herdr-keepd daemon in background after installing")
+    parser.add_argument("--no-restart-daemon", action="store_true", help="Do not auto-restart an already-running daemon after installing (use when managed by launchd/systemd)")
     parser.add_argument("--no-check", action="store_true", help="Do not run herdr-app check on installed mods")
     parser.add_argument("--reset-layout-state", action="store_true", help="Clear cached layouts/.state/<layout>.json before activating")
     parser.add_argument("--activate", action="store_true", help="Switch the running Herdr window to the keep layout")
@@ -504,7 +506,7 @@ def main() -> int:
         ledger = {}
 
     ledger["name"] = manifest.get("name", "herdr-keep")
-    ledger["version"] = manifest.get("version", "0.1.5")
+    ledger["version"] = manifest.get("version", "0.1.6")
     layout_name = manifest.get("layout", "keep")
     mods_dir = app_home / "mods"
 
@@ -579,15 +581,21 @@ def main() -> int:
     daemon_source = "script-fallback"
     daemon_env = {**os.environ, "HERDR_APP_HOME": str(app_home)}
     daemon_was_running = is_daemon_running(daemon_dest, daemon_env)
+    skip_restart = args.no_restart_daemon or os.environ.get("HERDR_KEEP_NO_RESTART_DAEMON") == "1"
 
     if args.use_path_daemon:
         if daemon_dest.is_file() or daemon_dest.is_symlink():
-            subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
+            if not skip_restart:
+                subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
             daemon_dest.unlink(missing_ok=True)
         resolved = shutil.which(daemon_name)
+        stable_libexec_bin = Path.home() / ".local" / "libexec" / "herdr-keepd" / daemon_name
         nix_profile_bin = Path.home() / ".nix-profile" / "bin" / daemon_name
         user_profile_bin = Path(f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin") / daemon_name
-        if nix_profile_bin.is_file():
+        if stable_libexec_bin.is_file():
+            run_daemon_bin = stable_libexec_bin
+            hook_daemon_cmd = str(stable_libexec_bin)
+        elif nix_profile_bin.is_file():
             run_daemon_bin = nix_profile_bin
             hook_daemon_cmd = str(nix_profile_bin)
         elif user_profile_bin.is_file():
@@ -608,7 +616,7 @@ def main() -> int:
         if not pb.is_file():
             print(f"ERROR: --prebuilt-bin not found: {pb}", file=sys.stderr)
             return 1
-        if daemon_dest.is_file():
+        if not skip_restart and daemon_dest.is_file():
             subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
         copy_file_atomic(pb, daemon_dest)
         if platform != "windows":
@@ -628,13 +636,19 @@ def main() -> int:
                 )
             else:
                 server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
-                server_rel = str((server_cfg or {}).get("release_version") or "0.1.5")
+                server_rel = str((server_cfg or {}).get("release_version") or "0.1.6")
                 tag = args.release_tag or f"v{server_rel}"
                 base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
                 failures = []
                 for asset_name in candidates:
                     ok, info = try_download_prebuilt_daemon(
-                        base_url, asset_name, daemon_name, daemon_dest, platform, daemon_env
+                        base_url,
+                        asset_name,
+                        daemon_name,
+                        daemon_dest,
+                        platform,
+                        daemon_env,
+                        stop_existing=not skip_restart,
                     )
                     if ok:
                         run_daemon_bin = daemon_dest
@@ -671,7 +685,7 @@ def main() -> int:
                 if build_proc.returncode == 0 and built_bin.is_file():
                     ok, reason = verify_daemon_binary(built_bin)
                     if ok:
-                        if daemon_dest.is_file():
+                        if not skip_restart and daemon_dest.is_file():
                             subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
                         copy_file_atomic(built_bin, daemon_dest)
                         if platform != "windows":
@@ -779,7 +793,7 @@ def main() -> int:
             print(f"herdr-app check passed for all {len(manifest.get('mods', []))} mods.")
 
     # 7. Start/restart herdr-keepd daemon when requested or when replacing a running daemon
-    if args.start_daemon or daemon_was_running:
+    if args.start_daemon or (daemon_was_running and not skip_restart):
         if run_daemon_bin is None or not run_daemon_bin.is_file():
             print("WARN: herdr-keepd binary not installed; cannot start daemon.", file=sys.stderr)
         else:

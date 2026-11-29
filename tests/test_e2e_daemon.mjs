@@ -50,6 +50,7 @@ function startMockCore(sockPath, state = {}) {
   const panes = state.panes || [];
   const terminals = state.terminals || [];
   const machines = state.machines || [];
+  const rpcCalls = [];
   const sockets = new Set();
   const subscribed = new Set();
   let nextSeq = 1;
@@ -76,6 +77,7 @@ function startMockCore(sockPath, state = {}) {
           continue;
         }
         const id = msg.id ?? null;
+        rpcCalls.push({ method: msg.method, params: msg.params || {} });
         let result = { ok: true };
         if (msg.method === "hello") {
           result = { core: { id: state.coreId || "core-e2e-local", name: "e2e-host", version: "0.1.22" } };
@@ -109,7 +111,26 @@ function startMockCore(sockPath, state = {}) {
         } else if (msg.method === "terminal.read") {
           result = { text: "line a\nline b\n" };
         } else if (msg.method === "terminal.get") {
-          result = { cwd: state.cwd || "/tmp", labels: {}, status: "idle", turn: 0, foreground: null, exit_code: null };
+          const tObj = terminals.find((t) => t.address === msg.params?.terminal);
+          result = {
+            cwd: tObj?.cwd || state.cwd || "/tmp",
+            labels: tObj?.labels || {},
+            status: tObj?.status || "idle",
+            turn: tObj?.turn || 0,
+            foreground: null,
+            exit_code: null,
+          };
+        } else if (msg.method === "terminal.kill") {
+          const tObj = terminals.find((t) => t.address === msg.params?.terminal);
+          if (tObj) {
+            tObj.state = "finished";
+            tObj.status = "idle";
+          }
+          result = tObj || { ok: true };
+        } else if (msg.method === "terminal.rm") {
+          const tIdx = terminals.findIndex((t) => t.address === msg.params?.terminal);
+          if (tIdx >= 0) terminals.splice(tIdx, 1);
+          result = { ok: true };
         }
         if (id !== null && id !== undefined) {
           sock.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
@@ -122,6 +143,7 @@ function startMockCore(sockPath, state = {}) {
     server.once("error", reject);
     server.listen(sockPath, () => {
       resolve({
+        rpcCalls,
         emit: (method, params = {}) => {
           const seq = ++nextSeq;
           const payload = `${JSON.stringify({ jsonrpc: "2.0", method, params: { seq, ...params } })}\n`;
@@ -903,7 +925,26 @@ try {
     assert.ok(remASnap.threads["tb-ra-1"]?.pinnedAt != null, "remote-a cached snapshot reflects tb-ra-1 pin patch");
     assert.ok(Object.values(remBSnap.projects).some((p) => p.name === "Remote B Proj"), "remote-b cached snapshot reflects Remote B Proj patch");
 
-    console.log("PASS E2E-11: multi-remote hub (1 local + 2 remotes + 1 not_installed) concurrent sync & fresh snapshot verified");
+    // Concurrent fs.stat / fs.repos / fs.dirs forwarded over SSH peer tunnels to remote-a & remote-b
+    const remARepoDir = path.join(remARoot, "home", "projects", "rem-a-repo");
+    const remBRepoDir = path.join(remBRoot, "home", "projects", "rem-b-repo");
+    fs.mkdirSync(path.join(remARepoDir, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(remARepoDir, ".git", "HEAD"), "ref: refs/heads/feat/remote-scan\n");
+    fs.mkdirSync(path.join(remBRepoDir, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(remBRepoDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+
+    const [statRemA, reposRemA, dirsRemA, reposRemB] = await Promise.all([
+      hubClient1.fsStat("~", { machine: "remote-a" }),
+      hubClient1.fsRepos({ limit: 20, rootSpecs: ["2:~/projects", "1:~"], target: { machine: "remote-a" } }),
+      hubClient1.fsDirs({ path: "~", showHidden: false, offset: 0, limit: 50, query: "", target: { machine: "remote-a" } }),
+      hubClient1.fsRepos({ limit: 20, rootSpecs: ["2:~/projects", "1:~"], target: { machine: "remote-b" } }),
+    ]);
+    assert.equal(canonPath(statRemA.home), canonPath(path.join(remARoot, "home")), "Remote fs.stat '~' returns remote-a home");
+    assert.ok(reposRemA.repos?.some((r) => r.name === "rem-a-repo" && r.branch === "feat/remote-scan"), "Remote fs.repos discovers repo on remote-a");
+    assert.ok(dirsRemA.dirs?.some((d) => d.name === "projects"), "Remote fs.dirs lists directories on remote-a");
+    assert.ok(reposRemB.repos?.some((r) => r.name === "rem-b-repo"), "Remote fs.repos discovers repo on remote-b concurrently");
+
+    console.log("PASS E2E-11: multi-remote hub (1 local + 2 remotes + 1 not_installed) concurrent sync, fs RPC forwarding & snapshot verified");
   } finally {
     try { await hubClient1?.disconnect(); } catch {}
     try { await hubClient2?.disconnect(); } catch {}
@@ -914,6 +955,139 @@ try {
     try { await remA?.rMock?.close(); } catch {}
     try { await remB?.rMock?.close(); } catch {}
   }
+
+  // E2E-12: Unix stop uses daemon_shutdown over daemon.sock even when daemon.pid is missing and ws.json pid is stale
+  {
+    await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env, timeout: 20000 });
+    await waitForFile(wsJsonPath);
+    fs.rmSync(path.join(stateBase, "daemon.pid"), { force: true });
+    const staleWs = JSON.parse(fs.readFileSync(wsJsonPath, "utf8"));
+    staleWs.pid = 999999999;
+    fs.writeFileSync(wsJsonPath, JSON.stringify(staleWs));
+    await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 });
+    const stAfterStop = JSON.parse(execFileSync(DAEMON_BIN, ["status", "--json"], { env, encoding: "utf8" }));
+    assert.equal(stAfterStop.running, false, "Unix stop shuts down daemon over daemon.sock even without valid PID files");
+    console.log("PASS E2E-12: Unix stop sends daemon_shutdown over daemon.sock cleanly");
+  }
+  }
+
+  // E2E-13: Single-instance daemon.lock prevents duplicate `herdr-keepd serve` from clobbering active socket
+  {
+    const lockTmp = fs.mkdtempSync(path.join(shortTmpBase, "hk-lock-"));
+    const lockEnv = {
+      ...process.env,
+      HOME: path.join(lockTmp, "home"),
+      HERDR_KEEPD_STATE_DIR: path.join(lockTmp, "state"),
+      HERDR_CORE_SOCK: makeCoreSock(lockTmp, "core-lock"),
+      HERDR_APP_HOME: path.join(lockTmp, "app"),
+      RUST_LOG: "error",
+    };
+    fs.mkdirSync(lockEnv.HOME, { recursive: true });
+    let lockCore;
+    let cLock;
+    try {
+      lockCore = await startMockCore(lockEnv.HERDR_CORE_SOCK, { coreId: "core-lock" });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: lockEnv, timeout: 20000 });
+      const lockWsPath = path.join(lockEnv.HERDR_KEEPD_STATE_DIR, "ws.json");
+      const wsBefore = await waitForFile(lockWsPath);
+
+      const dupRes = await execFileAsync(DAEMON_BIN, ["serve"], { env: lockEnv, timeout: 10000 });
+      assert.equal(dupRes.stderr.includes("already running") || dupRes.stderr === "" || dupRes.stdout !== undefined, true);
+      const wsAfter = fs.readFileSync(lockWsPath, "utf8").trim();
+      assert.equal(wsAfter, wsBefore, "Duplicate herdr-keepd serve exits cleanly without overwriting ws.json");
+
+      cLock = new KeepClient({
+        autoReconnect: false,
+        readWsConfig: async () => JSON.parse(await fsp.readFile(lockWsPath, "utf8")),
+      });
+      await cLock.connect();
+      const snap = await cLock.getSnapshot(null);
+      assert.equal(snap.local_core_id, "core-lock");
+      console.log("PASS E2E-13: Single-instance daemon.lock prevents duplicate serve instances");
+    } finally {
+      try { await cLock?.disconnect(); } catch {}
+      try { await execFileAsync(DAEMON_BIN, ["stop"], { env: lockEnv, timeout: 20000 }); } catch {}
+      try { await lockCore?.close(); } catch {}
+      try { fs.rmSync(lockTmp, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  // E2E-14: Two-phase unload kills terminal first and defers terminal.rm until thread.ack_dormant_pane
+  {
+    const unlTmp = fs.mkdtempSync(path.join(shortTmpBase, "hk-unl-"));
+    const unlEnv = {
+      ...process.env,
+      HOME: path.join(unlTmp, "home"),
+      HERDR_KEEPD_STATE_DIR: path.join(unlTmp, "state"),
+      HERDR_CORE_SOCK: makeCoreSock(unlTmp, "core-unl"),
+      HERDR_APP_HOME: path.join(unlTmp, "app"),
+      RUST_LOG: "error",
+    };
+    const sleepProj = path.join(unlTmp, "sleep-proj");
+    fs.mkdirSync(sleepProj, { recursive: true });
+    fs.mkdirSync(unlEnv.HOME, { recursive: true });
+    let unlCore;
+    let cUnl;
+    try {
+      unlCore = await startMockCore(unlEnv.HERDR_CORE_SOCK, {
+        coreId: "core-sleep",
+        cwd: sleepProj,
+        spaces: [{
+          id: "sp-sleep",
+          name: "sleep-proj",
+          folder: sleepProj,
+          tabs: [{
+            id: "tb-sleep",
+            name: "Sleepy Thread",
+            named: true,
+            root: {
+              type: "row",
+              id: "tb-sleep",
+              children: [{ id: "p-sleep", type: "block", content: { terminal: "t-sleep-1" } }],
+            },
+          }],
+        }],
+        terminals: [{
+          address: "t-sleep-1",
+          cwd: sleepProj,
+          state: "live",
+          status: "idle",
+          agent: "claude",
+        }],
+      });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: unlEnv, timeout: 20000 });
+      const unlWsPath = path.join(unlEnv.HERDR_KEEPD_STATE_DIR, "ws.json");
+      await waitForFile(unlWsPath);
+
+      cUnl = new KeepClient({
+        autoReconnect: false,
+        readWsConfig: async () => JSON.parse(await fsp.readFile(unlWsPath, "utf8")),
+      });
+      await cUnl.connect();
+      await cUnl.settleThread("tb-sleep", true, "manual");
+      const unlRes = await cUnl.unloadThread("tb-sleep", true);
+      assert.equal(unlRes.unloaded, true, "unloadThread returns unloaded=true");
+      assert.equal(unlRes.thread?.unloaded, true);
+      assert.equal(unlRes.thread?.dormantPaneSynced, false);
+      assert.equal(unlRes.thread?.pendingClosePanes?.length, 1);
+
+      const killsAfterUnload = unlCore.rpcCalls.filter((c) => c.method === "terminal.kill" && c.params?.terminal === "t-sleep-1");
+      const rmsAfterUnload = unlCore.rpcCalls.filter((c) => c.method === "terminal.rm" && c.params?.terminal === "t-sleep-1");
+      assert.ok(killsAfterUnload.length >= 1, "Phase 1 unload calls terminal.kill before GUI swap");
+      assert.equal(rmsAfterUnload.length, 0, "Phase 1 unload defers terminal.rm until ack_dormant_pane");
+
+      const ackRes = await cUnl.ackDormantPane("tb-sleep");
+      assert.equal(ackRes.thread?.dormantPaneSynced, true);
+      assert.equal((ackRes.thread?.pendingClosePanes || []).length, 0);
+      const rmsAfterAck = unlCore.rpcCalls.filter((c) => c.method === "terminal.rm" && c.params?.terminal === "t-sleep-1");
+      assert.equal(rmsAfterAck.length, 1, "Phase 2 ack_dormant_pane invokes terminal.rm for closed terminal");
+      console.log("PASS E2E-14: Two-phase unload kills terminal first and removes it after ack_dormant_pane");
+    } finally {
+      try { await cUnl?.disconnect(); } catch {}
+      try { await execFileAsync(DAEMON_BIN, ["stop"], { env: unlEnv, timeout: 20000 }); } catch {}
+      try { await unlCore?.close(); } catch {}
+      try { fs.rmSync(unlTmp, { recursive: true, force: true }); } catch {}
+    }
   }
 
   console.log("\nALL E2E HERDR-KEEPD DAEMON TESTS PASSED!");

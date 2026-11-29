@@ -1,6 +1,8 @@
 use crate::config::home_dir;
 use crate::core_client::{CoreClient, CorePane, CoreSpace, CoreTab, CoreTerminal};
-use crate::protocol::domain::{DomainEvent, ProjectRecord, ThreadRecord, ThreadSnapshot};
+use crate::protocol::domain::{
+    DomainEvent, PendingClosePane, ProjectRecord, ThreadRecord, ThreadSnapshot,
+};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, Store};
 use crate::workers::fs_api::detect_project_favicon;
@@ -529,6 +531,83 @@ fn maybe_enqueue_title_probe(
     }
 }
 
+fn parse_dormant_pane_snapshot(
+    tab_id: &str,
+    props: Option<&Value>,
+    sp_folder: &str,
+    fallback_title: &str,
+    now: i64,
+) -> Option<ThreadSnapshot> {
+    let snap_obj = props?.get("snapshot")?.as_object()?;
+    let get_s = |k: &str| {
+        snap_obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+    let preview_lines = snap_obj
+        .get("previewLines")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let agent = {
+        let a = get_s("agent");
+        if a.is_empty() {
+            "shell".into()
+        } else {
+            a
+        }
+    };
+    let cwd = {
+        let c = get_s("cwd");
+        if c.is_empty() {
+            sp_folder.to_string()
+        } else {
+            c
+        }
+    };
+    let title = {
+        let t = get_s("title");
+        if t.is_empty() {
+            fallback_title.to_string()
+        } else {
+            t
+        }
+    };
+    Some(ThreadSnapshot {
+        tab_id: tab_id.to_string(),
+        agent,
+        machine: None,
+        session_id: get_s("sessionId"),
+        session_file: get_s("sessionFile"),
+        session_file_exists: snap_obj
+            .get("sessionFileExists")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        cwd,
+        branch: snap_obj
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        is_scratch: snap_obj
+            .get("isScratch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        title,
+        preview_lines,
+        captured_at: snap_obj
+            .get("capturedAt")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(now),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_local_once(
     store: &Store,
@@ -821,17 +900,62 @@ pub async fn reconcile_local_once(
                         dirty = true;
                     }
 
+                    let pending_term_ids: HashSet<&str> = next
+                        .pending_close_panes
+                        .iter()
+                        .filter_map(|p| p.terminal.as_deref())
+                        .collect();
                     // Clear dormant flag only when an actual live terminal in snap.terminals re-attaches
                     let has_live_term = tab_panes.iter().any(|p| {
                         p.terminal
                             .as_deref()
+                            .filter(|addr| !pending_term_ids.contains(*addr))
                             .and_then(|addr| snap.terminals.get(addr))
                             .is_some_and(|t| t.term_state != "finished")
                     });
+                    let dormant_pane = tab_panes.iter().find(|p| {
+                        matches!(
+                            p.mod_name.as_deref(),
+                            Some("keep-dormant") | Some("t3-dormant")
+                        )
+                    });
+                    let has_keep_dormant = tab_panes
+                        .iter()
+                        .any(|p| p.mod_name.as_deref() == Some("keep-dormant"));
+                    let has_legacy_dormant = tab_panes
+                        .iter()
+                        .any(|p| p.mod_name.as_deref() == Some("t3-dormant"));
                     if has_live_term && next.unloaded {
                         next.unloaded = false;
                         next.dormant_pane_synced = true;
+                        next.pending_close_panes.clear();
                         dirty = true;
+                    } else if !has_live_term {
+                        if let Some(dp) = dormant_pane {
+                            if !next.unloaded {
+                                next.unloaded = true;
+                                if next.unloaded_at.is_none() {
+                                    next.unloaded_at = Some(now);
+                                }
+                                dirty = true;
+                            }
+                            if next.snapshot.is_none() {
+                                if let Some(recovered) = parse_dormant_pane_snapshot(
+                                    &tab.id,
+                                    dp.props.as_ref(),
+                                    &sp.folder,
+                                    &next.title,
+                                    now,
+                                ) {
+                                    next.snapshot = Some(recovered);
+                                    dirty = true;
+                                }
+                            }
+                            if has_legacy_dormant && !has_keep_dormant && next.dormant_pane_synced {
+                                next.dormant_pane_synced = false;
+                                dirty = true;
+                            }
+                        }
                     }
 
                     // Enqueue lazy JSONL / AGY title enrichment (throttled in memory, skipping shells)
@@ -881,6 +1005,37 @@ pub async fn reconcile_local_once(
                         format!("Thread {}", tab.index)
                     };
 
+                    let has_live_term = tab_panes.iter().any(|p| {
+                        p.terminal
+                            .as_deref()
+                            .and_then(|addr| snap.terminals.get(addr))
+                            .is_some_and(|t| t.term_state != "finished")
+                    });
+                    let dormant_pane = tab_panes.iter().find(|p| {
+                        matches!(
+                            p.mod_name.as_deref(),
+                            Some("keep-dormant") | Some("t3-dormant")
+                        )
+                    });
+                    let has_keep_dormant = tab_panes
+                        .iter()
+                        .any(|p| p.mod_name.as_deref() == Some("keep-dormant"));
+                    let has_legacy_dormant = tab_panes
+                        .iter()
+                        .any(|p| p.mod_name.as_deref() == Some("t3-dormant"));
+                    let init_unloaded = !has_live_term && dormant_pane.is_some();
+                    let init_snapshot = dormant_pane.filter(|_| init_unloaded).and_then(|dp| {
+                        parse_dormant_pane_snapshot(
+                            &tab.id,
+                            dp.props.as_ref(),
+                            &sp.folder,
+                            &init_title,
+                            now,
+                        )
+                    });
+                    let init_dormant_synced =
+                        !(init_unloaded && has_legacy_dormant && !has_keep_dormant);
+
                     let rec = ThreadRecord {
                         id: tab.id.clone(),
                         space_id: sp.id.clone(),
@@ -922,11 +1077,11 @@ pub async fn reconcile_local_once(
                         },
                         last_turn: max_turn,
                         unread: false,
-                        unloaded: false,
-                        unloaded_at: None,
-                        dormant_pane_synced: true,
+                        unloaded: init_unloaded,
+                        unloaded_at: init_unloaded.then_some(now),
+                        dormant_pane_synced: init_dormant_synced,
                         pending_close_panes: vec![],
-                        snapshot: None,
+                        snapshot: init_snapshot,
                     };
                     if let Ok(ev) = store.upsert_thread(&rec) {
                         threads_written += 1;
@@ -1708,10 +1863,34 @@ pub async fn unload_local_thread(
             snapshot: Some(snapshot.clone()),
         });
 
+        let pending_close_panes: Vec<PendingClosePane> = term_panes
+            .iter()
+            .map(|p| PendingClosePane {
+                pane: p.pane.clone(),
+                terminal: p.terminal.clone(),
+            })
+            .collect();
+
+        // Phase 1: end live child processes BEFORE emitting unloaded=true so reconciler never
+        // observes an un-pending live terminal, while leaving the finished terminal anchor
+        // alive until the GUI splits in `keep-dormant` and acks via `thread.ack_dormant_pane`.
+        for p in &term_panes {
+            if let Some(ref tid) = p.terminal {
+                let already_finished = snap
+                    .terminals
+                    .get(tid)
+                    .is_some_and(|t| t.term_state == "finished");
+                if !already_finished {
+                    let _ = core_client.kill_terminal(tid).await;
+                }
+            }
+        }
+
         rec.snapshot = Some(snapshot);
         rec.unloaded = true;
         rec.unloaded_at = Some(now);
         rec.dormant_pane_synced = false;
+        rec.pending_close_panes = pending_close_panes;
         rec.updated_at = now;
 
         if let Ok(ev) = store.upsert_thread(&rec) {
@@ -1723,13 +1902,6 @@ pub async fn unload_local_thread(
                 entity_id: ev.entity_id,
                 payload: ev.payload,
             });
-        }
-
-        for p in term_panes {
-            if let Some(ref tid) = p.terminal {
-                let _ = core_client.kill_terminal(tid).await;
-                let _ = core_client.rm_terminal(tid).await;
-            }
         }
         true
     }
@@ -2103,5 +2275,188 @@ mod tests {
         assert_eq!(after_turn_bump.last_turn, 9);
         assert_eq!(after_turn_bump.seen_turn, 9);
         assert!(!after_turn_bump.unread);
+    }
+
+    #[tokio::test]
+    async fn reconcile_tracks_legacy_t3_dormant_and_preserves_unloaded_pending_close() {
+        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let events = crate::protocol::EventBus::new(64);
+        let git_pr = GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let now = now_ms();
+
+        let mut terminals = BTreeMap::new();
+        terminals.insert(
+            "t-pend".into(),
+            CoreTerminal {
+                address: "t-pend".into(),
+                status: "idle".into(),
+                term_state: "live".into(),
+                ..Default::default()
+            },
+        );
+        terminals.insert(
+            "t-fin".into(),
+            CoreTerminal {
+                address: "t-fin".into(),
+                status: "idle".into(),
+                term_state: "finished".into(),
+                ..Default::default()
+            },
+        );
+
+        let snap = crate::core_client::CoreSnapshot {
+            core_id: Some("core-test".into()),
+            connected: true,
+            terminals,
+            spaces: vec![CoreSpace {
+                id: "sp1".into(),
+                name: "demo".into(),
+                folder: "/tmp/demo".into(),
+                tabs: vec![
+                    CoreTab {
+                        id: "tb-legacy".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        ..Default::default()
+                    },
+                    CoreTab {
+                        id: "tb-pending".into(),
+                        space_id: "sp1".into(),
+                        index: 2,
+                        ..Default::default()
+                    },
+                    CoreTab {
+                        id: "tb-fin".into(),
+                        space_id: "sp1".into(),
+                        index: 3,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            panes: vec![
+                CorePane {
+                    pane: "p-leg".into(),
+                    tab: "tb-legacy".into(),
+                    space: "sp1".into(),
+                    terminal: None,
+                    mod_name: Some("t3-dormant".into()),
+                    props: Some(serde_json::json!({
+                        "tabId": "tb-legacy",
+                        "snapshot": {
+                            "agent": "omp",
+                            "cwd": "/tmp/legacy",
+                            "branch": "main",
+                            "title": "Legacy Sleep",
+                            "previewLines": ["ok"]
+                        }
+                    })),
+                    ..Default::default()
+                },
+                CorePane {
+                    pane: "p-pend".into(),
+                    tab: "tb-pending".into(),
+                    space: "sp1".into(),
+                    terminal: Some("t-pend".into()),
+                    ..Default::default()
+                },
+                CorePane {
+                    pane: "p-fin".into(),
+                    tab: "tb-fin".into(),
+                    space: "sp1".into(),
+                    terminal: Some("t-fin".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        core_client.set_snapshot_for_test(snap).await;
+
+        let mk_unloaded = |id: &str, pending: Vec<PendingClosePane>| ThreadRecord {
+            id: id.into(),
+            space_id: "sp1".into(),
+            title: id.into(),
+            title_source: "manual".into(),
+            _last_seen_tab_name: String::new(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
+            created_at: now - 5_000,
+            updated_at: now - 1_000,
+            last_activity_at: now - 5_000,
+            last_status: "idle".into(),
+            working_since: None,
+            working_left_at: None,
+            settled: true,
+            settled_at: Some(now - 5_000),
+            settled_reason: Some("manual".into()),
+            settled_while_working: false,
+            snoozed_until: None,
+            snoozed_at: None,
+            woke_from_snooze: false,
+            pinned_at: None,
+            archived_at: None,
+            seen_turn: 0,
+            last_turn: 0,
+            unread: false,
+            unloaded: true,
+            unloaded_at: Some(now - 1_000),
+            dormant_pane_synced: false,
+            pending_close_panes: pending,
+            snapshot: None,
+        };
+        store
+            .upsert_thread(&mk_unloaded(
+                "tb-pending",
+                vec![PendingClosePane {
+                    pane: "p-pend".into(),
+                    terminal: Some("t-pend".into()),
+                }],
+            ))
+            .expect("seed tb-pending");
+        store
+            .upsert_thread(&mk_unloaded("tb-fin", vec![]))
+            .expect("seed tb-fin");
+
+        let mut rstate = ReconcileState::default();
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+
+        let leg = store.get_thread("tb-legacy").unwrap().unwrap();
+        assert!(leg.unloaded, "legacy t3-dormant initializes unloaded=true");
+        assert!(
+            !leg.dormant_pane_synced,
+            "legacy t3-dormant queues GUI migration via dormant_pane_synced=false"
+        );
+        let leg_snap = leg.snapshot.expect("recovered snapshot from t3-dormant");
+        assert_eq!(leg_snap.agent, "omp");
+        assert_eq!(leg_snap.cwd, "/tmp/legacy");
+
+        let pend = store.get_thread("tb-pending").unwrap().unwrap();
+        assert!(
+            pend.unloaded,
+            "pending_close_panes terminal must not clear unloaded flag"
+        );
+
+        let fin = store.get_thread("tb-fin").unwrap().unwrap();
+        assert!(
+            fin.unloaded,
+            "finished terminal anchor must not clear unloaded flag"
+        );
     }
 }

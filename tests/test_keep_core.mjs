@@ -958,6 +958,90 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.getDaemonStatus().status, "incompatible");
     assert.equal(core.getDaemonStatus().errorCode, "server_too_old");
 
+    // Concurrent KeepClient.connect() reuses single handshake and _enqueueWrite recovers after write failure
+    {
+      let connectCalls = 0;
+      let failFirstWrite = true;
+      let sockPush = null;
+      const client = new clientMod.KeepClient({
+        autoReconnect: false,
+        readWsConfig: async () => ({ url: "ws://127.0.0.1:4444/ws", token: "tok" }),
+        connectSocket: async () => {
+          connectCalls += 1;
+          const q = [];
+          const w = [];
+          let closed = false;
+          sockPush = (obj) => {
+            const s = JSON.stringify(obj);
+            if (w.length > 0) w.shift().resolve(s);
+            else q.push(s);
+          };
+          return {
+            write: async (raw) => {
+              const msg = JSON.parse(String(raw));
+              if (msg.type === "hello") {
+                setTimeout(() => {
+                  sockPush({
+                    type: "welcome",
+                    id: msg.id,
+                    ok: true,
+                    negotiated_schema: 1,
+                    server_schema_range: { min: 1, max: 1 },
+                    server_version: "0.1.6",
+                    local_core_id: "c1",
+                    session: "default",
+                  });
+                }, 15);
+                return;
+              }
+              if (failFirstWrite) {
+                failFirstWrite = false;
+                throw new Error("transient write failure");
+              }
+              queueMicrotask(() => sockPush({ type: "res", id: msg.id, ok: true, result: { pong: true } }));
+            },
+            read: () => {
+              if (q.length > 0) return Promise.resolve(q.shift());
+              if (closed) return Promise.reject(new Error("closed"));
+              return new Promise((resolve, reject) => w.push({ resolve, reject }));
+            },
+            close: async () => {
+              closed = true;
+              while (w.length > 0) w.shift().reject(new Error("closed"));
+            },
+          };
+        },
+      });
+      const [s1, s2] = await Promise.all([client.connect(), client.connect()]);
+      assert.equal(connectCalls, 1, "Concurrent connect() calls share a single socket handshake");
+      assert.equal(s1.status, "connected");
+      assert.equal(s2.status, "connected");
+      await assert.rejects(() => client.request("state.snapshot", {}), /transient write failure/);
+      const okAfterErr = await client.request("state.snapshot", {});
+      assert.deepEqual(okAfterErr, { pong: true }, "_writeChain recovers cleanly after a write rejection");
+      await client.disconnect();
+    }
+
+    // Closed KeepClient(autoReconnect:true) never resurrects on stale request() or reconnect()
+    {
+      const closedClient = new clientMod.KeepClient({
+        autoReconnect: true,
+        readWsConfig: async () => {
+          throw new Error("daemon offline");
+        },
+      });
+      await closedClient.disconnect({ keepReconnectFalse: true });
+      await assert.rejects(
+        () => closedClient.request("state.snapshot", {}),
+        (err) => err?.code === "disconnected"
+      );
+      assert.equal(closedClient._closed, true, "stale request() preserves _closed");
+      assert.equal(closedClient._reconnectTimer, null, "stale request() schedules no retry timer");
+      await closedClient.reconnect();
+      assert.equal(closedClient._closed, true, "reconnect() on permanently closed client stays closed");
+      assert.equal(closedClient._reconnectTimer, null, "reconnect() on closed client schedules no retry timer");
+    }
+
     console.log("PASS Part E2-E4: daemon WS RPC dir/file browsing, remote target routing, & schema mismatch status");
   } finally {
     host.helloOverride = null;
@@ -1488,6 +1572,54 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.ok(foundPaths.includes(core.canonicalComparePath(unregisteredMain)), "discovers unregistered main repo via fs.repos RPC");
       assert.ok(foundPaths.includes(core.canonicalComparePath(nestedGroup)), "discovers nested repo via fs.repos RPC");
       assert.ok(!foundPaths.includes(core.canonicalComparePath(registeredMain)), "excludes already-registered main repo");
+
+      // Remote resolveMachineHome dedups concurrent fs.stat calls, falls back to "~" on error,
+      // does not leak local projectsBaseDir, and propagates warnings/errors via onError
+      let statCallsDevbox = 0;
+      let lastRemoteRootSpecs = [];
+      host.rpcHandler = async (method, params) => {
+        if (method === "fs.stat" && params.machine === "devbox") {
+          statCallsDevbox += 1;
+          await new Promise((r) => setTimeout(r, 10));
+          return { path: "~", expanded: "/home/remote", canonical: "/home/remote", exists: true, isDir: true, home: "/home/remote" };
+        }
+        if (method === "fs.stat" && params.machine === "offline-box") {
+          throw new Error("target_offline");
+        }
+        if (method === "fs.repos") {
+          lastRemoteRootSpecs = params.root_specs || [];
+          if (params.machine === "warn-box") {
+            return { repos: [], warnings: ["macOS blocked access to /data (Interrupted system call)"] };
+          }
+          if (params.machine === "offline-box") {
+            throw new Error("Remote peer 'offline-box' is unreachable");
+          }
+          return { repos: [] };
+        }
+        return {};
+      };
+      const [h1, h2] = await Promise.all([core.resolveMachineHome("devbox"), core.resolveMachineHome("devbox")]);
+      assert.equal(h1, "/home/remote");
+      assert.equal(h2, "/home/remote");
+      assert.equal(statCallsDevbox, 1, "Concurrent resolveMachineHome calls share one in-flight fs.stat RPC");
+
+      assert.equal(await core.resolveMachineHome("offline-box"), "~", "Failed remote resolveMachineHome falls back to '~' instead of '/'");
+      assert.equal(await core.expandMachinePath("~/my-repo", "offline-box"), "~/my-repo", "expandMachinePath preserves tilde path when remote home unresolved");
+
+      await core.discoverMachineRepos("devbox", { limit: 20 });
+      assert.equal(
+        lastRemoteRootSpecs.some((sp) => sp.includes(ssdRoot)),
+        false,
+        "discoverMachineRepos must not leak local projectsBaseDir onto remote machine without override"
+      );
+
+      let capturedWarn = null;
+      await core.discoverMachineRepos("warn-box", { onError: (msg) => { capturedWarn = msg; } });
+      assert.ok(String(capturedWarn).includes("macOS blocked access"), "discoverMachineRepos passes daemon warnings to onError");
+
+      let capturedOffline = null;
+      await core.discoverMachineRepos("offline-box", { onError: (msg) => { capturedOffline = msg; } });
+      assert.ok(String(capturedOffline).includes("unreachable"), "discoverMachineRepos passes RPC error to onError");
     } finally {
       core.stopDaemonSync({ disconnect: true });
       host.wsMockActive = false;
@@ -2220,6 +2352,89 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.archiveThread("tb1", true);
     assert.equal(core.getState().ui.toast, null, "archiveThread emits no toast");
     assert.equal(core.getState().threads.tb1.unread, false);
+
+    // Sleep regression guards: legacy t3-dormant migration & classifyThread isUnloaded rules
+    const rpcCalls = [];
+    const prevHandler = host.rpcHandler;
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      rpcCalls.push({ method, params });
+      return {};
+    };
+    try {
+      core.startDaemonSync();
+      await new Promise((r) => setTimeout(r, 40));
+      host.runs.length = 0;
+      host.spaces = [{
+        id: "sp-leg",
+        index: 1,
+        name: "legacy-proj",
+        folder: "/tmp/legacy-proj",
+        tabs: [{ id: "tb-leg", index: 1, name: "Legacy", named: true, active: false, settled: true }],
+      }];
+      host.panes = [{
+        pane: "p-leg",
+        tab: "tb-leg",
+        mod: "t3-dormant",
+        props: { snapshot: { agent: "omp", cwd: "/tmp/legacy-proj", title: "Old Dormant", sessionId: "s-leg" } },
+      }];
+      host.terminals = [];
+      core.mutateState((d) => {
+        d.threads["tb-leg"] = { id: "tb-leg", spaceId: "sp-leg", settled: true, unloaded: true, dormantPaneSynced: true };
+      });
+      core.reconcileDormantPanes();
+      const legSplit = host.runs.find((r) => r.cmd === "pane.split" && r.args?.mod === "keep-dormant");
+      assert.ok(legSplit, "reconcileDormantPanes migrates legacy t3-dormant pane to keep-dormant");
+      assert.equal(legSplit.args.props?.snapshot?.agent, "omp");
+      assert.equal(legSplit.args.props?.snapshot?.cwd, "/tmp/legacy-proj");
+
+      host.runs.length = 0;
+      host.panes = [
+        { pane: "p-leg", tab: "tb-leg", mod: "t3-dormant" },
+        { pane: "p-leg-new", tab: "tb-leg", mod: "keep-dormant" },
+      ];
+      core.reconcileDormantPanes();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(host.runs.some((r) => r.cmd === "pane.close" && r.args?.pane === "p-leg"), "Migration closes legacy t3-dormant pane");
+      assert.ok(rpcCalls.some((c) => c.method === "thread.ack_dormant_pane" && c.params?.tab_id === "tb-leg"), "Migration sends ack_dormant_pane");
+
+      const finInfo = core.classifyThread(
+        { id: "tb-fin" },
+        { id: "sp-fin", name: "fin", folder: "/tmp/fin" },
+        { id: "tb-fin", unloaded: true },
+        core.DEFAULT_SETTINGS,
+        core.getState(),
+        [{ pane: "p-fin", tab: "tb-fin", terminal: "t-fin" }],
+        new Map([["t-fin", { address: "t-fin", state: "finished", status: "idle" }]])
+      );
+      assert.equal(finInfo.isUnloaded, true, "classifyThread treats finished pending-close terminal as isUnloaded");
+
+      const t3Info = core.classifyThread(
+        { id: "tb-leg2" },
+        { id: "sp-leg2", name: "leg2", folder: "/tmp/leg2" },
+        { id: "tb-leg2", unloaded: false },
+        core.DEFAULT_SETTINGS,
+        core.getState(),
+        [{ pane: "p-l2", tab: "tb-leg2", mod: "t3-dormant" }],
+        new Map()
+      );
+      assert.equal(t3Info.isUnloaded, true, "classifyThread treats legacy t3-dormant pane as isUnloaded");
+
+      const liveInfo = core.classifyThread(
+        { id: "tb-live" },
+        { id: "sp-live", name: "live", folder: "/tmp/live" },
+        { id: "tb-live", unloaded: true },
+        core.DEFAULT_SETTINGS,
+        core.getState(),
+        [{ pane: "p-lv", tab: "tb-live", terminal: "t-lv" }],
+        new Map([["t-lv", { address: "t-lv", state: "live", status: "idle" }]])
+      );
+      assert.equal(liveInfo.isUnloaded, false, "classifyThread keeps live terminal as non-sleeping even if meta.unloaded is stale");
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = false;
+      host.rpcHandler = prevHandler;
+    }
   }
 
   console.log("PASS Part J: Static icon/i18n/font parity, machine reset, omp/omo, unsettle skipAutoResume, syncHostChrome & Windows path checks");

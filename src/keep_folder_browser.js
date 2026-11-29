@@ -76,11 +76,11 @@ export class FolderBrowserController {
     this.cwd = start;
     this.pathInput.set_value(start);
     cx.spawn(async (c2) => {
-      await this.navigate(start, c2, { resetFilter: false });
+      await this.navigate(start, c2, { resetFilter: false, fallbackToHome: start !== "~" });
     });
   }
 
-  async navigate(targetPath, cx, { resetFilter = true } = {}) {
+  async navigate(targetPath, cx, { resetFilter = true, fallbackToHome = false } = {}) {
     const prev = this.cwd;
     const gen = ++this.navGen;
     const nextTarget = targetPath && String(targetPath).trim() ? String(targetPath).trim() : "~";
@@ -103,12 +103,21 @@ export class FolderBrowserController {
       }
     });
 
-    const res = await listMachineDirectories(nextTarget, this.machine, this.showHidden, {
+    let res = await listMachineDirectories(nextTarget, this.machine, this.showHidden, {
       offset: 0,
       limit: PAGE_LIMIT,
       query: this.filterQuery,
     });
     if (this.navGen !== gen) return;
+
+    if (fallbackToHome && nextTarget !== "~" && res.error && /^Not a directory:/i.test(String(res.error))) {
+      res = await listMachineDirectories("~", this.machine, this.showHidden, {
+        offset: 0,
+        limit: PAGE_LIMIT,
+        query: this.filterQuery,
+      });
+      if (this.navGen !== gen) return;
+    }
 
     this.loading = false;
     this.showLoading = false;

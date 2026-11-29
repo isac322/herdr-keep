@@ -76,6 +76,7 @@ export default class KeepNewProject extends View {
       cx.spawn(async (c2) => {
         await refreshMachinesList();
         if (this._closed) return;
+        c2.notify();
         if (this.browsing) {
           const cfg = getMachineSettings(this.machine)?.projectsBaseDir?.trim() || "";
           if (!this.machine && cfg) {
@@ -85,7 +86,7 @@ export default class KeepNewProject extends View {
           this.browser.open(this.machine, this.getBrowserStartDir(p.folder), c2);
           this.browser.filterInput.focus();
           c2.notify();
-        } else {
+        } else if (this._scanGen === 0) {
           await this.loadHostData(c2);
         }
       });
@@ -103,15 +104,25 @@ export default class KeepNewProject extends View {
     const gen = ++this._scanGen;
     const targetMachine = this.machine;
     this.scanning = true;
+    this.error = null;
     cx?.notify?.();
+    let scanError = null;
     const [cb, repos] = await Promise.all([
       resolveProjectsBaseDir(targetMachine).catch(() => ""),
-      discoverMachineRepos(targetMachine).catch(() => []),
+      discoverMachineRepos(targetMachine, {
+        onError: (msg) => {
+          if (!scanError && msg) scanError = msg;
+        },
+      }).catch((e) => {
+        if (!scanError) scanError = e?.message || t("daemon.offline");
+        return [];
+      }),
     ]);
     if (this._closed || gen !== this._scanGen) return;
     this.cloneBase = cb || "";
     this.discoveredRepos = Array.isArray(repos) ? repos : [];
     this.scanning = false;
+    this.error = this.discoveredRepos.length === 0 ? scanError : null;
     if (this.selectedIdx >= this.getItems().length) this.selectedIdx = 0;
     cx?.notify?.();
   }
@@ -126,6 +137,7 @@ export default class KeepNewProject extends View {
     this.error = null;
     this.selectedIdx = 0;
     this.discoveredRepos = [];
+    this.cloneBase = "";
     this.queryInput.focus();
     cx.notify();
     if (!checking()) {

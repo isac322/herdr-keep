@@ -1775,8 +1775,10 @@ let _lastSyncedLocalCoreId = null;
 let _lastHandledReconnectTs = 0;
 let _toastTimer = null;
 const _daemonHomeCache = new Map();
+const _daemonHomePending = new Map();
 const _lastSeqByCore = new Map();
-const _dormantAckPending = new Set();
+const _dormantAckPending = new Map();
+const DORMANT_SPLIT_RETRY_MS = 5000;
 const _resumingTabs = new Set();
 
 function resolveDaemonTarget(machine = null) {
@@ -1816,7 +1818,10 @@ function sendDaemonRpc(fn) {
   if (typeof checking === "function" && checking()) return Promise.resolve(null);
   const client = ensureRpcClient();
   if (!client) return Promise.resolve(null);
-  return Promise.resolve().then(() => fn(client));
+  return Promise.resolve().then(() => {
+    if (client !== _daemonClient || client._closed) return null;
+    return fn(client);
+  });
 }
 
 export function getDaemonClient() {
@@ -2199,15 +2204,31 @@ export function reconcileDormantPanes() {
     for (const tb of sp.tabs || []) liveTabs.add(tb.id);
   }
 
+  const now = Date.now();
   for (const [tabId, meta] of Object.entries(st.threads || {})) {
     if (!meta || !liveTabs.has(tabId)) continue;
     const tabPanes = panesByTab.get(tabId) || [];
     const termPanes = tabPanes.filter((p) => p.terminal);
     const dormantPanes = tabPanes.filter((p) => p.mod === "keep-dormant");
+    const legacyDormantPanes = tabPanes.filter((p) => p.mod === "t3-dormant");
+    const needsSync = (meta.unloaded && !meta.dormantPaneSynced) || (legacyDormantPanes.length > 0 && termPanes.length === 0);
 
-    if (meta.unloaded && !meta.dormantPaneSynced) {
-      if (dormantPanes.length === 0 && tabPanes.length > 0 && !_dormantAckPending.has(tabId)) {
-        const snap = meta.snapshot || { agent: "shell", cwd: "", title: meta.title || "Thread", previewLines: [] };
+    if (needsSync) {
+      const pendingAt = _dormantAckPending.get(tabId) || 0;
+      const splitPending = pendingAt > 0 && now - pendingAt < DORMANT_SPLIT_RETRY_MS;
+      if (dormantPanes.length === 0 && tabPanes.length > 0 && !splitPending) {
+        const legacySnap =
+          legacyDormantPanes[0]?.props?.snapshot && typeof legacyDormantPanes[0].props.snapshot === "object"
+            ? legacyDormantPanes[0].props.snapshot
+            : null;
+        const snap = {
+          agent: "shell",
+          cwd: "",
+          title: meta.title || "Thread",
+          previewLines: [],
+          ...(legacySnap || {}),
+          ...(meta.snapshot && typeof meta.snapshot === "object" ? meta.snapshot : {}),
+        };
         const lightSnapshot = {
           agent: snap.agent,
           machine: snap.machine ?? getTabMachine(tabId),
@@ -2218,10 +2239,10 @@ export function reconcileDormantPanes() {
           branch: snap.branch || null,
           isScratch: Boolean(snap.isScratch),
           title: snap.title || meta.title || "Thread",
-          capturedAt: snap.capturedAt || Date.now(),
+          capturedAt: snap.capturedAt || now,
           previewLines: Array.isArray(snap.previewLines) ? snap.previewLines.slice(-8) : [],
         };
-        _dormantAckPending.add(tabId);
+        _dormantAckPending.set(tabId, now);
         run("pane.split", {
           direction: "right",
           pane: tabPanes[0].pane,
@@ -2229,11 +2250,13 @@ export function reconcileDormantPanes() {
           props: { tabId, snapshot: lightSnapshot },
         });
       } else if (dormantPanes.length > 0) {
-        for (const tp of termPanes) {
-          run("pane.close", { pane: tp.pane });
+        for (const p of [...termPanes, ...legacyDormantPanes]) {
+          run("pane.close", { pane: p.pane });
         }
         mutateState((d) => {
           if (d.threads[tabId]) {
+            d.threads[tabId].unloaded = true;
+            if (d.threads[tabId].unloadedAt == null) d.threads[tabId].unloadedAt = now;
             d.threads[tabId].dormantPaneSynced = true;
             d.threads[tabId].pendingClosePanes = [];
           }
@@ -2242,8 +2265,8 @@ export function reconcileDormantPanes() {
         const m = getTabMachine(tabId);
         sendDaemonRpc((c) => c.ackDormantPane(wireTabIdForMachine(tabId, m), resolveDaemonTarget(m))).catch(() => {});
       }
-    } else if (!meta.unloaded && termPanes.length > 0 && dormantPanes.length > 0) {
-      for (const dp of dormantPanes) {
+    } else if (!meta.unloaded && termPanes.length > 0 && (dormantPanes.length > 0 || legacyDormantPanes.length > 0)) {
+      for (const dp of [...dormantPanes, ...legacyDormantPanes]) {
         run("pane.close", { pane: dp.pane });
       }
       if (meta.resuming) {
@@ -2820,22 +2843,37 @@ export function parentDir(p) {
 export async function resolveMachineHome(on = null) {
   if (!on) return home();
   if (_daemonHomeCache.has(on)) return _daemonHomeCache.get(on);
+  if (_daemonHomePending.has(on)) return _daemonHomePending.get(on);
+  const pending = (async () => {
+    try {
+      const res = await sendDaemonRpc((c) => c.fsStat("~", resolveDaemonTarget(on)));
+      const h = String(res?.home || res?.expanded || "").trim();
+      if (h) {
+        _daemonHomeCache.set(on, h);
+        return h;
+      }
+    } catch {}
+    return "~";
+  })();
+  _daemonHomePending.set(on, pending);
   try {
-    const res = await sendDaemonRpc((c) => c.fsStat("~", resolveDaemonTarget(on)));
-    const h = String(res?.home || res?.expanded || "").trim();
-    if (h) {
-      _daemonHomeCache.set(on, h);
-      return h;
+    return await pending;
+  } finally {
+    if (_daemonHomePending.get(on) === pending) {
+      _daemonHomePending.delete(on);
     }
-  } catch {}
-  return "/";
+  }
 }
 
 export async function expandMachinePath(rawPath, on = null) {
   const s = String(rawPath || "").trim().replace(/\\/g, "/");
   if (!s) return "";
   if (s === "~" || s.startsWith("~/")) {
-    const h = normalizeFolderPath(await resolveMachineHome(on));
+    const resolved = await resolveMachineHome(on);
+    if (!resolved || resolved === "~") {
+      return normalizeFolderPath(s);
+    }
+    const h = normalizeFolderPath(resolved);
     const expanded = s === "~" ? h : `${h === "/" ? "" : h}/${s.slice(2)}`;
     return normalizeFolderPath(expanded);
   }
@@ -2947,26 +2985,26 @@ export async function statMachinePath(rawPath, on = null) {
   return { path: target, expanded: target, canonical: target, exists: false, isDir: false, home: "" };
 }
 
-export async function discoverMachineRepos(machine = null, { limit = 40 } = {}) {
+export async function discoverMachineRepos(machine = null, { limit = 40, onError = null } = {}) {
   if (typeof checking === "function" && checking()) return [];
   const s = getSettings();
   const st = getState();
   const machineHome = await resolveMachineHome(machine);
   const baseHome = normalizeFolderPath(machineHome || (machine ? "~" : home() || "/"));
   const projects = getAllProjects(st, spaces(), s);
+  const ms = getMachineSettings(machine, s);
 
   const specMap = new Map();
   const addSpec = (rawPath, depth) => {
     const p = normalizeFolderPath(rawPath);
     if (!p) return;
-    if (isManagedWorktreePath(p, s) || isScratchFolder(p, s)) return;
+    if (isManagedWorktreePath(p, ms, machine) || isScratchFolder(p, ms, machine)) return;
     const prev = specMap.get(p) || 0;
     if (depth > prev) specMap.set(p, depth);
   };
 
-  const ms = getMachineSettings(machine, s);
   const cfgProjectsBase = normalizeFolderPath(ms?.projectsBaseDir || "");
-  if (cfgProjectsBase && (!machine || cfgProjectsBase.startsWith("~") || Boolean(ms !== s))) {
+  if (cfgProjectsBase && (!machine || cfgProjectsBase.startsWith("~") || hasMachineOverride(machine, "projectsBaseDir", s))) {
     const expandedCfg = cfgProjectsBase === "~" ? baseHome : cfgProjectsBase.startsWith("~/") ? `${baseHome === "/" ? "" : baseHome}/${cfgProjectsBase.slice(2)}` : cfgProjectsBase;
     addSpec(expandedCfg, 2);
   }
@@ -2991,10 +3029,15 @@ export async function discoverMachineRepos(machine = null, { limit = 40 } = {}) 
 
   const rootSpecs = Array.from(specMap.entries()).map(([p, d]) => `${d}:${p}`);
   let rawRepos = [];
+  let rpcErr = null;
+  let warnings = [];
   try {
     const res = await sendDaemonRpc((c) => c.fsRepos({ limit, rootSpecs, target: resolveDaemonTarget(machine) }));
     if (Array.isArray(res?.repos)) rawRepos = res.repos;
-  } catch {}
+    if (Array.isArray(res?.warnings)) warnings = res.warnings.filter(Boolean);
+  } catch (e) {
+    rpcErr = e?.message || t("daemon.offline");
+  }
 
   const excluded = new Set();
   for (const p of projects) {
@@ -3005,18 +3048,23 @@ export async function discoverMachineRepos(machine = null, { limit = 40 } = {}) 
   }
 
   const dedup = new Map();
-  const homePrefix = baseHome === "/" ? "" : `${baseHome}/`;
+  const homePrefix = baseHome === "/" || baseHome === "~" ? "" : `${baseHome}/`;
   for (const r of rawRepos) {
     const canon = canonicalComparePath(r.path, machine);
-    if (!canon || excluded.has(canon) || isManagedWorktreePath(canon, s) || isScratchFolder(canon, s)) continue;
+    if (!canon || excluded.has(canon) || isManagedWorktreePath(canon, ms, machine) || isScratchFolder(canon, ms, machine)) continue;
     if (dedup.has(canon)) continue;
     const displayPath = homePrefix && canon.startsWith(homePrefix) ? `~/${canon.slice(homePrefix.length)}` : (r.displayPath || canon);
     dedup.set(canon, { ...r, path: canon, displayPath });
   }
 
-  return Array.from(dedup.values())
+  const out = Array.from(dedup.values())
     .sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
     .slice(0, limit);
+  if (typeof onError === "function") {
+    if (rpcErr) onError(rpcErr);
+    else if (out.length === 0 && warnings.length > 0) onError(warnings[0]);
+  }
+  return out;
 }
 
 export async function listMachineDirectories(dirPath, on = null, showHidden = false, opts = {}) {
@@ -3766,7 +3814,9 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
       null
     : null;
 
-  const isUnloaded = Boolean(meta?.unloaded) && panesOfTab.every((p) => !p.terminal);
+  const hasLiveTermPane = panesOfTab.some((p) => p.terminal && termMap?.get(p.terminal)?.state !== "finished");
+  const hasDormantPane = panesOfTab.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
+  const isUnloaded = !hasLiveTermPane && (Boolean(meta?.unloaded) || hasDormantPane);
   const settled = Boolean(meta?.settled);
   const pinned = meta?.pinnedAt != null;
   const archived = meta?.archivedAt != null;
@@ -4421,7 +4471,8 @@ export function resumeThread(tabId, fallbackSnapshot = null) {
   const meta = lookupThreadMeta(st.threads, tabId);
   const metaKey = meta?.id || tabId;
   const tabPanes = panes().filter((p) => p.tab === tabId || normalizeTabId(p.tab) === normalizeTabId(tabId));
-  const hasLiveTerm = tabPanes.some((p) => p.terminal);
+  const termMap = new Map(terminals().map((t) => [t.address, t]));
+  const hasLiveTerm = tabPanes.some((p) => p.terminal && termMap.get(p.terminal)?.state !== "finished");
   if (hasLiveTerm) {
     mutateState((draft) => {
       const dm = lookupThreadMeta(draft.threads, tabId);
@@ -4445,7 +4496,7 @@ export function resumeThread(tabId, fallbackSnapshot = null) {
     branch: meta?.snapshot?.branch || fallbackSnapshot?.branch || spFallback?.branch || null,
     title: meta?.snapshot?.title || meta?.title || fallbackSnapshot?.title || spFallback?.name || "Thread",
   };
-  const dormant = tabPanes.find((p) => p.mod === "keep-dormant") || tabPanes[0];
+  const dormant = tabPanes.find((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant") || tabPanes[0];
   if (!dormant) return;
 
   _resumingTabs.add(metaKey);

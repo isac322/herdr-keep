@@ -68,6 +68,24 @@ fn is_entry_dir(ent: &fs::DirEntry) -> bool {
     }
 }
 
+fn format_dir_read_error(path: &Path, err: &std::io::Error) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::PermissionDenied
+        ) {
+            return format!(
+                "macOS blocked access to {} ({}) — grant Full Disk Access to herdr-keepd in System Settings > Privacy & Security",
+                path.display(),
+                err
+            );
+        }
+    }
+    let _ = path;
+    err.to_string()
+}
+
 pub fn list_dirs(
     raw_path: &str,
     show_hidden: bool,
@@ -136,7 +154,7 @@ pub fn list_dirs(
                 has_more: false,
                 truncated: false,
                 partial: false,
-                error: Some(err.to_string()),
+                error: Some(format_dir_read_error(&real, &err)),
             };
         }
     };
@@ -250,7 +268,7 @@ pub fn list_files(raw_path: &str, offset: usize, limit: usize, query: &str) -> F
                 total: 0,
                 has_more: false,
                 partial: false,
-                error: Some(err.to_string()),
+                error: Some(format_dir_read_error(&expanded, &err)),
             };
         }
     };
@@ -264,7 +282,7 @@ pub fn list_files(raw_path: &str, offset: usize, limit: usize, query: &str) -> F
                 total: 0,
                 has_more: false,
                 partial: false,
-                error: Some(err.to_string()),
+                error: Some(format_dir_read_error(&real, &err)),
             };
         }
     };
@@ -341,6 +359,8 @@ fn is_ignored_repo_dir_name(name: &str) -> bool {
             | "pkg"
             | "Library"
             | "Applications"
+            | "Desktop"
+            | "Documents"
             | "Movies"
             | "Music"
             | "Pictures"
@@ -380,6 +400,13 @@ fn modified_ms(p: &Path) -> u64 {
 }
 
 pub fn discover_repos(limit: usize, root_specs: &[String]) -> Vec<RepoDiscoveryItem> {
+    discover_repos_with_warnings(limit, root_specs).0
+}
+
+pub fn discover_repos_with_warnings(
+    limit: usize,
+    root_specs: &[String],
+) -> (Vec<RepoDiscoveryItem>, Vec<String>) {
     let span = tracing::info_span!(
         "worker.fs.discover_repos",
         visited = tracing::field::Empty,
@@ -411,12 +438,15 @@ pub fn discover_repos(limit: usize, root_specs: &[String]) -> Vec<RepoDiscoveryI
     };
 
     let start = Instant::now();
-    let budget = Duration::from_millis(500);
+    let budget = Duration::from_millis(2500);
     let max_visited = 4000usize;
     let mut visited_count = 0usize;
     let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut root_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut found: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut seen_warnings: BTreeSet<String> = BTreeSet::new();
 
     for spec in specs {
         let (max_depth, raw_root) = match spec.split_once(':') {
@@ -434,6 +464,7 @@ pub fn discover_repos(limit: usize, root_specs: &[String]) -> Vec<RepoDiscoveryI
         if disp.contains("/.keep-worktrees/") || disp.contains("/.herdr/scratch/") {
             continue;
         }
+        root_dirs.insert(canon.clone());
         if seen_dirs.insert(canon.clone()) {
             queue.push_back((canon, max_depth));
         }
@@ -469,8 +500,20 @@ pub fn discover_repos(limit: usize, root_specs: &[String]) -> Vec<RepoDiscoveryI
         if depth_left == 0 {
             continue;
         }
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
+        let rd = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(err) => {
+                let is_interrupted = err.kind() == std::io::ErrorKind::Interrupted;
+                let is_root_perm =
+                    root_dirs.contains(&dir) && err.kind() == std::io::ErrorKind::PermissionDenied;
+                if (is_interrupted || is_root_perm) && warnings.len() < 5 {
+                    let msg = format_dir_read_error(&dir, &err);
+                    if seen_warnings.insert(msg.clone()) {
+                        warnings.push(msg);
+                    }
+                }
+                continue;
+            }
         };
         for ent_res in rd {
             if start.elapsed() >= budget || visited_count >= max_visited {
@@ -513,7 +556,7 @@ pub fn discover_repos(limit: usize, root_specs: &[String]) -> Vec<RepoDiscoveryI
     let out: Vec<RepoDiscoveryItem> = rows.into_iter().take(eff_lim).collect();
     span.record("visited", visited_count as i64);
     span.record("found", out.len() as i64);
-    out
+    (out, warnings)
 }
 
 pub fn stat_path(raw: &str) -> Value {
@@ -1215,6 +1258,58 @@ mod tests {
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].name, "alpha");
         assert_eq!(repos[0].branch, "feat/v1");
+    }
+
+    #[test]
+    fn discover_repos_skips_desktop_documents_unless_explicit_and_tracks_warnings() {
+        let dir = TempDir::new().unwrap();
+        let desktop_repo = dir.path().join("Desktop").join("desk-repo");
+        let docs_repo = dir.path().join("Documents").join("docs-repo");
+        let proj_repo = dir.path().join("projects").join("proj-repo");
+        fs::create_dir_all(desktop_repo.join(".git")).unwrap();
+        fs::create_dir_all(docs_repo.join(".git")).unwrap();
+        fs::create_dir_all(proj_repo.join(".git")).unwrap();
+
+        assert!(is_ignored_repo_dir_name("Desktop"));
+        assert!(is_ignored_repo_dir_name("Documents"));
+
+        let (repos, warnings) = discover_repos_with_warnings(
+            20,
+            &[
+                format!("2:{}", dir.path().join("projects").to_string_lossy()),
+                format!("1:{}", dir.path().to_string_lossy()),
+            ],
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "proj-repo");
+
+        // Explicit Desktop root spec still discovers repos inside Desktop
+        let (explicit_desk, _) = discover_repos_with_warnings(
+            20,
+            &[format!(
+                "2:{}",
+                dir.path().join("Desktop").to_string_lossy()
+            )],
+        );
+        assert_eq!(explicit_desk.len(), 1);
+        assert_eq!(explicit_desk[0].name, "desk-repo");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked-root");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let can_still_read = fs::read_dir(&locked).is_ok();
+            if !can_still_read {
+                let (locked_repos, locked_warnings) =
+                    discover_repos_with_warnings(20, &[format!("1:{}", locked.to_string_lossy())]);
+                assert!(locked_repos.is_empty());
+                assert_eq!(locked_warnings.len(), 1);
+            }
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+        }
     }
 
     #[tokio::test]

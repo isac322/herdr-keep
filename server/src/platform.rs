@@ -14,6 +14,7 @@ mod imp {
     use std::path::Path;
     use std::process::Command;
     use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     pub type LocalClientStream = tokio::net::UnixStream;
     pub type LocalServerStream = tokio::net::UnixStream;
@@ -77,15 +78,41 @@ mod imp {
                     .and_then(|v| v.get("pid").and_then(|x| x.as_i64()))
                     .map(|n| n as i32)
             });
-        if let Some(pid) = pid_opt {
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(pid.to_string())
-                .status();
+
+        let mut stopped_via_ipc = false;
+        if let Ok(mut stream) = connect_local(sock_path).await {
+            if stream
+                .write_all(b"{\"type\":\"daemon_shutdown\"}\n")
+                .await
+                .is_ok()
+            {
+                let _ = stream.flush().await;
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line)).await;
+            }
+            drop(stream);
             for _ in 0..40 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if !sock_path.exists() {
+                if connect_local(sock_path).await.is_err() {
+                    stopped_via_ipc = true;
                     break;
+                }
+            }
+        }
+
+        if !stopped_via_ipc || connect_local(sock_path).await.is_ok() {
+            if let Some(pid) = pid_opt {
+                let _ = Command::new("kill")
+                    .arg("-TERM")
+                    .arg(pid.to_string())
+                    .status();
+                for _ in 0..40 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if !sock_path.exists() {
+                        break;
+                    }
                 }
             }
         }
