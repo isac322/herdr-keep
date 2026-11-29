@@ -1880,10 +1880,13 @@ function applyServerFullSnapshot(snapRes) {
   let syncedLocal = null;
   const remoteMachineSettings = {};
 
+  const coveredRemoteAliases = new Set();
+
   for (const [cid, mSnap] of Object.entries(machinesMap)) {
     if (!mSnap || typeof mSnap !== "object") continue;
     const isLocal = cid === localCoreId || mSnap.machine == null;
     const mAlias = isLocal ? null : mSnap.machine || null;
+    if (mAlias) coveredRemoteAliases.add(mAlias);
     if (Number.isFinite(mSnap.head_seq)) {
       _lastSeqByCore.set(cid, mSnap.head_seq);
     }
@@ -1929,7 +1932,48 @@ function applyServerFullSnapshot(snapRes) {
     }
   }
 
+  const pendingRemoteAliases = new Set();
+  if (Array.isArray(snapRes.peers)) {
+    for (const peer of snapRes.peers) {
+      const pName = typeof peer?.name === "string" ? peer.name.trim() : "";
+      if (!pName || coveredRemoteAliases.has(pName) || peer?.protocol_mismatch) continue;
+      if (
+        peer.state === "connecting" ||
+        peer.state === "reconnecting" ||
+        peer.state === "connected" ||
+        peer.state === "starting"
+      ) {
+        pendingRemoteAliases.add(pName);
+      }
+    }
+  }
+
   mutateState((d) => {
+    if (pendingRemoteAliases.size > 0) {
+      for (const [k, v] of Object.entries(d.projects || {})) {
+        if (v?.machine && pendingRemoteAliases.has(v.machine) && !mergedProjects[k]) {
+          mergedProjects[k] = { ...v };
+        }
+      }
+      for (const [k, v] of Object.entries(d.threads || {})) {
+        const slashIdx = k.indexOf("/");
+        const aliasFromKey = slashIdx > 0 ? k.slice(0, slashIdx) : null;
+        const alias = v?.snapshot?.machine || aliasFromKey;
+        if (alias && pendingRemoteAliases.has(alias) && !mergedThreads[k]) {
+          mergedThreads[k] = v.snapshot ? { ...v, snapshot: { ...v.snapshot } } : { ...v };
+        }
+      }
+      for (const [k, v] of Object.entries(d.gitCache || {})) {
+        if (v?.machine && pendingRemoteAliases.has(v.machine) && !mergedGit[k]) {
+          mergedGit[k] = { ...v };
+        }
+      }
+      for (const [k, v] of Object.entries(d.prCache || {})) {
+        if (v?.machine && pendingRemoteAliases.has(v.machine) && !mergedPr[k]) {
+          mergedPr[k] = { ...v };
+        }
+      }
+    }
     d.projects = mergedProjects;
     d.threads = mergedThreads;
     d.gitCache = mergedGit;
@@ -3735,7 +3779,7 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
   // Frame-0 instant transitions: working/blocked immediately unsettle or wake without waiting for background ticks
   const settledSameRun =
     Boolean(meta?.settledWhileWorking) &&
-    meta?.lastStatus === "working" &&
+    ((isWorkingNow && meta?.lastStatus === "working") || (isBlocked && meta?.lastStatus === liveStatus)) &&
     !(tab?.working_since && meta?.settledAt && tab.working_since > meta.settledAt);
   const autoUnsettleNow = settled && !settledSameRun && (isWorkingNow || isBlocked);
   const effectiveSettled = settled && !autoUnsettleNow;
@@ -3755,7 +3799,9 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
     !effectiveSnoozed &&
     (justLeftWorking || (meta?.workingLeftAt != null && nowMs - meta.workingLeftAt < settings.workingHysteresisMs));
 
-  const unread = Boolean(meta?.unread) || (maxTurn > (meta?.seenTurn ?? 0) && !tab?.active && !isWorkingNow);
+  const unread =
+    !effectiveSettled &&
+    (Boolean(meta?.unread) || (maxTurn > (meta?.seenTurn ?? 0) && !tab?.active && !isWorkingNow));
 
   let badge = null;
   if (liveStatus === "pending_approval") {
@@ -3947,18 +3993,21 @@ export function unpinThread(tabId, skipConfirm = false) {
 export function settleThread(tabId, reason = "manual") {
   const now = Date.now();
   const machine = getTabMachine(tabId);
-  const prev = getState().threads[tabId] ? { ...getState().threads[tabId] } : null;
   const tabPanes = panes().filter((p) => p.tab === tabId);
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   const agentMap = new Map(agents().map((a) => [a.address, a]));
-  const { status } = pickHighestStatus(tabPanes, termMap, agentMap, null);
-  const isCurrentlyWorking = status === "working";
+  const { status, maxTurn } = pickHighestStatus(tabPanes, termMap, agentMap, null);
+  const isCurrentlyActive = status === "working" || status === "pending_approval" || status === "awaiting_input";
   mutateState((st) => {
     const m = st.threads[tabId] || { id: tabId, createdAt: now };
     m.settled = true;
     m.settledAt = now;
     m.settledReason = reason;
-    m.settledWhileWorking = isCurrentlyWorking;
+    m.settledWhileWorking = isCurrentlyActive;
+    if (status && status !== "idle") m.lastStatus = status;
+    m.lastTurn = Math.max(m.lastTurn || 0, maxTurn || 0);
+    m.seenTurn = Math.max(m.seenTurn || 0, m.lastTurn || 0);
+    m.unread = false;
     m.snoozedUntil = null;
     m.snoozedAt = null;
     m.wokeFromSnooze = false;
@@ -3971,7 +4020,6 @@ export function settleThread(tabId, reason = "manual") {
     run("tab.settle", { id: tabId });
   }
   sendDaemonRpc((c) => c.settleThread(wireTabIdForMachine(tabId, machine), true, reason, resolveDaemonTarget(machine))).catch(() => {});
-  showToast(t("toast.settled"), prev ? { type: "restore_thread_meta", tabId, prev } : null);
 }
 
 export function unsettleThread(tabId, { skipAutoResume = false } = {}) {
@@ -4014,7 +4062,6 @@ export function snoozeThread(tabId, untilMs) {
   });
   run("tab.settle", { id: tabId });
   sendDaemonRpc((c) => c.snoozeThread(wireTabIdForMachine(tabId, machine), untilMs, resolveDaemonTarget(machine))).catch(() => {});
-  showToast(t("toast.snoozed", { dur: formatTimeLeft(untilMs - now) }), { type: "wake", tabId });
   if (ms.unloadSnoozedWhenIdle) {
     unloadThread(tabId);
   }
@@ -4085,6 +4132,8 @@ export function archiveThread(tabId, skipConfirm = false) {
     m.archivedAt = now;
     m.settled = true;
     m.settledAt = m.settledAt || now;
+    m.unread = false;
+    m.seenTurn = Math.max(m.seenTurn || 0, m.lastTurn || 0);
     m.pinnedAt = null;
     m.snoozedUntil = null;
     m.updatedAt = now;
@@ -4092,7 +4141,6 @@ export function archiveThread(tabId, skipConfirm = false) {
   });
   sendDaemonRpc((c) => c.archiveThread(wireTabIdForMachine(tabId, machine), true, resolveDaemonTarget(machine))).catch(() => {});
   unloadThread(tabId, true);
-  showToast(t("toast.archivedOne"), { type: "unarchive", tabId });
 }
 
 export function unarchiveThread(tabId) {
@@ -4690,10 +4738,15 @@ export function reconcileLiveStateSync() {
           next.lastTurn = maxTurn;
           next.lastActivityAt = now;
           next.updatedAt = now;
-          if (!tab.active) next.unread = true;
+          if (tab.active || next.settled) {
+            next.seenTurn = maxTurn;
+            if (next.settled) next.unread = false;
+          } else {
+            next.unread = true;
+          }
           dirty = true;
         }
-        if (tab.active && next.unread) {
+        if ((tab.active || next.settled) && next.unread) {
           next.unread = false;
           next.seenTurn = next.lastTurn || maxTurn;
           dirty = true;
@@ -4718,9 +4771,15 @@ export function reconcileLiveStateSync() {
         }
 
         // Asymmetric auto-unsettle: entering working / blocked auto-unsettles unless settled mid-turn
+        const isActiveSignal = status === "working" || status === "pending_approval" || status === "awaiting_input";
         const newWorkingSession = Boolean(status === "working" && tab.working_since && next.settledAt && tab.working_since > next.settledAt);
-        const stillSameSettledWork = Boolean(next.settledWhileWorking && status === "working" && !newWorkingSession);
-        if (next.settled && !stillSameSettledWork && (status === "working" || status === "pending_approval" || status === "awaiting_input")) {
+        const stillSameSettledRun = Boolean(
+          next.settledWhileWorking &&
+          isActiveSignal &&
+          next.lastStatus === status &&
+          !newWorkingSession
+        );
+        if (next.settled && !stillSameSettledRun && isActiveSignal) {
           next.settled = false;
           next.settledAt = null;
           next.settledReason = null;
@@ -4728,7 +4787,7 @@ export function reconcileLiveStateSync() {
           next.updatedAt = now;
           dirty = true;
           toUnsettleHost.push(tab.id);
-        } else if (next.settledWhileWorking && status !== "working") {
+        } else if (next.settledWhileWorking && !isActiveSignal) {
           next.settledWhileWorking = false;
           dirty = true;
         }

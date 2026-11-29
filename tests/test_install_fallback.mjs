@@ -338,7 +338,51 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
     console.log("PASS Install-5: Read-only source tree reinstall and uninstall succeed idempotently");
   }
 
-  console.log("\nALL 5 INSTALL FALLBACK TESTS PASSED!");
+  // 6. Reinstalling over an already-running daemon automatically restarts it (even without --start-daemon)
+  {
+    const shortTmpBase = fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
+    const isoRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(shortTmpBase, "hkifb-")));
+    const appHome = path.join(isoRoot, "app");
+    const stateDir = path.join(isoRoot, "state");
+    const coreSock = path.join(isoRoot, "core.sock");
+    const isoEnv = {
+      ...process.env,
+      PATH: noCargoPath,
+      HERDR_APP_HOME: appHome,
+      HERDR_KEEPD_STATE_DIR: stateDir,
+      HERDR_CORE_SOCK: coreSock,
+    };
+    const installedBin = path.join(appHome, "bin", BIN_NAME);
+    try {
+      await execFileAsync(
+        PYTHON,
+        [installScript, "--app-home", appHome, "--prebuilt-bin", DAEMON_BIN, "--no-check", "--no-keys", "--no-programs", "--start-daemon"],
+        { cwd: REPO_ROOT, env: isoEnv }
+      );
+      const stBefore = JSON.parse(execFileSync(installedBin, ["status", "--json"], { env: isoEnv, encoding: "utf8" }));
+      assert.equal(stBefore.running, true, "Initial --start-daemon starts isolated daemon");
+
+      // Reinstall WITHOUT --start-daemon while daemon is running
+      await execFileAsync(
+        PYTHON,
+        [installScript, "--app-home", appHome, "--prebuilt-bin", DAEMON_BIN, "--no-check", "--no-keys", "--no-programs"],
+        { cwd: REPO_ROOT, env: isoEnv }
+      );
+      const stAfter = JSON.parse(execFileSync(installedBin, ["status", "--json"], { env: isoEnv, encoding: "utf8" }));
+      assert.equal(stAfter.running, true, "Reinstall automatically restarts previously running daemon even without --start-daemon");
+      assert.notEqual(stAfter.pid, stBefore.pid, "Daemon was replaced and restarted under a fresh PID");
+      console.log("PASS Install-6: Reinstall restarts previously running herdr-keepd automatically");
+    } finally {
+      if (fs.existsSync(installedBin)) {
+        try {
+          execFileSync(installedBin, ["stop"], { env: isoEnv, stdio: "ignore", timeout: 5000 });
+        } catch {}
+      }
+      fs.rmSync(isoRoot, { recursive: true, force: true });
+    }
+  }
+
+  console.log("\nALL 6 INSTALL FALLBACK TESTS PASSED!");
 } finally {
   if (server) server.close();
   setTreeWritable(tmpRoot, true);
