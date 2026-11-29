@@ -440,7 +440,5 @@ async fn main() {
         }
     };
     telemetry_guard.shutdown();
-    if code != 0 {
-        std::process::exit(code);
-    }
+    std::process::exit(code);
 }
