@@ -4,7 +4,7 @@ use crate::store::{now_ms, Store};
 use futures_util::future::join_all;
 use notify::{Event, RecursiveMode, Watcher};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
@@ -12,6 +12,29 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::time::Duration;
 use tracing::Instrument;
+
+fn main_repo_dir_from_common(common_dir: &str) -> Option<String> {
+    let norm = common_dir.trim().replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    let main = trimmed.strip_suffix("/.git").filter(|s| !s.is_empty())?;
+    if Path::new(main).is_dir() {
+        Some(main.to_string())
+    } else {
+        None
+    }
+}
+
+fn git_config_has_remote(common_dir: Option<&str>, root: &str) -> bool {
+    let cfg_path = if let Some(cd) = common_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Path::new(cd).join("config")
+    } else {
+        Path::new(root).join(".git").join("config")
+    };
+    match std::fs::read_to_string(cfg_path) {
+        Ok(txt) => txt.contains("[remote \""),
+        Err(_) => true,
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct RefreshFoldersResult {
@@ -434,6 +457,7 @@ impl GitPrWorker {
         events: &EventBus,
         core_id: &str,
         root: &str,
+        common_dir: Option<&str>,
         branch: &str,
         poll_secs: i64,
         force: bool,
@@ -469,7 +493,8 @@ impl GitPrWorker {
             }
             tracing::Span::current().record("cache_hit", false);
 
-            let gh_out = {
+            let gh_out = if git_config_has_remote(common_dir, root) {
+                let gh_cwd = common_dir.and_then(main_repo_dir_from_common);
                 let _permit = self.sem.acquire().await.ok()?;
                 let mut gh_cmd = Command::new("gh");
                 gh_cmd
@@ -480,11 +505,13 @@ impl GitPrWorker {
                         "--json",
                         "number,title,url,state,isDraft,headRefName,baseRefName,additions,deletions",
                     ])
-                    .current_dir(root)
+                    .current_dir(gh_cwd.as_deref().unwrap_or(root))
                     .stdin(Stdio::null())
                     .kill_on_drop(true);
                 crate::platform::hide_window_async(&mut gh_cmd);
-                tokio::time::timeout(Duration::from_secs(6), gh_cmd.output()).await
+                Some(tokio::time::timeout(Duration::from_secs(6), gh_cmd.output()).await)
+            } else {
+                None
             };
 
             let checked_at = now_ms();
@@ -505,7 +532,7 @@ impl GitPrWorker {
                 deletions: None,
             };
 
-            if let Ok(Ok(o)) = gh_out {
+            if let Some(Ok(Ok(o))) = gh_out {
                 if o.status.success() {
                     if let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) {
                         rec.none = false;
@@ -579,7 +606,7 @@ impl GitPrWorker {
             let git_results = join_all(git_futs).await;
 
             let mut res = RefreshFoldersResult::default();
-            let mut pr_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut pr_pairs: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
             for entry in git_results.into_iter().flatten() {
                 let (gi, changed) = entry;
                 if changed {
@@ -588,7 +615,7 @@ impl GitPrWorker {
                 if gi.is_git {
                     if let Some(ref br) = gi.branch {
                         if !br.is_empty() && br != "main" && br != "master" {
-                            pr_pairs.insert((gi.root.clone(), br.clone()));
+                            pr_pairs.insert((gi.root.clone(), br.clone()), gi.common_dir.clone());
                         }
                     }
                 }
@@ -597,9 +624,16 @@ impl GitPrWorker {
 
             // Phase 2: concurrent PR refresh across deduplicated (root, branch) pairs
             if !pr_pairs.is_empty() {
-                let pr_futs = pr_pairs.iter().map(|(root, br)| {
+                let pr_futs = pr_pairs.iter().map(|((root, br), common_dir)| {
                     self.refresh_pr_for_branch_detailed(
-                        store, events, core_id, root, br, poll_secs, force,
+                        store,
+                        events,
+                        core_id,
+                        root,
+                        common_dir.as_deref(),
+                        br,
+                        poll_secs,
+                        force,
                     )
                 });
                 let pr_results = join_all(pr_futs).await;
