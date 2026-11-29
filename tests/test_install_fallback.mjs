@@ -63,7 +63,10 @@ function buildPathWithoutCargo(tmpDir) {
   const outEntries = [];
   for (const dir of (process.env.PATH || "").split(path.delimiter)) {
     if (!dir || !fs.existsSync(dir)) continue;
-    const hasCargo = fs.existsSync(path.join(dir, "cargo")) || fs.existsSync(path.join(dir, "cargo.exe"));
+    const hasCargo =
+      fs.existsSync(path.join(dir, "cargo")) ||
+      fs.existsSync(path.join(dir, "cargo.exe")) ||
+      (IS_WIN && (fs.existsSync(path.join(dir, "cargo.cmd")) || fs.existsSync(path.join(dir, "cargo.bat"))));
     if (!hasCargo) {
       outEntries.push(dir);
       continue;
@@ -108,7 +111,7 @@ function expectedHookCmd(exe, args) {
   return `${q} ${args}`;
 }
 
-const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-install-fb-")));
+const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-install-fb-")));
 let server;
 
 try {

@@ -568,11 +568,19 @@ def main() -> int:
             cargo_bin = shutil.which("cargo")
             manifest_toml = root / "server" / "Cargo.toml"
             if cargo_bin and manifest_toml.is_file():
-                build_proc = subprocess.run(
-                    [cargo_bin, "build", "--release", "--manifest-path", str(manifest_toml)],
-                    capture_output=True,
-                    text=True,
+                cargo_cmd = (
+                    [os.environ.get("COMSPEC", "cmd.exe"), "/c", cargo_bin]
+                    if platform == "windows" and cargo_bin.lower().endswith((".cmd", ".bat"))
+                    else [cargo_bin]
                 )
+                try:
+                    build_proc = subprocess.run(
+                        [*cargo_cmd, "build", "--release", "--manifest-path", str(manifest_toml)],
+                        capture_output=True,
+                        text=True,
+                    )
+                except OSError as exc:
+                    build_proc = subprocess.CompletedProcess(cargo_cmd, 1, "", str(exc))
                 built_bin = root / "server" / "target" / "release" / daemon_name
                 if build_proc.returncode == 0 and built_bin.is_file():
                     ok, reason = verify_daemon_binary(built_bin)
