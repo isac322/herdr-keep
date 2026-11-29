@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { focused, spaces, layout } from "herdr";
-import { C, I, UI, t, getState, getSettings, findLayoutNode, formatTimeLeft, formatTimeClock, formatRelativeAge, wakeThread, unsettleThread, dismissWoke, resumeThread, getDaemonStatus, getDaemonPeers, reconnectDaemon, CLIENT_SCHEMA_VERSION, zedBtn } from "./keep_core.js";
+import { C, I, UI, t, getState, getSettings, findLayoutNode, formatTimeLeft, formatTimeClock, formatRelativeAge, wakeThread, unsettleThread, dismissWoke, resumeThread, getDaemonStatus, getDaemonPeers, reconnectDaemon, refreshDaemonPeers, openSettingsDialog, CLIENT_SCHEMA_VERSION, zedBtn } from "./keep_core.js";
 
 export default class KeepBanner extends View {
   render(_cx) {
@@ -13,7 +13,9 @@ export default class KeepBanner extends View {
     const s = getSettings();
     const st = getState();
     const dStatus = getDaemonStatus();
-    const mismatchPeer = getDaemonPeers().find((p) => p?.protocol_mismatch);
+    const dPeers = getDaemonPeers();
+    const mismatchPeer = dPeers.find((p) => p?.protocol_mismatch);
+    const notInstalledPeers = dPeers.filter((p) => p?.state === "not_installed" || p?.error_code === "not_installed");
 
     let bg = c.chrome;
     let iconName = "moon";
@@ -51,6 +53,39 @@ export default class KeepBanner extends View {
       msg = t("daemon.peerIncompatible", {
         name: mismatchPeer.name || mismatchPeer.target || "remote",
         code: mismatchPeer.error_code || "incompatible",
+      });
+    } else if (notInstalledPeers.length > 0) {
+      bg = c.blockedSurface;
+      iconName = "server";
+      iconColor = c.blocked;
+      textColor = c.blocked;
+      if (notInstalledPeers.length === 1) {
+        const np = notInstalledPeers[0];
+        msg = t("daemon.peerNotInstalled", {
+          name: np.name || np.target || "remote",
+        });
+      } else {
+        msg = t("daemon.peersNotInstalled", {
+          names: notInstalledPeers.map((p) => p.name || p.target || "remote").join(", "),
+        });
+      }
+      secondaryBtn = zedBtn(c, {
+        id: "banner-refresh-peers",
+        label: t("common.refresh"),
+        variant: "default",
+        size: "sm",
+        minW: 72,
+        onClick: (_e, cx) => {
+          refreshDaemonPeers().then(() => cx?.notify?.()).catch(() => {});
+        },
+      });
+      primaryBtn = zedBtn(c, {
+        id: "banner-open-machines",
+        label: t("daemon.openMachines"),
+        variant: "warn",
+        size: "sm",
+        minW: 84,
+        onClick: () => openSettingsDialog({ tab: "machines" }),
       });
     } else {
       const f = focused();

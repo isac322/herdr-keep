@@ -26,10 +26,11 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify, RwLock};
 use tokio::time::Duration;
 use tracing::Instrument;
 
@@ -123,6 +124,7 @@ struct PeerConnection {
     local_alias: String,
     req_tx: mpsc::UnboundedSender<PeerRpcRequest>,
     stop_tx: watch::Sender<bool>,
+    retry_notify: Arc<Notify>,
 }
 
 pub struct Hub {
@@ -138,6 +140,7 @@ pub struct Hub {
     alias_to_core: RwLock<BTreeMap<String, String>>,
     core_to_alias: RwLock<BTreeMap<String, String>>,
     last_cleanup: RwLock<Value>,
+    next_fwd_id: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -182,6 +185,7 @@ impl Hub {
             alias_to_core: RwLock::new(BTreeMap::new()),
             core_to_alias: RwLock::new(BTreeMap::new()),
             last_cleanup: RwLock::new(json!({ "running": false, "lastRun": null })),
+            next_fwd_id: AtomicU64::new(1),
             shutdown_tx,
         });
 
@@ -335,8 +339,12 @@ impl Hub {
                 obj.remove("targetCore");
                 obj.remove("machine");
                 obj.remove("on");
+                if matches!(req, DomainRequest::StateSnapshot { .. }) {
+                    // Request single-machine snapshot instead of AllSnapshotsResp
+                    obj.insert("machine".into(), Value::String("local".into()));
+                }
             }
-            let req_id = format!("fwd-{}", now_ms());
+            let req_id = format!("fwd-{}", self.next_fwd_id.fetch_add(1, Ordering::Relaxed));
             let (tx, rx) = oneshot::channel();
             req_tx
                 .send((req_id, method, params, tx))
@@ -523,6 +531,12 @@ impl Hub {
             DomainRequest::PeerRefresh => {
                 let _ = self.core_client.list_machines().await;
                 self.reconcile_peers().await;
+                {
+                    let conns = self.peer_conns.lock().await;
+                    for p in conns.values() {
+                        p.retry_notify.notify_one();
+                    }
+                }
                 let peers: Vec<PeerStatusInfo> =
                     self.peer_statuses.read().await.values().cloned().collect();
                 Ok(json!({ "peers": peers }))
@@ -1325,6 +1339,7 @@ impl Hub {
                 }
                 let (req_tx, req_rx) = mpsc::unbounded_channel();
                 let (stop_tx, stop_rx) = watch::channel(false);
+                let retry_notify = Arc::new(Notify::new());
                 conns.insert(
                     cid.clone(),
                     PeerConnection {
@@ -1332,11 +1347,23 @@ impl Hub {
                         local_alias: name.clone(),
                         req_tx,
                         stop_tx,
+                        retry_notify: Arc::clone(&retry_notify),
                     },
                 );
                 let hub = Arc::clone(self);
                 tokio::spawn(async move {
-                    run_ssh_peer_loop(hub, cid, name, target, via, session, req_rx, stop_rx).await;
+                    run_ssh_peer_loop(
+                        hub,
+                        cid,
+                        name,
+                        target,
+                        via,
+                        session,
+                        req_rx,
+                        stop_rx,
+                        retry_notify,
+                    )
+                    .await;
                 });
             }
         }
@@ -1363,8 +1390,156 @@ fn stamp_machine_alias(snap: &mut MachineStateSnapshot, alias: &str) {
     }
 }
 
+fn stamp_patch_payload_machine(kind: &str, payload: &mut Value, alias: &str) {
+    if let Some(obj) = payload.as_object_mut() {
+        if kind == "upsert_project" || kind == "upsert_git_cache" || kind == "upsert_pr_cache" {
+            obj.insert("machine".into(), Value::String(alias.to_string()));
+        }
+        if let Some(snap_obj) = obj.get_mut("snapshot").and_then(|s| s.as_object_mut()) {
+            snap_obj.insert("machine".into(), Value::String(alias.to_string()));
+        }
+    }
+}
+
+fn apply_remote_patch_to_snapshot(
+    snap: &mut MachineStateSnapshot,
+    seq: i64,
+    kind: &str,
+    entity_id: &str,
+    payload: &Value,
+    alias: &str,
+) {
+    if seq > snap.head_seq {
+        snap.head_seq = seq;
+    }
+    match kind {
+        "upsert_project" => {
+            if let Ok(mut rec) = serde_json::from_value::<ProjectRecord>(payload.clone()) {
+                rec.machine = Some(alias.to_string());
+                let key = if !rec.key.is_empty() {
+                    rec.key.clone()
+                } else {
+                    entity_id.to_string()
+                };
+                snap.projects.insert(key, rec);
+            }
+        }
+        "remove_project" => {
+            snap.projects.remove(entity_id);
+            if let Some(rest) = entity_id.strip_prefix("local::") {
+                snap.projects.remove(&format!("{}::{}", alias, rest));
+                snap.projects.retain(|_, v| v.folder != rest);
+            }
+        }
+        "upsert_thread" => {
+            if let Ok(mut rec) = serde_json::from_value::<ThreadRecord>(payload.clone()) {
+                if let Some(ref mut ts) = rec.snapshot {
+                    ts.machine = Some(alias.to_string());
+                }
+                let key = if !rec.id.is_empty() {
+                    rec.id.clone()
+                } else {
+                    entity_id.to_string()
+                };
+                snap.threads.insert(key, rec);
+            }
+        }
+        "delete_thread" => {
+            snap.threads.remove(entity_id);
+        }
+        "upsert_git_cache" => {
+            if let Ok(mut rec) = serde_json::from_value::<GitInfoRecord>(payload.clone()) {
+                rec.machine = Some(alias.to_string());
+                snap.git_cache.retain(|_, v| v.cwd != rec.cwd);
+                let key = if !entity_id.is_empty() {
+                    entity_id.to_string()
+                } else {
+                    format!("local::{}", rec.cwd)
+                };
+                snap.git_cache.insert(key, rec);
+            }
+        }
+        "upsert_pr_cache" => {
+            if let Ok(mut rec) = serde_json::from_value::<PrInfoRecord>(payload.clone()) {
+                rec.machine = Some(alias.to_string());
+                snap.pr_cache
+                    .retain(|_, v| !(v.root == rec.root && v.branch == rec.branch));
+                let key = if !entity_id.is_empty() {
+                    entity_id.to_string()
+                } else {
+                    format!("local::{}::{}", rec.root, rec.branch)
+                };
+                snap.pr_cache.insert(key, rec);
+            }
+        }
+        "update_settings" if payload.is_object() => {
+            snap.settings = payload.clone();
+        }
+        _ => {}
+    }
+}
+
+async fn emit_remote_patch(
+    hub: &Hub,
+    core_id: &str,
+    local_alias: &str,
+    seq: i64,
+    kind: String,
+    entity_id: String,
+    mut payload: Value,
+) {
+    stamp_patch_payload_machine(&kind, &mut payload, local_alias);
+    {
+        let mut remotes = hub.remote_snapshots.write().await;
+        if let Some(snap) = remotes.get_mut(core_id) {
+            apply_remote_patch_to_snapshot(snap, seq, &kind, &entity_id, &payload, local_alias);
+        }
+    }
+    let _ = hub.events.send(DomainEvent::StatePatch {
+        core_id: core_id.to_string(),
+        machine: Some(local_alias.to_string()),
+        seq,
+        kind,
+        entity_id,
+        payload,
+    });
+}
+
 fn shell_quote_single(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn build_remote_connect_script(session: Option<&str>) -> String {
+    let connect_args = match session {
+        Some(s) if !s.is_empty() => {
+            format!("herdr-keepd connect --session {}", shell_quote_single(s))
+        }
+        _ => "herdr-keepd connect".to_string(),
+    };
+    format!(
+        "PATH=\"$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:$HOME/.local/bin:$HOME/.config/herdr-app/bin:$PATH\"; \
+         if ! command -v herdr-keepd >/dev/null 2>&1; then \
+           printf '%s\\n' '{{\"type\":\"peer_welcome\",\"ok\":false,\"error\":{{\"code\":\"not_installed\",\"message\":\"herdr-keepd is not installed on remote host\"}}}}'; \
+           exit 127; \
+         fi; \
+         exec {}",
+        connect_args
+    )
+}
+
+async fn wait_retry_or_stop(
+    delay: Duration,
+    retry_notify: &Notify,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if *stop_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        _ = retry_notify.notified() => false,
+        res = stop_rx.changed() => res.is_err() || *stop_rx.borrow(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1377,6 +1552,7 @@ async fn run_ssh_peer_loop(
     session: Option<String>,
     mut req_rx: mpsc::UnboundedReceiver<PeerRpcRequest>,
     mut stop_rx: watch::Receiver<bool>,
+    retry_notify: Arc<Notify>,
 ) {
     let mut backoff_ms = 1000u64;
     let mut last_seq: i64 = 0;
@@ -1403,16 +1579,7 @@ async fn run_ssh_peer_loop(
         )
         .await;
 
-        let connect_args = match session.as_deref() {
-            Some(s) if !s.is_empty() => {
-                format!("herdr-keepd connect --session {}", shell_quote_single(s))
-            }
-            _ => "herdr-keepd connect".to_string(),
-        };
-        let remote_script = format!(
-            "PATH=\"$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:$HOME/.local/bin:$HOME/.config/herdr-app/bin:$PATH\"; exec {}",
-            connect_args
-        );
+        let remote_script = build_remote_connect_script(session.as_deref());
         let remote_cmd = format!("sh -c {}", shell_quote_single(&remote_script));
 
         let mut cmd = if via {
@@ -1465,9 +1632,14 @@ async fn run_ssh_peer_loop(
                     },
                 )
                 .await;
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                    _ = stop_rx.changed() => { break; }
+                if wait_retry_or_stop(
+                    Duration::from_millis(backoff_ms),
+                    &retry_notify,
+                    &mut stop_rx,
+                )
+                .await
+                {
+                    break;
                 }
                 backoff_ms = (backoff_ms * 2).min(30_000);
                 continue;
@@ -1475,9 +1647,13 @@ async fn run_ssh_peer_loop(
         };
 
         let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             break;
         };
         let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             break;
         };
         let mut reader = BufReader::new(stdout);
@@ -1495,9 +1671,15 @@ async fn run_ssh_peer_loop(
         line.push('\n');
         if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
             let _ = child.kill().await;
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                _ = stop_rx.changed() => { break; }
+            let _ = child.wait().await;
+            if wait_retry_or_stop(
+                Duration::from_millis(backoff_ms),
+                &retry_notify,
+                &mut stop_rx,
+            )
+            .await
+            {
+                break;
             }
             continue;
         }
@@ -1507,18 +1689,59 @@ async fn run_ssh_peer_loop(
             tokio::time::timeout(Duration::from_secs(12), reader.read_line(&mut welcome_buf)).await;
         let Ok(Ok(n)) = read_ok else {
             let _ = child.kill().await;
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                _ = stop_rx.changed() => { break; }
+            let _ = child.wait().await;
+            if wait_retry_or_stop(
+                Duration::from_millis(backoff_ms),
+                &retry_notify,
+                &mut stop_rx,
+            )
+            .await
+            {
+                break;
             }
             backoff_ms = (backoff_ms * 2).min(30_000);
             continue;
         };
         if n == 0 {
-            let _ = child.kill().await;
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                _ = stop_rx.changed() => { break; }
+            let exit_code = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(Ok(st)) => st.code(),
+                _ => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    None
+                }
+            };
+            if exit_code == Some(127) {
+                update_peer_status(
+                    &hub,
+                    PeerStatusInfo {
+                        core_id: core_id.clone(),
+                        name: local_alias.clone(),
+                        target: target.clone(),
+                        via,
+                        state: "not_installed".into(),
+                        daemon_version: None,
+                        protocol_version: None,
+                        protocol_mismatch: false,
+                        error_code: Some("not_installed".into()),
+                        message: Some("herdr-keepd is not installed on remote host".into()),
+                        head_seq: last_seq,
+                    },
+                )
+                .await;
+                if wait_retry_or_stop(Duration::from_secs(30), &retry_notify, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
+            if wait_retry_or_stop(
+                Duration::from_millis(backoff_ms),
+                &retry_notify,
+                &mut stop_rx,
+            )
+            .await
+            {
+                break;
             }
             backoff_ms = (backoff_ms * 2).min(30_000);
             continue;
@@ -1536,6 +1759,7 @@ async fn run_ssh_peer_loop(
                 .and_then(|v| v.as_str())
                 .unwrap_or("Incompatible remote herdr-keepd")
                 .to_string();
+            let is_not_installed = code == "not_installed";
             update_peer_status(
                 &hub,
                 PeerStatusInfo {
@@ -1543,13 +1767,17 @@ async fn run_ssh_peer_loop(
                     name: local_alias.clone(),
                     target: target.clone(),
                     via,
-                    state: "incompatible".into(),
+                    state: if is_not_installed {
+                        "not_installed".into()
+                    } else {
+                        "incompatible".into()
+                    },
                     daemon_version: welcome
                         .get("local_version")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
                     protocol_version: None,
-                    protocol_mismatch: true,
+                    protocol_mismatch: !is_not_installed,
                     error_code: Some(code),
                     message: Some(msg),
                     head_seq: last_seq,
@@ -1557,9 +1785,14 @@ async fn run_ssh_peer_loop(
             )
             .await;
             let _ = child.kill().await;
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                _ = stop_rx.changed() => { break; }
+            let _ = child.wait().await;
+            let wait_dur = if is_not_installed {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(60)
+            };
+            if wait_retry_or_stop(wait_dur, &retry_notify, &mut stop_rx).await {
+                break;
             }
             continue;
         }
@@ -1592,9 +1825,9 @@ async fn run_ssh_peer_loop(
                 )
                 .await;
                 let _ = child.kill().await;
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                    _ = stop_rx.changed() => { break; }
+                let _ = child.wait().await;
+                if wait_retry_or_stop(Duration::from_secs(60), &retry_notify, &mut stop_rx).await {
+                    break;
                 }
                 continue;
             }
@@ -1610,7 +1843,7 @@ async fn run_ssh_peer_loop(
         let init_req = if last_seq > 0 {
             json!({ "type": "req", "id": "sync-init", "method": "sync.since", "params": { "after_seq": last_seq } })
         } else {
-            json!({ "type": "req", "id": "sync-init", "method": "state.snapshot", "params": {} })
+            json!({ "type": "req", "id": "sync-init", "method": "state.snapshot", "params": { "machine": "local" } })
         };
         let mut init_line = serde_json::to_string(&init_req).unwrap_or_default();
         init_line.push('\n');
@@ -1624,6 +1857,7 @@ async fn run_ssh_peer_loop(
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
                         return;
                     }
                 }
@@ -1648,7 +1882,11 @@ async fn run_ssh_peer_loop(
                         if id == "sync-init" {
                             if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
                                 let res = v.get("result").cloned().unwrap_or(Value::Null);
-                                if let Some(snap_val) = res.get("snapshot") {
+                                let snap_opt = res.get("snapshot").or_else(|| {
+                                    let lcid = res.get("local_core_id").and_then(|x| x.as_str())?;
+                                    res.get("machines").and_then(|m| m.get(lcid))
+                                });
+                                if let Some(snap_val) = snap_opt {
                                     if let Ok(mut ms) = serde_json::from_value::<MachineStateSnapshot>(snap_val.clone()) {
                                         last_seq = ms.head_seq;
                                         stamp_machine_alias(&mut ms, &local_alias);
@@ -1665,14 +1903,7 @@ async fn run_ssh_peer_loop(
                                                 let kind = ev_val.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                                 let eid = ev_val.get("entity_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                                 let payload = ev_val.get("payload").cloned().unwrap_or(Value::Null);
-                                                let _ = hub.events.send(DomainEvent::StatePatch {
-                                                    core_id: core_id.clone(),
-                                                    machine: Some(local_alias.clone()),
-                                                    seq,
-                                                    kind,
-                                                    entity_id: eid,
-                                                    payload,
-                                                });
+                                                emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, eid, payload).await;
                                             }
                                         }
                                     }
@@ -1710,23 +1941,8 @@ async fn run_ssh_peer_loop(
                                 }
                                 let kind = data.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                 let entity_id = data.get("entity_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                                let mut payload = data.get("payload").cloned().unwrap_or(Value::Null);
-                                if let Some(obj) = payload.as_object_mut() {
-                                    if kind == "upsert_project" || kind == "upsert_git_cache" || kind == "upsert_pr_cache" {
-                                        obj.insert("machine".into(), Value::String(local_alias.clone()));
-                                    }
-                                    if let Some(snap_obj) = obj.get_mut("snapshot").and_then(|s| s.as_object_mut()) {
-                                        snap_obj.insert("machine".into(), Value::String(local_alias.clone()));
-                                    }
-                                }
-                                let _ = hub.events.send(DomainEvent::StatePatch {
-                                    core_id: core_id.clone(),
-                                    machine: Some(local_alias.clone()),
-                                    seq,
-                                    kind,
-                                    entity_id,
-                                    payload,
-                                });
+                                let payload = data.get("payload").cloned().unwrap_or(Value::Null);
+                                emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, entity_id, payload).await;
                             }
                         }
                     }
@@ -1735,6 +1951,7 @@ async fn run_ssh_peer_loop(
         }
 
         let _ = child.kill().await;
+        let _ = child.wait().await;
         update_peer_status(
             &hub,
             PeerStatusInfo {
@@ -1752,9 +1969,14 @@ async fn run_ssh_peer_loop(
             },
         )
         .await;
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-            _ = stop_rx.changed() => { break; }
+        if wait_retry_or_stop(
+            Duration::from_millis(backoff_ms),
+            &retry_notify,
+            &mut stop_rx,
+        )
+        .await
+        {
+            break;
         }
         backoff_ms = (backoff_ms * 2).min(30_000);
     }
@@ -1928,5 +2150,200 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
             ("cleanup.run".into(), json!({ "force": force }))
         }
         DomainRequest::PeerRefresh => ("peer.refresh".into(), json!({})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn test_build_remote_connect_script_not_installed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = build_remote_connect_script(None);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("USER", "nobody_herdr_test")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("spawn sh");
+        assert_eq!(out.status.code(), Some(127));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let v: Value = serde_json::from_str(stdout.trim()).expect("json output");
+        assert_eq!(v.get("type").and_then(|x| x.as_str()), Some("peer_welcome"));
+        assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(false));
+        assert_eq!(
+            v.pointer("/error/code").and_then(|x| x.as_str()),
+            Some("not_installed")
+        );
+
+        // When herdr-keepd exists under ~/.local/bin, it is invoked with connect --session <name>
+        let bin_dir = tmp.path().join(".local").join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let fake_bin = bin_dir.join("herdr-keepd");
+        fs::write(&fake_bin, "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n").expect("write fake bin");
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let script_sess = build_remote_connect_script(Some("work"));
+        let ok_out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script_sess)
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("USER", "nobody_herdr_test")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("spawn sh with fake bin");
+        assert!(ok_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&ok_out.stdout).trim(),
+            "ARGS:connect --session work"
+        );
+    }
+
+    #[test]
+    fn test_apply_remote_patch_to_snapshot() {
+        let mut snap = MachineStateSnapshot {
+            core_id: "remote-1".into(),
+            machine: Some("devbox".into()),
+            head_seq: 1,
+            projects: BTreeMap::new(),
+            threads: BTreeMap::new(),
+            settings: json!({}),
+            git_cache: BTreeMap::new(),
+            pr_cache: BTreeMap::new(),
+            machines: Vec::new(),
+            cleanup: json!({}),
+        };
+
+        let proj_payload = json!({
+            "key": "local::/srv/repo",
+            "folder": "/srv/repo",
+            "name": "repo",
+            "createdAt": 10,
+            "updatedAt": 10
+        });
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            2,
+            "upsert_project",
+            "local::/srv/repo",
+            &proj_payload,
+            "devbox",
+        );
+        assert_eq!(snap.head_seq, 2);
+        assert_eq!(
+            snap.projects["local::/srv/repo"].machine.as_deref(),
+            Some("devbox")
+        );
+
+        let thread_payload = json!({
+            "id": "tb-9",
+            "spaceId": "sp-1",
+            "title": "Fix bug",
+            "createdAt": 20,
+            "updatedAt": 20,
+            "lastActivityAt": 20,
+            "snapshot": {
+                "tabId": "tb-9",
+                "agent": "codex",
+                "cwd": "/srv/repo",
+                "title": "Fix bug",
+                "capturedAt": 20
+            }
+        });
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            3,
+            "upsert_thread",
+            "tb-9",
+            &thread_payload,
+            "devbox",
+        );
+        assert_eq!(snap.head_seq, 3);
+        assert_eq!(
+            snap.threads["tb-9"]
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.machine.as_deref()),
+            Some("devbox")
+        );
+
+        let git_payload = json!({
+            "cwd": "/srv/repo",
+            "checkedAt": 30,
+            "isGit": true,
+            "root": "/srv/repo",
+            "branch": "main",
+            "isWorktree": false,
+            "dirty": true,
+            "aheadCount": 1
+        });
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            4,
+            "upsert_git_cache",
+            "local::/srv/repo",
+            &git_payload,
+            "devbox",
+        );
+        assert!(snap.git_cache["local::/srv/repo"].dirty);
+        assert_eq!(
+            snap.git_cache["local::/srv/repo"].machine.as_deref(),
+            Some("devbox")
+        );
+
+        let pr_payload = json!({
+            "root": "/srv/repo",
+            "branch": "feat/x",
+            "checkedAt": 40,
+            "none": false,
+            "number": 42,
+            "title": "Feat X",
+            "state": "OPEN"
+        });
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            5,
+            "upsert_pr_cache",
+            "local::/srv/repo::feat/x",
+            &pr_payload,
+            "devbox",
+        );
+        assert_eq!(snap.pr_cache["local::/srv/repo::feat/x"].number, Some(42));
+        assert_eq!(
+            snap.pr_cache["local::/srv/repo::feat/x"].machine.as_deref(),
+            Some("devbox")
+        );
+
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            6,
+            "update_settings",
+            "settings",
+            &json!({ "prPollSeconds": 30 }),
+            "devbox",
+        );
+        assert_eq!(snap.settings["prPollSeconds"], json!(30));
+
+        // Regression test: older seq never lowers head_seq
+        apply_remote_patch_to_snapshot(&mut snap, 2, "delete_thread", "tb-9", &json!({}), "devbox");
+        assert!(!snap.threads.contains_key("tb-9"));
+        assert_eq!(snap.head_seq, 6);
+
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            7,
+            "remove_project",
+            "local::/srv/repo",
+            &json!({ "key": "local::/srv/repo" }),
+            "devbox",
+        );
+        assert!(snap.projects.is_empty());
+        assert_eq!(snap.head_seq, 7);
     }
 }

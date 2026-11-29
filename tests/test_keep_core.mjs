@@ -1777,5 +1777,139 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.getState().projects["local::/Users/tester"], undefined, "reconcileLiveStateSync prunes stale non-git $HOME project");
   assert.equal(core.getAllProjects().filter((p) => p.folder === "/Users/tester").length, 0);
 
-  console.log("PASS Part I: All 10 UX v2 core requirements verified");
+  // #11: Multi-remote applySingleMachineSnapshot preservation + banner show/hide for not_installed peers
+  const prevBannerHidden = host.layout.children[0].hidden;
+  const prevSpaces11 = host.spaces;
+  const prevFocused11 = host.focused;
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    await new Promise((r) => setTimeout(r, 10));
+    host.wsMockActive = true;
+    host.spaces = [];
+    host.panes = [];
+    host.terminals = [];
+    host.focused = { space: null, tab: null, pane: null };
+    host.layout.children[0].hidden = true;
+    host.rpcHandler = async (method) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: {
+            "local-1": {
+              machine: null,
+              head_seq: 1,
+              projects: {},
+              threads: { "tb-local-old": { id: "tb-local-old", spaceId: "sp-l", title: "Old Local" } },
+              git_cache: {},
+              pr_cache: {},
+              settings: {},
+            },
+            "core-rem-a": {
+              machine: "remote-a",
+              head_seq: 1,
+              projects: {},
+              threads: { "tb-ra1": { id: "tb-ra1", spaceId: "sp-ra", title: "Remote A Thread" } },
+              git_cache: {},
+              pr_cache: {},
+              settings: {},
+            },
+            "core-rem-b": {
+              machine: "remote-b",
+              head_seq: 1,
+              projects: {},
+              threads: { "tb-rb1": { id: "tb-rb1", spaceId: "sp-rb", title: "Remote B Thread" } },
+              git_cache: {},
+              pr_cache: {},
+              settings: {},
+            },
+          },
+          peers: [
+            { core_id: "core-rem-a", name: "remote-a", target: "remote-a", via: false, state: "connected", protocol_mismatch: false },
+            { core_id: "core-rem-b", name: "remote-b", target: "remote-b", via: false, state: "connected", protocol_mismatch: false },
+          ],
+        };
+      }
+      return { ok: true };
+    };
+
+    core.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(core.getState().threads["tb-local-old"]?.title, "Old Local");
+    assert.equal(core.getState().threads["remote-a/tb-ra1"]?.title, "Remote A Thread");
+    assert.equal(core.getState().threads["remote-b/tb-rb1"]?.title, "Remote B Thread");
+
+    // Local state.snapshot event replaces local threads WITHOUT wiping remote threads
+    host.pushWsEvent({
+      type: "event",
+      seq: 2,
+      core_id: "local-1",
+      event: "state.snapshot",
+      data: {
+        snapshot: {
+          core_id: "local-1",
+          machine: null,
+          head_seq: 2,
+          projects: {},
+          threads: { "tb-local-new": { id: "tb-local-new", spaceId: "sp-l", title: "New Local" } },
+          settings: {},
+          git_cache: {},
+          pr_cache: {},
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(core.getState().threads["tb-local-old"], undefined, "Local snapshot replaces stale local threads");
+    assert.equal(core.getState().threads["tb-local-new"]?.title, "New Local");
+    assert.equal(core.getState().threads["remote-a/tb-ra1"]?.title, "Remote A Thread", "Local snapshot keeps remote-a threads");
+    assert.equal(core.getState().threads["remote-b/tb-rb1"]?.title, "Remote B Thread", "Local snapshot keeps remote-b threads");
+
+    // not_installed peer unhides banner via layout.show, then hides when connected
+    host.pushWsEvent({
+      type: "event",
+      event: "peer.status",
+      data: {
+        core_id: "core-rem-miss",
+        name: "remote-miss",
+        target: "remote-miss",
+        via: false,
+        state: "not_installed",
+        error_code: "not_installed",
+        protocol_mismatch: false,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    host.runs.length = 0;
+    core.reconcileLiveStateSync();
+    assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "banner"), "reconcileLiveStateSync shows banner when peer is not_installed");
+
+    host.layout.children[0].hidden = false;
+    host.pushWsEvent({
+      type: "event",
+      event: "peer.status",
+      data: {
+        core_id: "core-rem-miss",
+        name: "remote-miss",
+        target: "remote-miss",
+        via: false,
+        state: "connected",
+        error_code: null,
+        protocol_mismatch: false,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    host.runs.length = 0;
+    core.reconcileLiveStateSync();
+    assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "banner"), "reconcileLiveStateSync hides banner once peer is connected");
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+    host.layout.children[0].hidden = prevBannerHidden;
+    host.spaces = prevSpaces11;
+    host.focused = prevFocused11;
+    host.shared.delete("keep.daemonStatus");
+    host.shared.delete("keep.daemonPeers");
+  }
+
+  console.log("PASS Part I: All 11 UX v2 + multi-remote core requirements verified");
 }

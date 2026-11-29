@@ -1653,8 +1653,16 @@ export default class KeepSidebar extends View {
                     const needsAttn =
                       dStatus.status === "incompatible" ||
                       (dStatus.status === "disconnected" && Boolean(dStatus.errorCode)) ||
-                      dPeers.some((p) => p?.protocol_mismatch) ||
-                      remoteMachines.some((m) => m.state === "needs_login" || m.state === "unreachable" || m.layout === "unavailable" || m.protocolMismatch);
+                      dPeers.some((p) => p?.protocol_mismatch || p?.state === "not_installed" || p?.error_code === "not_installed") ||
+                      remoteMachines.some(
+                        (m) =>
+                          m.state === "needs_login" ||
+                          m.state === "unreachable" ||
+                          m.layout === "unavailable" ||
+                          m.protocolMismatch ||
+                          m.daemonState === "not_installed" ||
+                          m.daemonErrorCode === "not_installed"
+                      );
                     return footerBadgeBtn(
                       "sb-footer-machines",
                       "server",
