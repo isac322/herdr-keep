@@ -1,5 +1,5 @@
 use crate::config::{home_dir, DaemonPaths};
-use crate::core_client::{CoreClient, CoreUpdate};
+use crate::core_client::{CoreClient, CorePane, CoreTab, CoreUpdate};
 use crate::protocol::domain::{
     DomainEvent, DomainRequest, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PeerStatusInfo,
     PrInfoRecord, ProjectRecord, SchemaRange, TargetSpec, ThreadRecord, ThreadSnapshot,
@@ -15,7 +15,7 @@ use crate::workers::fs_api::{
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
     build_resume_command, is_home_folder, is_scratch_folder, normalize_folder, pick_distinct_color,
-    unload_local_thread,
+    pick_highest_status, unload_local_thread,
 };
 use crate::workers::scheduler::{
     maybe_remove_worktree, resolve_project_cleanup_rule, run_storage_cleanup, spawn_background_loop,
@@ -662,10 +662,36 @@ impl Hub {
                 let now = now_ms();
                 let mut m = self.get_or_init_thread(&tab_id, now);
                 if settled {
+                    let cs = self.core_client.snapshot().await;
+                    let tab_panes: Vec<&CorePane> =
+                        cs.panes.iter().filter(|p| p.tab == tab_id).collect();
+                    let fallback_tab = CoreTab {
+                        id: tab_id.clone(),
+                        ..Default::default()
+                    };
+                    let tab_ref = cs
+                        .spaces
+                        .iter()
+                        .flat_map(|sp| sp.tabs.iter())
+                        .find(|t| t.id == tab_id)
+                        .unwrap_or(&fallback_tab);
+                    let (live_status, max_turn, _, _) =
+                        pick_highest_status(&tab_panes, &cs.terminals, tab_ref);
+                    if live_status != "idle" {
+                        m.last_status = live_status;
+                    }
+                    if max_turn > m.last_turn {
+                        m.last_turn = max_turn;
+                    }
                     m.settled = true;
                     m.settled_at = Some(now);
                     m.settled_reason = Some(reason.unwrap_or_else(|| "manual".to_string()));
-                    m.settled_while_working = m.last_status == "working";
+                    m.settled_while_working = matches!(
+                        m.last_status.as_str(),
+                        "working" | "pending_approval" | "awaiting_input"
+                    );
+                    m.unread = false;
+                    m.seen_turn = m.seen_turn.max(m.last_turn);
                     m.snoozed_until = None;
                     m.snoozed_at = None;
                     m.woke_from_snooze = false;
@@ -787,6 +813,8 @@ impl Hub {
                     if m.settled_at.is_none() {
                         m.settled_at = Some(now);
                     }
+                    m.unread = false;
+                    m.seen_turn = m.seen_turn.max(m.last_turn);
                     m.pinned_at = None;
                     m.snoozed_until = None;
                 } else {
@@ -2473,5 +2501,142 @@ mod tests {
             machine: Some("devbox".into()),
         };
         assert!(t_remote.is_explicit_remote("core-local"));
+    }
+
+    #[tokio::test]
+    async fn test_thread_settle_tracks_blocked_status_and_clears_unread() {
+        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab, CoreTerminal};
+
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let events = EventBus::new(64);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let mut terms = BTreeMap::new();
+        terms.insert(
+            "term-1".into(),
+            CoreTerminal {
+                address: "term-1".into(),
+                status: "pending_approval".into(),
+                term_state: "live".into(),
+                turn: 7,
+                agent: "claude".into(),
+                ..Default::default()
+            },
+        );
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                core_id: Some("core-local".into()),
+                connected: true,
+                terminals: terms,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "demo".into(),
+                    tabs: vec![CoreTab {
+                        id: "tb-blk".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                panes: vec![CorePane {
+                    pane: "p1".into(),
+                    tab: "tb-blk".into(),
+                    space: "sp1".into(),
+                    terminal: Some("term-1".into()),
+                    status: "pending_approval".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+
+        let now = now_ms();
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-blk".into(),
+                space_id: "sp1".into(),
+                title: "Blocked Thread".into(),
+                title_source: "manual".into(),
+                _last_seen_tab_name: String::new(),
+                jsonl_title: String::new(),
+                jsonl_title_checked_at: 0,
+                session_discovery_checked_at: 0,
+                created_at: now - 1000,
+                updated_at: now - 1000,
+                last_activity_at: now - 1000,
+                last_status: "idle".into(),
+                working_since: None,
+                working_left_at: None,
+                settled: false,
+                settled_at: None,
+                settled_reason: None,
+                settled_while_working: false,
+                snoozed_until: None,
+                snoozed_at: None,
+                woke_from_snooze: false,
+                pinned_at: None,
+                archived_at: None,
+                seen_turn: 2,
+                last_turn: 4,
+                unread: true,
+                unloaded: false,
+                unloaded_at: None,
+                dormant_pane_synced: true,
+                pending_close_panes: vec![],
+                snapshot: None,
+            })
+            .expect("seed tb-blk");
+
+        let (shutdown_tx, _) = watch::channel(false);
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-local".into()),
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut paths = DaemonPaths::resolve(Some("test"), Some(0));
+        paths.app_home = tmp.path().to_path_buf();
+        let hub = Arc::new(Hub {
+            paths,
+            store: Arc::clone(&store),
+            core_client,
+            git_pr,
+            events,
+            local_core_id: RwLock::new("core-local".into()),
+            cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
+            scheduler_notify: Arc::new(Notify::new()),
+            peer_conns: Mutex::new(BTreeMap::new()),
+            peer_statuses: RwLock::new(BTreeMap::new()),
+            remote_snapshots: RwLock::new(BTreeMap::new()),
+            alias_to_core: RwLock::new(BTreeMap::new()),
+            core_to_alias: RwLock::new(BTreeMap::new()),
+            last_cleanup: RwLock::new(json!({ "running": false })),
+            next_fwd_id: AtomicU64::new(1),
+            shutdown_tx,
+        });
+        let codec = codec_for(1).expect("codec v1");
+        let res = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadSettle {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-blk".into(),
+                    settled: true,
+                    reason: Some("manual".into()),
+                },
+            )
+            .await
+            .expect("thread.settle ok");
+
+        let stored = store.get_thread("tb-blk").unwrap().unwrap();
+        assert!(stored.settled);
+        assert!(stored.settled_while_working);
+        assert_eq!(stored.last_status, "pending_approval");
+        assert_eq!(stored.last_turn, 7);
+        assert_eq!(stored.seen_turn, 7);
+        assert!(!stored.unread);
+        assert_eq!(res["thread"]["settledWhileWorking"], json!(true));
+        assert_eq!(res["thread"]["unread"], json!(false));
     }
 }

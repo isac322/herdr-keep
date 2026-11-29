@@ -1871,6 +1871,81 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.getState().threads["remote-a/tb-ra1"]?.title, "Remote A Thread", "Local snapshot keeps remote-a threads");
     assert.equal(core.getState().threads["remote-b/tb-rb1"]?.title, "Remote B Thread", "Local snapshot keeps remote-b threads");
 
+    // Reconnecting full snapshot that omits remote-b while peer state is reconnecting preserves remote-b settled threads
+    core.mutateState((d) => {
+      if (d.threads["remote-b/tb-rb1"]) {
+        d.threads["remote-b/tb-rb1"].settled = true;
+        d.threads["remote-b/tb-rb1"].settledAt = 123456;
+      }
+    });
+    host.rpcHandler = async (method) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: {
+            "local-1": {
+              machine: null,
+              head_seq: 3,
+              projects: {},
+              threads: { "tb-local-new": { id: "tb-local-new", spaceId: "sp-l", title: "New Local" } },
+              git_cache: {},
+              pr_cache: {},
+              settings: {},
+            },
+            "core-rem-a": {
+              machine: "remote-a",
+              head_seq: 2,
+              projects: {},
+              threads: { "tb-ra1": { id: "tb-ra1", spaceId: "sp-ra", title: "Remote A Thread" } },
+              git_cache: {},
+              pr_cache: {},
+              settings: {},
+            },
+          },
+          peers: [
+            { core_id: "core-rem-a", name: "remote-a", target: "remote-a", via: false, state: "connected", protocol_mismatch: false },
+            { core_id: "core-rem-b", name: "remote-b", target: "remote-b", via: false, state: "reconnecting", protocol_mismatch: false },
+          ],
+        };
+      }
+      return { ok: true };
+    };
+    await core.reconnectDaemon();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      core.getState().threads["remote-b/tb-rb1"]?.settled,
+      true,
+      "applyServerFullSnapshot preserves settled remote threads while peer is reconnecting"
+    );
+
+    // Once peer disappears (removed or permanently dropped from peers), full snapshot prunes stale remote entries
+    host.rpcHandler = async (method) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: {
+            "local-1": {
+              machine: null,
+              head_seq: 4,
+              projects: {},
+              threads: { "tb-local-new": { id: "tb-local-new", spaceId: "sp-l", title: "New Local" } },
+              git_cache: {},
+              pr_cache: {},
+              settings: {},
+            },
+          },
+          peers: [
+            { core_id: "core-rem-a", name: "remote-a", target: "remote-a", via: false, state: "unreachable", protocol_mismatch: false },
+          ],
+        };
+      }
+      return { ok: true };
+    };
+    await core.reconnectDaemon();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(core.getState().threads["remote-b/tb-rb1"], undefined, "Removed remote peer threads are cleaned up on next full snapshot");
+    assert.equal(core.getState().threads["remote-a/tb-ra1"], undefined, "Unreachable peer omitted from machines & not transient is pruned");
+
     // not_installed peer unhides banner via layout.show, then hides when connected
     host.pushWsEvent({
       type: "event",
@@ -2051,6 +2126,101 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.isWindowsDriveRoot("C:/repo"), false);
   assert.equal(core.parentDir("C:\\repo"), "C:/");
   assert.equal(core.parentDir("C:/"), "C:/");
+
+  // 8. Settled while blocked, settled unread clearing, and silent settle/snooze/archive (no toast)
+  {
+    const nowJ8 = Date.now();
+    // classifyThread: settled while pending_approval stays settled, settled -> working auto-unsettles, settled while working -> blocked auto-unsettles
+    const blkSettled = core.classifyThread(
+      mkTab({ settled: true }),
+      mkSpace(),
+      { id: "tb1", lastStatus: "pending_approval", settled: true, settledAt: nowJ8 - 1000, settledWhileWorking: true, unread: true, seenTurn: 1, lastTurn: 3 },
+      baseSettings,
+      baseSt,
+      [mkPane("t1", "blocked")],
+      mkTermMap("t1", "blocked", 5),
+      nowJ8
+    );
+    assert.equal(blkSettled.settled, true, "classifyThread keeps pending_approval thread settled when settledWhileWorking=true and lastStatus=pending_approval");
+    assert.equal(blkSettled.shelf, "settled");
+    assert.equal(blkSettled.unread, false, "settled thread never reports unread=true");
+
+    const blkResumed = core.classifyThread(
+      mkTab({ settled: true, working_since: nowJ8 }),
+      mkSpace(),
+      { id: "tb1", lastStatus: "awaiting_input", settled: true, settledAt: nowJ8 - 1000, settledWhileWorking: true },
+      baseSettings,
+      baseSt,
+      [mkPane("t1", "working")],
+      mkTermMap("t1", "working"),
+      nowJ8
+    );
+    assert.equal(blkResumed.settled, false, "classifyThread auto-unsettles when awaiting_input transitions to working");
+    assert.equal(blkResumed.shelf, "working");
+
+    const workToBlocked = core.classifyThread(
+      mkTab({ settled: true }),
+      mkSpace(),
+      { id: "tb1", lastStatus: "working", settled: true, settledAt: nowJ8 - 1000, settledWhileWorking: true },
+      baseSettings,
+      baseSt,
+      [mkPane("t1", "blocked")],
+      mkTermMap("t1", "blocked"),
+      nowJ8
+    );
+    assert.equal(workToBlocked.settled, false, "classifyThread auto-unsettles when working transitions to pending_approval");
+    assert.equal(workToBlocked.isBlocked, true);
+    assert.equal(workToBlocked.shelf, "active");
+
+    // reconcileLiveStateSync heals stale unread & keeps pending_approval settled
+    resetHost({
+      tab: mkTab({ settled: true, active: false }),
+      agentStatus: "blocked",
+      metaOverride: {
+        lastStatus: "pending_approval",
+        settled: true,
+        settledAt: nowJ8 - 1000,
+        settledWhileWorking: true,
+        unread: true,
+        seenTurn: 1,
+        lastTurn: 1,
+      },
+    });
+    core.reconcileLiveStateSync();
+    const recAfter = core.getState().threads.tb1;
+    assert.equal(recAfter.settled, true);
+    assert.equal(recAfter.unread, false);
+    assert.equal(recAfter.seenTurn, 1);
+
+    // settleThread / snoozeThread / archiveThread emit no toast and clear unread
+    resetHost({
+      tab: mkTab({ active: false }),
+      agentStatus: "blocked",
+      metaOverride: { lastStatus: "pending_approval", unread: true, seenTurn: 1, lastTurn: 2 },
+    });
+    host.terminals[0].turn = 4;
+    core.clearToast();
+    core.settleThread("tb1", "manual");
+    assert.equal(core.getState().ui.toast, null, "settleThread emits no toast");
+    assert.equal(core.getState().threads.tb1.settledWhileWorking, true, "settleThread marks pending_approval as settledWhileWorking");
+    assert.equal(core.getState().threads.tb1.lastStatus, "pending_approval");
+    assert.equal(core.getState().threads.tb1.lastTurn, 4);
+    assert.equal(core.getState().threads.tb1.seenTurn, 4);
+    assert.equal(core.getState().threads.tb1.unread, false);
+
+    core.unsettleThread("tb1");
+    core.snoozeThread("tb1", Date.now() + 60_000);
+    assert.equal(core.getState().ui.toast, null, "snoozeThread emits no toast");
+
+    host.panes[0].status = "idle";
+    host.terminals[0].status = "idle";
+    host.agents[0].status = "idle";
+    core.wakeThread("tb1");
+    core.markUnread("tb1", true);
+    core.archiveThread("tb1", true);
+    assert.equal(core.getState().ui.toast, null, "archiveThread emits no toast");
+    assert.equal(core.getState().threads.tb1.unread, false);
+  }
 
   console.log("PASS Part J: Static icon/i18n/font parity, machine reset, omp/omo, unsettle skipAutoResume, syncHostChrome & Windows path checks");
 }

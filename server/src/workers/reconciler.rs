@@ -729,15 +729,16 @@ pub async fn reconcile_local_once(
                     }
 
                     // Working hysteresis & transitions
-                    let settled_same_run = next.settled_while_working
-                        && next.last_status == "working"
-                        && !next
-                            .settled_at
-                            .is_some_and(|sa| work_since.is_some_and(|ws| ws > sa));
                     let is_active_signal = matches!(
                         status.as_str(),
                         "working" | "pending_approval" | "awaiting_input"
                     );
+                    let settled_same_run = next.settled_while_working
+                        && is_active_signal
+                        && next.last_status == status
+                        && !next
+                            .settled_at
+                            .is_some_and(|sa| work_since.is_some_and(|ws| ws > sa));
                     if next.settled && !settled_same_run && is_active_signal {
                         next.settled = false;
                         next.settled_at = None;
@@ -784,15 +785,19 @@ pub async fn reconcile_local_once(
                             next.last_status = status.clone();
                             next.working_since = None;
                             next.working_left_at = None;
+                            next.settled_while_working = false;
                             next.last_activity_at = now;
                             finished_tabs.push((tab.id.clone(), sp.folder.clone()));
-                            if !tab.active {
+                            if !tab.active && !next.settled {
                                 next.unread = true;
                             }
                             dirty = true;
                         }
                     } else if next.last_status != status {
                         next.last_status = status.clone();
+                        if !is_active_signal && next.settled_while_working {
+                            next.settled_while_working = false;
+                        }
                         next.last_activity_at = now;
                         dirty = true;
                     }
@@ -800,14 +805,17 @@ pub async fn reconcile_local_once(
                     if max_turn > next.last_turn {
                         next.last_turn = max_turn;
                         next.last_activity_at = now;
-                        if tab.active {
+                        if tab.active || next.settled {
                             next.seen_turn = max_turn;
+                            if next.settled && next.unread {
+                                next.unread = false;
+                            }
                         } else {
                             next.unread = true;
                         }
                         dirty = true;
                     }
-                    if tab.active && next.unread {
+                    if (tab.active || next.settled) && next.unread {
                         next.unread = false;
                         next.seen_turn = next.last_turn;
                         dirty = true;
@@ -907,7 +915,11 @@ pub async fn reconcile_local_once(
                         woke_from_snooze: false,
                         pinned_at: None,
                         archived_at: None,
-                        seen_turn: if tab.active { max_turn } else { 0 },
+                        seen_turn: if tab.active || tab.settled {
+                            max_turn
+                        } else {
+                            0
+                        },
                         last_turn: max_turn,
                         unread: false,
                         unloaded: false,
@@ -1884,5 +1896,212 @@ mod tests {
             &mut pending,
         );
         assert_eq!(pending.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_settled_while_blocked_and_prevents_settled_unread() {
+        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
+
+        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let events = EventBus::new(64);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let git_pr = GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let now = now_ms();
+
+        let make_snap = |status: &str, status_kind: &str, turn: i64, active: bool| {
+            let mut terminals = BTreeMap::new();
+            terminals.insert(
+                "term-1".into(),
+                CoreTerminal {
+                    address: "term-1".into(),
+                    status: status.into(),
+                    status_kind: status_kind.into(),
+                    term_state: "live".into(),
+                    turn,
+                    agent: "claude".into(),
+                    ..Default::default()
+                },
+            );
+            CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                terminals,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "demo".into(),
+                    folder: String::new(),
+                    tabs: vec![CoreTab {
+                        id: "tb1".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        name: "Thread 1".into(),
+                        named: true,
+                        active,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                panes: vec![CorePane {
+                    pane: "p1".into(),
+                    tab: "tb1".into(),
+                    space: "sp1".into(),
+                    terminal: Some("term-1".into()),
+                    status: status.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        };
+
+        // 1. Thread settled while pending_approval stays settled while still pending_approval
+        let rec_blocked = ThreadRecord {
+            id: "tb1".into(),
+            space_id: "sp1".into(),
+            title: "Blocked Settled".into(),
+            title_source: "manual".into(),
+            _last_seen_tab_name: "Thread 1".into(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
+            created_at: now - 10_000,
+            updated_at: now - 5_000,
+            last_activity_at: now - 5_000,
+            last_status: "pending_approval".into(),
+            working_since: None,
+            working_left_at: None,
+            settled: true,
+            settled_at: Some(now - 2_000),
+            settled_reason: Some("manual".into()),
+            settled_while_working: true,
+            snoozed_until: None,
+            snoozed_at: None,
+            woke_from_snooze: false,
+            pinned_at: None,
+            archived_at: None,
+            seen_turn: 3,
+            last_turn: 3,
+            unread: true, // stale unread flag should also heal
+            unloaded: false,
+            unloaded_at: None,
+            dormant_pane_synced: true,
+            pending_close_panes: vec![],
+            snapshot: None,
+        };
+        store.upsert_thread(&rec_blocked).expect("seed tb1");
+        let mut rstate = ReconcileState::default();
+
+        core_client
+            .set_snapshot_for_test(make_snap("pending_approval", "", 5, false))
+            .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let after_blocked = store.get_thread("tb1").unwrap().unwrap();
+        assert!(
+            after_blocked.settled,
+            "thread settled while pending_approval must stay settled"
+        );
+        assert!(after_blocked.settled_while_working);
+        assert_eq!(after_blocked.last_turn, 5);
+        assert_eq!(after_blocked.seen_turn, 5);
+        assert!(
+            !after_blocked.unread,
+            "settled thread must clear unread and advance seen_turn"
+        );
+
+        // 2. Transitioning pending_approval -> working auto-unsettles immediately
+        core_client
+            .set_snapshot_for_test(make_snap("working", "", 5, false))
+            .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let after_resumed = store.get_thread("tb1").unwrap().unwrap();
+        assert!(
+            !after_resumed.settled,
+            "transition from settled pending_approval -> working must auto-unsettle"
+        );
+        assert!(!after_resumed.settled_while_working);
+        assert_eq!(after_resumed.last_status, "working");
+
+        // 3. Thread settled while working auto-unsettles when transitioning to pending_approval
+        let mut rec_working = after_resumed;
+        rec_working.settled = true;
+        rec_working.settled_at = Some(now);
+        rec_working.settled_reason = Some("manual".into());
+        rec_working.settled_while_working = true;
+        rec_working.last_status = "working".into();
+        store.upsert_thread(&rec_working).expect("seed working tb1");
+
+        core_client
+            .set_snapshot_for_test(make_snap("pending_approval", "", 5, false))
+            .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let after_hit_approval = store.get_thread("tb1").unwrap().unwrap();
+        assert!(
+            !after_hit_approval.settled,
+            "transition from settled working -> pending_approval must auto-unsettle"
+        );
+
+        // 4. Settled completed thread with advancing turn keeps unread == false
+        let mut rec_done = after_hit_approval;
+        rec_done.settled = true;
+        rec_done.settled_at = Some(now);
+        rec_done.settled_reason = Some("manual".into());
+        rec_done.settled_while_working = false;
+        rec_done.last_status = "completed".into();
+        rec_done.unread = false;
+        store.upsert_thread(&rec_done).expect("seed done tb1");
+
+        core_client
+            .set_snapshot_for_test(make_snap("completed", "", 9, false))
+            .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let after_turn_bump = store.get_thread("tb1").unwrap().unwrap();
+        assert!(after_turn_bump.settled);
+        assert_eq!(after_turn_bump.last_turn, 9);
+        assert_eq!(after_turn_bump.seen_turn, 9);
+        assert!(!after_turn_bump.unread);
     }
 }

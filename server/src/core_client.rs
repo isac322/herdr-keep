@@ -185,6 +185,11 @@ impl CoreClient {
         self.snapshot.read().await.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn set_snapshot_for_test(&self, next: CoreSnapshot) {
+        *self.snapshot.write().await = next;
+    }
+
     pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         let span = tracing::info_span!("core_client.call_rpc", rpc.method = method);
         async move {
@@ -594,7 +599,12 @@ fn normalize_core_status(raw_state: &str, status_kind: &str) -> String {
     }
 }
 
-fn apply_status_value(entry: &mut CoreTerminal, v: &Value, status_ms: Option<i64>) {
+fn apply_status_value(
+    entry: &mut CoreTerminal,
+    v: &Value,
+    status_ms: Option<i64>,
+    fallback_now: bool,
+) {
     let prev_status = entry.status.clone();
     match v {
         Value::String(s) => {
@@ -630,7 +640,11 @@ fn apply_status_value(entry: &mut CoreTerminal, v: &Value, status_ms: Option<i64
     }
     if entry.status == "working" {
         if prev_status != "working" || entry.working_since.is_none() {
-            entry.working_since = status_ms.or_else(|| Some(crate::store::now_ms()));
+            entry.working_since = if fallback_now {
+                status_ms.or_else(|| Some(crate::store::now_ms()))
+            } else {
+                status_ms
+            };
         }
     } else {
         entry.working_since = None;
@@ -723,7 +737,7 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                     .and_then(|x| x.as_i64());
 
                 if let Some(st_val) = payload.get("status") {
-                    apply_status_value(entry, st_val, status_ms);
+                    apply_status_value(entry, st_val, status_ms, true);
                 } else if kind == "finished" {
                     let exit_code = payload
                         .get("exit_code")
@@ -1083,7 +1097,7 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         .or_else(|| v.get("working_since"))
         .and_then(|x| x.as_i64());
     if let Some(st_val) = v.get("status") {
-        apply_status_value(&mut term, st_val, status_ms);
+        apply_status_value(&mut term, st_val, status_ms, false);
     }
     Some(term)
 }
@@ -1419,5 +1433,27 @@ mod tests {
         assert_eq!(t.program, "agy");
         assert_eq!(t.cwd, "/tmp/repo/sub");
         assert_eq!(t.turn, 1);
+    }
+
+    #[test]
+    fn parse_terminal_working_without_status_ms_keeps_working_since_none() {
+        let without_ms = parse_terminal(&json!({
+            "address": "t-noms",
+            "status": { "app": "claude", "state": "working" },
+            "turn": 2
+        }))
+        .expect("parse terminal without status_ms");
+        assert_eq!(without_ms.status, "working");
+        assert_eq!(without_ms.working_since, None);
+
+        let with_ms = parse_terminal(&json!({
+            "address": "t-withms",
+            "status": { "app": "claude", "state": "working" },
+            "status_ms": 999_888i64,
+            "turn": 2
+        }))
+        .expect("parse terminal with status_ms");
+        assert_eq!(with_ms.status, "working");
+        assert_eq!(with_ms.working_since, Some(999_888i64));
     }
 }

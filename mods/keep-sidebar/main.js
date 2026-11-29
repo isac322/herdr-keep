@@ -969,7 +969,12 @@ export default class KeepSidebar extends View {
       const attnSet = new Set();
       const attnRows = s.uxGroupAttention
         ? visible
-            .filter((i) => i.isBlocked || i.wokeFromSnooze || i.unread || i.liveStatus === "completed")
+            .filter(
+              (i) =>
+                !i.settled &&
+                !i.snoozedActive &&
+                (i.isBlocked || i.wokeFromSnooze || i.unread || i.liveStatus === "completed")
+            )
             .sort((a, b) => b[sortBy] - a[sortBy])
         : [];
       for (const a of attnRows) attnSet.add(a.tabId);

@@ -1022,6 +1022,45 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.ok(initIds.includes("sb-footer-mode"), "ZU footer includes Inbox / By Project mode chip");
   assert.ok(initIds.includes("sec-hdr-working") && initIds.includes("sec-hdr-snoozed") && initIds.includes("sec-hdr-settled"));
 
+  // uxGroupAttention must NEVER hoist settled/snoozed threads out of their bottom shelves even when completed/unread
+  const prevSettledMeta = { ...core.getState().threads.tb3 };
+  const prevSnoozedMeta = { ...core.getState().threads.tb4 };
+  const prevTab3Status = host.spaces[0].tabs[2].status;
+  const prevTerm4Status = host.terminals[2].status;
+  const prevPane4Status = host.panes[3].status;
+  const prevAg4Status = host.agents[2].status;
+  try {
+    core.updateSettings({ uxGroupAttention: true });
+    host.spaces[0].tabs[2].status = "done";
+    host.terminals[2].status = "done";
+    host.panes[3].status = "done";
+    host.agents[2].status = "done";
+    core.mutateState((d) => {
+      if (d.threads.tb3) {
+        d.threads.tb3.unread = true;
+        d.threads.tb3.lastStatus = "completed";
+      }
+      if (d.threads.tb4) {
+        d.threads.tb4.unread = true;
+        d.threads.tb4.lastStatus = "completed";
+      }
+    });
+    const attnIds = collectIds(getTree());
+    assert.ok(!attnIds.includes("th-item-tb3"), "uxGroupAttention keeps settled completed/unread thread off top Attention section");
+    assert.ok(!attnIds.includes("th-item-tb4"), "uxGroupAttention keeps actively snoozed completed/unread thread off top Attention section");
+    assert.ok(!attnIds.includes("sb-hdr-attn"), "Attention shelf omits settled/snoozed threads so empty header is hidden");
+  } finally {
+    core.updateSettings({ uxGroupAttention: false });
+    host.spaces[0].tabs[2].status = prevTab3Status;
+    host.terminals[2].status = prevTerm4Status;
+    host.panes[3].status = prevPane4Status;
+    host.agents[2].status = prevAg4Status;
+    core.mutateState((d) => {
+      d.threads.tb3 = prevSettledMeta;
+      d.threads.tb4 = prevSnoozedMeta;
+    });
+  }
+
   // Working shelf starts expanded by default while Snoozed & Settled start collapsed
   assert.ok(initIds.includes("th-item-tb2"), "Working shelf starts expanded by default");
   assert.ok(!initIds.includes("th-item-tb3"), "Settled shelf starts collapsed by default");

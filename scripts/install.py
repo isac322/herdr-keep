@@ -235,6 +235,27 @@ def verify_daemon_binary(bin_path: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
+def is_daemon_running(bin_path: Path | None, env: dict | None = None) -> bool:
+    if bin_path is None or not bin_path.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "status", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return False
+    try:
+        return bool(json.loads(proc.stdout).get("running"))
+    except ValueError:
+        return False
+
+
 def _http_fetch_bytes(url: str, timeout: int) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "herdr-keep-installer"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -247,6 +268,7 @@ def try_download_prebuilt_daemon(
     daemon_name: str,
     daemon_dest: Path,
     target_platform: str,
+    daemon_env: dict | None = None,
 ) -> tuple[bool, str]:
     base = base_url.rstrip("/")
     sums_url = f"{base}/SHA256SUMS.txt"
@@ -324,7 +346,7 @@ def try_download_prebuilt_daemon(
             return False, f"downloaded binary failed smoke check ({reason})"
 
         if daemon_dest.is_file():
-            subprocess.run([str(daemon_dest), "stop"], capture_output=True)
+            subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
         copy_file_atomic(tmp_bin, daemon_dest)
         if target_platform != "windows":
             set_exec_bit(daemon_dest)
@@ -434,7 +456,7 @@ def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
         return
     client_cfg = schema_cfg.get("client") or {}
     schema_v = int(client_cfg.get("schema_version", 1))
-    rel_v = str(client_cfg.get("release_version") or "0.1.4")
+    rel_v = str(client_cfg.get("release_version") or "0.1.5")
     content = (
         "// Auto-synced from protocol/schema_version.json by scripts/install.py.\n"
         "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.\n\n"
@@ -482,7 +504,7 @@ def main() -> int:
         ledger = {}
 
     ledger["name"] = manifest.get("name", "herdr-keep")
-    ledger["version"] = manifest.get("version", "0.1.4")
+    ledger["version"] = manifest.get("version", "0.1.5")
     layout_name = manifest.get("layout", "keep")
     mods_dir = app_home / "mods"
 
@@ -555,10 +577,12 @@ def main() -> int:
     hook_daemon_cmd = str(daemon_dest)
     daemon_installed = False
     daemon_source = "script-fallback"
+    daemon_env = {**os.environ, "HERDR_APP_HOME": str(app_home)}
+    daemon_was_running = is_daemon_running(daemon_dest, daemon_env)
 
     if args.use_path_daemon:
         if daemon_dest.is_file() or daemon_dest.is_symlink():
-            subprocess.run([str(daemon_dest), "stop"], capture_output=True)
+            subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
             daemon_dest.unlink(missing_ok=True)
         resolved = shutil.which(daemon_name)
         nix_profile_bin = Path.home() / ".nix-profile" / "bin" / daemon_name
@@ -575,6 +599,8 @@ def main() -> int:
         else:
             print(f"ERROR: --use-path-daemon requested, but '{daemon_name}' was not found on PATH.", file=sys.stderr)
             return 1
+        if not daemon_was_running:
+            daemon_was_running = is_daemon_running(run_daemon_bin, daemon_env)
         daemon_installed = True
         daemon_source = "path"
     elif args.prebuilt_bin:
@@ -583,7 +609,7 @@ def main() -> int:
             print(f"ERROR: --prebuilt-bin not found: {pb}", file=sys.stderr)
             return 1
         if daemon_dest.is_file():
-            subprocess.run([str(daemon_dest), "stop"], capture_output=True)
+            subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
         copy_file_atomic(pb, daemon_dest)
         if platform != "windows":
             set_exec_bit(daemon_dest)
@@ -602,12 +628,14 @@ def main() -> int:
                 )
             else:
                 server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
-                server_rel = str((server_cfg or {}).get("release_version") or "0.1.4")
+                server_rel = str((server_cfg or {}).get("release_version") or "0.1.5")
                 tag = args.release_tag or f"v{server_rel}"
                 base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
                 failures = []
                 for asset_name in candidates:
-                    ok, info = try_download_prebuilt_daemon(base_url, asset_name, daemon_name, daemon_dest, platform)
+                    ok, info = try_download_prebuilt_daemon(
+                        base_url, asset_name, daemon_name, daemon_dest, platform, daemon_env
+                    )
                     if ok:
                         run_daemon_bin = daemon_dest
                         hook_daemon_cmd = str(daemon_dest)
@@ -644,7 +672,7 @@ def main() -> int:
                     ok, reason = verify_daemon_binary(built_bin)
                     if ok:
                         if daemon_dest.is_file():
-                            subprocess.run([str(daemon_dest), "stop"], capture_output=True)
+                            subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
                         copy_file_atomic(built_bin, daemon_dest)
                         if platform != "windows":
                             set_exec_bit(daemon_dest)
@@ -750,19 +778,17 @@ def main() -> int:
                     return proc.returncode
             print(f"herdr-app check passed for all {len(manifest.get('mods', []))} mods.")
 
-    # 7. Optionally start herdr-keepd daemon
-    if args.start_daemon:
+    # 7. Start/restart herdr-keepd daemon when requested or when replacing a running daemon
+    if args.start_daemon or daemon_was_running:
         if run_daemon_bin is None or not run_daemon_bin.is_file():
             print("WARN: herdr-keepd binary not installed; cannot start daemon.", file=sys.stderr)
         else:
-            env = dict(os.environ)
-            env["HERDR_APP_HOME"] = str(app_home)
-            subprocess.run([str(run_daemon_bin), "stop"], env=env, capture_output=True)
-            start_proc = subprocess.run([str(run_daemon_bin), "serve", "--daemon"], env=env, capture_output=True, text=True)
+            subprocess.run([str(run_daemon_bin), "stop"], env=daemon_env, capture_output=True)
+            start_proc = subprocess.run([str(run_daemon_bin), "serve", "--daemon"], env=daemon_env, capture_output=True, text=True)
             if start_proc.returncode != 0:
                 print(f"ERROR: herdr-keepd serve --daemon failed: {start_proc.stderr.strip()}", file=sys.stderr)
                 return start_proc.returncode
-            st_proc = subprocess.run([str(run_daemon_bin), "status", "--json"], env=env, capture_output=True, text=True)
+            st_proc = subprocess.run([str(run_daemon_bin), "status", "--json"], env=daemon_env, capture_output=True, text=True)
             if st_proc.stdout.strip():
                 print(f"herdr-keepd status: {st_proc.stdout.strip()}")
 

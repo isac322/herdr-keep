@@ -623,6 +623,8 @@ pub async fn evaluate_deadlines_with_ctx(
                                         }
                                         .into(),
                                     );
+                                    m.unread = false;
+                                    m.seen_turn = m.seen_turn.max(m.last_turn);
                                     m.updated_at = now;
                                     if let Ok(ev) = store.upsert_thread(&m) {
                                         let _ = events.send(DomainEvent::StatePatch {
@@ -658,6 +660,8 @@ pub async fn evaluate_deadlines_with_ctx(
                                 m.settled = true;
                                 m.settled_at = Some(now);
                                 m.settled_reason = Some("inactive".into());
+                                m.unread = false;
+                                m.seen_turn = m.seen_turn.max(m.last_turn);
                                 m.updated_at = now;
                                 if let Ok(ev) = store.upsert_thread(&m) {
                                     let _ = events.send(DomainEvent::StatePatch {
