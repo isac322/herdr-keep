@@ -42,7 +42,10 @@ impl GitPrWorker {
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(ev) = res {
                 for p in ev.paths {
+                    #[cfg(unix)]
                     let s = p.to_string_lossy().to_string();
+                    #[cfg(windows)]
+                    let s = p.to_string_lossy().replace('\\', "/");
                     let _ = tx_cb.send(s);
                 }
             }
@@ -247,6 +250,7 @@ impl GitPrWorker {
                     .stdin(Stdio::null())
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .kill_on_drop(true);
+                crate::platform::hide_window_async(&mut rev_cmd);
 
                 let mut st_cmd = Command::new("git");
                 st_cmd
@@ -256,6 +260,7 @@ impl GitPrWorker {
                     .stdin(Stdio::null())
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .kill_on_drop(true);
+                crate::platform::hide_window_async(&mut st_cmd);
 
                 tokio::join!(
                     tokio::time::timeout(Duration::from_secs(6), rev_cmd.output()),
@@ -351,18 +356,17 @@ impl GitPrWorker {
                 if let Some(ref br) = branch {
                     if br != "main" && br != "master" {
                         let _permit = self.sem.acquire().await.ok()?;
-                        if let Ok(Ok(ah_out)) = tokio::time::timeout(
-                            Duration::from_secs(6),
-                            Command::new("git")
-                                .args(git_prefix)
-                                .args(["rev-list", "--count", "main..HEAD"])
-                                .current_dir(folder)
-                                .stdin(Stdio::null())
-                                .env("GIT_TERMINAL_PROMPT", "0")
-                                .kill_on_drop(true)
-                                .output(),
-                        )
-                        .await
+                        let mut ah_cmd = Command::new("git");
+                        ah_cmd
+                            .args(git_prefix)
+                            .args(["rev-list", "--count", "main..HEAD"])
+                            .current_dir(folder)
+                            .stdin(Stdio::null())
+                            .env("GIT_TERMINAL_PROMPT", "0")
+                            .kill_on_drop(true);
+                        crate::platform::hide_window_async(&mut ah_cmd);
+                        if let Ok(Ok(ah_out)) =
+                            tokio::time::timeout(Duration::from_secs(6), ah_cmd.output()).await
                         {
                             if ah_out.status.success() {
                                 ahead_count = String::from_utf8_lossy(&ah_out.stdout)
@@ -460,22 +464,20 @@ impl GitPrWorker {
 
             let gh_out = {
                 let _permit = self.sem.acquire().await.ok()?;
-                tokio::time::timeout(
-                    Duration::from_secs(6),
-                    Command::new("gh")
-                        .args([
-                            "pr",
-                            "view",
-                            branch,
-                            "--json",
-                            "number,title,url,state,isDraft,headRefName,baseRefName,additions,deletions",
-                        ])
-                        .current_dir(root)
-                        .stdin(Stdio::null())
-                        .kill_on_drop(true)
-                        .output(),
-                )
-                .await
+                let mut gh_cmd = Command::new("gh");
+                gh_cmd
+                    .args([
+                        "pr",
+                        "view",
+                        branch,
+                        "--json",
+                        "number,title,url,state,isDraft,headRefName,baseRefName,additions,deletions",
+                    ])
+                    .current_dir(root)
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true);
+                crate::platform::hide_window_async(&mut gh_cmd);
+                tokio::time::timeout(Duration::from_secs(6), gh_cmd.output()).await
             };
 
             let checked_at = now_ms();
@@ -627,27 +629,26 @@ impl GitPrWorker {
                 futs.push(tokio::spawn(async move {
                     let out = {
                         let _permit = sem.acquire().await.ok()?;
-                        tokio::time::timeout(
-                            Duration::from_secs(6),
-                            Command::new("gh")
-                                .args([
-                                    "pr",
-                                    "list",
-                                    "--state",
-                                    "all",
-                                    "--limit",
-                                    "25",
-                                    "--json",
-                                    "number,title,url,state,isDraft,headRefName,updatedAt",
-                                ])
-                                .current_dir(&dir)
-                                .stdin(Stdio::null())
-                                .kill_on_drop(true)
-                                .output(),
-                        )
-                        .await
-                        .ok()?
-                        .ok()?
+                        let mut gh_cmd = Command::new("gh");
+                        gh_cmd
+                            .args([
+                                "pr",
+                                "list",
+                                "--state",
+                                "all",
+                                "--limit",
+                                "25",
+                                "--json",
+                                "number,title,url,state,isDraft,headRefName,updatedAt",
+                            ])
+                            .current_dir(&dir)
+                            .stdin(Stdio::null())
+                            .kill_on_drop(true);
+                        crate::platform::hide_window_async(&mut gh_cmd);
+                        tokio::time::timeout(Duration::from_secs(6), gh_cmd.output())
+                            .await
+                            .ok()?
+                            .ok()?
                     };
                     if !out.status.success() {
                         return None;

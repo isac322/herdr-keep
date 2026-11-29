@@ -551,13 +551,10 @@ pub fn clone_repo(url: &str, dest_folder: &str) -> Value {
             return json!({ "ok": false, "error": e.to_string() });
         }
     }
-    match Command::new("git")
-        .arg("clone")
-        .arg("--")
-        .arg(url)
-        .arg(&expanded)
-        .output()
-    {
+    let mut clone_cmd = Command::new("git");
+    clone_cmd.arg("clone").arg("--").arg(url).arg(&expanded);
+    crate::platform::hide_window(&mut clone_cmd);
+    match clone_cmd.output() {
         Ok(out) if out.status.success() => {
             json!({ "ok": true, "folder": clean_display_path(&canonical_path(&expanded)) })
         }
@@ -620,6 +617,7 @@ async fn run_git_diff_cmd_async(dir: &Path, args: &[&str]) -> Option<String> {
     .stdin(Stdio::null())
     .env("GIT_TERMINAL_PROMPT", "0")
     .kill_on_drop(true);
+    crate::platform::hide_window_async(&mut cmd);
     let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
         .await
         .ok()?
@@ -727,6 +725,7 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
     let run_git = |args: &[&str]| -> Option<String> {
         let mut cmd = Command::new("git");
         cmd.args(git_flags).args(args).current_dir(&expanded);
+        crate::platform::hide_window(&mut cmd);
         let out = cmd.output().ok()?;
         if out.status.success() {
             Some(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -779,10 +778,21 @@ pub fn probe_agents() -> Value {
     let path_var = env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
     for k in names {
+        #[cfg(unix)]
         let ok = dirs.iter().any(|d| d.join(k).is_file())
             || home_dir().join(".nix-profile/bin").join(k).is_file()
             || Path::new("/opt/homebrew/bin").join(k).is_file()
             || Path::new("/usr/local/bin").join(k).is_file();
+        #[cfg(windows)]
+        let ok = {
+            let exe = format!("{k}.exe");
+            let cmd = format!("{k}.cmd");
+            let bat = format!("{k}.bat");
+            let cands = [k, exe.as_str(), cmd.as_str(), bat.as_str()];
+            dirs.iter()
+                .any(|d| cands.iter().any(|c| d.join(c).is_file()))
+                || home_dir().join(".local/bin").join(&exe).is_file()
+        };
         if ok {
             found.push(k.to_string());
         }
@@ -859,11 +869,12 @@ pub fn prepare_thread_workspace(
         target_folder = clean_display_path(&scratch_dir);
         base_project_folder = String::new();
     } else if worktree_mode == Some("worktree") && !target_folder.is_empty() {
-        if let Ok(top_out) = Command::new("git")
+        let mut top_cmd = Command::new("git");
+        top_cmd
             .args(["rev-parse", "--show-toplevel"])
-            .current_dir(&target_folder)
-            .output()
-        {
+            .current_dir(&target_folder);
+        crate::platform::hide_window(&mut top_cmd);
+        if let Ok(top_out) = top_cmd.output() {
             if top_out.status.success() {
                 let repo_root = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
                 let repo_name = Path::new(&repo_root)
@@ -895,12 +906,13 @@ pub fn prepare_thread_workspace(
                 let wt_base = PathBuf::from(&wt_root).join(repo_name);
                 let _ = fs::create_dir_all(&wt_base);
                 let wt_path = wt_base.join(safe_branch.replace('/', "-"));
-                match Command::new("git")
+                let mut wt_cmd = Command::new("git");
+                wt_cmd
                     .args(["worktree", "add", "-b", &safe_branch])
                     .arg(&wt_path)
-                    .current_dir(&repo_root)
-                    .output()
-                {
+                    .current_dir(&repo_root);
+                crate::platform::hide_window(&mut wt_cmd);
+                match wt_cmd.output() {
                     Ok(wt_out) if wt_out.status.success() => {
                         target_folder = clean_display_path(&wt_path);
                         is_worktree = true;

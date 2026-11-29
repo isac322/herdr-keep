@@ -256,6 +256,10 @@ impl Hub {
         let _ = self.shutdown_tx.send(true);
     }
 
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
     pub async fn resolve_target_core(&self, target: &TargetSpec) -> Result<Option<String>, RpcErr> {
         let local_cid = self.local_core_id().await;
         if !target.is_explicit_remote(&local_cid) {
@@ -1608,6 +1612,7 @@ async fn run_ssh_peer_loop(
             ]);
             c
         };
+        crate::platform::hide_window_async(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2156,11 +2161,12 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     #[test]
     fn test_build_remote_connect_script_not_installed() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().expect("tempdir");
         let script = build_remote_connect_script(None);
         let out = std::process::Command::new("/bin/sh")

@@ -400,8 +400,8 @@ pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
 }
 
 fn find_hc_bin() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "hc.exe" } else { "hc" };
     if let Ok(path_var) = env::var("PATH") {
-        let exe_name = if cfg!(windows) { "hc.exe" } else { "hc" };
         for dir in env::split_paths(&path_var) {
             let cand = dir.join(exe_name);
             if cand.is_file() {
@@ -410,19 +410,41 @@ fn find_hc_bin() -> Option<PathBuf> {
         }
     }
     let home = home_dir();
-    let user = env::var("USER").ok().filter(|u| !u.is_empty());
-    let mut cands = vec![
-        home.join(".nix-profile/bin/hc"),
-        PathBuf::from("/opt/homebrew/bin/hc"),
-        PathBuf::from("/usr/local/bin/hc"),
-        home.join(".local/bin/hc"),
-    ];
-    if let Some(u) = user {
-        cands.insert(
-            1,
-            PathBuf::from(format!("/etc/profiles/per-user/{}/bin/hc", u)),
-        );
-    }
+    #[cfg(unix)]
+    let cands = {
+        let mut cands = vec![
+            home.join(".nix-profile/bin/hc"),
+            PathBuf::from("/opt/homebrew/bin/hc"),
+            PathBuf::from("/usr/local/bin/hc"),
+            home.join(".local/bin/hc"),
+        ];
+        if let Some(u) = env::var("USER").ok().filter(|u| !u.is_empty()) {
+            cands.insert(
+                1,
+                PathBuf::from(format!("/etc/profiles/per-user/{}/bin/hc", u)),
+            );
+        }
+        cands
+    };
+    #[cfg(windows)]
+    let cands = {
+        let mut cands = vec![home.join(".local").join("bin").join("hc.exe")];
+        if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let local_base = PathBuf::from(local);
+            cands.insert(
+                0,
+                local_base
+                    .join("Programs")
+                    .join("herdr-core")
+                    .join("hc.exe"),
+            );
+            cands.insert(
+                1,
+                local_base.join("Programs").join("herdr-app").join("hc.exe"),
+            );
+        }
+        cands
+    };
     cands.into_iter().find(|p| p.is_file())
 }
 
@@ -512,6 +534,7 @@ pub fn run_hook_cli(agent: &str) -> i32 {
                 if !sfile.is_empty() {
                     cmd.arg(format!("keep.session_file={}", sfile));
                 }
+                crate::platform::hide_window(&mut cmd);
                 let _ = cmd
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())

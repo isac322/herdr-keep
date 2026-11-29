@@ -31,6 +31,14 @@ Wait for user confirmation after presenting step 1, then run the appropriate ins
   python3 "$tmp/herdr-keep/scripts/install.py" --reset-layout-state --activate --start-daemon
   rm -rf "$tmp"
   ```
+- **Windows PowerShell (`x86_64`, best-effort / lower maintenance priority):**
+  ```powershell
+  $tmp = New-Item -ItemType Directory -Path ([IO.Path]::Combine([IO.Path]::GetTempPath(), "herdr-keep-" + [Guid]::NewGuid()))
+  Invoke-WebRequest -Uri https://github.com/isac322/herdr-keep/releases/latest/download/herdr-keep-client.tar.gz -OutFile "$tmp\client.tar.gz"
+  tar -xzf "$tmp\client.tar.gz" -C "$tmp"
+  python "$tmp\herdr-keep\scripts\install.py" --reset-layout-state --activate --start-daemon
+  Remove-Item -Recurse -Force $tmp
+  ```
 - **Nix Flake install (when the user uses Nix):**
   ```bash
   nix profile add github:isac322/herdr-keep#herdr-keepd

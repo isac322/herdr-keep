@@ -20,9 +20,64 @@ pub struct DaemonPaths {
 }
 
 pub fn home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    #[cfg(unix)]
+    {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+    #[cfg(windows)]
+    {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\"))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn sanitized_windows_user_from(raw: Option<&str>) -> String {
+    raw.unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+#[cfg(windows)]
+fn sanitized_windows_user() -> String {
+    let raw = env::var("USERNAME").ok();
+    sanitized_windows_user_from(raw.as_deref())
+}
+
+#[cfg(any(windows, test))]
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+#[cfg(any(windows, test))]
+fn windows_daemon_pipe_path(user: &str, sess: &str, custom_state_dir: Option<&str>) -> PathBuf {
+    match custom_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => {
+            let suffix = fnv1a_32(dir.as_bytes());
+            PathBuf::from(format!(
+                r"\\.\pipe\herdr-keepd-{}-{}-{:08x}",
+                user, sess, suffix
+            ))
+        }
+        None => PathBuf::from(format!(r"\\.\pipe\herdr-keepd-{}-{}", user, sess)),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_core_pipe_path(user: &str, sess: &str) -> PathBuf {
+    PathBuf::from(format!(r"\\.\pipe\herdr-core-{}-{}.sock", user, sess))
 }
 
 pub fn normalize_session(session: Option<&str>) -> String {
@@ -49,19 +104,38 @@ impl DaemonPaths {
     pub fn resolve(session: Option<&str>, port_override: Option<u16>) -> Self {
         let home = home_dir();
         let sess = normalize_session(session);
-        let state_dir = env::var_os("HERDR_KEEPD_STATE_DIR")
-            .filter(|v| !v.is_empty())
+        let custom_state_dir = env::var_os("HERDR_KEEPD_STATE_DIR").filter(|v| !v.is_empty());
+        let state_dir = custom_state_dir
+            .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/state/herdr-keepd").join(&sess));
 
         let core_sock_path = env::var_os("HERDR_CORE_SOCK")
             .filter(|v| !v.is_empty())
+            .or_else(|| env::var_os("HC_SOCKET").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                home.join(".local/state/herdr-core")
-                    .join(&sess)
-                    .join(format!("{}.sock", sess))
+                #[cfg(unix)]
+                {
+                    home.join(".local/state/herdr-core")
+                        .join(&sess)
+                        .join(format!("{}.sock", sess))
+                }
+                #[cfg(windows)]
+                {
+                    let user = sanitized_windows_user();
+                    windows_core_pipe_path(&user, &sess)
+                }
             });
+
+        #[cfg(unix)]
+        let daemon_sock_path = state_dir.join("daemon.sock");
+        #[cfg(windows)]
+        let daemon_sock_path = {
+            let user = sanitized_windows_user();
+            let custom_str = custom_state_dir.as_ref().map(|v| v.to_string_lossy());
+            windows_daemon_pipe_path(&user, &sess, custom_str.as_deref())
+        };
 
         let app_home = env::var_os("HERDR_APP_HOME")
             .filter(|v| !v.is_empty())
@@ -77,7 +151,7 @@ impl DaemonPaths {
         Self {
             session: sess,
             db_path: state_dir.join("state.db"),
-            daemon_sock_path: state_dir.join("daemon.sock"),
+            daemon_sock_path,
             ws_json_path: state_dir.join("ws.json"),
             pid_path: state_dir.join("daemon.pid"),
             state_dir,
@@ -106,7 +180,58 @@ pub fn write_atomic_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, path)?;
     }
-    fs::rename(&tmp, path)?;
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        let mut moved = false;
+        for attempt in 0..5 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => {
+                    moved = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        if !moved {
+            let write_res = fs::write(path, contents);
+            let _ = fs::remove_file(&tmp);
+            if let Err(write_err) = write_res {
+                return Err(last_err.unwrap_or(write_err));
+            }
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_pipe_formulas_match_herdr_core_and_isolate_custom_state_dir() {
+        let user = sanitized_windows_user_from(Some("Alice-PC_1"));
+        assert_eq!(user, "AlicePC1");
+        assert_eq!(
+            windows_core_pipe_path(&user, "default"),
+            PathBuf::from(r"\\.\pipe\herdr-core-AlicePC1-default.sock")
+        );
+        assert_eq!(
+            windows_daemon_pipe_path(&user, "default", None),
+            PathBuf::from(r"\\.\pipe\herdr-keepd-AlicePC1-default")
+        );
+        let iso_a = windows_daemon_pipe_path(&user, "default", Some(r"C:\tmp\a"));
+        let iso_b = windows_daemon_pipe_path(&user, "default", Some(r"C:\tmp\b"));
+        assert_ne!(iso_a, iso_b);
+        assert!(iso_a
+            .to_string_lossy()
+            .starts_with(r"\\.\pipe\herdr-keepd-AlicePC1-default-"));
+    }
 }

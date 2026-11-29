@@ -1,0 +1,301 @@
+//! OS abstraction layer for local IPC, detached daemon spawn, window hiding, and daemon stop.
+//!
+//! Keep macOS and Linux (`#[cfg(unix)]`) zero-cost and identical to the native UDS / POSIX paths.
+//! Windows (`#[cfg(windows)]`) uses Tokio Named Pipes and Win32 process creation flags on a
+//! best-effort / lower-maintenance-priority basis without impacting Unix code generation.
+
+#[cfg(unix)]
+mod imp {
+    use serde_json::Value;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    pub type LocalClientStream = tokio::net::UnixStream;
+    pub type LocalServerStream = tokio::net::UnixStream;
+    pub type LocalClientReadHalf = tokio::net::unix::OwnedReadHalf;
+    pub type LocalClientWriteHalf = tokio::net::unix::OwnedWriteHalf;
+    pub type LocalServerReadHalf = tokio::net::unix::OwnedReadHalf;
+    pub type LocalServerWriteHalf = tokio::net::unix::OwnedWriteHalf;
+
+    #[inline]
+    pub fn split_client(stream: LocalClientStream) -> (LocalClientReadHalf, LocalClientWriteHalf) {
+        stream.into_split()
+    }
+
+    #[inline]
+    pub fn split_server(stream: LocalServerStream) -> (LocalServerReadHalf, LocalServerWriteHalf) {
+        stream.into_split()
+    }
+
+    pub struct LocalListener(tokio::net::UnixListener);
+
+    impl LocalListener {
+        pub fn bind(path: &Path) -> io::Result<Self> {
+            let _ = fs::remove_file(path);
+            let listener = tokio::net::UnixListener::bind(path)?;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            Ok(Self(listener))
+        }
+
+        pub async fn accept(&mut self) -> io::Result<LocalServerStream> {
+            let (stream, _) = self.0.accept().await?;
+            Ok(stream)
+        }
+    }
+
+    pub async fn connect_local(path: &Path) -> io::Result<LocalClientStream> {
+        tokio::net::UnixStream::connect(path).await
+    }
+
+    pub fn cleanup_local_endpoint(path: &Path) {
+        let _ = fs::remove_file(path);
+    }
+
+    pub fn configure_detached(cmd: &mut Command) {
+        cmd.process_group(0);
+    }
+
+    #[inline]
+    pub fn hide_window(_cmd: &mut Command) {}
+
+    #[inline]
+    pub fn hide_window_async(_cmd: &mut tokio::process::Command) {}
+
+    pub async fn stop_daemon(sock_path: &Path, ws_json_path: &Path, pid_path: &Path) -> i32 {
+        let pid_opt = fs::read_to_string(pid_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .or_else(|| {
+                fs::read_to_string(ws_json_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+                    .and_then(|v| v.get("pid").and_then(|x| x.as_i64()))
+                    .map(|n| n as i32)
+            });
+        if let Some(pid) = pid_opt {
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .status();
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !sock_path.exists() {
+                    break;
+                }
+            }
+        }
+        let _ = fs::remove_file(ws_json_path);
+        let _ = fs::remove_file(sock_path);
+        let _ = fs::remove_file(pid_path);
+        0
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use serde_json::Value;
+    use std::fs;
+    use std::io;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    pub type LocalClientStream = NamedPipeClient;
+    pub type LocalServerStream = NamedPipeServer;
+    pub type LocalClientReadHalf = tokio::io::ReadHalf<LocalClientStream>;
+    pub type LocalClientWriteHalf = tokio::io::WriteHalf<LocalClientStream>;
+    pub type LocalServerReadHalf = tokio::io::ReadHalf<LocalServerStream>;
+    pub type LocalServerWriteHalf = tokio::io::WriteHalf<LocalServerStream>;
+
+    #[inline]
+    pub fn split_client(stream: LocalClientStream) -> (LocalClientReadHalf, LocalClientWriteHalf) {
+        tokio::io::split(stream)
+    }
+
+    #[inline]
+    pub fn split_server(stream: LocalServerStream) -> (LocalServerReadHalf, LocalServerWriteHalf) {
+        tokio::io::split(stream)
+    }
+
+    pub struct LocalListener {
+        path: PathBuf,
+        next: NamedPipeServer,
+    }
+
+    impl LocalListener {
+        pub fn bind(path: &Path) -> io::Result<Self> {
+            let next = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(path)?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                next,
+            })
+        }
+
+        pub async fn accept(&mut self) -> io::Result<LocalServerStream> {
+            self.next.connect().await?;
+            let replacement = ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&self.path)?;
+            Ok(std::mem::replace(&mut self.next, replacement))
+        }
+    }
+
+    pub async fn connect_local(path: &Path) -> io::Result<LocalClientStream> {
+        for attempt in 0..25 {
+            match ClientOptions::new().open(path) {
+                Ok(client) => return Ok(client),
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 24 => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        ClientOptions::new().open(path)
+    }
+
+    #[inline]
+    pub fn cleanup_local_endpoint(_path: &Path) {}
+
+    pub fn configure_detached(cmd: &mut Command) {
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+
+    #[inline]
+    pub fn hide_window(cmd: &mut Command) {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    #[inline]
+    pub fn hide_window_async(cmd: &mut tokio::process::Command) {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    pub async fn stop_daemon(sock_path: &Path, ws_json_path: &Path, pid_path: &Path) -> i32 {
+        let pid_opt = fs::read_to_string(pid_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .or_else(|| {
+                fs::read_to_string(ws_json_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+                    .and_then(|v| v.get("pid").and_then(|x| x.as_i64()))
+                    .map(|n| n as i32)
+            });
+
+        if let Ok(mut stream) = connect_local(sock_path).await {
+            if stream
+                .write_all(b"{\"type\":\"daemon_shutdown\"}\n")
+                .await
+                .is_ok()
+            {
+                let _ = stream.flush().await;
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line)).await;
+            }
+            drop(stream);
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if connect_local(sock_path).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        let fallback_pid = if connect_local(sock_path).await.is_ok() {
+            pid_opt
+        } else {
+            None
+        };
+        if let Some(pid) = fallback_pid {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/PID", &pid.to_string(), "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            hide_window(&mut cmd);
+            let _ = cmd.status();
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if connect_local(sock_path).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        let _ = fs::remove_file(ws_json_path);
+        let _ = fs::remove_file(pid_path);
+        0
+    }
+}
+
+pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn local_ipc_echo_round_trip() {
+        #[cfg(unix)]
+        let (_guard, endpoint) = {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock = dir.path().join("ipc.sock");
+            (dir, sock)
+        };
+        #[cfg(windows)]
+        let endpoint = {
+            let suffix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            std::path::PathBuf::from(format!(
+                r"\\.\pipe\herdr-keepd-test-{}-{}",
+                std::process::id(),
+                suffix
+            ))
+        };
+
+        let mut listener = LocalListener::bind(&endpoint).expect("bind local listener");
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept client");
+            let (r, mut w) = split_server(stream);
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read line");
+            w.write_all(line.as_bytes()).await.expect("write echo");
+            w.flush().await.expect("flush echo");
+        });
+
+        let client = connect_local(&endpoint).await.expect("connect local");
+        let (cr, mut cw) = split_client(client);
+        cw.write_all(b"ping\n").await.expect("write ping");
+        cw.flush().await.expect("flush ping");
+        let mut creader = BufReader::new(cr);
+        let mut resp = String::new();
+        creader.read_line(&mut resp).await.expect("read pong");
+        assert_eq!(resp, "ping\n");
+
+        server_task.await.expect("server task");
+        cleanup_local_endpoint(&endpoint);
+    }
+}

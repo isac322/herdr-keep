@@ -1,6 +1,6 @@
 # herdr-keep
 
-Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-WebSocket SDK (`KeepClient`), light/dark themes, session hooks, and 17 workspace mods (`keep-*`) for [Herdr](https://herdr.dev) (`0.1.17+`) across **macOS and Linux**.
+Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-WebSocket SDK (`KeepClient`), light/dark themes, session hooks, and 17 workspace mods (`keep-*`) for [Herdr](https://herdr.dev) (`0.1.17+`) across **macOS and Linux** (plus best-effort **Windows `x86_64`** support with lower maintenance priority).
 
 ## Install with an Agent (Recommended)
 
@@ -29,7 +29,7 @@ See [RECIPE.md](RECIPE.md) for the exact layout specification, agent checklist, 
 
 ### Standard (macOS & Linux — no Nix or Rust required)
 
-`scripts/install.py` downloads the verified prebuilt `herdr-keepd` binary for your platform from [GitHub Releases](https://github.com/isac322/herdr-keep/releases) (`SHA256SUMS.txt` + `version --json` verified; Linux binaries are statically linked `musl` so they work on both `glibc` and `musl` systems), falling back to local `cargo build --release` or the POSIX shell hook script (`bin/herdr-hook-json.sh`).
+`scripts/install.py` downloads the verified prebuilt `herdr-keepd` binary for your platform from [GitHub Releases](https://github.com/isac322/herdr-keep/releases) (`SHA256SUMS.txt` + `version --json` verified; Linux binaries are statically linked `musl` so they work on both `glibc` and `musl` systems), falling back to local `cargo build --release` or the POSIX shell hook script (`bin/herdr-hook-json.sh`). Windows (`x86_64`) prebuilt tarballs are also published on a best-effort basis using native Named Pipe IPC.
 
 **Client (`herdr-app` host):**
 
@@ -38,6 +38,16 @@ tmp=$(mktemp -d)
 curl -fsSL https://github.com/isac322/herdr-keep/releases/latest/download/herdr-keep-client.tar.gz | tar -xz -C "$tmp"
 python3 "$tmp/herdr-keep/scripts/install.py" --reset-layout-state --activate --start-daemon
 rm -rf "$tmp"
+```
+
+**Windows PowerShell (`x86_64`, best-effort):**
+
+```powershell
+$tmp = New-Item -ItemType Directory -Path ([IO.Path]::Combine([IO.Path]::GetTempPath(), "herdr-keep-" + [Guid]::NewGuid()))
+Invoke-WebRequest -Uri https://github.com/isac322/herdr-keep/releases/latest/download/herdr-keep-client.tar.gz -OutFile "$tmp\client.tar.gz"
+tar -xzf "$tmp\client.tar.gz" -C "$tmp"
+python "$tmp\herdr-keep\scripts\install.py" --reset-layout-state --activate --start-daemon
+Remove-Item -Recurse -Force $tmp
 ```
 
 **Headless Server (`herdr-core` host):**
@@ -69,10 +79,10 @@ nix run github:isac322/herdr-keep#install-client -- --use-path-daemon --reset-la
 
 ## Architecture
 
-- **`herdr-keepd` daemon (`server/`)** — Standalone Rust binary shared by server and client, owning the local SQLite WAL store (`state.db`), file/git/PR workers, session hooks (`herdr-keepd hook <agent>`), and SSH remote hub (`herdr-keepd connect`). Exposes a local WebSocket (`ws://127.0.0.1:<port>/ws`, advertised via `~/.local/state/herdr-keepd/<session>/ws.json`) and a Unix socket (`daemon.sock`), with opt-in OpenTelemetry trace export (`HERDR_KEEPD_OTEL_JSONL` / OTLP HTTP).
+- **`herdr-keepd` daemon (`server/`)** — Standalone Rust binary shared by server and client, owning the local SQLite WAL store (`state.db`), file/git/PR workers, session hooks (`herdr-keepd hook <agent>`), and SSH remote hub (`herdr-keepd connect`). Exposes a local WebSocket (`ws://127.0.0.1:<port>/ws`, advertised via `~/.local/state/herdr-keepd/<session>/ws.json`) and local IPC (`daemon.sock` Unix socket on macOS/Linux, `\\.\pipe\herdr-keepd-...` Named Pipe on Windows), with opt-in OpenTelemetry trace export (`HERDR_KEEPD_OTEL_JSONL` / OTLP HTTP).
 - **Schema-versioned single WebSocket (`protocol/schema_version.json`, `src/keep_client.js`)** — Every client bakes in one `CLIENT_SCHEMA_VERSION` without backwards-compatibility branches; every server bakes in `[min_schema_version..=max_schema_version]`. Frame 1 negotiates schema and auth (`hello`/`welcome` or `hello_error`), while peer tunnels negotiate `min(local.max, remote.max)`. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - **UI skin & mods (`mods/keep-*`, `src/keep_core.js`, `layouts/keep.json`, `themes/`)** — Pure reactive presentation layer reading/writing state via `KeepClient` and keeping only local view preferences in `<app-home>/keep-local-prefs.json`.
-- **Installer & Release Artifacts (`scripts/install.py`, `.github/workflows/release.yml`, `flake.nix`)** — Distributes `herdr-keep-client.tar.gz` alongside ThinLTO native daemon archives (`herdr-keepd-macos-{aarch64,x86_64}.tar.gz`, static musl `herdr-keepd-linux-{x86_64,aarch64}.tar.gz`).
+- **Installer & Release Artifacts (`scripts/install.py`, `.github/workflows/release.yml`, `flake.nix`)** — Distributes `herdr-keep-client.tar.gz` alongside ThinLTO native daemon archives (`herdr-keepd-macos-{aarch64,x86_64}.tar.gz`, static musl `herdr-keepd-linux-{x86_64,aarch64}.tar.gz`, and best-effort `herdr-keepd-windows-x86_64.tar.gz`).
 
 ## Installer Flags (`scripts/install.py`)
 

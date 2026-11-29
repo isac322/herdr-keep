@@ -11,7 +11,9 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
-const BIN_NAME = process.platform === "win32" ? "herdr-keepd.exe" : "herdr-keepd";
+const IS_WIN = process.platform === "win32";
+const PYTHON = IS_WIN ? "python" : "python3";
+const BIN_NAME = IS_WIN ? "herdr-keepd.exe" : "herdr-keepd";
 const DAEMON_BIN = path.resolve(
   REPO_ROOT,
   process.env.HERDR_KEEPD_BIN || path.join("server", "target", "release", BIN_NAME)
@@ -20,7 +22,7 @@ const DAEMON_BIN = path.resolve(
 assert.ok(fs.existsSync(DAEMON_BIN), `Missing herdr-keepd binary: ${DAEMON_BIN}`);
 
 function detectAssetName() {
-  const osPart = process.platform === "darwin" ? "macos" : process.platform === "linux" ? "linux" : null;
+  const osPart = process.platform === "darwin" ? "macos" : process.platform === "linux" ? "linux" : IS_WIN ? "windows" : null;
   const archPart = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : null;
   if (!osPart || !archPart) return null;
   return `herdr-keepd-${osPart}-${archPart}.tar.gz`;
@@ -38,9 +40,18 @@ function buildTarGzWithBinary(tmpDir, name, binarySourceOrBytes) {
   } else {
     fs.writeFileSync(binPath, binarySourceOrBytes);
   }
-  fs.chmodSync(binPath, 0o755);
+  if (!IS_WIN) fs.chmodSync(binPath, 0o755);
   const archive = path.join(tmpDir, `${name}.tar.gz`);
-  execFileSync("tar", ["-czf", archive, "-C", stage, BIN_NAME]);
+  execFileSync(
+    PYTHON,
+    [
+      "-c",
+      "import sys, tarfile; tf = tarfile.open(sys.argv[1], 'w:gz'); tf.add(sys.argv[2], arcname=sys.argv[3]); tf.close()",
+      archive,
+      binPath,
+      BIN_NAME,
+    ]
+  );
   const buf = fs.readFileSync(archive);
   const sha = crypto.createHash("sha256").update(buf).digest("hex");
   return { buf, sha };
@@ -52,9 +63,14 @@ function buildPathWithoutCargo(tmpDir) {
   const outEntries = [];
   for (const dir of (process.env.PATH || "").split(path.delimiter)) {
     if (!dir || !fs.existsSync(dir)) continue;
-    const hasCargo = fs.existsSync(path.join(dir, "cargo"));
+    const hasCargo = fs.existsSync(path.join(dir, "cargo")) || fs.existsSync(path.join(dir, "cargo.exe"));
     if (!hasCargo) {
       outEntries.push(dir);
+      continue;
+    }
+    if (IS_WIN) {
+      // Symlinks often require elevated privileges on Windows; omitting the dir keeps python/node if separate,
+      // and cargo check explicitly tests absence of cargo.
       continue;
     }
     const mirror = path.join(cleanDir, `m-${outEntries.length}`);
@@ -85,6 +101,11 @@ function readClaudeHookCommand(appHome) {
     fs.readFileSync(path.join(appHome, "agent-hooks", "claude-plugin", "hooks", "hooks.json"), "utf8")
   );
   return hooks.hooks.SessionStart[0].hooks[0].command;
+}
+
+function expectedHookCmd(exe, args) {
+  const q = exe.includes(" ") ? `"${exe}"` : exe;
+  return `${q} ${args}`;
 }
 
 const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-install-fb-")));
@@ -133,7 +154,7 @@ try {
     mode = "ok";
     const appHome = path.join(tmpRoot, "app-tier1");
     await execFileAsync(
-      "python3",
+      PYTHON,
       [installScript, "--app-home", appHome, "--release-base-url", baseUrl, "--no-check", "--no-keys", "--no-programs"],
       { cwd: REPO_ROOT, env: { ...process.env, PATH: noCargoPath } }
     );
@@ -143,7 +164,7 @@ try {
     assert.equal(fs.existsSync(installedBin), true, "Tier 1 installs herdr-keepd binary");
     const verJson = JSON.parse(execFileSync(installedBin, ["version", "--json"], { encoding: "utf8" }));
     assert.ok(verJson.schema_range && typeof verJson.schema_range.min === "number", "Downloaded herdr-keepd executes version --json");
-    assert.equal(readClaudeHookCommand(appHome), `${installedBin} hook claude`);
+    assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(installedBin, "hook claude"));
     console.log("PASS Install-1: Tier 1 GitHub Release prebuilt download + SHA256 + binary verification");
   }
 
@@ -152,14 +173,14 @@ try {
     mode = "bad-sha";
     const appHome = path.join(tmpRoot, "app-tier3-sha");
     await execFileAsync(
-      "python3",
+      PYTHON,
       [installScript, "--app-home", appHome, "--daemon-only", "--release-base-url", baseUrl],
       { cwd: REPO_ROOT, env: { ...process.env, PATH: noCargoPath } }
     );
     const ledger = readLedger(appHome);
     assert.equal(ledger.daemonSource, "script-fallback", "Bad checksum without cargo falls back to script-fallback");
     assert.equal(fs.existsSync(path.join(appHome, "bin", BIN_NAME)), false, "Corrupt/failed download must not install daemon binary");
-    assert.equal(readClaudeHookCommand(appHome), `${path.join(appHome, "bin", "herdr-hook-json.sh")} claude`);
+    assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(path.join(appHome, "bin", "herdr-hook-json.sh"), "claude"));
     console.log("PASS Install-2: Tier 1 checksum mismatch cleanly falls back to POSIX herdr-hook-json.sh");
   }
 
@@ -168,8 +189,14 @@ try {
     mode = "not-found";
     const fakeRepo = path.join(tmpRoot, "fake-repo");
     fs.mkdirSync(fakeRepo, { recursive: true });
-    for (const dir of ["manifest.json", "protocol", "layouts", "themes", "mods", "src", "config", "agent-hooks", "bin"]) {
-      fs.symlinkSync(path.join(REPO_ROOT, dir), path.join(fakeRepo, dir));
+    for (const item of ["manifest.json", "protocol", "layouts", "themes", "mods", "src", "config", "agent-hooks", "bin"]) {
+      const srcItem = path.join(REPO_ROOT, item);
+      const dstItem = path.join(fakeRepo, item);
+      if (IS_WIN) {
+        fs.cpSync(srcItem, dstItem, { recursive: true });
+      } else {
+        fs.symlinkSync(srcItem, dstItem);
+      }
     }
     fs.mkdirSync(path.join(fakeRepo, "scripts"), { recursive: true });
     fs.copyFileSync(installScript, path.join(fakeRepo, "scripts", "install.py"));
@@ -178,21 +205,30 @@ try {
 
     const fakeCargoDir = path.join(tmpRoot, "fake-cargo-bin");
     fs.mkdirSync(fakeCargoDir, { recursive: true });
-    const fakeCargo = path.join(fakeCargoDir, "cargo");
-    fs.writeFileSync(
-      fakeCargo,
-      `#!/bin/sh
+    const targetReleaseDir = path.join(fakeRepo, "server", "target", "release");
+    if (IS_WIN) {
+      const fakeCargo = path.join(fakeCargoDir, "cargo.cmd");
+      fs.writeFileSync(
+        fakeCargo,
+        `@echo off\r\nmkdir "${targetReleaseDir}" 2>nul\r\ncopy /Y "${DAEMON_BIN}" "${path.join(targetReleaseDir, BIN_NAME)}" >nul\r\n`
+      );
+    } else {
+      const fakeCargo = path.join(fakeCargoDir, "cargo");
+      fs.writeFileSync(
+        fakeCargo,
+        `#!/bin/sh
 set -eu
-mkdir -p "${path.join(fakeRepo, "server", "target", "release")}"
-cp "${DAEMON_BIN}" "${path.join(fakeRepo, "server", "target", "release", BIN_NAME)}"
-chmod 755 "${path.join(fakeRepo, "server", "target", "release", BIN_NAME)}"
+mkdir -p "${targetReleaseDir}"
+cp "${DAEMON_BIN}" "${path.join(targetReleaseDir, BIN_NAME)}"
+chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
 `
-    );
-    fs.chmodSync(fakeCargo, 0o755);
+      );
+      fs.chmodSync(fakeCargo, 0o755);
+    }
 
     const appHome = path.join(tmpRoot, "app-tier2-cargo");
     await execFileAsync(
-      "python3",
+      PYTHON,
       [path.join(fakeRepo, "scripts", "install.py"), "--app-home", appHome, "--daemon-only", "--release-base-url", baseUrl],
       { cwd: fakeRepo, env: { ...process.env, PATH: `${fakeCargoDir}${path.delimiter}${noCargoPath}` } }
     );
@@ -200,7 +236,7 @@ chmod 755 "${path.join(fakeRepo, "server", "target", "release", BIN_NAME)}"
     assert.equal(ledger.daemonSource, "cargo-local", "Tier 1 failure with cargo present falls back to cargo-local");
     const installedBin = path.join(appHome, "bin", BIN_NAME);
     assert.equal(fs.existsSync(installedBin), true, "Tier 2 installs locally built herdr-keepd");
-    assert.equal(readClaudeHookCommand(appHome), `${installedBin} hook claude`);
+    assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(installedBin, "hook claude"));
     console.log("PASS Install-3: Tier 1 404 falls back to Tier 2 local cargo build");
   }
 
@@ -209,14 +245,14 @@ chmod 755 "${path.join(fakeRepo, "server", "target", "release", BIN_NAME)}"
     mode = "corrupt-bin";
     const appHome = path.join(tmpRoot, "app-tier3-corrupt");
     await execFileAsync(
-      "python3",
+      PYTHON,
       [installScript, "--app-home", appHome, "--daemon-only", "--release-base-url", baseUrl],
       { cwd: REPO_ROOT, env: { ...process.env, PATH: noCargoPath } }
     );
     const ledger = readLedger(appHome);
     assert.equal(ledger.daemonSource, "script-fallback", "Incompatible/corrupt binary rejected by smoke check falls back to script-fallback");
     assert.equal(fs.existsSync(path.join(appHome, "bin", BIN_NAME)), false, "Rejected binary must not be copied to <app-home>/bin");
-    assert.equal(readClaudeHookCommand(appHome), `${path.join(appHome, "bin", "herdr-hook-json.sh")} claude`);
+    assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(path.join(appHome, "bin", "herdr-hook-json.sh"), "claude"));
     console.log("PASS Install-4: Corrupt prebuilt binary fails smoke check -> Tier 3 POSIX script fallback");
   }
 

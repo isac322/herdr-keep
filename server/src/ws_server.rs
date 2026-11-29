@@ -1,5 +1,6 @@
 use crate::config::write_atomic_private;
 use crate::hub::Hub;
+use crate::platform::{split_server, LocalListener, LocalServerStream};
 use crate::protocol::domain::DomainEvent;
 use crate::protocol::{
     codec_for, negotiate_client, negotiate_peer, parse_handshake_frame, server_schema_range,
@@ -8,11 +9,9 @@ use crate::protocol::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -152,19 +151,13 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
     let local_cid = hub.local_core_id().await;
     let range = server_schema_range();
 
-    // Remove stale unix socket if present
-    let _ = fs::remove_file(&hub.paths.daemon_sock_path);
-    let unix_listener = UnixListener::bind(&hub.paths.daemon_sock_path).map_err(|e| {
+    let mut local_listener = LocalListener::bind(&hub.paths.daemon_sock_path).map_err(|e| {
         format!(
             "Failed to bind {}: {}",
             hub.paths.daemon_sock_path.display(),
             e
         )
     })?;
-    let _ = fs::set_permissions(
-        &hub.paths.daemon_sock_path,
-        fs::Permissions::from_mode(0o600),
-    );
 
     let ws_meta = json!({
         "host": "127.0.0.1",
@@ -203,12 +196,12 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
         }
     });
 
-    let hub_unix = Arc::clone(&hub);
+    let hub_local = Arc::clone(&hub);
     tokio::spawn(async move {
-        while let Ok((stream, _)) = unix_listener.accept().await {
-            let h = Arc::clone(&hub_unix);
+        while let Ok(stream) = local_listener.accept().await {
+            let h = Arc::clone(&hub_local);
             tokio::spawn(async move {
-                handle_unix_conn(h, stream).await;
+                handle_local_conn(h, stream).await;
             });
         }
     });
@@ -626,13 +619,24 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
     writer_task.abort();
 }
 
-async fn handle_unix_conn(hub: Arc<Hub>, stream: UnixStream) {
-    let (read_half, mut write_half) = stream.into_split();
+async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
+    let (read_half, mut write_half) = split_server(stream);
     let mut reader = BufReader::new(read_half);
     let mut first_line = String::new();
     match reader.read_line(&mut first_line).await {
         Ok(n) if n > 0 => {}
         _ => return,
+    }
+
+    if let Ok(Value::Object(ref obj)) = serde_json::from_str::<Value>(first_line.trim()) {
+        if obj.get("type").and_then(|x| x.as_str()) == Some("daemon_shutdown") {
+            let _ = write_half
+                .write_all(b"{\"type\":\"daemon_shutdown_ack\",\"ok\":true}\n")
+                .await;
+            let _ = write_half.flush().await;
+            hub.shutdown();
+            return;
+        }
     }
 
     let hs_span = tracing::info_span!(

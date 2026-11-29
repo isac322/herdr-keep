@@ -1,6 +1,7 @@
 mod config;
 mod core_client;
 mod hub;
+mod platform;
 mod protocol;
 mod store;
 mod telemetry;
@@ -13,11 +14,9 @@ use hub::Hub;
 use protocol::{server_schema_range, SERVER_RELEASE_VERSION};
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use workers::fs_api::{discover_repos, format_dirs_tsv, format_files_tsv, list_dirs, list_files};
 use workers::sessions::{discover_session, run_hook_cli};
 
@@ -103,15 +102,18 @@ fn spawn_detached_daemon(paths: &DaemonPaths) -> Result<(), String> {
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    platform::configure_detached(&mut cmd);
     cmd.spawn()
         .map_err(|e| format!("Failed to spawn herdr-keepd serve: {}", e))?;
     Ok(())
 }
 
 async fn ensure_daemon_running(paths: &DaemonPaths, allow_autostart: bool) -> Result<(), String> {
-    if UnixStream::connect(&paths.daemon_sock_path).await.is_ok() {
+    if platform::connect_local(&paths.daemon_sock_path)
+        .await
+        .is_ok()
+    {
         return Ok(());
     }
     if !allow_autostart {
@@ -123,7 +125,10 @@ async fn ensure_daemon_running(paths: &DaemonPaths, allow_autostart: bool) -> Re
     spawn_detached_daemon(paths)?;
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if UnixStream::connect(&paths.daemon_sock_path).await.is_ok() {
+        if platform::connect_local(&paths.daemon_sock_path)
+            .await
+            .is_ok()
+        {
             return Ok(());
         }
     }
@@ -155,6 +160,15 @@ async fn run_serve(paths: DaemonPaths) -> i32 {
         paths.daemon_sock_path.display()
     );
 
+    let mut shutdown_rx = hub.subscribe_shutdown();
+    let ipc_shutdown = async {
+        while !*shutdown_rx.borrow() {
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -163,16 +177,20 @@ async fn run_serve(paths: DaemonPaths) -> i32 {
         tokio::select! {
             _ = sigint.recv() => {}
             _ = sigterm.recv() => {}
+            _ = ipc_shutdown => {}
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = ipc_shutdown => {}
+        }
     }
 
     hub.shutdown();
     let _ = fs::remove_file(&paths.ws_json_path);
-    let _ = fs::remove_file(&paths.daemon_sock_path);
+    platform::cleanup_local_endpoint(&paths.daemon_sock_path);
     let _ = fs::remove_file(&paths.pid_path);
     0
 }
@@ -182,14 +200,14 @@ async fn run_connect(paths: DaemonPaths, no_autostart: bool) -> i32 {
         eprintln!("{}", e);
         return 1;
     }
-    let stream = match UnixStream::connect(&paths.daemon_sock_path).await {
+    let stream = match platform::connect_local(&paths.daemon_sock_path).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("connect error: {}", e);
             return 1;
         }
     };
-    let (sock_r, mut sock_w) = stream.into_split();
+    let (sock_r, mut sock_w) = platform::split_client(stream);
     let mut stdin_reader = BufReader::new(tokio::io::stdin());
     let mut sock_reader = BufReader::new(sock_r);
     let mut stdout = tokio::io::stdout();
@@ -240,7 +258,9 @@ async fn run_status(paths: DaemonPaths, as_json: bool) -> i32 {
     let ws_val: Option<Value> = fs::read_to_string(&paths.ws_json_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
-    let sock_ok = UnixStream::connect(&paths.daemon_sock_path).await.is_ok();
+    let sock_ok = platform::connect_local(&paths.daemon_sock_path)
+        .await
+        .is_ok();
     let pid: Option<u32> = ws_val
         .as_ref()
         .and_then(|v| v.get("pid").and_then(|x| x.as_u64()))
@@ -284,33 +304,13 @@ async fn run_status(paths: DaemonPaths, as_json: bool) -> i32 {
     0
 }
 
-fn run_stop(paths: &DaemonPaths) -> i32 {
-    let pid_opt = fs::read_to_string(&paths.pid_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .or_else(|| {
-            fs::read_to_string(&paths.ws_json_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.get("pid").and_then(|x| x.as_i64()))
-                .map(|n| n as i32)
-        });
-    if let Some(pid) = pid_opt {
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .status();
-        for _ in 0..40 {
-            std::thread::sleep(Duration::from_millis(50));
-            if !paths.daemon_sock_path.exists() {
-                break;
-            }
-        }
-    }
-    let _ = fs::remove_file(&paths.ws_json_path);
-    let _ = fs::remove_file(&paths.daemon_sock_path);
-    let _ = fs::remove_file(&paths.pid_path);
-    0
+async fn run_stop(paths: &DaemonPaths) -> i32 {
+    platform::stop_daemon(
+        &paths.daemon_sock_path,
+        &paths.ws_json_path,
+        &paths.pid_path,
+    )
+    .await
 }
 
 #[tokio::main]
@@ -348,7 +348,10 @@ async fn main() {
                     bind_port: port,
                     ..paths.clone()
                 };
-                if UnixStream::connect(&paths.daemon_sock_path).await.is_ok() {
+                if platform::connect_local(&paths.daemon_sock_path)
+                    .await
+                    .is_ok()
+                {
                     0
                 } else {
                     match ensure_daemon_running(&no_daemon_paths, true).await {
@@ -376,7 +379,7 @@ async fn main() {
         }
         Commands::Stop { session } => {
             let paths = DaemonPaths::resolve(session.as_deref(), None);
-            run_stop(&paths)
+            run_stop(&paths).await
         }
         Commands::Hook { agent } => run_hook_cli(&agent),
         Commands::Dirs {
