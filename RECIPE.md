@@ -1,0 +1,125 @@
+# herdr-keep
+
+A multi-machine agent workspace layout and dark/light theme pair for Herdr (`0.1.17+`), backed by `herdr-keepd`, a Rust SQLite WAL sidecar daemon and SSH hub that persists projects and threads, monitors git/PR status, idles/unloads settled sessions, and aggregates 1 local host plus any number of remote `herdr-core` machines over one schema-versioned WebSocket (`KeepClient`).
+
+---
+
+## Agent Installation Instructions
+
+Read this section completely before touching any files in `~/.config/herdr-app`.
+
+> **CRITICAL — Do NOT raw-copy `mods/keep-*/` folders manually.**
+> Inside this repository, each `mods/keep-*/` folder only contains `main.js`. Shared modules (`src/keep_core.js`, `src/keep_client.js`, `src/keep_schema_version.js`, `src/keep_i18n.js`, `src/keep_folder_browser.js`), `mod.json` manifests, and icons live outside `mods/` and are assembled atomically by `scripts/install.py`.
+
+### 1. Security & Disclosure (Tell the User First per `AGENTS.md`)
+
+Before installing, inform the user that `herdr-keep`:
+- **Downloads a prebuilt binary from GitHub Releases** (`https://github.com/isac322/herdr-keep/releases`), verifying it against `SHA256SUMS.txt` and `herdr-keepd version --json` (falls back to local `cargo build --release` if Rust is installed, or POSIX shell hook script `bin/herdr-hook-json.sh`).
+- **Runs a local sidecar daemon (`herdr-keepd`)** listening on `ws://127.0.0.1:<port>/ws` (protected by a per-boot 256-bit hex token in `0600` `~/.local/state/herdr-keepd/<session>/ws.json`) and `~/.local/state/herdr-keepd/<session>/daemon.sock`.
+- **Connects over SSH to registered Herdr remotes**: for every reachable machine in `hc machine ls`, local `herdr-keepd` spawns `ssh -T -o BatchMode=yes <target> ... herdr-keepd connect` (or the machine's `via` command) to sync remote state simultaneously alongside local workspaces.
+- **Executes external tools & installs session hooks**: runs `hc`, `git`, and `gh` (worktrees, diffs, open PR status); writes `~/.config/herdr-app/agent-hooks/claude-plugin`, updates `programs.json` for `claude`/`antigravity`/`codex`/`omp`/`omo` and `~/.gemini/config/hooks.json` (only if that file already exists).
+- **Keeps existing configuration non-destructive**: keyboard shortcuts are merged ONLY under `"layout:keep"` in `keys.json`, previous `keys.json` and `programs.json` values are backed up in `~/.config/herdr-app/.herdr-keep-install.json` for clean restore on uninstall, and `Ctrl+Shift+L` switches back to your prior layout at any time.
+
+### 2. Installing on the Client (`herdr-app` Host)
+
+Wait for user confirmation after presenting step 1, then run the appropriate installer:
+
+- **Standard install (macOS or Linux, no Nix or Rust required):**
+  ```bash
+  tmp=$(mktemp -d)
+  curl -fsSL https://github.com/isac322/herdr-keep/releases/latest/download/herdr-keep-client.tar.gz | tar -xz -C "$tmp"
+  python3 "$tmp/herdr-keep/scripts/install.py" --reset-layout-state --activate --start-daemon
+  rm -rf "$tmp"
+  ```
+- **Nix Flake install (when the user uses Nix):**
+  ```bash
+  nix profile add github:isac322/herdr-keep#herdr-keepd
+  nix run github:isac322/herdr-keep#install-client -- --use-path-daemon --reset-layout-state --activate --start-daemon
+  ```
+
+*(Linux prebuilt `herdr-keepd` binaries are statically linked with `musl`, so they run directly on both `glibc` and `musl` distributions.)*
+
+### 3. Multi-Machine Remote Servers (After Client Install)
+
+When setting up the Herdr GUI client, check whether `hc` already knows about remote `herdr-core` servers:
+
+1. Run `hc machine ls --json` to enumerate registered remote machines.
+2. If any remote machines exist (excluding `unreachable` or `needs_login`), check each via its `target` (or `via` command) whether `herdr-keepd` is reachable in `$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:$HOME/.local/bin:$HOME/.config/herdr-app/bin:$PATH`.
+3. Present any remote machines missing `herdr-keepd` to the user and ask approval before installing remotely.
+4. On each approved remote machine, run the `--daemon-only` install (`herdr-keepd` + agent hooks, without GUI mods):
+   - **Standard remote host:**
+     ```bash
+     tmp=$(mktemp -d)
+     curl -fsSL https://github.com/isac322/herdr-keep/releases/latest/download/herdr-keep-client.tar.gz | tar -xz -C "$tmp"
+     python3 "$tmp/herdr-keep/scripts/install.py" --daemon-only --start-daemon
+     rm -rf "$tmp"
+     ```
+   - **Nix remote host:**
+     ```bash
+     nix profile add github:isac322/herdr-keep#herdr-keepd
+     nix run github:isac322/herdr-keep#install-client -- --daemon-only --use-path-daemon --start-daemon
+     ```
+5. Refresh/verify peers (`herdr-keepd status --json` on remotes, or trigger Refresh in Settings → Machines) and verify connected status.
+
+### 4. Headless Server Only (`--daemon-only`)
+
+If asked to install directly on a headless `herdr-core` server:
+- Run the **Standard remote host** or **Nix remote host** `--daemon-only --start-daemon` commands above (or enable Home Manager module `inputs.herdr-keep.homeManagerModules.herdr-keepd` with `services.herdr-keepd.enable = true;`).
+- Verify `herdr-keepd status --json` reports `"running": true`.
+
+### 5. Uninstall
+
+```bash
+# If installing from release tarball or checkout:
+python3 scripts/uninstall.py
+# Or with Nix:
+nix run github:isac322/herdr-keep#uninstall-client
+```
+
+---
+
+## What you see
+
+A full-window workspace laid out left-to-right into a collapsible sidebar and a main work column, styled in high-contrast dark (`keep`, `#08090b` canvas, `#0e1016` chrome, `#3b82f6` accent) and crisp light (`keep-light`, `#ffffff` canvas, `#f2f4f8` chrome, `#1d4ed8` accent):
+
+- **Left `sidebar`** (`312px` default, `min: 252`, `max: 480`, `chrome` background):
+  - Top **`side-head`** (`46px`, draggable titlebar region with macOS traffic light offset `[12, 17]`): sidebar collapse toggle plus previous/next thread controls and quick-filter actions.
+  - Body **`threads-list`** (`keep-sidebar`): live search input, collapsible status shelves (**Working**, **Snoozed**, **Settled**, active/unread threads grouped by project across local + connected remote hosts with colored monograms or project favicons), and footer badges for **Pull Requests**, **Machines** (highlights attention dot on offline/login/schema/not-installed issues), **Archived**, and **Keybinds**.
+- **Right `work` column** (`surface` background):
+  - Top **`header`** (`46px`, `keep-header`): active thread title, project/machine/branch pills, pin/settle/snooze controls, panel toggle, and overflow actions.
+  - Alert **`banner`** (`40px`, `keep-banner`, hidden unless triggered): shows `daemon.offline`, schema mismatch (`server_too_old` / `client_too_old`), remote `herdr-keepd` `not_installed` alerts (with **Refresh** and **Machines** buttons), or active-thread **Snoozed** / **Settled** / **Woke** banners.
+  - Main **`work-body`** split row (`padding: 0`, `gap: 0`):
+    - **`active-tab`**: hosts the active terminal panes (`gap: 4`, `radius: 6`, `focus` border `1px` `accent`, hover `pane` header `34px`) or **`keep-dormant`** placeholder when an idle/settled thread's PTY was unloaded cleanly.
+    - Collapsible right **`panel`** (`436px` default, `min: 300`, `max: 840`, hidden by default): **`panel-head`** (`42px`) switching a stack between **`keep-diff`** (Changes), **`keep-files`**, and **`keep-details`**.
+
+## How it behaves
+
+- **Agent status colors**: `working` (`#38bdf8` dark / `#0369a1` light), `blocked` (`#f59e0b` dark / `#b45309` light), `done` (`#34d399` dark / `#047857` light), `idle` (`#868e9c` dark / `#6b7280` light), plus `unread` indicator when `lastTurn > seenTurn`.
+- **Thread lifecycle**: Supports pinning, snoozing (with presets and automatic wake-up), settling (`workingHysteresisMs`), automatic unloading of idle settled/snoozed threads into `keep-dormant` resume cards, archiving, and worktree/storage cleanup policies.
+- **Multi-machine sync & forwarding**: Every connected remote machine and the local machine appear together in the sidebar and project/thread selectors. UI RPCs route transparently to the owning daemon over SSH `herdr-keepd connect`, and all hosts stream live `state.patch` updates plus `sync.since` delta catch-up.
+- **Shortcuts (`layout:keep` section in `keys.json`)**:
+  - **macOS**: `cmd-b` toggle sidebar, `cmd-shift-n` new thread, `cmd-shift-o` new project, `cmd-shift-,` settings, `cmd-shift-b` toggle panel, `cmd-shift-s` toggle settle, `cmd-shift-z` open snooze, `cmd-alt-p` toggle pin.
+  - **Linux**: `alt-shift-b` toggle sidebar, `alt-shift-n` new thread, `alt-shift-o` new project, `alt-shift-,` settings, `alt-shift-i` toggle panel, `alt-shift-s` toggle settle, `alt-shift-z` open snooze, `alt-shift-p` toggle pin.
+
+## Built from
+
+- **Layout & Themes**: `layouts/keep.json`, `themes/keep.json`, `themes/keep-light.json`, `manifest.json`.
+- **Mods (17 total)**:
+  - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-banner`, `keep-dormant` (`focusable: true`), `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`, plus shipped `pane` mod inside `active-tab`.
+  - Popups/dialogs: `keep-snooze`, `keep-project-filter`, `keep-context-menu`, `keep-new-thread`, `keep-new-project`, `keep-settings`, `keep-prs`, `keep-confirm`.
+- **Shared JS SDK & Localization**: `src/keep_client.js` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 1`), `src/keep_core.js`, `src/keep_i18n.js` (EN/KO), `src/keep_folder_browser.js`, `src/icons/`.
+- **Sidecar Daemon & Hooks**: `server/` (`herdr-keepd` Rust binary, SQLite WAL `state.db`, `git_pr`/`fs_api`/`reconciler`/`scheduler`/`sessions` workers, `hub.rs` SSH peer manager), `agent-hooks/claude-plugin/`, `config/programs.keep.json`, `config/keys.{macos,linux}.json`, `bin/herdr-hook-json.sh`.
+
+## Watch out
+
+- Never copy `mods/keep-*` without running `scripts/install.py` — mods depend on per-folder copies of `keep_core.js`, `keep_client.js`, `keep_schema_version.js`, `keep_i18n.js`, `mod.json`, and `keep-sidebar/icons/`.
+- Requires **Herdr `0.1.17+`**.
+- Client requires `herdr-keepd` running locally (installed automatically by `scripts/install.py`); any remote `herdr-core` host that should sync projects/threads/diffs/PRs also needs `herdr-keepd` (`--daemon-only`). If a remote lacks it, the banner and **Settings → Machines** report `"keepd not installed"` with a one-click install prompt copy button.
+- `scripts/install.py` validates cached `layouts/.state/keep.json` and recreates it if corrupted or duplicated (or when `--reset-layout-state` is passed).
+
+## Done when
+
+1. `herdr-app check` passes cleanly across all 17 `keep-*` mods.
+2. `herdr-keepd status --json` prints `"running": true` with `"schema_range": {"min": 1, "max": 1}`.
+3. Switching layout with `herdr-app do layout.switch --name keep` (or `Ctrl+Shift+L` → `keep`) renders sidebar, header, and terminal panes without errors; `Ctrl+Shift+L` returns cleanly to any prior layout.
+4. Any connected remote hosts appear in **Settings → Machines** with `connected` status (or `keepd not installed` if `--daemon-only` has not been run on that remote yet).
