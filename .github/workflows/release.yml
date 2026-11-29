@@ -138,7 +138,7 @@ jobs:
       - name: Build client tarball & smoke-test installer
         run: |
           mkdir -p dist/herdr-keep
-          cp -R manifest.json protocol layouts themes mods src config agent-hooks bin scripts README.md LICENSE dist/herdr-keep/
+          cp -R manifest.json protocol layouts themes mods src config agent-hooks bin scripts README.md RECIPE.md LICENSE dist/herdr-keep/
           tar -C dist -czf dist/herdr-keep-client.tar.gz herdr-keep
           mkdir -p /tmp/client-smoke
           tar -xzf dist/herdr-keep-client.tar.gz -C /tmp/client-smoke

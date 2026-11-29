@@ -83,6 +83,8 @@
             root = ./.;
             fileset = lib.fileset.unions [
               ./LICENSE
+              ./README.md
+              ./RECIPE.md
               ./manifest.json
               ./protocol
               ./layouts
