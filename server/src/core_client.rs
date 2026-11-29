@@ -37,6 +37,8 @@ pub struct CorePane {
     pub tab: String,
     pub space: String,
     pub terminal: Option<String>,
+    pub mod_name: Option<String>,
+    pub props: Option<Value>,
     pub cwd: String,
     pub program: String,
     pub app: String,
@@ -357,6 +359,12 @@ impl CoreClient {
         let _ = self
             .call_rpc("terminal.kill", json!({ "terminal": terminal }))
             .await?;
+        let mut snap = self.snapshot.write().await;
+        if let Some(entry) = snap.terminals.get_mut(terminal) {
+            entry.term_state = "finished".to_string();
+            entry.status = "idle".to_string();
+            entry.working_since = None;
+        }
         Ok(())
     }
 
@@ -364,6 +372,8 @@ impl CoreClient {
         let _ = self
             .call_rpc("terminal.rm", json!({ "terminal": terminal }))
             .await?;
+        let mut snap = self.snapshot.write().await;
+        snap.terminals.remove(terminal);
         Ok(())
     }
 
@@ -509,9 +519,9 @@ async fn run_terminal_subscription(
 
     let mut machine_poll = tokio::time::interval(Duration::from_secs(10));
     machine_poll.tick().await;
+    let mut line = String::new();
 
     loop {
-        let mut line = String::new();
         tokio::select! {
             _ = stop.changed() => {
                 if *stop.borrow() {
@@ -528,7 +538,8 @@ async fn run_terminal_subscription(
                 if n == 0 {
                     return Err("terminal subscription EOF".to_string());
                 }
-                let parsed: Value = match serde_json::from_str(line.trim()) {
+                let raw = std::mem::take(&mut line);
+                let parsed: Value = match serde_json::from_str(raw.trim()) {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
@@ -900,9 +911,9 @@ async fn run_doc_subscription(
         .call("events.subscribe", json!({ "docs": ["herdr-app"] }))
         .await?;
     *backoff_ms = 500;
+    let mut line = String::new();
 
     loop {
-        let mut line = String::new();
         tokio::select! {
             _ = stop.changed() => {
                 if *stop.borrow() {
@@ -914,7 +925,8 @@ async fn run_doc_subscription(
                 if n == 0 {
                     return Err("doc subscription EOF".to_string());
                 }
-                let parsed: Value = match serde_json::from_str(line.trim()) {
+                let raw = std::mem::take(&mut line);
+                let parsed: Value = match serde_json::from_str(raw.trim()) {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
@@ -1251,6 +1263,11 @@ fn collect_panes(
     let terminal = leaf_field(obj, content, "terminal")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let mod_name = leaf_field(obj, content, "mod")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let props = leaf_field(obj, content, "props").cloned();
     let cwd = leaf_field(obj, content, "cwd")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
@@ -1267,6 +1284,8 @@ fn collect_panes(
         tab: tab_id.to_string(),
         space: space_id.to_string(),
         terminal,
+        mod_name,
+        props,
         cwd,
         program: get_s("program"),
         app: get_s("app"),
@@ -1310,7 +1329,8 @@ mod tests {
                             "id": "tb1",
                             "children": [
                                 { "id": "p1", "type": "block", "content": { "terminal": "t3w" } },
-                                { "id": "p2", "type": "block", "content": { "mod": "keep-dormant", "props": {} } }
+                                { "id": "p2", "type": "block", "content": { "mod": "keep-dormant", "props": { "tabId": "tb1" } } },
+                                { "id": "p2_old", "type": "block", "content": { "mod": "t3-dormant", "props": { "snapshot": { "agent": "omp", "cwd": "/tmp/old" } } } }
                             ]
                         }
                     },
@@ -1331,12 +1351,22 @@ mod tests {
         let (spaces, panes) = parse_herdr_app_doc(&doc);
         assert_eq!(spaces.len(), 1);
         assert_eq!(spaces[0].tabs.len(), 2);
-        assert_eq!(panes.len(), 3);
+        assert_eq!(panes.len(), 4);
         assert_eq!(panes[0].terminal.as_deref(), Some("t3w"));
         assert_eq!(panes[0].cwd, "/workspace/demo-app");
         assert_eq!(panes[1].terminal, None);
-        assert_eq!(panes[2].tab, "tb2");
-        assert_eq!(panes[2].terminal.as_deref(), Some("t4v"));
+        assert_eq!(panes[1].mod_name.as_deref(), Some("keep-dormant"));
+        assert_eq!(panes[2].mod_name.as_deref(), Some("t3-dormant"));
+        assert_eq!(
+            panes[2]
+                .props
+                .as_ref()
+                .and_then(|p| p.pointer("/snapshot/agent"))
+                .and_then(|v| v.as_str()),
+            Some("omp")
+        );
+        assert_eq!(panes[3].tab, "tb2");
+        assert_eq!(panes[3].terminal.as_deref(), Some("t4v"));
 
         let term = parse_terminal(&json!({
             "address": "t4v",

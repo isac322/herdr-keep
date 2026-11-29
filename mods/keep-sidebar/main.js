@@ -698,9 +698,16 @@ export default class KeepSidebar extends View {
         .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
         .when(Boolean(workDur), (el) => el.child(div().text_size(UI.fsMeta).font_medium().text_color(c.working).child(workDur)));
     } else if (mode === "snoozed" && item.snoozedUntil) {
-      rightSlot = div().text_size(UI.fsMeta).text_color(c.blocked).child(formatTimeLeft(item.snoozedUntil - now));
+      const leftEl = div().text_size(UI.fsMeta).text_color(c.blocked).child(formatTimeLeft(item.snoozedUntil - now));
+      rightSlot = item.isUnloaded
+        ? h_flex().gap(4).items_center().child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim)).child(leftEl)
+        : leftEl;
     } else {
-      rightSlot = div().text_size(UI.fsMeta).text_color(c.dim).child(age);
+      const ageEl = div().text_size(UI.fsMeta).text_color(c.dim).child(age);
+      rightSlot =
+        mode === "settled" && item.isUnloaded
+          ? h_flex().gap(4).items_center().child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim)).child(ageEl)
+          : ageEl;
     }
 
     const sub = [];

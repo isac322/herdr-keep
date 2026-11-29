@@ -371,7 +371,17 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
       const stAfter = JSON.parse(execFileSync(installedBin, ["status", "--json"], { env: isoEnv, encoding: "utf8" }));
       assert.equal(stAfter.running, true, "Reinstall automatically restarts previously running daemon even without --start-daemon");
       assert.notEqual(stAfter.pid, stBefore.pid, "Daemon was replaced and restarted under a fresh PID");
-      console.log("PASS Install-6: Reinstall restarts previously running herdr-keepd automatically");
+
+      // Reinstall with HERDR_KEEP_NO_RESTART_DAEMON=1 leaves service-managed daemon PID untouched
+      await execFileAsync(
+        PYTHON,
+        [installScript, "--app-home", appHome, "--prebuilt-bin", DAEMON_BIN, "--no-check", "--no-keys", "--no-programs"],
+        { cwd: REPO_ROOT, env: { ...isoEnv, HERDR_KEEP_NO_RESTART_DAEMON: "1" } }
+      );
+      const stNoRestart = JSON.parse(execFileSync(installedBin, ["status", "--json"], { env: isoEnv, encoding: "utf8" }));
+      assert.equal(stNoRestart.running, true);
+      assert.equal(stNoRestart.pid, stAfter.pid, "HERDR_KEEP_NO_RESTART_DAEMON=1 keeps service-managed daemon running without restart");
+      console.log("PASS Install-6: Reinstall auto-restarts standalone daemon and honors HERDR_KEEP_NO_RESTART_DAEMON=1");
     } finally {
       if (fs.existsSync(installedBin)) {
         try {

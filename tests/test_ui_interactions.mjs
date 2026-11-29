@@ -1314,6 +1314,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
 {
   const diffCalls = [];
   core.stopDaemonSync({ disconnect: true });
+core.clearToast();
   await flushAsync();
   host.wsMockActive = true;
   host.rpcHandler = async (method, params) => {
@@ -1372,6 +1373,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     assert.ok(dfFbText.includes("staged.ts") && dfFbText.includes("unstaged.ts"), "keep-diff renders staged + unstaged diffs from fs.diff RPC");
   } finally {
     core.stopDaemonSync({ disconnect: true });
+core.clearToast();
     host.wsMockActive = false;
     host.rpcHandler = async () => ({});
   }
@@ -1389,6 +1391,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     host.home = path.dirname(tmpFilesDir);
     host.readTextFileImpl = async (p) => (p.endsWith(".js") ? "const hello = 1;" : null);
     core.stopDaemonSync({ disconnect: true });
+core.clearToast();
     await flushAsync();
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
@@ -1446,6 +1449,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     assert.equal(flClosedView.editorState, null);
   } finally {
     core.stopDaemonSync({ disconnect: true });
+core.clearToast();
     host.wsMockActive = false;
     host.rpcHandler = async () => ({});
     host.spaces[0].folder = "/tmp/alpha";
@@ -1676,6 +1680,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
 
     // KeepNewProject A2: FolderBrowserController pagination, filter, Escape, & immediate selection registration
     core.stopDaemonSync({ disconnect: true });
+core.clearToast();
     await flushAsync();
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
@@ -1795,6 +1800,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     assert.ok(collectIds(cloneTree).includes("np-item-clone"), "Git URL morphs list to clone action row");
     const cloneCmds = [];
     core.stopDaemonSync({ disconnect: true });
+core.clearToast();
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
       if (method === "fs.stat") {
@@ -1831,8 +1837,58 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
       clickElement(npErrView.render(npErrCx), "np-close");
       clickElement(npView.render(npCx), "np-close");
       assert.ok(host.closedOverlays.includes(npProps.overlay));
+
+      // Remote machine repo discovery error/warnings surface in inline banner, and remote browser
+      // automatically falls back to '~' when inherited projectsBaseDir does not exist on remote host
+      {
+        const prevProjectsBase = core.getSettings().projectsBaseDir;
+        core.updateSettings({ projectsBaseDir: "~/missing-workspace" });
+        host.rpcHandler = async (method, params) => {
+          if (method === "fs.stat") {
+            return { path: "~", expanded: "/home/remote", canonical: "/home/remote", exists: true, isDir: true, home: "/home/remote" };
+          }
+          if (method === "fs.repos") {
+            return { repos: [], warnings: ["macOS blocked access to /data (Interrupted system call)"] };
+          }
+          if (method === "fs.dirs") {
+            if (params.path === "~/missing-workspace") {
+              return { cwd: "/home/remote/missing-workspace", isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: "Not a directory: /home/remote/missing-workspace" };
+            }
+            return { cwd: "/home/remote", isGit: false, dirs: [{ name: "remote-proj", path: "/home/remote/remote-proj", isGit: true }], total: 1, hasMore: false, truncated: false, partial: false, error: null };
+          }
+          return {};
+        };
+        const { view: npRemView, cx: npRemCx } = mountView("keep-new-project", { machine: "gpu-box" });
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 20));
+        await flushAsync();
+        assert.ok(String(npRemView.error).includes("macOS blocked access"), "KeepNewProject shows fs.repos warning when no repos found");
+        const remErrTexts = collectText(npRemView.render(npRemCx));
+        assert.ok(remErrTexts.some((txt) => txt.includes("macOS blocked access")), "Inline error banner renders discovery error text");
+
+        clickElement(npRemView.render(npRemCx), "np-browse");
+        await flushAsync();
+        assert.equal(npRemView.browsing, true);
+        assert.equal(npRemView.browser.error, null, "Remote FolderBrowser falls back to '~' when inherited ~/missing-workspace does not exist");
+        assert.equal(npRemView.browser.cwd, "/home/remote");
+        assert.equal(npRemView.browser.dirs[0]?.name, "remote-proj");
+
+        // Real permission error on '~' is NOT swallowed
+        host.rpcHandler = async (method) => {
+          if (method === "fs.dirs") {
+            return { cwd: "/home/remote", isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: "macOS blocked access to /home/remote" };
+          }
+          return {};
+        };
+        await npRemView.browser.navigate("~", npRemCx, { resetFilter: false, fallbackToHome: true });
+        assert.ok(String(npRemView.browser.error).includes("macOS blocked access"), "Remote FolderBrowser surfaces non-missing-dir errors");
+        clickElement(npRemView.render(npRemCx), "fb-close");
+        clickElement(npRemView.render(npRemCx), "np-close");
+        core.updateSettings({ projectsBaseDir: prevProjectsBase || "" });
+      }
     } finally {
       core.stopDaemonSync({ disconnect: true });
+core.clearToast();
       host.wsMockActive = false;
       host.rpcHandler = async () => ({});
     }
@@ -1848,6 +1904,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     d.gitCache = { ...(d.gitCache || {}), [lk]: { ...(d.gitCache?.[lk] || {}), isGit: true, root: "/tmp/alpha", commonDir: "/tmp/alpha/.git", branch: "feat/ui" } };
   });
   core.stopDaemonSync({ disconnect: true });
+core.clearToast();
   await flushAsync();
   host.wsMockActive = true;
   host.rpcHandler = async (method, _params) => {
@@ -1882,6 +1939,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   await flushAsync();
   assert.equal(prClosedView.prs.length, 0, "Closed keep-prs skips late pr.list RPC results");
   core.stopDaemonSync({ disconnect: true });
+core.clearToast();
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
   core.mutateState((d) => { d.gitCache = prevPrGitCache; });
@@ -1928,6 +1986,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
 
   // keep-settings (all 7 tabs + controls + shortcut badge + daemon RPC agent probe & remote folder browser)
   core.stopDaemonSync({ disconnect: true });
+core.clearToast();
   await flushAsync();
   host.wsMockActive = true;
   host.rpcHandler = async (method, params) => {
@@ -2010,6 +2069,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.equal(setView.browsingLoc, null, "fb-select closes folder browser");
   assert.equal(core.getMachineSettings("devbox").worktreeBaseDir, pickedRemotePath, "Remote fb-select saves chosen path to machine settings");
   core.stopDaemonSync({ disconnect: true });
+core.clearToast();
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
 
@@ -2213,6 +2273,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   const dmM = mountView("keep-dormant", { tabId: "tb3" });
   await flushAsync();
   core.stopDaemonSync({ disconnect: true });
+core.clearToast();
 
   const textStr = (m) => {
     host.props = m.props;
@@ -2426,6 +2487,32 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.equal(Boolean(core.getState().threads["tb3"]?.settled), false, "dormant-resume-primary clears settled");
   const splitCalls = host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new");
   assert.equal(splitCalls.length, 1, "dormant-resume-primary unsettles with skipAutoResume and resumes once");
+
+  // Settled + finished terminal pane renders as sleeping in keep-sidebar & keep-context-menu
+  seedWorkspace();
+  core.settleThread("tb3", "manual");
+  core.mutateState((d) => {
+    d.ui.collapsedSections = { ...(d.ui.collapsedSections || {}), settled: false };
+    d.threads["tb3"] = {
+      ...(d.threads["tb3"] || { id: "tb3" }),
+      settled: true,
+      settledAt: Date.now() - 12_000,
+      unloaded: true,
+      unloadedAt: Date.now() - 2_000,
+    };
+  });
+  host.panes = host.panes.map((p) => (p.tab === "tb3" ? { pane: "p3", tab: "tb3", terminal: "t3", cwd: "/tmp/alpha" } : p));
+  host.terminals = [...host.terminals.filter((tObj) => tObj.address !== "t3"), { address: "t3", state: "finished", status: "idle" }];
+  const { view: sbSleepView, cx: sbSleepCx } = mountView("keep-sidebar");
+  const sbSleepTree = sbSleepView.render(sbSleepCx);
+  assert.ok(collectIds(sbSleepTree).includes("th-item-tb3"), "Settled sleeping tb3 renders cleanly in expanded settled shelf");
+  const { view: cmSleepView, cx: cmSleepCx } = mountView("keep-context-menu", { tabId: "tb3", spaceId: "sp2" });
+  const cmSleepTxt = collectText(cmSleepView.render(cmSleepCx)).join(" ");
+  assert.ok(
+    cmSleepTxt.includes(core.t("common.resume")) || cmSleepTxt.includes(core.t("ctx.memResume")),
+    "Context menu shows Resume action for settled sleeping thread with finished terminal"
+  );
+  assert.ok(!cmSleepTxt.includes(core.t("common.unload")), "Context menu hides Unload action when already sleeping");
 }
 
 // ---------------------------------------------------------------------------
@@ -2436,6 +2523,7 @@ for (const { view, props: p } of activeViews) {
   view.close?.();
 }
 core.stopDaemonSync({ disconnect: true });
+core.clearToast();
 host.wsMockActive = false;
 
 assert.equal(stats.inputReleased, stats.inputCreated, `Leaked InputState handles: created=${stats.inputCreated} released=${stats.inputReleased}`);

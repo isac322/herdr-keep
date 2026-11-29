@@ -681,12 +681,19 @@ pub async fn evaluate_deadlines_with_ctx(
                 }
 
                 // 4. Headless idle unload
+                let has_term_pane = tab_panes.iter().any(|p| p.terminal.is_some());
                 let unload_eligible = !m.unloaded
-                    && has_live_term
+                    && !is_busy
+                    && (has_live_term || has_term_pane)
                     && ((m.settled && unload_settled)
                         || (m.snoozed_until.is_some() && !m.woke_from_snooze && unload_snoozed));
                 if unload_eligible {
-                    let base_ts = m.settled_at.or(m.snoozed_at).unwrap_or(m.updated_at);
+                    let state_ts = if m.settled {
+                        m.settled_at.unwrap_or(m.updated_at)
+                    } else {
+                        m.snoozed_at.unwrap_or(m.updated_at)
+                    };
+                    let base_ts = state_ts.max(m.last_activity_at);
                     let due = base_ts + grace_ms;
                     if due <= now {
                         if unload_local_thread(store, core_client, events, core_id, &tab.id, false)
@@ -920,5 +927,173 @@ mod tests {
             resolve_project_cleanup_rule(&settings["worktreeCleanup"], &settings, &["/tmp/repo/"]);
         assert_eq!(eff["mode"], json!("custom"));
         assert_eq!(eff["worktreeAfterDays"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn evaluate_deadlines_respects_busy_settled_and_finished_terminal_unload() {
+        use crate::core_client::{CorePane, CoreSnapshot, CoreSpace, CoreTab, CoreTerminal};
+        use crate::protocol::domain::ThreadRecord;
+
+        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let mut patch = Map::new();
+        patch.insert("unloadSettledWhenIdle".into(), Value::Bool(true));
+        patch.insert("unloadGraceSeconds".into(), json!(10));
+        store.update_settings_patch(&patch).expect("settings");
+
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let events = EventBus::new(32);
+        let now = now_ms();
+
+        let mut terminals = BTreeMap::new();
+        terminals.insert(
+            "t-busy".into(),
+            CoreTerminal {
+                address: "t-busy".into(),
+                status: "working".into(),
+                term_state: "live".into(),
+                ..Default::default()
+            },
+        );
+        terminals.insert(
+            "t-post".into(),
+            CoreTerminal {
+                address: "t-post".into(),
+                status: "completed".into(),
+                term_state: "live".into(),
+                ..Default::default()
+            },
+        );
+        terminals.insert(
+            "t-fin".into(),
+            CoreTerminal {
+                address: "t-fin".into(),
+                status: "idle".into(),
+                term_state: "finished".into(),
+                ..Default::default()
+            },
+        );
+
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                terminals,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "demo".into(),
+                    folder: "/tmp/demo".into(),
+                    tabs: vec![
+                        CoreTab {
+                            id: "tb-busy".into(),
+                            space_id: "sp1".into(),
+                            index: 1,
+                            ..Default::default()
+                        },
+                        CoreTab {
+                            id: "tb-post".into(),
+                            space_id: "sp1".into(),
+                            index: 2,
+                            ..Default::default()
+                        },
+                        CoreTab {
+                            id: "tb-fin".into(),
+                            space_id: "sp1".into(),
+                            index: 3,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                panes: vec![
+                    CorePane {
+                        pane: "p-busy".into(),
+                        tab: "tb-busy".into(),
+                        space: "sp1".into(),
+                        terminal: Some("t-busy".into()),
+                        ..Default::default()
+                    },
+                    CorePane {
+                        pane: "p-post".into(),
+                        tab: "tb-post".into(),
+                        space: "sp1".into(),
+                        terminal: Some("t-post".into()),
+                        ..Default::default()
+                    },
+                    CorePane {
+                        pane: "p-fin".into(),
+                        tab: "tb-fin".into(),
+                        space: "sp1".into(),
+                        terminal: Some("t-fin".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .await;
+
+        let mk_settled = |id: &str, settled_at: i64, last_activity_at: i64| ThreadRecord {
+            id: id.into(),
+            space_id: "sp1".into(),
+            title: id.into(),
+            title_source: "manual".into(),
+            _last_seen_tab_name: String::new(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
+            created_at: settled_at,
+            updated_at: last_activity_at,
+            last_activity_at,
+            last_status: "idle".into(),
+            working_since: None,
+            working_left_at: None,
+            settled: true,
+            settled_at: Some(settled_at),
+            settled_reason: Some("manual".into()),
+            settled_while_working: true,
+            snoozed_until: None,
+            snoozed_at: None,
+            woke_from_snooze: false,
+            pinned_at: None,
+            archived_at: None,
+            seen_turn: 0,
+            last_turn: 0,
+            unread: false,
+            unloaded: false,
+            unloaded_at: None,
+            dormant_pane_synced: true,
+            pending_close_panes: vec![],
+            snapshot: None,
+        };
+        let post_activity = now - 2_000;
+        store
+            .upsert_thread(&mk_settled("tb-busy", now - 60_000, now - 60_000))
+            .unwrap();
+        store
+            .upsert_thread(&mk_settled("tb-post", now - 60_000, post_activity))
+            .unwrap();
+        store
+            .upsert_thread(&mk_settled("tb-fin", now - 20_000, now - 20_000))
+            .unwrap();
+
+        let next_dl =
+            evaluate_deadlines_with_ctx(&store, &core_client, &events, "core-test", None).await;
+
+        assert!(
+            !store.get_thread("tb-busy").unwrap().unwrap().unloaded,
+            "busy settled thread must not unload while working"
+        );
+        assert!(
+            !store.get_thread("tb-post").unwrap().unwrap().unloaded,
+            "recently finished thread must wait full grace_ms after last_activity_at"
+        );
+        assert!(
+            store.get_thread("tb-fin").unwrap().unwrap().unloaded,
+            "idle settled thread with finished terminal pane unloads past grace"
+        );
+        assert!(
+            next_dl.is_some_and(|dl| dl >= post_activity + 10_000),
+            "next_deadline respects post_activity + grace_ms (got {:?})",
+            next_dl
+        );
     }
 }

@@ -77,6 +77,7 @@ export class KeepClient {
     this._eventListeners = new Set();
     this._statusListeners = new Set();
     this._connectWaiters = [];
+    this._connectingGen = null;
     this._reconnectTimer = null;
     this._backoffMs = MIN_RECONNECT_MS;
 
@@ -122,6 +123,7 @@ export class KeepClient {
   }
 
   _resolveConnectWaiters(err = null) {
+    this._connectingGen = null;
     const waiters = this._connectWaiters.splice(0, this._connectWaiters.length);
     for (const w of waiters) {
       if (err) w.reject(err);
@@ -139,11 +141,12 @@ export class KeepClient {
 
   _enqueueWrite(ws, obj) {
     const line = typeof obj === "string" ? obj : JSON.stringify(obj);
-    this._writeChain = this._writeChain.then(async () => {
+    const next = this._writeChain.catch(() => {}).then(async () => {
       if (this._ws !== ws) throw new KeepClientError("disconnected", "WebSocket replaced");
       await ws.write(line);
     });
-    return this._writeChain;
+    this._writeChain = next;
+    return next;
   }
 
   async connect() {
@@ -151,12 +154,23 @@ export class KeepClient {
     if (this.statusInfo.status === "connected" && this._ws) {
       return this.getStatus();
     }
+    if (
+      this.statusInfo.status === "connecting" &&
+      this._connectingGen !== null &&
+      this._connectingGen === this._gen &&
+      !this._reconnectTimer
+    ) {
+      return new Promise((resolve, reject) => {
+        this._connectWaiters.push({ resolve, reject });
+      });
+    }
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
 
     const gen = ++this._gen;
+    this._connectingGen = gen;
     const waitPromise = new Promise((resolve, reject) => {
       this._connectWaiters.push({ resolve, reject });
     });
@@ -166,8 +180,10 @@ export class KeepClient {
   }
 
   async reconnect() {
+    if (this._closed) return this.getStatus();
     this._backoffMs = MIN_RECONNECT_MS;
     await this.disconnect({ keepReconnectFalse: false });
+    if (this._closed) return this.getStatus();
     return this.connect();
   }
 
@@ -194,12 +210,14 @@ export class KeepClient {
 
   async _runLifecycle(gen) {
     if (this._closed || gen !== this._gen) return;
+    this._connectingGen = gen;
     this._setStatus({ status: "connecting", errorCode: null, message: null });
 
     let cfg;
     try {
       cfg = await this.readWsConfig();
     } catch (e) {
+      if (this._closed || gen !== this._gen) return;
       const msg = e?.message || "herdr-keepd ws.json not found (daemon offline)";
       this._setStatus({ status: "disconnected", errorCode: "daemon_offline", message: msg });
       this._resolveConnectWaiters(new KeepClientError("daemon_offline", msg));
@@ -222,6 +240,7 @@ export class KeepClient {
     try {
       ws = await this.connectSocket(url);
     } catch (e) {
+      if (this._closed || gen !== this._gen) return;
       const msg = e?.message || `Failed to connect to ${url}`;
       this._setStatus({ status: "disconnected", errorCode: "connect_failed", message: msg });
       this._resolveConnectWaiters(new KeepClientError("connect_failed", msg));
@@ -254,6 +273,7 @@ export class KeepClient {
     } catch (e) {
       this._ws = null;
       try { await ws.close(); } catch {}
+      if (this._closed || gen !== this._gen) return;
       this._setStatus({ status: "disconnected", errorCode: "handshake_failed", message: e?.message || "Send failed" });
       this._resolveConnectWaiters(new KeepClientError("handshake_failed", e?.message || "Send failed"));
       this._scheduleRetry(gen, this._backoffMs);
@@ -358,6 +378,9 @@ export class KeepClient {
         this._resolveConnectWaiters(new KeepClientError("disconnected", e?.message || "Connection closed during handshake"));
       }
     } finally {
+      if (this._connectingGen === gen) {
+        this._connectingGen = null;
+      }
       if (this._ws === ws) {
         this._ws = null;
       }
@@ -376,6 +399,7 @@ export class KeepClient {
     if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
     this._backoffMs = Math.min(MAX_RECONNECT_MS, Math.max(MIN_RECONNECT_MS, this._backoffMs * 2));
     this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
       if (!this._closed && gen === this._gen) {
         this._runLifecycle(gen);
       }
@@ -383,6 +407,9 @@ export class KeepClient {
   }
 
   async request(method, params = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
+    if (this._closed) {
+      throw new KeepClientError("disconnected", "Client disconnected");
+    }
     if (!this.isConnected()) {
       await this.connect();
     }

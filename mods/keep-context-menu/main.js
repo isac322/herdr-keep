@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, openOverlay, run, panes } from "herdr";
+import { props, openOverlay, run, panes, terminals } from "herdr";
 import {
   C,
   I,
@@ -127,7 +127,10 @@ export default class KeepContextMenu extends View {
     const isSnoozed = meta?.snoozedUntil != null && meta.snoozedUntil > now && !meta?.wokeFromSnooze;
     const isSettled = Boolean(meta?.settled);
     const isArchived = meta?.archivedAt != null;
-    const isUnloaded = Boolean(meta?.unloaded) && panes().filter((x) => x.tab === tabId).every((x) => !x.terminal);
+    const tabPanes = panes().filter((x) => x.tab === tabId);
+    const termMap = new Map(terminals().map((t) => [t.address, t]));
+    const hasLiveTerm = tabPanes.some((x) => x.terminal && termMap.get(x.terminal)?.state !== "finished");
+    const isUnloaded = !hasLiveTerm && (Boolean(meta?.unloaded) || tabPanes.some((x) => x.mod === "keep-dormant" || x.mod === "t3-dormant"));
     const isUnread = Boolean(meta?.unread);
 
     return {

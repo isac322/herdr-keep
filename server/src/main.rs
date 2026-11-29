@@ -138,7 +138,77 @@ async fn ensure_daemon_running(paths: &DaemonPaths, allow_autostart: bool) -> Re
     ))
 }
 
+async fn acquire_daemon_lock(paths: &DaemonPaths) -> Result<Option<fs::File>, String> {
+    paths
+        .ensure_state_dir()
+        .map_err(|e| format!("Failed to create state dir: {}", e))?;
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&paths.daemon_lock_path)
+        .map_err(|e| {
+            format!(
+                "Failed to open daemon lock {}: {}",
+                paths.daemon_lock_path.display(),
+                e
+            )
+        })?;
+
+    match lock_file.try_lock() {
+        Ok(()) => Ok(Some(lock_file)),
+        Err(fs::TryLockError::WouldBlock) => {
+            if platform::connect_local(&paths.daemon_sock_path)
+                .await
+                .is_ok()
+            {
+                eprintln!("herdr-keepd already running for session {}", paths.session);
+                return Ok(None);
+            }
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if platform::connect_local(&paths.daemon_sock_path)
+                    .await
+                    .is_ok()
+                {
+                    eprintln!("herdr-keepd already running for session {}", paths.session);
+                    return Ok(None);
+                }
+                match lock_file.try_lock() {
+                    Ok(()) => return Ok(Some(lock_file)),
+                    Err(fs::TryLockError::WouldBlock) => continue,
+                    Err(fs::TryLockError::Error(e)) => {
+                        return Err(format!(
+                            "Failed to acquire daemon lock {}: {}",
+                            paths.daemon_lock_path.display(),
+                            e
+                        ));
+                    }
+                }
+            }
+            Err(format!(
+                "Timed out waiting for existing herdr-keepd lock at {}",
+                paths.daemon_lock_path.display()
+            ))
+        }
+        Err(fs::TryLockError::Error(e)) => Err(format!(
+            "Failed to acquire daemon lock {}: {}",
+            paths.daemon_lock_path.display(),
+            e
+        )),
+    }
+}
+
 async fn run_serve(paths: DaemonPaths) -> i32 {
+    let _lock_file = match acquire_daemon_lock(&paths).await {
+        Ok(Some(f)) => f,
+        Ok(None) => return 0,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
     let hub = match Hub::start(paths.clone()).await {
         Ok(h) => h,
         Err(e) => {
@@ -192,6 +262,7 @@ async fn run_serve(paths: DaemonPaths) -> i32 {
     let _ = fs::remove_file(&paths.ws_json_path);
     platform::cleanup_local_endpoint(&paths.daemon_sock_path);
     let _ = fs::remove_file(&paths.pid_path);
+    drop(_lock_file);
     0
 }
 
