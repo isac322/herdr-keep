@@ -258,9 +258,11 @@ async function rawWsProbe(url, firstFrameObj) {
 }
 
 // ---------------------------------------------------------------------------
-// Execute all 10 isolated E2E tests against compiled release herdr-keepd
+// Execute all 11 isolated E2E tests against compiled release herdr-keepd
 // ---------------------------------------------------------------------------
-const rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keepd-e2e-"));
+// Keep Unix domain socket paths well below macOS's 104-byte sun_path limit.
+const shortTmpBase = fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
+const rootTmp = fs.realpathSync(fs.mkdtempSync(path.join(shortTmpBase, "hke2e-")));
 const fakeHome = path.join(rootTmp, "home");
 const stateBase = path.join(rootTmp, "state");
 const appHome = path.join(rootTmp, "app-home");
