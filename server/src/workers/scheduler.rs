@@ -205,20 +205,48 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
         }
     }
 
-    let mut rm_cmd = Command::new("git");
-    rm_cmd
-        .args(["worktree", "remove", "--force", &top_path])
-        .current_dir(main_repo)
-        .stdin(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .kill_on_drop(true);
-    crate::platform::hide_window_async(&mut rm_cmd);
-    if let Ok(Ok(rm_out)) = tokio::time::timeout(Duration::from_secs(10), rm_cmd.output()).await {
-        if rm_out.status.success() {
-            return (true, "removed");
+    #[cfg(not(windows))]
+    {
+        let mut rm_cmd = Command::new("git");
+        rm_cmd
+            .args(["worktree", "remove", "--force", &top_path])
+            .current_dir(main_repo)
+            .stdin(Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true);
+        crate::platform::hide_window_async(&mut rm_cmd);
+        if let Ok(Ok(rm_out)) = tokio::time::timeout(Duration::from_secs(10), rm_cmd.output()).await
+        {
+            if rm_out.status.success() {
+                return (true, "removed");
+            }
         }
+        (false, "git-error")
     }
-    (false, "git-error")
+    #[cfg(windows)]
+    {
+        for attempt in 0..5 {
+            let mut rm_cmd = Command::new("git");
+            rm_cmd
+                .args(["worktree", "remove", "--force", &top_path])
+                .current_dir(main_repo)
+                .stdin(Stdio::null())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .kill_on_drop(true);
+            crate::platform::hide_window_async(&mut rm_cmd);
+            if let Ok(Ok(rm_out)) =
+                tokio::time::timeout(Duration::from_secs(10), rm_cmd.output()).await
+            {
+                if rm_out.status.success() {
+                    return (true, "removed");
+                }
+            }
+            if attempt < 4 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+        (false, "git-error")
+    }
 }
 
 pub async fn run_storage_cleanup(
