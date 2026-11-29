@@ -1108,13 +1108,6 @@ export default class KeepSidebar extends View {
       topCursorY += h;
     };
 
-    let botCursorY = 0;
-    const botFlowNodes = [];
-    const pushBotFlow = (h, node) => {
-      botFlowNodes.push(node);
-      botCursorY += h;
-    };
-
     if (q.length > 0) {
       topFlowNodes.push(
         div()
@@ -1129,19 +1122,24 @@ export default class KeepSidebar extends View {
           .text_color(c.dim)
           .child(t("sidebar.resultsCount", { n: searchMatches.length }))
       );
+      topCursorY += 32;
       for (const item of searchMatches) {
         topFlowNodes.push(this.cardRow(c, item, s, activeTabId, false, now));
+        topCursorY += this.cardRowHeight(item, s);
       }
       if (searchMatches.length === 0) {
         topFlowNodes.push(div().px(14).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("sidebar.noSearchMatches", { q: rawQuery })));
+        topCursorY += 48;
       }
     } else if (s.boringSidebarEnabled) {
       if (s.uxGroupAttention && attnRows.length > 0) {
         const colAttn = secCollapsed("attn");
         topFlowNodes.push(this.attnShelfHeader(c, attnRows.length));
+        topCursorY += 32;
         if (!colAttn) {
           for (const item of attnRows) {
             topFlowNodes.push(this.cardRow(c, item, s, activeTabId, true, now));
+            topCursorY += this.cardRowHeight(item, s);
           }
         }
       }
@@ -1267,14 +1265,17 @@ export default class KeepSidebar extends View {
                   )
               ),
           ];
+          topCursorY += 36;
           if (!col) {
             for (const item of pg.rows) {
               groupChildren.push(this.slimRow(c, item, s, activeTabId, "folder", now));
+              topCursorY += this.slimRowHeight(item, s, "folder");
             }
             if (pg.rows.length === 0) {
               groupChildren.push(
                 div().px(16).h(32).flex().items_center().text_size(UI.fsSub).text_color(c.dim).child(t("sidebar.emptyProj"))
               );
+              topCursorY += 32;
             }
           }
           topFlowNodes.push(
@@ -1307,40 +1308,67 @@ export default class KeepSidebar extends View {
       }
     }
 
+    const bottomShelves = [];
     if (q.length === 0) {
       if (!s.boringSidebarEnabled && workingRows.length > 0) {
         const colWork = secCollapsed("working");
         const firstSince = workingRows.find((r) => r.workingSince)?.workingSince || null;
         const workTelemetry = firstSince ? formatDurationCompact(Math.max(0, now - firstSince)) : "";
-        pushBotFlow(32, this.shelfHeader(c, "working", t("shelf.titleWorking"), workingRows.length, workTelemetry));
+        const bodyNodes = [];
+        let contentH = 0;
         if (!colWork) {
           for (const item of workingRows) {
-            pushBotFlow(this.cardRowHeight(item, s), this.cardRow(c, item, s, activeTabId, false, now));
+            contentH += this.cardRowHeight(item, s);
+            bodyNodes.push(this.cardRow(c, item, s, activeTabId, false, now));
           }
         }
+        bottomShelves.push({
+          key: "working",
+          hdrH: 32,
+          headerNode: this.shelfHeader(c, "working", t("shelf.titleWorking"), workingRows.length, workTelemetry),
+          collapsed: colWork,
+          bodyNodes,
+          contentH,
+          allocH: 0,
+          needsScroll: false,
+        });
       }
 
       if (snoozedRows.length > 0) {
         const colSnz = secCollapsed("snoozed");
         const nextWake = snoozedRows[0]?.snoozedUntil ? formatTimeLeft(snoozedRows[0].snoozedUntil - now) : "";
-        pushBotFlow(32, this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), snoozedRows.length, nextWake));
+        const bodyNodes = [];
+        let contentH = 0;
         if (!colSnz) {
           for (const item of snoozedRows) {
-            pushBotFlow(this.slimRowHeight(item, s, "snoozed"), this.slimRow(c, item, s, activeTabId, "snoozed", now));
+            contentH += this.slimRowHeight(item, s, "snoozed");
+            bodyNodes.push(this.slimRow(c, item, s, activeTabId, "snoozed", now));
           }
         }
+        bottomShelves.push({
+          key: "snoozed",
+          hdrH: 32,
+          headerNode: this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), snoozedRows.length, nextWake),
+          collapsed: colSnz,
+          bodyNodes,
+          contentH,
+          allocH: 0,
+          needsScroll: false,
+        });
       }
 
       if (settledRows.length > 0) {
         const colSet = secCollapsed("settled");
-        pushBotFlow(32, this.shelfHeader(c, "settled", t("shelf.titleSettled"), settledRows.length));
+        const bodyNodes = [];
+        let contentH = 0;
         if (!colSet) {
           for (const item of shownSettled) {
-            pushBotFlow(this.slimRowHeight(item, s, "settled"), this.slimRow(c, item, s, activeTabId, "settled", now));
+            contentH += this.slimRowHeight(item, s, "settled");
+            bodyNodes.push(this.slimRow(c, item, s, activeTabId, "settled", now));
           }
           if (hasMoreSettled) {
-            pushBotFlow(
-              34,
+            contentH += 34;
+            bodyNodes.push(
               h_flex()
                 .id("sb-show-more-settled")
                 .w_full()
@@ -1363,8 +1391,8 @@ export default class KeepSidebar extends View {
             );
           }
           if (expandedSettled && settledRows.length > 10) {
-            pushBotFlow(
-              32,
+            contentH += 32;
+            bodyNodes.push(
               h_flex()
                 .id("sb-collapse-settled")
                 .w_full()
@@ -1378,6 +1406,16 @@ export default class KeepSidebar extends View {
             );
           }
         }
+        bottomShelves.push({
+          key: "settled",
+          hdrH: 32,
+          headerNode: this.shelfHeader(c, "settled", t("shelf.titleSettled"), settledRows.length),
+          collapsed: colSet,
+          bodyNodes,
+          contentH,
+          allocH: 0,
+          needsScroll: false,
+        });
       }
     }
 
@@ -1421,13 +1459,37 @@ export default class KeepSidebar extends View {
           .children(buildHdrNodes(topHdrEntries))
           .children(buildRowNodes(topRowEntries));
 
-    const botListNode = v_flex().w_full().flex_none().gap(0).children(botFlowNodes);
-
+    const topContentH = topCursorY;
     const sideOut = getSideAnim() !== "open";
-    const botMaxH = this.viewH > 0 ? Math.min(280, Math.max(96, Math.floor((this.viewH - 128) * 0.38))) : 240;
-    const botTotalH = botCursorY + 2;
-    const botBoxH = Math.min(botTotalH, botMaxH);
-    const botNeedsScroll = botTotalH > botMaxH;
+    const effViewH = this.viewH > 0 ? this.viewH : 720;
+    const chromeH = 46 + (toast ? 38 : 0) + 38;
+    const availH = Math.max(0, effViewH - chromeH);
+    const botPadTop = bottomShelves.length > 0 ? 2 : 0;
+    const headersTotalH = bottomShelves.reduce((acc, sh) => acc + sh.hdrH, 0);
+    const freeBodyBudget = Math.max(0, availH - topContentH - botPadTop - headersTotalH);
+    let pendingShelves = bottomShelves.filter((sh) => !sh.collapsed && sh.contentH > 0);
+    let remainingBudget = freeBodyBudget;
+    while (pendingShelves.length > 0 && remainingBudget > 0) {
+      const fair = Math.floor(remainingBudget / pendingShelves.length);
+      const fitting = pendingShelves.filter((sh) => sh.contentH <= fair);
+      if (fitting.length === 0) {
+        const base = Math.floor(remainingBudget / pendingShelves.length);
+        const extra = remainingBudget % pendingShelves.length;
+        pendingShelves.forEach((sh, idx) => {
+          sh.allocH = base + (idx < extra ? 1 : 0);
+          sh.needsScroll = sh.contentH > sh.allocH;
+        });
+        remainingBudget = 0;
+        break;
+      }
+      for (const sh of fitting) {
+        sh.allocH = sh.contentH;
+        sh.needsScroll = false;
+        remainingBudget -= sh.contentH;
+      }
+      pendingShelves = pendingShelves.filter((sh) => sh.contentH > fair);
+    }
+    const botBoxH = botPadTop + headersTotalH + bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0);
 
     return div()
       .id("keep-sidebar-root")
@@ -1587,7 +1649,7 @@ export default class KeepSidebar extends View {
               .gap(0)
               .child(topListNode)
           )
-          .when(q.length === 0 && hasBottomShelves && botCursorY > 0, (el) =>
+          .when(q.length === 0 && hasBottomShelves && bottomShelves.length > 0, (el) =>
             el.child(
               v_flex()
                 .id("sb-bottom-shelves")
@@ -1595,11 +1657,32 @@ export default class KeepSidebar extends View {
                 .w_full()
                 .h(botBoxH)
                 .overflow_hidden()
-                .when(botNeedsScroll, (sEl) => sEl.overflow_y_scrollbar())
                 .bg(c.chrome)
                 .pt(2)
                 .gap(0)
-                .child(botListNode)
+                .children(
+                  bottomShelves.map((sh) =>
+                    v_flex()
+                      .id(`sb-shelf-${sh.key}`)
+                      .flex_none()
+                      .w_full()
+                      .gap(0)
+                      .child(sh.headerNode)
+                      .when(!sh.collapsed && sh.allocH > 0, (sEl) =>
+                        sEl.child(
+                          v_flex()
+                            .id(`sb-shelf-body-${sh.key}`)
+                            .flex_none()
+                            .w_full()
+                            .h(sh.allocH)
+                            .overflow_hidden()
+                            .when(sh.needsScroll, (scEl) => scEl.overflow_y_scrollbar())
+                            .gap(0)
+                            .child(v_flex().w_full().flex_none().gap(0).children(sh.bodyNodes))
+                        )
+                      )
+                  )
+                )
             )
           )
           // Animated Undo toast strip (always mounted for height+opacity glide)

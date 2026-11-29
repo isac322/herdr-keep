@@ -1093,52 +1093,101 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   const dlgOverlays = host.overlays.filter((o) => ["keep-new-thread", "keep-new-project", "keep-settings", "keep-prs"].includes(o.spec.mod));
   assert.ok(dlgOverlays.length >= 4 && dlgOverlays.every((o) => o.spec.modal !== true), "Regular dialogs never set modal: true");
 
-  // Responsive bottom-shelf height: snug exact h when fitting (no scrollbar dead void) + capped h & scrollbar when overflowing
+  // Responsive uncapped bottom-shelf height & independent per-shelf scroll without shrinking top area
   const sbRoot = findById(getTree(), "keep-sidebar-root").node;
   assert.equal(typeof sbRoot?._meta?.handlers?.size_change, "function", "keep-sidebar-root wires on_size_change");
   sbRoot._meta.handlers.size_change({ width: 230, height: 600 }, cx);
   assert.equal(view.viewH, 600, "keep-sidebar records viewH from size_change");
-  const defBot = findById(getTree(), "sb-bottom-shelves").node;
-  assert.equal(defBot?._meta?.props?.h, 179, "Expanded Working shelf by default fills fitting 179px bottom shelf height");
+  const defBotTree = getTree();
+  const defBot = findById(defBotTree, "sb-bottom-shelves").node;
+  const defWorkBody = findById(defBotTree, "sb-shelf-body-working").node;
+  assert.equal(defBot?._meta?.props?.h, 182, "Default expanded Working shelf fills exact 182px (2 + 96 + 84) bottom shelf height");
+  assert.equal(defWorkBody?._meta?.props?.h, 84, "sb-shelf-body-working hugs exact 84px height");
+  assert.equal("overflow_y_scrollbar" in (defWorkBody?._meta?.props || {}), false, "Fitting sb-shelf-body-working omits overflow_y_scrollbar");
   clickElement(getTree(), "sec-hdr-working");
   const snugTree = getTree();
   const snugBot = findById(snugTree, "sb-bottom-shelves").node;
-  assert.equal(snugBot?._meta?.props?.h, 98, "Collapsed Working/Snoozed/Settled shelves hug exact 98px height (no 280px dead void)");
+  assert.equal(snugBot?._meta?.props?.h, 98, "Collapsed Working/Snoozed/Settled shelves hug exact 98px height (no dead void)");
   assert.equal("overflow_y_scrollbar" in (snugBot?._meta?.props || {}), false, "Fitting bottom shelves omit overflow_y_scrollbar");
+  assert.equal(findById(snugTree, "sb-shelf-body-working").node, null, "Collapsed shelf omits sb-shelf-body-working");
 
-  // Expand all bottom shelves (+1 working tab) so botTotalH > 280 -> caps at 179 (600px) and 280 (900px) with scrollbar
+  // Uncapped (>280px) expansion + water-filling + per-shelf independent scrollbars + top area never shrinks
   const prevSpWork = [...host.spaces[0].tabs];
   const prevPnWork = [...host.panes];
   const prevTmWork = [...host.terminals];
   const prevAgWork = [...host.agents];
+  const addedThreadIds = [];
   try {
-    host.spaces[0].tabs.push({ id: "tb-work2", index: 5, name: "Working Thread 2", named: true, active: false, settled: false });
-    host.panes.push({ pane: "p-work2", tab: "tb-work2", terminal: "term-work2", status: "working", cwd: "/tmp/alpha", program: "claude" });
-    host.terminals.push({ address: "term-work2", status: "working", turn: 1 });
-    host.agents.push({ address: "term-work2", status: "working" });
-    core.mutateState((d) => {
-      const now = Date.now();
-      d.threads["tb-work2"] = { id: "tb-work2", spaceId: "sp1", title: "Working Thread 2", lastStatus: "working", workingSince: now - 1000, lastActivityAt: now, createdAt: now - 2000, updatedAt: now };
-    });
+    const now = Date.now();
+    // Add 5 more Working threads (6 total -> 504px)
+    for (let i = 2; i <= 6; i++) {
+      const tid = `tb-work-${i}`;
+      const pid = `p-work-${i}`;
+      const termId = `term-work-${i}`;
+      addedThreadIds.push(tid);
+      host.spaces[0].tabs.push({ id: tid, index: 10 + i, name: `Working Thread ${i}`, named: true, active: false, settled: false });
+      host.panes.push({ pane: pid, tab: tid, terminal: termId, status: "working", cwd: "/tmp/alpha", program: "claude" });
+      host.terminals.push({ address: termId, status: "working", turn: 1 });
+      host.agents.push({ address: termId, status: "working" });
+      core.mutateState((d) => {
+        d.threads[tid] = { id: tid, spaceId: "sp1", title: `Working Thread ${i}`, lastStatus: "working", workingSince: now - i * 1000, lastActivityAt: now, createdAt: now - 2000, updatedAt: now };
+      });
+    }
+    // Add 11 more Settled threads (12 total -> 10 shown * 38 + 34 showMore = 414px)
+    for (let i = 2; i <= 12; i++) {
+      const tid = `tb-set-${i}`;
+      const pid = `p-set-${i}`;
+      addedThreadIds.push(tid);
+      host.spaces[0].tabs.push({ id: tid, index: 30 + i, name: `Settled Thread ${i}`, named: true, active: false, settled: true });
+      host.panes.push({ pane: pid, tab: tid, mod: "keep-dormant", cwd: "/tmp/alpha" });
+      core.mutateState((d) => {
+        d.threads[tid] = { id: tid, spaceId: "sp1", title: `Settled Thread ${i}`, settled: true, settledAt: now - i * 1000, unloaded: true, unloadedAt: now - i * 500, lastActivityAt: now - i * 1000, snapshot: { agent: "claude", title: `Settled Thread ${i}`, cwd: "/tmp/alpha" } };
+      });
+    }
+
+    sbRoot._meta.handlers.size_change({ width: 280, height: 900 }, cx);
     for (const secId of ["sec-hdr-working", "sec-hdr-snoozed", "sec-hdr-settled"]) {
       clickElement(getTree(), secId);
     }
-    const compactExpBot = findById(getTree(), "sb-bottom-shelves").node;
-    assert.equal(compactExpBot?._meta?.props?.h, 179, "Overflowing expanded bottom shelves cap h at 179 at 600px height");
-    assert.ok("overflow_hidden" in (compactExpBot?._meta?.props || {}), "sb-bottom-shelves sets overflow_hidden");
-    assert.ok("overflow_y_scrollbar" in (compactExpBot?._meta?.props || {}), "Overflowing bottom shelves enable overflow_y_scrollbar");
+    const expTree = getTree();
+    const expBot = findById(expTree, "sb-bottom-shelves").node;
+    const expWorkBody = findById(expTree, "sb-shelf-body-working").node;
+    const expSnzBody = findById(expTree, "sb-shelf-body-snoozed").node;
+    const expSetBody = findById(expTree, "sb-shelf-body-settled").node;
+    assert.equal(expBot?._meta?.props?.h, 732, "Uncapped expanded bottom shelves expand beyond 280px into remaining spare space (732px at 900px viewport)");
+    assert.equal("overflow_y_scrollbar" in (expBot?._meta?.props || {}), false, "sb-bottom-shelves outer container has no shared scrollbar");
+    assert.equal(expSnzBody?._meta?.props?.h, 38, "Water-filling gives fitting Snoozed shelf exact 38px without scrollbar");
+    assert.equal("overflow_y_scrollbar" in (expSnzBody?._meta?.props || {}), false, "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar");
+    assert.equal(expWorkBody?._meta?.props?.h, 298, "Overflowing Working shelf receives fair share (298px)");
+    assert.ok("overflow_y_scrollbar" in (expWorkBody?._meta?.props || {}), "sb-shelf-body-working enables independent vertical scrollbar");
+    assert.equal(expSetBody?._meta?.props?.h, 298, "Overflowing Settled shelf receives fair share (298px)");
+    assert.ok("overflow_y_scrollbar" in (expSetBody?._meta?.props || {}), "sb-shelf-body-settled enables independent vertical scrollbar");
 
-    sbRoot._meta.handlers.size_change({ width: 280, height: 900 }, cx);
-    const tallExpBot = findById(getTree(), "sb-bottom-shelves").node;
-    assert.equal(tallExpBot?._meta?.props?.h, 280, "Overflowing expanded bottom shelves cap h at 280 on tall viewports");
-    assert.ok("overflow_y_scrollbar" in (tallExpBot?._meta?.props || {}), "Tall overflowing bottom shelves enable overflow_y_scrollbar");
+    // When top area fills the viewport, expanded bottom shelves never steal height from top area
+    sbRoot._meta.handlers.size_change({ width: 280, height: 600 }, cx);
+    for (let i = 2; i <= 7; i++) {
+      const tid = `tb-top-${i}`;
+      const pid = `p-top-${i}`;
+      const termId = `term-top-${i}`;
+      addedThreadIds.push(tid);
+      host.spaces[0].tabs.push({ id: tid, index: 60 + i, name: `Active Top ${i}`, named: true, active: false, settled: false });
+      host.panes.push({ pane: pid, tab: tid, terminal: termId, status: "idle", cwd: "/tmp/alpha", program: "claude" });
+      host.terminals.push({ address: termId, status: "idle", turn: 1 });
+      core.mutateState((d) => {
+        d.threads[tid] = { id: tid, spaceId: "sp1", title: `Active Top ${i}`, lastStatus: "idle", lastActivityAt: now - i * 1000, createdAt: now - 2000, updatedAt: now };
+      });
+    }
+    const fullTopTree = getTree();
+    const fullTopBot = findById(fullTopTree, "sb-bottom-shelves").node;
+    assert.equal(fullTopBot?._meta?.props?.h, 98, "Expanded bottom shelves shrink to header-only 98px rather than shrinking top area");
+    assert.equal(findById(fullTopTree, "sb-shelf-body-working").node, null, "Zero free body budget hides expanded shelf bodies instead of shrinking top area");
   } finally {
     host.spaces[0].tabs = prevSpWork;
     host.panes = prevPnWork;
     host.terminals = prevTmWork;
     host.agents = prevAgWork;
     core.mutateState((d) => {
-      delete d.threads["tb-work2"];
+      for (const tid of addedThreadIds) delete d.threads[tid];
       d.ui.collapsedSections = { working: false, snoozed: true, settled: true };
     });
   }
