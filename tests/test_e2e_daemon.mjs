@@ -363,8 +363,8 @@ try {
     ],
   });
 
-  // Launch isolated daemon with serve --daemon (async so mockCore event loop stays responsive)
-  await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env });
+  // Launch isolated daemon with serve --daemon (bounded timeout + async so mockCore stays responsive)
+  await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env, timeout: 20000 });
   const wsJsonPath = path.join(stateBase, "ws.json");
   const wsCfg = JSON.parse(await waitForFile(wsJsonPath));
   assert.ok(wsCfg.url && wsCfg.token, "ws.json contains url and token");
@@ -527,10 +527,10 @@ try {
   // 8. Persistence across daemon stop & restart
   await clientA.disconnect();
   await clientB.disconnect();
-  await execFileAsync(DAEMON_BIN, ["stop"], { env });
+  await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 });
   await sleep(150);
 
-  await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env });
+  await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env, timeout: 20000 });
   await waitForFile(wsJsonPath);
 
   const clientC = new KeepClient({
@@ -599,13 +599,20 @@ try {
         }
       });
       child.once("error", reject);
+      const watchdog = setTimeout(() => {
+        try { child.kill(); } catch {}
+        reject(new Error(`herdr-keepd connect timed out after 15s (stderr=${errText})`));
+      }, 15000);
       for (const f of framesToSend) {
         child.stdin.write(`${JSON.stringify(f)}\n`);
       }
       setTimeout(() => {
         child.stdin.end();
       }, 250);
-      child.once("close", () => resolve({ lines, errText }));
+      child.once("close", () => {
+        clearTimeout(watchdog);
+        resolve({ lines, errText });
+      });
     });
 
   const validPeer = await runPeerDialog([
@@ -628,7 +635,7 @@ try {
   assert.equal(badPeer.lines[0]?.error?.code, "peer_version_incompatible");
   console.log("PASS E2E-9: herdr-keepd connect stdio NDJSON negotiation + sync.since delta replay");
 
-  await execFileAsync(DAEMON_BIN, ["stop"], { env });
+  await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 });
 
   // 10. One-time legacy shared.json & keep-settings.json import in clean isolated env
   const legRoot = path.join(rootTmp, "legacy");
@@ -674,7 +681,7 @@ try {
     HERDR_APP_HOME: legApp,
   };
   mockCoreLegacy = await startMockCore(legSock, { coreId: "core-legacy" });
-  await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: legEnv });
+  await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: legEnv, timeout: 20000 });
   const legWsPath = path.join(legState, "ws.json");
   await waitForFile(legWsPath);
 
@@ -689,7 +696,7 @@ try {
   assert.equal(legSnap.projects["local::/tmp/legacy-proj"]?.name, "Legacy Imported");
   assert.equal(legSnap.threads["tb-legacy-1"]?.title, "Imported Thread");
   await legClient.disconnect();
-  await execFileAsync(DAEMON_BIN, ["stop"], { env: legEnv });
+  await execFileAsync(DAEMON_BIN, ["stop"], { env: legEnv, timeout: 20000 });
   console.log("PASS E2E-10: one-time legacy shared.json & keep-settings.json SQLite import");
 
   // 11. Multi-remote hub: 1 local + 2 connected remotes (remote-a, remote-b) + 1 not_installed remote (remote-missing)
@@ -906,7 +913,7 @@ try {
 
   console.log("\nALL E2E HERDR-KEEPD DAEMON TESTS PASSED!");
 } finally {
-  try { await execFileAsync(DAEMON_BIN, ["stop"], { env }); } catch {}
+  try { await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 }); } catch {}
   try { await mockCore?.close(); } catch {}
   try { await mockCoreLegacy?.close(); } catch {}
   fs.rmSync(rootTmp, { recursive: true, force: true });
