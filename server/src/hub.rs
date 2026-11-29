@@ -840,6 +840,7 @@ impl Hub {
                         let _ = self.core_client.rm_terminal(tid).await;
                     }
                 }
+                let mut wt_reason: &'static str = "no-folder";
                 if let Some(ref cwd_path) = folder {
                     let settings = self.store.get_settings_map().unwrap_or_default();
                     let wc_rule = settings
@@ -870,7 +871,10 @@ impl Hub {
                             .and_then(|v| v.as_str())
                             .or_else(|| wc_rule.get("worktreeKeepWhen").and_then(|v| v.as_str()))
                             .unwrap_or("uncommitted-changes");
-                        let _ = maybe_remove_worktree(cwd_path, keep_when).await;
+                        let (_, reason) = maybe_remove_worktree(cwd_path, keep_when).await;
+                        wt_reason = reason;
+                    } else {
+                        wt_reason = "mode-off";
                     }
                 }
                 self.scheduler_notify.notify_one();
@@ -887,9 +891,9 @@ impl Hub {
                         entity_id: ev.entity_id,
                         payload: ev.payload,
                     });
-                    Ok(json!({ "seq": ev.seq, "deleted": true }))
+                    Ok(json!({ "seq": ev.seq, "deleted": true, "worktree_cleanup": wt_reason }))
                 } else {
-                    Ok(json!({ "deleted": false }))
+                    Ok(json!({ "deleted": false, "worktree_cleanup": wt_reason }))
                 }
             }
             DomainRequest::ThreadUnload { tab_id, force, .. } => {

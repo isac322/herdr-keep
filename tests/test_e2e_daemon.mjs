@@ -318,6 +318,7 @@ fs.mkdirSync(workRepo, { recursive: true });
 
 // Create a small real git repository with an unstaged edit for fs.diff E2E
 execFileSync("git", ["init", "-q", "-b", "main"], { cwd: workRepo });
+execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: workRepo });
 execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workRepo });
 execFileSync("git", ["config", "user.name", "Test"], { cwd: workRepo });
 fs.writeFileSync(path.join(workRepo, "hello.txt"), "one\n");
@@ -576,8 +577,8 @@ try {
 
   await clientC.updateMachineSettings({ worktreeCleanup: { mode: "custom", worktreeOnDelete: true, rules: [] } });
   await clientC.pinThread("tb-wt-on", true);
-  await clientC.deleteThread("tb-wt-on");
-  assert.equal(fs.existsSync(wtCleanDir), false, "worktreeOnDelete=true with mode=custom removes clean linked worktree");
+  const delOnRes = await clientC.deleteThread("tb-wt-on");
+  assert.equal(fs.existsSync(wtCleanDir), false, `worktreeOnDelete=true with mode=custom removes clean linked worktree (delOnRes=${JSON.stringify(delOnRes)})`);
 
   await clientC.disconnect();
   console.log("PASS E2E-8: SQLite WAL persistence, sparse settings_overrides & worktreeOnDelete verified across restart");
