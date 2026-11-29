@@ -1,10 +1,10 @@
+use crate::platform::{connect_local, split_client, LocalClientReadHalf, LocalClientWriteHalf};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing::Instrument;
 
@@ -99,17 +99,17 @@ pub struct CoreClient {
 }
 
 struct RpcConn {
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    writer: tokio::net::unix::OwnedWriteHalf,
+    reader: BufReader<LocalClientReadHalf>,
+    writer: LocalClientWriteHalf,
     next_id: u64,
 }
 
 impl RpcConn {
-    async fn connect(sock_path: &PathBuf) -> Result<Self, String> {
-        let stream = UnixStream::connect(sock_path)
+    async fn connect(sock_path: &Path) -> Result<Self, String> {
+        let stream = connect_local(sock_path)
             .await
             .map_err(|e| format!("connect {}: {}", sock_path.display(), e))?;
-        let (read_half, write_half) = stream.into_split();
+        let (read_half, write_half) = split_client(stream);
         let mut conn = Self {
             reader: BufReader::new(read_half),
             writer: write_half,

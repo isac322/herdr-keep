@@ -992,6 +992,69 @@ pub async fn reconcile_local_once(
     .await
 }
 
+#[cfg(any(windows, test))]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_resume_argv(cwd: &str, agent_argv: Option<Vec<String>>) -> Vec<String> {
+    let cd_stmt = format!(
+        "Set-Location -LiteralPath {} -ErrorAction SilentlyContinue",
+        ps_single_quote(cwd)
+    );
+    let script = if let Some(a_argv) = agent_argv {
+        let mut iter = a_argv.iter();
+        if let Some(exe) = iter.next() {
+            let mut invoke = format!("& {}", ps_single_quote(exe));
+            for arg in iter {
+                invoke.push(' ');
+                invoke.push_str(&ps_single_quote(arg));
+            }
+            format!("{}; {}", cd_stmt, invoke)
+        } else {
+            cd_stmt
+        }
+    } else {
+        cd_stmt
+    };
+    vec![
+        "powershell.exe".into(),
+        "-NoLogo".into(),
+        "-NoExit".into(),
+        "-Command".into(),
+        script,
+    ]
+}
+
+#[cfg(unix)]
+fn wrap_resume_command(cwd: String, agent_argv: Option<Vec<String>>) -> Vec<String> {
+    if let Some(a_argv) = agent_argv {
+        let mut out = vec![
+            "sh".into(),
+            "-c".into(),
+            "s=\"${SHELL:-/bin/sh}\"; case \"$s\" in */zsh|*/bash) exec \"$s\" -lic 'cd -- \"$1\" 2>/dev/null || true; shift; \"$@\"; exec \"${SHELL:-/bin/sh}\" -li' \"$s\" \"$@\" ;; *) cd -- \"$1\" 2>/dev/null || true; shift; \"$@\"; exec \"$s\" -l ;; esac".into(),
+            "sh".into(),
+            cwd,
+        ];
+        out.extend(a_argv);
+        out
+    } else {
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "s=\"${SHELL:-/bin/sh}\"; cd -- \"$1\" 2>/dev/null || true; case \"$s\" in */zsh|*/bash) exec \"$s\" -li ;; *) exec \"$s\" -l ;; esac".into(),
+            "sh".into(),
+            cwd,
+        ]
+    }
+}
+
+#[cfg(windows)]
+fn wrap_resume_command(cwd: String, agent_argv: Option<Vec<String>>) -> Vec<String> {
+    build_windows_resume_argv(&cwd, agent_argv)
+}
+
 pub fn build_resume_command(snapshot: &ThreadSnapshot, app_home: &Path) -> Vec<String> {
     let agent = if snapshot.agent.is_empty() {
         "shell"
@@ -1049,25 +1112,7 @@ pub fn build_resume_command(snapshot: &ThreadSnapshot, app_home: &Path) -> Vec<S
         _ => {}
     }
 
-    if let Some(a_argv) = agent_argv {
-        let mut out = vec![
-            "sh".into(),
-            "-c".into(),
-            "s=\"${SHELL:-/bin/sh}\"; case \"$s\" in */zsh|*/bash) exec \"$s\" -lic 'cd -- \"$1\" 2>/dev/null || true; shift; \"$@\"; exec \"${SHELL:-/bin/sh}\" -li' \"$s\" \"$@\" ;; *) cd -- \"$1\" 2>/dev/null || true; shift; \"$@\"; exec \"$s\" -l ;; esac".into(),
-            "sh".into(),
-            cwd,
-        ];
-        out.extend(a_argv);
-        out
-    } else {
-        vec![
-            "sh".into(),
-            "-c".into(),
-            "s=\"${SHELL:-/bin/sh}\"; cd -- \"$1\" 2>/dev/null || true; case \"$s\" in */zsh|*/bash) exec \"$s\" -li ;; *) exec \"$s\" -l ;; esac".into(),
-            "sh".into(),
-            cwd,
-        ]
-    }
+    wrap_resume_command(cwd, agent_argv)
 }
 
 pub async fn unload_local_thread(
@@ -1301,4 +1346,33 @@ pub async fn unload_local_thread(
     }
     .instrument(span)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_resume_argv_quotes_single_quotes_safely() {
+        let argv = build_windows_resume_argv(
+            r"C:\Users\O'Malley\repo",
+            Some(vec![
+                "claude".into(),
+                "--plugin-dir".into(),
+                r"C:\Users\O'Malley\.config\herdr-app\agent-hooks\claude-plugin".into(),
+            ]),
+        );
+        assert_eq!(argv[0], "powershell.exe");
+        assert_eq!(argv[1], "-NoLogo");
+        assert_eq!(argv[2], "-NoExit");
+        assert_eq!(argv[3], "-Command");
+        assert!(argv[4].contains("Set-Location -LiteralPath 'C:\\Users\\O''Malley\\repo'"));
+        assert!(argv[4].contains("& 'claude' '--plugin-dir' 'C:\\Users\\O''Malley\\.config\\herdr-app\\agent-hooks\\claude-plugin'"));
+
+        let shell_only = build_windows_resume_argv(r"C:\work", None);
+        assert_eq!(
+            shell_only[4],
+            "Set-Location -LiteralPath 'C:\\work' -ErrorAction SilentlyContinue"
+        );
+    }
 }

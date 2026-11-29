@@ -60,21 +60,31 @@ jobs:
             os: macos-15
             asset: herdr-keepd-macos-aarch64.tar.gz
             musl: false
+            windows: false
             native_smoke: true
           - target: x86_64-apple-darwin
             os: macos-15
             asset: herdr-keepd-macos-x86_64.tar.gz
             musl: false
+            windows: false
             native_smoke: false
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             asset: herdr-keepd-linux-x86_64.tar.gz
             musl: true
+            windows: false
             native_smoke: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             asset: herdr-keepd-linux-aarch64.tar.gz
             musl: true
+            windows: false
+            native_smoke: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            asset: herdr-keepd-windows-x86_64.tar.gz
+            musl: false
+            windows: true
             native_smoke: true
     steps:
       - uses: actions/checkout@v4
@@ -102,27 +112,40 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Build LTO release binary
+        shell: bash
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked --manifest-path server/Cargo.toml --target ${{ matrix.target }}
 
       - name: Verify binary architecture & smoke check
+        shell: bash
         run: |
-          BIN="server/target/${{ matrix.target }}/release/herdr-keepd"
-          file "$BIN"
+          BIN_EXT=""
+          if [ "${{ matrix.windows }}" = "true" ]; then
+            BIN_EXT=".exe"
+          fi
+          BIN="server/target/${{ matrix.target }}/release/herdr-keepd${BIN_EXT}"
+          file "$BIN" || true
           ls -lh "$BIN"
           if [ "${{ matrix.native_smoke }}" = "true" ]; then
             "$BIN" version --json | grep -qF '"schema_range"'
           fi
 
       - name: Package tarball
+        shell: bash
         run: |
+          BIN_EXT=""
+          if [ "${{ matrix.windows }}" = "true" ]; then
+            BIN_EXT=".exe"
+          fi
           mkdir -p dist/pkg
-          cp "server/target/${{ matrix.target }}/release/herdr-keepd" dist/pkg/herdr-keepd
+          cp "server/target/${{ matrix.target }}/release/herdr-keepd${BIN_EXT}" "dist/pkg/herdr-keepd${BIN_EXT}"
           cp LICENSE dist/pkg/LICENSE
-          chmod +x dist/pkg/herdr-keepd
-          tar -C dist/pkg -czf "dist/${{ matrix.asset }}" herdr-keepd LICENSE
+          if [ "${{ matrix.windows }}" != "true" ]; then
+            chmod +x "dist/pkg/herdr-keepd${BIN_EXT}"
+          fi
+          tar -C dist/pkg -czf "dist/${{ matrix.asset }}" "herdr-keepd${BIN_EXT}" LICENSE
 
       - uses: actions/upload-artifact@v4
         with:
@@ -163,7 +186,7 @@ jobs:
       - name: Generate & verify SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          sha256sum *.tar.gz > SHA256SUMS.txt
+          sha256sum -- *.tar.gz > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
       - name: Publish Release

@@ -101,3 +101,93 @@ jobs:
           node tests/test_ui_interactions.mjs
           node tests/test_e2e_daemon.mjs
           node tests/test_install_fallback.mjs
+
+  # Best-effort / lower maintenance priority target (macOS and Linux remain primary).
+  check-windows:
+    name: Test (Windows, best-effort)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "server -> target"
+          shared-key: "ci-windows"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run clippy, Rust tests & debug build
+        shell: bash
+        run: |
+          cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path server/Cargo.toml
+          cargo build --manifest-path server/Cargo.toml
+
+      - name: Run Node unit, UI & install fallback tests
+        shell: bash
+        env:
+          HERDR_KEEPD_BIN: server/target/debug/herdr-keepd.exe
+        run: |
+          node tests/test_keep_core.mjs
+          node tests/test_ui_interactions.mjs
+          node tests/test_install_fallback.mjs
+
+      - name: Windows Named Pipe daemon lifecycle smoke check
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, subprocess, tempfile
+
+          bin_path = str(pathlib.Path("server/target/debug/herdr-keepd.exe").resolve())
+          with tempfile.TemporaryDirectory(prefix="keepd-win-", ignore_cleanup_errors=True) as tmp:
+              env = dict(os.environ)
+              env["HERDR_KEEPD_STATE_DIR"] = tmp
+              env["HERDR_APP_HOME"] = str(pathlib.Path(tmp) / "app")
+              env["HERDR_CORE_SOCK"] = r"\\.\pipe\herdr-core-ci-missing-" + str(os.getpid())
+
+              ver = json.loads(subprocess.check_output([bin_path, "version", "--json"], env=env, text=True))
+              assert ver["schema_range"]["min"] == 1, ver
+
+              subprocess.check_call([bin_path, "serve", "--daemon"], env=env)
+              st = json.loads(subprocess.check_output([bin_path, "status", "--json"], env=env, text=True))
+              assert st["running"] is True, st
+              assert st["socket"].startswith(r"\\.\pipe\herdr-keepd-"), st
+
+              hello = json.dumps({
+                  "type": "peer_hello",
+                  "id": "ci-win",
+                  "peer_core_id": "peer-test",
+                  "peer_version": "0.1.2",
+                  "schema_range": {"min": 1, "max": 1},
+              }) + "\n"
+              conn = subprocess.run(
+                  [bin_path, "connect", "--no-autostart"],
+                  input=hello,
+                  capture_output=True,
+                  text=True,
+                  env=env,
+                  timeout=10,
+              )
+              assert conn.returncode == 0, conn.stderr
+              welcome = json.loads(conn.stdout.splitlines()[0])
+              assert welcome.get("type") == "peer_welcome" and welcome.get("ok") is True, welcome
+
+              subprocess.check_call([bin_path, "stop"], env=env)
+              st_after = json.loads(subprocess.check_output([bin_path, "status", "--json"], env=env, text=True))
+              assert st_after["running"] is False, st_after
+              print("Windows Named Pipe daemon smoke check OK:", st["socket"])
+          PY

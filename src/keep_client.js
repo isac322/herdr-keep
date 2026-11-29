@@ -14,7 +14,7 @@ const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
 
 export function defaultWsJsonPath(session = "default") {
-  const h = typeof home === "function" ? String(home() || "").replace(/\/+$/, "") : "";
+  const h = typeof home === "function" ? String(home() || "").replace(/[\\/]+$/, "") : "";
   const sess = String(session || "default").trim() || "default";
   return `${h}/.local/state/herdr-keepd/${sess}/ws.json`;
 }

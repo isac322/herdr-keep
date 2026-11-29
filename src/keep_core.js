@@ -39,7 +39,7 @@ import {
 } from "herdr";
 
 export function getClaudePluginDir() {
-  return `${appHome().replace(/\/+$/, "")}/agent-hooks/claude-plugin`;
+  return `${appHome().replace(/[\\/]+$/, "")}/agent-hooks/claude-plugin`;
 }
 
 export function I(name) {
@@ -3185,7 +3185,7 @@ export async function detectProjectFavicon(folder, machine = null) {
       if (!(await fs.exists(srcPath))) continue;
       const ext = relCand.toLowerCase().endsWith(".svg") ? "svg" : "png";
       const fileName = `${fnv1aHash(norm).toString(16)}.${ext}`;
-      const baseApp = String(appHome() || "").replace(/\/+$/, "");
+      const baseApp = String(appHome() || "").replace(/[\\/]+$/, "");
       if (!baseApp) return "";
       const dir = `${baseApp}/keep-favicons`;
       const relOut = `keep-favicons/${fileName}`;

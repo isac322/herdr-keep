@@ -152,8 +152,14 @@ def detect_release_asset(target_platform: str) -> str | None:
         ("macos", "x86_64"): "herdr-keepd-macos-x86_64.tar.gz",
         ("linux", "x86_64"): "herdr-keepd-linux-x86_64.tar.gz",
         ("linux", "aarch64"): "herdr-keepd-linux-aarch64.tar.gz",
+        ("windows", "x86_64"): "herdr-keepd-windows-x86_64.tar.gz",
     }
     return mapping.get((target_platform, arch))
+
+
+def format_hook_cmd(exe: str, args: str) -> str:
+    quoted = f'"{exe}"' if " " in exe and not (exe.startswith('"') and exe.endswith('"')) else exe
+    return f"{quoted} {args}"
 
 
 def verify_daemon_binary(bin_path: Path) -> tuple[bool, str]:
@@ -377,7 +383,7 @@ def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
         return
     client_cfg = schema_cfg.get("client") or {}
     schema_v = int(client_cfg.get("schema_version", 1))
-    rel_v = str(client_cfg.get("release_version") or "0.1.1")
+    rel_v = str(client_cfg.get("release_version") or "0.1.2")
     content = (
         "// Auto-synced from protocol/schema_version.json by scripts/install.py.\n"
         "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.\n\n"
@@ -425,7 +431,7 @@ def main() -> int:
         ledger = {}
 
     ledger["name"] = manifest.get("name", "herdr-keep")
-    ledger["version"] = manifest.get("version", "0.1.1")
+    ledger["version"] = manifest.get("version", "0.1.2")
     layout_name = manifest.get("layout", "keep")
     mods_dir = app_home / "mods"
 
@@ -545,7 +551,7 @@ def main() -> int:
                 )
             else:
                 server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
-                server_rel = str((server_cfg or {}).get("release_version") or "0.1.1")
+                server_rel = str((server_cfg or {}).get("release_version") or "0.1.2")
                 tag = args.release_tag or f"v{server_rel}"
                 base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
                 ok, info = try_download_prebuilt_daemon(base_url, asset_name, daemon_name, daemon_dest, platform)
@@ -600,7 +606,8 @@ def main() -> int:
     ledger["daemonBin"] = str(run_daemon_bin) if daemon_installed and run_daemon_bin else None
     ledger["daemonSource"] = daemon_source
     has_daemon = daemon_installed or (run_daemon_bin is not None and run_daemon_bin.is_file())
-    hook_command = f"{hook_daemon_cmd} hook claude" if has_daemon else f"{bin_dest / 'herdr-hook-json.sh'} claude"
+    hook_exe = str(hook_daemon_cmd) if has_daemon else str(bin_dest / "herdr-hook-json.sh")
+    hook_command = format_hook_cmd(hook_exe, "hook claude" if has_daemon else "claude")
 
     plugin_src = root / "agent-hooks" / "claude-plugin"
     plugin_dest = app_home / "agent-hooks" / "claude-plugin"
@@ -610,18 +617,30 @@ def main() -> int:
         plugin_src / ".claude-plugin" / "plugin.json",
         plugin_dest / ".claude-plugin" / "plugin.json",
     )
-    hooks_tmpl = (plugin_src / "hooks" / "hooks.json.tmpl").read_text(encoding="utf-8")
-    (plugin_dest / "hooks" / "hooks.json").write_text(
-        hooks_tmpl.replace("{{HOOK_COMMAND}}", hook_command).replace("{{APP_HOME}}", str(app_home)),
-        encoding="utf-8",
-    )
+    hooks_tmpl_text = (plugin_src / "hooks" / "hooks.json.tmpl").read_text(encoding="utf-8")
+    try:
+        hooks_obj = json.loads(hooks_tmpl_text)
+        def _subst(v):
+            if isinstance(v, str):
+                return v.replace("{{HOOK_COMMAND}}", hook_command).replace("{{APP_HOME}}", str(app_home))
+            if isinstance(v, list):
+                return [_subst(x) for x in v]
+            if isinstance(v, dict):
+                return {k: _subst(val) for k, val in v.items()}
+            return v
+        write_json(plugin_dest / "hooks" / "hooks.json", _subst(hooks_obj))
+    except ValueError:
+        (plugin_dest / "hooks" / "hooks.json").write_text(
+            hooks_tmpl_text.replace("{{HOOK_COMMAND}}", hook_command).replace("{{APP_HOME}}", str(app_home)),
+            encoding="utf-8",
+        )
 
     if args.app_home is None:
         gemini_hooks_path = Path.home() / ".gemini" / "config" / "hooks.json"
         if gemini_hooks_path.is_file():
             gemini_hooks = load_json(gemini_hooks_path, None)
             if isinstance(gemini_hooks, dict):
-                agy_hook_command = f"{hook_daemon_cmd} hook agy" if has_daemon else f"{bin_dest / 'herdr-hook-json.sh'} agy"
+                agy_hook_command = format_hook_cmd(hook_exe, "hook agy" if has_daemon else "agy")
                 desired_herdr_session = {
                     "SessionStart": [{"type": "command", "command": agy_hook_command, "timeout": 5}],
                     "PreInvocation": [{"type": "command", "command": agy_hook_command, "timeout": 5}],

@@ -54,23 +54,21 @@ async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static
     if folder.trim().is_empty() {
         return (false, "empty-path");
     }
-    let rev_res = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new("git")
-            .args(GIT_READONLY_FLAGS)
-            .args([
-                "rev-parse",
-                "--path-format=absolute",
-                "--show-toplevel",
-                "--git-common-dir",
-            ])
-            .current_dir(folder)
-            .stdin(Stdio::null())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
+    let mut rev_cmd = Command::new("git");
+    rev_cmd
+        .args(GIT_READONLY_FLAGS)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ])
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    crate::platform::hide_window_async(&mut rev_cmd);
+    let rev_res = tokio::time::timeout(Duration::from_secs(5), rev_cmd.output()).await;
     let Ok(Ok(rev_out)) = rev_res else {
         return (false, "not-git");
     };
@@ -99,19 +97,16 @@ async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static
         return (false, "not-git");
     };
 
-    if let Ok(Ok(st)) = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new("git")
-            .args(GIT_READONLY_FLAGS)
-            .args(["status", "--porcelain", "-uall"])
-            .current_dir(top_path)
-            .stdin(Stdio::null())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    {
+    let mut st_cmd = Command::new("git");
+    st_cmd
+        .args(GIT_READONLY_FLAGS)
+        .args(["status", "--porcelain", "-uall"])
+        .current_dir(top_path)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    crate::platform::hide_window_async(&mut st_cmd);
+    if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_secs(5), st_cmd.output()).await {
         if st.status.success() {
             let lines: Vec<String> = String::from_utf8_lossy(&st.stdout)
                 .lines()
@@ -129,18 +124,15 @@ async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static
         }
     }
 
-    if let Ok(Ok(rm_out)) = tokio::time::timeout(
-        Duration::from_secs(10),
-        Command::new("git")
-            .args(["worktree", "remove", "--force", top_path])
-            .current_dir(main_repo)
-            .stdin(Stdio::null())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    {
+    let mut rm_cmd = Command::new("git");
+    rm_cmd
+        .args(["worktree", "remove", "--force", top_path])
+        .current_dir(main_repo)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    crate::platform::hide_window_async(&mut rm_cmd);
+    if let Ok(Ok(rm_out)) = tokio::time::timeout(Duration::from_secs(10), rm_cmd.output()).await {
         if rm_out.status.success() {
             return (true, "removed");
         }
