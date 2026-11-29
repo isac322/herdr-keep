@@ -237,6 +237,12 @@ impl WireCodec for V1Codec {
                 target,
                 cwd: req_str(&params, &["cwd"])?,
             }),
+            "fs.read" => Ok(DomainRequest::FsRead {
+                target,
+                path: req_str(&params, &["path"])?,
+                max_bytes: opt_i64(&params, &["max_bytes", "maxBytes"])
+                    .map(|n| n.clamp(1024, 1_000_000) as usize),
+            }),
             "env.probe_agents" => Ok(DomainRequest::EnvProbeAgents { target }),
             "workspace.prepare_thread" => Ok(DomainRequest::WorkspacePrepareThread {
                 target,
@@ -264,6 +270,10 @@ impl WireCodec for V1Codec {
             "peer.refresh" => Ok(DomainRequest::PeerRefresh),
             other => Err(ProtocolError::UnknownMethod(other.to_string())),
         }
+    }
+
+    fn encode_request(&self, req: &DomainRequest) -> (String, Value) {
+        encode_domain_request_v1(req)
     }
 
     fn encode_response(&self, id: &str, result: Value) -> Value {
@@ -362,6 +372,7 @@ impl WireCodec for V1Codec {
                 "fs.stat",
                 "fs.clone",
                 "fs.diff",
+                "fs.read",
                 "env.probe_agents",
                 "workspace.prepare_thread",
                 "git.refresh",
@@ -378,5 +389,174 @@ impl WireCodec for V1Codec {
                 "core.disconnected"
             ],
         })
+    }
+}
+
+pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
+    match req {
+        DomainRequest::ProtocolDescribe => ("protocol.describe".into(), json!({})),
+        DomainRequest::StateSnapshot { .. } => ("state.snapshot".into(), json!({})),
+        DomainRequest::SyncSince { after_seq, .. } => {
+            ("sync.since".into(), json!({ "after_seq": after_seq }))
+        }
+        DomainRequest::ThreadPin { tab_id, pinned, .. } => (
+            "thread.pin".into(),
+            json!({ "tab_id": tab_id, "pinned": pinned }),
+        ),
+        DomainRequest::ThreadSettle {
+            tab_id,
+            settled,
+            reason,
+            ..
+        } => (
+            "thread.settle".into(),
+            json!({ "tab_id": tab_id, "settled": settled, "reason": reason }),
+        ),
+        DomainRequest::ThreadSnooze {
+            tab_id, until_ms, ..
+        } => (
+            "thread.snooze".into(),
+            json!({ "tab_id": tab_id, "until_ms": until_ms }),
+        ),
+        DomainRequest::ThreadWake { tab_id, .. } => {
+            ("thread.wake".into(), json!({ "tab_id": tab_id }))
+        }
+        DomainRequest::ThreadDismissWoke { tab_id, .. } => {
+            ("thread.dismiss_woke".into(), json!({ "tab_id": tab_id }))
+        }
+        DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => (
+            "thread.mark_unread".into(),
+            json!({ "tab_id": tab_id, "unread": unread }),
+        ),
+        DomainRequest::ThreadMarkSeen {
+            tab_id, seen_turn, ..
+        } => (
+            "thread.mark_seen".into(),
+            json!({ "tab_id": tab_id, "seen_turn": seen_turn }),
+        ),
+        DomainRequest::ThreadRename { tab_id, title, .. } => (
+            "thread.rename".into(),
+            json!({ "tab_id": tab_id, "title": title }),
+        ),
+        DomainRequest::ThreadArchive {
+            tab_id, archived, ..
+        } => (
+            "thread.archive".into(),
+            json!({ "tab_id": tab_id, "archived": archived }),
+        ),
+        DomainRequest::ThreadDelete { tab_id, .. } => {
+            ("thread.delete".into(), json!({ "tab_id": tab_id }))
+        }
+        DomainRequest::ThreadUnload { tab_id, force, .. } => (
+            "thread.unload".into(),
+            json!({ "tab_id": tab_id, "force": force }),
+        ),
+        DomainRequest::ThreadAckDormantPane { tab_id, .. } => (
+            "thread.ack_dormant_pane".into(),
+            json!({ "tab_id": tab_id }),
+        ),
+        DomainRequest::ThreadResume {
+            tab_id,
+            fallback_snapshot,
+            ..
+        } => (
+            "thread.resume".into(),
+            json!({ "tab_id": tab_id, "fallback_snapshot": fallback_snapshot }),
+        ),
+        DomainRequest::ProjectUpsert {
+            folder,
+            name,
+            custom_name,
+            color,
+            custom_color,
+            allow_home_git,
+            ..
+        } => (
+            "project.upsert".into(),
+            json!({ "folder": folder, "name": name, "custom_name": custom_name, "color": color, "custom_color": custom_color, "allow_home_git": allow_home_git }),
+        ),
+        DomainRequest::ProjectRename { key, name, .. } => {
+            ("project.rename".into(), json!({ "key": key, "name": name }))
+        }
+        DomainRequest::ProjectSetColor { key, color, .. } => (
+            "project.set_color".into(),
+            json!({ "key": key, "color": color }),
+        ),
+        DomainRequest::ProjectReorder { order, .. } => {
+            ("project.reorder".into(), json!({ "order": order }))
+        }
+        DomainRequest::ProjectRemove { key, .. } => {
+            ("project.remove".into(), json!({ "key": key }))
+        }
+        DomainRequest::SettingsUpdate { patch, .. } => {
+            ("settings.update".into(), json!({ "patch": patch }))
+        }
+        DomainRequest::SettingsResetMachine { key, .. } => {
+            ("settings.reset_machine".into(), json!({ "key": key }))
+        }
+        DomainRequest::FsDirs {
+            path,
+            show_hidden,
+            offset,
+            limit,
+            query,
+            ..
+        } => (
+            "fs.dirs".into(),
+            json!({ "path": path, "show_hidden": show_hidden, "offset": offset, "limit": limit, "query": query }),
+        ),
+        DomainRequest::FsFiles {
+            path,
+            offset,
+            limit,
+            query,
+            ..
+        } => (
+            "fs.files".into(),
+            json!({ "path": path, "offset": offset, "limit": limit, "query": query }),
+        ),
+        DomainRequest::FsRepos {
+            limit, root_specs, ..
+        } => (
+            "fs.repos".into(),
+            json!({ "limit": limit, "root_specs": root_specs }),
+        ),
+        DomainRequest::FsStat { path, .. } => ("fs.stat".into(), json!({ "path": path })),
+        DomainRequest::FsClone {
+            url, dest_folder, ..
+        } => (
+            "fs.clone".into(),
+            json!({ "url": url, "dest_folder": dest_folder }),
+        ),
+        DomainRequest::FsDiff { cwd, .. } => ("fs.diff".into(), json!({ "cwd": cwd })),
+        DomainRequest::FsRead {
+            path, max_bytes, ..
+        } => (
+            "fs.read".into(),
+            json!({ "path": path, "max_bytes": max_bytes }),
+        ),
+        DomainRequest::EnvProbeAgents { .. } => ("env.probe_agents".into(), json!({})),
+        DomainRequest::WorkspacePrepareThread {
+            folder,
+            worktree_mode,
+            branch_name,
+            is_scratch,
+            agent,
+            name,
+            prompt_text,
+            ..
+        } => (
+            "workspace.prepare_thread".into(),
+            json!({ "folder": folder, "worktree_mode": worktree_mode, "branch_name": branch_name, "is_scratch": is_scratch, "agent": agent, "name": name, "prompt_text": prompt_text }),
+        ),
+        DomainRequest::GitRefresh { folders, force, .. } => (
+            "git.refresh".into(),
+            json!({ "folders": folders, "force": force }),
+        ),
+        DomainRequest::PrList { folders, .. } => ("pr.list".into(), json!({ "folders": folders })),
+        DomainRequest::CleanupRun { force, .. } => {
+            ("cleanup.run".into(), json!({ "force": force }))
+        }
+        DomainRequest::PeerRefresh => ("peer.refresh".into(), json!({})),
     }
 }

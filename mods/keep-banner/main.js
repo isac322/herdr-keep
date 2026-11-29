@@ -27,7 +27,7 @@ export default class KeepBanner extends View {
 
     if (dStatus.status === "incompatible") {
       bg = c.errorSurface || c.blockedSurface;
-      iconName = "triangle-alert";
+      iconName = "alert-triangle";
       iconColor = c.error || c.blocked;
       textColor = c.error || c.blocked;
       const rng = dStatus.serverSchemaRange || { min: "?", max: "?" };

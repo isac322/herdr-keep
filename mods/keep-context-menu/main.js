@@ -374,7 +374,7 @@ export default class KeepContextMenu extends View {
                 .child(renderProjectIcon(curName, { size: 16, c, color: curColor, faviconPath: curFav }))
                 .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).truncate().child(curName))
                 .when(Boolean(p.machine), (el) =>
-                  el.child(div().font_family("JetBrains Mono").text_size(UI.fsMeta).text_color(c.accent).flex_none().child(`@${p.machine}`))
+                  el.child(div().text_size(UI.fsMeta).text_color(c.accent).flex_none().child(`@${p.machine}`))
                 )
             )
             .child(zedKbd(c, t("ctx.projectMenuTag")))

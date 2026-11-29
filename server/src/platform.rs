@@ -150,10 +150,26 @@ mod imp {
 
         pub async fn accept(&mut self) -> io::Result<LocalServerStream> {
             self.next.connect().await?;
-            let replacement = ServerOptions::new()
-                .reject_remote_clients(true)
-                .create(&self.path)?;
-            Ok(std::mem::replace(&mut self.next, replacement))
+            let mut last_err = None;
+            for attempt in 0..5 {
+                match ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&self.path)
+                {
+                    Ok(replacement) => {
+                        return Ok(std::mem::replace(&mut self.next, replacement));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 4 {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::Other, "failed to create named pipe instance")
+            }))
         }
     }
 

@@ -20,14 +20,22 @@ pub struct DiscoveredSession {
 
 pub fn clean_display_path(p: &Path) -> String {
     let s = p.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix("//?/UNC/") {
+    if let Some(stripped) = s
+        .strip_prefix("//?/UNC/")
+        .or_else(|| s.strip_prefix("\\\\?\\UNC\\"))
+    {
         return format!("//{}", stripped.replace('\\', "/"));
     }
-    if let Some(stripped) = s.strip_prefix("//?/") {
+    if let Some(stripped) = s.strip_prefix("//?/").or_else(|| s.strip_prefix("\\\\?\\")) {
         return stripped.replace('\\', "/");
     }
-    if let Some(stripped) = s.strip_prefix("\\\\?\\") {
-        return stripped.replace('\\', "/");
+    let bytes = s.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if cfg!(windows) || is_win_drive {
+        return s.replace('\\', "/");
     }
     s.to_string()
 }
@@ -37,7 +45,10 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     if trimmed.is_empty() || trimmed == "~" {
         return home_dir();
     }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         return home_dir().join(rest);
     }
     PathBuf::from(trimmed)
@@ -99,159 +110,461 @@ fn read_first_line(path: &Path) -> String {
 
 pub fn detect_agent_kind(raw: &str) -> String {
     let lower = raw.trim().to_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
     if lower.contains("claude") {
         "claude".into()
     } else if lower.contains("codex") {
         "codex".into()
     } else if lower.contains("antigravity")
+        || leaf == "agy"
         || lower == "agy"
         || lower.contains("/agy")
+        || lower.contains("\\agy")
         || lower.ends_with(" agy")
     {
         "agy".into()
-    } else if lower.contains("oh-my-openagent") || lower == "omo" || lower.contains(" omo") {
+    } else if lower.contains("oh-my-openagent")
+        || lower.contains("oh-my-opencode")
+        || lower.contains("omo-native")
+        || lower.contains("opencode")
+        || leaf == "omo"
+        || lower == "omo"
+        || lower.contains("/omo")
+        || lower.contains("\\omo")
+        || lower.contains(" omo")
+    {
         "omo".into()
-    } else if lower == "omp" || lower.contains("/omp") || lower.contains(" oh-my-pi") {
+    } else if leaf == "omp"
+        || lower == "omp"
+        || lower.contains("/omp")
+        || lower.contains("\\omp")
+        || lower.contains("oh-my-pi")
+        || lower.ends_with(" omp")
+    {
         "omp".into()
-    } else if lower.is_empty() {
-        String::new()
     } else {
         "shell".into()
     }
 }
 
-pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
-    let mut s = raw
-        .replace(['\r', '\n'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    s = s.trim().to_string();
-    if s.is_empty() {
-        return String::new();
-    }
-    // Strip common bracketed/spinner prefixes from Claude/Codex pane titles
-    let trimmed = s
-        .trim_start_matches(|c: char| "✳✶✻✽✦✧⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏●•▸▹ ".contains(c))
-        .trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let low = trimmed.to_lowercase();
-    for bad in [
-        "claude code",
-        "codex",
-        "antigravity",
-        "zsh",
-        "bash",
-        "fish",
-        "sh",
-    ] {
-        if low == bad {
-            return String::new();
+pub fn detect_agent_from_argv(argv: &[String]) -> String {
+    for arg in argv {
+        let k = detect_agent_kind(arg);
+        if !k.is_empty() && k != "shell" {
+            return k;
         }
     }
-    if (!cwd.is_empty() && trimmed == cwd) || (!space_folder.is_empty() && trimmed == space_folder)
-    {
-        return String::new();
-    }
-    trimmed.chars().take(120).collect()
+    String::new()
 }
 
-pub fn read_session_jsonl_title(agent_kind: &str, session_file: &str) -> String {
-    if session_file.trim().is_empty() {
-        return String::new();
-    }
-    let path = expand_tilde(session_file);
-    let Ok(f) = File::open(&path) else {
-        return String::new();
-    };
-    let reader = BufReader::new(f);
-    let mut last_user_text = String::new();
-    for (idx, line_res) in reader.lines().take(120).enumerate() {
-        let Ok(line) = line_res else { break };
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if let Some(title) = val
-            .get("customTitle")
-            .or_else(|| val.get("title"))
-            .or_else(|| val.get("summary"))
-            .and_then(|v| v.as_str())
-        {
-            let clean = title.trim();
-            if !clean.is_empty() && clean.len() < 160 {
-                return clean.to_string();
+fn strip_spinner_prefixes(s: &str) -> &str {
+    s.trim_start_matches(|c: char| {
+        c.is_whitespace() || "✳✶✻✽✦✧⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✓✔✕✖✗✘⚙\u{fe0f}●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~".contains(c)
+    })
+    .trim()
+}
+
+fn strip_harness_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("π") {
+        let trimmed_kw = rest.trim_start();
+        if let Some(ch) = trimmed_kw.chars().next() {
+            if matches!(ch, '>' | ':' | '|' | '·' | '-') {
+                return trimmed_kw[ch.len_utf8()..].trim();
             }
         }
-        if idx < 40 {
-            let role = val
-                .get("type")
-                .or_else(|| val.get("role"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if role == "user" || role == "human" {
-                let text = val
-                    .pointer("/message/content")
-                    .or_else(|| val.get("content"))
-                    .or_else(|| val.pointer("/payload/message"))
-                    .and_then(|c| match c {
-                        Value::String(s) => Some(s.clone()),
-                        Value::Array(arr) => arr
-                            .iter()
-                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                            .next()
-                            .map(str::to_string),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                let cleaned = clean_harness_title(&text, "", "");
-                if !cleaned.is_empty() && last_user_text.is_empty() {
-                    last_user_text = cleaned;
-                }
-            } else if agent_kind == "codex" {
-                if let Some(msg) = val
-                    .pointer("/payload/user_message")
-                    .and_then(|v| v.as_str())
-                {
-                    let cleaned = clean_harness_title(msg, "", "");
-                    if !cleaned.is_empty() && last_user_text.is_empty() {
-                        last_user_text = cleaned;
+    }
+    for prefix in ["claude", "codex", "omp", "omo", "agy", "opencode"] {
+        if let Some(head) = s.get(..prefix.len()) {
+            if head.eq_ignore_ascii_case(prefix) {
+                let after_kw = &s[prefix.len()..];
+                let trimmed_kw = after_kw.trim_start();
+                if let Some(ch) = trimmed_kw.chars().next() {
+                    if matches!(ch, '>' | ':' | '|' | '·' | '-') {
+                        return trimmed_kw[ch.len_utf8()..].trim();
                     }
                 }
             }
         }
     }
-    last_user_text
+    s
 }
 
-pub fn read_agy_conversation_meta(cwd: &str, session_id: &str) -> Option<DiscoveredSession> {
-    let sid_clean = session_id.trim();
-    let db_path = home_dir().join(".gemini/antigravity-cli/conversation_summaries.db");
+fn is_generic_title_token(low: &str) -> bool {
+    if matches!(
+        low,
+        "new thread"
+            | "keep-dormant"
+            | "t3-dormant"
+            | "terminal"
+            | "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "pwsh"
+            | "powershell"
+            | "powershell.exe"
+            | "cmd"
+            | "cmd.exe"
+            | "nu"
+            | "node"
+            | "bun"
+            | "tmux"
+            | "login"
+            | "claude"
+            | "claude code"
+            | "codex"
+            | "openai codex"
+            | "agy"
+            | "antigravity"
+            | "omp"
+            | "oh-my-pi"
+            | "omo"
+            | "omo-native"
+            | "opencode"
+    ) {
+        return true;
+    }
+    if let Some(rest) = low.strip_prefix("thread ") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    for slug in ["keep-", "t3-"] {
+        if let Some(rest) = low.strip_prefix(slug) {
+            if rest.len() >= 6 && rest.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_user_host_title(s: &str) -> bool {
+    let Some((user, rest)) = s.split_once('@') else {
+        return false;
+    };
+    if user.is_empty()
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    {
+        return false;
+    }
+    let host = rest.split(':').next().unwrap_or("");
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+fn folder_leaf(p: &str) -> String {
+    let norm = p.trim().replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.rsplit('/').next().unwrap_or("").to_string()
+}
+
+pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
+    let mut s = raw
+        .replace(['\r', '\n', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for _ in 0..4 {
+        let stripped = strip_harness_prefix(strip_spinner_prefixes(&s)).to_string();
+        if stripped == s {
+            break;
+        }
+        s = stripped;
+    }
+    let trimmed = strip_spinner_prefixes(&s);
+    if trimmed.is_empty() || trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return String::new();
+    }
+    let low = trimmed.to_lowercase();
+    if is_generic_title_token(&low) || is_user_host_title(trimmed) {
+        return String::new();
+    }
+    let win_drive = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/');
+    if (trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || trimmed.starts_with('/')
+        || win_drive)
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        return String::new();
+    }
+    let cwd_norm = cwd.trim().replace('\\', "/");
+    let cwd_norm = cwd_norm.trim_end_matches('/');
+    let space_norm = space_folder.trim().replace('\\', "/");
+    let space_norm = space_norm.trim_end_matches('/');
+    let trimmed_slash = trimmed.replace('\\', "/");
+    if (!cwd_norm.is_empty() && trimmed_slash == cwd_norm)
+        || (!space_norm.is_empty() && trimmed_slash == space_norm)
+    {
+        return String::new();
+    }
+    let cwd_leaf = folder_leaf(cwd);
+    let space_leaf = folder_leaf(space_folder);
+    if (!cwd_leaf.is_empty() && trimmed == cwd_leaf)
+        || (!space_leaf.is_empty() && trimmed == space_leaf)
+    {
+        return String::new();
+    }
+    if !cwd.trim().is_empty() {
+        let canon = clean_display_path(&canonical_path(&expand_tilde(cwd)));
+        let canon_leaf = folder_leaf(&canon);
+        if (!canon.is_empty() && trimmed == canon.trim_end_matches('/'))
+            || (!canon_leaf.is_empty() && trimmed == canon_leaf)
+        {
+            return String::new();
+        }
+    }
+    if !space_folder.trim().is_empty() {
+        let canon = clean_display_path(&canonical_path(&expand_tilde(space_folder)));
+        let canon_leaf = folder_leaf(&canon);
+        if (!canon.is_empty() && trimmed == canon.trim_end_matches('/'))
+            || (!canon_leaf.is_empty() && trimmed == canon_leaf)
+        {
+            return String::new();
+        }
+    }
+    trimmed.chars().take(120).collect()
+}
+
+pub fn is_auto_placeholder_title(name: &str, space_name: &str) -> bool {
+    let tr = name.trim();
+    if tr.is_empty() || (!space_name.is_empty() && tr == space_name.trim()) {
+        return true;
+    }
+    if tr.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if strip_spinner_prefixes(tr) != tr {
+        return true;
+    }
+    clean_harness_title(tr, "", space_name).is_empty()
+}
+
+fn strip_xml_blocks(raw: &str) -> String {
+    let mut s = raw.to_string();
+    while let Some(open_start) = s.find('<') {
+        let rest = &s[open_start + 1..];
+        let Some(open_end_rel) = rest.find('>') else {
+            break;
+        };
+        let tag_header = rest[..open_end_rel].trim();
+        let tag_name = tag_header
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if tag_name.is_empty()
+            || !tag_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            // Not an XML-like tag; advance past '<' to avoid infinite loop
+            s.replace_range(open_start..open_start + 1, " ");
+            continue;
+        }
+        let after_open = open_start + 1 + open_end_rel + 1;
+        let close_pat = format!("</{}>", tag_name);
+        if let Some(close_rel) = s[after_open..].find(&close_pat) {
+            let remove_end = after_open + close_rel + close_pat.len();
+            s.replace_range(open_start..remove_end, " ");
+        } else {
+            s.replace_range(open_start..after_open, " ");
+        }
+    }
+    s
+}
+
+fn process_jsonl_title_line(
+    agent_kind: &str,
+    line: &str,
+    latest_custom: &mut String,
+    first_user: &mut String,
+    capture_first_user: bool,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+        return;
+    };
+    let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let explicit_title = val
+        .get("customTitle")
+        .or_else(|| val.get("title"))
+        .or_else(|| val.get("summary"))
+        .or_else(|| {
+            (rec_type == "session_info")
+                .then(|| val.get("name"))
+                .flatten()
+        })
+        .or_else(|| {
+            (rec_type == "title_change")
+                .then(|| val.pointer("/payload/title"))
+                .flatten()
+        })
+        .and_then(|v| v.as_str());
+    if let Some(raw_t) = explicit_title {
+        let clean = clean_harness_title(raw_t, "", "");
+        if !clean.is_empty() && clean.len() < 160 {
+            *latest_custom = clean;
+        }
+    }
+    if capture_first_user && first_user.is_empty() {
+        let role = val
+            .get("role")
+            .or_else(|| val.pointer("/message/role"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(rec_type);
+        let is_user_msg = role == "user"
+            || role == "human"
+            || (rec_type == "message"
+                && val.pointer("/message/role").and_then(|v| v.as_str()) == Some("user"));
+        if is_user_msg {
+            let text = val
+                .pointer("/message/content")
+                .or_else(|| val.get("content"))
+                .or_else(|| val.pointer("/payload/message"))
+                .and_then(|c| match c {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Array(arr) => Some(
+                        arr.iter()
+                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let stripped = strip_xml_blocks(&text);
+            let cleaned = clean_harness_title(&stripped, "", "");
+            if !cleaned.is_empty() {
+                *first_user = cleaned;
+            }
+        } else if agent_kind == "codex" {
+            let codex_msg = if rec_type == "event_msg"
+                && val.pointer("/payload/type").and_then(|v| v.as_str()) == Some("user_message")
+            {
+                val.pointer("/payload/message").and_then(|v| v.as_str())
+            } else {
+                None
+            }
+            .or_else(|| {
+                val.pointer("/payload/user_message")
+                    .and_then(|v| v.as_str())
+            });
+            if let Some(msg) = codex_msg {
+                let stripped = strip_xml_blocks(msg);
+                let cleaned = clean_harness_title(&stripped, "", "");
+                if !cleaned.is_empty() {
+                    *first_user = cleaned;
+                }
+            }
+        }
+    }
+}
+
+pub fn read_session_jsonl_title(agent_kind: &str, session_file: &str) -> String {
+    use std::io::{Seek, SeekFrom};
+    if session_file.trim().is_empty() {
+        return String::new();
+    }
+    let path = expand_tilde(session_file);
+    let Ok(mut f) = File::open(&path) else {
+        return String::new();
+    };
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut latest_custom = String::new();
+    let mut first_user = String::new();
+
+    {
+        let reader = BufReader::new(&mut f);
+        for (idx, line_res) in reader.lines().take(120).enumerate() {
+            let Ok(line) = line_res else { break };
+            process_jsonl_title_line(
+                agent_kind,
+                &line,
+                &mut latest_custom,
+                &mut first_user,
+                idx < 60,
+            );
+        }
+    }
+
+    if file_len > 16_384 {
+        let seek_pos = file_len.saturating_sub(65_536);
+        if f.seek(SeekFrom::Start(seek_pos)).is_ok() {
+            let reader = BufReader::new(f);
+            for (idx, line_res) in reader.lines().enumerate() {
+                let Ok(line) = line_res else { break };
+                // Skip potential partial first line after arbitrary byte seek
+                if seek_pos > 0 && idx == 0 && !line.trim_start().starts_with('{') {
+                    continue;
+                }
+                let capture_first_user = first_user.is_empty();
+                process_jsonl_title_line(
+                    agent_kind,
+                    &line,
+                    &mut latest_custom,
+                    &mut first_user,
+                    capture_first_user,
+                );
+            }
+        }
+    }
+
+    if !latest_custom.is_empty() {
+        latest_custom
+    } else {
+        first_user
+    }
+}
+
+pub fn read_agy_conversation_meta_from_db(
+    db_path: &Path,
+    cwd: &str,
+    session_id: &str,
+) -> Option<DiscoveredSession> {
     if !db_path.is_file() {
         return None;
     }
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(1200));
     let _ = conn.execute_batch("PRAGMA query_only=ON;");
 
+    let sid_clean = session_id.trim();
     if !sid_clean.is_empty() {
-        let row = conn
+        return conn
             .query_row(
                 "SELECT conversation_id, COALESCE(title, '') FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
                 rusqlite::params![sid_clean],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
-            .ok();
-        if let Some((cid, title)) = row {
-            return Some(DiscoveredSession {
+            .ok()
+            .map(|(cid, title)| DiscoveredSession {
                 session_id: cid,
                 session_file: String::new(),
                 title,
             });
-        }
     }
 
+    let raw_cwd = if cwd.trim().is_empty() {
+        String::new()
+    } else {
+        clean_display_path(&expand_tilde(cwd))
+            .trim_end_matches('/')
+            .to_string()
+    };
     let real_cwd = if cwd.trim().is_empty() {
         String::new()
     } else {
@@ -259,7 +572,7 @@ pub fn read_agy_conversation_meta(cwd: &str, session_id: &str) -> Option<Discove
             .trim_end_matches('/')
             .to_string()
     };
-    if real_cwd.is_empty() {
+    if raw_cwd.is_empty() && real_cwd.is_empty() {
         return None;
     }
 
@@ -288,7 +601,14 @@ pub fn read_agy_conversation_meta(cwd: &str, session_id: &str) -> Option<Discove
             serde_json::from_str(&uris_raw).unwrap_or_else(|_| vec![uris_raw.clone()]);
         let matches = uris.iter().any(|u| {
             let trimmed = u.strip_prefix("file://").unwrap_or(u).trim_end_matches('/');
-            trimmed == real_cwd
+            if trimmed.is_empty() {
+                return false;
+            }
+            if trimmed == raw_cwd || trimmed == real_cwd {
+                return true;
+            }
+            let canon = clean_display_path(&canonical_path(Path::new(trimmed)));
+            !canon.is_empty() && canon.trim_end_matches('/') == real_cwd
         });
         if matches {
             if !title.trim().is_empty() {
@@ -308,6 +628,11 @@ pub fn read_agy_conversation_meta(cwd: &str, session_id: &str) -> Option<Discove
         }
     }
     fallback
+}
+
+pub fn read_agy_conversation_meta(cwd: &str, session_id: &str) -> Option<DiscoveredSession> {
+    let db_path = home_dir().join(".gemini/antigravity-cli/conversation_summaries.db");
+    read_agy_conversation_meta_from_db(&db_path, cwd, session_id)
 }
 
 pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
@@ -335,14 +660,27 @@ pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
                 }
             }
         }
-        let enc = clean_display_path(&target_cwd).replace(['/', '\\'], "-");
-        let pdir = home.join(".claude/projects").join(enc);
-        let files = list_sorted_by_mtime(&pdir, "jsonl");
-        if let Some(first) = files.first() {
-            sfile = clean_display_path(first);
-            if sid.is_empty() {
-                if let Some(stem) = first.file_stem().and_then(|s| s.to_str()) {
-                    sid = stem.to_string();
+        let clean_cwd = clean_display_path(&target_cwd);
+        let enc_full = clean_cwd.replace(['/', '\\', '.', '_', ':'], "-");
+        let enc_slash = clean_cwd.replace(['/', '\\'], "-");
+        let projects_root = home.join(".claude/projects");
+        let pdir = [enc_full, enc_slash]
+            .into_iter()
+            .map(|e| projects_root.join(e))
+            .find(|d| d.is_dir());
+        if let Some(pdir) = pdir {
+            if !sid.is_empty() {
+                let exact = pdir.join(format!("{}.jsonl", sid));
+                if exact.is_file() {
+                    sfile = clean_display_path(&exact);
+                }
+            } else {
+                let files = list_sorted_by_mtime(&pdir, "jsonl");
+                if let Some(first) = files.first() {
+                    sfile = clean_display_path(first);
+                    if let Some(stem) = first.file_stem().and_then(|s| s.to_str()) {
+                        sid = stem.to_string();
+                    }
                 }
             }
         }
@@ -535,11 +873,31 @@ pub fn run_hook_cli(agent: &str) -> i32 {
                     cmd.arg(format!("keep.session_file={}", sfile));
                 }
                 crate::platform::hide_window(&mut cmd);
-                let _ = cmd
+                let res = cmd
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .stderr(Stdio::piped())
+                    .output();
+                if env::var("HERDR_KEEPD_DEBUG").ok().as_deref() == Some("1") {
+                    match res {
+                        Ok(out) if !out.status.success() => {
+                            let err = String::from_utf8_lossy(&out.stderr);
+                            let _ = writeln!(
+                                io::stderr(),
+                                "herdr-keepd hook: hc label failed ({}): {}",
+                                out.status,
+                                err.trim()
+                            );
+                        }
+                        Err(e) => {
+                            let _ =
+                                writeln!(io::stderr(), "herdr-keepd hook: failed to run hc: {}", e);
+                        }
+                        _ => {}
+                    }
+                }
+            } else if env::var("HERDR_KEEPD_DEBUG").ok().as_deref() == Some("1") {
+                let _ = writeln!(io::stderr(), "herdr-keepd hook: hc binary not found");
             }
         }
     }
@@ -549,4 +907,121 @@ pub fn run_hook_cli(agent: &str) -> i32 {
         let _ = io::stdout().flush();
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_harness_title_strips_status_prefixes_and_rejects_noise() {
+        assert_eq!(
+            clean_harness_title(
+                "⚙ demo-app",
+                "/private/workspace/demo-app",
+                "/workspace/demo-app"
+            ),
+            ""
+        );
+        assert_eq!(
+            clean_harness_title(
+                "⚙\u{fe0f} demo-app",
+                "/private/workspace/demo-app",
+                "/workspace/demo-app"
+            ),
+            ""
+        );
+        assert_eq!(
+            clean_harness_title(
+                "✓ demo-api",
+                "/workspace/projects/demo-api",
+                "/workspace/projects/demo-api"
+            ),
+            ""
+        );
+        assert_eq!(
+            clean_harness_title("alice@dev-box:/workspace/demo-app", "", ""),
+            ""
+        );
+        assert_eq!(clean_harness_title("~/projects/foo", "", ""), "");
+        assert_eq!(clean_harness_title("Thread 1", "", ""), "");
+        assert_eq!(
+            clean_harness_title("✓ keep-mww8swpr", "/tmp/worktrees/keep-mww8swpr", ""),
+            ""
+        );
+        assert_eq!(
+            clean_harness_title(
+                "π > 󰌙 API: Diagnose api.example.com access failure",
+                "/tmp/charts",
+                "/tmp/charts"
+            ),
+            "󰌙 API: Diagnose api.example.com access failure"
+        );
+        assert_eq!(
+            clean_harness_title("✓ claude: Fix auth race", "/tmp/repo", "/tmp/repo"),
+            "Fix auth race"
+        );
+    }
+
+    #[test]
+    fn read_agy_conversation_meta_enforces_exact_sid_and_cwd_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_dir = dir.path().join("repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let db_path = dir.path().join("conversation_summaries.db");
+
+        let conn = Connection::open(&db_path).expect("open sqlite");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                last_modified_time TEXT
+            );",
+        )
+        .expect("create table");
+        let uri_json =
+            serde_json::to_string(&vec![format!("file://{}", repo_dir.display())]).expect("json");
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "cid-1",
+                "Real Session One",
+                "",
+                uri_json,
+                "2026-11-29 10:00:00"
+            ],
+        )
+        .expect("insert cid-1");
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "cid-child",
+                "Child Subagent",
+                "cid-1",
+                uri_json,
+                "2026-11-29 11:00:00"
+            ],
+        )
+        .expect("insert cid-child");
+        drop(conn);
+
+        let hit = read_agy_conversation_meta_from_db(&db_path, "", "cid-1").expect("exact sid hit");
+        assert_eq!(hit.title, "Real Session One");
+
+        // Unknown non-empty sid must NOT steal cid-1's title even when cwd matches.
+        let miss = read_agy_conversation_meta_from_db(
+            &db_path,
+            &repo_dir.to_string_lossy(),
+            "cid-not-created-yet",
+        );
+        assert!(miss.is_none(), "unknown sid must return None");
+
+        // Empty sid falls back by cwd and skips subagent rows with parent_conversation_id != ''.
+        let cwd_str = repo_dir.to_string_lossy().to_string();
+        let fallback = read_agy_conversation_meta_from_db(&db_path, &cwd_str, "").expect("cwd hit");
+        assert_eq!(fallback.session_id, "cid-1");
+        assert_eq!(fallback.title, "Real Session One");
+    }
 }

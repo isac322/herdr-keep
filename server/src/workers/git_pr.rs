@@ -79,10 +79,11 @@ impl GitPrWorker {
                                 if !rec.is_git {
                                     continue;
                                 }
+                                let norm_cwd = rec.cwd.replace('\\', "/");
+                                let norm_cd = rec.common_dir.as_ref().map(|cd| cd.replace('\\', "/"));
                                 let hit = pending.iter().any(|p| {
-                                    p.starts_with(&rec.cwd)
-                                        || rec
-                                            .common_dir
+                                    p.starts_with(&norm_cwd)
+                                        || norm_cd
                                             .as_ref()
                                             .map(|cd| p.starts_with(cd))
                                             .unwrap_or(false)
@@ -133,21 +134,27 @@ impl GitPrWorker {
     }
 
     pub async fn ensure_watching(&self, common_dir: &str) {
-        if common_dir.is_empty() || common_dir == "/" {
+        let norm_common = common_dir.replace('\\', "/");
+        if norm_common.is_empty() || norm_common == "/" {
             return;
         }
         let mut set = self.watched_dirs.lock().await;
-        if set.contains(common_dir) {
-            return;
-        }
         let path = Path::new(common_dir);
         if !path.is_dir() {
             return;
         }
+        let heads_dir = path.join("refs").join("heads");
+        let norm_heads = heads_dir.to_string_lossy().replace('\\', "/");
         let mut guard = self._watcher.lock().await;
         if let Some(ref mut w) = *guard {
-            if w.watch(path, RecursiveMode::NonRecursive).is_ok() {
-                set.insert(common_dir.to_string());
+            if !set.contains(&norm_common) && w.watch(path, RecursiveMode::NonRecursive).is_ok() {
+                set.insert(norm_common);
+            }
+            if heads_dir.is_dir()
+                && !set.contains(&norm_heads)
+                && w.watch(&heads_dir, RecursiveMode::Recursive).is_ok()
+            {
+                set.insert(norm_heads);
             }
         }
     }

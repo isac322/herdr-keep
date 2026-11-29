@@ -1,10 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout, watchFolder, home, checking } from "herdr";
-import { C, I, UI, getState, getPanelAnim, isPanelOpen, findLayoutNode, fetchGitDiff, zedIconBtn, t } from "./keep_core.js";
+import { C, I, UI, getState, getPanelAnim, isPanelOpen, findLayoutNode, fetchGitDiff, isWindowsDriveRoot, zedIconBtn, t } from "./keep_core.js";
 
 export default class KeepDiff extends View {
   init(_props, _cx) {
+    this._closed = false;
     this.cwd = null;
     this.machine = null;
     this.lines = [];
@@ -20,6 +21,7 @@ export default class KeepDiff extends View {
   }
 
   close() {
+    this._closed = true;
     this.stopWatch();
   }
 
@@ -32,7 +34,7 @@ export default class KeepDiff extends View {
 
   ensureWatch(root, on, cx) {
     const localHome = home();
-    if (checking() || on || !root || root === localHome || root === "/") {
+    if (checking() || on || !root || root === localHome || root === "/" || isWindowsDriveRoot(root)) {
       this.stopWatch();
       return;
     }

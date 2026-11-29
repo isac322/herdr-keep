@@ -98,14 +98,14 @@ export default class KeepDetails extends View {
     const snap = info.meta?.snapshot;
     const liveTerm = tabPanes.find((p) => p.terminal);
     const termObj = liveTerm ? termMap.get(liveTerm.terminal) : null;
-    const sid = snap?.sessionId || termObj?.labels?.["keep.session_id"] || "";
+    const sid = snap?.sessionId || termObj?.labels?.["keep.session_id"] || termObj?.labels?.["t3.session_id"] || "";
 
     const stateRows = [];
     if (info.badge?.label) {
       stateRows.push((alt) => this.kv(c, t("details.badge"), info.badge.label, { valColor: info.badge.color, alt }));
     }
     if (info.settled) {
-      stateRows.push((alt) => this.kv(c, t("details.settled"), t("details.settledYes", { age: formatRelativeAge(info.settledAt) }), { alt }));
+      stateRows.push((alt) => this.kv(c, t("details.settled"), t("details.settledYes", { age: formatRelativeAge(info.settledAt, s.timestampFormat) }), { alt }));
       if (info.meta?.settledReason) {
         stateRows.push((alt) => this.kv(c, t("details.settledReason"), info.meta.settledReason, { alt }));
       }
@@ -119,10 +119,11 @@ export default class KeepDetails extends View {
       );
     }
     if (info.pinned) {
-      stateRows.push((alt) => this.kv(c, t("details.pinned"), t("details.pinnedYes", { age: formatRelativeAge(info.pinnedAt) }), { alt }));
+      stateRows.push((alt) => this.kv(c, t("details.pinned"), t("details.pinnedYes", { age: formatRelativeAge(info.pinnedAt, s.timestampFormat) }), { alt }));
     }
+    const livePaneCount = tabPanes.filter((p) => p.terminal).length || tabPanes.length;
     stateRows.push((alt) =>
-      this.kv(c, t("details.memory"), info.isUnloaded ? t("details.memUnloaded") : t("details.memLive", { n: tabPanes.length }), {
+      this.kv(c, t("details.memory"), info.isUnloaded ? t("details.memUnloaded") : t("details.memLive", { n: livePaneCount }), {
         valColor: info.isUnloaded ? c.done : c.working,
         alt,
         actions: zedBtn(c, {
@@ -131,7 +132,7 @@ export default class KeepDetails extends View {
           size: "xs",
           onClick: () => {
             if (info.isUnloaded) resumeThread(tab.id, snap);
-            else unloadThread(tab.id);
+            else unloadThread(tab.id, true);
           },
         }),
       })

@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, Editor, EditorState } from "gpui-base";
 import { focused, spaces, panes, layout, watchFolder, home, checking, readTextFile, theme, settings as hostSettings } from "herdr";
-import { C, I, UI, getState, getPanelAnim, isPanelOpen, findLayoutNode, parentDir, listMachineFiles, zedIconBtn, zedBtn, zedColHead, t } from "./keep_core.js";
+import { C, I, UI, getState, getPanelAnim, isPanelOpen, findLayoutNode, parentDir, listMachineFiles, readMachineFile, isWindowsDriveRoot, zedIconBtn, zedBtn, zedColHead, t } from "./keep_core.js";
 
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const FILES_PAGE_LIMIT = 120;
@@ -169,40 +169,52 @@ export default class KeepFiles extends View {
 
   async openPreview(name, cx) {
     if (!this.cwd || !name || name.endsWith("/")) return;
-    const base = this.cwd === "/" ? "" : this.cwd;
+    const base = this.cwd === "/" ? "" : this.cwd.replace(/[\\/]+$/, "");
     const full = `${base}/${name}`;
     this.selectedFile = name;
     this.releasePreview();
     cx.notify();
 
-    const raw = await readTextFile(full, { on: this.machine }).catch(() => null);
+    let raw = null;
+    let isBinary = false;
+    const daemonRes = await readMachineFile(full, this.machine).catch(() => null);
     if (this._closed || this.selectedFile !== name) return;
+    if (daemonRes && daemonRes.ok) {
+      isBinary = Boolean(daemonRes.binary);
+      raw = isBinary ? "" : (typeof daemonRes.text === "string" ? daemonRes.text : null);
+    } else {
+      raw = await readTextFile(full, { on: this.machine }).catch(() => null);
+      if (this._closed || this.selectedFile !== name) return;
+      if (raw !== null && raw.includes("\0")) isBinary = true;
+    }
+
+    if (isBinary) {
+      this.fileError = t("files.binaryError");
+      cx.notify();
+      return;
+    }
     if (raw === null) {
       this.fileError = t("files.readError");
       cx.notify();
       return;
     }
-    if (raw.includes("\0")) {
-      this.fileError = t("files.binaryError");
-      cx.notify();
-      return;
-    }
-    const t = theme() || {};
+    const th = theme() || {};
     const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "txt";
     const value = raw.length > 400000 ? raw.slice(0, 400000) + "\n… (file truncated)" : raw;
+    const hsFont = hostSettings()?.font_family;
     this.editorState = EditorState.new({
       language: LANG[ext] ?? ext,
       readonly: true,
       value,
-      font_family: hostSettings()?.font_family ?? "JetBrains Mono",
+      ...(hsFont ? { font_family: hsFont } : {}),
       syntax: {
-        keyword: t.ansi5,
-        string: t.ansi2,
-        comment: t.dim,
-        function: t.ansi4,
-        type: t.ansi3,
-        number: t.ansi1,
-        constant: t.ansi6,
+        keyword: th.ansi5,
+        string: th.ansi2,
+        comment: th.dim,
+        function: th.ansi4,
+        type: th.ansi3,
+        number: th.ansi1,
+        constant: th.ansi6,
       },
     });
     cx.notify();
@@ -267,7 +279,7 @@ export default class KeepFiles extends View {
                 h_flex()
                   .flex_none()
                   .gap(4)
-                  .when(Boolean(this.cwd && this.cwd !== "/"), (el) =>
+                  .when(Boolean(this.cwd && this.cwd !== "/" && !isWindowsDriveRoot(this.cwd)), (el) =>
                     el.child(
                       zedIconBtn(c, {
                         id: "files-up",
@@ -423,7 +435,7 @@ export default class KeepFiles extends View {
                     div()
                       .flex_1()
                       .min_w(0)
-                      .font_family(hs?.font_family ?? "JetBrains Mono")
+                      .when(Boolean(hs?.font_family), (el) => el.font_family(hs.font_family))
                       .text_size(UI.fsSub)
                       .font_semibold()
                       .text_color(c.fg)
@@ -455,7 +467,7 @@ export default class KeepFiles extends View {
                     .child(
                       this.editorState
                         ? Editor.new(this.editorState)
-                            .font_family(hs?.font_family ?? "JetBrains Mono")
+                            .when(Boolean(hs?.font_family), (el) => el.font_family(hs.font_family))
                             .text_size(13)
                             .flex_1()
                             .min_h(0)

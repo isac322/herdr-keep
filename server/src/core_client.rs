@@ -13,6 +13,9 @@ use tracing::Instrument;
 pub struct CoreTerminal {
     pub address: String,
     pub status: String,
+    pub status_kind: String,
+    pub term_state: String,
+    pub exit_code: Option<i32>,
     pub turn: i64,
     pub title: String,
     pub program: String,
@@ -102,6 +105,7 @@ struct RpcConn {
     reader: BufReader<LocalClientReadHalf>,
     writer: LocalClientWriteHalf,
     next_id: u64,
+    hello_res: Value,
 }
 
 impl RpcConn {
@@ -114,8 +118,10 @@ impl RpcConn {
             reader: BufReader::new(read_half),
             writer: write_half,
             next_id: 1,
+            hello_res: Value::Null,
         };
-        let _ = conn.call("hello", json!({})).await?;
+        let hello_res = conn.call("hello", json!({})).await?;
+        conn.hello_res = hello_res;
         Ok(conn)
     }
 
@@ -381,7 +387,7 @@ impl CoreClient {
                 if *stop1.borrow() {
                     break;
                 }
-                match run_terminal_subscription(&client1, &mut stop1).await {
+                match run_terminal_subscription(&client1, &mut stop1, &mut backoff_ms).await {
                     Ok(()) => break,
                     Err(reason) => {
                         {
@@ -408,7 +414,7 @@ impl CoreClient {
                 if *stop2.borrow() {
                     break;
                 }
-                match run_doc_subscription(&client2, &mut stop2).await {
+                match run_doc_subscription(&client2, &mut stop2, &mut backoff_ms).await {
                     Ok(()) => break,
                     Err(_) => {
                         tokio::select! {
@@ -426,9 +432,10 @@ impl CoreClient {
 async fn run_terminal_subscription(
     client: &Arc<CoreClient>,
     stop: &mut tokio::sync::watch::Receiver<bool>,
+    backoff_ms: &mut u64,
 ) -> Result<(), String> {
     let mut conn = RpcConn::connect(&client.sock_path).await?;
-    let hello_res = conn.call("hello", json!({})).await?;
+    let hello_res = conn.hello_res.clone();
     let core_id = hello_res
         .pointer("/core/id")
         .and_then(|v| v.as_str())
@@ -439,14 +446,30 @@ async fn run_terminal_subscription(
         .map(str::to_string);
 
     let sub_res = conn.call("events.subscribe", json!({})).await?;
-    let mut term_map = BTreeMap::new();
+    let mut parsed_terminals: Option<BTreeMap<String, CoreTerminal>> = None;
     if let Some(arr) = sub_res.get("terminals").and_then(|v| v.as_array()) {
+        let mut term_map = BTreeMap::new();
         for item in arr {
             if let Some(t) = parse_terminal(item) {
                 term_map.insert(t.address.clone(), t);
             }
         }
+        parsed_terminals = Some(term_map);
+    } else if let Ok(terms_res) = client
+        .call_rpc("terminal.list", json!({ "all": false }))
+        .await
+    {
+        if let Some(arr) = terms_res.get("terminals").and_then(|v| v.as_array()) {
+            let mut term_map = BTreeMap::new();
+            for item in arr {
+                if let Some(t) = parse_terminal(item) {
+                    term_map.insert(t.address.clone(), t);
+                }
+            }
+            parsed_terminals = Some(term_map);
+        }
     }
+
     let machines_res = client.call_rpc("machine.list", json!({})).await.ok();
     let machines = machines_res
         .as_ref()
@@ -471,9 +494,12 @@ async fn run_terminal_subscription(
             snap.core_name = core_name;
         }
         snap.connected = true;
-        snap.terminals = term_map;
+        if let Some(term_map) = parsed_terminals {
+            snap.terminals = term_map;
+        }
         snap.machines = machines;
     }
+    *backoff_ms = 500;
     let _ = client.updates.send(CoreUpdate::Synced);
 
     let mut machine_poll = tokio::time::interval(Duration::from_secs(10));
@@ -488,8 +514,7 @@ async fn run_terminal_subscription(
                 }
             }
             _ = machine_poll.tick() => {
-                if let Ok(list) = client.list_machines().await {
-                    let _ = list;
+                if let Ok((_, true)) = client.refresh_machines().await {
                     let _ = client.updates.send(CoreUpdate::MachinesChanged);
                 }
             }
@@ -502,9 +527,26 @@ async fn run_terminal_subscription(
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                if parsed.get("method").and_then(|v| v.as_str()) == Some("event") {
+                let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                if method == "event" {
                     if let Some(params) = parsed.get("params") {
                         apply_terminal_event(client, params).await;
+                    }
+                } else if method == "missed" {
+                    if let Some(arr) = parsed.pointer("/params/terminals").and_then(|v| v.as_array()) {
+                        let mut term_map = BTreeMap::new();
+                        for item in arr {
+                            if let Some(t) = parse_terminal(item) {
+                                term_map.insert(t.address.clone(), t);
+                            }
+                        }
+                        {
+                            let mut snap = client.snapshot.write().await;
+                            snap.terminals = term_map;
+                        }
+                        let _ = client.updates.send(CoreUpdate::Synced);
+                    } else {
+                        let _ = client.refresh_all().await;
                     }
                 }
             }
@@ -512,10 +554,275 @@ async fn run_terminal_subscription(
     }
 }
 
+fn is_shell_program(raw: &str) -> bool {
+    let leaf = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        leaf.as_str(),
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "pwsh"
+            | "powershell"
+            | "powershell.exe"
+            | "cmd"
+            | "cmd.exe"
+            | "nu"
+            | "shell"
+            | "login"
+            | "tmux"
+    )
+}
+
+fn normalize_core_status(raw_state: &str, status_kind: &str) -> String {
+    let low = raw_state.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "blocked" => {
+            if status_kind.trim().eq_ignore_ascii_case("question") {
+                "awaiting_input".to_string()
+            } else {
+                "pending_approval".to_string()
+            }
+        }
+        "error" => "failed".to_string(),
+        _ => raw_state.to_string(),
+    }
+}
+
+fn apply_status_value(entry: &mut CoreTerminal, v: &Value, status_ms: Option<i64>) {
+    let prev_status = entry.status.clone();
+    match v {
+        Value::String(s) => {
+            entry.status_kind.clear();
+            entry.status = normalize_core_status(s, "");
+        }
+        Value::Object(m) => {
+            let raw_state = m.get("state").and_then(|x| x.as_str()).unwrap_or("idle");
+            let kind = m.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+            entry.status_kind = kind.to_string();
+            let norm = normalize_core_status(raw_state, kind);
+            entry.status = norm.clone();
+            entry.agent_status = norm;
+            if let Some(app) = m.get("app").and_then(|x| x.as_str()) {
+                if !app.is_empty() {
+                    entry.app = app.to_string();
+                    if entry.agent.is_empty() || is_shell_program(&entry.agent) {
+                        entry.agent = app.to_string();
+                    }
+                }
+            }
+            if let Some(title) = m.get("title").and_then(|x| x.as_str()) {
+                entry.agent_title = title.to_string();
+            }
+        }
+        Value::Null => {
+            entry.status = "idle".to_string();
+            entry.status_kind.clear();
+            entry.agent_status.clear();
+            entry.agent_title.clear();
+        }
+        _ => {}
+    }
+    if entry.status == "working" {
+        if prev_status != "working" || entry.working_since.is_none() {
+            entry.working_since = status_ms.or_else(|| Some(crate::store::now_ms()));
+        }
+    } else {
+        entry.working_since = None;
+    }
+}
+
+fn merge_labels(
+    dst: &mut BTreeMap<String, String>,
+    obj: &serde_json::Map<String, Value>,
+    replace: bool,
+) {
+    if replace {
+        dst.clear();
+    }
+    for (k, v) in obj {
+        if let Some(s) = v.as_str() {
+            if s.is_empty() {
+                dst.remove(k);
+            } else {
+                dst.insert(k.clone(), s.to_string());
+            }
+        } else if v.is_null() {
+            dst.remove(k);
+        }
+    }
+}
+
+async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Value) -> bool {
+    let kind = params
+        .get("type")
+        .or_else(|| params.get("kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if kind == "heartbeat" || kind == "doc" || kind == "size" {
+        return false;
+    }
+
+    if let Some(term_val) = params.get("terminal") {
+        let data = params.get("data");
+        if term_val.is_object() {
+            if let Some(t) = parse_terminal(term_val) {
+                let addr = t.address.clone();
+                {
+                    let mut snap = client.snapshot.write().await;
+                    if kind == "removed" || kind == "lost" {
+                        snap.terminals.remove(&addr);
+                    } else {
+                        snap.terminals.insert(addr.clone(), t);
+                    }
+                }
+                let _ = client
+                    .updates
+                    .send(CoreUpdate::TerminalChanged { address: addr });
+                return true;
+            }
+        } else if let Some(addr) = term_val.as_str() {
+            if kind == "removed" || kind == "lost" {
+                {
+                    let mut snap = client.snapshot.write().await;
+                    snap.terminals.remove(addr);
+                }
+                let _ = client.updates.send(CoreUpdate::TerminalChanged {
+                    address: addr.to_string(),
+                });
+                return true;
+            }
+
+            if kind == "created" || kind == "restarted" {
+                let rec_val = data
+                    .and_then(|d| d.get("record"))
+                    .or(data)
+                    .filter(|v| v.is_object());
+                if let Some(v) = rec_val.and_then(parse_terminal) {
+                    let mut snap = client.snapshot.write().await;
+                    snap.terminals.insert(addr.to_string(), v);
+                    drop(snap);
+                    let _ = client.updates.send(CoreUpdate::TerminalChanged {
+                        address: addr.to_string(),
+                    });
+                    return true;
+                }
+            }
+
+            let mut snap = client.snapshot.write().await;
+            if let Some(entry) = snap.terminals.get_mut(addr) {
+                let payload = data.filter(|d| d.is_object()).unwrap_or(params);
+                let status_ms = payload
+                    .get("status_ms")
+                    .or_else(|| params.get("status_ms"))
+                    .and_then(|x| x.as_i64());
+
+                if let Some(st_val) = payload.get("status") {
+                    apply_status_value(entry, st_val, status_ms);
+                } else if kind == "finished" {
+                    let exit_code = payload
+                        .get("exit_code")
+                        .or_else(|| params.get("exit_code"))
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as i32);
+                    entry.term_state = "finished".to_string();
+                    entry.exit_code = exit_code;
+                    entry.status = if exit_code.is_some_and(|c| c != 0) {
+                        "failed".to_string()
+                    } else {
+                        "idle".to_string()
+                    };
+                    entry.working_since = None;
+                } else if kind == "turn" {
+                    if let Some(st) = payload.get("state").and_then(|v| v.as_str()) {
+                        let prev_status = entry.status.clone();
+                        let norm = normalize_core_status(st, &entry.status_kind);
+                        entry.status = norm;
+                        if entry.status == "working" {
+                            if prev_status != "working" || entry.working_since.is_none() {
+                                entry.working_since =
+                                    status_ms.or_else(|| Some(crate::store::now_ms()));
+                            }
+                        } else {
+                            entry.working_since = None;
+                        }
+                    }
+                }
+
+                if let Some(title) = payload.get("title").and_then(|v| v.as_str()) {
+                    entry.title = title.to_string();
+                }
+                if let Some(turn) = payload.get("turn").and_then(|v| v.as_i64()) {
+                    entry.turn = turn;
+                }
+                if kind == "foreground" {
+                    if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
+                        entry.program = name.to_string();
+                        if !name.is_empty()
+                            && (entry.agent.is_empty() || is_shell_program(&entry.agent))
+                        {
+                            entry.agent = name.to_string();
+                        }
+                    }
+                    if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str()) {
+                        if !cwd.is_empty() {
+                            entry.cwd = cwd.to_string();
+                        }
+                    }
+                    if let Some(arr) = payload.get("argv").and_then(|v| v.as_array()) {
+                        entry.argv = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect();
+                    }
+                }
+                if let Some(labels) = payload.get("labels").and_then(|v| v.as_object()) {
+                    merge_labels(&mut entry.labels, labels, kind == "labels");
+                }
+                drop(snap);
+                let _ = client.updates.send(CoreUpdate::TerminalChanged {
+                    address: addr.to_string(),
+                });
+                return true;
+            }
+            drop(snap);
+
+            if let Some(rec) = data.and_then(|d| d.get("record")).and_then(parse_terminal) {
+                let mut snap = client.snapshot.write().await;
+                snap.terminals.insert(rec.address.clone(), rec);
+                drop(snap);
+                let _ = client.updates.send(CoreUpdate::TerminalChanged {
+                    address: addr.to_string(),
+                });
+                return true;
+            }
+
+            if let Ok(tval) = client.get_terminal(addr).await {
+                let raw = tval.get("terminal").unwrap_or(&tval);
+                if let Some(t) = parse_terminal(raw) {
+                    let mut snap = client.snapshot.write().await;
+                    snap.terminals.insert(t.address.clone(), t);
+                }
+            }
+            let _ = client.updates.send(CoreUpdate::TerminalChanged {
+                address: addr.to_string(),
+            });
+            return true;
+        }
+    }
+
+    false
+}
+
 async fn apply_terminal_event(client: &Arc<CoreClient>, params: &Value) {
     let kind = params
-        .get("kind")
-        .or_else(|| params.get("type"))
+        .get("type")
+        .or_else(|| params.get("kind"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if kind == "heartbeat" {
@@ -527,74 +834,9 @@ async fn apply_terminal_event(client: &Arc<CoreClient>, params: &Value) {
             let _ = client.refresh_all().await;
             return;
         }
-
-        if let Some(term_val) = params.get("terminal") {
-            if term_val.is_object() {
-                if let Some(t) = parse_terminal(term_val) {
-                    let addr = t.address.clone();
-                    {
-                        let mut snap = client.snapshot.write().await;
-                        if kind == "removed" || kind == "lost" {
-                            snap.terminals.remove(&addr);
-                        } else {
-                            snap.terminals.insert(addr.clone(), t);
-                        }
-                    }
-                    let _ = client
-                        .updates
-                        .send(CoreUpdate::TerminalChanged { address: addr });
-                    return;
-                }
-            } else if let Some(addr) = term_val.as_str() {
-                let mut snap = client.snapshot.write().await;
-                if kind == "removed" || kind == "lost" {
-                    snap.terminals.remove(addr);
-                    drop(snap);
-                    let _ = client.updates.send(CoreUpdate::TerminalChanged {
-                        address: addr.to_string(),
-                    });
-                    return;
-                }
-                if let Some(entry) = snap.terminals.get_mut(addr) {
-                    if let Some(st) = params.get("status").and_then(|v| v.as_str()) {
-                        entry.status = st.to_string();
-                    }
-                    if let Some(title) = params.get("title").and_then(|v| v.as_str()) {
-                        entry.title = title.to_string();
-                    }
-                    if let Some(turn) = params.get("turn").and_then(|v| v.as_i64()) {
-                        entry.turn = turn;
-                    }
-                    if let Some(labels) = params.get("labels").and_then(|v| v.as_object()) {
-                        for (k, v) in labels {
-                            if let Some(s) = v.as_str() {
-                                entry.labels.insert(k.clone(), s.to_string());
-                            } else if v.is_null() {
-                                entry.labels.remove(k);
-                            }
-                        }
-                    }
-                    drop(snap);
-                    let _ = client.updates.send(CoreUpdate::TerminalChanged {
-                        address: addr.to_string(),
-                    });
-                    return;
-                }
-                drop(snap);
-                // Unknown terminal patch -> fetch full info
-                if let Ok(tval) = client.get_terminal(addr).await {
-                    if let Some(t) = parse_terminal(&tval) {
-                        let mut snap = client.snapshot.write().await;
-                        snap.terminals.insert(t.address.clone(), t);
-                    }
-                }
-                let _ = client.updates.send(CoreUpdate::TerminalChanged {
-                    address: addr.to_string(),
-                });
-                return;
-            }
+        if apply_terminal_event_to_snapshot(client, params).await {
+            return;
         }
-
         if kind == "machine" || kind.starts_with("machine.") {
             if let Ok((_, true)) = client.refresh_machines().await {
                 let _ = client.updates.send(CoreUpdate::MachinesChanged);
@@ -605,9 +847,26 @@ async fn apply_terminal_event(client: &Arc<CoreClient>, params: &Value) {
     .await
 }
 
+async fn refresh_herdr_app_doc(client: &Arc<CoreClient>) {
+    if let Ok(fresh) = client
+        .call_rpc("doc.get", json!({ "name": "herdr-app" }))
+        .await
+    {
+        if let Some(val) = fresh.get("value") {
+            let (spaces, panes) = parse_herdr_app_doc(val);
+            let mut snap = client.snapshot.write().await;
+            snap.spaces = spaces;
+            snap.panes = panes;
+            drop(snap);
+            let _ = client.updates.send(CoreUpdate::DocChanged);
+        }
+    }
+}
+
 async fn run_doc_subscription(
     client: &Arc<CoreClient>,
     stop: &mut tokio::sync::watch::Receiver<bool>,
+    backoff_ms: &mut u64,
 ) -> Result<(), String> {
     let mut conn = RpcConn::connect(&client.sock_path).await?;
     let doc_res = conn
@@ -626,6 +885,7 @@ async fn run_doc_subscription(
     let _ = conn
         .call("events.subscribe", json!({ "docs": ["herdr-app"] }))
         .await?;
+    *backoff_ms = 500;
 
     loop {
         let mut line = String::new();
@@ -644,11 +904,25 @@ async fn run_doc_subscription(
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                if parsed.get("method").and_then(|v| v.as_str()) == Some("event") {
+                let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                if method == "missed" {
+                    refresh_herdr_app_doc(client).await;
+                    continue;
+                }
+                if method == "event" {
                     if let Some(params) = parsed.get("params") {
+                        let remote_machine = params
+                            .get("machine")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if remote_machine.is_some() {
+                            continue;
+                        }
                         let doc_val = params
                             .get("value")
-                            .or_else(|| params.pointer("/doc/value"));
+                            .or_else(|| params.pointer("/doc/value"))
+                            .or_else(|| params.pointer("/data/value"));
                         if let Some(val) = doc_val {
                             let (spaces, panes) = parse_herdr_app_doc(val);
                             let mut snap = client.snapshot.write().await;
@@ -656,16 +930,18 @@ async fn run_doc_subscription(
                             snap.panes = panes;
                             drop(snap);
                             let _ = client.updates.send(CoreUpdate::DocChanged);
-                        } else if params.get("kind").and_then(|v| v.as_str()) == Some("doc") {
-                            if let Ok(fresh) = client.call_rpc("doc.get", json!({ "name": "herdr-app" })).await {
-                                if let Some(val) = fresh.get("value") {
-                                    let (spaces, panes) = parse_herdr_app_doc(val);
-                                    let mut snap = client.snapshot.write().await;
-                                    snap.spaces = spaces;
-                                    snap.panes = panes;
-                                    drop(snap);
-                                    let _ = client.updates.send(CoreUpdate::DocChanged);
-                                }
+                        } else {
+                            let ev_kind = params
+                                .get("type")
+                                .or_else(|| params.get("kind"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let doc_name = params
+                                .pointer("/data/name")
+                                .or_else(|| params.get("name"))
+                                .and_then(|v| v.as_str());
+                            if ev_kind == "doc" && doc_name.is_none_or(|n| n == "herdr-app") {
+                                refresh_herdr_app_doc(client).await;
                             }
                         }
                     }
@@ -681,62 +957,112 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         .or_else(|| v.get("id"))
         .and_then(|x| x.as_str())?
         .to_string();
-    let status = match v.get("status") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Object(m)) => m
-            .get("state")
-            .and_then(|x| x.as_str())
-            .unwrap_or("idle")
-            .to_string(),
-        _ => "idle".to_string(),
-    };
     let mut labels = BTreeMap::new();
     if let Some(obj) = v.get("labels").and_then(|x| x.as_object()) {
-        for (k, val) in obj {
-            if let Some(s) = val.as_str() {
-                labels.insert(k.clone(), s.to_string());
-            }
-        }
+        merge_labels(&mut labels, obj, true);
     }
-    let argv = v
-        .get("argv")
-        .and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let read_argv = |ptr: Option<&Value>| -> Vec<String> {
+        ptr.and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let fg_argv = read_argv(v.pointer("/foreground/argv"));
+    let argv = if !fg_argv.is_empty() {
+        fg_argv
+    } else {
+        read_argv(v.get("argv"))
+    };
 
-    Some(CoreTerminal {
+    let program = v
+        .get("program")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.pointer("/foreground/name")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+    let app = v
+        .get("app")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.pointer("/status/app")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+    let agent = v
+        .get("agent")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.pointer("/status/app")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            v.pointer("/foreground/name")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+    let cwd = v
+        .pointer("/foreground/cwd")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("cwd")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let term_state = v
+        .get("state")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("live")
+        .to_string();
+    let exit_code = v
+        .get("exit_code")
+        .and_then(|x| x.as_i64())
+        .map(|n| n as i32);
+    let init_status = if term_state == "finished" && exit_code.is_some_and(|c| c != 0) {
+        "failed".to_string()
+    } else {
+        "idle".to_string()
+    };
+
+    let mut term = CoreTerminal {
         address,
-        status,
+        status: init_status,
+        status_kind: v
+            .pointer("/status/kind")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        term_state,
+        exit_code,
         turn: v.get("turn").and_then(|x| x.as_i64()).unwrap_or(0),
         title: v
             .get("title")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
-        program: v
-            .get("program")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string(),
-        app: v
-            .get("app")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string(),
-        cwd: v
-            .get("cwd")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string(),
-        agent: v
-            .get("agent")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string(),
+        program,
+        app,
+        cwd,
+        agent,
         agent_title: v
             .pointer("/agent/title")
             .and_then(|x| x.as_str())
@@ -751,7 +1077,15 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         argv,
         changed_at: v.get("changed_at").and_then(|x| x.as_i64()),
         working_since: v.get("working_since").and_then(|x| x.as_i64()),
-    })
+    };
+    let status_ms = v
+        .get("status_ms")
+        .or_else(|| v.get("working_since"))
+        .and_then(|x| x.as_i64());
+    if let Some(st_val) = v.get("status") {
+        apply_status_value(&mut term, st_val, status_ms);
+    }
+    Some(term)
 }
 
 pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
@@ -814,10 +1148,7 @@ pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let named = tb
-                    .get("named")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(!tname.trim().is_empty());
+                let named = tb.get("named").and_then(|v| v.as_bool()).unwrap_or(false);
                 let active = tb
                     .get("active")
                     .and_then(|v| v.as_bool())
@@ -859,6 +1190,14 @@ pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
     (spaces, panes)
 }
 
+fn leaf_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    content: Option<&'a serde_json::Map<String, Value>>,
+    key: &str,
+) -> Option<&'a Value> {
+    obj.get(key).or_else(|| content.and_then(|c| c.get(key)))
+}
+
 fn collect_panes(
     node: &Value,
     space_id: &str,
@@ -874,13 +1213,15 @@ fn collect_panes(
             collect_panes(ch, space_id, tab_id, space_folder, out);
         }
     }
-    let is_leaf = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .map(|s| {
-            s == "pane" || s == "leaf" || obj.contains_key("terminal") || obj.contains_key("mod")
-        })
-        .unwrap_or_else(|| !obj.contains_key("children"));
+    let content = obj.get("content").and_then(|v| v.as_object());
+    let node_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let is_container = matches!(node_type, "row" | "column" | "col" | "split");
+    let is_leaf = !is_container
+        && (matches!(node_type, "pane" | "leaf" | "block")
+            || obj.contains_key("terminal")
+            || obj.contains_key("mod")
+            || content.is_some()
+            || !obj.contains_key("children"));
     if !is_leaf {
         return;
     }
@@ -893,48 +1234,34 @@ fn collect_panes(
     if pane_id.is_empty() {
         return;
     }
-    let terminal = obj
-        .get("terminal")
+    let terminal = leaf_field(obj, content, "terminal")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let cwd = obj
-        .get("cwd")
+    let cwd = leaf_field(obj, content, "cwd")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(space_folder)
         .to_string();
+    let get_s = |k: &str| {
+        leaf_field(obj, content, k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     out.push(CorePane {
         pane: pane_id,
         tab: tab_id.to_string(),
         space: space_id.to_string(),
         terminal,
         cwd,
-        program: obj
-            .get("program")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        app: obj
-            .get("app")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        title: obj
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        status: obj
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        branch: obj
-            .get("branch")
+        program: get_s("program"),
+        app: get_s("app"),
+        title: get_s("title"),
+        status: get_s("status"),
+        branch: leaf_field(obj, content, "branch")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        focused: obj
-            .get("focused")
+        focused: leaf_field(obj, content, "focused")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     });
@@ -951,5 +1278,146 @@ mod tests {
         let c = vec![json!({"id": "m1", "name": "box", "state": "reconnecting"})];
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn parses_real_herdr_app_block_docs_and_terminal_shapes() {
+        let doc = json!({
+            "spaces": [{
+                "id": "sp1",
+                "name": "demo-app",
+                "folder": "/workspace/demo-app",
+                "tabs": [
+                    {
+                        "id": "tb1",
+                        "name": "Thread 1",
+                        "root": {
+                            "type": "row",
+                            "id": "tb1",
+                            "children": [
+                                { "id": "p1", "type": "block", "content": { "terminal": "t3w" } },
+                                { "id": "p2", "type": "block", "content": { "mod": "keep-dormant", "props": {} } }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "tb2",
+                        "name": "",
+                        "root": {
+                            "type": "row",
+                            "id": "tb2",
+                            "children": [
+                                { "id": "p3", "type": "block", "content": { "terminal": "t4v" } }
+                            ]
+                        }
+                    }
+                ]
+            }]
+        });
+        let (spaces, panes) = parse_herdr_app_doc(&doc);
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].tabs.len(), 2);
+        assert_eq!(panes.len(), 3);
+        assert_eq!(panes[0].terminal.as_deref(), Some("t3w"));
+        assert_eq!(panes[0].cwd, "/workspace/demo-app");
+        assert_eq!(panes[1].terminal, None);
+        assert_eq!(panes[2].tab, "tb2");
+        assert_eq!(panes[2].terminal.as_deref(), Some("t4v"));
+
+        let term = parse_terminal(&json!({
+            "address": "t4v",
+            "cwd": "/home/alice",
+            "foreground": { "name": "agy", "cwd": "/private/workspace/demo-app", "argv": ["agy"] },
+            "status": { "app": "antigravity", "state": "working", "title": "⚙ demo-app" },
+            "status_ms": 1795951024892i64,
+            "turn": 3,
+            "title": "⚙ demo-app",
+            "labels": { "keep.agent": "agy", "keep.session_id": "8b13b0f8-8073-4138-be07-61e9139fc88c" }
+        }))
+        .expect("parse real terminal");
+        assert_eq!(term.status, "working");
+        assert_eq!(term.working_since, Some(1795951024892i64));
+        assert_eq!(term.program, "agy");
+        assert_eq!(term.app, "antigravity");
+        assert_eq!(term.agent, "antigravity");
+        assert_eq!(term.cwd, "/private/workspace/demo-app");
+        assert_eq!(term.agent_title, "⚙ demo-app");
+        assert_eq!(
+            term.labels.get("keep.session_id").map(String::as_str),
+            Some("8b13b0f8-8073-4138-be07-61e9139fc88c")
+        );
+    }
+
+    #[tokio::test]
+    async fn applies_real_herdr_core_nested_data_events() {
+        let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "created",
+                    "terminal": "t9z",
+                    "data": {
+                        "address": "t9z",
+                        "cwd": "/tmp/repo",
+                        "labels": { "stale": "1" },
+                        "title": "zsh",
+                        "turn": 0
+                    }
+                }),
+            )
+            .await
+        );
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "labels",
+                    "terminal": "t9z",
+                    "data": {
+                        "labels": { "keep.agent": "agy", "keep.session_id": "sid-123" }
+                    }
+                }),
+            )
+            .await
+        );
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "status",
+                    "terminal": "t9z",
+                    "data": {
+                        "status": { "app": "antigravity", "state": "working" },
+                        "status_ms": 424242,
+                        "turn": 1
+                    }
+                }),
+            )
+            .await
+        );
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "foreground",
+                    "terminal": "t9z",
+                    "data": { "name": "agy", "cwd": "/tmp/repo/sub", "argv": ["agy"] }
+                }),
+            )
+            .await
+        );
+        let snap = client.snapshot().await;
+        let t = snap.terminals.get("t9z").expect("t9z present");
+        assert_eq!(t.labels.get("stale"), None);
+        assert_eq!(
+            t.labels.get("keep.session_id").map(String::as_str),
+            Some("sid-123")
+        );
+        assert_eq!(t.status, "working");
+        assert_eq!(t.app, "antigravity");
+        assert_eq!(t.program, "agy");
+        assert_eq!(t.cwd, "/tmp/repo/sub");
+        assert_eq!(t.turn, 1);
     }
 }

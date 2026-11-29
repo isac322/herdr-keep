@@ -7,8 +7,9 @@ use crate::workers::fs_api::detect_project_favicon;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::scheduler::DeadlineEvalCtx;
 use crate::workers::sessions::{
-    clean_display_path, clean_harness_title, detect_agent_kind, discover_session, expand_tilde,
-    read_agy_conversation_meta, read_session_jsonl_title,
+    clean_display_path, clean_harness_title, detect_agent_from_argv, detect_agent_kind,
+    discover_session, expand_tilde, is_auto_placeholder_title, read_agy_conversation_meta,
+    read_session_jsonl_title,
 };
 use futures_util::future::join_all;
 use serde_json::Value;
@@ -19,7 +20,7 @@ use tracing::Instrument;
 #[derive(Default)]
 pub struct ReconcileState {
     pub last_git_sweep_at: i64,
-    pub tab_enrich_checked_at: HashMap<String, i64>,
+    pub tab_enrich_checked_at: HashMap<String, (i64, String)>,
     pub agy_meta_cache: HashMap<(String, String, String), (i64, String)>,
     pub session_probe_cache: HashMap<(String, String), (i64, String)>,
 }
@@ -54,23 +55,162 @@ struct PendingEnrichTask {
     ag_kind: String,
 }
 
-const PROJECT_PALETTE: &[&str] = &[
-    "#3B82F6", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#06B6D4", "#EF4444", "#84CC16",
-    "#F97316", "#6366F1", "#14B8A6", "#D946EF",
-];
+fn oklch_to_hex(l_val: f64, c_val: f64, h_deg: f64) -> String {
+    let rad = h_deg.to_radians();
+    let a = c_val * rad.cos();
+    let b = c_val * rad.sin();
+    let l_ = l_val + 0.3963377774 * a + 0.2158037573 * b;
+    let m_ = l_val - 0.1055613458 * a - 0.0638541728 * b;
+    let s_ = l_val - 0.0894841775 * a - 1.291485548 * b;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let lr = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let lb = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
+    let to_srgb = |x: f64| -> u8 {
+        let cl = x.clamp(0.0, 1.0);
+        let sr = if cl <= 0.0031308 {
+            12.92 * cl
+        } else {
+            1.055 * cl.powf(1.0 / 2.4) - 0.055
+        };
+        (sr * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    format!("#{:02x}{:02x}{:02x}", to_srgb(lr), to_srgb(lg), to_srgb(lb))
+}
+
+fn fnv1a_hash_str(s: &str) -> usize {
+    let mut h: u32 = 2_166_136_261;
+    for cu in s.encode_utf16() {
+        h ^= cu as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    h as usize
+}
+
+fn hex_approx_hue(hex: &str) -> Option<f64> {
+    let clean = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if clean.len() != 6 {
+        return None;
+    }
+    let n = u32::from_str_radix(clean, 16).ok()?;
+    let r = ((n >> 16) & 255) as f64 / 255.0;
+    let g = ((n >> 8) & 255) as f64 / 255.0;
+    let b = (n & 255) as f64 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    if d == 0.0 {
+        return Some(0.0);
+    }
+    let mut h = if (max - r).abs() < f64::EPSILON {
+        ((g - b) / d) % 6.0
+    } else if (max - g).abs() < f64::EPSILON {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    if h < 0.0 {
+        h += 360.0;
+    }
+    Some(h)
+}
 
 pub fn pick_distinct_color(existing: &[String], seed: &str) -> String {
-    let used: HashSet<String> = existing.iter().map(|s| s.to_uppercase()).collect();
-    for &c in PROJECT_PALETTE {
-        if !used.contains(&c.to_uppercase()) {
-            return c.to_string();
+    let ring1: Vec<(String, f64)> = (0..16)
+        .map(|i| {
+            let hue = (20.0 + (i as f64) * 22.5) % 360.0;
+            (oklch_to_hex(0.5, 0.14, hue), hue)
+        })
+        .collect();
+    let ring2: Vec<(String, f64)> = (0..16)
+        .map(|i| {
+            let hue = (20.0 + (i as f64) * 22.5 + 11.25) % 360.0;
+            (oklch_to_hex(0.41, 0.13, hue), hue)
+        })
+        .collect();
+    let mut all = Vec::with_capacity(32);
+    all.extend(ring1.iter().cloned());
+    all.extend(ring2.iter().cloned());
+
+    let used_list: Vec<String> = existing
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let used_set: HashSet<&str> = used_list.iter().map(String::as_str).collect();
+    let hue_by_hex: HashMap<&str, f64> = all.iter().map(|(hx, hue)| (hx.as_str(), *hue)).collect();
+    let used_hues: Vec<f64> = used_list
+        .iter()
+        .filter_map(|hx| {
+            hue_by_hex
+                .get(hx.as_str())
+                .copied()
+                .or_else(|| hex_approx_hue(hx))
+        })
+        .collect();
+
+    let pick_best = |candidates: &[&(String, f64)]| -> String {
+        if used_hues.is_empty() {
+            return candidates[fnv1a_hash_str(seed) % candidates.len()]
+                .0
+                .clone();
         }
+        let mut best_score = -1.0_f64;
+        let mut best: Vec<&(String, f64)> = Vec::new();
+        for cand in candidates {
+            let mut min_dist = 360.0_f64;
+            for &uh in &used_hues {
+                let diff = (cand.1 - uh).abs();
+                let ang = diff.min(360.0 - diff);
+                if ang < min_dist {
+                    min_dist = ang;
+                }
+            }
+            if min_dist > best_score + 1e-6 {
+                best_score = min_dist;
+                best.clear();
+                best.push(*cand);
+            } else if (min_dist - best_score).abs() <= 1e-6 {
+                best.push(*cand);
+            }
+        }
+        best[fnv1a_hash_str(seed) % best.len()].0.clone()
+    };
+
+    let ring1_unused: Vec<&(String, f64)> = ring1
+        .iter()
+        .filter(|(hx, _)| !used_set.contains(hx.as_str()))
+        .collect();
+    if !ring1_unused.is_empty() {
+        return pick_best(&ring1_unused);
     }
-    let idx = seed
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
-        % PROJECT_PALETTE.len();
-    PROJECT_PALETTE[idx].to_string()
+    let ring2_unused: Vec<&(String, f64)> = ring2
+        .iter()
+        .filter(|(hx, _)| !used_set.contains(hx.as_str()))
+        .collect();
+    if !ring2_unused.is_empty() {
+        return pick_best(&ring2_unused);
+    }
+
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for hx in &used_list {
+        *counts.entry(hx.as_str()).or_insert(0) += 1;
+    }
+    let min_count = all
+        .iter()
+        .map(|(hx, _)| counts.get(hx.as_str()).copied().unwrap_or(0))
+        .min()
+        .unwrap_or(0);
+    let least_used: Vec<&(String, f64)> = all
+        .iter()
+        .filter(|(hx, _)| counts.get(hx.as_str()).copied().unwrap_or(0) == min_count)
+        .collect();
+    least_used[fnv1a_hash_str(seed) % least_used.len()]
+        .0
+        .clone()
 }
 
 #[allow(dead_code)]
@@ -83,11 +223,11 @@ pub fn normalize_tab_id(tab_id: &str) -> String {
 }
 
 pub fn normalize_folder(p: &str) -> String {
-    let tr = p.trim();
-    if tr.len() > 1 {
+    let tr = p.trim().replace('\\', "/");
+    if tr.len() > 1 && !(tr.len() == 3 && tr.ends_with(":/")) {
         tr.trim_end_matches('/').to_string()
     } else {
-        tr.to_string()
+        tr
     }
 }
 
@@ -115,16 +255,7 @@ pub fn is_scratch_folder(folder: &str, settings: &serde_json::Map<String, Value>
 }
 
 pub fn is_auto_tab_placeholder(name: &str, space_name: &str) -> bool {
-    let tr = name.trim();
-    if tr.is_empty() || tr == space_name {
-        return true;
-    }
-    if let Some(rest) = tr.strip_prefix("Thread ") {
-        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-            return true;
-        }
-    }
-    false
+    is_auto_placeholder_title(name, space_name)
 }
 
 pub fn normalize_pane_status(pane: Option<&CorePane>, term: Option<&CoreTerminal>) -> String {
@@ -136,12 +267,50 @@ pub fn normalize_pane_status(pane: Option<&CorePane>, term: Option<&CoreTerminal
     let low = raw.trim().to_lowercase();
     match low.as_str() {
         "working" | "running" | "busy" => "working".into(),
-        "pending_approval" | "blocked" | "approval" => "pending_approval".into(),
+        "pending_approval" | "blocked" | "approval" => {
+            if term
+                .map(|t| t.status_kind.trim().eq_ignore_ascii_case("question"))
+                .unwrap_or(false)
+            {
+                "awaiting_input".into()
+            } else {
+                "pending_approval".into()
+            }
+        }
         "awaiting_input" | "waiting" | "input" => "awaiting_input".into(),
         "failed" | "error" => "failed".into(),
         "plan_ready" | "plan" => "plan_ready".into(),
         "completed" | "done" => "completed".into(),
         _ => "idle".into(),
+    }
+}
+
+pub fn detect_terminal_agent_kind(term: &CoreTerminal, pane: Option<&CorePane>) -> String {
+    let mut saw_shell = false;
+    let argv_agent = detect_agent_from_argv(&term.argv);
+    let cands: [Option<&str>; 8] = [
+        term.labels.get("keep.agent").map(String::as_str),
+        term.labels.get("t3.agent").map(String::as_str),
+        Some(term.app.as_str()),
+        Some(term.agent.as_str()),
+        (!argv_agent.is_empty()).then_some(argv_agent.as_str()),
+        Some(term.program.as_str()),
+        pane.map(|p| p.app.as_str()),
+        pane.map(|p| p.program.as_str()),
+    ];
+    for raw in cands.into_iter().flatten() {
+        let cand = detect_agent_kind(raw);
+        if !cand.is_empty() && cand != "shell" {
+            return cand;
+        }
+        if cand == "shell" {
+            saw_shell = true;
+        }
+    }
+    if saw_shell {
+        "shell".into()
+    } else {
+        String::new()
     }
 }
 
@@ -174,21 +343,12 @@ pub fn pick_highest_status(
             if term.turn > max_turn {
                 max_turn = term.turn;
             }
-            if best_agent.is_none() {
-                let lbl = term
-                    .labels
-                    .get("keep.agent")
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                let cand = detect_agent_kind(lbl);
-                if !cand.is_empty() && cand != "shell" {
-                    best_agent = Some(cand);
-                } else {
-                    let from_prog = detect_agent_kind(&term.program);
-                    if !from_prog.is_empty() {
-                        best_agent = Some(from_prog);
-                    }
-                }
+            let cand = detect_terminal_agent_kind(term, Some(p));
+            if !cand.is_empty()
+                && (best_agent.is_none()
+                    || (best_agent.as_deref() == Some("shell") && cand != "shell"))
+            {
+                best_agent = Some(cand);
             }
             if working_since.is_none() {
                 working_since = term.working_since;
@@ -196,6 +356,177 @@ pub fn pick_highest_status(
         }
     }
     (best, max_turn, best_agent, working_since)
+}
+
+fn extract_live_pane_title(
+    tab_panes: &[&CorePane],
+    terminals: &BTreeMap<String, CoreTerminal>,
+    sp_folder: &str,
+) -> String {
+    for p in tab_panes {
+        let t = p.terminal.as_ref().and_then(|addr| terminals.get(addr));
+        let raw_t = t
+            .map(|tm| {
+                if !tm.agent_title.is_empty() {
+                    tm.agent_title.as_str()
+                } else {
+                    tm.title.as_str()
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or(p.title.as_str());
+        let cwd = t
+            .map(|tm| tm.cwd.as_str())
+            .filter(|c| !c.is_empty())
+            .or_else(|| (!p.cwd.is_empty()).then_some(p.cwd.as_str()))
+            .unwrap_or(sp_folder);
+        let cleaned = clean_harness_title(raw_t, cwd, sp_folder);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    String::new()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_enqueue_title_probe(
+    tab_id: &str,
+    tab_panes: &[&CorePane],
+    terminals: &BTreeMap<String, CoreTerminal>,
+    sp_folder: &str,
+    snapshot: Option<&ThreadSnapshot>,
+    title_source: &str,
+    live_pane_title: &str,
+    best_agent: Option<&str>,
+    jsonl_title_checked_at: i64,
+    session_discovery_checked_at: i64,
+    now: i64,
+    state: &mut ReconcileState,
+    pending_enrich: &mut Vec<PendingEnrichTask>,
+) {
+    if title_source == "manual" {
+        return;
+    }
+    let Some(ag_kind) = best_agent.filter(|a| !a.is_empty() && *a != "shell") else {
+        return;
+    };
+    if ag_kind != "agy" && !live_pane_title.is_empty() {
+        return;
+    }
+
+    let lead_term = tab_panes
+        .iter()
+        .find_map(|p| {
+            let t = p.terminal.as_ref().and_then(|a| terminals.get(a))?;
+            (detect_terminal_agent_kind(t, Some(p)) == ag_kind).then_some(t)
+        })
+        .or_else(|| {
+            tab_panes
+                .iter()
+                .find_map(|p| p.terminal.as_ref().and_then(|a| terminals.get(a)))
+        });
+
+    let sid = lead_term
+        .and_then(|t| {
+            t.labels
+                .get("keep.session_id")
+                .or_else(|| t.labels.get("t3.session_id"))
+        })
+        .cloned()
+        .or_else(|| snapshot.map(|s| s.session_id.clone()))
+        .unwrap_or_default();
+    let sfile = lead_term
+        .and_then(|t| {
+            t.labels
+                .get("keep.session_file")
+                .or_else(|| t.labels.get("t3.session_file"))
+        })
+        .cloned()
+        .or_else(|| snapshot.map(|s| s.session_file.clone()))
+        .unwrap_or_default();
+    let tab_cwd = lead_term
+        .map(|t| t.cwd.as_str())
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| {
+            snapshot
+                .map(|s| s.cwd.as_str())
+                .filter(|c| !c.trim().is_empty())
+        })
+        .or_else(|| {
+            tab_panes
+                .iter()
+                .find(|p| !p.cwd.trim().is_empty())
+                .map(|p| p.cwd.as_str())
+        })
+        .unwrap_or(sp_folder)
+        .to_string();
+
+    let (last_checked, prev_sid) = state
+        .tab_enrich_checked_at
+        .get(tab_id)
+        .map(|(ts, s)| (*ts, s.as_str()))
+        .unwrap_or((jsonl_title_checked_at, ""));
+    let sid_changed = !sid.is_empty() && sid != prev_sid;
+    if !sid_changed && now - last_checked < 15_000 {
+        return;
+    }
+
+    let key = if ag_kind == "agy" {
+        Some(TitleProbeKey::Agy {
+            cwd: tab_cwd,
+            sid: sid.clone(),
+            space_folder: sp_folder.to_string(),
+        })
+    } else if !sfile.is_empty() {
+        Some(TitleProbeKey::JsonlFile {
+            ag_kind: ag_kind.to_string(),
+            file: sfile,
+            cwd: tab_cwd,
+            space_folder: sp_folder.to_string(),
+        })
+    } else if !tab_cwd.is_empty() {
+        let disc_at = state
+            .session_probe_cache
+            .get(&(ag_kind.to_string(), tab_cwd.clone()))
+            .map(|(ts, _)| *ts)
+            .unwrap_or(session_discovery_checked_at);
+        if now - disc_at >= 30_000 {
+            Some(TitleProbeKey::DiscoverAndJsonl {
+                ag_kind: ag_kind.to_string(),
+                cwd: tab_cwd,
+                space_folder: sp_folder.to_string(),
+            })
+        } else if let Some((_, cached_file)) = state
+            .session_probe_cache
+            .get(&(ag_kind.to_string(), tab_cwd.clone()))
+        {
+            if !cached_file.is_empty() {
+                Some(TitleProbeKey::JsonlFile {
+                    ag_kind: ag_kind.to_string(),
+                    file: cached_file.clone(),
+                    cwd: tab_cwd,
+                    space_folder: sp_folder.to_string(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    state
+        .tab_enrich_checked_at
+        .insert(tab_id.to_string(), (now, sid));
+    if let Some(k) = key {
+        pending_enrich.push(PendingEnrichTask {
+            tab_id: tab_id.to_string(),
+            key: k,
+            ag_kind: ag_kind.to_string(),
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,6 +616,13 @@ pub async fn reconcile_local_once(
                                 .unwrap_or("Project")
                                 .to_string()
                         };
+                        let norm_clone = norm_sp_folder.clone();
+                        let app_home_clone = app_home.to_path_buf();
+                        let favicon_path = tokio::task::spawn_blocking(move || {
+                            detect_project_favicon(&norm_clone, &app_home_clone)
+                        })
+                        .await
+                        .unwrap_or_default();
                         let rec = ProjectRecord {
                             key: pkey.clone(),
                             folder: norm_sp_folder.clone(),
@@ -293,7 +631,7 @@ pub async fn reconcile_local_once(
                             custom_name: false,
                             color: Some(pick_distinct_color(&existing_colors, &norm_sp_folder)),
                             custom_color: false,
-                            favicon_path: detect_project_favicon(&norm_sp_folder, app_home),
+                            favicon_path,
                             favicon_checked_at: now,
                             sort_order: cur_projects.len() as i32,
                             created_at: now,
@@ -331,29 +669,8 @@ pub async fn reconcile_local_once(
                 };
 
                 // Pane title extraction
-                let mut live_pane_title = String::new();
-                for p in tab_panes {
-                    let t = p
-                        .terminal
-                        .as_ref()
-                        .and_then(|addr| snap.terminals.get(addr));
-                    let raw_t = t
-                        .map(|tm| {
-                            if !tm.agent_title.is_empty() {
-                                tm.agent_title.as_str()
-                            } else {
-                                tm.title.as_str()
-                            }
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(p.title.as_str());
-                    let cwd = if p.cwd.is_empty() { &sp.folder } else { &p.cwd };
-                    let cleaned = clean_harness_title(raw_t, cwd, &sp.folder);
-                    if !cleaned.is_empty() {
-                        live_pane_title = cleaned;
-                        break;
-                    }
-                }
+                let live_pane_title =
+                    extract_live_pane_title(tab_panes, &snap.terminals, &sp.folder);
 
                 if let Some(existing) = cur_threads.get(&tab.id).cloned() {
                     let mut next = existing;
@@ -381,6 +698,8 @@ pub async fn reconcile_local_once(
                     }
 
                     if next.title_source != "manual" {
+                        let is_agy = best_agent.as_deref() == Some("agy")
+                            || next.snapshot.as_ref().is_some_and(|s| s.agent == "agy");
                         let fallback = if !cur_tab_name.is_empty() {
                             cur_tab_name.clone()
                         } else if !sp.name.is_empty() && sp.name != "No project" {
@@ -388,7 +707,15 @@ pub async fn reconcile_local_once(
                         } else {
                             format!("Thread {}", tab.index)
                         };
-                        let desired = if !live_pane_title.is_empty() {
+                        let desired = if is_agy {
+                            if !next.jsonl_title.is_empty() {
+                                next.jsonl_title.clone()
+                            } else if !live_pane_title.is_empty() {
+                                live_pane_title.clone()
+                            } else {
+                                fallback
+                            }
+                        } else if !live_pane_title.is_empty() {
                             live_pane_title.clone()
                         } else if !next.jsonl_title.is_empty() {
                             next.jsonl_title.clone()
@@ -402,18 +729,49 @@ pub async fn reconcile_local_once(
                     }
 
                     // Working hysteresis & transitions
+                    let settled_same_run = next.settled_while_working
+                        && next.last_status == "working"
+                        && !next
+                            .settled_at
+                            .is_some_and(|sa| work_since.is_some_and(|ws| ws > sa));
+                    let is_active_signal = matches!(
+                        status.as_str(),
+                        "working" | "pending_approval" | "awaiting_input"
+                    );
+                    if next.settled && !settled_same_run && is_active_signal {
+                        next.settled = false;
+                        next.settled_at = None;
+                        next.settled_reason = None;
+                        next.settled_while_working = false;
+                        dirty = true;
+                    }
+                    if next.snoozed_until.is_some()
+                        && !next.woke_from_snooze
+                        && (is_active_signal || status == "failed")
+                    {
+                        next.snoozed_until = None;
+                        next.snoozed_at = None;
+                        next.woke_from_snooze = true;
+                        dirty = true;
+                    }
+
                     if status == "working" {
                         if next.last_status != "working" {
                             next.working_since = Some(work_since.unwrap_or(now));
                             next.settled_while_working = false;
+                            next.last_status = "working".into();
                             dirty = true;
+                        } else if next.working_since.is_none() {
+                            next.working_since = Some(work_since.unwrap_or(now));
+                            dirty = true;
+                        } else if let Some(ws) = work_since {
+                            if next.working_since.is_some_and(|cur| ws > cur) {
+                                next.working_since = Some(ws);
+                                dirty = true;
+                            }
                         }
                         if next.working_left_at.is_some() {
                             next.working_left_at = None;
-                            dirty = true;
-                        }
-                        if next.last_status != "working" {
-                            next.last_status = "working".into();
                             dirty = true;
                         }
                     } else if next.last_status == "working" {
@@ -455,8 +813,13 @@ pub async fn reconcile_local_once(
                         dirty = true;
                     }
 
-                    // Clear dormant flag when a live terminal re-attaches
-                    let has_live_term = tab_panes.iter().any(|p| p.terminal.is_some());
+                    // Clear dormant flag only when an actual live terminal in snap.terminals re-attaches
+                    let has_live_term = tab_panes.iter().any(|p| {
+                        p.terminal
+                            .as_deref()
+                            .and_then(|addr| snap.terminals.get(addr))
+                            .is_some_and(|t| t.term_state != "finished")
+                    });
                     if has_live_term && next.unloaded {
                         next.unloaded = false;
                         next.dormant_pane_synced = true;
@@ -464,100 +827,21 @@ pub async fn reconcile_local_once(
                     }
 
                     // Enqueue lazy JSONL / AGY title enrichment (throttled in memory, skipping shells)
-                    if next.title_source != "manual" && live_pane_title.is_empty() {
-                        if let Some(ref ag_kind) = best_agent {
-                            if ag_kind != "shell" {
-                                let last_checked = state
-                                    .tab_enrich_checked_at
-                                    .get(&tab.id)
-                                    .copied()
-                                    .unwrap_or(next.jsonl_title_checked_at);
-                                if now - last_checked >= 15_000 {
-                                    let tab_cwd = next
-                                        .snapshot
-                                        .as_ref()
-                                        .map(|s| s.cwd.clone())
-                                        .or_else(|| {
-                                            tab_panes
-                                                .iter()
-                                                .find(|p| !p.cwd.is_empty())
-                                                .map(|p| p.cwd.clone())
-                                        })
-                                        .unwrap_or_else(|| sp.folder.clone());
-                                    let lead_term = tab_panes.iter().find_map(|p| {
-                                        p.terminal.as_ref().and_then(|a| snap.terminals.get(a))
-                                    });
-                                    let sid = lead_term
-                                        .and_then(|t| t.labels.get("keep.session_id"))
-                                        .cloned()
-                                        .or_else(|| {
-                                            next.snapshot.as_ref().map(|s| s.session_id.clone())
-                                        })
-                                        .unwrap_or_default();
-                                    let sfile = lead_term
-                                        .and_then(|t| t.labels.get("keep.session_file"))
-                                        .cloned()
-                                        .or_else(|| {
-                                            next.snapshot.as_ref().map(|s| s.session_file.clone())
-                                        })
-                                        .unwrap_or_default();
-                                    let key = if ag_kind == "agy" {
-                                        Some(TitleProbeKey::Agy {
-                                            cwd: tab_cwd,
-                                            sid,
-                                            space_folder: sp.folder.clone(),
-                                        })
-                                    } else if !sfile.is_empty() {
-                                        Some(TitleProbeKey::JsonlFile {
-                                            ag_kind: ag_kind.clone(),
-                                            file: sfile,
-                                            cwd: tab_cwd,
-                                            space_folder: sp.folder.clone(),
-                                        })
-                                    } else if !tab_cwd.is_empty() {
-                                        let disc_at = state
-                                            .session_probe_cache
-                                            .get(&(ag_kind.clone(), tab_cwd.clone()))
-                                            .map(|(ts, _)| *ts)
-                                            .unwrap_or(next.session_discovery_checked_at);
-                                        if now - disc_at >= 30_000 {
-                                            Some(TitleProbeKey::DiscoverAndJsonl {
-                                                ag_kind: ag_kind.clone(),
-                                                cwd: tab_cwd,
-                                                space_folder: sp.folder.clone(),
-                                            })
-                                        } else if let Some((_, cached_file)) = state
-                                            .session_probe_cache
-                                            .get(&(ag_kind.clone(), tab_cwd.clone()))
-                                        {
-                                            if !cached_file.is_empty() {
-                                                Some(TitleProbeKey::JsonlFile {
-                                                    ag_kind: ag_kind.clone(),
-                                                    file: cached_file.clone(),
-                                                    cwd: tab_cwd,
-                                                    space_folder: sp.folder.clone(),
-                                                })
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    state.tab_enrich_checked_at.insert(tab.id.clone(), now);
-                                    if let Some(k) = key {
-                                        pending_enrich.push(PendingEnrichTask {
-                                            tab_id: tab.id.clone(),
-                                            key: k,
-                                            ag_kind: ag_kind.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    maybe_enqueue_title_probe(
+                        &tab.id,
+                        tab_panes,
+                        &snap.terminals,
+                        &sp.folder,
+                        next.snapshot.as_ref(),
+                        &next.title_source,
+                        &live_pane_title,
+                        best_agent.as_deref(),
+                        next.jsonl_title_checked_at,
+                        next.session_discovery_checked_at,
+                        now,
+                        state,
+                        &mut pending_enrich,
+                    );
 
                     if dirty {
                         next.updated_at = now;
@@ -580,7 +864,7 @@ pub async fn reconcile_local_once(
                     let init_title = if init_manual {
                         cur_tab_name.clone()
                     } else if !live_pane_title.is_empty() {
-                        live_pane_title
+                        live_pane_title.clone()
                     } else if !cur_tab_name.is_empty() {
                         cur_tab_name.clone()
                     } else if !sp.name.is_empty() && sp.name != "No project" {
@@ -634,6 +918,7 @@ pub async fn reconcile_local_once(
                     };
                     if let Ok(ev) = store.upsert_thread(&rec) {
                         threads_written += 1;
+                        let title_source = rec.title_source.clone();
                         cur_threads.insert(rec.id.clone(), rec);
                         let _ = events.send(DomainEvent::StatePatch {
                             core_id: core_id.to_string(),
@@ -643,6 +928,21 @@ pub async fn reconcile_local_once(
                             entity_id: ev.entity_id,
                             payload: ev.payload,
                         });
+                        maybe_enqueue_title_probe(
+                            &tab.id,
+                            tab_panes,
+                            &snap.terminals,
+                            &sp.folder,
+                            None,
+                            &title_source,
+                            &live_pane_title,
+                            best_agent.as_deref(),
+                            0,
+                            0,
+                            now,
+                            state,
+                            &mut pending_enrich,
+                        );
                     }
                 }
             }
@@ -677,7 +977,8 @@ pub async fn reconcile_local_once(
                             .agy_meta_cache
                             .get(&(cwd.clone(), sid.clone(), space_folder.clone()))
                     {
-                        if now - *ts < 15_000 {
+                        let ttl = if title.is_empty() { 1_500 } else { 15_000 };
+                        if now - *ts < ttl {
                             probe_results.insert(task.key.clone(), (title.clone(), None));
                             continue;
                         }
@@ -806,36 +1107,13 @@ pub async fn reconcile_local_once(
                         .get(fresh_rec.space_id.as_str())
                         .copied()
                         .unwrap_or("");
-                    let mut live_now = String::new();
-                    if let Some(tpanes) = fresh_panes_by_tab.get(task.tab_id.as_str()) {
-                        for p in tpanes {
-                            let t = p
-                                .terminal
-                                .as_ref()
-                                .and_then(|a| fresh_snap.terminals.get(a));
-                            let raw_t = t
-                                .map(|tm| {
-                                    if !tm.agent_title.is_empty() {
-                                        tm.agent_title.as_str()
-                                    } else {
-                                        tm.title.as_str()
-                                    }
-                                })
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(p.title.as_str());
-                            let cwd = if p.cwd.is_empty() {
-                                sp_folder
-                            } else {
-                                p.cwd.as_str()
-                            };
-                            let cleaned_live = clean_harness_title(raw_t, cwd, sp_folder);
-                            if !cleaned_live.is_empty() {
-                                live_now = cleaned_live;
-                                break;
-                            }
-                        }
-                    }
-                    if !live_now.is_empty() {
+                    let live_now = fresh_panes_by_tab
+                        .get(task.tab_id.as_str())
+                        .map(|tpanes| {
+                            extract_live_pane_title(tpanes, &fresh_snap.terminals, sp_folder)
+                        })
+                        .unwrap_or_default();
+                    if !live_now.is_empty() && task.ag_kind != "agy" {
                         continue;
                     }
                     if fresh_rec.title != *clean || fresh_rec.jsonl_title != *clean {
@@ -1068,7 +1346,9 @@ pub fn build_resume_command(snapshot: &ThreadSnapshot, app_home: &Path) -> Vec<S
     } else {
         snapshot.cwd.clone()
     };
-    let plugin_dir = clean_display_path(&app_home.join("agent-hooks/claude-plugin"));
+    let plugin_dir_path = app_home.join("agent-hooks/claude-plugin");
+    let has_plugin_dir = plugin_dir_path.is_dir();
+    let plugin_dir = clean_display_path(&plugin_dir_path);
 
     let mut agent_argv: Option<Vec<String>> = None;
     match agent {
@@ -1080,8 +1360,12 @@ pub fn build_resume_command(snapshot: &ThreadSnapshot, app_home: &Path) -> Vec<S
             });
         }
         "claude" => {
-            let mut v = vec!["claude".into(), "--plugin-dir".into(), plugin_dir];
-            if snapshot.session_file_exists && !sid.is_empty() {
+            let mut v = vec!["claude".into()];
+            if has_plugin_dir {
+                v.push("--plugin-dir".into());
+                v.push(plugin_dir);
+            }
+            if !sid.is_empty() {
                 v.push("--resume".into());
                 v.push(sid.into());
             }
@@ -1089,7 +1373,7 @@ pub fn build_resume_command(snapshot: &ThreadSnapshot, app_home: &Path) -> Vec<S
         }
         "codex" => {
             let mut v = vec!["codex".into(), "--no-daemon".into()];
-            if snapshot.session_file_exists && !sid.is_empty() {
+            if !sid.is_empty() {
                 v.push("resume".into());
                 v.push(sid.into());
             }
@@ -1174,62 +1458,148 @@ pub async fn unload_local_thread(
             }
         }
 
-        let cwd = if !lead_pane.cwd.is_empty() {
-            lead_pane.cwd.clone()
-        } else if let Some(s) = hc_detail
+        let cwd = hc_detail
             .as_ref()
-            .and_then(|d| d.get("cwd"))
+            .and_then(|d| d.pointer("/foreground/cwd"))
             .and_then(|v| v.as_str())
-        {
-            s.to_string()
-        } else if let Some(sp) = space_obj {
-            if !sp.folder.is_empty() {
-                sp.folder.clone()
-            } else {
-                clean_display_path(&home_dir())
-            }
-        } else {
-            clean_display_path(&home_dir())
-        };
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                lead_term
+                    .map(|t| t.cwd.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                hc_detail
+                    .as_ref()
+                    .and_then(|d| d.get("cwd"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| (!lead_pane.cwd.trim().is_empty()).then_some(lead_pane.cwd.as_str()))
+            .or_else(|| {
+                space_obj
+                    .map(|sp| sp.folder.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| clean_display_path(&home_dir()));
 
         let git_cache = store.list_git_cache().unwrap_or_default();
-        let gi = git_cache.get(&format!("local::{}", cwd));
+        let norm_cwd = normalize_folder(&cwd);
+        let gi = git_cache
+            .get(&format!("local::{}", cwd))
+            .or_else(|| git_cache.get(&format!("local::{}", norm_cwd)))
+            .or_else(|| {
+                space_obj
+                    .map(|sp| normalize_folder(&sp.folder))
+                    .and_then(|sf| git_cache.get(&format!("local::{}", sf)))
+            });
         let branch = lead_pane
             .branch
             .clone()
             .or_else(|| gi.and_then(|g| g.branch.clone()));
 
-        let mut agent_kind = [
-            labels.get("keep.agent").map(|s| s.as_str()).unwrap_or(""),
-            lead_pane.program.as_str(),
+        let read_argv_arr = |ptr: Option<&Value>| -> Vec<String> {
+            ptr.and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let fg_argv = read_argv_arr(
+            hc_detail
+                .as_ref()
+                .and_then(|d| d.pointer("/foreground/argv")),
+        );
+        let top_argv = read_argv_arr(hc_detail.as_ref().and_then(|d| d.get("argv")));
+        let term_detect = lead_term
+            .map(|t| detect_terminal_agent_kind(t, Some(lead_pane)))
+            .unwrap_or_default();
+        let hc_cands = [
+            labels.get("keep.agent").map(String::as_str).unwrap_or(""),
+            labels.get("t3.agent").map(String::as_str).unwrap_or(""),
+            hc_detail
+                .as_ref()
+                .and_then(|d| d.pointer("/status/app"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            hc_detail
+                .as_ref()
+                .and_then(|d| d.pointer("/foreground/name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
             lead_pane.app.as_str(),
+            lead_pane.program.as_str(),
             hc_detail
                 .as_ref()
                 .and_then(|d| d.get("agent"))
                 .and_then(|v| v.as_str())
                 .unwrap_or(""),
-        ]
-        .iter()
-        .map(|raw| detect_agent_kind(raw))
-        .find(|k| !k.is_empty() && k != "shell")
-        .unwrap_or_else(|| "shell".to_string());
+        ];
+        let mut agent_kind = if !term_detect.is_empty() && term_detect != "shell" {
+            term_detect
+        } else {
+            let fg_arg_kind = detect_agent_from_argv(&fg_argv);
+            let top_arg_kind = detect_agent_from_argv(&top_argv);
+            hc_cands
+                .iter()
+                .map(|raw| detect_agent_kind(raw))
+                .chain(std::iter::once(fg_arg_kind))
+                .chain(std::iter::once(top_arg_kind))
+                .find(|k| !k.is_empty() && k != "shell")
+                .unwrap_or_else(|| "shell".to_string())
+        };
 
-        let mut session_id = labels.get("keep.session_id").cloned().unwrap_or_default();
-        let mut session_file = labels.get("keep.session_file").cloned().unwrap_or_default();
-        let mut session_file_exists =
-            !session_file.is_empty() && expand_tilde(&session_file).is_file();
+        let mut session_id = labels
+            .get("keep.session_id")
+            .or_else(|| labels.get("t3.session_id"))
+            .cloned()
+            .unwrap_or_default();
+        let mut session_file = labels
+            .get("keep.session_file")
+            .or_else(|| labels.get("t3.session_file"))
+            .cloned()
+            .unwrap_or_default();
+        let sf_clone = session_file.clone();
+        let mut session_file_exists = if sf_clone.is_empty() {
+            false
+        } else {
+            tokio::task::spawn_blocking(move || expand_tilde(&sf_clone).is_file())
+                .await
+                .unwrap_or(false)
+        };
 
-        if !session_file_exists && agent_kind != "shell" {
-            let disc = discover_session(&agent_kind, &cwd);
+        let existing = store.get_thread(tab_id).ok().flatten();
+        let mut discovered_title = String::new();
+        if (session_id.is_empty() || (!session_file_exists && agent_kind != "agy"))
+            && agent_kind != "shell"
+        {
+            let ag_c = agent_kind.clone();
+            let cwd_c = cwd.clone();
+            let sid_c = session_id.clone();
+            let (disc, exists) = tokio::task::spawn_blocking(move || {
+                let disc = if ag_c == "agy" {
+                    read_agy_conversation_meta(&cwd_c, &sid_c).unwrap_or_default()
+                } else {
+                    discover_session(&ag_c, &cwd_c)
+                };
+                let exists =
+                    !disc.session_file.is_empty() && expand_tilde(&disc.session_file).is_file();
+                (disc, exists)
+            })
+            .await
+            .unwrap_or_default();
             if session_id.is_empty() && !disc.session_id.is_empty() {
                 session_id = disc.session_id;
             }
-            if !disc.session_file.is_empty() && expand_tilde(&disc.session_file).is_file() {
+            if !session_file_exists && exists {
                 session_file = disc.session_file;
                 session_file_exists = true;
             }
             if agent_kind == "agy" && !disc.title.is_empty() {
-                let _ = disc.title;
+                discovered_title = disc.title;
             }
         }
 
@@ -1249,7 +1619,6 @@ pub async fn unload_local_thread(
             .collect();
 
         let settings = store.get_settings_map().unwrap_or_default();
-        let existing = store.get_thread(tab_id).ok().flatten();
         let is_scratch = is_scratch_folder(&cwd, &settings)
             || (is_home_folder(&cwd) && !gi.map(|g| g.is_git).unwrap_or(false))
             || space_obj.map(|s| s.name == "No project").unwrap_or(false)
@@ -1267,6 +1636,7 @@ pub async fn unload_local_thread(
             .as_ref()
             .map(|m| m.title.clone())
             .filter(|s| !s.is_empty())
+            .or_else(|| (!discovered_title.is_empty()).then_some(discovered_title))
             .or_else(|| space_obj.map(|s| s.name.clone()))
             .unwrap_or_else(|| "Thread".to_string());
 
@@ -1374,5 +1744,138 @@ mod tests {
             shell_only[4],
             "Set-Location -LiteralPath 'C:\\work' -ErrorAction SilentlyContinue"
         );
+    }
+
+    #[test]
+    fn pick_highest_status_detects_agy_from_app_foreground_or_t3_label() {
+        let mk_pane = |addr: &str| CorePane {
+            pane: format!("p-{addr}"),
+            tab: "tb1".into(),
+            space: "sp1".into(),
+            terminal: Some(addr.into()),
+            cwd: "/tmp/repo".into(),
+            ..Default::default()
+        };
+        let tab = CoreTab {
+            id: "tb1".into(),
+            space_id: "sp1".into(),
+            index: 1,
+            ..Default::default()
+        };
+
+        // 1. status.app = "antigravity"
+        let p1 = mk_pane("t1");
+        let mut terms1 = BTreeMap::new();
+        terms1.insert(
+            "t1".into(),
+            CoreTerminal {
+                address: "t1".into(),
+                app: "antigravity".into(),
+                status: "working".into(),
+                ..Default::default()
+            },
+        );
+        let (_, _, ag1, _) = pick_highest_status(&[&p1], &terms1, &tab);
+        assert_eq!(ag1.as_deref(), Some("agy"));
+
+        // 2. foreground.name -> program = "agy", alongside a preceding shell pane
+        let p_sh = mk_pane("t_sh");
+        let p2 = mk_pane("t2");
+        let mut terms2 = BTreeMap::new();
+        terms2.insert(
+            "t_sh".into(),
+            CoreTerminal {
+                address: "t_sh".into(),
+                program: "zsh".into(),
+                ..Default::default()
+            },
+        );
+        terms2.insert(
+            "t2".into(),
+            CoreTerminal {
+                address: "t2".into(),
+                program: "agy".into(),
+                ..Default::default()
+            },
+        );
+        let (_, _, ag2, _) = pick_highest_status(&[&p_sh, &p2], &terms2, &tab);
+        assert_eq!(ag2.as_deref(), Some("agy"));
+
+        // 3. legacy t3.agent = "agy" label
+        let p3 = mk_pane("t3");
+        let mut labels = BTreeMap::new();
+        labels.insert("t3.agent".into(), "agy".into());
+        labels.insert("t3.session_id".into(), "sid-t3".into());
+        let mut terms3 = BTreeMap::new();
+        terms3.insert(
+            "t3".into(),
+            CoreTerminal {
+                address: "t3".into(),
+                labels,
+                ..Default::default()
+            },
+        );
+        let (_, _, ag3, _) = pick_highest_status(&[&p3], &terms3, &tab);
+        assert_eq!(ag3.as_deref(), Some("agy"));
+
+        // sid change resets 15s throttle immediately
+        let mut state = ReconcileState::default();
+        let mut pending = Vec::new();
+        maybe_enqueue_title_probe(
+            "tb1",
+            &[&p3],
+            &terms3,
+            "/tmp/repo",
+            None,
+            "auto",
+            "ignored for agy",
+            Some("agy"),
+            0,
+            0,
+            100_000,
+            &mut state,
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 1);
+        pending.clear();
+        // Same sid within 15s is throttled
+        maybe_enqueue_title_probe(
+            "tb1",
+            &[&p3],
+            &terms3,
+            "/tmp/repo",
+            None,
+            "auto",
+            "ignored for agy",
+            Some("agy"),
+            0,
+            0,
+            101_000,
+            &mut state,
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 0);
+        // Updating keep.session_id triggers immediate re-probe
+        terms3
+            .get_mut("t3")
+            .unwrap()
+            .labels
+            .insert("keep.session_id".into(), "sid-new".into());
+        maybe_enqueue_title_probe(
+            "tb1",
+            &[&p3],
+            &terms3,
+            "/tmp/repo",
+            None,
+            "auto",
+            "ignored for agy",
+            Some("agy"),
+            0,
+            0,
+            101_500,
+            &mut state,
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 1);
     }
 }

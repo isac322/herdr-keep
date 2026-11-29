@@ -164,22 +164,48 @@ def set_exec_bit(path: Path) -> None:
     path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def detect_release_asset(target_platform: str) -> str | None:
+def detect_linux_libc() -> str:
+    try:
+        libc_name, _ = py_platform.libc_ver()
+    except OSError:
+        libc_name = ""
+    if libc_name.lower() == "glibc":
+        return "gnu"
+    try:
+        proc = subprocess.run(["ldd", "--version"], capture_output=True, text=True, timeout=3)
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
+        if "musl" in out:
+            return "musl"
+        if "gnu libc" in out or "glibc" in out:
+            return "gnu"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "musl"
+
+
+def detect_release_assets(target_platform: str) -> list[str]:
     machine = py_platform.machine().lower()
     if machine in ("arm64", "aarch64"):
         arch = "aarch64"
     elif machine in ("x86_64", "amd64", "x64"):
         arch = "x86_64"
     else:
-        return None
+        return []
+    if target_platform == "linux":
+        if detect_linux_libc() == "gnu":
+            return [f"herdr-keepd-linux-{arch}-gnu.tar.gz", f"herdr-keepd-linux-{arch}.tar.gz"]
+        return [f"herdr-keepd-linux-{arch}.tar.gz"]
     mapping = {
-        ("macos", "aarch64"): "herdr-keepd-macos-aarch64.tar.gz",
-        ("macos", "x86_64"): "herdr-keepd-macos-x86_64.tar.gz",
-        ("linux", "x86_64"): "herdr-keepd-linux-x86_64.tar.gz",
-        ("linux", "aarch64"): "herdr-keepd-linux-aarch64.tar.gz",
-        ("windows", "x86_64"): "herdr-keepd-windows-x86_64.tar.gz",
+        ("macos", "aarch64"): ["herdr-keepd-macos-aarch64.tar.gz"],
+        ("macos", "x86_64"): ["herdr-keepd-macos-x86_64.tar.gz"],
+        ("windows", "x86_64"): ["herdr-keepd-windows-x86_64.tar.gz"],
     }
-    return mapping.get((target_platform, arch))
+    return mapping.get((target_platform, arch), [])
+
+
+def detect_release_asset(target_platform: str) -> str | None:
+    candidates = detect_release_assets(target_platform)
+    return candidates[0] if candidates else None
 
 
 def format_hook_cmd(exe: str, args: str) -> str:
@@ -324,7 +350,7 @@ def restore_backup_keys(data: dict, section: str, backup: dict) -> None:
 
 
 def merge_keys(app_home: Path, root: Path, platform: str, ledger: dict) -> None:
-    keys_file = "keys.macos.json" if platform == "macos" else "keys.linux.json"
+    keys_file = "keys.macos.json" if platform == "macos" else "keys.windows.json" if platform == "windows" else "keys.linux.json"
     src = load_json(root / "config" / keys_file, {})
     section = "layout:keep"
     keep_bindings = src.get(section, {})
@@ -408,7 +434,7 @@ def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
         return
     client_cfg = schema_cfg.get("client") or {}
     schema_v = int(client_cfg.get("schema_version", 1))
-    rel_v = str(client_cfg.get("release_version") or "0.1.3")
+    rel_v = str(client_cfg.get("release_version") or "0.1.4")
     content = (
         "// Auto-synced from protocol/schema_version.json by scripts/install.py.\n"
         "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.\n\n"
@@ -456,7 +482,7 @@ def main() -> int:
         ledger = {}
 
     ledger["name"] = manifest.get("name", "herdr-keep")
-    ledger["version"] = manifest.get("version", "0.1.3")
+    ledger["version"] = manifest.get("version", "0.1.4")
     layout_name = manifest.get("layout", "keep")
     mods_dir = app_home / "mods"
 
@@ -568,25 +594,32 @@ def main() -> int:
     elif not args.no_native:
         # Tier 1: Download verified prebuilt binary from GitHub Releases
         if not args.no_download:
-            asset_name = detect_release_asset(platform)
-            if asset_name is None:
+            candidates = detect_release_assets(platform)
+            if not candidates:
                 print(
                     f"WARN: prebuilt download unavailable for platform={platform} arch={py_platform.machine()}; falling back to local cargo build.",
                     file=sys.stderr,
                 )
             else:
                 server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
-                server_rel = str((server_cfg or {}).get("release_version") or "0.1.3")
+                server_rel = str((server_cfg or {}).get("release_version") or "0.1.4")
                 tag = args.release_tag or f"v{server_rel}"
                 base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
-                ok, info = try_download_prebuilt_daemon(base_url, asset_name, daemon_name, daemon_dest, platform)
-                if ok:
-                    run_daemon_bin = daemon_dest
-                    hook_daemon_cmd = str(daemon_dest)
-                    daemon_installed = True
-                    daemon_source = "github-release"
-                else:
-                    print(f"WARN: prebuilt download failed ({info}); falling back to local cargo build.", file=sys.stderr)
+                failures = []
+                for asset_name in candidates:
+                    ok, info = try_download_prebuilt_daemon(base_url, asset_name, daemon_name, daemon_dest, platform)
+                    if ok:
+                        run_daemon_bin = daemon_dest
+                        hook_daemon_cmd = str(daemon_dest)
+                        daemon_installed = True
+                        daemon_source = "github-release"
+                        break
+                    failures.append(f"{asset_name}: {info}")
+                if not daemon_installed:
+                    print(
+                        f"WARN: prebuilt download failed ({'; '.join(failures)}); falling back to local cargo build.",
+                        file=sys.stderr,
+                    )
 
         # Tier 2: Fall back to local `cargo build --release` when source checkout & toolchain exist
         if not daemon_installed:
@@ -669,15 +702,21 @@ def main() -> int:
         )
 
     if args.app_home is None:
-        gemini_hooks_path = Path.home() / ".gemini" / "config" / "hooks.json"
-        if gemini_hooks_path.is_file():
-            gemini_hooks = load_json(gemini_hooks_path, None)
+        gemini_dir = Path.home() / ".gemini"
+        gemini_hooks_path = gemini_dir / "config" / "hooks.json"
+        if gemini_hooks_path.is_file() or gemini_dir.exists() or shutil.which("agy"):
+            existed = gemini_hooks_path.is_file()
+            gemini_hooks = load_json(gemini_hooks_path, {}) if existed else {}
             if isinstance(gemini_hooks, dict):
                 agy_hook_command = format_hook_cmd(hook_exe, "hook agy" if has_daemon else "agy")
                 desired_herdr_session = {
                     "SessionStart": [{"type": "command", "command": agy_hook_command, "timeout": 5}],
                     "PreInvocation": [{"type": "command", "command": agy_hook_command, "timeout": 5}],
                 }
+                if "geminiHooksExisted" not in ledger:
+                    ledger["geminiHooksExisted"] = existed
+                if "geminiHooksBackup" not in ledger:
+                    ledger["geminiHooksBackup"] = gemini_hooks.get("herdr-session", ABSENT)
                 if gemini_hooks.get("herdr-session") != desired_herdr_session:
                     gemini_hooks["herdr-session"] = desired_herdr_session
                     write_json(gemini_hooks_path, gemini_hooks)

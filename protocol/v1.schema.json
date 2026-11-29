@@ -1,109 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schema_version": 1,
+  "$id": "https://github.com/isac322/herdr-keep/blob/main/protocol/v1.schema.json",
   "title": "herdr-keepd Wire Protocol v1",
+  "description": "Schema-versioned JSON envelope protocol for herdr-keepd WebSocket, SSH stdio NDJSON, Unix domain socket, and Windows named pipe transports.",
+  "schema_version": 1,
   "transport": [
     "WebSocket (ws://127.0.0.1:<port>/ws, text frames, single reader, serialized writes)",
     "NDJSON over stdin/stdout (ssh <target> herdr-keepd connect)",
-    "NDJSON over Unix Domain Socket (~/.local/state/herdr-keepd/<session>/daemon.sock)"
+    "NDJSON over Unix Domain Socket (~/.local/state/herdr-keepd/<session>/daemon.sock)",
+    "NDJSON over Windows Named Pipe (\\\\.\\pipe\\herdr-keepd-<session>)"
   ],
-  "envelopes": {
-    "hello": {
-      "required": ["type", "id", "client"],
-      "fields": {
-        "type": "hello",
-        "id": "string",
-        "token": "string (required on WebSocket; omitted on trusted 0600 daemon.sock)",
-        "client": {
-          "kind": "herdr-app | cli | test",
-          "name": "string",
-          "version": "string",
-          "schema_version": "integer (>= 1)"
-        }
-      }
-    },
-    "welcome": {
-      "fields": {
-        "type": "welcome",
-        "id": "string",
-        "ok": true,
-        "negotiated_schema": 1,
-        "server_schema_range": { "min": 1, "max": 1 },
-        "server_version": "string",
-        "local_core_id": "string",
-        "session": "string",
-        "capabilities": ["ssh-hub", "fs-rpc", "sqlite-wal", "protocol-describe"]
-      }
-    },
-    "hello_error": {
-      "fields": {
-        "type": "hello_error",
-        "id": "string",
-        "ok": false,
-        "code": "handshake_required | unauthorized | server_too_old | client_too_old | peer_version_incompatible",
-        "message": "string",
-        "client_schema": "integer",
-        "server_schema_range": { "min": 1, "max": 1 },
-        "server_version": "string"
-      },
-      "ws_close_codes": {
-        "server_too_old": 4400,
-        "client_too_old": 4401,
-        "unauthorized": 4403,
-        "handshake_required": 4408
-      }
-    },
-    "peer_hello": {
-      "fields": {
-        "type": "peer_hello",
-        "id": "string",
-        "peer_core_id": "string",
-        "peer_version": "string",
-        "schema_range": { "min": "integer", "max": "integer" }
-      }
-    },
-    "peer_welcome": {
-      "fields": {
-        "type": "peer_welcome",
-        "id": "string",
-        "ok": "boolean",
-        "negotiated_schema": "integer (when ok=true)",
-        "local_core_id": "string",
-        "local_version": "string",
-        "schema_range": { "min": "integer", "max": "integer" },
-        "error": "{ code, message } (when ok=false)"
-      }
-    },
-    "req": {
-      "required": ["type", "id", "method"],
-      "fields": {
-        "type": "req",
-        "id": "string",
-        "method": "string",
-        "params": "object"
-      }
-    },
-    "res": {
-      "required": ["type", "id", "ok"],
-      "fields": {
-        "type": "res",
-        "id": "string",
-        "ok": "boolean",
-        "result": "object (when ok=true)",
-        "error": "{ code, message, details? } (when ok=false)"
-      }
-    },
-    "event": {
-      "required": ["type", "event", "core_id", "data"],
-      "fields": {
-        "type": "event",
-        "event": "state.patch | state.snapshot | peer.status | git_pr.updated | cleanup.status | core.disconnected",
-        "core_id": "string",
-        "seq": "integer (optional)",
-        "data": "object"
-      }
-    }
-  },
   "methods": [
     "protocol.describe",
     "state.snapshot",
@@ -134,6 +40,7 @@
     "fs.stat",
     "fs.clone",
     "fs.diff",
+    "fs.read",
     "env.probe_agents",
     "workspace.prepare_thread",
     "git.refresh",
@@ -147,10 +54,187 @@
     "server_too_old",
     "client_too_old",
     "peer_version_incompatible",
+    "peer_not_installed",
     "unknown_method",
     "invalid_params",
     "target_offline",
     "not_found",
     "internal_error"
+  ],
+  "$defs": {
+    "SchemaRange": {
+      "type": "object",
+      "required": ["min", "max"],
+      "properties": {
+        "min": { "type": "integer", "minimum": 1 },
+        "max": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "HelloEnvelope": {
+      "type": "object",
+      "required": ["type", "id", "client"],
+      "properties": {
+        "type": { "const": "hello" },
+        "id": { "type": "string" },
+        "token": {
+          "type": ["string", "null"],
+          "description": "Required on WebSocket; omitted on trusted 0600 local daemon socket / named pipe."
+        },
+        "client": {
+          "type": "object",
+          "required": ["schema_version"],
+          "properties": {
+            "kind": { "type": "string" },
+            "name": { "type": "string" },
+            "version": { "type": "string" },
+            "schema_version": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    },
+    "WelcomeEnvelope": {
+      "type": "object",
+      "required": ["type", "id", "ok", "negotiated_schema", "server_schema_range", "server_version", "local_core_id", "session"],
+      "properties": {
+        "type": { "const": "welcome" },
+        "id": { "type": "string" },
+        "ok": { "const": true },
+        "negotiated_schema": { "const": 1 },
+        "server_schema_range": { "$ref": "#/$defs/SchemaRange" },
+        "server_version": { "type": "string" },
+        "local_core_id": { "type": "string" },
+        "session": { "type": "string" },
+        "capabilities": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "HelloErrorEnvelope": {
+      "type": "object",
+      "required": ["type", "id", "ok", "code", "message"],
+      "properties": {
+        "type": { "const": "hello_error" },
+        "id": { "type": "string" },
+        "ok": { "const": false },
+        "code": {
+          "enum": ["handshake_required", "unauthorized", "server_too_old", "client_too_old", "peer_version_incompatible"]
+        },
+        "message": { "type": "string" },
+        "client_schema": { "type": "integer" },
+        "server_schema_range": { "$ref": "#/$defs/SchemaRange" },
+        "server_version": { "type": "string" }
+      },
+      "ws_close_codes": {
+        "server_too_old": 4400,
+        "client_too_old": 4401,
+        "peer_version_incompatible": 4402,
+        "unauthorized": 4403,
+        "handshake_required": 4408
+      }
+    },
+    "PeerHelloEnvelope": {
+      "type": "object",
+      "required": ["type", "id", "peer_core_id", "peer_version", "schema_range"],
+      "properties": {
+        "type": { "const": "peer_hello" },
+        "id": { "type": "string" },
+        "peer_core_id": { "type": "string" },
+        "peer_version": { "type": "string" },
+        "schema_range": { "$ref": "#/$defs/SchemaRange" }
+      }
+    },
+    "PeerWelcomeEnvelope": {
+      "type": "object",
+      "required": ["type", "id", "ok", "local_core_id", "local_version", "schema_range"],
+      "properties": {
+        "type": { "const": "peer_welcome" },
+        "id": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "negotiated_schema": { "type": ["integer", "null"] },
+        "local_core_id": { "type": "string" },
+        "local_version": { "type": "string" },
+        "schema_range": { "$ref": "#/$defs/SchemaRange" },
+        "error": {
+          "type": ["object", "null"],
+          "properties": {
+            "code": { "type": "string" },
+            "message": { "type": "string" }
+          }
+        }
+      }
+    },
+    "ReqEnvelope": {
+      "type": "object",
+      "required": ["type", "id", "method"],
+      "properties": {
+        "type": { "const": "req" },
+        "id": { "type": "string" },
+        "method": { "type": "string" },
+        "params": { "type": "object" }
+      }
+    },
+    "ResEnvelope": {
+      "type": "object",
+      "required": ["type", "id", "ok"],
+      "properties": {
+        "type": { "const": "res" },
+        "id": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "result": { "type": ["object", "null"] },
+        "error": {
+          "type": ["object", "null"],
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "type": "string" },
+            "message": { "type": "string" },
+            "details": {}
+          }
+        }
+      }
+    },
+    "MachineStateSnapshot": {
+      "type": "object",
+      "required": ["core_id", "head_seq", "projects", "threads", "settings", "git_cache", "pr_cache", "machines", "cleanup"],
+      "properties": {
+        "core_id": { "type": "string" },
+        "machine": { "type": ["string", "null"] },
+        "head_seq": { "type": "integer" },
+        "projects": { "type": "object" },
+        "threads": { "type": "object" },
+        "settings": { "type": "object" },
+        "settings_overrides": {
+          "type": "object",
+          "description": "Sparse explicit machine_settings rows persisted on this daemon without defaults merged."
+        },
+        "git_cache": { "type": "object" },
+        "pr_cache": { "type": "object" },
+        "machines": { "type": "array" },
+        "cleanup": { "type": "object" }
+      }
+    },
+    "EventEnvelope": {
+      "type": "object",
+      "required": ["type", "event", "core_id", "data"],
+      "properties": {
+        "type": { "const": "event" },
+        "event": {
+          "enum": ["state.patch", "state.snapshot", "peer.status", "git_pr.updated", "cleanup.status", "core.disconnected"]
+        },
+        "core_id": { "type": "string" },
+        "seq": { "type": ["integer", "null"] },
+        "data": { "type": "object" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/HelloEnvelope" },
+    { "$ref": "#/$defs/WelcomeEnvelope" },
+    { "$ref": "#/$defs/HelloErrorEnvelope" },
+    { "$ref": "#/$defs/PeerHelloEnvelope" },
+    { "$ref": "#/$defs/PeerWelcomeEnvelope" },
+    { "$ref": "#/$defs/ReqEnvelope" },
+    { "$ref": "#/$defs/ResEnvelope" },
+    { "$ref": "#/$defs/EventEnvelope" }
   ]
 }

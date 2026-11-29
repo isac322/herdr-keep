@@ -14,7 +14,8 @@ use thiserror::Error;
 const EVENT_LOG_RING_LIMIT: i64 = 2000;
 
 pub const DEFAULT_WORKTREE_CLEANUP_JSON: &str = r#"{
-  "mode": "off",
+  "mode": "custom",
+  "worktreeOnDelete": true,
   "worktreeOnMerge": false,
   "worktreeAfterDays": null,
   "worktreeSettledAfterDays": null,
@@ -24,7 +25,7 @@ pub const DEFAULT_WORKTREE_CLEANUP_JSON: &str = r#"{
 
 pub const DEFAULT_SNOOZE_PRESETS_JSON: &str = r#"[
   {"id":"p-1h","kind":"after","minutes":60},
-  {"id":"p-4h","kind":"after","minutes":240},
+  {"id":"p-4h","kind":"after","minutes":180},
   {"id":"p-18","kind":"at","day":"today","time":"18:00"},
   {"id":"p-tom","kind":"at","day":"tomorrow","time":"09:00"},
   {"id":"p-mon","kind":"at","day":"monday","time":"09:00"}
@@ -83,6 +84,7 @@ pub struct CachedTables {
     pub projects: BTreeMap<String, ProjectRecord>,
     pub threads: BTreeMap<String, ThreadRecord>,
     pub settings: Value,
+    pub settings_overrides: Map<String, Value>,
     pub git_cache: BTreeMap<String, GitInfoRecord>,
     pub pr_cache: BTreeMap<String, PrInfoRecord>,
 }
@@ -334,19 +336,21 @@ impl Store {
 
     pub fn ensure_local_core_id(&self, observed: Option<&str>) -> Result<String, StoreError> {
         let conn = self.conn.lock().unwrap();
-        if let Some(cid) = observed.map(str::trim).filter(|s| !s.is_empty()) {
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES ('core_id', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![cid],
-            )?;
-            return Ok(cid.to_string());
-        }
         let existing: Option<String> = conn
             .query_row("SELECT value FROM meta WHERE key = 'core_id'", [], |r| {
                 r.get(0)
             })
             .optional()?;
+        if let Some(cid) = observed.map(str::trim).filter(|s| !s.is_empty()) {
+            if existing.as_deref() != Some(cid) {
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES ('core_id', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![cid],
+                )?;
+            }
+            return Ok(cid.to_string());
+        }
         if let Some(val) = existing.filter(|s| !s.trim().is_empty()) {
             return Ok(val);
         }
@@ -403,12 +407,11 @@ impl Store {
         let seq = tx.last_insert_rowid();
         span.record("seq", seq);
         if seq > EVENT_LOG_RING_LIMIT {
-            let mut del = tx.prepare_cached(
-                "DELETE FROM event_log WHERE seq <= (
-                    SELECT seq FROM event_log ORDER BY seq DESC LIMIT 1 OFFSET ?1
-                 )",
-            )?;
-            del.execute(params![EVENT_LOG_RING_LIMIT])?;
+            let cutoff = seq - EVENT_LOG_RING_LIMIT;
+            if cutoff > 0 {
+                let mut del = tx.prepare_cached("DELETE FROM event_log WHERE seq <= ?1")?;
+                del.execute(params![cutoff])?;
+            }
         }
         Ok(seq)
     }
@@ -637,8 +640,16 @@ impl Store {
         Self::get_settings_map_conn(&conn)
     }
 
-    fn get_settings_map_conn(conn: &Connection) -> Result<Map<String, Value>, StoreError> {
-        let mut map = default_synced_settings_map();
+    #[allow(dead_code)]
+    pub fn get_explicit_settings_map(&self) -> Result<Map<String, Value>, StoreError> {
+        let (conn, _) = self.lock_timed();
+        Self::get_explicit_settings_map_conn(&conn)
+    }
+
+    pub fn get_explicit_settings_map_conn(
+        conn: &Connection,
+    ) -> Result<Map<String, Value>, StoreError> {
+        let mut map = Map::new();
         let mut stmt = conn.prepare_cached("SELECT key, value_json FROM machine_settings")?;
         let rows = stmt.query_map([], |r| {
             let k: String = r.get(0)?;
@@ -650,6 +661,14 @@ impl Store {
             if let Ok(v) = serde_json::from_str::<Value>(&vj) {
                 map.insert(k, v);
             }
+        }
+        Ok(map)
+    }
+
+    fn get_settings_map_conn(conn: &Connection) -> Result<Map<String, Value>, StoreError> {
+        let mut map = default_synced_settings_map();
+        for (k, v) in Self::get_explicit_settings_map_conn(conn)? {
+            map.insert(k, v);
         }
         Ok(map)
     }
@@ -801,7 +820,12 @@ impl Store {
         let head_seq = Self::head_seq_conn(&conn)?;
         let projects = Self::list_projects_conn(&conn)?;
         let threads = Self::list_threads_conn(&conn)?;
-        let settings = Value::Object(Self::get_settings_map_conn(&conn)?);
+        let settings_overrides = Self::get_explicit_settings_map_conn(&conn)?;
+        let mut full_settings = default_synced_settings_map();
+        for (k, v) in &settings_overrides {
+            full_settings.insert(k.clone(), v.clone());
+        }
+        let settings = Value::Object(full_settings);
         let git_cache = Self::list_git_cache_conn(&conn)?;
         let pr_cache = Self::list_pr_cache_conn(&conn)?;
         let tables = Arc::new(CachedTables {
@@ -809,6 +833,7 @@ impl Store {
             projects,
             threads,
             settings,
+            settings_overrides,
             git_cache,
             pr_cache,
         });
@@ -860,6 +885,7 @@ impl Store {
             projects: tables.projects.clone(),
             threads: tables.threads.clone(),
             settings: tables.settings.clone(),
+            settings_overrides: tables.settings_overrides.clone(),
             git_cache: tables.git_cache.clone(),
             pr_cache: tables.pr_cache.clone(),
             machines,
@@ -1148,8 +1174,14 @@ impl Store {
                 stmt.execute(params![k, vj, ts])?;
             }
         }
-        let full = Self::get_settings_map_conn(&tx)?;
-        let payload = Value::Object(full);
+        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
+        let mut full = default_synced_settings_map();
+        for (k, v) in &explicit {
+            full.insert(k.clone(), v.clone());
+        }
+        let mut payload_map = full;
+        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
+        let payload = Value::Object(payload_map);
         let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -1181,8 +1213,14 @@ impl Store {
                 stmt.execute(params![k])?;
             }
         }
-        let full = Self::get_settings_map_conn(&tx)?;
-        let payload = Value::Object(full);
+        let explicit = Self::get_explicit_settings_map_conn(&tx)?;
+        let mut full = default_synced_settings_map();
+        for (k, v) in &explicit {
+            full.insert(k.clone(), v.clone());
+        }
+        let mut payload_map = full;
+        payload_map.insert("__settingsOverrides".into(), Value::Object(explicit));
+        let payload = Value::Object(payload_map);
         let seq = Self::append_event_tx(&tx, "update_settings", "settings", &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -1548,6 +1586,7 @@ impl Store {
                         projects: tables.projects.clone(),
                         threads: tables.threads.clone(),
                         settings: tables.settings.clone(),
+                        settings_overrides: tables.settings_overrides.clone(),
                         git_cache: tables.git_cache.clone(),
                         pr_cache: tables.pr_cache.clone(),
                         machines,
@@ -2087,5 +2126,41 @@ mod tests {
                 .checked_at,
             250
         );
+    }
+
+    #[test]
+    fn explicit_settings_overrides_track_sparse_rows() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let snap0 = store.snapshot("c", vec![], json!({})).unwrap();
+        assert!(snap0.settings_overrides.is_empty());
+        assert_eq!(snap0.settings["worktreeCleanup"]["mode"], json!("custom"));
+
+        let mut patch = Map::new();
+        patch.insert("prPollSeconds".into(), json!(120));
+        patch.insert("unloadGraceSeconds".into(), json!(30));
+        let ev1 = store.update_settings_patch(&patch).unwrap();
+        assert_eq!(
+            ev1.payload.pointer("/__settingsOverrides/prPollSeconds"),
+            Some(&json!(120))
+        );
+        let snap1 = store.snapshot("c", vec![], json!({})).unwrap();
+        assert_eq!(
+            snap1.settings_overrides.get("prPollSeconds"),
+            Some(&json!(120))
+        );
+        assert!(!snap1
+            .settings_overrides
+            .contains_key("sidebarAutoSettleAfterDays"));
+
+        let ev2 = store.reset_settings_keys(&["unloadGraceSeconds"]).unwrap();
+        let ov2 = ev2
+            .payload
+            .get("__settingsOverrides")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert!(ov2.contains_key("prPollSeconds"));
+        assert!(!ov2.contains_key("unloadGraceSeconds"));
     }
 }

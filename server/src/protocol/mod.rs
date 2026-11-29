@@ -113,6 +113,7 @@ pub trait WireCodec: Send + Sync {
     #[allow(dead_code)]
     fn schema_version(&self) -> u32;
     fn decode_request(&self, method: &str, params: Value) -> Result<DomainRequest, ProtocolError>;
+    fn encode_request(&self, req: &DomainRequest) -> (String, Value);
     fn encode_response(&self, id: &str, result: Value) -> Value;
     fn encode_response_raw(&self, _id: &str, _result: &RawValue) -> Option<String> {
         None

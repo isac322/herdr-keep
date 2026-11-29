@@ -77,7 +77,6 @@ export default class KeepPullRequests extends View {
               .child(
                 div()
                   .px(12)
-                  .font_family("JetBrains Mono")
                   .text_size(UI.fsMeta)
                   .text_color(c.dim)
                   .child(t("prs.shownCount", { n: shown.length }))
@@ -197,7 +196,7 @@ export default class KeepPullRequests extends View {
                           h_flex()
                             .gap(8)
                             .items_center()
-                            .child(div().font_family("JetBrains Mono").text_size(UI.fsSub).font_semibold().text_color(col).flex_none().child(`#${pr.number}`))
+                            .child(div().text_size(UI.fsSub).font_semibold().text_color(col).flex_none().child(`#${pr.number}`))
                             .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).truncate().child(pr.title))
                         )
                         .child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(subMeta))

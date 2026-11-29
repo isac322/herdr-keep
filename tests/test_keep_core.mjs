@@ -660,7 +660,7 @@ function resetHost({
   assert.ok(host.runs.some((r) => r.cmd === "tab.unsettle" && r.args?.id === "tb1"));
 }
 
-// B4: Strategy A unload grace schedules settledAt + graceMs, then flags toUnloadDue once elapsed
+// B4: Idle unload grace schedules settledAt + graceMs, then flags toUnloadDue once elapsed
 {
   const settledAt = Date.now() - 3000;
   resetHost({
@@ -1148,7 +1148,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   core.reconcileLiveStateSync();
   assert.deepEqual(Object.keys(core.getState().projects || {}), []);
 
-  assert.equal(core.projectMonogram("nix-darwin").code, "ND");
+  assert.equal(core.projectMonogram("demo-app").code, "DA");
   assert.equal(core.projectMonogram("herdr-keep").code, "HK");
   const mt = core.middleTruncate("feat/very-long-branch-name-exceeding-limit", 20);
   assert.ok(mt.length <= 20 && mt.includes("…"));
@@ -1554,6 +1554,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     ""
   );
   assert.equal(
+    core.cleanHarnessTitle("⚙ demo-app", { cwd: "/private/workspace/demo-app", spaceFolder: "/workspace/demo-app" }),
+    ""
+  );
+  assert.equal(
+    core.cleanHarnessTitle("✓ demo-api", { cwd: "/workspace/projects/demo-api", spaceFolder: "/workspace/projects/demo-api" }),
+    ""
+  );
+  assert.equal(
     core.extractSessionTitleFromPane([{ pane: "p-mod", mod: "keep-dormant", terminal: null, title: "keep-dormant" }], new Map()),
     ""
   );
@@ -1912,4 +1920,137 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   }
 
   console.log("PASS Part I: All 11 UX v2 + multi-remote core requirements verified");
+}
+
+// ---------------------------------------------------------------------------
+// Part J: Static Parity (Icons, i18n, Zero Hardcoded Font) & Regression Guards
+// ---------------------------------------------------------------------------
+{
+  const sourceFiles = [
+    ...fs.readdirSync(path.join(REPO_ROOT, "src"))
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => path.join(REPO_ROOT, "src", f)),
+    ...fs.readdirSync(path.join(REPO_ROOT, "mods"), { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join(REPO_ROOT, "mods", d.name, "main.js"))
+      .filter((p) => fs.existsSync(p)),
+  ];
+
+  // 1. Every I("name") call has a corresponding asset in src/icons/ (.png/.svg)
+  const missingIcons = [];
+  for (const fp of sourceFiles) {
+    const src = fs.readFileSync(fp, "utf8");
+    for (const m of src.matchAll(/\bI\(\s*["']([^"']+)["']\s*\)/g)) {
+      const iconName = m[1];
+      const fileName = iconName.includes(".") ? iconName : `${iconName}.svg`;
+      if (!fs.existsSync(path.join(REPO_ROOT, "src", "icons", fileName))) {
+        missingIcons.push(`${path.relative(REPO_ROOT, fp)} -> ${iconName}`);
+      }
+    }
+    assert.equal(src.includes("JetBrains Mono"), false, `Unexpected JetBrains Mono hardcode in ${path.relative(REPO_ROOT, fp)}`);
+  }
+  assert.deepEqual(missingIcons, [], `Missing SVG icons for I(...) calls: ${missingIcons.join(", ")}`);
+
+  // 2. EN/KO keysets match & cover every static t("key") across src/ and mods/
+  const enKeys = new Set(Object.keys(i18nMod.MESSAGES.en));
+  const koKeys = new Set(Object.keys(i18nMod.MESSAGES.ko));
+  assert.deepEqual([...enKeys].filter((k) => !koKeys.has(k)), [], "EN keys missing from KO");
+  assert.deepEqual([...koKeys].filter((k) => !enKeys.has(k)), [], "KO keys missing from EN");
+  const missingI18n = [];
+  for (const fp of sourceFiles) {
+    const src = fs.readFileSync(fp, "utf8");
+    for (const m of src.matchAll(/\bt\(\s*["']([^"']+)["']/g)) {
+      const k = m[1];
+      if (!enKeys.has(k) || !koKeys.has(k)) {
+        missingI18n.push(`${path.relative(REPO_ROOT, fp)} -> ${k}`);
+      }
+    }
+  }
+  assert.deepEqual(missingI18n, [], `Missing i18n keys: ${missingI18n.join(", ")}`);
+
+  // 3. resetMachineSettings resets machine-scoped keys while keeping global keys
+  const prevSettings = core.getSettings();
+  core.updateSettings({
+    unloadGraceSeconds: 99,
+    worktreeBaseDir: "/tmp/custom-wt",
+    language: "ko",
+    prPollSeconds: 120,
+  });
+  core.resetMachineSettings(null, null);
+  const afterReset = core.getSettings();
+  assert.equal(afterReset.unloadGraceSeconds, core.DEFAULT_SETTINGS.unloadGraceSeconds, "resetMachineSettings resets unloadGraceSeconds");
+  assert.equal(afterReset.worktreeBaseDir, core.DEFAULT_SETTINGS.worktreeBaseDir, "resetMachineSettings resets worktreeBaseDir");
+  assert.equal(afterReset.language, "ko", "resetMachineSettings keeps global language");
+  assert.equal(afterReset.prPollSeconds, 120, "resetMachineSettings keeps global prPollSeconds");
+  core.updateSettings({ language: prevSettings.language, prPollSeconds: prevSettings.prPollSeconds });
+
+  // 4. detectAgentKind supports omp & omo
+  assert.equal(core.detectAgentKind("omp"), "omp");
+  assert.equal(core.detectAgentKind("oh-my-pi"), "omp");
+  assert.equal(core.detectAgentKind("omo"), "omo");
+  assert.equal(core.detectAgentKind("oh-my-openagent"), "omo");
+
+  // 5. unsettleThread({ skipAutoResume: true }) clears settled without triggering resume
+  const spUnsettle = "sp-unsettle-skip";
+  const tbUnsettle = "tb-unsettle-skip";
+  host.spaces = [
+    ...host.spaces,
+    { id: spUnsettle, name: "unsettle-repo", folder: "/tmp/unsettle-repo", machine: null, tabs: [{ id: tbUnsettle, name: "U", named: true, active: true, settled: true }] },
+  ];
+  core.mutateState((d) => {
+    d.threads[tbUnsettle] = {
+      id: tbUnsettle,
+      spaceId: spUnsettle,
+      title: "U",
+      settled: true,
+      settledAt: Date.now() - 1000,
+      lastSnapshot: { tabId: tbUnsettle, title: "U", cwd: "/tmp/unsettle-repo", agent: "claude", sessionId: "s-u" },
+    };
+  });
+  host.runs.length = 0;
+  core.unsettleThread(tbUnsettle, { skipAutoResume: true });
+  assert.equal(core.getState().threads[tbUnsettle]?.settled, false);
+  assert.equal(
+    host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new").length,
+    0,
+    "unsettleThread({ skipAutoResume: true }) emits zero resume commands"
+  );
+  host.spaces = host.spaces.filter((s) => s.id !== spUnsettle);
+
+  // 6. syncHostChrome toggles banner visibility cleanly
+  const prevBannerHiddenJ = host.layout.children[0].hidden;
+  const prevDaemonStatusJ = host.shared.get("keep.daemonStatus");
+  const prevDaemonPeersJ = host.shared.get("keep.daemonPeers");
+  const prevFocusedJ = host.focused;
+  try {
+    host.focused = { space: null, tab: null, pane: null };
+    host.shared.set("keep.daemonPeers", []);
+    host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
+    host.layout.children[0].hidden = true;
+    host.runs.length = 0;
+    core.syncHostChrome();
+    assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "banner"), "syncHostChrome shows banner on daemon_offline");
+
+    host.layout.children[0].hidden = false;
+    host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
+    host.runs.length = 0;
+    core.syncHostChrome();
+    assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "banner"), "syncHostChrome hides banner when recovered");
+  } finally {
+    host.layout.children[0].hidden = prevBannerHiddenJ;
+    host.focused = prevFocusedJ;
+    if (prevDaemonStatusJ === undefined) host.shared.delete("keep.daemonStatus");
+    else host.shared.set("keep.daemonStatus", prevDaemonStatusJ);
+    if (prevDaemonPeersJ === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", prevDaemonPeersJ);
+  }
+
+  // 7. Windows path normalization & drive-root helpers
+  assert.equal(core.normalizeFolderPath("C:\\Users\\dev\\repo\\"), "C:/Users/dev/repo");
+  assert.equal(core.isWindowsDriveRoot("C:\\"), true);
+  assert.equal(core.isWindowsDriveRoot("C:/repo"), false);
+  assert.equal(core.parentDir("C:\\repo"), "C:/");
+  assert.equal(core.parentDir("C:/"), "C:/");
+
+  console.log("PASS Part J: Static icon/i18n/font parity, machine reset, omp/omo, unsettle skipAutoResume, syncHostChrome & Windows path checks");
 }

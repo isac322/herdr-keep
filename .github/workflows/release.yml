@@ -38,16 +38,35 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run linters, Rust unit tests & Node core/UI suites
+      - name: Run linters, parity checks, Rust unit tests & Node core/UI suites
         run: |
           cargo fmt --manifest-path server/Cargo.toml -- --check
           cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
           for f in src/*.js mods/*/main.js tests/*.mjs; do node --check "$f"; done
           python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py
           for f in bin/*.sh; do sh -n "$f"; done
-          cargo test --manifest-path server/Cargo.toml
-          node tests/test_keep_core.mjs
-          node tests/test_ui_interactions.mjs
+          python3 - <<'PY'
+          import json, pathlib, re
+          schema = json.loads(pathlib.Path("protocol/schema_version.json").read_text())
+          manifest = json.loads(pathlib.Path("manifest.json").read_text())
+          cargo = pathlib.Path("server/Cargo.toml").read_text()
+          js_ver = pathlib.Path("src/keep_schema_version.js").read_text()
+          v1_schema = json.loads(pathlib.Path("protocol/v1.schema.json").read_text())
+          assert manifest["version"] == schema["client"]["release_version"], "manifest version mismatch"
+          assert manifest["clientSchemaVersion"] == schema["client"]["schema_version"], "manifest clientSchemaVersion mismatch"
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
+          assert m and m.group(1) == schema["server"]["release_version"], "Cargo.toml version mismatch"
+          assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]};' in js_ver
+          assert f'CLIENT_RELEASE_VERSION = "{schema["client"]["release_version"]}";' in js_ver
+          assert v1_schema.get("$schema"), "protocol/v1.schema.json missing $schema"
+          print("Version & schema parity OK:", schema)
+          PY
+          cargo test --manifest-path server/Cargo.toml --locked
+          cargo build --manifest-path server/Cargo.toml --locked
+          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_keep_core.mjs
+          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_ui_interactions.mjs
+          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_e2e_daemon.mjs
+          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_install_fallback.mjs
 
   build-daemon:
     name: Build herdr-keepd (${{ matrix.target }})
@@ -80,6 +99,18 @@ jobs:
             musl: true
             windows: false
             native_smoke: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            asset: herdr-keepd-linux-x86_64-gnu.tar.gz
+            musl: false
+            windows: false
+            native_smoke: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            asset: herdr-keepd-linux-aarch64-gnu.tar.gz
+            musl: false
+            windows: false
+            native_smoke: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             asset: herdr-keepd-windows-x86_64.tar.gz
@@ -102,7 +133,7 @@ jobs:
           shared-key: "release-${{ matrix.target }}"
 
       - name: Install musl C toolchain (Linux static targets)
-        if: matrix.musl && steps.rust_cache.outputs.cache-hit != 'true'
+        if: matrix.musl
         run: |
           if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
             sudo apt-get update -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0"

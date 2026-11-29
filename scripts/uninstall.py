@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 ABSENT = "__ABSENT__"
@@ -29,11 +30,22 @@ def load_json(path: Path, fallback):
         return json.load(f)
 
 
-def write_json(path: Path, data) -> None:
+def write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
+    tmp = path.parent / f".tmp-{os.getpid()}-{path.name}"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def write_json(path: Path, data) -> None:
+    write_text_atomic(path, json.dumps(data, indent=2) + "\n")
 
 
 def restore_sections(file_path: Path, backups: list, existed_flag) -> None:
@@ -97,15 +109,38 @@ def main() -> int:
     if hooks_dir.is_dir() and not any(hooks_dir.iterdir()):
         hooks_dir.rmdir()
 
-    daemon_bin = app_home / "bin" / "herdr-keepd"
-    if not daemon_bin.is_file():
-        daemon_bin = app_home / "bin" / "herdr-keepd.exe"
-    if daemon_bin.is_file():
-        import subprocess
-        subprocess.run([str(daemon_bin), "stop"], capture_output=True)
+    stopped_bins: set[Path] = set()
+    for candidate in (
+        ledger.get("daemonBin"),
+        app_home / "bin" / "herdr-keepd",
+        app_home / "bin" / "herdr-keepd.exe",
+    ):
+        if not candidate:
+            continue
+        bin_path = Path(str(candidate))
+        if bin_path.is_file():
+            resolved = bin_path.resolve()
+            if resolved not in stopped_bins:
+                stopped_bins.add(resolved)
+                subprocess.run([str(bin_path), "stop"], capture_output=True)
 
     for script_name in ("herdr-keepd", "herdr-keepd.exe", "herdr-hook-json.sh", "herdr-hook-json.py", "herdr-record-session.sh"):
         (app_home / "bin" / script_name).unlink(missing_ok=True)
+
+    if args.app_home is None and "geminiHooksBackup" in ledger:
+        gemini_hooks_path = Path.home() / ".gemini" / "config" / "hooks.json"
+        if gemini_hooks_path.is_file():
+            gemini_hooks = load_json(gemini_hooks_path, None)
+            if isinstance(gemini_hooks, dict):
+                backup_val = ledger.get("geminiHooksBackup", ABSENT)
+                if backup_val == ABSENT:
+                    gemini_hooks.pop("herdr-session", None)
+                else:
+                    gemini_hooks["herdr-session"] = backup_val
+                if ledger.get("geminiHooksExisted") is False and not gemini_hooks:
+                    gemini_hooks_path.unlink(missing_ok=True)
+                else:
+                    write_json(gemini_hooks_path, gemini_hooks)
 
     restore_sections(
         app_home / "keys.json",
