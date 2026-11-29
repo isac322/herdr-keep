@@ -111,6 +111,28 @@ function expectedHookCmd(exe, args) {
   return `${q} ${args}`;
 }
 
+function setTreeWritable(rootDir, writable) {
+  if (!fs.existsSync(rootDir)) return;
+  const walk = (entryPath) => {
+    const lst = fs.lstatSync(entryPath);
+    if (lst.isSymbolicLink()) return;
+    if (lst.isDirectory()) {
+      if (writable) {
+        fs.chmodSync(entryPath, lst.mode | 0o200);
+      }
+      for (const name of fs.readdirSync(entryPath)) {
+        walk(path.join(entryPath, name));
+      }
+      if (!writable && !IS_WIN) {
+        fs.chmodSync(entryPath, lst.mode & ~0o222);
+      }
+    } else {
+      fs.chmodSync(entryPath, writable ? (lst.mode | 0o200) : (lst.mode & ~0o222));
+    }
+  };
+  walk(rootDir);
+}
+
 const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-install-fb-")));
 let server;
 
@@ -259,8 +281,66 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
     console.log("PASS Install-4: Corrupt prebuilt binary fails smoke check -> Tier 3 POSIX script fallback");
   }
 
-  console.log("\nALL 4 INSTALL FALLBACK TESTS PASSED!");
+  // 5. Read-only source tree (e.g. /nix/store) reinstall is idempotent
+  {
+    const roRepo = path.join(tmpRoot, "ro-repo");
+    fs.mkdirSync(roRepo, { recursive: true });
+    for (const item of ["manifest.json", "protocol", "layouts", "themes", "mods", "src", "config", "agent-hooks", "bin", "scripts"]) {
+      fs.cpSync(path.join(REPO_ROOT, item), path.join(roRepo, item), { recursive: true });
+    }
+    setTreeWritable(roRepo, false);
+
+    const roInstallScript = path.join(roRepo, "scripts", "install.py");
+    const roUninstallScript = path.join(roRepo, "scripts", "uninstall.py");
+    const appHome = path.join(tmpRoot, "app-ro-full");
+
+    for (const pass of [1, 2]) {
+      await execFileAsync(
+        PYTHON,
+        [roInstallScript, "--app-home", appHome, "--prebuilt-bin", DAEMON_BIN, "--no-check", "--no-keys", "--no-programs"],
+        { cwd: roRepo, env: { ...process.env, PATH: noCargoPath } }
+      );
+      for (const rel of [
+        path.join("bin", "herdr-hook-json.sh"),
+        path.join("bin", "herdr-record-session.sh"),
+        path.join("agent-hooks", "claude-plugin", ".claude-plugin", "plugin.json"),
+        path.join("layouts", "keep.json"),
+        path.join("themes", "keep.json"),
+      ]) {
+        const destPath = path.join(appHome, rel);
+        assert.equal(fs.existsSync(destPath), true, `Pass ${pass}: expected ${rel} to exist`);
+        const st = fs.statSync(destPath);
+        assert.notEqual(st.mode & 0o200, 0, `Pass ${pass}: expected ${rel} to remain owner-writable`);
+        if (!IS_WIN && rel.startsWith(`bin${path.sep}`)) {
+          assert.notEqual(st.mode & 0o111, 0, `Pass ${pass}: expected ${rel} to keep executable bit`);
+        }
+      }
+    }
+
+    const daemonOnlyHome = path.join(tmpRoot, "app-ro-daemon-only");
+    for (const pass of [1, 2]) {
+      await execFileAsync(
+        PYTHON,
+        [roInstallScript, "--app-home", daemonOnlyHome, "--daemon-only", "--prebuilt-bin", DAEMON_BIN, "--no-check"],
+        { cwd: roRepo, env: { ...process.env, PATH: noCargoPath } }
+      );
+      assert.equal(
+        fs.existsSync(path.join(daemonOnlyHome, "bin", "herdr-hook-json.sh")),
+        true,
+        `Daemon-only pass ${pass}: expected herdr-hook-json.sh to exist`
+      );
+    }
+
+    await execFileAsync(PYTHON, [roUninstallScript, "--app-home", appHome], {
+      cwd: roRepo,
+      env: { ...process.env, PATH: noCargoPath },
+    });
+    console.log("PASS Install-5: Read-only source tree reinstall and uninstall succeed idempotently");
+  }
+
+  console.log("\nALL 5 INSTALL FALLBACK TESTS PASSED!");
 } finally {
   if (server) server.close();
+  setTreeWritable(tmpRoot, true);
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

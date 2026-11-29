@@ -48,11 +48,26 @@ def load_json(path: Path, fallback):
         return json.load(f)
 
 
+def ensure_owner_writable(path: Path) -> None:
+    mode = path.stat().st_mode
+    if not (mode & stat.S_IWUSR):
+        path.chmod(mode | stat.S_IWUSR)
+
+
 def write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".tmp-{os.getpid()}-{path.name}"
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        if path.exists() and not path.is_symlink():
+            ensure_owner_writable(path)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def write_json(path: Path, data) -> None:
@@ -62,8 +77,18 @@ def write_json(path: Path, data) -> None:
 def copy_file_atomic(src: Path, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / f".tmp-{os.getpid()}-{dest.name}"
-    shutil.copy2(src, tmp)
-    os.replace(tmp, dest)
+    try:
+        shutil.copy2(src, tmp)
+        ensure_owner_writable(tmp)
+        if dest.exists() and not dest.is_symlink():
+            ensure_owner_writable(dest)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def collect_mod_counts(node, counts=None) -> dict:
@@ -495,7 +520,7 @@ def main() -> int:
     for script_name in ("herdr-hook-json.sh", "herdr-record-session.sh"):
         dst = bin_dest / script_name
         if (root / "bin" / script_name).is_file():
-            shutil.copy2(root / "bin" / script_name, dst)
+            copy_file_atomic(root / "bin" / script_name, dst)
             set_exec_bit(dst)
 
     daemon_name = "herdr-keepd.exe" if platform == "windows" else "herdr-keepd"
@@ -621,7 +646,7 @@ def main() -> int:
     plugin_dest = app_home / "agent-hooks" / "claude-plugin"
     (plugin_dest / ".claude-plugin").mkdir(parents=True, exist_ok=True)
     (plugin_dest / "hooks").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(
+    copy_file_atomic(
         plugin_src / ".claude-plugin" / "plugin.json",
         plugin_dest / ".claude-plugin" / "plugin.json",
     )
@@ -638,9 +663,9 @@ def main() -> int:
             return v
         write_json(plugin_dest / "hooks" / "hooks.json", _subst(hooks_obj))
     except ValueError:
-        (plugin_dest / "hooks" / "hooks.json").write_text(
+        write_text_atomic(
+            plugin_dest / "hooks" / "hooks.json",
             hooks_tmpl_text.replace("{{HOOK_COMMAND}}", hook_command).replace("{{APP_HOME}}", str(app_home)),
-            encoding="utf-8",
         )
 
     if args.app_home is None:
