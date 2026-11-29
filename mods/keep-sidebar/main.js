@@ -24,6 +24,8 @@ import {
   removeProject,
   startDaemonSync,
   stopDaemonSync,
+  checkPendingDaemonReconnect,
+  syncHostChrome,
   getDaemonStatus,
   getDaemonPeers,
   reconcileDormantPanes,
@@ -69,7 +71,7 @@ import {
   getActiveLocale,
 } from "./keep_core.js";
 
-const DEFAULT_COLLAPSED_SHELVES = new Set(["working", "snoozed", "settled"]);
+const DEFAULT_COLLAPSED_SHELVES = new Set(["snoozed", "settled"]);
 
 function isSectionCollapsed(st, key) {
   const map = st?.ui?.collapsedSections || {};
@@ -288,7 +290,7 @@ export default class KeepSidebar extends View {
       .on_click(() => this.toggleSection(key))
       .child(div().flex_none().text_size(UI.fsSub).font_medium().text_color(c.muted).child(String(label)))
       .when(Boolean(telemetryText), (el) =>
-        el.child(div().flex_none().font_family("JetBrains Mono").text_size(UI.fsMeta).text_color(c.dim).child(telemetryText))
+        el.child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(telemetryText))
       )
       .child(div().flex_1())
       .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(`${count}`))
@@ -401,7 +403,6 @@ export default class KeepSidebar extends View {
           .bg(c.raised)
           .flex()
           .items_center()
-          .font_family("JetBrains Mono")
           .text_size(10.5)
           .text_color(c.muted)
           .child(item.machine)
@@ -633,7 +634,7 @@ export default class KeepSidebar extends View {
                     .when(Boolean(item.branch), (el) =>
                       el
                         .when(item.isWorktree, (wEl) => wEl.child(svg(I("folder-git")).w(12).h(12).flex_none().text_color(c.dim)))
-                        .child(div().min_w(0).font_family("JetBrains Mono").text_size(UI.fsMeta).text_color(c.dim).truncate().child(middleTruncate(item.branch, 24)))
+                        .child(div().min_w(0).text_size(UI.fsMeta).text_color(c.dim).truncate().child(middleTruncate(item.branch, 24)))
                     )
                     .when(!item.branch && item.isScratch && Boolean(item.machineLabel), (el) =>
                       el
@@ -650,7 +651,6 @@ export default class KeepSidebar extends View {
                       el.child(
                         h_flex()
                           .gap(4)
-                          .font_family("JetBrains Mono")
                           .text_size(11)
                           .child(div().text_color(c.diffAdd).child(`+${pr.additions || 0}`))
                           .child(div().text_color(c.diffDel).child(`−${pr.deletions || 0}`))
@@ -659,7 +659,6 @@ export default class KeepSidebar extends View {
                     .when(Boolean(pr), (el) =>
                       el.child(
                         div()
-                          .font_family("JetBrains Mono")
                           .text_size(11)
                           .font_medium()
                           .text_color(pr.state === "MERGED" ? c.violet : pr.state === "CLOSED" ? c.error : c.done)
@@ -804,7 +803,7 @@ export default class KeepSidebar extends View {
                   .child(div().text_size(UI.fsControl).text_color(mode === "settled" ? c.muted : c.fg).truncate().child(item.title))
               )
               .child(h_flex().min_w(68).flex_none().justify_end().items_center().child(rightSlot)),
-            ...(sub.length > 0 ? [div().pl(24).font_family("JetBrains Mono").text_size(UI.fsMeta).text_color(c.dim).truncate().child(sub.join(" · "))] : []),
+            ...(sub.length > 0 ? [div().pl(24).text_size(UI.fsMeta).text_color(c.dim).truncate().child(sub.join(" · "))] : []),
           ],
         })
       );
@@ -832,14 +831,19 @@ export default class KeepSidebar extends View {
       arr.push(p);
     }
 
+    if (!checking()) checkPendingDaemonReconnect();
+    const dStatus = getDaemonStatus();
+    const dPeers = getDaemonPeers();
+    const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
     const machinesSig = allMachines.map((m) => `${m.name || "local"}:${m.layout}`).join("|");
     const liveSig = [
       curFocused?.tab || "",
+      daemonSig,
       allSpaces.map((sp) => `${sp.id}:${sp.name}:${sp.folder || ""}:${sp.machine || ""}:${(sp.tabs || []).map((t) => `${t.id}:${t.named ? 1 : 0}:${t.name || ""}:${t.status || ""}:${t.settled ? 1 : 0}:${t.active ? 1 : 0}:${t.working_since || 0}`).join(",")}`).join(";"),
       allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}`).join(";"),
       allTerms.map((t) => `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.turn || 0}:${t.state}`).join(";"),
       allAgents.map((a) => `${a.address}:${a.status}:${a.title || ""}`).join(";"),
-      Object.entries(st.threads || {}).map(([id, m]) => `${id}:${m.lastStatus || ""}:${m.titleSource || ""}:${m.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}`).join(";"),
+      Object.entries(st.threads || {}).map(([id, m]) => `${id}:${m.lastStatus || ""}:${m.titleSource || ""}:${m.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}`).join(";"),
       Object.entries(st.projects || {}).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}`).join(","),
       st.ui?.toast?.id || "",
     ].join("||");
@@ -847,6 +851,7 @@ export default class KeepSidebar extends View {
     if ((liveSig !== this.lastLiveSig || machinesSig !== this.lastMachinesSig) && !checking()) {
       this.lastLiveSig = liveSig;
       this.lastMachinesSig = machinesSig;
+      syncHostChrome(st, curFocused, allSpaces);
       const curTabForSeen = curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((tb) => tb.active)?.id || null;
       cx.spawn(async (c2) => {
         if (this._closed) return;
@@ -904,8 +909,8 @@ export default class KeepSidebar extends View {
       s.workingHysteresisMs || 0,
       settledLimit,
       expandedSettled ? 1 : 0,
-      Object.keys(st.gitCache || {}).length,
-      Object.keys(st.prCache || {}).length,
+      Object.entries(st.gitCache || {}).map(([k, g]) => `${k}:${g?.branch || ""}:${g?.isWorktree ? 1 : 0}:${g?.dirty ? 1 : 0}:${g?.aheadCount || 0}`).join(";"),
+      Object.entries(st.prCache || {}).map(([k, p]) => `${k}:${p?.none ? "n" : p?.number || ""}:${p?.state || ""}:${p?.additions || 0}:${p?.deletions || 0}`).join(";"),
       Math.floor(now / 15000),
     ].join("#");
 
@@ -969,9 +974,20 @@ export default class KeepSidebar extends View {
         : [];
       for (const a of attnRows) attnSet.add(a.tabId);
 
+      const activeUrgency = (item) => {
+        if (item.liveStatus === "pending_approval") return 6;
+        if (item.liveStatus === "awaiting_input") return 5;
+        if (item.wokeFromSnooze) return 4;
+        if (item.liveStatus === "failed") return 3;
+        if (item.liveStatus === "plan_ready") return 2;
+        if (item.unread || item.liveStatus === "completed") return 1;
+        return 0;
+      };
       const workingRows = visible.filter((i) => i.shelf === "working" && !attnSet.has(i.tabId)).sort((a, b) => b[sortBy] - a[sortBy]);
       const pinnedRows = visible.filter((i) => i.shelf === "pinned" && !attnSet.has(i.tabId)).sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0));
-      const activeRows = visible.filter((i) => i.shelf === "active" && !attnSet.has(i.tabId)).sort((a, b) => b[sortBy] - a[sortBy]);
+      const activeRows = visible
+        .filter((i) => i.shelf === "active" && !attnSet.has(i.tabId))
+        .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]);
       const snoozedRows = visible.filter((i) => i.shelf === "snoozed" && !attnSet.has(i.tabId)).sort((a, b) => (a.snoozedUntil || 0) - (b.snoozedUntil || 0));
       const settledRows = visible.filter((i) => i.shelf === "settled" && !attnSet.has(i.tabId)).sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0));
 
@@ -1186,7 +1202,6 @@ export default class KeepSidebar extends View {
                         .bg(c.raised)
                         .flex()
                         .items_center()
-                        .font_family("JetBrains Mono")
                         .text_size(11)
                         .text_color(c.muted)
                         .flex_none()

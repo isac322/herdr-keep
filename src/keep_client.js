@@ -525,6 +525,10 @@ export class KeepClient {
     return this.request("fs.diff", { ...toTargetParams(target), cwd });
   }
 
+  fsRead(path, maxBytes = 524288, target = null) {
+    return this.request("fs.read", { ...toTargetParams(target), path, max_bytes: maxBytes });
+  }
+
   probeAgents(target = null) {
     return this.request("env.probe_agents", toTargetParams(target));
   }

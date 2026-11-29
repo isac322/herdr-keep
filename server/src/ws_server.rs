@@ -209,6 +209,17 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
     Ok(actual_port)
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn negotiate_first_frame(
     hub: &Hub,
     raw: &str,
@@ -224,7 +235,9 @@ async fn negotiate_first_frame(
             span.record("client.schema", client.schema_version as i64);
             span.record("client.kind", client.kind.as_str());
             if let Some(exp) = expected_token {
-                let valid = token.as_deref() == Some(exp);
+                let valid = token
+                    .as_deref()
+                    .is_some_and(|t| ct_eq(t.as_bytes(), exp.as_bytes()));
                 if !valid {
                     let err = json!({
                         "type": "hello_error",
@@ -419,10 +432,35 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
     let (mut ws_tx, mut ws_rx) = ws.split();
 
     // Frame 1 MUST be version-first hello
-    let first_raw = match ws_rx.next().await {
-        Some(Ok(Message::Text(txt))) => txt,
-        _ => return,
-    };
+    let first_raw =
+        match tokio::time::timeout(std::time::Duration::from_secs(10), ws_rx.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => txt,
+            _ => {
+                let range = server_schema_range();
+                let err = json!({
+                    "type": "hello_error",
+                    "id": "0",
+                    "ok": false,
+                    "code": "handshake_required",
+                    "message": "First WebSocket frame must be a text hello handshake within 10s",
+                    "server_schema_range": { "min": range.min, "max": range.max },
+                    "server_version": SERVER_RELEASE_VERSION,
+                });
+                let _ = ws_tx
+                    .send(Message::Text(
+                        serde_json::to_string(&err).unwrap_or_default(),
+                    ))
+                    .await;
+                let _ = ws_tx
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Library(4408),
+                        reason: Cow::Borrowed("handshake_required"),
+                    })))
+                    .await;
+                let _ = ws_tx.close().await;
+                return;
+            }
+        };
 
     let hs_span = tracing::info_span!(
         "ws.handshake",
@@ -623,8 +661,13 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
     let (read_half, mut write_half) = split_server(stream);
     let mut reader = BufReader::new(read_half);
     let mut first_line = String::new();
-    match reader.read_line(&mut first_line).await {
-        Ok(n) if n > 0 => {}
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        reader.read_line(&mut first_line),
+    )
+    .await
+    {
+        Ok(Ok(n)) if n > 0 => {}
         _ => return,
     }
 
@@ -639,9 +682,10 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         }
     }
 
+    let local_transport = if cfg!(windows) { "named_pipe" } else { "unix" };
     let hs_span = tracing::info_span!(
-        "unix.handshake",
-        transport = "unix",
+        "local.handshake",
+        transport = local_transport,
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
@@ -876,5 +920,13 @@ mod tests {
             "ws.broadcast_lagged",
         );
         assert_eq!(batch2.len(), 1);
+    }
+
+    #[test]
+    fn ct_eq_checks_length_and_bytes() {
+        assert!(ct_eq(b"secret-123", b"secret-123"));
+        assert!(!ct_eq(b"secret-123", b"secret-124"));
+        assert!(!ct_eq(b"secret-123", b"secret-12"));
+        assert!(ct_eq(b"", b""));
     }
 }

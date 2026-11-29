@@ -12,11 +12,20 @@ import vm from "node:vm";
 const execFileAsync = promisify(execFile);
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
-const BIN_NAME = process.platform === "win32" ? "herdr-keepd.exe" : "herdr-keepd";
+const IS_WIN = process.platform === "win32";
+const BIN_NAME = IS_WIN ? "herdr-keepd.exe" : "herdr-keepd";
 const DAEMON_BIN = path.resolve(
   REPO_ROOT,
   process.env.HERDR_KEEPD_BIN || path.join("server", "target", "release", BIN_NAME)
 );
+
+let pipeSeq = 0;
+function makeCoreSock(dir, name = "core") {
+  if (IS_WIN) {
+    return `\\\\.\\pipe\\hke2e-${process.pid}-${++pipeSeq}-${name}`;
+  }
+  return path.join(dir, `${name}.sock`);
+}
 
 assert.ok(fs.existsSync(DAEMON_BIN), `Missing herdr-keepd binary: ${DAEMON_BIN}`);
 
@@ -42,10 +51,15 @@ function startMockCore(sockPath, state = {}) {
   const terminals = state.terminals || [];
   const machines = state.machines || [];
   const sockets = new Set();
+  const subscribed = new Set();
+  let nextSeq = 1;
 
   const server = net.createServer((sock) => {
     sockets.add(sock);
-    sock.on("close", () => sockets.delete(sock));
+    sock.on("close", () => {
+      sockets.delete(sock);
+      subscribed.delete(sock);
+    });
     let buf = "";
     sock.on("data", (chunk) => {
       buf += chunk.toString("utf8");
@@ -68,15 +82,34 @@ function startMockCore(sockPath, state = {}) {
         } else if (msg.method === "machine.list") {
           result = { machines };
         } else if (msg.method === "terminal.list") {
-          result = { terminals };
+          result = {
+            terminals: terminals.map((t) => ({
+              status: "idle",
+              turn: 0,
+              foreground: null,
+              exit_code: null,
+              ...t,
+            })),
+          };
         } else if (msg.method === "doc.get") {
           result = { version: 1, value: { spaces, panes, layout: {} } };
         } else if (msg.method === "events.subscribe") {
-          result = { channel: null, seq: 0, terminals };
+          subscribed.add(sock);
+          result = {
+            channel: null,
+            seq: nextSeq,
+            terminals: terminals.map((t) => ({
+              status: "idle",
+              turn: 0,
+              foreground: null,
+              exit_code: null,
+              ...t,
+            })),
+          };
         } else if (msg.method === "terminal.read") {
           result = { text: "line a\nline b\n" };
         } else if (msg.method === "terminal.get") {
-          result = { cwd: state.cwd || "/tmp", labels: {} };
+          result = { cwd: state.cwd || "/tmp", labels: {}, status: "idle", turn: 0, foreground: null, exit_code: null };
         }
         if (id !== null && id !== undefined) {
           sock.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
@@ -89,6 +122,15 @@ function startMockCore(sockPath, state = {}) {
     server.once("error", reject);
     server.listen(sockPath, () => {
       resolve({
+        emit: (method, params = {}) => {
+          const seq = ++nextSeq;
+          const payload = `${JSON.stringify({ jsonrpc: "2.0", method, params: { seq, ...params } })}\n`;
+          for (const s of subscribed) {
+            try {
+              s.write(payload);
+            } catch {}
+          }
+        },
         close: () =>
           new Promise((res) => {
             for (const s of sockets) s.destroy();
@@ -266,7 +308,7 @@ const rootTmp = fs.realpathSync(fs.mkdtempSync(path.join(shortTmpBase, "hke2e-")
 const fakeHome = path.join(rootTmp, "home");
 const stateBase = path.join(rootTmp, "state");
 const appHome = path.join(rootTmp, "app-home");
-const coreSock = path.join(rootTmp, "core.sock");
+const coreSock = makeCoreSock(rootTmp, "core");
 const workRepo = path.join(rootTmp, "sample-repo");
 
 fs.mkdirSync(fakeHome, { recursive: true });
@@ -282,6 +324,10 @@ fs.writeFileSync(path.join(workRepo, "hello.txt"), "one\n");
 execFileSync("git", ["add", "hello.txt"], { cwd: workRepo });
 execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "--no-gpg-sign", "-m", "init"], { cwd: workRepo });
 fs.writeFileSync(path.join(workRepo, "hello.txt"), "one\ntwo\n");
+
+const wtCleanDir = path.join(rootTmp, "wt-clean-delete");
+execFileSync("git", ["worktree", "add", "-q", wtCleanDir, "-b", "e2e-wt-del"], { cwd: workRepo });
+assert.equal(fs.existsSync(wtCleanDir), true);
 
 const env = {
   ...process.env,
@@ -301,7 +347,21 @@ try {
   assert.deepEqual(verJson.schema_range, { min: 1, max: 1 }, "version --json reports server schema range [1..=1]");
   console.log(`PASS E2E-0: version --json (${verJson.version}, schema [${verJson.schema_range.min}..=${verJson.schema_range.max}])`);
 
-  mockCore = await startMockCore(coreSock, { coreId: "core-e2e-local", cwd: workRepo });
+  mockCore = await startMockCore(coreSock, {
+    coreId: "core-e2e-local",
+    cwd: workRepo,
+    spaces: [
+      {
+        id: "sp-wt-clean",
+        name: "wt-clean-delete",
+        folder: wtCleanDir,
+        tabs: [
+          { id: "tb-wt-off", name: "WT Off", root: { type: "pane", id: "p-wt-off", cwd: wtCleanDir } },
+          { id: "tb-wt-on", name: "WT On", root: { type: "pane", id: "p-wt-on", cwd: wtCleanDir } },
+        ],
+      },
+    ],
+  });
 
   // Launch isolated daemon with serve --daemon (async so mockCore event loop stays responsive)
   await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env });
@@ -401,7 +461,7 @@ try {
 
   const desc = await clientA.describe();
   assert.equal(desc.schema_version, 1);
-  assert.ok(desc.methods.includes("fs.diff") && desc.methods.includes("pr.list"));
+  assert.ok(desc.methods.includes("fs.diff") && desc.methods.includes("pr.list") && desc.methods.includes("fs.read"));
 
   const snap0 = await clientA.getSnapshot(null);
   assert.equal(snap0.local_core_id, "core-e2e-local");
@@ -412,6 +472,15 @@ try {
 
   const filesRes = await clientA.fsFiles({ path: workRepo, offset: 0, limit: 50, query: "" });
   assert.ok(filesRes.entries.includes("hello.txt"));
+
+  const readRes = await clientA.fsRead(path.join(workRepo, "hello.txt"));
+  assert.equal(readRes.ok, true);
+  assert.equal(readRes.binary, false);
+  assert.equal(readRes.truncated, false);
+  assert.equal(readRes.text, "one\ntwo\n");
+
+  const readMissingRes = await clientA.fsRead(path.join(rootTmp, "does-not-exist.txt"));
+  assert.equal(readMissingRes.ok, false);
 
   const statRes = await clientA.fsStat(workRepo);
   assert.equal(statRes.isDir, true);
@@ -473,8 +542,41 @@ try {
   const localSnap = snapAfterRestart.machines[snapAfterRestart.local_core_id];
   assert.ok(localSnap.threads["tb-sync-1"]?.pinnedAt != null, "Pinned thread persisted across restart");
   assert.ok(Object.values(localSnap.projects).some((p) => p.name === "Sync Repo"), "Project persisted across restart");
+
+  // 8b. Sparse settings_overrides + reset_machine + thread.delete worktreeOnDelete & mode=off
+  const patchEventsC = [];
+  clientC.onEvent((ev) => {
+    if (ev?.event === "state.patch") patchEventsC.push(ev);
+  });
+  await clientC.updateMachineSettings({ unloadGraceSeconds: 77, theme: "keep-light" });
+  const snapWithOverrides = await clientC.getSnapshot(null);
+  const ovSnap = snapWithOverrides.machines[snapWithOverrides.local_core_id];
+  assert.equal(ovSnap.settings.unloadGraceSeconds, 77);
+  assert.equal(ovSnap.settings_overrides?.unloadGraceSeconds, 77, "settings_overrides tracks explicitly customized keys");
+  assert.equal(ovSnap.settings_overrides?.worktreeBaseDir, undefined, "settings_overrides stays sparse (omits defaults)");
+  assert.ok(
+    patchEventsC.some((e) => e.data?.kind === "update_settings" && e.data?.payload?.__settingsOverrides?.unloadGraceSeconds === 77),
+    "update_settings patch carries __settingsOverrides delta"
+  );
+
+  await clientC.resetMachineSettings();
+  const snapAfterReset = await clientC.getSnapshot(null);
+  const resetSnap = snapAfterReset.machines[snapAfterReset.local_core_id];
+  assert.equal(resetSnap.settings.theme, "keep-light", "reset_machine keeps global theme preference");
+  assert.equal(resetSnap.settings_overrides?.unloadGraceSeconds, undefined, "reset_machine clears machine-scoped override");
+
+  await clientC.updateMachineSettings({ worktreeCleanup: { mode: "off", worktreeOnDelete: true, rules: [] } });
+  await clientC.pinThread("tb-wt-off", true);
+  await clientC.deleteThread("tb-wt-off");
+  assert.equal(fs.existsSync(wtCleanDir), true, "mode=off preserves linked git worktree even with worktreeOnDelete=true");
+
+  await clientC.updateMachineSettings({ worktreeCleanup: { mode: "custom", worktreeOnDelete: true, rules: [] } });
+  await clientC.pinThread("tb-wt-on", true);
+  await clientC.deleteThread("tb-wt-on");
+  assert.equal(fs.existsSync(wtCleanDir), false, "worktreeOnDelete=true with mode=custom removes clean linked worktree");
+
   await clientC.disconnect();
-  console.log("PASS E2E-8: SQLite WAL persistence verified across stop/restart");
+  console.log("PASS E2E-8: SQLite WAL persistence, sparse settings_overrides & worktreeOnDelete verified across restart");
 
   // 9. herdr-keepd connect --no-autostart stdio NDJSON peer tunnel & sync.since replay
   const runPeerDialog = (framesToSend) =>
@@ -532,7 +634,7 @@ try {
   const legRoot = path.join(rootTmp, "legacy");
   const legState = path.join(legRoot, "state");
   const legApp = path.join(legRoot, "app");
-  const legSock = path.join(legRoot, "core.sock");
+  const legSock = makeCoreSock(legRoot, "legacy");
   fs.mkdirSync(legState, { recursive: true });
   fs.mkdirSync(legApp, { recursive: true });
   fs.writeFileSync(
@@ -591,6 +693,9 @@ try {
   console.log("PASS E2E-10: one-time legacy shared.json & keep-settings.json SQLite import");
 
   // 11. Multi-remote hub: 1 local + 2 connected remotes (remote-a, remote-b) + 1 not_installed remote (remote-missing)
+  if (IS_WIN) {
+    console.log("SKIP E2E-11: POSIX shell SSH/via mock requires POSIX /bin/sh");
+  } else {
   const multiRoot = path.join(rootTmp, "multi");
   const remARoot = path.join(multiRoot, "remote-a");
   const remBRoot = path.join(multiRoot, "remote-b");
@@ -726,6 +831,12 @@ try {
     assert.equal(peerM?.error_code, "not_installed", "remote-missing sets error_code=not_installed");
     assert.equal(peerM?.protocol_mismatch, false, "remote-missing does not set protocol_mismatch=true");
 
+    await assert.rejects(
+      () => hubClient1.upsertProject({ folder: projA, name: "Missing", custom_name: true }, { machine: "remote-missing" }),
+      (err) => err?.code === "peer_not_installed" || String(err?.message || "").includes("not_installed"),
+      "forwarding to not_installed peer fails fast with peer_not_installed"
+    );
+
     // Listen for live state.patch events across local + multiple remotes
     const multiPatches = [];
     hubClient1.onEvent((ev) => {
@@ -791,8 +902,9 @@ try {
     try { await remA?.rMock?.close(); } catch {}
     try { await remB?.rMock?.close(); } catch {}
   }
+  }
 
-  console.log("\nALL 11 E2E HERDR-KEEPD DAEMON TESTS PASSED!");
+  console.log("\nALL E2E HERDR-KEEPD DAEMON TESTS PASSED!");
 } finally {
   try { await execFileAsync(DAEMON_BIN, ["stop"], { env }); } catch {}
   try { await mockCore?.close(); } catch {}

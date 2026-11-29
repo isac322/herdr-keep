@@ -235,7 +235,7 @@ const host = {
     { section: "layout:keep", action: "mod.open:keep-settings", keys: "cmd-shift-," },
     { section: "layout:keep", action: "keep-sidebar.toggle_panel", keys: "cmd-shift-b" },
     { section: "layout:keep", action: "keep-sidebar.toggle_settle", keys: "cmd-shift-s" },
-    { section: "layout:keep", action: "keep-sidebar.open_snooze", keys: "cmd-shift-z" },
+    { section: "layout:keep", action: "keep-sidebar.open_snooze", keys: "cmd-alt-z" },
     { section: "layout:keep", action: "keep-sidebar.toggle_pin", keys: "cmd-alt-p" },
     { section: "global", action: "app.settings", keys: "cmd-," },
     { section: "global", action: "app.help", keys: "f1" },
@@ -937,7 +937,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   const tree = getTree();
   const tips = collectTooltips(tree);
   assert.ok(tips.get("hdr-pin")?.includes("⌥⌘P"));
-  assert.ok(tips.get("hdr-snooze")?.includes("⇧⌘Z"));
+  assert.ok(tips.get("hdr-snooze")?.includes("⌥⌘Z"));
   assert.ok(tips.get("hdr-settle")?.includes("⇧⌘S"));
   assert.ok(tips.get("hdr-diff")?.includes("⇧⌘B"));
 
@@ -1022,14 +1022,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.ok(initIds.includes("sb-footer-mode"), "ZU footer includes Inbox / By Project mode chip");
   assert.ok(initIds.includes("sec-hdr-working") && initIds.includes("sec-hdr-snoozed") && initIds.includes("sec-hdr-settled"));
 
-  // Bottom shelves start collapsed by default -> background rows stay skipped until expanded
-  assert.ok(!initIds.includes("th-item-tb2"), "Working shelf starts collapsed by default");
+  // Working shelf starts expanded by default while Snoozed & Settled start collapsed
+  assert.ok(initIds.includes("th-item-tb2"), "Working shelf starts expanded by default");
   assert.ok(!initIds.includes("th-item-tb3"), "Settled shelf starts collapsed by default");
   assert.ok(!initIds.includes("th-item-tb4"), "Snoozed shelf starts collapsed by default");
   clickElement(getTree(), "sec-hdr-working");
-  assert.ok(collectIds(getTree()).includes("th-item-tb2"), "Clicking sec-hdr-working expands Working shelf");
+  assert.ok(!collectIds(getTree()).includes("th-item-tb2"), "Clicking sec-hdr-working collapses Working shelf");
   clickElement(getTree(), "sec-hdr-working");
-  assert.ok(!collectIds(getTree()).includes("th-item-tb2"), "Re-clicking sec-hdr-working collapses Working shelf");
+  assert.ok(collectIds(getTree()).includes("th-item-tb2"), "Re-clicking sec-hdr-working expands Working shelf");
 
   // Automatic 3-line (84px for branch/PR/scratch+machine) vs 2-line (62px for bare non-git row) at 13px UI scale
   assert.equal(findById(getTree(), "th-item-tb1").node._meta.props.h, 84, "Git/PR thread uses 84px 3-line card");
@@ -1098,6 +1098,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.equal(typeof sbRoot?._meta?.handlers?.size_change, "function", "keep-sidebar-root wires on_size_change");
   sbRoot._meta.handlers.size_change({ width: 230, height: 600 }, cx);
   assert.equal(view.viewH, 600, "keep-sidebar records viewH from size_change");
+  const defBot = findById(getTree(), "sb-bottom-shelves").node;
+  assert.equal(defBot?._meta?.props?.h, 179, "Expanded Working shelf by default fills fitting 179px bottom shelf height");
+  clickElement(getTree(), "sec-hdr-working");
   const snugTree = getTree();
   const snugBot = findById(snugTree, "sb-bottom-shelves").node;
   assert.equal(snugBot?._meta?.props?.h, 98, "Collapsed Working/Snoozed/Settled shelves hug exact 98px height (no 280px dead void)");
@@ -1136,7 +1139,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     host.agents = prevAgWork;
     core.mutateState((d) => {
       delete d.threads["tb-work2"];
-      d.ui.collapsedSections = { working: true, snoozed: true, settled: true };
+      d.ui.collapsedSections = { working: false, snoozed: true, settled: true };
     });
   }
 
@@ -2293,6 +2296,48 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     const { view: v, cx: c2 } = mountView(mod, p);
     assertUnclippedShadows(v.render(c2), mod);
   }
+}
+
+// --- (14) Regression Guards: Filter Row ⋮ Menu Left-Click & Dormant Unsettle+Resume ---
+{
+  const projects = core.getAllProjects();
+  assert.ok(projects.length >= 1);
+  const targetProj = projects[0];
+  const { view: pfView, cx: pfCx } = mountView("keep-project-filter", { projects });
+  const pfTree = pfView.render(pfCx);
+  const preOv = host.overlays.length;
+  clickElement(pfTree, `pf-menu-${targetProj.key}`);
+  assert.equal(host.overlays.length, preOv + 1, "Left-clicking pf-menu-* switches to keep-context-menu");
+  assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
+  assert.equal(host.overlays.at(-1).spec.props?.mode, "project");
+  assert.equal(host.overlays.at(-1).spec.props?.projectKey, targetProj.persistedKey || targetProj.key);
+  core.markPopupClosed(`pf-menu-${targetProj.key}`, host.overlays.at(-1).id, "action");
+}
+
+{
+  host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: null });
+  core.mutateState((d) => {
+    d.threads["tb3"] = {
+      ...(d.threads["tb3"] || { id: "tb3" }),
+      settled: true,
+      settledAt: Date.now() - 5000,
+      lastSnapshot: {
+        tabId: "tb3",
+        title: "Settled Tab",
+        cwd: "/tmp/alpha",
+        agent: "claude",
+        sessionId: "sess-tb3",
+      },
+    };
+  });
+  host.runs.length = 0;
+  const { view: dmView, cx: dmCx } = mountView("keep-dormant", { tabId: "tb3" });
+  const dmTree = dmView.render(dmCx);
+  clickElement(dmTree, "dormant-resume-primary");
+  await flushAsync();
+  assert.equal(Boolean(core.getState().threads["tb3"]?.settled), false, "dormant-resume-primary clears settled");
+  const splitCalls = host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new");
+  assert.equal(splitCalls.length, 1, "dormant-resume-primary unsettles with skipAutoResume and resumes once");
 }
 
 // ---------------------------------------------------------------------------

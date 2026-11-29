@@ -7,32 +7,48 @@ use crate::protocol::domain::{
 use crate::protocol::{
     codec_for, negotiate_peer, server_schema_range, EventBus, RpcResult, WireCodec,
 };
-use crate::store::{
-    default_synced_settings_map, now_ms, CachedSyncOutcome, Store, DEFAULT_WORKTREE_CLEANUP_JSON,
-};
+use crate::store::{now_ms, CachedSyncOutcome, Store};
 use crate::workers::fs_api::{
     clone_repo, detect_project_favicon, discover_repos, git_diff_for_dir_async, list_dirs,
-    list_files, prepare_thread_workspace, probe_agents, stat_path,
+    list_files, prepare_thread_workspace, probe_agents, read_file_text, stat_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
     build_resume_command, is_home_folder, is_scratch_folder, normalize_folder, pick_distinct_color,
     unload_local_thread,
 };
-use crate::workers::scheduler::{run_storage_cleanup, spawn_background_loop};
-use crate::workers::sessions::clean_display_path;
+use crate::workers::scheduler::{
+    maybe_remove_worktree, resolve_project_cleanup_rule, run_storage_cleanup, spawn_background_loop,
+};
+use crate::workers::sessions::{clean_display_path, expand_tilde};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify, RwLock};
 use tokio::time::Duration;
 use tracing::Instrument;
+
+const MACHINE_SCOPED_KEYS: &[&str] = &[
+    "projectsBaseDir",
+    "worktreeBaseDir",
+    "scratchBaseDir",
+    "worktreeCleanup",
+    "settledThreadCleanupAction",
+    "unloadSettledWhenIdle",
+    "unloadGraceSeconds",
+    "unloadSnoozedWhenIdle",
+    "autoResumeOnUnsettle",
+    "omoCloseDaemonOnUnload",
+    "sidebarAutoSettleOnMerge",
+    "sidebarAutoSettleAfterDays",
+    "sidebarAutoSettleKeepPullRequests",
+];
 
 #[derive(Serialize)]
 struct LocalSnapshotBorrowed<'a> {
@@ -43,6 +59,7 @@ struct LocalSnapshotBorrowed<'a> {
     projects: &'a BTreeMap<String, ProjectRecord>,
     threads: &'a BTreeMap<String, ThreadRecord>,
     settings: &'a Value,
+    settings_overrides: &'a Map<String, Value>,
     git_cache: &'a BTreeMap<String, GitInfoRecord>,
     pr_cache: &'a BTreeMap<String, PrInfoRecord>,
     machines: &'a [Value],
@@ -122,6 +139,10 @@ struct PeerConnection {
     #[allow(dead_code)]
     core_id: String,
     local_alias: String,
+    target: String,
+    via: bool,
+    session: Option<String>,
+    negotiated_schema: Arc<AtomicU32>,
     req_tx: mpsc::UnboundedSender<PeerRpcRequest>,
     stop_tx: watch::Sender<bool>,
     retry_notify: Arc<Notify>,
@@ -134,6 +155,8 @@ pub struct Hub {
     pub git_pr: Arc<GitPrWorker>,
     pub events: EventBus,
     local_core_id: RwLock<String>,
+    cid_holder: Arc<std::sync::RwLock<String>>,
+    scheduler_notify: Arc<Notify>,
     peer_conns: Mutex<BTreeMap<String, PeerConnection>>,
     peer_statuses: RwLock<BTreeMap<String, PeerStatusInfo>>,
     remote_snapshots: RwLock<BTreeMap<String, MachineStateSnapshot>>,
@@ -165,11 +188,13 @@ impl Hub {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let cid_holder = Arc::new(std::sync::RwLock::new(initial_cid.clone()));
-        let cid_holder_cb = Arc::clone(&cid_holder);
+        let cid_holder_git = Arc::clone(&cid_holder);
+        let cid_holder_bg = Arc::clone(&cid_holder);
+        let scheduler_notify = Arc::new(Notify::new());
         let git_pr = GitPrWorker::new(
             Arc::clone(&store),
             events.clone(),
-            Arc::new(move || cid_holder_cb.read().unwrap().clone()),
+            Arc::new(move || cid_holder_git.read().unwrap().clone()),
         );
 
         let hub = Arc::new(Self {
@@ -179,6 +204,8 @@ impl Hub {
             git_pr: Arc::clone(&git_pr),
             events: events.clone(),
             local_core_id: RwLock::new(initial_cid.clone()),
+            cid_holder: Arc::clone(&cid_holder),
+            scheduler_notify: Arc::clone(&scheduler_notify),
             peer_conns: Mutex::new(BTreeMap::new()),
             peer_statuses: RwLock::new(BTreeMap::new()),
             remote_snapshots: RwLock::new(BTreeMap::new()),
@@ -199,9 +226,10 @@ impl Hub {
             events,
             Arc::new(move || {
                 // Fast sync lookup from std lock kept updated by hub
-                cid_holder.read().unwrap().clone()
+                cid_holder_bg.read().unwrap().clone()
             }),
             paths.app_home.clone(),
+            Arc::clone(&scheduler_notify),
             shutdown_rx.clone(),
         );
 
@@ -226,6 +254,7 @@ impl Hub {
                                 let cs = hub_peer_mgr.core_client.snapshot().await;
                                 if let Some(cid) = cs.core_id {
                                     if let Ok(resolved) = hub_peer_mgr.store.ensure_local_core_id(Some(&cid)) {
+                                        *hub_peer_mgr.cid_holder.write().unwrap() = resolved.clone();
                                         *hub_peer_mgr.local_core_id.write().await = resolved;
                                     }
                                 }
@@ -325,7 +354,38 @@ impl Hub {
             peer.core_id = %remote_cid
         );
         async move {
-            let (req_tx, alias) = {
+            if let Some(st) = self.peer_statuses.read().await.get(remote_cid).cloned() {
+                if st.state == "not_installed" || st.error_code.as_deref() == Some("not_installed")
+                {
+                    return Err(RpcErr::new(
+                        "peer_not_installed",
+                        st.message.unwrap_or_else(|| {
+                            format!("herdr-keepd is not installed on remote peer '{}'", st.name)
+                        }),
+                    ));
+                }
+                if st.state == "incompatible" || st.protocol_mismatch {
+                    return Err(RpcErr::new(
+                        "peer_version_incompatible",
+                        st.message.unwrap_or_else(|| {
+                            format!(
+                                "Remote peer '{}' has incompatible protocol version",
+                                st.name
+                            )
+                        }),
+                    ));
+                }
+                if matches!(st.state.as_str(), "unreachable" | "needs_login") {
+                    return Err(RpcErr::new(
+                        "target_offline",
+                        st.message.unwrap_or_else(|| {
+                            format!("Remote peer '{}' is {}", st.name, st.state)
+                        }),
+                    ));
+                }
+            }
+
+            let (req_tx, alias, negotiated_ver) = {
                 let conns = self.peer_conns.lock().await;
                 let Some(p) = conns.get(remote_cid) else {
                     return Err(RpcErr::new(
@@ -333,16 +393,39 @@ impl Hub {
                         format!("Remote peer '{}' is not connected", remote_cid),
                     ));
                 };
-                (p.req_tx.clone(), p.local_alias.clone())
+                (
+                    p.req_tx.clone(),
+                    p.local_alias.clone(),
+                    p.negotiated_schema.load(Ordering::Relaxed),
+                )
             };
 
-            let (method, mut params) = encode_domain_request_v1(req);
+            let codec = codec_for(negotiated_ver)
+                .or_else(|| codec_for(1))
+                .ok_or_else(|| RpcErr::new("internal_error", "Missing wire codec"))?;
+            let (method, mut params) = codec.encode_request(req);
             if let Some(obj) = params.as_object_mut() {
-                // Strip routing hint so remote daemon executes on its own local store
+                // Strip routing hint and local alias prefixes so remote daemon executes on its own local store
                 obj.remove("target_core");
                 obj.remove("targetCore");
                 obj.remove("machine");
                 obj.remove("on");
+                let tab_prefix = format!("{}/", alias);
+                if let Some(tid) = obj
+                    .get("tab_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    if let Some(stripped) = tid.strip_prefix(&tab_prefix) {
+                        obj.insert("tab_id".into(), Value::String(stripped.to_string()));
+                    }
+                }
+                let key_prefix = format!("{}::", alias);
+                if let Some(k) = obj.get("key").and_then(|v| v.as_str()).map(str::to_string) {
+                    if let Some(rest) = k.strip_prefix(&key_prefix) {
+                        obj.insert("key".into(), Value::String(format!("local::{}", rest)));
+                    }
+                }
                 if matches!(req, DomainRequest::StateSnapshot { .. }) {
                     // Request single-machine snapshot instead of AllSnapshotsResp
                     obj.insert("machine".into(), Value::String("local".into()));
@@ -409,6 +492,7 @@ impl Hub {
                             projects: &tables.projects,
                             threads: &tables.threads,
                             settings: &tables.settings,
+                            settings_overrides: &tables.settings_overrides,
                             git_cache: &tables.git_cache,
                             pr_cache: &tables.pr_cache,
                             machines: &cs.machines,
@@ -497,6 +581,7 @@ impl Hub {
                                 projects: &tables.projects,
                                 threads: &tables.threads,
                                 settings: &tables.settings,
+                                settings_overrides: &tables.settings_overrides,
                                 git_cache: &tables.git_cache,
                                 pr_cache: &tables.pr_cache,
                                 machines: &cs.machines,
@@ -565,6 +650,7 @@ impl Hub {
                 }
                 m.updated_at = now;
                 let ev = self.save_and_emit_thread(&core_id, &m)?;
+                self.scheduler_notify.notify_one();
                 Ok(json!({ "seq": ev.seq, "thread": m }))
             }
             DomainRequest::ThreadSettle {
@@ -592,6 +678,7 @@ impl Hub {
                 }
                 m.updated_at = now;
                 let ev = self.save_and_emit_thread(&core_id, &m)?;
+                self.scheduler_notify.notify_one();
                 Ok(json!({ "seq": ev.seq, "thread": m }))
             }
             DomainRequest::ThreadSnooze {
@@ -626,6 +713,7 @@ impl Hub {
                     )
                     .await;
                 }
+                self.scheduler_notify.notify_one();
                 Ok(
                     json!({ "seq": ev.seq, "thread": self.store.get_thread(&tab_id).ok().flatten().unwrap_or(m) }),
                 )
@@ -642,6 +730,7 @@ impl Hub {
                 m.settled_while_working = false;
                 m.updated_at = now;
                 let ev = self.save_and_emit_thread(&core_id, &m)?;
+                self.scheduler_notify.notify_one();
                 Ok(json!({ "seq": ev.seq, "thread": m }))
             }
             DomainRequest::ThreadDismissWoke { tab_id, .. } => {
@@ -718,18 +807,73 @@ impl Hub {
                     )
                     .await;
                 }
+                self.scheduler_notify.notify_one();
                 Ok(
                     json!({ "seq": ev.seq, "thread": self.store.get_thread(&tab_id).ok().flatten().unwrap_or(m) }),
                 )
             }
             DomainRequest::ThreadDelete { tab_id, .. } => {
+                let existing_meta = self.store.get_thread(&tab_id).ok().flatten();
                 let cs = self.core_client.snapshot().await;
+                let mut folder = existing_meta
+                    .as_ref()
+                    .and_then(|m| m.snapshot.as_ref())
+                    .map(|s| s.cwd.clone())
+                    .filter(|s| !s.is_empty());
+                if folder.is_none() {
+                    folder = cs
+                        .panes
+                        .iter()
+                        .find(|p| p.tab == tab_id && !p.cwd.is_empty())
+                        .map(|p| p.cwd.clone());
+                }
+                if folder.is_none() {
+                    folder = cs
+                        .spaces
+                        .iter()
+                        .find(|sp| sp.tabs.iter().any(|t| t.id == tab_id))
+                        .map(|sp| sp.folder.clone());
+                }
                 for p in cs.panes.iter().filter(|p| p.tab == tab_id) {
                     if let Some(ref tid) = p.terminal {
                         let _ = self.core_client.kill_terminal(tid).await;
                         let _ = self.core_client.rm_terminal(tid).await;
                     }
                 }
+                if let Some(ref cwd_path) = folder {
+                    let settings = self.store.get_settings_map().unwrap_or_default();
+                    let wc_rule = settings
+                        .get("worktreeCleanup")
+                        .cloned()
+                        .unwrap_or(json!({}));
+                    let sp_folder = cs
+                        .spaces
+                        .iter()
+                        .find(|sp| sp.tabs.iter().any(|t| t.id == tab_id))
+                        .map(|sp| sp.folder.clone())
+                        .unwrap_or_default();
+                    let eff_rule =
+                        resolve_project_cleanup_rule(&wc_rule, &settings, &[cwd_path, &sp_folder]);
+                    let mode_on = eff_rule
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("off")
+                        != "off";
+                    if mode_on
+                        && eff_rule
+                            .get("worktreeOnDelete")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    {
+                        let keep_when = eff_rule
+                            .get("worktreeKeepWhen")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| wc_rule.get("worktreeKeepWhen").and_then(|v| v.as_str()))
+                            .unwrap_or("uncommitted-changes");
+                        let _ = maybe_remove_worktree(cwd_path, keep_when).await;
+                    }
+                }
+                self.scheduler_notify.notify_one();
                 if let Some(ev) = self
                     .store
                     .delete_thread(&tab_id)
@@ -811,7 +955,12 @@ impl Hub {
                     if snap.session_file.is_empty() {
                         if let Some(sf) = fb.get("sessionFile").and_then(|v| v.as_str()) {
                             snap.session_file = sf.to_string();
-                            snap.session_file_exists = std::path::Path::new(sf).is_file();
+                            let sf_owned = sf.to_string();
+                            snap.session_file_exists = tokio::task::spawn_blocking(move || {
+                                expand_tilde(&sf_owned).is_file()
+                            })
+                            .await
+                            .unwrap_or(false);
                         }
                     }
                 }
@@ -883,6 +1032,22 @@ impl Hub {
                 let resolved_color = color
                     .or_else(|| prev.as_ref().and_then(|p| p.color.clone()))
                     .unwrap_or_else(|| pick_distinct_color(&other_colors, &norm));
+                let existing_favicon = prev
+                    .as_ref()
+                    .map(|p| p.favicon_path.clone())
+                    .filter(|s| !s.is_empty());
+                let resolved_favicon = match existing_favicon {
+                    Some(f) => f,
+                    None => {
+                        let norm_fav = norm.clone();
+                        let app_home_fav = self.paths.app_home.clone();
+                        tokio::task::spawn_blocking(move || {
+                            detect_project_favicon(&norm_fav, &app_home_fav)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    }
+                };
                 let rec = ProjectRecord {
                     key: key.clone(),
                     folder: norm.clone(),
@@ -893,11 +1058,7 @@ impl Hub {
                     color: Some(resolved_color),
                     custom_color: custom_color
                         .unwrap_or_else(|| prev.as_ref().map(|p| p.custom_color).unwrap_or(false)),
-                    favicon_path: prev
-                        .as_ref()
-                        .map(|p| p.favicon_path.clone())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| detect_project_favicon(&norm, &self.paths.app_home)),
+                    favicon_path: resolved_favicon,
                     favicon_checked_at: prev.as_ref().map(|p| p.favicon_checked_at).unwrap_or(now),
                     sort_order: prev
                         .as_ref()
@@ -1038,24 +1199,21 @@ impl Hub {
                     entity_id: ev.entity_id,
                     payload: ev.payload.clone(),
                 });
-                Ok(json!({ "seq": ev.seq, "settings": ev.payload }))
+                self.scheduler_notify.notify_one();
+                let mut clean_settings = ev.payload.clone();
+                let overrides = clean_settings
+                    .as_object_mut()
+                    .and_then(|m| m.remove("__settingsOverrides"))
+                    .unwrap_or_else(|| json!({}));
+                Ok(
+                    json!({ "seq": ev.seq, "settings": clean_settings, "settings_overrides": overrides }),
+                )
             }
             DomainRequest::SettingsResetMachine { key, .. } => {
                 let ev = if let Some(ref k) = key {
-                    if k == "worktreeCleanup" {
-                        let mut p = Map::new();
-                        p.insert(
-                            "worktreeCleanup".into(),
-                            serde_json::from_str(DEFAULT_WORKTREE_CLEANUP_JSON)
-                                .unwrap_or(json!({})),
-                        );
-                        self.store.update_settings_patch(&p)
-                    } else {
-                        self.store.reset_settings_keys(&[k.as_str()])
-                    }
+                    self.store.reset_settings_keys(&[k.as_str()])
                 } else {
-                    let defaults = default_synced_settings_map();
-                    self.store.update_settings_patch(&defaults)
+                    self.store.reset_settings_keys(MACHINE_SCOPED_KEYS)
                 }
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
 
@@ -1067,7 +1225,15 @@ impl Hub {
                     entity_id: ev.entity_id,
                     payload: ev.payload.clone(),
                 });
-                Ok(json!({ "seq": ev.seq, "settings": ev.payload }))
+                self.scheduler_notify.notify_one();
+                let mut clean_settings = ev.payload.clone();
+                let overrides = clean_settings
+                    .as_object_mut()
+                    .and_then(|m| m.remove("__settingsOverrides"))
+                    .unwrap_or_else(|| json!({}));
+                Ok(
+                    json!({ "seq": ev.seq, "settings": clean_settings, "settings_overrides": overrides }),
+                )
             }
             DomainRequest::FsDirs {
                 path,
@@ -1143,6 +1309,16 @@ impl Hub {
                 Ok(res)
             }
             DomainRequest::FsDiff { cwd, .. } => Ok(git_diff_for_dir_async(&cwd).await),
+            DomainRequest::FsRead {
+                path, max_bytes, ..
+            } => {
+                let res = tokio::task::spawn_blocking(move || {
+                    read_file_text(&path, max_bytes.unwrap_or(524_288))
+                })
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(res)
+            }
             DomainRequest::EnvProbeAgents { .. } => {
                 let res = tokio::task::spawn_blocking(probe_agents)
                     .await
@@ -1325,17 +1501,56 @@ impl Hub {
             let mut conns = self.peer_conns.lock().await;
             let existing_keys: Vec<String> = conns.keys().cloned().collect();
             for k in existing_keys {
-                if !desired.contains_key(&k) {
+                let should_drop = match desired.get(&k) {
+                    None => true,
+                    Some((name, target, via, session, hc_state)) => {
+                        hc_state == "unreachable"
+                            || hc_state == "needs_login"
+                            || conns.get(&k).is_some_and(|cur| {
+                                cur.local_alias != *name
+                                    || cur.target != *target
+                                    || cur.via != *via
+                                    || cur.session != *session
+                            })
+                    }
+                };
+                if should_drop {
                     if let Some(old) = conns.remove(&k) {
                         let _ = old.stop_tx.send(true);
                     }
-                    self.peer_statuses.write().await.remove(&k);
                     self.remote_snapshots.write().await.remove(&k);
+                    if !desired.contains_key(&k) {
+                        self.peer_statuses.write().await.remove(&k);
+                    }
                 }
             }
 
             for (cid, (name, target, via, session, hc_state)) in desired {
                 if hc_state == "unreachable" || hc_state == "needs_login" {
+                    let prev_seq = self
+                        .peer_statuses
+                        .read()
+                        .await
+                        .get(&cid)
+                        .map(|s| s.head_seq)
+                        .unwrap_or(0);
+                    update_peer_status(
+                        self,
+                        PeerStatusInfo {
+                            core_id: cid,
+                            name,
+                            target,
+                            via,
+                            state: hc_state.clone(),
+                            daemon_version: None,
+                            protocol_version: None,
+                            protocol_mismatch: false,
+                            error_code: Some(hc_state),
+                            message: None,
+                            head_seq: prev_seq,
+                        },
+                    )
+                    .await;
                     continue;
                 }
                 if conns.contains_key(&cid) {
@@ -1344,11 +1559,17 @@ impl Hub {
                 let (req_tx, req_rx) = mpsc::unbounded_channel();
                 let (stop_tx, stop_rx) = watch::channel(false);
                 let retry_notify = Arc::new(Notify::new());
+                let negotiated_schema = Arc::new(AtomicU32::new(1));
+                let negotiated_slot = Arc::clone(&negotiated_schema);
                 conns.insert(
                     cid.clone(),
                     PeerConnection {
                         core_id: cid.clone(),
                         local_alias: name.clone(),
+                        target: target.clone(),
+                        via,
+                        session: session.clone(),
+                        negotiated_schema,
                         req_tx,
                         stop_tx,
                         retry_notify: Arc::clone(&retry_notify),
@@ -1366,6 +1587,7 @@ impl Hub {
                         req_rx,
                         stop_rx,
                         retry_notify,
+                        negotiated_slot,
                     )
                     .await;
                 });
@@ -1477,7 +1699,13 @@ fn apply_remote_patch_to_snapshot(
             }
         }
         "update_settings" if payload.is_object() => {
-            snap.settings = payload.clone();
+            if let Some(obj) = payload.as_object() {
+                let mut clean = obj.clone();
+                if let Some(Value::Object(ov)) = clean.remove("__settingsOverrides") {
+                    snap.settings_overrides = ov;
+                }
+                snap.settings = Value::Object(clean);
+            }
         }
         _ => {}
     }
@@ -1557,6 +1785,7 @@ async fn run_ssh_peer_loop(
     mut req_rx: mpsc::UnboundedReceiver<PeerRpcRequest>,
     mut stop_rx: watch::Receiver<bool>,
     retry_notify: Arc<Notify>,
+    negotiated_schema_slot: Arc<AtomicU32>,
 ) {
     let mut backoff_ms = 1000u64;
     let mut last_seq: i64 = 0;
@@ -1802,10 +2031,37 @@ async fn run_ssh_peer_loop(
             continue;
         }
 
-        let remote_range = welcome
+        let Some(remote_range) = welcome
             .get("schema_range")
             .and_then(|v| serde_json::from_value::<SchemaRange>(v.clone()).ok())
-            .unwrap_or(local_range);
+        else {
+            update_peer_status(
+                &hub,
+                PeerStatusInfo {
+                    core_id: core_id.clone(),
+                    name: local_alias.clone(),
+                    target: target.clone(),
+                    via,
+                    state: "incompatible".into(),
+                    daemon_version: welcome
+                        .get("local_version")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    protocol_version: None,
+                    protocol_mismatch: true,
+                    error_code: Some("peer_version_incompatible".into()),
+                    message: Some("Peer omitted valid schema_range".into()),
+                    head_seq: last_seq,
+                },
+            )
+            .await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if wait_retry_or_stop(Duration::from_secs(60), &retry_notify, &mut stop_rx).await {
+                break;
+            }
+            continue;
+        };
         let negotiated = match negotiate_peer(local_range, remote_range) {
             Ok(v) if codec_for(v).is_some() => v,
             Ok(_) | Err(_) => {
@@ -1838,6 +2094,7 @@ async fn run_ssh_peer_loop(
             }
         };
 
+        negotiated_schema_slot.store(negotiated, Ordering::Relaxed);
         backoff_ms = 1000;
         let daemon_version = welcome
             .get("local_version")
@@ -1926,6 +2183,10 @@ async fn run_ssh_peer_loop(
                                     message: None,
                                     head_seq: last_seq,
                                 }).await;
+                            } else {
+                                // sync-init rejected/errored: reset cursor and reconnect cleanly
+                                last_seq = 0;
+                                break;
                             }
                         } else if let Some(tx) = pending.remove(id) {
                             if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
@@ -1995,169 +2256,6 @@ async fn update_peer_status(hub: &Hub, status: PeerStatusInfo) {
     let _ = hub.events.send(DomainEvent::PeerStatusChanged(status));
 }
 
-pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
-    match req {
-        DomainRequest::ProtocolDescribe => ("protocol.describe".into(), json!({})),
-        DomainRequest::StateSnapshot { .. } => ("state.snapshot".into(), json!({})),
-        DomainRequest::SyncSince { after_seq, .. } => {
-            ("sync.since".into(), json!({ "after_seq": after_seq }))
-        }
-        DomainRequest::ThreadPin { tab_id, pinned, .. } => (
-            "thread.pin".into(),
-            json!({ "tab_id": tab_id, "pinned": pinned }),
-        ),
-        DomainRequest::ThreadSettle {
-            tab_id,
-            settled,
-            reason,
-            ..
-        } => (
-            "thread.settle".into(),
-            json!({ "tab_id": tab_id, "settled": settled, "reason": reason }),
-        ),
-        DomainRequest::ThreadSnooze {
-            tab_id, until_ms, ..
-        } => (
-            "thread.snooze".into(),
-            json!({ "tab_id": tab_id, "until_ms": until_ms }),
-        ),
-        DomainRequest::ThreadWake { tab_id, .. } => {
-            ("thread.wake".into(), json!({ "tab_id": tab_id }))
-        }
-        DomainRequest::ThreadDismissWoke { tab_id, .. } => {
-            ("thread.dismiss_woke".into(), json!({ "tab_id": tab_id }))
-        }
-        DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => (
-            "thread.mark_unread".into(),
-            json!({ "tab_id": tab_id, "unread": unread }),
-        ),
-        DomainRequest::ThreadMarkSeen {
-            tab_id, seen_turn, ..
-        } => (
-            "thread.mark_seen".into(),
-            json!({ "tab_id": tab_id, "seen_turn": seen_turn }),
-        ),
-        DomainRequest::ThreadRename { tab_id, title, .. } => (
-            "thread.rename".into(),
-            json!({ "tab_id": tab_id, "title": title }),
-        ),
-        DomainRequest::ThreadArchive {
-            tab_id, archived, ..
-        } => (
-            "thread.archive".into(),
-            json!({ "tab_id": tab_id, "archived": archived }),
-        ),
-        DomainRequest::ThreadDelete { tab_id, .. } => {
-            ("thread.delete".into(), json!({ "tab_id": tab_id }))
-        }
-        DomainRequest::ThreadUnload { tab_id, force, .. } => (
-            "thread.unload".into(),
-            json!({ "tab_id": tab_id, "force": force }),
-        ),
-        DomainRequest::ThreadAckDormantPane { tab_id, .. } => (
-            "thread.ack_dormant_pane".into(),
-            json!({ "tab_id": tab_id }),
-        ),
-        DomainRequest::ThreadResume {
-            tab_id,
-            fallback_snapshot,
-            ..
-        } => (
-            "thread.resume".into(),
-            json!({ "tab_id": tab_id, "fallback_snapshot": fallback_snapshot }),
-        ),
-        DomainRequest::ProjectUpsert {
-            folder,
-            name,
-            custom_name,
-            color,
-            custom_color,
-            allow_home_git,
-            ..
-        } => (
-            "project.upsert".into(),
-            json!({ "folder": folder, "name": name, "custom_name": custom_name, "color": color, "custom_color": custom_color, "allow_home_git": allow_home_git }),
-        ),
-        DomainRequest::ProjectRename { key, name, .. } => {
-            ("project.rename".into(), json!({ "key": key, "name": name }))
-        }
-        DomainRequest::ProjectSetColor { key, color, .. } => (
-            "project.set_color".into(),
-            json!({ "key": key, "color": color }),
-        ),
-        DomainRequest::ProjectReorder { order, .. } => {
-            ("project.reorder".into(), json!({ "order": order }))
-        }
-        DomainRequest::ProjectRemove { key, .. } => {
-            ("project.remove".into(), json!({ "key": key }))
-        }
-        DomainRequest::SettingsUpdate { patch, .. } => {
-            ("settings.update".into(), json!({ "patch": patch }))
-        }
-        DomainRequest::SettingsResetMachine { key, .. } => {
-            ("settings.reset_machine".into(), json!({ "key": key }))
-        }
-        DomainRequest::FsDirs {
-            path,
-            show_hidden,
-            offset,
-            limit,
-            query,
-            ..
-        } => (
-            "fs.dirs".into(),
-            json!({ "path": path, "show_hidden": show_hidden, "offset": offset, "limit": limit, "query": query }),
-        ),
-        DomainRequest::FsFiles {
-            path,
-            offset,
-            limit,
-            query,
-            ..
-        } => (
-            "fs.files".into(),
-            json!({ "path": path, "offset": offset, "limit": limit, "query": query }),
-        ),
-        DomainRequest::FsRepos {
-            limit, root_specs, ..
-        } => (
-            "fs.repos".into(),
-            json!({ "limit": limit, "root_specs": root_specs }),
-        ),
-        DomainRequest::FsStat { path, .. } => ("fs.stat".into(), json!({ "path": path })),
-        DomainRequest::FsClone {
-            url, dest_folder, ..
-        } => (
-            "fs.clone".into(),
-            json!({ "url": url, "dest_folder": dest_folder }),
-        ),
-        DomainRequest::FsDiff { cwd, .. } => ("fs.diff".into(), json!({ "cwd": cwd })),
-        DomainRequest::EnvProbeAgents { .. } => ("env.probe_agents".into(), json!({})),
-        DomainRequest::WorkspacePrepareThread {
-            folder,
-            worktree_mode,
-            branch_name,
-            is_scratch,
-            agent,
-            name,
-            prompt_text,
-            ..
-        } => (
-            "workspace.prepare_thread".into(),
-            json!({ "folder": folder, "worktree_mode": worktree_mode, "branch_name": branch_name, "is_scratch": is_scratch, "agent": agent, "name": name, "prompt_text": prompt_text }),
-        ),
-        DomainRequest::GitRefresh { folders, force, .. } => (
-            "git.refresh".into(),
-            json!({ "folders": folders, "force": force }),
-        ),
-        DomainRequest::PrList { folders, .. } => ("pr.list".into(), json!({ "folders": folders })),
-        DomainRequest::CleanupRun { force, .. } => {
-            ("cleanup.run".into(), json!({ "force": force }))
-        }
-        DomainRequest::PeerRefresh => ("peer.refresh".into(), json!({})),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2220,6 +2318,7 @@ mod tests {
             projects: BTreeMap::new(),
             threads: BTreeMap::new(),
             settings: json!({}),
+            settings_overrides: Map::new(),
             git_cache: BTreeMap::new(),
             pr_cache: BTreeMap::new(),
             machines: Vec::new(),
@@ -2331,10 +2430,15 @@ mod tests {
             6,
             "update_settings",
             "settings",
-            &json!({ "prPollSeconds": 30 }),
+            &json!({ "prPollSeconds": 30, "__settingsOverrides": { "prPollSeconds": 30 } }),
             "devbox",
         );
         assert_eq!(snap.settings["prPollSeconds"], json!(30));
+        assert!(snap.settings.get("__settingsOverrides").is_none());
+        assert_eq!(
+            snap.settings_overrides.get("prPollSeconds"),
+            Some(&json!(30))
+        );
 
         // Regression test: older seq never lowers head_seq
         apply_remote_patch_to_snapshot(&mut snap, 2, "delete_thread", "tb-9", &json!({}), "devbox");
@@ -2351,5 +2455,19 @@ mod tests {
         );
         assert!(snap.projects.is_empty());
         assert_eq!(snap.head_seq, 7);
+    }
+
+    #[test]
+    fn target_spec_all_is_not_explicit_remote() {
+        let t_all = TargetSpec {
+            target_core: Some("all".into()),
+            machine: Some("all".into()),
+        };
+        assert!(!t_all.is_explicit_remote("core-local"));
+        let t_remote = TargetSpec {
+            target_core: None,
+            machine: Some("devbox".into()),
+        };
+        assert!(t_remote.is_explicit_remote("core-local"));
     }
 }

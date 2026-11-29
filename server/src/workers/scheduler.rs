@@ -3,14 +3,16 @@ use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, Store};
 use crate::workers::git_pr::GitPrWorker;
-use crate::workers::reconciler::{reconcile_local_once, unload_local_thread, ReconcileState};
+use crate::workers::reconciler::{
+    normalize_folder, reconcile_local_once, unload_local_thread, ReconcileState,
+};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::process::Command;
-use tokio::sync::watch;
-use tokio::time::{Duration, MissedTickBehavior};
+use tokio::sync::{watch, Notify};
+use tokio::time::Duration;
 use tracing::Instrument;
 
 pub struct DeadlineEvalCtx {
@@ -28,10 +30,10 @@ const GIT_READONLY_FLAGS: [&str; 5] = [
     "diff.autoRefreshIndex=false",
 ];
 
-fn rule_is_active(rule: &Value) -> bool {
+pub(crate) fn rule_is_active(rule: &Value) -> bool {
     let mode = rule.get("mode").and_then(|v| v.as_str()).unwrap_or("off");
-    if mode != "off" {
-        return true;
+    if mode == "off" {
+        return false;
     }
     rule.get("worktreeOnMerge")
         .and_then(|v| v.as_bool())
@@ -50,7 +52,84 @@ fn rule_is_active(rule: &Value) -> bool {
             .unwrap_or(false)
 }
 
-async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static str) {
+pub(crate) fn resolve_project_cleanup_rule(
+    global_rule: &Value,
+    settings: &Map<String, Value>,
+    candidates: &[&str],
+) -> Value {
+    let Some(ov_map) = settings
+        .get("projectCleanupOverrides")
+        .and_then(|v| v.as_object())
+    else {
+        return global_rule.clone();
+    };
+    let mut matched: Option<&Value> = None;
+    for raw in candidates {
+        let norm = normalize_folder(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        let prefixed = format!("local::{}", norm);
+        if let Some(v) = ov_map
+            .get(&prefixed)
+            .or_else(|| ov_map.get(&norm))
+            .or_else(|| ov_map.get(*raw))
+        {
+            matched = Some(v);
+            break;
+        }
+    }
+    let Some(ov) = matched else {
+        return global_rule.clone();
+    };
+    let ov_mode = ov.get("mode").and_then(|v| v.as_str()).unwrap_or("inherit");
+    if ov_mode == "off" {
+        return json!({ "mode": "off" });
+    }
+    if ov_mode == "custom" {
+        let mut merged = global_rule.as_object().cloned().unwrap_or_default();
+        if let Some(ov_obj) = ov.as_object() {
+            for (k, v) in ov_obj {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged.insert("mode".into(), json!("custom"));
+        return Value::Object(merged);
+    }
+    global_rule.clone()
+}
+
+fn any_cleanup_rule_active(settings: &Map<String, Value>) -> bool {
+    let global_rule = settings
+        .get("worktreeCleanup")
+        .cloned()
+        .unwrap_or(json!({}));
+    if rule_is_active(&global_rule) {
+        return true;
+    }
+    if let Some(ov_map) = settings
+        .get("projectCleanupOverrides")
+        .and_then(|v| v.as_object())
+    {
+        for ov in ov_map.values() {
+            if ov.get("mode").and_then(|v| v.as_str()) == Some("custom") {
+                let mut merged = global_rule.as_object().cloned().unwrap_or_default();
+                if let Some(ov_obj) = ov.as_object() {
+                    for (k, v) in ov_obj {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                merged.insert("mode".into(), json!("custom"));
+                if rule_is_active(&Value::Object(merged)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static str) {
     if folder.trim().is_empty() {
         return (false, "empty-path");
     }
@@ -84,15 +163,17 @@ async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static
     if rev_lines.len() != 2 {
         return (false, "not-git");
     }
-    let top_path = rev_lines[0];
-    let common_path = rev_lines[1];
-    if common_path == format!("{}/.git", top_path) {
+    let top_path = rev_lines[0].replace('\\', "/");
+    let common_path = rev_lines[1].replace('\\', "/");
+    let top_trimmed = top_path.trim_end_matches('/');
+    let common_trimmed = common_path.trim_end_matches('/');
+    if common_trimmed == format!("{}/.git", top_trimmed) {
         return (false, "main-checkout");
     }
-    let Some(main_repo) = common_path
+    let Some(main_repo) = common_trimmed
         .strip_suffix("/.git")
         .filter(|s| !s.is_empty())
-        .or_else(|| (!common_path.ends_with("/.git")).then_some(common_path))
+        .or_else(|| (!common_trimmed.ends_with("/.git")).then_some(common_trimmed))
     else {
         return (false, "not-git");
     };
@@ -101,7 +182,7 @@ async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static
     st_cmd
         .args(GIT_READONLY_FLAGS)
         .args(["status", "--porcelain", "-uall"])
-        .current_dir(top_path)
+        .current_dir(&top_path)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
@@ -126,7 +207,7 @@ async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static
 
     let mut rm_cmd = Command::new("git");
     rm_cmd
-        .args(["worktree", "remove", "--force", top_path])
+        .args(["worktree", "remove", "--force", &top_path])
         .current_dir(main_repo)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -150,8 +231,8 @@ pub async fn run_storage_cleanup(
     let span = tracing::info_span!("worker.scheduler.cleanup", force = force);
     async move {
     let settings = store.get_settings_map().unwrap_or_default();
-    let rule = settings.get("worktreeCleanup").cloned().unwrap_or(json!({}));
-    if !force && !rule_is_active(&rule) {
+    let global_rule = settings.get("worktreeCleanup").cloned().unwrap_or(json!({}));
+    if !force && !any_cleanup_rule_active(&settings) {
         return json!({
             "running": false,
             "lastRun": { "finishedAt": now_ms(), "counts": { "removed": 0, "kept": 0, "failed": 0 }, "entries": [] }
@@ -168,10 +249,6 @@ pub async fn run_storage_cleanup(
     let mut kept = 0i64;
     let mut entries = Vec::new();
 
-    let keep_when = rule
-        .get("worktreeKeepWhen")
-        .and_then(|v| v.as_str())
-        .unwrap_or("uncommitted-changes");
     let action = settings
         .get("settledThreadCleanupAction")
         .and_then(|v| v.as_str())
@@ -181,6 +258,7 @@ pub async fn run_storage_cleanup(
         if sp.machine.is_some() {
             continue;
         }
+        let norm_sp = normalize_folder(&sp.folder);
         for tab in &sp.tabs {
             let Some(mut meta) = threads.get(&tab.id).cloned() else {
                 continue;
@@ -209,12 +287,32 @@ pub async fn run_storage_cleanup(
                 .map(|s| s.cwd.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| sp.folder.clone());
-            let gi = git_cache.get(&format!("local::{}", folder));
+            let norm_folder = normalize_folder(&folder);
+            let gi = git_cache
+                .get(&format!("local::{}", norm_folder))
+                .or_else(|| git_cache.get(&format!("local::{}", folder)))
+                .or_else(|| git_cache.get(&format!("local::{}", norm_sp)));
             let pr = gi.and_then(|g| {
-                g.branch
-                    .as_ref()
-                    .and_then(|b| pr_cache.get(&format!("local::{}::{}", g.root, b)))
+                g.branch.as_ref().and_then(|b| {
+                    pr_cache
+                        .get(&format!("local::{}::{}", normalize_folder(&g.root), b))
+                        .or_else(|| pr_cache.get(&format!("local::{}::{}", g.root, b)))
+                })
             });
+
+            let eff_rule = if let Some(g) = gi {
+                resolve_project_cleanup_rule(&global_rule, &settings, &[&folder, &g.root, &sp.folder])
+            } else {
+                resolve_project_cleanup_rule(&global_rule, &settings, &[&folder, &sp.folder])
+            };
+            if !force && !rule_is_active(&eff_rule) {
+                continue;
+            }
+            let keep_when = eff_rule
+                .get("worktreeKeepWhen")
+                .and_then(|v| v.as_str())
+                .or_else(|| global_rule.get("worktreeKeepWhen").and_then(|v| v.as_str()))
+                .unwrap_or("uncommitted-changes");
 
             let inactive_days = (now - meta.last_activity_at.max(meta.updated_at)) as f64 / 86_400_000.0;
             let settled_days = if meta.settled {
@@ -224,26 +322,26 @@ pub async fn run_storage_cleanup(
             };
 
             let mut reason: Option<&str> = None;
-            if let Some(d) = rule.get("worktreeSettledAfterDays").and_then(|v| v.as_f64()) {
+            if let Some(d) = eff_rule.get("worktreeSettledAfterDays").and_then(|v| v.as_f64()) {
                 if meta.settled && settled_days >= d {
                     reason = Some("settled-days");
                 }
             }
             if reason.is_none() {
-                if let Some(d) = rule.get("worktreeAfterDays").and_then(|v| v.as_f64()) {
+                if let Some(d) = eff_rule.get("worktreeAfterDays").and_then(|v| v.as_f64()) {
                     if inactive_days >= d {
                         reason = Some("inactive-days");
                     }
                 }
             }
             if reason.is_none()
-                && rule.get("worktreeOnMerge").and_then(|v| v.as_bool()).unwrap_or(false)
+                && eff_rule.get("worktreeOnMerge").and_then(|v| v.as_bool()).unwrap_or(false)
                 && pr.and_then(|p| p.state.as_deref()) == Some("MERGED")
             {
                 reason = Some("pr-merged");
             }
             if reason.is_none()
-                && rule.get("worktreeUnchanged").and_then(|v| v.as_bool()).unwrap_or(false)
+                && eff_rule.get("worktreeUnchanged").and_then(|v| v.as_bool()).unwrap_or(false)
                 && gi.map(|g| g.is_worktree && g.ahead_count == 0).unwrap_or(false)
             {
                 reason = Some("unchanged");
@@ -261,7 +359,29 @@ pub async fn run_storage_cleanup(
                 continue;
             }
 
-            if action == "archive_thread" || action == "delete_thread" {
+            if action == "delete_thread" {
+                let mut seen_terms = HashSet::new();
+                for p in snap.panes.iter().filter(|p| p.tab == tab.id) {
+                    if let Some(ref addr) = p.terminal {
+                        if seen_terms.insert(addr.clone()) {
+                            let _ = core_client.kill_terminal(addr).await;
+                            let _ = core_client.rm_terminal(addr).await;
+                        }
+                    }
+                }
+                if let Ok(Some(ev)) = store.delete_thread(&tab.id) {
+                    let _ = events.send(DomainEvent::StatePatch {
+                        core_id: core_id.to_string(),
+                        machine: None,
+                        seq: ev.seq,
+                        kind: ev.kind,
+                        entity_id: ev.entity_id,
+                        payload: ev.payload,
+                    });
+                }
+                removed += 1;
+                entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "delete_thread", "reason": match_reason }));
+            } else if action == "archive_thread" {
                 meta.archived_at = Some(now);
                 meta.settled = true;
                 meta.updated_at = now;
@@ -277,7 +397,7 @@ pub async fn run_storage_cleanup(
                 }
                 let _ = unload_local_thread(store, core_client, events, core_id, &tab.id, true).await;
                 removed += 1;
-                entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": action, "reason": match_reason }));
+                entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "archive_thread", "reason": match_reason }));
             } else {
                 removed += 1;
                 entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "worktree_removed", "reason": match_reason }));
@@ -349,10 +469,16 @@ pub async fn evaluate_deadlines_with_ctx(
             .get("sidebarAutoSettleOnMerge")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let auto_settle_days = settings
-            .get("sidebarAutoSettleAfterDays")
+        let auto_settle_days = match settings.get("sidebarAutoSettleAfterDays") {
+            Some(Value::Null) => None,
+            Some(v) => v.as_i64().filter(|&d| d > 0),
+            None => Some(7),
+        };
+        let hysteresis_ms = settings
+            .get("workingHysteresisMs")
             .and_then(|v| v.as_i64())
-            .unwrap_or(7);
+            .unwrap_or(2000)
+            .clamp(0, 60_000);
         let keep_prs = settings
             .get("sidebarAutoSettleKeepPullRequests")
             .and_then(|v| v.as_bool())
@@ -369,12 +495,33 @@ pub async fn evaluate_deadlines_with_ctx(
             if sp.machine.is_some() {
                 continue;
             }
+            let norm_sp = normalize_folder(&sp.folder);
             for tab in &sp.tabs {
                 let Some(mut m) = threads.get(&tab.id).cloned() else {
                     continue;
                 };
                 let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
-                let has_live_term = tab_panes.iter().any(|p| p.terminal.is_some());
+                let has_live_term = tab_panes.iter().any(|p| {
+                    p.terminal
+                        .as_deref()
+                        .and_then(|a| snap.terminals.get(a))
+                        .is_some_and(|t| t.term_state != "finished")
+                });
+                let is_busy = tab_panes.iter().any(|p| {
+                    let s = p
+                        .terminal
+                        .as_ref()
+                        .and_then(|a| snap.terminals.get(a))
+                        .map(|t| t.status.as_str())
+                        .unwrap_or(p.status.as_str());
+                    matches!(s, "working" | "pending_approval" | "awaiting_input")
+                });
+                let is_snoozed = m.snoozed_until.is_some() && !m.woke_from_snooze;
+                if m.last_status == "working" {
+                    if let Some(left_at) = m.working_left_at {
+                        push_dl(left_at + hysteresis_ms);
+                    }
+                }
                 let cwd = m
                     .snapshot
                     .as_ref()
@@ -387,11 +534,17 @@ pub async fn evaluate_deadlines_with_ctx(
                             .map(|p| p.cwd.clone())
                     })
                     .unwrap_or_else(|| sp.folder.clone());
-                let gi = git_cache.get(&format!("local::{}", cwd));
+                let norm_cwd = normalize_folder(&cwd);
+                let gi = git_cache
+                    .get(&format!("local::{}", norm_cwd))
+                    .or_else(|| git_cache.get(&format!("local::{}", cwd)))
+                    .or_else(|| git_cache.get(&format!("local::{}", norm_sp)));
                 let pr = gi.and_then(|g| {
-                    g.branch
-                        .as_ref()
-                        .and_then(|b| pr_cache.get(&format!("local::{}::{}", g.root, b)))
+                    g.branch.as_ref().and_then(|b| {
+                        pr_cache
+                            .get(&format!("local::{}::{}", normalize_folder(&g.root), b))
+                            .or_else(|| pr_cache.get(&format!("local::{}::{}", g.root, b)))
+                    })
                 });
 
                 // 1. Wake snoozed threads
@@ -421,7 +574,13 @@ pub async fn evaluate_deadlines_with_ctx(
                 }
 
                 // 2. Auto-settle on merged/closed PR
-                if auto_settle_on_merge && !m.settled && m.archived_at.is_none() {
+                if auto_settle_on_merge
+                    && !m.settled
+                    && m.pinned_at.is_none()
+                    && m.archived_at.is_none()
+                    && !is_busy
+                    && !is_snoozed
+                {
                     if let Some(pr_rec) = pr {
                         if !pr_rec.none {
                             if let Some(st_str) = pr_rec.state.as_deref() {
@@ -436,7 +595,6 @@ pub async fn evaluate_deadlines_with_ctx(
                                         }
                                         .into(),
                                     );
-                                    m.pinned_at = None;
                                     m.updated_at = now;
                                     if let Ok(ev) = store.upsert_thread(&m) {
                                         let _ = events.send(DomainEvent::StatePatch {
@@ -455,35 +613,38 @@ pub async fn evaluate_deadlines_with_ctx(
                 }
 
                 // 3. Auto-settle after N inactive days
-                if auto_settle_days > 0
-                    && !m.settled
-                    && m.pinned_at.is_none()
-                    && m.archived_at.is_none()
-                {
-                    let due = m.last_activity_at + auto_settle_days * 86_400_000;
-                    if due <= now {
-                        let has_open_pr = keep_prs
-                            && pr
-                                .map(|p| !p.none && p.state.as_deref() == Some("OPEN"))
-                                .unwrap_or(false);
-                        if !has_open_pr {
-                            m.settled = true;
-                            m.settled_at = Some(now);
-                            m.settled_reason = Some("inactive".into());
-                            m.updated_at = now;
-                            if let Ok(ev) = store.upsert_thread(&m) {
-                                let _ = events.send(DomainEvent::StatePatch {
-                                    core_id: core_id.to_string(),
-                                    machine: None,
-                                    seq: ev.seq,
-                                    kind: ev.kind,
-                                    entity_id: ev.entity_id,
-                                    payload: ev.payload,
-                                });
+                if let Some(days) = auto_settle_days {
+                    if !m.settled
+                        && m.pinned_at.is_none()
+                        && m.archived_at.is_none()
+                        && !is_busy
+                        && !is_snoozed
+                    {
+                        let due = m.last_activity_at + days * 86_400_000;
+                        if due <= now {
+                            let has_open_pr = keep_prs
+                                && pr
+                                    .map(|p| !p.none && p.state.as_deref() == Some("OPEN"))
+                                    .unwrap_or(false);
+                            if !has_open_pr {
+                                m.settled = true;
+                                m.settled_at = Some(now);
+                                m.settled_reason = Some("inactive".into());
+                                m.updated_at = now;
+                                if let Ok(ev) = store.upsert_thread(&m) {
+                                    let _ = events.send(DomainEvent::StatePatch {
+                                        core_id: core_id.to_string(),
+                                        machine: None,
+                                        seq: ev.seq,
+                                        kind: ev.kind,
+                                        entity_id: ev.entity_id,
+                                        payload: ev.payload,
+                                    });
+                                }
                             }
+                        } else {
+                            push_dl(due);
                         }
-                    } else {
-                        push_dl(due);
                     }
                 }
 
@@ -516,6 +677,7 @@ pub async fn evaluate_deadlines_with_ctx(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_background_loop(
     store: Arc<Store>,
     core_client: Arc<CoreClient>,
@@ -523,19 +685,22 @@ pub fn spawn_background_loop(
     events: EventBus,
     core_id_fn: Arc<dyn Fn() -> String + Send + Sync>,
     app_home: std::path::PathBuf,
+    wake_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         let mut core_rx = core_client.subscribe_updates();
-        let mut periodic = tokio::time::interval(Duration::from_secs(60));
-        periodic.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        periodic.tick().await;
+        let mut last_pr_poll_ms = now_ms();
+        let mut last_cleanup_ms = now_ms();
         let mut trigger: &'static str = "initial";
         let mut next_force_git = false;
         let mut rec_state = ReconcileState::default();
 
         loop {
             let force_git = std::mem::take(&mut next_force_git);
+            if force_git {
+                last_pr_poll_ms = now_ms();
+            }
             let cid = core_id_fn();
             let cycle_span = tracing::info_span!(
                 "worker.scheduler.cycle",
@@ -560,9 +725,47 @@ pub fn spawn_background_loop(
             .instrument(cycle_span)
             .await;
 
-            let sleep_ms = next_dl
-                .map(|dl| (dl - now_ms()).clamp(100, 30_000) as u64)
-                .unwrap_or(30_000);
+            let settings = store.get_settings_map().unwrap_or_default();
+            let cleanup_active = any_cleanup_rule_active(&settings);
+            let now = now_ms();
+            if cleanup_active && now - last_cleanup_ms >= 900_000 {
+                let _ = run_storage_cleanup(&store, &core_client, &events, &cid, false).await;
+                last_cleanup_ms = now_ms();
+            }
+
+            let pr_poll_ms = settings
+                .get("prPollSeconds")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(60)
+                .clamp(10, 3600)
+                * 1000;
+            let has_local_git = store
+                .list_git_cache()
+                .map(|m| m.values().any(|g| g.is_git))
+                .unwrap_or(false);
+            let pr_due_at = if has_local_git {
+                Some(last_pr_poll_ms + pr_poll_ms)
+            } else {
+                None
+            };
+            let cleanup_due_at = if cleanup_active {
+                Some(last_cleanup_ms + 900_000)
+            } else {
+                None
+            };
+
+            let mut wake_at: Option<i64> = next_dl;
+            for cand in [pr_due_at, cleanup_due_at].into_iter().flatten() {
+                wake_at = Some(wake_at.map(|cur| cur.min(cand)).unwrap_or(cand));
+            }
+            let now_after = now_ms();
+            let sleep_ms = wake_at
+                .map(|dl| (dl - now_after).clamp(100, 3_600_000) as u64)
+                .unwrap_or(3_600_000);
+            let woke_for_pr = pr_due_at
+                .zip(wake_at)
+                .map(|(pr_at, wk)| pr_at <= wk)
+                .unwrap_or(false);
 
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -572,11 +775,11 @@ pub fn spawn_background_loop(
                 }
                 _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {
                     trigger = "timeout";
-                    next_force_git = false;
+                    next_force_git = woke_for_pr && now_ms() >= last_pr_poll_ms + pr_poll_ms;
                 }
-                _ = periodic.tick() => {
-                    trigger = "periodic";
-                    next_force_git = true;
+                _ = wake_notify.notified() => {
+                    trigger = "wake";
+                    next_force_git = false;
                 }
                 ev = core_rx.recv() => {
                     trigger = "core_event";
@@ -654,5 +857,36 @@ mod tests {
             (true, "removed")
         );
         assert!(!wt.exists());
+    }
+
+    #[test]
+    fn rule_is_active_respects_mode_off_and_project_overrides() {
+        assert!(!rule_is_active(&json!({
+            "mode": "off",
+            "worktreeOnMerge": true,
+            "worktreeAfterDays": 7,
+            "worktreeSettledAfterDays": 1,
+            "worktreeUnchanged": true
+        })));
+        assert!(!rule_is_active(&json!({ "mode": "custom" })));
+        assert!(rule_is_active(
+            &json!({ "mode": "custom", "worktreeAfterDays": 3 })
+        ));
+
+        let mut settings = Map::new();
+        settings.insert(
+            "worktreeCleanup".into(),
+            json!({ "mode": "off", "worktreeAfterDays": 7 }),
+        );
+        assert!(!any_cleanup_rule_active(&settings));
+        settings.insert(
+            "projectCleanupOverrides".into(),
+            json!({ "local::/tmp/repo": { "mode": "custom", "worktreeAfterDays": 1 } }),
+        );
+        assert!(any_cleanup_rule_active(&settings));
+        let eff =
+            resolve_project_cleanup_rule(&settings["worktreeCleanup"], &settings, &["/tmp/repo/"]);
+        assert_eq!(eff["mode"], json!("custom"));
+        assert_eq!(eff["worktreeAfterDays"], json!(1));
     }
 }

@@ -166,6 +166,28 @@ export function openExternalUrl(url, cx = null) {
   else exec("xdg-open", [u]).catch(() => {});
 }
 
+function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(String(str ?? ""));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  if (typeof btoa === "function") return btoa(bin);
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const trip = (a << 16) | (b << 8) | c;
+    out += chars[(trip >> 18) & 63];
+    out += chars[(trip >> 12) & 63];
+    out += i + 1 < bytes.length ? chars[(trip >> 6) & 63] : "=";
+    out += i + 2 < bytes.length ? chars[trip & 63] : "=";
+  }
+  return out;
+}
+
 export function copyToClipboard(text, cx = null) {
   const val = String(text ?? "");
   if (typeof cx?.write_to_clipboard === "function") {
@@ -176,7 +198,14 @@ export function copyToClipboard(text, cx = null) {
   if (plat === "macos") {
     exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", val]).catch(() => {});
   } else if (plat === "windows") {
-    exec("sh", ["-c", 'printf %s "$1" | clip.exe', "sh", val]).catch(() => {});
+    const b64 = utf8ToBase64(val);
+    exec("powershell", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "param($b) Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)))",
+      b64,
+    ]).catch(() => {});
   } else {
     exec("sh", ["-c", 'if command -v wl-copy >/dev/null 2>&1; then printf %s "$1" | wl-copy; elif command -v xclip >/dev/null 2>&1; then printf %s "$1" | xclip -selection clipboard; elif command -v xsel >/dev/null 2>&1; then printf %s "$1" | xsel --clipboard --input; fi', "sh", val]).catch(() => {});
   }
@@ -359,8 +388,21 @@ export function detectAgentKind(raw) {
   if (s.includes("antigravity") || s === "agy" || s.startsWith("agy ")) return "agy";
   if (s.includes("claude")) return "claude";
   if (s.includes("codex")) return "codex";
-  if (s === "omo" || s.includes("/omo") || s.includes("oh-my-opencode") || s.includes("oh-my-openagent")) return "omo";
-  if (s === "omp" || s.includes("/omp") || s.includes("oh-my-pi")) return "omp";
+  if (
+    s === "omo" ||
+    s.startsWith("omo ") ||
+    s.includes("/omo") ||
+    s.includes("\\omo") ||
+    s.includes("omo-native") ||
+    s.includes("opencode") ||
+    s.includes("oh-my-opencode") ||
+    s.includes("oh-my-openagent")
+  ) {
+    return "omo";
+  }
+  if (s === "omp" || s.startsWith("omp ") || s.includes("/omp") || s.includes("\\omp") || s.includes("oh-my-pi")) {
+    return "omp";
+  }
   return null;
 }
 
@@ -522,7 +564,7 @@ export function isHomeFolder(folder, machineHome = null) {
   if (localHome && norm === localHome) return true;
   const mh = normalizeFolderPath(machineHome || "");
   if (mh && norm === mh) return true;
-  return /^\/(Users|home)\/[^/]+$/.test(norm);
+  return /^\/(Users|home)\/[^/]+$/.test(norm) || /^[a-zA-Z]:\/(?:Users|home)\/[^/]+$/i.test(norm);
 }
 
 function matchesConfiguredBasePrefix(normFolder, settingVal) {
@@ -1341,9 +1383,10 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "machineSettings",
 ]);
 
-function pickKeys(src, keySet) {
+function pickKeys(src, keys) {
   const out = {};
-  if (!src || typeof src !== "object") return out;
+  if (!src || typeof src !== "object" || !keys) return out;
+  const keySet = keys instanceof Set ? keys : new Set(keys);
   for (const k of Object.keys(src)) {
     if (keySet.has(k) && src[k] !== undefined) {
       out[k] = src[k];
@@ -1363,6 +1406,9 @@ export const MACHINE_SCOPED_KEYS = [
   "unloadSnoozedWhenIdle",
   "autoResumeOnUnsettle",
   "omoCloseDaemonOnUnload",
+  "sidebarAutoSettleOnMerge",
+  "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleKeepPullRequests",
 ];
 
 export const DEFAULT_SETTINGS = {
@@ -1524,8 +1570,10 @@ export async function detectSystemLocale() {
     if (r?.code === 0 && r.stdout) raw = r.stdout.trim();
   }
   if (!raw) {
-    const rPosix = await exec("sh", ["-c", 'printf %s "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"'], { timeout: 3000 }).catch(() => null);
-    if (rPosix?.code === 0 && rPosix.stdout) raw = rPosix.stdout.trim();
+    const rPosix = await exec("sh", ["-c", 'printf %s "${LC_ALL:-${LC_MESSAGES:-${LANGUAGE:-${LANG:-}}}}"'], { timeout: 3000 }).catch(() => null);
+    if (rPosix?.code === 0 && rPosix.stdout) {
+      raw = rPosix.stdout.trim().split(":")[0];
+    }
   }
   const detected = normalizeLocale(raw) || "en";
   if (shared("keep.systemLocale") !== detected) {
@@ -1723,9 +1771,13 @@ let _daemonSyncOwner = false;
 let _syncUnsubStatus = null;
 let _syncUnsubEvent = null;
 let _daemonSnapshotPromise = null;
+let _lastSyncedLocalCoreId = null;
+let _lastHandledReconnectTs = 0;
+let _toastTimer = null;
 const _daemonHomeCache = new Map();
 const _lastSeqByCore = new Map();
 const _dormantAckPending = new Set();
+const _resumingTabs = new Set();
 
 function resolveDaemonTarget(machine = null) {
   const m = typeof machine === "string" ? machine.trim() : "";
@@ -1817,6 +1869,7 @@ function applyServerFullSnapshot(snapRes) {
   }
   if (!snapRes.machines || typeof snapRes.machines !== "object") return;
   const localCoreId = snapRes.local_core_id || _daemonClient?.statusInfo?.localCoreId || null;
+  if (localCoreId) _lastSyncedLocalCoreId = localCoreId;
   const machinesMap = snapRes.machines || {};
   const mergedProjects = {};
   const mergedThreads = {};
@@ -1868,7 +1921,11 @@ function applyServerFullSnapshot(snapRes) {
       if (Array.isArray(mSnap.machines)) mergedMachines = mSnap.machines;
       if (mSnap.cleanup && typeof mSnap.cleanup === "object") mergedCleanup = mSnap.cleanup;
     } else if (mAlias && mSnap.settings && typeof mSnap.settings === "object") {
-      remoteMachineSettings[normalizeMachineKey(mAlias)] = pickKeys(mSnap.settings, MACHINE_SCOPED_KEYS);
+      const ovSrc =
+        mSnap.settings_overrides && typeof mSnap.settings_overrides === "object"
+          ? mSnap.settings_overrides
+          : mSnap.settings;
+      remoteMachineSettings[normalizeMachineKey(mAlias)] = pickKeys(ovSrc, MACHINE_SCOPED_KEYS);
     }
   }
 
@@ -1941,8 +1998,12 @@ function applySingleMachineSnapshot(coreId, mSnap) {
     if (isLocal) {
       mergeSyncedSettingsIntoShared(mSnap.settings, null);
     } else if (mAlias) {
+      const ovSrc =
+        mSnap.settings_overrides && typeof mSnap.settings_overrides === "object"
+          ? mSnap.settings_overrides
+          : mSnap.settings;
       mergeSyncedSettingsIntoShared(shared("keep.syncedSettings") || {}, {
-        [normalizeMachineKey(mAlias)]: pickKeys(mSnap.settings, MACHINE_SCOPED_KEYS),
+        [normalizeMachineKey(mAlias)]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS),
       });
     }
   }
@@ -1962,11 +2023,16 @@ function applyStatePatchEvent(ev) {
 
   if (kind === "update_settings") {
     if (payload && typeof payload === "object") {
+      const { __settingsOverrides, ...cleanPayload } = payload;
       if (!mAlias) {
-        mergeSyncedSettingsIntoShared(payload, null);
+        mergeSyncedSettingsIntoShared(cleanPayload, null);
       } else {
+        const ovSrc =
+          __settingsOverrides && typeof __settingsOverrides === "object"
+            ? __settingsOverrides
+            : cleanPayload;
         mergeSyncedSettingsIntoShared(shared("keep.syncedSettings") || {}, {
-          [normalizeMachineKey(mAlias)]: pickKeys(payload, MACHINE_SCOPED_KEYS),
+          [normalizeMachineKey(mAlias)]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS),
         });
       }
     }
@@ -2008,9 +2074,45 @@ async function syncSnapshotFromDaemon(cx = null) {
   if (_daemonSnapshotPromise) return _daemonSnapshotPromise;
   _daemonSnapshotPromise = (async () => {
     try {
+      const localCid = _daemonClient.statusInfo?.localCoreId || null;
+      const lastSeq = localCid ? _lastSeqByCore.get(localCid) : undefined;
+      if (localCid && localCid === _lastSyncedLocalCoreId && Number.isFinite(lastSeq) && lastSeq > 0) {
+        try {
+          const deltaRes = await _daemonClient.syncSince(null, lastSeq);
+          if (deltaRes?.mode === "delta" && Array.isArray(deltaRes.events)) {
+            const evCid = deltaRes.core_id || localCid;
+            for (const ev of deltaRes.events) {
+              applyStatePatchEvent({
+                type: "event",
+                event: "state.patch",
+                core_id: evCid,
+                seq: ev.seq,
+                data: { ...ev, machine: null },
+              });
+            }
+            if (Number.isFinite(deltaRes.head_seq)) {
+              _lastSeqByCore.set(evCid, deltaRes.head_seq);
+            }
+            refreshDaemonPeers().catch(() => {});
+            reconcileDormantPanes();
+            syncHostChrome();
+            cx?.notify?.();
+            return;
+          }
+          if (deltaRes?.mode === "snapshot" && deltaRes.snapshot) {
+            applySingleMachineSnapshot(deltaRes.core_id || localCid, deltaRes.snapshot);
+            refreshDaemonPeers().catch(() => {});
+            reconcileDormantPanes();
+            syncHostChrome();
+            cx?.notify?.();
+            return;
+          }
+        } catch {}
+      }
       const snapRes = await _daemonClient.getSnapshot(null);
       applyServerFullSnapshot(snapRes);
       reconcileDormantPanes();
+      syncHostChrome();
       cx?.notify?.();
     } catch {} finally {
       _daemonSnapshotPromise = null;
@@ -2107,6 +2209,16 @@ export function reconcileDormantPanes() {
       }
     }
   }
+  syncHostChrome();
+}
+
+export function checkPendingDaemonReconnect() {
+  if (!_daemonSyncOwner || !_daemonClient) return;
+  const reqTs = Number(shared("keep.daemonReconnectReq")?.ts) || 0;
+  if (reqTs > _lastHandledReconnectTs) {
+    _lastHandledReconnectTs = reqTs;
+    _daemonClient.reconnect().catch(() => {});
+  }
 }
 
 export function startDaemonSync(cx = null) {
@@ -2123,6 +2235,8 @@ export function startDaemonSync(cx = null) {
     setShared("keep.daemonStatus", st);
     if (st.status === "connected") {
       syncSnapshotFromDaemon(cx);
+    } else {
+      syncHostChrome();
     }
     cx?.notify?.();
   });
@@ -2161,14 +2275,27 @@ export function stopDaemonSync({ disconnect = true } = {}) {
   if (disconnect && _daemonClient) {
     _daemonClient.disconnect({ keepReconnectFalse: true }).catch(() => {});
     _daemonClient = null;
+    const curSt = getDaemonStatus();
+    if (curSt.status === "connected" || curSt.status === "connecting") {
+      setShared("keep.daemonStatus", {
+        ...curSt,
+        status: "disconnected",
+        errorCode: null,
+        message: null,
+      });
+    }
   }
 }
 
 export async function reconnectDaemon() {
   if (typeof checking === "function" && checking()) return null;
-  const c = ensureRpcClient();
-  if (!c) return null;
-  return c.reconnect().catch(() => getDaemonStatus());
+  const reqTs = Date.now();
+  setShared("keep.daemonReconnectReq", { ts: reqTs });
+  if (_daemonSyncOwner && _daemonClient) {
+    _lastHandledReconnectTs = reqTs;
+    return _daemonClient.reconnect().catch(() => getDaemonStatus());
+  }
+  return getDaemonStatus();
 }
 
 export async function refreshDaemonPeers() {
@@ -2292,12 +2419,29 @@ export function setUi(patch) {
 }
 
 export function showToast(message, undoAction = null) {
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  if (_toastTimer) {
+    clearTimeout(_toastTimer);
+    _toastTimer = null;
+  }
   mutateState((st) => {
-    st.ui.toast = { id: `${Date.now()}`, message, undoAction, createdAt: Date.now() };
+    st.ui.toast = { id, message, undoAction, createdAt: Date.now() };
   });
+  if (!(typeof checking === "function" && checking())) {
+    _toastTimer = setTimeout(() => {
+      _toastTimer = null;
+      if (getState().ui.toast?.id === id) {
+        clearToast();
+      }
+    }, 5000);
+  }
 }
 
 export function clearToast() {
+  if (_toastTimer) {
+    clearTimeout(_toastTimer);
+    _toastTimer = null;
+  }
   setUi({ toast: null });
 }
 
@@ -2609,12 +2753,23 @@ export function getMachineOptions() {
   ];
 }
 
+export function isWindowsDrivePath(p) {
+  return /^[a-zA-Z]:([\\/]|$)/.test(String(p || "").trim());
+}
+
+export function isWindowsDriveRoot(p) {
+  return /^[a-zA-Z]:[\\/]?$/.test(String(p || "").trim());
+}
+
 export function parentDir(p) {
-  if (!p || p === "/") return "/";
-  if (p === "~") return "~";
-  const clean = p.replace(/\/+$/, "");
+  const clean = normalizeFolderPath(p);
+  if (!clean || clean === "/") return "/";
+  if (clean === "~") return "~";
+  if (/^[a-zA-Z]:\/$/.test(clean)) return clean;
   const idx = clean.lastIndexOf("/");
-  if (idx <= 0) return clean.startsWith("/") ? "/" : "~";
+  if (idx < 0) return "~";
+  if (idx === 0) return "/";
+  if (/^[a-zA-Z]:$/.test(clean.slice(0, idx))) return `${clean.slice(0, idx)}/`;
   return clean.slice(0, idx);
 }
 
@@ -2633,14 +2788,14 @@ export async function resolveMachineHome(on = null) {
 }
 
 export async function expandMachinePath(rawPath, on = null) {
-  const s = String(rawPath || "").trim();
+  const s = String(rawPath || "").trim().replace(/\\/g, "/");
   if (!s) return "";
   if (s === "~" || s.startsWith("~/")) {
-    const h = await resolveMachineHome(on);
-    const expanded = s === "~" ? h : `${h.replace(/\/+$/, "")}/${s.slice(2)}`;
-    return expanded.length > 1 ? expanded.replace(/\/+$/, "") : expanded;
+    const h = normalizeFolderPath(await resolveMachineHome(on));
+    const expanded = s === "~" ? h : `${h === "/" ? "" : h}/${s.slice(2)}`;
+    return normalizeFolderPath(expanded);
   }
-  return s.length > 1 ? s.replace(/\/+$/, "") : s;
+  return normalizeFolderPath(s);
 }
 
 export function resolveConfiguredBaseDir(settingVal, fallbackRel, machine = null, machineHome = null, allowRemoteAbs = false) {
@@ -2929,6 +3084,18 @@ export async function fetchGitDiff(cwd, on = null) {
   return { cwd: target, repoRoot: null, statusLines: [], diffLines: [] };
 }
 
+export async function readMachineFile(rawPath, on = null, maxBytes = 524288) {
+  const target = String(rawPath || "").trim();
+  if (!target || (typeof checking === "function" && checking())) {
+    return null;
+  }
+  try {
+    const res = await sendDaemonRpc((c) => c.fsRead(target, maxBytes, resolveDaemonTarget(on)));
+    if (res && typeof res === "object") return res;
+  } catch {}
+  return null;
+}
+
 export async function probeMachineAgents(on = null) {
   if (typeof checking === "function" && checking()) {
     return { agents: [], home: "" };
@@ -2973,8 +3140,9 @@ export async function listMachinePrs(locs = []) {
 }
 
 export function normalizeFolderPath(p) {
-  const s = String(p || "").trim();
+  const s = String(p || "").trim().replace(/\\/g, "/");
   if (!s) return "";
+  if (/^[a-zA-Z]:\/?$/.test(s)) return `${s[0]}:/`;
   return s.length > 1 ? s.replace(/\/+$/, "") : s;
 }
 
@@ -3397,7 +3565,7 @@ export function lookupThreadMeta(threadsMap, tabId) {
 const GENERIC_SHELL_OR_AGENT_TITLE_RE = /^(?:Thread\s+\d+|New thread|keep-dormant|Terminal|zsh|bash|sh|fish|tmux|login|Claude Code|OpenAI Codex|Codex|Antigravity|oh-my-pi|OmO)$/i;
 const USER_HOST_TITLE_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::.*)?$/;
 const HARNESS_PREFIX_RE = /^(?:π|claude|codex|omp|omo|agy|opencode)\s*[>:|·-]\s*/i;
-const SPINNER_PREFIX_RE = /^[\s\u2800-\u28ff✓✔✕✖✗✘●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]+/;
+const SPINNER_PREFIX_RE = /^[\s\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]+/;
 const WORKTREE_SLUG_TITLE_RE = /^keep-[a-z0-9]{6,}$/i;
 
 function folderLeafName(p) {
@@ -3429,7 +3597,7 @@ function isAutoTabPlaceholder(tabName, spaceName = "") {
   const n = String(tabName || "").trim();
   if (!n) return true;
   if (/^\d+$/.test(n) || /^(?:Thread\s+\d+|New thread|keep-dormant)$/i.test(n) || WORKTREE_SLUG_TITLE_RE.test(n)) return true;
-  if (/^[\u2800-\u28ff✓✔✕✖✗✘●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*/.test(n)) return true;
+  if (/^[\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*/.test(n)) return true;
   if (spaceName && n === String(spaceName).trim()) return true;
   return false;
 }
@@ -3631,12 +3799,19 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
     : extractSessionTitleFromPane(panesOfTab, agentMap, { cwd: cwd || space?.folder || "", spaceFolder: space?.folder || "" });
   const title = isManualTitle
     ? (tab?.named ? tab.name : "") || meta?.title || "Thread"
-    : liveSessionTitle ||
-      meta?.jsonlTitle ||
-      (tab?.named && tab.name && !isAutoTabPlaceholder(tab.name, space?.name) ? tab.name : "") ||
-      (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
-      (space?.name && space.name !== "No project" ? `${space.name}` : "") ||
-      (tab?.name && tab.name !== String(tab?.index) ? tab.name : `Thread ${tab?.index || 1}`);
+    : agentKind === "agy"
+      ? meta?.jsonlTitle ||
+        liveSessionTitle ||
+        (tab?.named && tab.name && !isAutoTabPlaceholder(tab.name, space?.name) ? tab.name : "") ||
+        (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
+        (space?.name && space.name !== "No project" ? `${space.name}` : "") ||
+        (tab?.name && tab.name !== String(tab?.index) ? tab.name : `Thread ${tab?.index || 1}`)
+      : liveSessionTitle ||
+        meta?.jsonlTitle ||
+        (tab?.named && tab.name && !isAutoTabPlaceholder(tab.name, space?.name) ? tab.name : "") ||
+        (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
+        (space?.name && space.name !== "No project" ? `${space.name}` : "") ||
+        (tab?.name && tab.name !== String(tab?.index) ? tab.name : `Thread ${tab?.index || 1}`);
 
   const baseItem = {
     tabId: tab?.id || meta?.id,
@@ -3713,7 +3888,13 @@ function getTabMachine(tabId) {
   const sp = spaces().find((s) => s.tabs?.some((t) => t.id === tabId));
   if (sp?.machine) return sp.machine;
   const st = getState();
-  return lookupThreadMeta(st.threads, tabId)?.snapshot?.machine ?? sp?.machine ?? null;
+  const fromMeta = lookupThreadMeta(st.threads, tabId)?.snapshot?.machine ?? sp?.machine ?? null;
+  if (fromMeta) return fromMeta;
+  if (typeof tabId === "string") {
+    const idx = tabId.indexOf("/");
+    if (idx > 0) return tabId.slice(0, idx);
+  }
+  return null;
 }
 
 export function pinThread(tabId) {
@@ -3793,7 +3974,7 @@ export function settleThread(tabId, reason = "manual") {
   showToast(t("toast.settled"), prev ? { type: "restore_thread_meta", tabId, prev } : null);
 }
 
-export function unsettleThread(tabId) {
+export function unsettleThread(tabId, { skipAutoResume = false } = {}) {
   const now = Date.now();
   const machine = getTabMachine(tabId);
   const ms = getMachineSettings(machine);
@@ -3806,7 +3987,7 @@ export function unsettleThread(tabId) {
     m.settledWhileWorking = false;
     m.updatedAt = now;
     st.threads[tabId] = m;
-    shouldResume = Boolean(m.unloaded && ms.autoResumeOnUnsettle);
+    shouldResume = !skipAutoResume && Boolean(m.unloaded && ms.autoResumeOnUnsettle);
   });
   run("tab.unsettle", { id: tabId });
   sendDaemonRpc((c) => c.settleThread(wireTabIdForMachine(tabId, machine), false, null, resolveDaemonTarget(machine))).catch(() => {});
@@ -3995,7 +4176,7 @@ export function selectThread(tabId) {
 }
 
 // =========================================================================
-// Strategy A: Memory Unload & Exact Session Resume
+// Memory Unload & Exact Session Resume
 // =========================================================================
 
 export async function unloadThread(tabId, forceAllowActive = false) {
@@ -4122,16 +4303,15 @@ export function buildResumeCommand(snapshot) {
   if (isRemote) {
     const prep = 'd="$1"; shift; case "$d" in ""|"~") d="$HOME" ;; "~"/*) d="$HOME/${d#?/}" ;; esac; cd -- "$d" 2>/dev/null || true';
     if (agent === "claude") {
-      const runClause =
-        snapshot?.sessionFileExists && sid
-          ? 'p="$HOME/.config/herdr-app/agent-hooks/claude-plugin"; if [ -d "$p" ]; then claude --plugin-dir "$p" --resume "$1"; else claude --resume "$1"; fi'
-          : 'p="$HOME/.config/herdr-app/agent-hooks/claude-plugin"; if [ -d "$p" ]; then claude --plugin-dir "$p"; else claude; fi';
-      const args = snapshot?.sessionFileExists && sid ? [cwd, sid] : [cwd];
+      const runClause = sid
+        ? 'p="$HOME/.config/herdr-app/agent-hooks/claude-plugin"; if [ -d "$p" ]; then claude --plugin-dir "$p" --resume "$1"; else claude --resume "$1"; fi'
+        : 'p="$HOME/.config/herdr-app/agent-hooks/claude-plugin"; if [ -d "$p" ]; then claude --plugin-dir "$p"; else claude; fi';
+      const args = sid ? [cwd, sid] : [cwd];
       return ["sh", "-lc", `${prep}; ${runClause}; exec "\${SHELL:-/bin/sh}" -l`, "sh", ...args];
     }
     let remoteArgv = null;
     if (agent === "agy") remoteArgv = sid ? ["agy", "--conversation", sid] : ["agy", "--continue"];
-    else if (agent === "codex") remoteArgv = snapshot?.sessionFileExists && sid ? ["codex", "--no-daemon", "resume", sid] : ["codex", "--no-daemon"];
+    else if (agent === "codex") remoteArgv = sid ? ["codex", "--no-daemon", "resume", sid] : ["codex", "--no-daemon"];
     else if (agent === "omp") remoteArgv = snapshot?.sessionFileExists && sfile ? ["omp", `--resume=${sfile}`] : ["omp"];
     else if (agent === "omo") remoteArgv = snapshot?.sessionFileExists && sfile ? ["omo", "--session", sfile] : ["omo"];
 
@@ -4146,17 +4326,26 @@ export function buildResumeCommand(snapshot) {
     agentArgv = sid ? ["agy", "--conversation", sid] : ["agy", "--continue"];
   } else if (agent === "claude") {
     const pluginDir = getClaudePluginDir();
-    agentArgv = snapshot?.sessionFileExists && sid
+    agentArgv = sid
       ? ["claude", "--plugin-dir", pluginDir, "--resume", sid]
       : ["claude", "--plugin-dir", pluginDir];
   } else if (agent === "codex") {
-    agentArgv = snapshot?.sessionFileExists && sid ? ["codex", "--no-daemon", "resume", sid] : ["codex", "--no-daemon"];
+    agentArgv = sid ? ["codex", "--no-daemon", "resume", sid] : ["codex", "--no-daemon"];
   } else if (agent === "omp") {
     const target = snapshot?.sessionFileExists && sfile ? sfile : null;
     agentArgv = target ? ["omp", `--resume=${target}`] : ["omp"];
   } else if (agent === "omo") {
     const target = snapshot?.sessionFileExists && sfile ? sfile : null;
     agentArgv = target ? ["omo", "--session", target] : ["omo"];
+  }
+
+  if (hostWindow()?.platform === "windows") {
+    const psQuote = (v) => `'${String(v ?? "").replace(/'/g, "''")}'`;
+    const cdStmt = `Set-Location -LiteralPath ${psQuote(cwd)} -ErrorAction SilentlyContinue`;
+    const script = agentArgv && agentArgv.length > 0
+      ? `${cdStmt}; & ${agentArgv.map(psQuote).join(" ")}`
+      : cdStmt;
+    return ["powershell.exe", "-NoLogo", "-NoExit", "-Command", script];
   }
 
   // Wrap inside user's login interactive shell ($SHELL, falling back to /bin/sh) so exiting the agent drops to a clean shell instead of closing pane
@@ -4195,6 +4384,8 @@ export function resumeThread(tabId, fallbackSnapshot = null) {
     });
     return;
   }
+  if (_resumingTabs.has(metaKey)) return;
+  if (meta?.resuming && Date.now() - (meta.resuming.startedAt || 0) < 4000) return;
 
   const spFallback = spaces().find((sp) => sp.tabs?.some((tb) => tb.id === tabId || normalizeTabId(tb.id) === normalizeTabId(tabId)));
   const machine = meta?.snapshot?.machine ?? fallbackSnapshot?.machine ?? spFallback?.machine ?? null;
@@ -4209,6 +4400,7 @@ export function resumeThread(tabId, fallbackSnapshot = null) {
   const dormant = tabPanes.find((p) => p.mod === "keep-dormant") || tabPanes[0];
   if (!dormant) return;
 
+  _resumingTabs.add(metaKey);
   mutateState((draft) => {
     const m = draft.threads[metaKey] || { id: metaKey, createdAt: Date.now() };
     m.snapshot = { ...(m.snapshot || {}), ...mergedSnapshot };
@@ -4218,9 +4410,12 @@ export function resumeThread(tabId, fallbackSnapshot = null) {
     draft.threads[metaKey] = m;
   });
 
-  if (_daemonClient?.isConnected() && !(typeof checking === "function" && checking())) {
-    _daemonClient
-      .resumeThread(wireTabIdForMachine(metaKey, machine), mergedSnapshot, resolveDaemonTarget(machine))
+  const dStatus = getDaemonStatus();
+  const canUseDaemon =
+    !(typeof checking === "function" && checking()) &&
+    (dStatus.status === "connected" || _daemonClient?.getStatus?.()?.status === "connected");
+  if (canUseDaemon) {
+    sendDaemonRpc((c) => c.resumeThread(wireTabIdForMachine(metaKey, machine), mergedSnapshot, resolveDaemonTarget(machine)))
       .then((res) => {
         const argv = Array.isArray(res?.argv) && res.argv.length > 0 ? res.argv : buildResumeCommand(mergedSnapshot);
         run("pane.split", {
@@ -4235,6 +4430,9 @@ export function resumeThread(tabId, fallbackSnapshot = null) {
           pane: dormant.pane,
           argv: buildResumeCommand(mergedSnapshot),
         });
+      })
+      .finally(() => {
+        _resumingTabs.delete(metaKey);
       });
   } else {
     run("pane.split", {
@@ -4242,18 +4440,20 @@ export function resumeThread(tabId, fallbackSnapshot = null) {
       pane: dormant.pane,
       argv: buildResumeCommand(mergedSnapshot),
     });
+    _resumingTabs.delete(metaKey);
   }
 }
 
-export async function runStorageCleanup({ force = false } = {}) {
+export async function runStorageCleanup({ force = false, machine = null } = {}) {
   if (typeof checking === "function" && checking()) return;
   const st = getState();
   if (st.cleanup?.running) return;
+  const target = resolveDaemonTarget(machine);
   mutateState((draft) => {
     draft.cleanup.running = true;
   });
   try {
-    const res = await sendDaemonRpc((c) => c.runCleanup(force, null));
+    const res = await sendDaemonRpc((c) => c.runCleanup(force, target));
     mutateState((draft) => {
       draft.cleanup = res && typeof res === "object" ? { ...res, running: false } : { ...draft.cleanup, running: false };
     });
@@ -4356,7 +4556,7 @@ export function reconcileLiveStateSync() {
     for (const tab of sp.tabs || []) {
       liveTabIds.add(tab.id);
       const tabPanes = panesByTab.get(tab.id) || [];
-      const { status, maxTurn } = pickHighestStatus(tabPanes, termMap, agentMap, tab);
+      const { status, maxTurn, agentKind } = pickHighestStatus(tabPanes, termMap, agentMap, tab);
       const existing = curState.threads[tab.id];
       const livePaneTitle = extractSessionTitleFromPane(tabPanes, agentMap, {
         cwd: sp.folder,
@@ -4448,7 +4648,10 @@ export function reconcileLiveStateSync() {
           const fallbackTitle =
             (curTabName && !isAutoTabPlaceholder(curTabName, sp.name) ? curTabName : "") ||
             (sp.name && sp.name !== "No project" ? sp.name : curTabName || `Thread ${tab.index}`);
-          const nextAutoTitle = livePaneTitle || next.jsonlTitle || fallbackTitle;
+          const isAgy = agentKind === "agy" || next.snapshot?.agent === "agy";
+          const nextAutoTitle = isAgy
+            ? next.jsonlTitle || livePaneTitle || fallbackTitle
+            : livePaneTitle || next.jsonlTitle || fallbackTitle;
           if (nextAutoTitle && next.title !== nextAutoTitle) {
             next.title = nextAutoTitle;
             dirty = true;
@@ -4677,7 +4880,7 @@ export function reconcileLiveStateSync() {
     });
   }
 
-  // Check if Strategy A split/resume pane cleanups are ready right now
+  // Check if dormant split/resume pane cleanups are ready right now
   let needsAsyncPaneOps = false;
   for (const [tabId, meta] of Object.entries(nextState.threads || {})) {
     const tabPanes = panesByTab.get(tabId) || [];
@@ -4701,7 +4904,24 @@ export function reconcileLiveStateSync() {
     if (wm?.unloaded && wakeMs.autoResumeOnUnsettle) resumeThread(wakeId);
   }
 
-  // Sync banner only when state differs (thread banners or daemon/peer alerts)
+  const { workingCount } = syncHostChrome(nextState, activeFocused, allSpaces);
+
+  return {
+    mutated,
+    nextDeadlineAt,
+    finishedWorkingTabs,
+    needsAsyncPaneOps,
+    toUnloadDue,
+    autoSettleDue,
+    workingCount,
+  };
+}
+
+export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null) {
+  const nextState = stArg || getState();
+  const activeFocused = focusArg || focused();
+  const allSpaces = spacesArg || spaces();
+  const now = Date.now();
   const dStatus = getDaemonStatus();
   const dPeers = getDaemonPeers();
   const daemonBannerNeeded =
@@ -4725,9 +4945,9 @@ export function reconcileLiveStateSync() {
   }
 
   // Memoize host dock badge & window title updates so identical values cause 0 calls
-  const workingCount = Object.values(nextState.threads).filter((m) => m.lastStatus === "working").length;
-  const blockedCount = Object.values(nextState.threads).filter(
-    (m) => m.lastStatus === "pending_approval" || m.lastStatus === "awaiting_input"
+  const workingCount = Object.values(nextState.threads || {}).filter((m) => m?.lastStatus === "working").length;
+  const blockedCount = Object.values(nextState.threads || {}).filter(
+    (m) => m?.lastStatus === "pending_approval" || m?.lastStatus === "awaiting_input"
   ).length;
   const nextBadge = blockedCount > 0 ? `${blockedCount}` : workingCount > 0 ? `${workingCount}` : null;
   if (nextBadge !== globalThis.__keepLastBadge) {
@@ -4744,16 +4964,7 @@ export function reconcileLiveStateSync() {
     globalThis.__keepLastWinTitle = nextTitle;
     setWindowTitle(nextTitle);
   }
-
-  return {
-    mutated,
-    nextDeadlineAt,
-    finishedWorkingTabs,
-    needsAsyncPaneOps,
-    toUnloadDue,
-    autoSettleDue,
-    workingCount,
-  };
+  return { workingCount, blockedCount, bannerNeeded };
 }
 
 export function findLayoutNode(node, id) {

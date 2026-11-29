@@ -535,6 +535,64 @@ pub fn stat_path(raw: &str) -> Value {
     })
 }
 
+fn run_git_blocking_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    crate::platform::hide_window(cmd);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("git timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 pub fn clone_repo(url: &str, dest_folder: &str) -> Value {
     let expanded = expand_tilde(dest_folder);
     if expanded.as_os_str().is_empty() {
@@ -553,8 +611,7 @@ pub fn clone_repo(url: &str, dest_folder: &str) -> Value {
     }
     let mut clone_cmd = Command::new("git");
     clone_cmd.arg("clone").arg("--").arg(url).arg(&expanded);
-    crate::platform::hide_window(&mut clone_cmd);
-    match clone_cmd.output() {
+    match run_git_blocking_with_timeout(&mut clone_cmd, Duration::from_secs(120)) {
         Ok(out) if out.status.success() => {
             json!({ "ok": true, "folder": clean_display_path(&canonical_path(&expanded)) })
         }
@@ -566,7 +623,7 @@ pub fn clone_repo(url: &str, dest_folder: &str) -> Value {
                 "error": if !err.is_empty() { err } else if !stdout.is_empty() { stdout } else { "git clone failed".into() }
             })
         }
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        Err(e) => json!({ "ok": false, "error": e }),
     }
 }
 
@@ -780,7 +837,19 @@ pub fn probe_agents() -> Value {
     for k in names {
         #[cfg(unix)]
         let ok = dirs.iter().any(|d| d.join(k).is_file())
+            || home_dir().join(".local/bin").join(k).is_file()
             || home_dir().join(".nix-profile/bin").join(k).is_file()
+            || env::var("USER")
+                .ok()
+                .filter(|u| !u.is_empty())
+                .map(|u| {
+                    PathBuf::from("/etc/profiles/per-user")
+                        .join(u)
+                        .join("bin")
+                        .join(k)
+                        .is_file()
+                })
+                .unwrap_or(false)
             || Path::new("/opt/homebrew/bin").join(k).is_file()
             || Path::new("/usr/local/bin").join(k).is_file();
         #[cfg(windows)]
@@ -873,8 +942,7 @@ pub fn prepare_thread_workspace(
         top_cmd
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(&target_folder);
-        crate::platform::hide_window(&mut top_cmd);
-        if let Ok(top_out) = top_cmd.output() {
+        if let Ok(top_out) = run_git_blocking_with_timeout(&mut top_cmd, Duration::from_secs(10)) {
             if top_out.status.success() {
                 let repo_root = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
                 let repo_name = Path::new(&repo_root)
@@ -911,8 +979,7 @@ pub fn prepare_thread_workspace(
                     .args(["worktree", "add", "-b", &safe_branch])
                     .arg(&wt_path)
                     .current_dir(&repo_root);
-                crate::platform::hide_window(&mut wt_cmd);
-                match wt_cmd.output() {
+                match run_git_blocking_with_timeout(&mut wt_cmd, Duration::from_secs(30)) {
                     Ok(wt_out) if wt_out.status.success() => {
                         target_folder = clean_display_path(&wt_path);
                         is_worktree = true;
@@ -926,7 +993,7 @@ pub fn prepare_thread_workspace(
                         });
                     }
                     Err(e) => {
-                        warning = Some(e.to_string());
+                        warning = Some(e);
                     }
                 }
             }
@@ -959,6 +1026,50 @@ pub fn prepare_thread_workspace(
         "isWorktree": is_worktree,
         "argv": argv,
         "warning": warning,
+    })
+}
+
+pub fn read_file_text(raw_path: &str, max_bytes: usize) -> Value {
+    let p = expand_tilde(raw_path);
+    if p.as_os_str().is_empty() {
+        return json!({ "ok": false, "error": "Invalid path" });
+    }
+    if p.is_dir() {
+        return json!({ "ok": false, "error": "Path is a directory" });
+    }
+    let Ok(f) = File::open(&p) else {
+        return json!({ "ok": false, "error": "Unable to open file" });
+    };
+    let cap = max_bytes.clamp(1024, 1_000_000);
+    let mut buf = Vec::with_capacity(cap.min(65_536));
+    let mut limited = f.take((cap as u64) + 1);
+    if let Err(e) = limited.read_to_end(&mut buf) {
+        return json!({ "ok": false, "error": e.to_string() });
+    }
+    let truncated = buf.len() > cap;
+    if truncated {
+        buf.truncate(cap);
+        while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
+            // Avoid splitting a multi-byte UTF-8 sequence at cap boundary
+            buf.pop();
+        }
+    }
+    if buf.iter().take(8192).any(|&b| b == 0) || buf.contains(&0) {
+        return json!({
+            "ok": true,
+            "path": clean_display_path(&p),
+            "binary": true,
+            "truncated": truncated,
+            "text": Value::Null,
+        });
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    json!({
+        "ok": true,
+        "path": clean_display_path(&p),
+        "binary": false,
+        "truncated": truncated,
+        "text": text,
     })
 }
 
@@ -1165,5 +1276,34 @@ mod tests {
         let a_mod = git_diff_for_dir_async(&repo.to_string_lossy()).await;
         assert_eq!(a_mod, s_mod);
         assert!(!a_mod["diffLines"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_file_text_handles_text_truncation_binary_and_dirs() {
+        let dir = TempDir::new().unwrap();
+        let dir_res = read_file_text(&dir.path().to_string_lossy(), 4096);
+        assert_eq!(dir_res["ok"], json!(false));
+
+        let txt_path = dir.path().join("hello.txt");
+        fs::write(&txt_path, "hello\nworld\n").unwrap();
+        let ok_res = read_file_text(&txt_path.to_string_lossy(), 4096);
+        assert_eq!(ok_res["ok"], json!(true));
+        assert_eq!(ok_res["binary"], json!(false));
+        assert_eq!(ok_res["truncated"], json!(false));
+        assert_eq!(ok_res["text"], json!("hello\nworld\n"));
+
+        let big_path = dir.path().join("big.txt");
+        fs::write(&big_path, "a".repeat(2048)).unwrap();
+        let trunc_res = read_file_text(&big_path.to_string_lossy(), 1024);
+        assert_eq!(trunc_res["ok"], json!(true));
+        assert_eq!(trunc_res["truncated"], json!(true));
+        assert_eq!(trunc_res["text"].as_str().unwrap().len(), 1024);
+
+        let bin_path = dir.path().join("bin.dat");
+        fs::write(&bin_path, b"abc\0def").unwrap();
+        let bin_res = read_file_text(&bin_path.to_string_lossy(), 4096);
+        assert_eq!(bin_res["ok"], json!(true));
+        assert_eq!(bin_res["binary"], json!(true));
+        assert!(bin_res["text"].is_null());
     }
 }

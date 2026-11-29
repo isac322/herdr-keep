@@ -80,7 +80,7 @@ export default class KeepDormant extends View {
       .on_key_down((ev, _cx) => {
         if ((ev.key === "enter" || ev.key === "r") && tabId) {
           if (settled) {
-            unsettleThread(tabId);
+            unsettleThread(tabId, { skipAutoResume: true });
             resumeThread(tabId, snap);
           } else {
             resumeThread(tabId, snap);
@@ -215,7 +215,7 @@ export default class KeepDormant extends View {
                       onClick: () => {
                         if (!tabId) return;
                         if (settled) {
-                          unsettleThread(tabId);
+                          unsettleThread(tabId, { skipAutoResume: true });
                           resumeThread(tabId, snap);
                         } else {
                           resumeThread(tabId, snap);

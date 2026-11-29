@@ -153,7 +153,6 @@ export default class KeepSettings extends View {
 
   selectTargetMachine(machineName, cx = null) {
     this.targetMachine = machineName || null;
-    this.agentMachine = this.targetMachine;
     this.browsingLoc = null;
     this.syncLocationInputsForMachine();
     if (this.tab === "agents") {
@@ -167,19 +166,21 @@ export default class KeepSettings extends View {
   }
 
   async refreshAgentsCheck() {
+    const reqMachine = this.targetMachine ?? null;
     this.agentsLoaded = false;
     const [ka, probeRes] = await Promise.all([
-      knownAgents({ on: this.targetMachine }).catch(() => []),
-      probeMachineAgents(this.targetMachine).catch(() => null),
+      knownAgents({ on: reqMachine }).catch(() => []),
+      probeMachineAgents(reqMachine).catch(() => null),
     ]);
-    if (this._closed) return;
+    if (this._closed || (this.targetMachine ?? null) !== reqMachine) return;
     this.agentsInfo = Array.isArray(ka) ? ka : [];
     const nextCli = new Set();
     for (const k of probeRes?.agents || []) {
-      const clean = String(k || "").trim();
+      const clean = String(k || "").trim().toLowerCase();
       if (clean) nextCli.add(clean);
     }
     this.cliAgentSet = nextCli;
+    this.agentMachine = reqMachine;
     this.agentsLoaded = true;
   }
 
@@ -677,12 +678,16 @@ export default class KeepSettings extends View {
 
   renderThreads(c, s) {
     const hl = s.uxHighlightNeedsYou !== false;
+    const ms = getMachineSettings(this.targetMachine, s);
+    const isRemote = Boolean(this.targetMachine);
+    const baseRef = isRemote ? s : DEFAULT_SETTINGS;
+    const isAutoMod = (k) => (isRemote ? hasMachineOverride(this.targetMachine, k, s) || ms[k] !== baseRef[k] : ms[k] !== DEFAULT_SETTINGS[k]);
     const autoSteps = [null, 1, 3, 7, 14, 30, 60, 90];
-    const autoIdx = autoSteps.indexOf(s.sidebarAutoSettleAfterDays);
+    const autoIdx = autoSteps.indexOf(ms.sidebarAutoSettleAfterDays);
     const stepDays = (dir) => {
       const cur = autoIdx === -1 ? 3 : autoIdx;
       const next = autoSteps[Math.max(0, Math.min(autoSteps.length - 1, cur + dir))];
-      updateSettings({ sidebarAutoSettleAfterDays: next });
+      updateMachineSettings(this.targetMachine, { sidebarAutoSettleAfterDays: next });
     };
 
     const presets = s.snoozePresets || [];
@@ -697,6 +702,7 @@ export default class KeepSettings extends View {
     return v_flex()
       .w_full()
       .gap(0)
+      .child(this.renderMachineScopeBar(c, s))
       .child(zedColHead(c, t("settings.secAutoSettle")))
       .child(
         this.row(
@@ -704,12 +710,16 @@ export default class KeepSettings extends View {
           "set-automerge",
           t("settings.automergeTitle"),
           t("settings.automergeDesc"),
-          zedSwitch(c, "set-automerge", s.sidebarAutoSettleOnMerge, () => updateSettings({ sidebarAutoSettleOnMerge: !s.sidebarAutoSettleOnMerge })),
+          zedSwitch(c, "set-automerge", ms.sidebarAutoSettleOnMerge, () =>
+            updateMachineSettings(this.targetMachine, { sidebarAutoSettleOnMerge: !ms.sidebarAutoSettleOnMerge })
+          ),
           {
-            modified: s.sidebarAutoSettleOnMerge !== DEFAULT_SETTINGS.sidebarAutoSettleOnMerge,
-            dimOff: !s.sidebarAutoSettleOnMerge,
+            modified: isAutoMod("sidebarAutoSettleOnMerge"),
+            dimOff: !ms.sidebarAutoSettleOnMerge,
             highlightNeeds: hl,
-            resetAction: s.sidebarAutoSettleOnMerge !== DEFAULT_SETTINGS.sidebarAutoSettleOnMerge ? () => resetSettingKey("sidebarAutoSettleOnMerge") : null,
+            resetAction: isAutoMod("sidebarAutoSettleOnMerge")
+              ? () => resetMachineSettings(this.targetMachine, "sidebarAutoSettleOnMerge")
+              : null,
           }
         )
       )
@@ -719,11 +729,19 @@ export default class KeepSettings extends View {
           "set-as-days",
           t("settings.asDaysTitle"),
           t("settings.asDaysDesc"),
-          zedStepper(c, "set-as", s.sidebarAutoSettleAfterDays == null ? t("common.off") : t("time.daysCount", { n: s.sidebarAutoSettleAfterDays }), () => stepDays(-1), () => stepDays(1)),
+          zedStepper(
+            c,
+            "set-as",
+            ms.sidebarAutoSettleAfterDays == null ? t("common.off") : t("time.daysCount", { n: ms.sidebarAutoSettleAfterDays }),
+            () => stepDays(-1),
+            () => stepDays(1)
+          ),
           {
-            modified: s.sidebarAutoSettleAfterDays !== DEFAULT_SETTINGS.sidebarAutoSettleAfterDays,
+            modified: isAutoMod("sidebarAutoSettleAfterDays"),
             highlightNeeds: hl,
-            resetAction: s.sidebarAutoSettleAfterDays !== DEFAULT_SETTINGS.sidebarAutoSettleAfterDays ? () => resetSettingKey("sidebarAutoSettleAfterDays") : null,
+            resetAction: isAutoMod("sidebarAutoSettleAfterDays")
+              ? () => resetMachineSettings(this.targetMachine, "sidebarAutoSettleAfterDays")
+              : null,
           }
         )
       )
@@ -733,17 +751,16 @@ export default class KeepSettings extends View {
           "set-keeppr",
           t("settings.keepPrTitle"),
           t("settings.keepPrDesc"),
-          zedSwitch(c, "set-keeppr", s.sidebarAutoSettleKeepPullRequests, () =>
-            updateSettings({ sidebarAutoSettleKeepPullRequests: !s.sidebarAutoSettleKeepPullRequests })
+          zedSwitch(c, "set-keeppr", ms.sidebarAutoSettleKeepPullRequests, () =>
+            updateMachineSettings(this.targetMachine, { sidebarAutoSettleKeepPullRequests: !ms.sidebarAutoSettleKeepPullRequests })
           ),
           {
-            modified: s.sidebarAutoSettleKeepPullRequests !== DEFAULT_SETTINGS.sidebarAutoSettleKeepPullRequests,
-            dimOff: !s.sidebarAutoSettleKeepPullRequests,
+            modified: isAutoMod("sidebarAutoSettleKeepPullRequests"),
+            dimOff: !ms.sidebarAutoSettleKeepPullRequests,
             highlightNeeds: hl,
-            resetAction:
-              s.sidebarAutoSettleKeepPullRequests !== DEFAULT_SETTINGS.sidebarAutoSettleKeepPullRequests
-                ? () => resetSettingKey("sidebarAutoSettleKeepPullRequests")
-                : null,
+            resetAction: isAutoMod("sidebarAutoSettleKeepPullRequests")
+              ? () => resetMachineSettings(this.targetMachine, "sidebarAutoSettleKeepPullRequests")
+              : null,
           }
         )
       )
@@ -842,7 +859,6 @@ export default class KeepSettings extends View {
               .h_full()
               .px(10)
               .bg(c.raised)
-              .font_family("JetBrains Mono")
               .text_size(UI.fsSub)
               .text_color(c.fg)
           )
@@ -1136,7 +1152,7 @@ export default class KeepSettings extends View {
               onClick: (_e, cx) => {
                 if (running) return;
                 cx.spawn(async (c2) => {
-                  await runStorageCleanup({ force: true });
+                  await runStorageCleanup({ force: true, machine: this.targetMachine });
                   c2.notify();
                 });
               },
@@ -1151,9 +1167,9 @@ export default class KeepSettings extends View {
               const outLabel =
                 en.outcome === "kept"
                   ? t("settings.outcomeKept")
-                  : en.outcome === "archived"
+                  : en.outcome === "archived" || en.outcome === "archive_thread"
                     ? t("settings.outcomeArchived")
-                    : en.outcome === "deleted"
+                    : en.outcome === "deleted" || en.outcome === "delete_thread"
                       ? t("settings.outcomeDeleted")
                       : en.outcome === "worktree_removed"
                         ? t("settings.outcomeWtRemoved")
@@ -1698,7 +1714,10 @@ export default class KeepSettings extends View {
       .child(zedColHead(c, t("settings.secAgents")))
       .children(
         agentRows.map((h, idx) => {
-          const found = this.agentsInfo.find((a) => JSON.stringify(a).toLowerCase().includes(h.key));
+          const found = this.agentsInfo.find((a) => {
+            const raw = JSON.stringify(a).toLowerCase();
+            return h.key === "agy" ? raw.includes("agy") || raw.includes("antigravity") : raw.includes(h.key);
+          });
           const ok = Boolean((found && found.installed) || this.cliAgentSet?.has(h.key));
           const def = AGENT_DEFS[h.key];
           const statusLabel = !this.agentsLoaded ? t("settings.agentChecking") : ok ? t("settings.agentReady") : t("settings.agentNotFound");
@@ -1812,6 +1831,11 @@ export default class KeepSettings extends View {
           if (item.id === "machines") {
             c2.spawn(async (c3) => {
               await refreshMachinesList();
+              c3.notify();
+            });
+          } else if (item.id === "agents" && (!this.agentsLoaded || this.agentMachine !== (this.targetMachine ?? null))) {
+            c2.spawn(async (c3) => {
+              await this.refreshAgentsCheck();
               c3.notify();
             });
           } else {

@@ -7,6 +7,7 @@ import {
   UI,
   getSettings,
   getMachineSettings,
+  hasMachineOverride,
   isMacPlatform,
   renderProjectIcon,
   refreshMachinesList,
@@ -14,6 +15,7 @@ import {
   expandMachinePath,
   statMachinePath,
   normalizeFolderPath,
+  isWindowsDrivePath,
   resolveProjectsBaseDir,
   parseGitCloneUrl,
   cloneGitRepository,
@@ -151,7 +153,10 @@ export default class KeepNewProject extends View {
     if (!this.machine) {
       return cfg ? this.cloneBase || home() : home();
     }
-    return cfg.startsWith("~") ? cfg : "~";
+    if (cfg && (cfg.startsWith("~") || hasMachineOverride(this.machine, "projectsBaseDir"))) {
+      return cfg;
+    }
+    return "~";
   }
 
   async browse(cx) {
@@ -190,7 +195,7 @@ export default class KeepNewProject extends View {
         },
       ];
     }
-    if (raw.startsWith("/") || raw.startsWith("~")) {
+    if (raw.startsWith("/") || raw.startsWith("~") || isWindowsDrivePath(raw)) {
       const norm = normalizeFolderPath(raw);
       const leaf = norm === "/" ? "/" : norm.split("/").filter(Boolean).pop() || "folder";
       return [
@@ -537,7 +542,7 @@ export default class KeepNewProject extends View {
                         .min_w(0)
                         .gap(2)
                         .child(div().text_size(UI.fsBody).font_medium().text_color(on ? c.fg : c.muted).truncate().child(item.name))
-                        .child(div().font_family("JetBrains Mono").text_size(UI.fsMeta).text_color(c.dim).truncate().child(item.displayPath || item.path || ""))
+                        .child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(item.displayPath || item.path || ""))
                     )
                 )
                 .child(
@@ -553,7 +558,6 @@ export default class KeepNewProject extends View {
                           .bg(c.raised)
                           .flex()
                           .items_center()
-                          .font_family("JetBrains Mono")
                           .text_size(UI.fsMeta)
                           .text_color(item.kind === "repo" ? c.done : c.dim)
                           .child(badgeTxt)

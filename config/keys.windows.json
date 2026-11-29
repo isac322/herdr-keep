@@ -1,0 +1,12 @@
+{
+  "layout:keep": {
+    "alt-shift-b": "keep-header.toggle_sidebar",
+    "alt-shift-n": "mod.open:keep-new-thread",
+    "alt-shift-o": "mod.open:keep-new-project",
+    "alt-shift-,": "mod.open:keep-settings",
+    "alt-shift-i": "keep-sidebar.toggle_panel",
+    "alt-shift-s": "keep-sidebar.toggle_settle",
+    "alt-shift-z": "keep-sidebar.open_snooze",
+    "alt-shift-p": "keep-sidebar.toggle_pin"
+  }
+}

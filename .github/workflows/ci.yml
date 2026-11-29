@@ -137,13 +137,14 @@ jobs:
           cargo test --manifest-path server/Cargo.toml
           cargo build --manifest-path server/Cargo.toml
 
-      - name: Run Node unit, UI & install fallback tests
+      - name: Run Node unit, UI, E2E & install fallback tests
         shell: bash
         env:
           HERDR_KEEPD_BIN: server/target/debug/herdr-keepd.exe
         run: |
           node tests/test_keep_core.mjs
           node tests/test_ui_interactions.mjs
+          node tests/test_e2e_daemon.mjs
           node tests/test_install_fallback.mjs
 
       - name: Windows Named Pipe daemon lifecycle smoke check
@@ -171,7 +172,7 @@ jobs:
                   "type": "peer_hello",
                   "id": "ci-win",
                   "peer_core_id": "peer-test",
-                  "peer_version": "0.1.2",
+                  "peer_version": "0.1.4",
                   "schema_range": {"min": 1, "max": 1},
               }) + "\n"
               proc = subprocess.Popen(

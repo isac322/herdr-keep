@@ -20,7 +20,6 @@ import {
   zedIconBtn,
   zedPopupFrame,
   captureAnchorBounds,
-  capturePopupTriggerPress,
   toggleAnchoredPopup,
 } from "./keep_core.js";
 
@@ -124,12 +123,12 @@ export default class KeepProjectFilter extends View {
                 const isScratchProj = Boolean(p.isScratch || p.key === SCRATCH_PROJECT_KEY);
                 const dispName = isScratchProj ? t("common.noProject") : p.name;
                 const menuTriggerId = `pf-menu-${p.key}`;
-                const openProjMenu = (ev) => {
-                  const press = capturePopupTriggerPress(menuTriggerId, ev);
+                const openProjMenu = (ev, overrideBounds = null) => {
+                  const bounds = overrideBounds || captureAnchorBounds(ev);
                   toggleAnchoredPopup({
                     triggerId: menuTriggerId,
-                    pressState: press,
-                    bounds: captureAnchorBounds(ev),
+                    pressState: { bounds, suppressOpen: false },
+                    bounds,
                     mod: "keep-context-menu",
                     width: 308,
                     align: "right",
@@ -184,28 +183,11 @@ export default class KeepProjectFilter extends View {
                               iconSize: 14,
                               quiet: true,
                               onMouseDown: (ev) => {
-                                this._menuPress = capturePopupTriggerPress(menuTriggerId, ev);
+                                this._menuBounds = captureAnchorBounds(ev);
                               },
                               onClick: (ev) => {
-                                toggleAnchoredPopup({
-                                  triggerId: menuTriggerId,
-                                  pressState: this._menuPress,
-                                  bounds: captureAnchorBounds(ev),
-                                  mod: "keep-context-menu",
-                                  width: 308,
-                                  align: "right",
-                                  props: {
-                                    mode: "project",
-                                    projectKey: p.persistedKey || p.key,
-                                    projectName: dispName,
-                                    folder: p.folder || "",
-                                    machine: p.machine ?? null,
-                                    spaceId: p.spaceIds?.[0] || null,
-                                    color: p.color || null,
-                                    faviconPath: p.faviconPath || "",
-                                  },
-                                });
-                                this._menuPress = null;
+                                openProjMenu(ev, this._menuBounds);
+                                this._menuBounds = null;
                               },
                             })
                           )

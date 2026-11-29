@@ -39,13 +39,17 @@ impl TargetSpec {
     pub fn is_explicit_remote(&self, local_core_id: &str) -> bool {
         if let Some(ref cid) = self.target_core {
             let trimmed = cid.trim();
-            if !trimmed.is_empty() && trimmed != "local" && trimmed != local_core_id {
+            if !trimmed.is_empty()
+                && trimmed != "local"
+                && trimmed != "all"
+                && trimmed != local_core_id
+            {
                 return true;
             }
         }
         if let Some(ref m) = self.machine {
             let trimmed = m.trim();
-            if !trimmed.is_empty() && trimmed != "local" {
+            if !trimmed.is_empty() && trimmed != "local" && trimmed != "all" {
                 return true;
             }
         }
@@ -302,6 +306,8 @@ pub struct MachineStateSnapshot {
     pub projects: BTreeMap<String, ProjectRecord>,
     pub threads: BTreeMap<String, ThreadRecord>,
     pub settings: Value,
+    #[serde(default)]
+    pub settings_overrides: Map<String, Value>,
     pub git_cache: BTreeMap<String, GitInfoRecord>,
     pub pr_cache: BTreeMap<String, PrInfoRecord>,
     pub machines: Vec<Value>,
@@ -469,6 +475,11 @@ pub enum DomainRequest {
         target: TargetSpec,
         cwd: String,
     },
+    FsRead {
+        target: TargetSpec,
+        path: String,
+        max_bytes: Option<usize>,
+    },
     EnvProbeAgents {
         target: TargetSpec,
     },
@@ -530,6 +541,7 @@ impl DomainRequest {
             | Self::FsStat { target, .. }
             | Self::FsClone { target, .. }
             | Self::FsDiff { target, .. }
+            | Self::FsRead { target, .. }
             | Self::EnvProbeAgents { target }
             | Self::WorkspacePrepareThread { target, .. }
             | Self::GitRefresh { target, .. }
@@ -569,6 +581,7 @@ impl DomainRequest {
             Self::FsStat { .. } => "fs.stat",
             Self::FsClone { .. } => "fs.clone",
             Self::FsDiff { .. } => "fs.diff",
+            Self::FsRead { .. } => "fs.read",
             Self::EnvProbeAgents { .. } => "env.probe_agents",
             Self::WorkspacePrepareThread { .. } => "workspace.prepare_thread",
             Self::GitRefresh { .. } => "git.refresh",

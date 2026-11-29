@@ -14,6 +14,7 @@ import {
   createNewThread,
   refreshGitInfo,
   refreshMachinesList,
+  probeMachineAgents,
   getMachineOptions,
   expandMachinePath,
   openNewProjectDialog,
@@ -142,12 +143,21 @@ export default class KeepNewThread extends View {
 
   async refreshAgents() {
     const nextMap = {};
-    const ka = await knownAgents({ on: this.machine }).catch(() => []);
+    const [ka, probeRes] = await Promise.all([
+      knownAgents({ on: this.machine }).catch(() => []),
+      probeMachineAgents(this.machine).catch(() => null),
+    ]);
     for (const a of ka) {
       const raw = JSON.stringify(a).toLowerCase();
       for (const k of AGENT_CHOICES) {
         if (k === "shell") continue;
         if (raw.includes(k)) nextMap[k] = a.installed;
+      }
+    }
+    for (const k of probeRes?.agents || []) {
+      const clean = String(k || "").trim().toLowerCase();
+      if (clean && AGENT_CHOICES.includes(clean)) {
+        nextMap[clean] = true;
       }
     }
     this.installedMap = nextMap;
@@ -446,7 +456,7 @@ export default class KeepNewThread extends View {
                           .child(renderProjectIcon(item.name, { isScratch: item.isScratch, size: 18, c, color: item.color, faviconPath: item.faviconPath }))
                           .child(div().text_size(UI.fsBody).font_medium().text_color(on ? c.fg : c.muted).truncate().child(label))
                           .when(Boolean(item.machine), (e2) =>
-                            e2.child(div().font_family("JetBrains Mono").text_size(UI.fsMeta).text_color(c.accent).flex_none().child(`@${item.machine}`))
+                            e2.child(div().text_size(UI.fsMeta).text_color(c.accent).flex_none().child(`@${item.machine}`))
                           )
                       )
                       .child(
@@ -462,7 +472,6 @@ export default class KeepNewThread extends View {
                                 .bg(c.raised)
                                 .flex()
                                 .items_center()
-                                .font_family("JetBrains Mono")
                                 .text_size(UI.fsMeta)
                                 .text_color(c.dim)
                                 .child(branchTxt)
@@ -610,7 +619,6 @@ export default class KeepNewThread extends View {
                             .child(svg(I(isScratch ? "terminal" : worktreeAllowed ? "git-branch" : "folder")).w(13).h(13).flex_none().text_color(c.dim))
                             .child(
                               div()
-                                .when(!isScratch, (e2) => e2.font_family("JetBrains Mono"))
                                 .text_size(UI.fsMeta)
                                 .text_color(c.dim)
                                 .truncate()
@@ -624,7 +632,6 @@ export default class KeepNewThread extends View {
                         .child(
                           div()
                             .text_size(UI.fsMeta)
-                            .when(Boolean(curGi?.branch), (e2) => e2.font_family("JetBrains Mono"))
                             .text_color(c.dim)
                             .flex_none()
                             .child(curGi?.branch || (isScratch ? t("newThread.scratchHint") : t("newThread.modeLocal")))
