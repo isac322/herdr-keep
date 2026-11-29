@@ -1194,7 +1194,7 @@ pub async fn reconcile_local_once(
                         git_pr.refresh_git_info_detailed(store, events, core_id, f, true)
                     }))
                     .await;
-                let mut pr_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut pr_pairs: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
                 for entry in fg_results.into_iter().flatten() {
                     let (gi, changed) = entry;
                     if changed {
@@ -1203,15 +1203,22 @@ pub async fn reconcile_local_once(
                     if gi.is_git {
                         if let Some(ref br) = gi.branch {
                             if !br.is_empty() && br != "main" && br != "master" {
-                                pr_pairs.insert((gi.root, br.clone()));
+                                pr_pairs.insert((gi.root, br.clone()), gi.common_dir);
                             }
                         }
                     }
                 }
                 if !pr_pairs.is_empty() {
-                    let pr_results = join_all(pr_pairs.iter().map(|(root, br)| {
+                    let pr_results = join_all(pr_pairs.iter().map(|((root, br), common_dir)| {
                         git_pr.refresh_pr_for_branch_detailed(
-                            store, events, core_id, root, br, poll_secs, force_git,
+                            store,
+                            events,
+                            core_id,
+                            root,
+                            common_dir.as_deref(),
+                            br,
+                            poll_secs,
+                            force_git,
                         )
                     }))
                     .await;
