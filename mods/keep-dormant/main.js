@@ -1,28 +1,50 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, spaces, focused, nextCommand } from "herdr";
-import { C, I, UI, hostCodeFont, t, bindModTimerContext, agentMeta, renderAgentIcon, getState, getSettings, formatRelativeAge, unsettleThread, resumeThread, deleteThread, copyToClipboard, lookupThreadMeta, normalizeTabId, zedBtn, zedPill } from "./keep_core.js";
+import {
+  C,
+  I,
+  UI,
+  hostCodeFont,
+  t,
+  createViewScope,
+  normalizeKey,
+  flexTruncateText,
+  agentMeta,
+  renderAgentIcon,
+  getState,
+  getSettings,
+  formatRelativeAge,
+  unsettleThread,
+  resumeThread,
+  deleteThread,
+  copyToClipboard,
+  lookupThreadMeta,
+  normalizeTabId,
+  zedBtn,
+  zedPill,
+} from "./keep_core.js";
 
 export default class KeepDormant extends View {
   init(_props, cx) {
-    this._unbindTimer = bindModTimerContext(cx);
+    this._scope = createViewScope(this, cx);
     this.handle = cx.focus_handle();
     this.copied = false;
-    cx.spawn(async (cx) => {
-      while (true) {
+    this._scope.spawn(async (c2, isClosed) => {
+      while (!isClosed()) {
         const cmd = await nextCommand().catch(() => null);
-        if (!cmd) break;
+        if (!cmd || isClosed()) break;
         if (cmd === "focus") {
           this.handle.focus();
-          cx.notify();
+          c2.notify();
         }
       }
     });
   }
 
   close() {
-    this._unbindTimer?.();
-    this._unbindTimer = null;
+    this._scope?.close();
+    this._scope = null;
     this.handle?.release();
   }
 
@@ -78,6 +100,7 @@ export default class KeepDormant extends View {
     const am = agentMeta(snap.agent);
     const settled = Boolean(meta?.settled ?? tabObj?.settled);
     const snoozed = meta?.snoozedUntil != null && meta.snoozedUntil > Date.now() && !meta?.wokeFromSnooze;
+    const isResuming = Boolean(meta?.resuming || st.ui?.resumingByTab?.[tabId] || (normId && st.ui?.resumingByTab?.[normId]));
     const unloadedAge = meta?.unloadedAt ? formatRelativeAge(meta.unloadedAt, s.timestampFormat) : snap.capturedAt ? formatRelativeAge(snap.capturedAt, s.timestampFormat) : t("common.justNow");
     const lines = snap.previewLines.slice(-14);
     const statusLabel = settled ? t("dormant.statusSettled") : snoozed ? t("dormant.statusSnoozed") : t("dormant.statusSleeping");
@@ -86,7 +109,7 @@ export default class KeepDormant extends View {
     const cf = hostCodeFont();
     const withMonoFont = (el) => el.when(Boolean(cf.family), (e2) => e2.font_family(cf.family));
     const triggerResume = (keepSettled = false) => {
-      if (!tabId) return;
+      if (!tabId || isResuming) return;
       if (settled && !keepSettled) {
         unsettleThread(tabId, { skipAutoResume: true });
       }
@@ -98,7 +121,7 @@ export default class KeepDormant extends View {
         .items_center()
         .gap(12)
         .child(div().w(72).flex_none().text_size(UI.fsSub).text_color(c.dim).child(label))
-        .child(div().flex_1().min_w(0).child(valueEl));
+        .child(div().flex_1().min_w(0).overflow_hidden().child(valueEl));
 
     return v_flex()
       .id("keep-dormant-pane")
@@ -106,7 +129,8 @@ export default class KeepDormant extends View {
       .bg(c.codeBg)
       .track_focus(this.handle)
       .on_key_down((ev, _cx) => {
-        if ((ev.key === "enter" || ev.key === "r") && tabId) {
+        const nk = normalizeKey(ev);
+        if (nk.unmodified && (nk.key === "enter" || nk.key === "r") && tabId && !isResuming) {
           triggerResume(false);
         }
       })
@@ -128,11 +152,12 @@ export default class KeepDormant extends View {
             h_flex()
               .flex_1()
               .min_w(0)
+              .overflow_hidden()
               .items_center()
               .gap(8)
               .child(svg(I("moon")).w(14).h(14).flex_none().text_color(snoozed ? c.blocked : c.dim))
               .child(div().flex_none().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(statusLabel))
-              .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.dim).truncate().child(`· ${stripDetail} · ${unloadedAge}`))
+              .child(flexTruncateText(`· ${stripDetail} · ${unloadedAge}`, { size: UI.fsSub, color: c.dim }))
           )
           .child(
             h_flex()
@@ -146,6 +171,7 @@ export default class KeepDormant extends View {
                   icon: "trash",
                   variant: "dangerGhost",
                   size: "sm",
+                  disabled: isResuming,
                   onClick: () => {
                     if (tabId) deleteThread(tabId);
                   },
@@ -158,6 +184,7 @@ export default class KeepDormant extends View {
                     label: t("dormant.resumeHere"),
                     variant: "default",
                     size: "sm",
+                    disabled: isResuming,
                     onClick: () => triggerResume(true),
                   })
                 )
@@ -165,10 +192,11 @@ export default class KeepDormant extends View {
               .child(
                 zedBtn(c, {
                   id: "dormant-resume-primary",
-                  label: settled ? t("dormant.unsettleAndResume") : t("dormant.resumeSession"),
+                  label: isResuming ? t("common.loading") : settled ? t("dormant.unsettleAndResume") : t("dormant.resumeSession"),
                   icon: "play",
                   variant: "primary",
                   size: "sm",
+                  disabled: isResuming,
                   onClick: () => triggerResume(false),
                 })
               )
@@ -189,23 +217,29 @@ export default class KeepDormant extends View {
               .child(
                 h_flex()
                   .items_center()
+                  .min_w(0)
                   .gap(8)
                   .mb(10)
                   .child(renderAgentIcon(am, 14, { c }))
                   .child(div().flex_none().text_size(UI.fsSub).font_medium().text_color(c.dim).child(`${t("dormant.lastSnapshot")} · ${am.name} · ${unloadedAge}`))
-                  .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.dim).truncate().child(`· ${displayTitle}`))
+                  .child(flexTruncateText(`· ${displayTitle}`, { size: UI.fsSub, color: c.dim }))
               )
               .child(
                 v_flex()
                   .w_full()
+                  .min_w(0)
+                  .overflow_hidden()
                   .gap(3)
                   .children(
                     lines.map((line) =>
-                      withMonoFont(div())
-                        .text_size(Math.min(cf.size, UI.fsBody))
-                        .text_color(c.muted)
-                        .truncate()
-                        .child(line)
+                      flexTruncateText(line, {
+                        flex: false,
+                        childEl: withMonoFont(div())
+                          .text_size(Math.min(cf.size, UI.fsBody))
+                          .text_color(c.muted)
+                          .truncate()
+                          .child(line),
+                      })
                     )
                   )
               )
@@ -222,18 +256,11 @@ export default class KeepDormant extends View {
                     h_flex()
                       .flex_1()
                       .min_w(0)
+                      .overflow_hidden()
                       .items_center()
                       .gap(8)
-                      .child(withMonoFont(div()).flex_none().text_size(UI.fsControl).font_bold().text_color(c.accent).child("›"))
-                      .child(
-                        div()
-                          .flex_1()
-                          .min_w(0)
-                          .text_size(UI.fsSub)
-                          .text_color(c.dim)
-                          .truncate()
-                          .child(settled ? t("dormant.promptHintSettled") : t("dormant.promptHint"))
-                      )
+                      .child(withMonoFont(div()).flex_none().text_size(UI.fsControl).font_bold().text_color(c.accentText).child("›"))
+                      .child(flexTruncateText(settled ? t("dormant.promptHintSettled") : t("dormant.promptHint"), { size: UI.fsSub, color: c.dim }))
                   )
                   .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(settled ? t("dormant.footerHintSettled") : t("dormant.footerHint")))
               )
@@ -243,9 +270,12 @@ export default class KeepDormant extends View {
               v_flex()
                 .w_full()
                 .max_w(540)
+                .min_w(0)
                 .gap(16)
                 .child(
                   v_flex()
+                    .min_w(0)
+                    .overflow_hidden()
                     .gap(5)
                     .child(
                       h_flex()
@@ -254,7 +284,7 @@ export default class KeepDormant extends View {
                         .child(svg(I("moon")).w(13).h(13).flex_none().text_color(c.dim))
                         .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).child(t("dormant.emptyKicker")))
                     )
-                    .child(div().text_size(UI.fsTitle + 2).font_semibold().text_color(c.fg).truncate().child(displayTitle))
+                    .child(flexTruncateText(displayTitle, { size: UI.fsTitle + 2, weight: "semibold", color: c.fg, flex: false }))
                     .child(div().text_size(UI.fsBody).text_color(c.muted).child(t("dormant.emptyDesc")))
                 )
                 .child(
@@ -276,7 +306,10 @@ export default class KeepDormant extends View {
                     .child(
                       renderSpecRow(
                         t("dormant.specPath"),
-                        withMonoFont(div()).text_size(UI.fsControl).text_color(c.fg).truncate().child(snap.cwd || "—")
+                        flexTruncateText(snap.cwd || "—", {
+                          flex: false,
+                          childEl: withMonoFont(div()).text_size(UI.fsControl).text_color(c.fg).truncate().child(snap.cwd || "—"),
+                        })
                       )
                     )
                     .when(Boolean(snap.branch), (e2) =>
@@ -284,10 +317,12 @@ export default class KeepDormant extends View {
                         renderSpecRow(
                           t("dormant.specBranch"),
                           h_flex()
+                            .min_w(0)
+                            .overflow_hidden()
                             .items_center()
                             .gap(6)
                             .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
-                            .child(div().text_size(UI.fsControl).text_color(c.fg).truncate().child(snap.branch))
+                            .child(flexTruncateText(snap.branch, { size: UI.fsControl, color: c.fg }))
                         )
                       )
                     )
@@ -297,17 +332,21 @@ export default class KeepDormant extends View {
                         h_flex()
                           .flex_1()
                           .min_w(0)
+                          .overflow_hidden()
                           .items_center()
                           .gap(6)
                           .child(renderAgentIcon(am, 14, { c }))
                           .child(
-                            withMonoFont(div())
-                              .flex_1()
-                              .min_w(0)
-                              .text_size(UI.fsControl)
-                              .text_color(snap.sessionId || snap.sessionFile ? c.fg : c.dim)
-                              .truncate()
-                              .child(snap.sessionId ? `${am.name} · ${snap.sessionId}` : snap.sessionFile ? `${am.name} · ${snap.sessionFile}` : `${t("dormant.fallbackResume")} (${am.name})`)
+                            flexTruncateText(
+                              snap.sessionId ? `${am.name} · ${snap.sessionId}` : snap.sessionFile ? `${am.name} · ${snap.sessionFile}` : `${t("dormant.fallbackResume")} (${am.name})`,
+                              {
+                                childEl: withMonoFont(div())
+                                  .text_size(UI.fsControl)
+                                  .text_color(snap.sessionId || snap.sessionFile ? c.fg : c.dim)
+                                  .truncate()
+                                  .child(snap.sessionId ? `${am.name} · ${snap.sessionId}` : snap.sessionFile ? `${am.name} · ${snap.sessionFile}` : `${t("dormant.fallbackResume")} (${am.name})`),
+                              }
+                            )
                           )
                       )
                     )
@@ -338,7 +377,11 @@ export default class KeepDormant extends View {
               .gap(8)
               .when(Boolean(snap.machine), (e2) => e2.child(zedPill(c, { label: `@${snap.machine}`, tone: "accent" })))
               .child(svg(I("folder")).w(13).h(13).flex_none().text_color(c.dim))
-              .child(withMonoFont(div()).flex_1().min_w(0).text_size(UI.fsMeta).text_color(c.muted).truncate().child(snap.cwd || "—"))
+              .child(
+                flexTruncateText(snap.cwd || "—", {
+                  childEl: withMonoFont(div()).text_size(UI.fsMeta).text_color(c.muted).truncate().child(snap.cwd || "—"),
+                })
+              )
               .when(Boolean(snap.branch), (e2) => e2.child(zedPill(c, { label: snap.branch, icon: "git-branch" })))
           )
           .child(

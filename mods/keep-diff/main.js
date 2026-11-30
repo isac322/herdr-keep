@@ -1,17 +1,19 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout, watchFolder, home, checking } from "herdr";
-import { C, I, UI, hostCodeFont, bindModTimerContext, getState, getPanelAnim, isPanelOpen, findLayoutNode, fetchGitDiff, isWindowsDriveRoot, zedIconBtn, t } from "./keep_core.js";
+import { C, I, UI, hostCodeFont, createViewScope, AsyncLoader, flexTruncateText, getState, getPanelAnim, isPanelOpen, findLayoutNode, fetchGitDiff, isWindowsDriveRoot, zedBtn, zedIconBtn, t } from "./keep_core.js";
 
 export default class KeepDiff extends View {
   init(_props, cx) {
-    this._unbindTimer = bindModTimerContext(cx);
-    this._closed = false;
+    this._scope = createViewScope(this, cx);
+    this._loader = new AsyncLoader({ view: this });
     this.cwd = null;
     this.machine = null;
     this.lines = [];
     this.statusLines = [];
     this.loading = false;
+    this.truncated = false;
+    this.error = null;
     this.refreshQueued = false;
     this.wasVisible = false;
     this.lastTriggerKey = "";
@@ -22,9 +24,9 @@ export default class KeepDiff extends View {
   }
 
   close() {
-    this._closed = true;
-    this._unbindTimer?.();
-    this._unbindTimer = null;
+    this._loader?.cancel();
+    this._scope?.close();
+    this._scope = null;
     this.stopWatch();
   }
 
@@ -74,36 +76,46 @@ export default class KeepDiff extends View {
   }
 
   async refresh(cx = null) {
-    if (this.loading) {
+    if (this._loader.loading) {
       this.refreshQueued = true;
       return;
     }
     const { cwd: dir, on } = this.activeLoc();
     if (!dir) {
+      this._loader.cancel();
       this.cwd = null;
       this.machine = on;
       this.lines = [];
       this.statusLines = [];
+      this.truncated = false;
+      this.error = null;
       this.stopWatch();
-      cx?.notify();
+      if (!this._closed) cx?.notify();
       return;
     }
     this.cwd = dir;
     this.machine = on;
-    this.loading = true;
-    const diffRes = await fetchGitDiff(dir, on).catch(() => null);
+    let repoRoot = null;
+    await this._loader.run(
+      async (isStale) => {
+        const diffRes = await fetchGitDiff(dir, on);
+        if (isStale() || this._closed) return null;
+        this.statusLines = Array.isArray(diffRes?.statusLines) ? diffRes.statusLines : [];
+        this.lines = Array.isArray(diffRes?.diffLines) ? diffRes.diffLines : [];
+        this.truncated = Boolean(diffRes?.truncated);
+        repoRoot = diffRes?.repoRoot || null;
+        if (diffRes?.error) return { error: diffRes.error };
+        return null;
+      },
+      { cx, showLoadingDelayMs: 0 }
+    );
     if (this._closed) return;
-    this.statusLines = Array.isArray(diffRes?.statusLines) ? diffRes.statusLines : [];
-    this.lines = Array.isArray(diffRes?.diffLines) ? diffRes.diffLines : [];
-    this.loading = false;
-
-    const repoRoot = diffRes?.repoRoot || null;
     if (cx && repoRoot && this.wasVisible) {
       this.ensureWatch(repoRoot, on, cx);
     } else if (!repoRoot) {
       this.stopWatch();
     }
-    cx?.notify();
+    if (!this._closed) cx?.notify();
     if (this.refreshQueued) {
       this.refreshQueued = false;
       await this.refresh(cx);
@@ -129,11 +141,12 @@ export default class KeepDiff extends View {
       })
       .child(
         h_flex()
+          .flex_1()
+          .min_w(0)
           .gap(6)
           .items_center()
-          .min_w(0)
-          .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).text_color(c.dim))
-          .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).truncate().child(label))
+          .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).flex_none().text_color(c.dim))
+          .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
       )
       .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(countText));
   }
@@ -204,7 +217,7 @@ export default class KeepDiff extends View {
               .items_center()
               .justify_between()
               .gap(8)
-              .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.dim).truncate().child(locLabel))
+              .child(flexTruncateText(locLabel, { size: UI.fsSub, color: c.dim }))
               .child(
                 zedIconBtn(c, {
                   id: "diff-refresh",
@@ -213,14 +226,45 @@ export default class KeepDiff extends View {
                   size: 30,
                   iconSize: 15,
                   onClick: (_e, c2) => {
-                    c2.spawn(async (c3) => {
-                      await this.refresh(c3);
-                    });
+                    this._scope?.spawn((c3) => this.refresh(c3));
                   },
                 })
               )
           )
-          .when(this.statusLines.length === 0 && this.lines.length === 0, (el) =>
+          .when(Boolean(this.error), (el) =>
+            el.child(
+              h_flex()
+                .w_full()
+                .px(14)
+                .py(8)
+                .gap(8)
+                .bg(c.errorSurface)
+                .items_center()
+                .justify_between()
+                .child(flexTruncateText(this.error, { size: UI.fsSub, color: c.error }))
+                .child(
+                  zedBtn(c, {
+                    id: "diff-retry",
+                    label: t("common.refresh"),
+                    size: "xs",
+                    onClick: () => this._scope?.spawn((c3) => this.refresh(c3)),
+                  })
+                )
+            )
+          )
+          .when(this.truncated, (el) =>
+            el.child(
+              div()
+                .w_full()
+                .px(14)
+                .py(6)
+                .bg(c.blockedSurface)
+                .text_size(UI.fsMeta)
+                .text_color(c.blocked)
+                .child(t("diff.truncatedNotice"))
+            )
+          )
+          .when(!this.error && this.statusLines.length === 0 && this.lines.length === 0, (el) =>
             el.child(div().px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.clean")))
           )
           .when(this.statusLines.length > 0, (el) =>
@@ -242,17 +286,16 @@ export default class KeepDiff extends View {
                   .when(filesOpen, (e2) =>
                     e2.children(
                       this.statusLines.map((l, idx) =>
-                        div()
+                        h_flex()
+                          .w_full()
                           .h(26)
                           .px(14)
                           .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
                           .flex_none()
-                          .flex()
                           .items_center()
-                          .text_size(UI.fsSub)
-                          .text_color(c.fg)
-                          .truncate()
-                          .child(l)
+                          .min_w(0)
+                          .overflow_hidden()
+                          .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
                       )
                     )
                   )
@@ -282,17 +325,23 @@ export default class KeepDiff extends View {
                             else if (item.kind === "-") fg = c.error;
                             else if (item.kind === "@") fg = c.working;
                             else if (item.kind === "d") fg = c.fg;
-                            return div()
+                            return h_flex()
                               .w_full()
                               .h(lineH)
                               .px(14)
-                              .flex()
                               .items_center()
-                              .when(Boolean(cf.family), (el) => el.font_family(cf.family))
-                              .text_size(cf.size)
-                              .text_color(fg)
-                              .truncate()
-                              .child(item.text);
+                              .min_w(0)
+                              .overflow_hidden()
+                              .child(
+                                flexTruncateText(item.text, {
+                                  childEl: div()
+                                    .when(Boolean(cf.family), (el) => el.font_family(cf.family))
+                                    .text_size(cf.size)
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(item.text),
+                                })
+                              );
                           })
                       ).size_full()
                     )

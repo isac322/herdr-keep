@@ -1,8 +1,12 @@
+use crate::domain::thread::ThreadState;
+use crate::domain::DomainError;
 use crate::protocol::domain::{
-    EventLogEntry, GitInfoRecord, MachineStateSnapshot, PendingClosePane, PrInfoRecord,
-    ProjectRecord, SyncSinceOutcome, ThreadRecord, ThreadSnapshot,
+    DomainEvent, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PendingClosePane,
+    PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot, SyncSinceOutcome, ThreadRecord,
+    ThreadSnapshot,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::protocol::EventBus;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
@@ -37,6 +41,43 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("foreign key integrity error: {0}")]
+    Integrity(String),
+}
+
+#[derive(Debug, Error)]
+pub enum StoreMutationError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+}
+
+impl From<rusqlite::Error> for StoreMutationError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(StoreError::Sqlite(e))
+    }
+}
+
+impl From<serde_json::Error> for StoreMutationError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Store(StoreError::Json(e))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationPolicy {
+    ExistingOnly,
+    UpsertIfNotDeleted,
+    CreateForce,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectTxContext {
+    pub existing: Option<ProjectRecord>,
+    pub is_deleted: bool,
+    pub other_colors: Vec<String>,
+    pub next_sort_order: i32,
 }
 
 pub fn now_ms() -> i64 {
@@ -68,7 +109,6 @@ pub fn default_synced_settings_map() -> Map<String, Value> {
     m.insert("unloadGraceSeconds".into(), json!(10));
     m.insert("unloadSnoozedWhenIdle".into(), Value::Bool(false));
     m.insert("autoResumeOnUnsettle".into(), Value::Bool(true));
-    m.insert("omoCloseDaemonOnUnload".into(), Value::Bool(true));
     m.insert("projectOrder".into(), json!([]));
     m.insert("prPollSeconds".into(), json!(60));
     m.insert("workingHysteresisMs".into(), json!(2000));
@@ -88,6 +128,7 @@ pub struct CachedTables {
     pub git_cache: BTreeMap<String, GitInfoRecord>,
     pub pr_cache: BTreeMap<String, PrInfoRecord>,
     pub deleted_tabs: Vec<String>,
+    pub deleted_projects: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -154,10 +195,12 @@ impl Store {
         }
         let conn = Connection::open(db_path)?;
         conn.set_prepared_statement_cache_capacity(64);
+        // Disable foreign_keys during schema migration so dropping/rebuilding `threads`
+        // NEVER cascades deletions onto `thread_snapshots`. Re-enabled + checked immediately below.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
+             PRAGMA foreign_keys = OFF;
              PRAGMA busy_timeout = 5000;",
         )?;
         let store = Self {
@@ -165,6 +208,11 @@ impl Store {
             cache: RwLock::new(StoreReadCache::default()),
         };
         store.init_schema()?;
+        {
+            let c = store.conn.lock().unwrap();
+            c.execute_batch("PRAGMA foreign_keys = ON;")?;
+            Self::verify_foreign_keys(&c)?;
+        }
         store.hydrate_cache()?;
         Ok(store)
     }
@@ -173,14 +221,33 @@ impl Store {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         conn.set_prepared_statement_cache_capacity(64);
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
         let store = Self {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
         };
         store.init_schema()?;
+        {
+            let c = store.conn.lock().unwrap();
+            c.execute_batch("PRAGMA foreign_keys = ON;")?;
+            Self::verify_foreign_keys(&c)?;
+        }
         store.hydrate_cache()?;
         Ok(store)
+    }
+
+    fn verify_foreign_keys(conn: &Connection) -> Result<(), StoreError> {
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let mut rows = stmt.query([])?;
+        if let Some(r) = rows.next()? {
+            let tbl: String = r.get(0)?;
+            let rowid: i64 = r.get(1)?;
+            return Err(StoreError::Integrity(format!(
+                "foreign key violation in {} rowid={}",
+                tbl, rowid
+            )));
+        }
+        Ok(())
     }
 
     fn hydrate_cache(&self) -> Result<(), StoreError> {
@@ -213,30 +280,21 @@ impl Store {
         Ok(())
     }
 
+    fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, StoreError> {
+        let sql = format!("PRAGMA table_info({})", table);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for row in rows {
+            if row? == col {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn init_schema(&self) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-             );
-
-             CREATE TABLE IF NOT EXISTS projects (
-                key                TEXT PRIMARY KEY,
-                folder             TEXT NOT NULL,
-                name               TEXT NOT NULL,
-                custom_name        INTEGER NOT NULL DEFAULT 0,
-                color              TEXT,
-                custom_color       INTEGER NOT NULL DEFAULT 0,
-                favicon_path       TEXT NOT NULL DEFAULT '',
-                favicon_checked_at INTEGER NOT NULL DEFAULT 0,
-                sort_order         INTEGER NOT NULL DEFAULT 0,
-                created_at         INTEGER NOT NULL,
-                updated_at         INTEGER NOT NULL,
-                archived_at        INTEGER
-             );
-
-             CREATE TABLE IF NOT EXISTS threads (
+        const THREADS_V1_DDL: &str = "
+            CREATE TABLE IF NOT EXISTS {TABLE} (
                 tab_id                        TEXT PRIMARY KEY,
                 space_id                      TEXT NOT NULL DEFAULT '',
                 title                         TEXT NOT NULL,
@@ -266,73 +324,214 @@ impl Store {
                 unloaded                      INTEGER NOT NULL DEFAULT 0,
                 unloaded_at                   INTEGER,
                 dormant_pane_synced           INTEGER NOT NULL DEFAULT 1,
-                pending_close_panes_json      TEXT NOT NULL DEFAULT '[]'
-             );
-             CREATE INDEX IF NOT EXISTS idx_threads_space ON threads(space_id);
+                pending_close_panes_json      TEXT NOT NULL DEFAULT '[]',
+                shelf_state                   TEXT NOT NULL DEFAULT 'active'
+                    CHECK (shelf_state IN ('active', 'pinned', 'settled', 'snoozed', 'archived')),
+                settled_active_anchor         TEXT,
+                status_kind                   TEXT,
+                status_msg                    TEXT,
+                status_progress               INTEGER,
+                last_known_agent              TEXT,
+                revision                      INTEGER NOT NULL DEFAULT 0,
+                CHECK (
+                    (shelf_state = 'active'   AND pinned_at IS NULL AND settled = 0 AND snoozed_until IS NULL AND archived_at IS NULL) OR
+                    (shelf_state = 'pinned'   AND pinned_at IS NOT NULL AND settled = 0 AND snoozed_until IS NULL AND archived_at IS NULL AND woke_from_snooze = 0) OR
+                    (shelf_state = 'settled'  AND settled = 1 AND pinned_at IS NULL AND snoozed_until IS NULL AND archived_at IS NULL AND woke_from_snooze = 0) OR
+                    (shelf_state = 'snoozed'  AND snoozed_until IS NOT NULL AND pinned_at IS NULL AND settled = 0 AND archived_at IS NULL AND woke_from_snooze = 0) OR
+                    (shelf_state = 'archived' AND archived_at IS NOT NULL AND settled = 1 AND pinned_at IS NULL AND snoozed_until IS NULL AND woke_from_snooze = 0)
+                )
+            );";
 
-             CREATE TABLE IF NOT EXISTS thread_snapshots (
-                tab_id              TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE,
-                agent               TEXT NOT NULL,
-                session_id          TEXT NOT NULL DEFAULT '',
-                session_file        TEXT NOT NULL DEFAULT '',
-                session_file_exists INTEGER NOT NULL DEFAULT 0,
-                cwd                 TEXT NOT NULL DEFAULT '',
-                branch              TEXT,
-                is_scratch          INTEGER NOT NULL DEFAULT 0,
-                title               TEXT NOT NULL DEFAULT '',
-                preview_lines_json  TEXT NOT NULL DEFAULT '[]',
-                captured_at         INTEGER NOT NULL
-             );
+        let mut conn = self.conn.lock().unwrap();
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let threads_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
 
-             CREATE TABLE IF NOT EXISTS machine_settings (
-                key        TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-             );
+        if !threads_exists {
+            let create_threads = THREADS_V1_DDL.replace("{TABLE}", "threads");
+            conn.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS meta (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                 );
 
-             CREATE TABLE IF NOT EXISTS git_cache (
-                cwd         TEXT PRIMARY KEY,
-                checked_at  INTEGER NOT NULL,
-                is_git      INTEGER NOT NULL DEFAULT 0,
-                root        TEXT NOT NULL DEFAULT '',
-                common_dir  TEXT,
-                branch      TEXT,
-                is_worktree INTEGER NOT NULL DEFAULT 0,
-                dirty       INTEGER NOT NULL DEFAULT 0,
-                ahead_count INTEGER NOT NULL DEFAULT 0
-             );
+                 CREATE TABLE IF NOT EXISTS projects (
+                    key                TEXT PRIMARY KEY,
+                    folder             TEXT NOT NULL,
+                    name               TEXT NOT NULL,
+                    custom_name        INTEGER NOT NULL DEFAULT 0,
+                    color              TEXT,
+                    custom_color       INTEGER NOT NULL DEFAULT 0,
+                    favicon_path       TEXT NOT NULL DEFAULT '',
+                    favicon_checked_at INTEGER NOT NULL DEFAULT 0,
+                    sort_order         INTEGER NOT NULL DEFAULT 0,
+                    created_at         INTEGER NOT NULL,
+                    updated_at         INTEGER NOT NULL,
+                    archived_at        INTEGER
+                 );
 
-             CREATE TABLE IF NOT EXISTS pr_cache (
-                root          TEXT NOT NULL,
-                branch        TEXT NOT NULL,
-                checked_at    INTEGER NOT NULL,
-                none          INTEGER NOT NULL DEFAULT 1,
-                number        INTEGER,
-                title         TEXT,
-                url           TEXT,
-                state         TEXT,
-                is_draft      INTEGER,
-                head_ref_name TEXT,
-                base_ref_name TEXT,
-                additions     INTEGER,
-                deletions     INTEGER,
-                PRIMARY KEY (root, branch)
-             );
+                 {create_threads}
+                 CREATE INDEX IF NOT EXISTS idx_threads_space ON threads(space_id);
 
-             CREATE TABLE IF NOT EXISTS event_log (
-                seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind         TEXT NOT NULL,
-                entity_id    TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                created_at   INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_event_log_created ON event_log(created_at);
+                 CREATE TABLE IF NOT EXISTS thread_snapshots (
+                    tab_id               TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE,
+                    agent                TEXT NOT NULL,
+                    session_id           TEXT NOT NULL DEFAULT '',
+                    session_file         TEXT NOT NULL DEFAULT '',
+                    session_file_exists  INTEGER NOT NULL DEFAULT 0,
+                    cwd                  TEXT NOT NULL DEFAULT '',
+                    branch               TEXT,
+                    is_scratch           INTEGER NOT NULL DEFAULT 0,
+                    title                TEXT NOT NULL DEFAULT '',
+                    preview_lines_json   TEXT NOT NULL DEFAULT '[]',
+                    captured_at          INTEGER NOT NULL,
+                    secondary_panes_json TEXT NOT NULL DEFAULT '[]'
+                 );
 
-             CREATE TABLE IF NOT EXISTS deleted_tabs (
-                tab_id     TEXT PRIMARY KEY,
-                deleted_at INTEGER NOT NULL
-             );",
-        )?;
+                 CREATE TABLE IF NOT EXISTS machine_settings (
+                    key        TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS git_cache (
+                    cwd         TEXT PRIMARY KEY,
+                    checked_at  INTEGER NOT NULL,
+                    is_git      INTEGER NOT NULL DEFAULT 0,
+                    root        TEXT NOT NULL DEFAULT '',
+                    common_dir  TEXT,
+                    branch      TEXT,
+                    is_worktree INTEGER NOT NULL DEFAULT 0,
+                    dirty       INTEGER NOT NULL DEFAULT 0,
+                    ahead_count INTEGER NOT NULL DEFAULT 0,
+                    ahead_known INTEGER NOT NULL DEFAULT 0
+                 );
+
+                 CREATE TABLE IF NOT EXISTS pr_cache (
+                    root          TEXT NOT NULL,
+                    branch        TEXT NOT NULL,
+                    checked_at    INTEGER NOT NULL,
+                    none          INTEGER NOT NULL DEFAULT 1,
+                    number        INTEGER,
+                    title         TEXT,
+                    url           TEXT,
+                    state         TEXT,
+                    is_draft      INTEGER,
+                    head_ref_name TEXT,
+                    base_ref_name TEXT,
+                    additions     INTEGER,
+                    deletions     INTEGER,
+                    PRIMARY KEY (root, branch)
+                 );
+
+                 CREATE TABLE IF NOT EXISTS event_log (
+                    seq          INTEGER PRIMARY KEY,
+                    kind         TEXT NOT NULL,
+                    entity_id    TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at   INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_event_log_created ON event_log(created_at);
+
+                 CREATE TABLE IF NOT EXISTS deleted_tabs (
+                    tab_id     TEXT PRIMARY KEY,
+                    deleted_at INTEGER NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS deleted_projects (
+                    key        TEXT PRIMARY KEY,
+                    deleted_at INTEGER NOT NULL
+                 );"
+            ))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
+                [],
+            )?;
+            conn.execute_batch("PRAGMA user_version = 1;")?;
+            return Ok(());
+        }
+
+        if user_version < 1 {
+            let has_secondary =
+                Self::table_has_column(&conn, "thread_snapshots", "secondary_panes_json")?;
+            let has_ahead_known = Self::table_has_column(&conn, "git_cache", "ahead_known")?;
+            let has_v1_cols = Self::table_has_column(&conn, "threads", "shelf_state")?;
+
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS deleted_projects (
+                    key        TEXT PRIMARY KEY,
+                    deleted_at INTEGER NOT NULL
+                 );",
+            )?;
+            if !has_secondary {
+                tx.execute_batch(
+                    "ALTER TABLE thread_snapshots ADD COLUMN secondary_panes_json TEXT NOT NULL DEFAULT '[]';",
+                )?;
+            }
+            if !has_ahead_known {
+                tx.execute_batch(
+                    "ALTER TABLE git_cache ADD COLUMN ahead_known INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+
+            // Read all existing thread rows (from legacy 30-col or partial table), normalize via
+            // ThreadState::from_record, rebuild `threads` with CHECK constraints (`foreign_keys = OFF`
+            // guarantees zero CASCADE wipes on `thread_snapshots`).
+            let legacy_rows: Vec<ThreadRecord> = {
+                let select_sql = if has_v1_cols {
+                    "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                            session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                            working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
+                            snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                            seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
+                            shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
+                     FROM threads"
+                } else {
+                    "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                            session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                            working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
+                            snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                            seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
+                            NULL, NULL, NULL, NULL, NULL, NULL, 0
+                     FROM threads"
+                };
+                let mut stmt = tx.prepare(select_sql)?;
+                let mapped = stmt.query_map([], Self::row_to_thread_record)?;
+                let mut list = Vec::new();
+                for row in mapped {
+                    list.push(ThreadState::from_record(&row?).to_record());
+                }
+                list
+            };
+
+            let create_new = THREADS_V1_DDL.replace("{TABLE}", "threads_new");
+            tx.execute_batch("DROP TABLE IF EXISTS threads_new;")?;
+            tx.execute_batch(&create_new)?;
+            for rec in &legacy_rows {
+                Self::write_thread_row_tx(&tx, "threads_new", rec)?;
+            }
+            tx.execute_batch(
+                "DROP TABLE threads;
+                 ALTER TABLE threads_new RENAME TO threads;
+                 CREATE INDEX IF NOT EXISTS idx_threads_space ON threads(space_id);
+                 PRAGMA user_version = 1;",
+            )?;
+            tx.commit()?;
+        } else {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS deleted_projects (
+                    key        TEXT PRIMARY KEY,
+                    deleted_at INTEGER NOT NULL
+                 );",
+            )?;
+        }
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
             [],
@@ -402,15 +601,17 @@ impl Store {
             seq = tracing::field::Empty
         );
         let _g = span.enter();
+        let seq: i64 = tx
+            .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM event_log")?
+            .query_row([], |r| r.get(0))?;
         let payload_json = serde_json::to_string(payload)?;
         {
             let mut ins = tx.prepare_cached(
-                "INSERT INTO event_log(kind, entity_id, payload_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO event_log(seq, kind, entity_id, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            ins.execute(params![kind, entity_id, payload_json, ts])?;
+            ins.execute(params![seq, kind, entity_id, payload_json, ts])?;
         }
-        let seq = tx.last_insert_rowid();
         span.record("seq", seq);
         if seq > EVENT_LOG_RING_LIMIT {
             let cutoff = seq - EVENT_LOG_RING_LIMIT;
@@ -420,6 +621,19 @@ impl Store {
             }
         }
         Ok(seq)
+    }
+
+    fn publish_event_under_lock(events: Option<&EventBus>, core_id: &str, ev: &EventLogEntry) {
+        if let Some(bus) = events {
+            let _ = bus.send(DomainEvent::StatePatch {
+                core_id: core_id.to_string(),
+                machine: None,
+                seq: ev.seq,
+                kind: ev.kind.clone(),
+                entity_id: ev.entity_id.clone(),
+                payload: ev.payload.clone(),
+            });
+        }
     }
 
     #[allow(dead_code)]
@@ -480,6 +694,19 @@ impl Store {
         Ok(out)
     }
 
+    fn get_project_tx(
+        tx: &rusqlite::Transaction<'_>,
+        key: &str,
+    ) -> Result<Option<ProjectRecord>, StoreError> {
+        let mut stmt = tx.prepare_cached(
+            "SELECT key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
+             FROM projects WHERE key = ?1 AND archived_at IS NULL",
+        )?;
+        Ok(stmt
+            .query_row(params![key], Self::row_to_project_record)
+            .optional()?)
+    }
+
     pub fn get_project(&self, key: &str) -> Result<Option<ProjectRecord>, StoreError> {
         let span = tracing::info_span!(
             "store.get_project",
@@ -517,6 +744,8 @@ impl Store {
     fn row_to_thread_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSnapshot> {
         let pjson: String = r.get(9)?;
         let preview_lines: Vec<String> = parse_json_vec_or_empty(&pjson);
+        let sp_json: String = r.get(11)?;
+        let secondary_panes: Vec<SecondaryPaneSnapshot> = parse_json_vec_or_empty(&sp_json);
         Ok(ThreadSnapshot {
             tab_id: r.get(0)?,
             agent: r.get(1)?,
@@ -530,6 +759,7 @@ impl Store {
             title: r.get(8)?,
             preview_lines,
             captured_at: r.get(10)?,
+            secondary_panes,
         })
     }
 
@@ -537,6 +767,8 @@ impl Store {
         let tab_id: String = r.get(0)?;
         let pending_json: String = r.get(29)?;
         let pending_close_panes: Vec<PendingClosePane> = parse_json_vec_or_empty(&pending_json);
+        let progress_raw: Option<i64> = r.get(34)?;
+        let status_progress = progress_raw.and_then(|v| u8::try_from(v.clamp(0, 100)).ok());
         Ok(ThreadRecord {
             id: tab_id,
             space_id: r.get(1)?,
@@ -569,12 +801,19 @@ impl Store {
             dormant_pane_synced: r.get::<_, i64>(28)? != 0,
             pending_close_panes,
             snapshot: None,
+            shelf: r.get(30)?,
+            settled_active_anchor: r.get(31)?,
+            status_kind: r.get(32)?,
+            status_msg: r.get(33)?,
+            status_progress,
+            last_known_agent: r.get(35)?,
+            revision: r.get(36)?,
         })
     }
 
     fn list_threads_conn(conn: &Connection) -> Result<BTreeMap<String, ThreadRecord>, StoreError> {
         let mut snap_stmt = conn.prepare_cached(
-            "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at
+            "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json
              FROM thread_snapshots",
         )?;
         let mut snap_map: BTreeMap<String, ThreadSnapshot> = BTreeMap::new();
@@ -589,7 +828,8 @@ impl Store {
                     session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
                     working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json
+                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
              FROM threads",
         )?;
         let mut out = BTreeMap::new();
@@ -600,6 +840,34 @@ impl Store {
             out.insert(rec.id.clone(), rec);
         }
         Ok(out)
+    }
+
+    fn get_thread_tx(
+        tx: &rusqlite::Transaction<'_>,
+        tab_id: &str,
+    ) -> Result<Option<ThreadRecord>, StoreError> {
+        let mut stmt = tx.prepare_cached(
+            "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
+                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
+             FROM threads WHERE tab_id = ?1",
+        )?;
+        let mut rec = stmt
+            .query_row(params![tab_id], Self::row_to_thread_record)
+            .optional()?;
+        if let Some(ref mut thread) = rec {
+            let mut snap_stmt = tx.prepare_cached(
+                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json
+                 FROM thread_snapshots WHERE tab_id = ?1",
+            )?;
+            thread.snapshot = snap_stmt
+                .query_row(params![tab_id], Self::row_to_thread_snapshot)
+                .optional()?;
+        }
+        Ok(rec)
     }
 
     pub fn get_thread(&self, tab_id: &str) -> Result<Option<ThreadRecord>, StoreError> {
@@ -616,7 +884,8 @@ impl Store {
                     session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
                     working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json
+                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
              FROM threads WHERE tab_id = ?1",
         )?;
         let mut rec = stmt
@@ -624,7 +893,7 @@ impl Store {
             .optional()?;
         if let Some(ref mut thread) = rec {
             let mut snap_stmt = conn.prepare_cached(
-                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at
+                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json
                  FROM thread_snapshots WHERE tab_id = ?1",
             )?;
             thread.snapshot = snap_stmt
@@ -691,6 +960,7 @@ impl Store {
             is_worktree: r.get::<_, i64>(6)? != 0,
             dirty: r.get::<_, i64>(7)? != 0,
             ahead_count: r.get(8)?,
+            ahead_known: r.get::<_, i64>(9)? != 0,
         })
     }
 
@@ -712,7 +982,7 @@ impl Store {
         conn: &Connection,
     ) -> Result<BTreeMap<String, GitInfoRecord>, StoreError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count FROM git_cache",
+            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known FROM git_cache",
         )?;
         let mut out = BTreeMap::new();
         let rows = stmt.query_map([], Self::row_to_git_record)?;
@@ -733,7 +1003,7 @@ impl Store {
         let (conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
         let mut stmt = conn.prepare_cached(
-            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count FROM git_cache WHERE cwd = ?1",
+            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known FROM git_cache WHERE cwd = ?1",
         )?;
         let found = stmt
             .query_row(params![cwd], Self::row_to_git_record)
@@ -828,22 +1098,89 @@ impl Store {
         Ok(Self::list_deleted_tabs_conn(&conn)?.into_iter().collect())
     }
 
+    #[cfg(test)]
     pub fn prune_deleted_tabs(&self, still_present: &HashSet<String>) -> Result<usize, StoreError> {
+        self.prune_deleted_tabs_with_grace(still_present, 0)
+    }
+
+    pub fn prune_deleted_tabs_with_grace(
+        &self,
+        still_present: &HashSet<String>,
+        grace_ms: i64,
+    ) -> Result<usize, StoreError> {
         let (mut conn, _wait_us) = self.lock_timed();
-        let existing = Self::list_deleted_tabs_conn(&conn)?;
-        let to_remove: Vec<String> = existing
+        let cutoff = now_ms().saturating_sub(grace_ms.max(0));
+        let candidates: Vec<(String, i64)> = {
+            let mut stmt =
+                conn.prepare_cached("SELECT tab_id, deleted_at FROM deleted_tabs ORDER BY tab_id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        let to_remove: Vec<String> = candidates
             .into_iter()
-            .filter(|id| !still_present.contains(id))
+            .filter(|(id, del_at)| !still_present.contains(id) && *del_at <= cutoff)
+            .map(|(id, _)| id)
             .collect();
         if to_remove.is_empty() {
             return Ok(0);
         }
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut removed = 0usize;
         {
             let mut stmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
             for id in &to_remove {
                 removed += stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        if removed > 0 {
+            self.cache.write().unwrap().invalidate_tables();
+        }
+        Ok(removed)
+    }
+
+    fn list_deleted_projects_conn(conn: &Connection) -> Result<Vec<String>, StoreError> {
+        let mut stmt = conn.prepare_cached("SELECT key FROM deleted_projects ORDER BY key")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_deleted_projects(&self) -> Result<BTreeSet<String>, StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        Ok(Self::list_deleted_projects_conn(&conn)?
+            .into_iter()
+            .collect())
+    }
+
+    #[allow(dead_code)]
+    pub fn prune_deleted_projects(
+        &self,
+        still_present: &HashSet<String>,
+    ) -> Result<usize, StoreError> {
+        let (mut conn, _wait_us) = self.lock_timed();
+        let existing = Self::list_deleted_projects_conn(&conn)?;
+        let to_remove: Vec<String> = existing
+            .into_iter()
+            .filter(|k| !still_present.contains(k))
+            .collect();
+        if to_remove.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM deleted_projects WHERE key = ?1")?;
+            for k in &to_remove {
+                removed += stmt.execute(params![k])?;
             }
         }
         tx.commit()?;
@@ -875,6 +1212,7 @@ impl Store {
         let git_cache = Self::list_git_cache_conn(&conn)?;
         let pr_cache = Self::list_pr_cache_conn(&conn)?;
         let deleted_tabs = Self::list_deleted_tabs_conn(&conn)?;
+        let deleted_projects = Self::list_deleted_projects_conn(&conn)?;
         let tables = Arc::new(CachedTables {
             head_seq,
             projects,
@@ -884,6 +1222,7 @@ impl Store {
             git_cache,
             pr_cache,
             deleted_tabs,
+            deleted_projects,
         });
         {
             let mut cache = self.cache.write().unwrap();
@@ -939,7 +1278,45 @@ impl Store {
             machines,
             cleanup,
             deleted_tabs: tables.deleted_tabs.clone(),
+            deleted_projects: tables.deleted_projects.clone(),
         })
+    }
+
+    fn write_project_row_tx(
+        tx: &rusqlite::Transaction<'_>,
+        rec: &ProjectRecord,
+    ) -> Result<(), StoreError> {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO projects(
+                key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(key) DO UPDATE SET
+                folder = excluded.folder,
+                name = excluded.name,
+                custom_name = excluded.custom_name,
+                color = excluded.color,
+                custom_color = excluded.custom_color,
+                favicon_path = excluded.favicon_path,
+                favicon_checked_at = excluded.favicon_checked_at,
+                sort_order = excluded.sort_order,
+                updated_at = excluded.updated_at,
+                archived_at = excluded.archived_at",
+        )?;
+        stmt.execute(params![
+            rec.key,
+            rec.folder,
+            rec.name,
+            if rec.custom_name { 1 } else { 0 },
+            rec.color,
+            if rec.custom_color { 1 } else { 0 },
+            rec.favicon_path,
+            rec.favicon_checked_at,
+            rec.sort_order,
+            rec.created_at,
+            rec.updated_at,
+            rec.archived_at,
+        ])?;
+        Ok(())
     }
 
     pub fn upsert_project(&self, rec: &ProjectRecord) -> Result<(i64, EventLogEntry), StoreError> {
@@ -951,38 +1328,11 @@ impl Store {
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_project_row_tx(&tx, rec)?;
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO projects(
-                    key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(key) DO UPDATE SET
-                    folder = excluded.folder,
-                    name = excluded.name,
-                    custom_name = excluded.custom_name,
-                    color = excluded.color,
-                    custom_color = excluded.custom_color,
-                    favicon_path = excluded.favicon_path,
-                    favicon_checked_at = excluded.favicon_checked_at,
-                    sort_order = excluded.sort_order,
-                    updated_at = excluded.updated_at,
-                    archived_at = excluded.archived_at",
-            )?;
-            stmt.execute(params![
-                rec.key,
-                rec.folder,
-                rec.name,
-                if rec.custom_name { 1 } else { 0 },
-                rec.color,
-                if rec.custom_color { 1 } else { 0 },
-                rec.favicon_path,
-                rec.favicon_checked_at,
-                rec.sort_order,
-                rec.created_at,
-                rec.updated_at,
-                rec.archived_at,
-            ])?;
+            let mut dst = tx.prepare_cached("DELETE FROM deleted_projects WHERE key = ?1")?;
+            dst.execute(params![rec.key])?;
         }
         let payload = serde_json::to_value(rec)?;
         let ts = now_ms();
@@ -1000,7 +1350,13 @@ impl Store {
         Ok((seq, ev))
     }
 
-    pub fn remove_project(&self, key: &str) -> Result<Option<EventLogEntry>, StoreError> {
+    pub fn remove_project_with_bus(
+        &self,
+        core_id: &str,
+        key: &str,
+        record_tombstone: bool,
+        events: Option<&EventBus>,
+    ) -> Result<Option<EventLogEntry>, StoreError> {
         let span = tracing::info_span!(
             "store.remove_project",
             db.lock_wait_us = tracing::field::Empty
@@ -1008,17 +1364,23 @@ impl Store {
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let affected = {
             let mut stmt = tx.prepare_cached("DELETE FROM projects WHERE key = ?1")?;
             stmt.execute(params![key])?
         };
-        if affected == 0 {
+        let ts = now_ms();
+        if record_tombstone {
+            let mut tstmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO deleted_projects(key, deleted_at) VALUES (?1, ?2)",
+            )?;
+            tstmt.execute(params![key, ts])?;
+        }
+        if affected == 0 && !record_tombstone {
             tx.commit()?;
             return Ok(None);
         }
         let payload = json!({ "key": key });
-        let ts = now_ms();
         let seq = Self::append_event_tx(&tx, "remove_project", key, &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -1029,32 +1391,214 @@ impl Store {
             created_at: ts,
         };
         self.cache.write().unwrap().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
         Ok(Some(ev))
     }
 
-    pub fn upsert_thread(&self, rec: &ThreadRecord) -> Result<EventLogEntry, StoreError> {
+    #[allow(dead_code)]
+    pub fn remove_project(&self, key: &str) -> Result<Option<EventLogEntry>, StoreError> {
+        self.remove_project_with_bus("", key, true, None)
+    }
+
+    pub fn transition_project<F>(
+        &self,
+        core_id: &str,
+        key: &str,
+        policy: MutationPolicy,
+        events: Option<&EventBus>,
+        f: F,
+    ) -> Result<(Option<ProjectRecord>, Option<EventLogEntry>), StoreMutationError>
+    where
+        F: FnOnce(ProjectTxContext) -> Result<Option<(ProjectRecord, bool)>, DomainError>,
+    {
         let span = tracing::info_span!(
-            "store.upsert_thread",
+            "store.transition_project",
             db.lock_wait_us = tracing::field::Empty,
             seq = tracing::field::Empty
         );
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
-        let pending_json = serde_json::to_string(&rec.pending_close_panes)?;
-        {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let is_deleted = tx
+            .prepare_cached("SELECT 1 FROM deleted_projects WHERE key = ?1")?
+            .query_row(params![key], |_| Ok(()))
+            .optional()?
+            .is_some();
+        let existing = Self::get_project_tx(&tx, key)?;
+        match policy {
+            MutationPolicy::ExistingOnly => {
+                if is_deleted {
+                    return Err(StoreMutationError::Domain(DomainError::ProjectDeleted(
+                        key.to_string(),
+                    )));
+                }
+                if existing.is_none() {
+                    return Err(StoreMutationError::Domain(DomainError::ProjectNotFound(
+                        key.to_string(),
+                    )));
+                }
+            }
+            MutationPolicy::UpsertIfNotDeleted => {
+                if is_deleted {
+                    return Err(StoreMutationError::Domain(DomainError::ProjectDeleted(
+                        key.to_string(),
+                    )));
+                }
+            }
+            MutationPolicy::CreateForce => {}
+        }
+
+        let other_colors: Vec<String> = {
             let mut stmt = tx.prepare_cached(
+                "SELECT color FROM projects WHERE key != ?1 AND archived_at IS NULL AND color IS NOT NULL AND color != ''",
+            )?;
+            let rows = stmt.query_map(params![key], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let next_sort_order: i32 = tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM projects WHERE archived_at IS NULL",
+            )?
+            .query_row([], |r| r.get(0))?;
+
+        let outcome = f(ProjectTxContext {
+            existing: existing.clone(),
+            is_deleted,
+            other_colors,
+            next_sort_order,
+        })?;
+        let Some((next_rec, changed)) = outcome else {
+            return Ok((existing, None));
+        };
+        if !changed && existing.is_some() {
+            return Ok((Some(next_rec), None));
+        }
+
+        Self::write_project_row_tx(&tx, &next_rec)?;
+        if matches!(policy, MutationPolicy::CreateForce) {
+            let mut dst = tx.prepare_cached("DELETE FROM deleted_projects WHERE key = ?1")?;
+            dst.execute(params![next_rec.key])?;
+        }
+        let payload = serde_json::to_value(&next_rec)?;
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "upsert_project", &next_rec.key, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "upsert_project".to_string(),
+            entity_id: next_rec.key.clone(),
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
+        span.record("seq", seq);
+        Ok((Some(next_rec), Some(ev)))
+    }
+
+    pub fn reorder_projects_with_bus(
+        &self,
+        core_id: &str,
+        order: &[String],
+        events: Option<&EventBus>,
+    ) -> Result<Vec<EventLogEntry>, StoreError> {
+        let span = tracing::info_span!(
+            "store.reorder_projects",
+            db.lock_wait_us = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = Self::list_projects_conn(&tx)?;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut ordered_keys: Vec<String> = Vec::with_capacity(existing.len());
+        for k in order {
+            if existing.contains_key(k) && seen.insert(k.clone()) {
+                ordered_keys.push(k.clone());
+            }
+        }
+        let mut remaining: Vec<&ProjectRecord> = existing
+            .values()
+            .filter(|p| !seen.contains(&p.key))
+            .collect();
+        remaining.sort_by(|a, b| {
+            a.sort_order
+                .cmp(&b.sort_order)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        for p in remaining {
+            ordered_keys.push(p.key.clone());
+        }
+
+        let ts = now_ms();
+        let mut emitted = Vec::new();
+        for (idx, k) in ordered_keys.into_iter().enumerate() {
+            if let Some(prev) = existing.get(&k) {
+                let desired_order = idx as i32;
+                if prev.sort_order != desired_order {
+                    let mut next = prev.clone();
+                    next.sort_order = desired_order;
+                    next.updated_at = ts;
+                    Self::write_project_row_tx(&tx, &next)?;
+                    let payload = serde_json::to_value(&next)?;
+                    let seq =
+                        Self::append_event_tx(&tx, "upsert_project", &next.key, &payload, ts)?;
+                    emitted.push(EventLogEntry {
+                        seq,
+                        kind: "upsert_project".to_string(),
+                        entity_id: next.key,
+                        payload,
+                        created_at: ts,
+                    });
+                }
+            }
+        }
+        tx.commit()?;
+        if !emitted.is_empty() {
+            let mut cache = self.cache.write().unwrap();
+            for ev in &emitted {
+                cache.push_event(ev.clone());
+            }
+        }
+        for ev in &emitted {
+            Self::publish_event_under_lock(events, core_id, ev);
+        }
+        Ok(emitted)
+    }
+
+    fn write_thread_row_tx(
+        tx: &rusqlite::Transaction<'_>,
+        table: &str,
+        rec: &ThreadRecord,
+    ) -> Result<(), StoreError> {
+        let pending_json = serde_json::to_string(&rec.pending_close_panes)?;
+        let shelf_str = rec
+            .shelf
+            .clone()
+            .unwrap_or_else(|| ThreadState::from_record(rec).shelf.as_wire().to_string());
+        let sql_owned;
+        let mut cached_stmt;
+        let mut ad_hoc_stmt;
+        let stmt = if table == "threads" {
+            cached_stmt = tx.prepare_cached(
                 "INSERT INTO threads(
                     tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
                     session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
                     working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
-                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json
+                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-                    ?24, ?25, ?26, ?27, ?28, ?29, ?30
+                    ?24, ?25, ?26, ?27, ?28, ?29, ?30,
+                    ?31, ?32, ?33, ?34, ?35, ?36, ?37
                  )
                  ON CONFLICT(tab_id) DO UPDATE SET
                     space_id = excluded.space_id,
@@ -1084,85 +1628,145 @@ impl Store {
                     unloaded = excluded.unloaded,
                     unloaded_at = excluded.unloaded_at,
                     dormant_pane_synced = excluded.dormant_pane_synced,
-                    pending_close_panes_json = excluded.pending_close_panes_json",
+                    pending_close_panes_json = excluded.pending_close_panes_json,
+                    shelf_state = excluded.shelf_state,
+                    settled_active_anchor = excluded.settled_active_anchor,
+                    status_kind = excluded.status_kind,
+                    status_msg = excluded.status_msg,
+                    status_progress = excluded.status_progress,
+                    last_known_agent = excluded.last_known_agent,
+                    revision = excluded.revision",
             )?;
-            stmt.execute(params![
-                rec.id,
-                rec.space_id,
-                rec.title,
-                rec.title_source,
-                rec._last_seen_tab_name,
-                rec.jsonl_title,
-                rec.jsonl_title_checked_at,
-                rec.session_discovery_checked_at,
-                rec.created_at,
-                rec.updated_at,
-                rec.last_activity_at,
-                rec.last_status,
-                rec.working_since,
-                rec.working_left_at,
-                if rec.settled { 1 } else { 0 },
-                rec.settled_at,
-                rec.settled_reason,
-                if rec.settled_while_working { 1 } else { 0 },
-                rec.snoozed_until,
-                rec.snoozed_at,
-                if rec.woke_from_snooze { 1 } else { 0 },
-                rec.pinned_at,
-                rec.archived_at,
-                rec.seen_turn,
-                rec.last_turn,
-                if rec.unread { 1 } else { 0 },
-                if rec.unloaded { 1 } else { 0 },
-                rec.unloaded_at,
-                if rec.dormant_pane_synced { 1 } else { 0 },
-                pending_json,
-            ])?;
-        }
-        if let Some(ref snap) = rec.snapshot {
-            let lines_json = serde_json::to_string(&snap.preview_lines)?;
-            let mut sstmt = tx.prepare_cached(
-                "INSERT INTO thread_snapshots(
-                    tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(tab_id) DO UPDATE SET
-                    agent = excluded.agent,
-                    session_id = excluded.session_id,
-                    session_file = excluded.session_file,
-                    session_file_exists = excluded.session_file_exists,
-                    cwd = excluded.cwd,
-                    branch = excluded.branch,
-                    is_scratch = excluded.is_scratch,
-                    title = excluded.title,
-                    preview_lines_json = excluded.preview_lines_json,
-                    captured_at = excluded.captured_at",
-            )?;
-            sstmt.execute(params![
-                rec.id,
-                snap.agent,
-                snap.session_id,
-                snap.session_file,
-                if snap.session_file_exists { 1 } else { 0 },
-                snap.cwd,
-                snap.branch,
-                if snap.is_scratch { 1 } else { 0 },
-                snap.title,
-                lines_json,
-                snap.captured_at,
-            ])?;
+            &mut *cached_stmt
+        } else {
+            sql_owned = format!(
+                "INSERT INTO {table}(
+                    tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                    session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                    working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
+                    snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                    seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                    ?24, ?25, ?26, ?27, ?28, ?29, ?30,
+                    ?31, ?32, ?33, ?34, ?35, ?36, ?37
+                 )"
+            );
+            ad_hoc_stmt = tx.prepare(&sql_owned)?;
+            &mut ad_hoc_stmt
+        };
+        stmt.execute(params![
+            rec.id,
+            rec.space_id,
+            rec.title,
+            rec.title_source,
+            rec._last_seen_tab_name,
+            rec.jsonl_title,
+            rec.jsonl_title_checked_at,
+            rec.session_discovery_checked_at,
+            rec.created_at,
+            rec.updated_at,
+            rec.last_activity_at,
+            rec.last_status,
+            rec.working_since,
+            rec.working_left_at,
+            if rec.settled { 1 } else { 0 },
+            rec.settled_at,
+            rec.settled_reason,
+            if rec.settled_while_working { 1 } else { 0 },
+            rec.snoozed_until,
+            rec.snoozed_at,
+            if rec.woke_from_snooze { 1 } else { 0 },
+            rec.pinned_at,
+            rec.archived_at,
+            rec.seen_turn,
+            rec.last_turn,
+            if rec.unread { 1 } else { 0 },
+            if rec.unloaded { 1 } else { 0 },
+            rec.unloaded_at,
+            if rec.dormant_pane_synced { 1 } else { 0 },
+            pending_json,
+            shelf_str,
+            rec.settled_active_anchor,
+            rec.status_kind,
+            rec.status_msg,
+            rec.status_progress.map(i64::from),
+            rec.last_known_agent,
+            rec.revision,
+        ])?;
+        Ok(())
+    }
+
+    fn write_thread_snapshot_tx(
+        tx: &rusqlite::Transaction<'_>,
+        tab_id: &str,
+        snap: &ThreadSnapshot,
+    ) -> Result<(), StoreError> {
+        let lines_json = serde_json::to_string(&snap.preview_lines)?;
+        let secondary_json = serde_json::to_string(&snap.secondary_panes)?;
+        let mut sstmt = tx.prepare_cached(
+            "INSERT INTO thread_snapshots(
+                tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(tab_id) DO UPDATE SET
+                agent = excluded.agent,
+                session_id = excluded.session_id,
+                session_file = excluded.session_file,
+                session_file_exists = excluded.session_file_exists,
+                cwd = excluded.cwd,
+                branch = excluded.branch,
+                is_scratch = excluded.is_scratch,
+                title = excluded.title,
+                preview_lines_json = excluded.preview_lines_json,
+                captured_at = excluded.captured_at,
+                secondary_panes_json = excluded.secondary_panes_json",
+        )?;
+        sstmt.execute(params![
+            tab_id,
+            snap.agent,
+            snap.session_id,
+            snap.session_file,
+            if snap.session_file_exists { 1 } else { 0 },
+            snap.cwd,
+            snap.branch,
+            if snap.is_scratch { 1 } else { 0 },
+            snap.title,
+            lines_json,
+            snap.captured_at,
+            secondary_json,
+        ])?;
+        Ok(())
+    }
+
+    pub fn upsert_thread(&self, rec: &ThreadRecord) -> Result<EventLogEntry, StoreError> {
+        let span = tracing::info_span!(
+            "store.upsert_thread",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let normalized = ThreadState::from_record(rec).to_record();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_thread_row_tx(&tx, "threads", &normalized)?;
+        if let Some(ref snap) = normalized.snapshot {
+            Self::write_thread_snapshot_tx(&tx, &normalized.id, snap)?;
         }
         {
             let mut dstmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
-            dstmt.execute(params![rec.id])?;
+            dstmt.execute(params![normalized.id])?;
         }
-        let payload = serde_json::to_value(rec)?;
+        let payload = serde_json::to_value(&normalized)?;
         let ts = now_ms();
-        let seq = Self::append_event_tx(&tx, "upsert_thread", &rec.id, &payload, ts)?;
+        let seq = Self::append_event_tx(&tx, "upsert_thread", &normalized.id, &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
             seq,
             kind: "upsert_thread".to_string(),
-            entity_id: rec.id.clone(),
+            entity_id: normalized.id,
             payload,
             created_at: ts,
         };
@@ -1171,7 +1775,89 @@ impl Store {
         Ok(ev)
     }
 
-    pub fn delete_thread(&self, tab_id: &str) -> Result<Option<EventLogEntry>, StoreError> {
+    pub fn transition_thread<F>(
+        &self,
+        core_id: &str,
+        tab_id: &str,
+        policy: MutationPolicy,
+        events: Option<&EventBus>,
+        f: F,
+    ) -> Result<(ThreadRecord, Option<EventLogEntry>), StoreMutationError>
+    where
+        F: FnOnce(Option<ThreadState>) -> Result<(ThreadState, bool), DomainError>,
+    {
+        let span = tracing::info_span!(
+            "store.transition_thread",
+            db.lock_wait_us = tracing::field::Empty,
+            seq = tracing::field::Empty
+        );
+        let _g = span.enter();
+        let (mut conn, wait_us) = self.lock_timed();
+        span.record("db.lock_wait_us", wait_us);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let is_deleted = tx
+            .prepare_cached("SELECT 1 FROM deleted_tabs WHERE tab_id = ?1")?
+            .query_row(params![tab_id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        let existing = Self::get_thread_tx(&tx, tab_id)?;
+        match policy {
+            MutationPolicy::ExistingOnly => {
+                if is_deleted {
+                    return Err(StoreMutationError::Domain(DomainError::ThreadDeleted));
+                }
+                if existing.is_none() {
+                    return Err(StoreMutationError::Domain(DomainError::NotFound(
+                        tab_id.to_string(),
+                    )));
+                }
+            }
+            MutationPolicy::UpsertIfNotDeleted => {
+                if is_deleted {
+                    return Err(StoreMutationError::Domain(DomainError::ThreadDeleted));
+                }
+            }
+            MutationPolicy::CreateForce => {}
+        }
+
+        let state_opt = existing.as_ref().map(ThreadState::from_record);
+        let (next_state, changed) = f(state_opt)?;
+        if !changed {
+            return Ok((existing.unwrap_or_else(|| next_state.to_record()), None));
+        }
+        let next_rec = next_state.to_record();
+        Self::write_thread_row_tx(&tx, "threads", &next_rec)?;
+        if let Some(ref snap) = next_rec.snapshot {
+            Self::write_thread_snapshot_tx(&tx, &next_rec.id, snap)?;
+        }
+        if matches!(policy, MutationPolicy::CreateForce) {
+            let mut dstmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
+            dstmt.execute(params![next_rec.id])?;
+        }
+        let payload = serde_json::to_value(&next_rec)?;
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "upsert_thread", &next_rec.id, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "upsert_thread".to_string(),
+            entity_id: next_rec.id.clone(),
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
+        span.record("seq", seq);
+        Ok((next_rec, Some(ev)))
+    }
+
+    pub fn delete_thread_with_bus(
+        &self,
+        core_id: &str,
+        tab_id: &str,
+        force_tombstone: bool,
+        events: Option<&EventBus>,
+    ) -> Result<Option<EventLogEntry>, StoreError> {
         let span = tracing::info_span!(
             "store.delete_thread",
             db.lock_wait_us = tracing::field::Empty
@@ -1179,23 +1865,23 @@ impl Store {
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let affected = {
             let mut stmt = tx.prepare_cached("DELETE FROM threads WHERE tab_id = ?1")?;
             stmt.execute(params![tab_id])?
         };
-        if affected == 0 {
-            tx.commit()?;
-            return Ok(None);
-        }
-        let payload = json!({ "id": tab_id });
         let ts = now_ms();
-        {
+        if affected > 0 || force_tombstone {
             let mut tstmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO deleted_tabs(tab_id, deleted_at) VALUES (?1, ?2)",
             )?;
             tstmt.execute(params![tab_id, ts])?;
         }
+        if affected == 0 && !force_tombstone {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let payload = json!({ "id": tab_id });
         let seq = Self::append_event_tx(&tx, "delete_thread", tab_id, &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -1206,12 +1892,20 @@ impl Store {
             created_at: ts,
         };
         self.cache.write().unwrap().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
         Ok(Some(ev))
     }
 
-    pub fn update_settings_patch(
+    #[cfg(test)]
+    pub fn delete_thread(&self, tab_id: &str) -> Result<Option<EventLogEntry>, StoreError> {
+        self.delete_thread_with_bus("", tab_id, false, None)
+    }
+
+    pub fn update_settings_patch_with_bus(
         &self,
+        core_id: &str,
         patch: &Map<String, Value>,
+        events: Option<&EventBus>,
     ) -> Result<EventLogEntry, StoreError> {
         let span = tracing::info_span!(
             "store.update_settings_patch",
@@ -1221,7 +1915,7 @@ impl Store {
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
         {
             let mut stmt = tx.prepare_cached(
@@ -1251,11 +1945,24 @@ impl Store {
             created_at: ts,
         };
         self.cache.write().unwrap().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
     }
 
-    pub fn reset_settings_keys(&self, keys: &[&str]) -> Result<EventLogEntry, StoreError> {
+    pub fn update_settings_patch(
+        &self,
+        patch: &Map<String, Value>,
+    ) -> Result<EventLogEntry, StoreError> {
+        self.update_settings_patch_with_bus("", patch, None)
+    }
+
+    pub fn reset_settings_keys_with_bus(
+        &self,
+        core_id: &str,
+        keys: &[&str],
+        events: Option<&EventBus>,
+    ) -> Result<EventLogEntry, StoreError> {
         let span = tracing::info_span!(
             "store.update_settings_patch",
             db.lock_wait_us = tracing::field::Empty,
@@ -1264,7 +1971,7 @@ impl Store {
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
         {
             let mut stmt = tx.prepare_cached("DELETE FROM machine_settings WHERE key = ?1")?;
@@ -1290,8 +1997,14 @@ impl Store {
             created_at: ts,
         };
         self.cache.write().unwrap().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         Ok(ev)
+    }
+
+    #[cfg(test)]
+    pub fn reset_settings_keys(&self, keys: &[&str]) -> Result<EventLogEntry, StoreError> {
+        self.reset_settings_keys_with_bus("", keys, None)
     }
 
     #[allow(dead_code)]
@@ -1305,7 +2018,7 @@ impl Store {
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::write_git_cache_row(&tx, rec)?;
         let key = format!("local::{}", rec.cwd);
         let payload = serde_json::to_value(rec)?;
@@ -1329,8 +2042,8 @@ impl Store {
         rec: &GitInfoRecord,
     ) -> Result<(), StoreError> {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO git_cache(cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO git_cache(cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(cwd) DO UPDATE SET
                 checked_at = excluded.checked_at,
                 is_git = excluded.is_git,
@@ -1339,7 +2052,8 @@ impl Store {
                 branch = excluded.branch,
                 is_worktree = excluded.is_worktree,
                 dirty = excluded.dirty,
-                ahead_count = excluded.ahead_count",
+                ahead_count = excluded.ahead_count,
+                ahead_known = excluded.ahead_known",
         )?;
         stmt.execute(params![
             rec.cwd,
@@ -1351,13 +2065,16 @@ impl Store {
             if rec.is_worktree { 1 } else { 0 },
             if rec.dirty { 1 } else { 0 },
             rec.ahead_count,
+            if rec.ahead_known { 1 } else { 0 },
         ])?;
         Ok(())
     }
 
-    pub fn upsert_git_cache_if_changed(
+    pub fn upsert_git_cache_if_changed_with_bus(
         &self,
+        core_id: &str,
         rec: &GitInfoRecord,
+        events: Option<&EventBus>,
     ) -> Result<(GitInfoRecord, bool, Option<EventLogEntry>), StoreError> {
         let span = tracing::info_span!(
             "store.upsert_git_cache",
@@ -1368,10 +2085,10 @@ impl Store {
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = {
             let mut stmt = tx.prepare_cached(
-                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count
+                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known
                  FROM git_cache WHERE cwd = ?1",
             )?;
             stmt.query_row(params![rec.cwd], Self::row_to_git_record)
@@ -1406,9 +2123,18 @@ impl Store {
             created_at: ts,
         };
         self.cache.write().unwrap().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         span.record("changed", true);
         Ok((rec.clone(), true, Some(ev)))
+    }
+
+    #[cfg(test)]
+    pub fn upsert_git_cache_if_changed(
+        &self,
+        rec: &GitInfoRecord,
+    ) -> Result<(GitInfoRecord, bool, Option<EventLogEntry>), StoreError> {
+        self.upsert_git_cache_if_changed_with_bus("", rec, None)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1440,7 +2166,7 @@ impl Store {
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::write_pr_cache_row(&tx, rec)?;
         let key = format!("local::{}::{}", rec.root, rec.branch);
         let payload = serde_json::to_value(rec)?;
@@ -1497,9 +2223,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn upsert_pr_cache_if_changed(
+    pub fn upsert_pr_cache_if_changed_with_bus(
         &self,
+        core_id: &str,
         rec: &PrInfoRecord,
+        events: Option<&EventBus>,
     ) -> Result<(PrInfoRecord, bool, Option<EventLogEntry>), StoreError> {
         let span = tracing::info_span!(
             "store.upsert_pr_cache",
@@ -1510,7 +2238,7 @@ impl Store {
         let _g = span.enter();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = {
             let mut stmt = tx.prepare_cached(
                 "SELECT root, branch, checked_at, none, number, title, url, state, is_draft, head_ref_name, base_ref_name, additions, deletions
@@ -1549,9 +2277,18 @@ impl Store {
             created_at: ts,
         };
         self.cache.write().unwrap().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
         span.record("seq", seq);
         span.record("changed", true);
         Ok((rec.clone(), true, Some(ev)))
+    }
+
+    #[cfg(test)]
+    pub fn upsert_pr_cache_if_changed(
+        &self,
+        rec: &PrInfoRecord,
+    ) -> Result<(PrInfoRecord, bool, Option<EventLogEntry>), StoreError> {
+        self.upsert_pr_cache_if_changed_with_bus("", rec, None)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1651,6 +2388,7 @@ impl Store {
                         machines,
                         cleanup,
                         deleted_tabs: tables.deleted_tabs.clone(),
+                        deleted_projects: tables.deleted_projects.clone(),
                     }),
                 })
             }
@@ -1787,7 +2525,6 @@ impl Store {
                             "unloadGraceSeconds",
                             "unloadSnoozedWhenIdle",
                             "autoResumeOnUnsettle",
-                            "omoCloseDaemonOnUnload",
                             "projectOrder",
                             "prPollSeconds",
                             "workingHysteresisMs",
@@ -1860,46 +2597,32 @@ mod tests {
             space_id: "sp_1".into(),
             title: "Fix protocol".into(),
             title_source: "manual".into(),
-            _last_seen_tab_name: String::new(),
-            jsonl_title: String::new(),
-            jsonl_title_checked_at: 0,
-            session_discovery_checked_at: 0,
             created_at: 100,
             updated_at: 100,
             last_activity_at: 100,
             last_status: "idle".into(),
-            working_since: None,
-            working_left_at: None,
             settled: true,
             settled_at: Some(200),
             settled_reason: Some("manual".into()),
-            settled_while_working: false,
-            snoozed_until: None,
-            snoozed_at: None,
-            woke_from_snooze: false,
-            pinned_at: Some(150),
-            archived_at: None,
             seen_turn: 2,
             last_turn: 2,
-            unread: false,
             unloaded: true,
             unloaded_at: Some(250),
             dormant_pane_synced: false,
-            pending_close_panes: vec![],
             snapshot: Some(ThreadSnapshot {
                 tab_id: "tab_1".into(),
                 agent: "claude".into(),
-                machine: None,
                 session_id: "sess-abc".into(),
                 session_file: "/tmp/sess.jsonl".into(),
                 session_file_exists: true,
                 cwd: "/repo".into(),
                 branch: Some("main".into()),
-                is_scratch: false,
                 title: "Fix protocol".into(),
                 preview_lines: vec!["line 1".into(), "line 2".into()],
                 captured_at: 250,
+                ..Default::default()
             }),
+            ..Default::default()
         };
         let ev2 = store.upsert_thread(&tr).unwrap();
         assert_eq!(ev2.seq, 2);
@@ -2020,33 +2743,12 @@ mod tests {
                     space_id: "sp".into(),
                     title: format!("T{i}"),
                     title_source: "auto".into(),
-                    _last_seen_tab_name: String::new(),
-                    jsonl_title: String::new(),
-                    jsonl_title_checked_at: 0,
-                    session_discovery_checked_at: 0,
                     created_at: i,
                     updated_at: i,
                     last_activity_at: i,
                     last_status: "idle".into(),
-                    working_since: None,
-                    working_left_at: None,
-                    settled: false,
-                    settled_at: None,
-                    settled_reason: None,
-                    settled_while_working: false,
-                    snoozed_until: None,
-                    snoozed_at: None,
-                    woke_from_snooze: false,
-                    pinned_at: None,
-                    archived_at: None,
-                    seen_turn: 0,
-                    last_turn: 0,
-                    unread: false,
-                    unloaded: false,
-                    unloaded_at: None,
                     dormant_pane_synced: true,
-                    pending_close_panes: vec![],
-                    snapshot: None,
+                    ..Default::default()
                 };
                 store.upsert_thread(&tr).unwrap();
             }
@@ -2100,6 +2802,7 @@ mod tests {
             is_worktree: false,
             dirty: false,
             ahead_count: 0,
+            ahead_known: true,
         };
         let (eff1, ch1, ev1) = store.upsert_git_cache_if_changed(&g1).unwrap();
         assert!(ch1);
@@ -2234,33 +2937,17 @@ mod tests {
             space_id: "sp1".into(),
             title: "Delete Me".into(),
             title_source: "auto".into(),
-            _last_seen_tab_name: String::new(),
-            jsonl_title: String::new(),
-            jsonl_title_checked_at: 0,
-            session_discovery_checked_at: 0,
             created_at: now,
             updated_at: now,
             last_activity_at: now,
             last_status: "idle".into(),
-            working_since: None,
-            working_left_at: None,
             settled: true,
             settled_at: Some(now),
             settled_reason: Some("manual".into()),
-            settled_while_working: false,
-            snoozed_until: None,
-            snoozed_at: None,
-            woke_from_snooze: false,
-            pinned_at: None,
-            archived_at: None,
-            seen_turn: 0,
-            last_turn: 0,
-            unread: false,
             unloaded: true,
             unloaded_at: Some(now),
             dormant_pane_synced: true,
-            pending_close_panes: vec![],
-            snapshot: None,
+            ..Default::default()
         };
         store.upsert_thread(&tr).unwrap();
         assert!(store.list_deleted_tabs().unwrap().is_empty());
@@ -2272,11 +2959,35 @@ mod tests {
             vec!["tb-del".to_string()]
         );
 
+        // UpsertIfNotDeleted MUST fail with ThreadDeleted while tombstone exists
+        let err = store
+            .transition_thread(
+                "c",
+                "tb-del",
+                MutationPolicy::UpsertIfNotDeleted,
+                None,
+                |_| Ok((ThreadState::new_default("tb-del", now), true)),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreMutationError::Domain(DomainError::ThreadDeleted)
+        ));
+
+        // Grace window (30s) preserves fresh tombstones even if core no longer lists the tab
+        let empty_present: HashSet<String> = HashSet::new();
+        assert_eq!(
+            store
+                .prune_deleted_tabs_with_grace(&empty_present, 30_000)
+                .unwrap(),
+            0
+        );
+        assert!(store.list_deleted_tabs().unwrap().contains("tb-del"));
+
         let present: HashSet<String> = ["tb-del".to_string()].into_iter().collect();
         assert_eq!(store.prune_deleted_tabs(&present).unwrap(), 0);
         assert!(store.list_deleted_tabs().unwrap().contains("tb-del"));
 
-        let empty_present: HashSet<String> = HashSet::new();
         assert_eq!(store.prune_deleted_tabs(&empty_present).unwrap(), 1);
         assert!(store.list_deleted_tabs().unwrap().is_empty());
         assert!(store
@@ -2285,11 +2996,152 @@ mod tests {
             .deleted_tabs
             .is_empty());
 
-        // Deleting again then explicitly re-upserting clears the tombstone
+        // Deleting again then explicitly re-creating with CreateForce clears the tombstone
         store.upsert_thread(&tr).unwrap();
         store.delete_thread("tb-del").unwrap();
         assert!(store.list_deleted_tabs().unwrap().contains("tb-del"));
-        store.upsert_thread(&tr).unwrap();
+        store
+            .transition_thread("c", "tb-del", MutationPolicy::CreateForce, None, |_| {
+                Ok((ThreadState::new_default("tb-del", now), true))
+            })
+            .unwrap();
         assert!(store.list_deleted_tabs().unwrap().is_empty());
+
+        // Same tombstone lifecycle for deleted_projects
+        let proj = ProjectRecord {
+            key: "local::/tmp/del-proj".into(),
+            folder: "/tmp/del-proj".into(),
+            machine: None,
+            name: "del-proj".into(),
+            custom_name: false,
+            color: Some("#112233".into()),
+            custom_color: false,
+            favicon_path: String::new(),
+            favicon_checked_at: 0,
+            sort_order: 0,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        };
+        store.upsert_project(&proj).unwrap();
+        store.remove_project(&proj.key).unwrap();
+        assert!(store.list_deleted_projects().unwrap().contains(&proj.key));
+        assert_eq!(
+            store
+                .snapshot("c", vec![], json!({}))
+                .unwrap()
+                .deleted_projects,
+            vec![proj.key.clone()]
+        );
+        let proj_err = store
+            .transition_project(
+                "c",
+                &proj.key,
+                MutationPolicy::UpsertIfNotDeleted,
+                None,
+                |_| Ok(None),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            proj_err,
+            StoreMutationError::Domain(DomainError::ProjectDeleted(_))
+        ));
+        store
+            .transition_project("c", &proj.key, MutationPolicy::CreateForce, None, |_| {
+                Ok(Some((proj.clone(), true)))
+            })
+            .unwrap();
+        assert!(!store.list_deleted_projects().unwrap().contains(&proj.key));
+    }
+
+    #[test]
+    fn legacy_v0_migration_normalizes_dirty_rows_and_preserves_snapshots() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_v0.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE projects (
+                    key TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL,
+                    custom_name INTEGER NOT NULL DEFAULT 0, color TEXT,
+                    custom_color INTEGER NOT NULL DEFAULT 0, favicon_path TEXT NOT NULL DEFAULT '',
+                    favicon_checked_at INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER
+                 );
+                 CREATE TABLE threads (
+                    tab_id TEXT PRIMARY KEY, space_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'auto',
+                    last_seen_tab_name TEXT NOT NULL DEFAULT '', jsonl_title TEXT NOT NULL DEFAULT '',
+                    jsonl_title_checked_at INTEGER NOT NULL DEFAULT 0,
+                    session_discovery_checked_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL,
+                    last_status TEXT NOT NULL DEFAULT 'idle', working_since INTEGER, working_left_at INTEGER,
+                    settled INTEGER NOT NULL DEFAULT 0, settled_at INTEGER, settled_reason TEXT,
+                    settled_while_working INTEGER NOT NULL DEFAULT 0, snoozed_until INTEGER, snoozed_at INTEGER,
+                    woke_from_snooze INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, archived_at INTEGER,
+                    seen_turn INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0,
+                    unread INTEGER NOT NULL DEFAULT 0, unloaded INTEGER NOT NULL DEFAULT 0,
+                    unloaded_at INTEGER, dormant_pane_synced INTEGER NOT NULL DEFAULT 1,
+                    pending_close_panes_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE TABLE thread_snapshots (
+                    tab_id TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE,
+                    agent TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+                    session_file TEXT NOT NULL DEFAULT '', session_file_exists INTEGER NOT NULL DEFAULT 0,
+                    cwd TEXT NOT NULL DEFAULT '', branch TEXT, is_scratch INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL DEFAULT '', preview_lines_json TEXT NOT NULL DEFAULT '[]',
+                    captured_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE machine_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE git_cache (
+                    cwd TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 0,
+                    root TEXT NOT NULL DEFAULT '', common_dir TEXT, branch TEXT,
+                    is_worktree INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0,
+                    ahead_count INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE pr_cache (
+                    root TEXT NOT NULL, branch TEXT NOT NULL, checked_at INTEGER NOT NULL,
+                    none INTEGER NOT NULL DEFAULT 1, number INTEGER, title TEXT, url TEXT, state TEXT,
+                    is_draft INTEGER, head_ref_name TEXT, base_ref_name TEXT, additions INTEGER, deletions INTEGER,
+                    PRIMARY KEY (root, branch)
+                 );
+                 CREATE TABLE event_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+                    entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE deleted_tabs (tab_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 -- Dirty row: archived_at + settled + pinned_at + snoozed_until + woke_from_snooze all simultaneously set!
+                 INSERT INTO threads(
+                    tab_id, space_id, title, created_at, updated_at, last_activity_at,
+                    settled, settled_at, snoozed_until, woke_from_snooze, pinned_at, archived_at, unread
+                 ) VALUES (
+                    'tb-dirty', 'sp1', 'Dirty legacy', 100, 200, 200,
+                    1, 150, 999999, 1, 120, 180, 1
+                 );
+                 INSERT INTO thread_snapshots(
+                    tab_id, agent, session_id, cwd, title, preview_lines_json, captured_at
+                 ) VALUES (
+                    'tb-dirty', 'claude', 'sid-legacy', '/repo/dirty', 'Dirty legacy', '[\"hi\"]', 190
+                 );",
+            )
+            .unwrap();
+        }
+
+        // Open with v1 Store: must migrate cleanly WITHOUT CASCADE wiping thread_snapshots!
+        let store = Store::open(&db_path).unwrap();
+        let migrated = store.get_thread("tb-dirty").unwrap().unwrap();
+        assert_eq!(migrated.shelf.as_deref(), Some("archived"));
+        assert_eq!(migrated.pinned_at, None);
+        assert_eq!(migrated.snoozed_until, None);
+        assert!(!migrated.woke_from_snooze);
+        assert!(!migrated.unread);
+        assert_eq!(migrated.archived_at, Some(180));
+        let snap = migrated
+            .snapshot
+            .expect("thread_snapshots must NOT be CASCADE wiped during migration");
+        assert_eq!(snap.session_id, "sid-legacy");
+        assert_eq!(snap.preview_lines, vec!["hi".to_string()]);
     }
 }

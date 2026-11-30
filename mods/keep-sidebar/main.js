@@ -16,25 +16,18 @@ import {
   formatDurationCompact,
   getSettings,
   getState,
-  mutateState,
+  mutateUi,
   setUi,
-  loadSettingsFromDisk,
   classifyThread,
   resolveEffectiveProject,
   getAllProjects,
   removeProject,
-  startDaemonSync,
-  stopDaemonSync,
-  bindModTimerContext,
-  checkPendingDaemonReconnect,
-  flushDaemonRpcOutbox,
-  pumpDaemonRpcBroker,
-  syncHostChrome,
+  createViewScope,
+  normalizeKey,
+  flexTruncateText,
   getDaemonStatus,
   getDaemonPeers,
-  reconcileDormantPanes,
   isTabPendingDeletion,
-  markTabSeen,
   isSidebarHidden,
   getSideAnim,
   selectThread,
@@ -128,44 +121,28 @@ export default class KeepSidebar extends View {
   }
 
   init(_props, cx) {
-    this._closed = false;
+    this._scope = createViewScope(this, cx);
     this._localeSyncPending = false;
     this.hoveredRow = null;
     this.searchQuery = "";
-    this.lastLiveSig = "";
-    this.lastMachinesSig = "";
     this.workTickScheduled = false;
-    this.workTickGen = 0;
-    this._toastTimerId = null;
-    this._toastTimerGen = 0;
+    this._cancelWorkTick = null;
     this._filterPress = null;
     this._snoozePress = null;
     this._modelCache = null;
     this._lastSearchFirstMatch = null;
     this.viewH = 0;
-    this._unbindTimer = bindModTimerContext(cx);
+    this.viewW = 0;
 
     this.createSearchInput();
 
     setShared("frame.welcomed", "finished");
     closeOverlay("frame-welcome");
 
-    if (!checking()) {
-      cx.spawn(async (c2) => {
-        await loadSettingsFromDisk();
-        if (this._closed) return;
-        this.syncSearchLocale();
-        await refreshLocalHostLabel();
-        if (this._closed) return;
-        startDaemonSync(c2);
-        c2.notify();
-      });
-    }
-
-    cx.spawn(async (cCmd) => {
-      while (true) {
+    this._scope.spawn(async (cCmd, isClosed) => {
+      while (!isClosed()) {
         const cmd = await nextCommand().catch(() => null);
-        if (!cmd) break;
+        if (!cmd || isClosed()) break;
         const f = focused();
         const tabId = f?.tab;
         if (cmd === "toggle_settle" && tabId) {
@@ -187,11 +164,9 @@ export default class KeepSidebar extends View {
         } else if (cmd === "unload_cur" && tabId) {
           await unloadThread(tabId, true);
         } else if (cmd === "resume_cur" && tabId) {
-          resumeThread(tabId);
+          await resumeThread(tabId);
         } else if (cmd === "run_cleanup") {
           await runStorageCleanup({ force: true });
-        } else if (cmd === "reload_settings") {
-          await loadSettingsFromDisk();
         } else if (cmd === "test_grace_2") {
           updateSettings({ unloadGraceSeconds: 2 });
         } else if (cmd === "test_wt_0") {
@@ -225,8 +200,6 @@ export default class KeepSidebar extends View {
           openNewProjectDialog({});
         } else if (cmd === "test_folder_browser") {
           openNewProjectDialog({ openBrowser: true });
-        } else if (cmd === "open_new_thread") {
-          openNewThreadDialog({});
         } else if (cmd === "open_project_filter") {
           toggleAnchoredPopup({ triggerId: "cmd-filter", mod: "keep-project-filter", width: UI.popupFilterW, props: {} });
         } else if (cmd === "open_prs") {
@@ -246,59 +219,19 @@ export default class KeepSidebar extends View {
   }
 
   close() {
-    this._closed = true;
-    stopDaemonSync({ disconnect: true });
-    this._unbindTimer?.();
-    this._unbindTimer = null;
-    this.workTickGen++;
+    this._cancelWorkTick?.();
+    this._cancelWorkTick = null;
     this.workTickScheduled = false;
-    this._toastTimerGen++;
-    this._toastTimerId = null;
+    this._scope?.close();
+    this._scope = null;
     this.search?.release();
-  }
-
-  syncToastTimer(toast, now, cx) {
-    if (checking() || this._closed || !toast) {
-      if (this._toastTimerId) {
-        this._toastTimerGen++;
-        this._toastTimerId = null;
-      }
-      return;
-    }
-    const expiresAt = Number(toast.expiresAt) || ((Number(toast.createdAt) || now) + 5000);
-    const rem = expiresAt - now;
-    if (rem <= 0) {
-      const expKey = `exp:${toast.id}`;
-      if (this._toastTimerId === expKey) return;
-      this._toastTimerId = expKey;
-      const gen = ++this._toastTimerGen;
-      cx.timer.after(0, (c2) => {
-        if (this._closed || this._toastTimerGen !== gen) return;
-        this._toastTimerId = null;
-        if (getState().ui.toast?.id === toast.id) {
-          clearToast();
-          c2.notify();
-        }
-      });
-      return;
-    }
-    if (this._toastTimerId === toast.id) return;
-    this._toastTimerId = toast.id;
-    const gen = ++this._toastTimerGen;
-    cx.timer.after(rem + 25, (c2) => {
-      if (this._closed || this._toastTimerGen !== gen) return;
-      this._toastTimerId = null;
-      if (getState().ui.toast?.id === toast.id) {
-        clearToast();
-        c2.notify();
-      }
-    });
   }
 
   syncWorkingTimer(workingItems, now, cx) {
     if (checking() || this._closed || !workingItems || workingItems.length === 0) {
       if (this.workTickScheduled) {
-        this.workTickGen++;
+        this._cancelWorkTick?.();
+        this._cancelWorkTick = null;
         this.workTickScheduled = false;
       }
       return;
@@ -309,18 +242,22 @@ export default class KeepSidebar extends View {
     const rem = Math.max(0, now - refSince) % 1000;
     const delay = anyShowsSeconds ? Math.max(120, Math.min(1020, 1000 - rem + 25)) : 15000;
     this.workTickScheduled = true;
-    const gen = ++this.workTickGen;
-    cx.timer.after(delay, (c2) => {
-      if (this._closed || this.workTickGen !== gen) return;
-      this.workTickScheduled = false;
-      if (hostWindow?.()?.visible === false) return;
-      c2.notify();
-    });
+    this._cancelWorkTick = this._scope?.after(
+      delay,
+      () => {
+        this._cancelWorkTick = null;
+        this.workTickScheduled = false;
+        if (this._closed || hostWindow?.()?.visible === false) return;
+        cx?.notify?.();
+      },
+      cx
+    );
   }
 
   toggleSection(key) {
-    mutateState((d) => {
-      d.ui.collapsedSections[key] = !isSectionCollapsed(d, key);
+    mutateUi((u) => {
+      if (!u.collapsedSections) u.collapsedSections = {};
+      u.collapsedSections[key] = !isSectionCollapsed({ ui: u }, key);
     });
   }
 
@@ -410,7 +347,7 @@ export default class KeepSidebar extends View {
       .cursor_pointer()
       .hover((sh) => sh.bg(c.hover))
       .on_click(() => this.toggleSection("attn"))
-      .child(div().text_size(UI.fsSub).font_semibold().text_color(c.indigo).truncate().child(t("sidebar.needsAttention")))
+      .child(flexTruncateText(t("sidebar.needsAttention"), { size: UI.fsSub, weight: "semibold", color: c.indigo }))
       .child(
         h_flex()
           .flex_none()
@@ -596,7 +533,7 @@ export default class KeepSidebar extends View {
         .gap(4)
         .items_center()
         .child(svg(I("moon")).w(12).h(12).flex_none().text_color(c.dim))
-        .child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(t("badge.sleeping")));
+        .child(flexTruncateText(t("badge.sleeping"), { size: UI.fsSub, color: c.dim, flex: false }));
     } else {
       rightSlot = div().h(20).flex().items_center().text_size(UI.fsSub).text_color(c.dim).child(age);
     }
@@ -652,7 +589,7 @@ export default class KeepSidebar extends View {
               .items_center()
               .child(renderProjectIcon(projectLabel, { isScratch: item.isScratch, size: 17, c, color: item.projectColor, faviconPath: item.projectFavicon }))
               .when(item.pinned, (el) => el.child(svg(I("pin")).w(12).h(12).flex_none().text_color(c.dim)))
-              .child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(projectLabel))
+              .child(flexTruncateText(projectLabel, { size: UI.fsSub, color: c.dim, flex: false }))
           )
           .child(h_flex().w(76).flex_none().justify_end().items_center().child(rightSlot)),
         // Line 2: Single-line Title (+ right Device/Agent when in automatic 2-Line mode)
@@ -661,7 +598,7 @@ export default class KeepSidebar extends View {
           .items_center()
           .justify_between()
           .gap(6)
-          .child(div().flex_1().min_w(0).text_size(UI.fsBody).font_medium().text_color(item.isUnloaded ? c.muted : c.fg).truncate().child(item.title))
+          .child(flexTruncateText(item.title, { size: UI.fsBody, weight: "medium", color: item.isUnloaded ? c.muted : c.fg }))
           .when(twoLine, (el) =>
             el.child(
               h_flex()
@@ -689,12 +626,12 @@ export default class KeepSidebar extends View {
                     .when(Boolean(item.branch), (el) =>
                       el
                         .when(item.isWorktree, (wEl) => wEl.child(svg(I("folder-git")).w(12).h(12).flex_none().text_color(c.dim)))
-                        .child(div().min_w(0).text_size(UI.fsMeta).text_color(c.dim).truncate().child(middleTruncate(item.branch, 24)))
+                        .child(flexTruncateText(middleTruncate(item.branch, 24), { size: UI.fsMeta, color: c.dim, flex: false }))
                     )
                     .when(!item.branch && item.isScratch && Boolean(item.machineLabel), (el) =>
                       el
                         .child(svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim))
-                        .child(div().min_w(0).text_size(UI.fsMeta).text_color(c.dim).truncate().child(item.machineLabel))
+                        .child(flexTruncateText(item.machineLabel, { size: UI.fsMeta, color: c.dim, flex: false }))
                     )
                 )
                 .child(
@@ -860,10 +797,24 @@ export default class KeepSidebar extends View {
                             el.child(div().absolute().right(-2).bottom(-2).w(6).h(6).rounded_full().bg(c.background).border_1().border_color(c.dim))
                           )
                   )
-                  .child(div().text_size(UI.fsControl).text_color(mode === "settled" ? c.muted : c.fg).truncate().child(item.title))
+                  .child(flexTruncateText(item.title, { size: UI.fsControl, color: mode === "settled" ? c.muted : c.fg }))
+                  .when(mode !== "folder" && Boolean(item.machine), (el) =>
+                    el.child(
+                      div()
+                        .px(4)
+                        .h(16)
+                        .bg(c.raised)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .text_size(10)
+                        .text_color(c.muted)
+                        .child(item.machine)
+                    )
+                  )
               )
               .child(h_flex().min_w(68).flex_none().justify_end().items_center().child(rightSlot)),
-            ...(sub.length > 0 ? [div().pl(24).text_size(UI.fsMeta).text_color(c.dim).truncate().child(sub.join(" · "))] : []),
+            ...(sub.length > 0 ? [div().w_full().min_w(0).overflow_hidden().pl(24).child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(sub.join(" · ")))] : []),
           ],
         })
       );
@@ -891,12 +842,6 @@ export default class KeepSidebar extends View {
       arr.push(p);
     }
 
-    if (!checking()) {
-      checkPendingDaemonReconnect();
-      flushDaemonRpcOutbox(cx);
-      pumpDaemonRpcBroker(cx);
-      this.syncToastTimer(st.ui?.toast || null, now, cx);
-    }
     const dStatus = getDaemonStatus();
     const dPeers = getDaemonPeers();
     const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
@@ -908,25 +853,10 @@ export default class KeepSidebar extends View {
       allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}`).join(";"),
       allTerms.map((t) => `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.turn || 0}:${t.state}`).join(";"),
       allAgents.map((a) => `${a.address}:${a.status}:${a.title || ""}`).join(";"),
-      Object.entries(st.threads || {}).map(([id, m]) => `${id}:${m.lastStatus || ""}:${m.titleSource || ""}:${m.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}`).join(";"),
+      Object.entries(st.threads || {}).map(([id, m]) => `${id}:${m.lastStatus || ""}:${m.statusKind || ""}:${m.titleSource || ""}:${m.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}`).join(";"),
       Object.entries(st.projects || {}).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}`).join(","),
       st.ui?.toast?.id || "",
     ].join("||");
-
-    if ((liveSig !== this.lastLiveSig || machinesSig !== this.lastMachinesSig) && !checking()) {
-      this.lastLiveSig = liveSig;
-      this.lastMachinesSig = machinesSig;
-      syncHostChrome(st, curFocused, allSpaces);
-      const curTabForSeen = curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((tb) => tb.active)?.id || null;
-      cx.spawn(async (c2) => {
-        if (this._closed) return;
-        reconcileDormantPanes();
-        if (curTabForSeen && getState().threads?.[curTabForSeen]?.unread) {
-          markTabSeen(curTabForSeen);
-        }
-        c2?.notify?.();
-      });
-    }
 
     if (isSidebarHidden()) {
       this.syncWorkingTimer([], now, cx);
@@ -1077,9 +1007,11 @@ export default class KeepSidebar extends View {
       const shownSettled = expandedSettled ? settledRows : settledRows.slice(0, settledLimit);
       const hasMoreSettled = !expandedSettled && settledRows.length > settledLimit;
 
-      const projectGroups = Array.from(projectsMap.values()).map((p) => ({
+      const filteredProjects = Array.from(projectsMap.values()).filter((p) => !projFilter || p.key === projFilter);
+      const projectGroups = filteredProjects.map((p) => ({
         ...p,
         rows: [...pinnedRows, ...activeRows, ...workingRows].filter((r) => r.projectKey === p.key),
+        attnCount: attnRows.filter((r) => r.projectKey === p.key).length,
       }));
       projectGroups.sort((a, b) => (s.sidebarProjectSortOrder === "created_at" ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt));
 
@@ -1257,12 +1189,13 @@ export default class KeepSidebar extends View {
               .when(!pg.isScratch, (el) => el.on_mouse_down("right", (ev, _cx) => openProjMenuFromHdr(ev)))
               .child(
                 h_flex()
+                  .flex_1()
                   .gap(7)
                   .items_center()
                   .min_w(0)
-                  .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).text_color(c.dim))
+                  .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).flex_none().text_color(c.dim))
                   .child(renderProjectIcon(pg.name, { isScratch: Boolean(pg.isScratch), size: 17, c, color: pg.color, faviconPath: pg.faviconPath }))
-                  .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).truncate().child(pg.name))
+                  .child(flexTruncateText(pg.name, { size: UI.fsControl, weight: "medium", color: c.fg }))
                   .when(Boolean(pg.machine), (e3) =>
                     e3.child(
                       div()
@@ -1344,7 +1277,14 @@ export default class KeepSidebar extends View {
             }
             if (pg.rows.length === 0) {
               groupChildren.push(
-                div().px(16).h(32).flex().items_center().text_size(UI.fsSub).text_color(c.dim).child(t("sidebar.emptyProj"))
+                div()
+                  .px(16)
+                  .h(32)
+                  .flex()
+                  .items_center()
+                  .text_size(UI.fsSub)
+                  .text_color(pg.attnCount > 0 ? c.indigo : c.dim)
+                  .child(pg.attnCount > 0 ? t("sidebar.inAttentionCount", { n: pg.attnCount }) : t("sidebar.emptyProj"))
               );
               topCursorY += 32;
             }
@@ -1571,8 +1511,10 @@ export default class KeepSidebar extends View {
         if (!sz || sz.height <= 0) return;
         const zoom = Number(hostSettings?.()?.zoom) || 1;
         const nextH = Math.round(sz.height / zoom);
-        if (Math.abs(nextH - (this.viewH || 0)) >= 8) {
+        const nextW = sz.width > 0 ? Math.round(sz.width / zoom) : (this.viewW || 0);
+        if (Math.abs(nextH - (this.viewH || 0)) >= 8 || Math.abs(nextW - (this.viewW || 0)) >= 8) {
           this.viewH = nextH;
+          this.viewW = nextW;
           c2?.notify?.();
         }
       })
@@ -1609,7 +1551,8 @@ export default class KeepSidebar extends View {
                   .hover((sh) => sh.bg(c.hover))
                   .items_center()
                   .on_key_down((ev, c2) => {
-                    if (ev.key === "escape" && q.length > 0) {
+                    const nk = normalizeKey(ev);
+                    if (nk.key === "escape" && nk.unmodified && q.length > 0) {
                       c2.stop_propagation();
                       this.searchQuery = "";
                       this.search.set_value("");
@@ -1698,7 +1641,7 @@ export default class KeepSidebar extends View {
                   id: "sb-new-thread",
                   icon: "edit",
                   tip: (() => {
-                    const ntKey = shortcut("keep-sidebar.open_new_thread") || shortcut("mod.open:keep-new-thread");
+                    const ntKey = shortcut("mod.open:keep-new-thread");
                     return ntKey ? `${t("sidebar.newThread")} (${ntKey})` : t("sidebar.newThread");
                   })(),
                   size: 32,
@@ -1772,9 +1715,10 @@ export default class KeepSidebar extends View {
               .gap(6)
               .transition("height", { duration: 160, easing: "ease-out" })
               .transition("opacity", { duration: 130, easing: "ease-out" })
-              .child(div().text_size(UI.fsSub).text_color(c.fg).truncate().child(toast?.message || ""))
+              .child(flexTruncateText(toast?.message || "", { size: UI.fsSub, color: c.fg }))
               .child(
                 h_flex()
+                  .flex_none()
                   .gap(6)
                   .items_center()
                   .when(Boolean(toast?.undoAction), (e2) =>
@@ -1784,13 +1728,14 @@ export default class KeepSidebar extends View {
               )
           )
           // Variation C Footer (38px) with Inbox / By Project mode toggle chip
-          .child(
-            h_flex()
+          .child((() => {
+            const narrowFooter = this.viewW > 0 && this.viewW < 280;
+            return h_flex()
               .flex_none()
               .w_full()
               .h(38)
-              .px(10)
-              .gap(4)
+              .px(narrowFooter ? 6 : 10)
+              .gap(narrowFooter ? 2 : 4)
               .bg(c.chrome)
               .items_center()
               .justify_between()
@@ -1799,7 +1744,7 @@ export default class KeepSidebar extends View {
                 h_flex()
                   .flex_1()
                   .min_w(0)
-                  .gap(2)
+                  .gap(narrowFooter ? 1 : 2)
                   .items_center()
                   .child(
                     footerBadgeBtn(
@@ -1880,13 +1825,15 @@ export default class KeepSidebar extends View {
                       )
                     )
                   )
-                  .child(
-                    footerBadgeBtn(
-                      "sb-footer-keys",
-                      "keyboard",
-                      shortcut("app.help") ? `${t("sidebar.keybinds")} (${shortcut("app.help")})` : t("sidebar.keybinds"),
-                      0,
-                      () => run("app.help")
+                  .when(!narrowFooter, (el) =>
+                    el.child(
+                      footerBadgeBtn(
+                        "sb-footer-keys",
+                        "keyboard",
+                        shortcut("app.help") ? `${t("sidebar.keybinds")} (${shortcut("app.help")})` : t("sidebar.keybinds"),
+                        0,
+                        () => run("app.help")
+                      )
                     )
                   )
               )
@@ -1895,7 +1842,7 @@ export default class KeepSidebar extends View {
                   .id("sb-footer-mode")
                   .flex_none()
                   .h(24)
-                  .px(8)
+                  .px(narrowFooter ? 6 : 8)
                   .bg(c.raised)
                   .flex()
                   .items_center()
@@ -1908,8 +1855,8 @@ export default class KeepSidebar extends View {
                   .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click(() => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled }))
                   .child(s.boringSidebarEnabled ? t("sidebar.modeByProject") : t("sidebar.modeInbox"))
-              )
-          )
+              );
+          })())
       );
   }
 }

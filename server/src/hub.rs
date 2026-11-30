@@ -1,26 +1,36 @@
 use crate::config::{home_dir, DaemonPaths};
-use crate::core_client::{CoreClient, CorePane, CoreTab, CoreUpdate};
+use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
+use crate::domain::path::{clean_display_path, expand_tilde_nonempty};
+use crate::domain::project::{
+    apply_project_rename, apply_project_set_color, apply_project_upsert,
+    canonical_project_identity, ProjectUpsertSpec,
+};
+use crate::domain::thread::{
+    apply_event, sanitize_preview_lines, ThreadEffect, ThreadEvent, ThreadState, TransitionCtx,
+    DORMANT_PREVIEW_LINE_CAP,
+};
+use crate::domain::DomainError;
 use crate::protocol::domain::{
     DomainEvent, DomainRequest, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PeerStatusInfo,
-    PrInfoRecord, ProjectRecord, SchemaRange, TargetSpec, ThreadRecord, ThreadSnapshot,
+    PrInfoRecord, ProjectRecord, ResolvedTarget, SchemaRange, SecondaryPaneSnapshot, TargetSpec,
+    ThreadRecord, ThreadSnapshot,
 };
 use crate::protocol::{
     codec_for, negotiate_peer, server_schema_range, EventBus, RpcResult, WireCodec,
 };
-use crate::store::{now_ms, CachedSyncOutcome, Store};
+use crate::store::{now_ms, CachedSyncOutcome, MutationPolicy, Store, StoreMutationError};
 use crate::workers::fs_api::{
     clone_repo, detect_project_favicon, discover_repos_with_warnings, git_diff_for_dir_async,
     list_dirs, list_files, prepare_thread_workspace, probe_agents, read_file_text, stat_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
-    build_resume_command, is_home_folder, is_scratch_folder, normalize_folder, pick_distinct_color,
-    pick_highest_status, unload_local_thread,
+    build_resume_command, evaluate_tab_live, is_home_folder, is_scratch_folder, normalize_folder,
+    unload_local_thread, TabLiveSummary,
 };
 use crate::workers::scheduler::{
     maybe_remove_worktree, resolve_project_cleanup_rule, run_storage_cleanup, spawn_background_loop,
 };
-use crate::workers::sessions::{clean_display_path, expand_tilde};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -44,7 +54,6 @@ const MACHINE_SCOPED_KEYS: &[&str] = &[
     "unloadGraceSeconds",
     "unloadSnoozedWhenIdle",
     "autoResumeOnUnsettle",
-    "omoCloseDaemonOnUnload",
     "sidebarAutoSettleOnMerge",
     "sidebarAutoSettleAfterDays",
     "sidebarAutoSettleKeepPullRequests",
@@ -66,6 +75,8 @@ struct LocalSnapshotBorrowed<'a> {
     cleanup: &'a Value,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     deleted_tabs: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    deleted_projects: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -343,28 +354,19 @@ impl Hub {
 
     pub async fn resolve_target_core(&self, target: &TargetSpec) -> Result<Option<String>, RpcErr> {
         let local_cid = self.local_core_id().await;
-        if !target.is_explicit_remote(&local_cid) {
-            return Ok(None);
-        }
-        if let Some(ref tc) = target.target_core {
-            let trimmed = tc.trim();
-            if !trimmed.is_empty() && trimmed != "local" && trimmed != local_cid {
-                return Ok(Some(trimmed.to_string()));
-            }
-        }
-        if let Some(ref alias) = target.machine {
-            let trimmed = alias.trim();
-            if !trimmed.is_empty() && trimmed != "local" {
-                if let Some(cid) = self.alias_to_core.read().await.get(trimmed).cloned() {
+        match target.resolve(&local_cid) {
+            ResolvedTarget::Local => Ok(None),
+            ResolvedTarget::RemoteCore(cid) => Ok(Some(cid)),
+            ResolvedTarget::RemoteMachine(alias) => {
+                if let Some(cid) = self.alias_to_core.read().await.get(&alias).cloned() {
                     return Ok(Some(cid));
                 }
-                return Err(RpcErr::new(
+                Err(RpcErr::new(
                     "target_offline",
-                    format!("Unknown or disconnected remote machine '{}'", trimmed),
-                ));
+                    format!("Unknown or disconnected remote machine '{}'", alias),
+                ))
             }
         }
-        Ok(None)
     }
 
     pub async fn handle_local_request(
@@ -429,6 +431,12 @@ impl Hub {
                     ));
                 }
                 if matches!(st.state.as_str(), "unreachable" | "needs_login") {
+                    if st.state == "unreachable" {
+                        let conns = self.peer_conns.lock().await;
+                        if let Some(p) = conns.get(remote_cid) {
+                            p.retry_notify.notify_one();
+                        }
+                    }
                     return Err(RpcErr::new(
                         "target_offline",
                         st.message.clone().unwrap_or_else(|| {
@@ -461,34 +469,12 @@ impl Hub {
             let codec = codec_for(negotiated_ver)
                 .or_else(|| codec_for(1))
                 .ok_or_else(|| RpcErr::new("internal_error", "Missing wire codec"))?;
-            let (method, mut params) = codec.encode_request(req);
-            if let Some(obj) = params.as_object_mut() {
-                // Strip routing hint and local alias prefixes so remote daemon executes on its own local store
-                obj.remove("target_core");
-                obj.remove("targetCore");
-                obj.remove("machine");
-                obj.remove("on");
-                let tab_prefix = format!("{}/", alias);
-                if let Some(tid) = obj
-                    .get("tab_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                {
-                    if let Some(stripped) = tid.strip_prefix(&tab_prefix) {
-                        obj.insert("tab_id".into(), Value::String(stripped.to_string()));
-                    }
-                }
-                let key_prefix = format!("{}::", alias);
-                if let Some(k) = obj.get("key").and_then(|v| v.as_str()).map(str::to_string) {
-                    if let Some(rest) = k.strip_prefix(&key_prefix) {
-                        obj.insert("key".into(), Value::String(format!("local::{}", rest)));
-                    }
-                }
-                if matches!(req, DomainRequest::StateSnapshot { .. }) {
-                    // Request single-machine snapshot instead of AllSnapshotsResp
-                    obj.insert("machine".into(), Value::String("local".into()));
-                }
+            let mut fwd = req.clone();
+            fwd.strip_peer_alias(&alias);
+            if let DomainRequest::StateSnapshot { ref mut target } = fwd {
+                target.machine = Some("local".to_string());
             }
+            let (method, params) = codec.encode_request(&fwd);
             let req_id = format!("fwd-{}", self.next_fwd_id.fetch_add(1, Ordering::Relaxed));
             let (tx, rx) = oneshot::channel();
             req_tx
@@ -504,17 +490,7 @@ impl Hub {
                 .map_err(|_| RpcErr::new("target_offline", "Remote peer request timed out"))?
                 .map_err(|_| RpcErr::new("target_offline", "Remote peer dropped response"))??;
 
-            // Stamp local alias onto single-machine snapshot responses when applicable
-            if let Some(obj) = res.as_object_mut() {
-                if let Some(snap_val) = obj.get_mut("snapshot") {
-                    if let Ok(mut snap) =
-                        serde_json::from_value::<MachineStateSnapshot>(snap_val.clone())
-                    {
-                        stamp_machine_alias(&mut snap, &alias);
-                        *snap_val = serde_json::to_value(snap).unwrap_or_else(|_| snap_val.clone());
-                    }
-                }
-            }
+            stamp_forwarded_response(&mut res, &alias);
             Ok(res)
         }
         .instrument(span)
@@ -561,9 +537,11 @@ impl Hub {
                             machines: &cs.machines,
                             cleanup: &cleanup,
                             deleted_tabs: &tables.deleted_tabs,
+                            deleted_projects: &tables.deleted_projects,
                         };
 
-                        if target.target_core.as_deref() == Some("all")
+                        if target.target_core.as_deref().map(str::trim) == Some("all")
+                            || target.machine.as_deref().map(str::trim) == Some("all")
                             || (target.target_core.is_none() && target.machine.is_none())
                         {
                             let peers: Vec<PeerStatusInfo> =
@@ -651,6 +629,7 @@ impl Hub {
                                 machines: &cs.machines,
                                 cleanup: &cleanup,
                                 deleted_tabs: &tables.deleted_tabs,
+                                deleted_projects: &tables.deleted_projects,
                             };
                             Ok(encode_direct_result(
                                 codec,
@@ -699,24 +678,28 @@ impl Hub {
                 unreachable!("handled in execute_local")
             }
             DomainRequest::ThreadPin { tab_id, pinned, .. } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                if pinned {
-                    m.pinned_at = Some(now);
-                    m.snoozed_until = None;
-                    m.snoozed_at = None;
-                    m.woke_from_snooze = false;
-                    m.settled = false;
-                    m.settled_at = None;
-                    m.settled_reason = None;
-                    m.settled_while_working = false;
-                } else {
-                    m.pinned_at = None;
-                }
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                let tctx = self.transition_ctx_from_store(&[]);
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let is_new = opt.is_none();
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let out = apply_event(&st, ThreadEvent::Pin { pinned }, &tctx)?;
+                            Ok((out.next, out.changed || is_new))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "seq": ev.seq, "thread": m }))
+                Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadSettle {
                 tab_id,
@@ -724,77 +707,93 @@ impl Hub {
                 reason,
                 ..
             } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                if settled {
+                let (tctx, settings) = self.transition_ctx_and_settings();
+                let (live_activity, live_turn) = if settled {
                     let cs = self.core_client.snapshot().await;
-                    let tab_panes: Vec<&CorePane> =
-                        cs.panes.iter().filter(|p| p.tab == tab_id).collect();
-                    let fallback_tab = CoreTab {
-                        id: tab_id.clone(),
-                        ..Default::default()
-                    };
-                    let tab_ref = cs
-                        .spaces
-                        .iter()
-                        .flat_map(|sp| sp.tabs.iter())
-                        .find(|t| t.id == tab_id)
-                        .unwrap_or(&fallback_tab);
-                    let (live_status, max_turn, _, _) =
-                        pick_highest_status(&tab_panes, &cs.terminals, tab_ref);
-                    if live_status != "idle" {
-                        m.last_status = live_status;
-                    }
-                    if max_turn > m.last_turn {
-                        m.last_turn = max_turn;
-                    }
-                    m.settled = true;
-                    m.settled_at = Some(now);
-                    m.settled_reason = Some(reason.unwrap_or_else(|| "manual".to_string()));
-                    m.settled_while_working = matches!(
-                        m.last_status.as_str(),
-                        "working" | "pending_approval" | "awaiting_input"
-                    );
-                    m.unread = false;
-                    m.seen_turn = m.seen_turn.max(m.last_turn);
-                    m.snoozed_until = None;
-                    m.snoozed_at = None;
-                    m.woke_from_snooze = false;
-                    m.pinned_at = None;
+                    let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
+                    (Some(sum.activity), Some(sum.max_turn))
                 } else {
-                    m.settled = false;
-                    m.settled_at = None;
-                    m.settled_reason = None;
-                    m.settled_while_working = false;
-                }
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                    (None, None)
+                };
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let is_new = opt.is_none();
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let out = apply_event(
+                                &st,
+                                ThreadEvent::Settle {
+                                    settled,
+                                    reason: reason.clone(),
+                                    live_activity: live_activity.clone(),
+                                    live_turn,
+                                },
+                                &tctx,
+                            )?;
+                            Ok((out.next, out.changed || is_new))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                let auto_resume = !settled
+                    && rec.unloaded
+                    && settings
+                        .get("autoResumeOnUnsettle")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "seq": ev.seq, "thread": m }))
+                Ok(json!({ "seq": seq, "thread": rec, "autoResume": auto_resume }))
             }
             DomainRequest::ThreadSnooze {
                 tab_id, until_ms, ..
             } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                m.snoozed_until = Some(until_ms);
-                m.snoozed_at = Some(now);
-                m.woke_from_snooze = false;
-                m.settled = false;
-                m.settled_at = None;
-                m.settled_reason = None;
-                m.settled_while_working = false;
-                m.pinned_at = None;
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
-
-                let settings = self.store.get_settings_map().unwrap_or_default();
-                if settings
+                let (tctx, settings) = self.transition_ctx_and_settings();
+                let unload_snoozed = settings
                     .get("unloadSnoozedWhenIdle")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    let _ = unload_local_thread(
+                    .unwrap_or(false);
+                let mut should_unload = false;
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let is_new = opt.is_none();
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let out = apply_event(
+                                &st,
+                                ThreadEvent::Snooze {
+                                    until_ms,
+                                    auto_unload_if_idle: unload_snoozed,
+                                },
+                                &tctx,
+                            )?;
+                            should_unload = out
+                                .effects
+                                .iter()
+                                .any(|ef| matches!(ef, ThreadEffect::AutoUnload { .. }));
+                            Ok((out.next, out.changed || is_new))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let mut latest = rec;
+                let mut seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                if should_unload {
+                    if let Ok(Some(unload_ev)) = unload_local_thread(
                         &self.store,
                         &self.core_client,
                         &self.events,
@@ -802,100 +801,199 @@ impl Hub {
                         &tab_id,
                         false,
                     )
-                    .await;
+                    .await
+                    {
+                        seq = seq.max(unload_ev.seq);
+                    }
+                    if let Ok(Some(fresh)) = self.store.get_thread(&tab_id) {
+                        latest = fresh;
+                    }
                 }
                 self.scheduler_notify.notify_one();
-                Ok(
-                    json!({ "seq": ev.seq, "thread": self.store.get_thread(&tab_id).ok().flatten().unwrap_or(m) }),
-                )
+                Ok(json!({ "seq": seq, "thread": latest }))
             }
             DomainRequest::ThreadWake { tab_id, .. } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                m.snoozed_until = None;
-                m.snoozed_at = None;
-                m.woke_from_snooze = false;
-                m.settled = false;
-                m.settled_at = None;
-                m.settled_reason = None;
-                m.settled_while_working = false;
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                let (tctx, settings) = self.transition_ctx_and_settings();
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let is_new = opt.is_none();
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let out = apply_event(&st, ThreadEvent::Wake, &tctx)?;
+                            Ok((out.next, out.changed || is_new))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                let auto_resume = rec.unloaded
+                    && settings
+                        .get("autoResumeOnUnsettle")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "seq": ev.seq, "thread": m }))
+                Ok(json!({ "seq": seq, "thread": rec, "autoResume": auto_resume }))
             }
             DomainRequest::ThreadDismissWoke { tab_id, .. } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                m.woke_from_snooze = false;
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
-                Ok(json!({ "seq": ev.seq, "thread": m }))
+                let tctx = self.transition_ctx_from_store(&[]);
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let out = apply_event(&st, ThreadEvent::DismissWoke, &tctx)?;
+                            Ok((out.next, out.changed))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                m.unread = unread;
-                if !unread {
-                    m.seen_turn = m.last_turn;
-                }
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
-                Ok(json!({ "seq": ev.seq, "thread": m }))
+                let tctx = self.transition_ctx_from_store(&[]);
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let is_new = opt.is_none();
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let out = apply_event(&st, ThreadEvent::MarkUnread { unread }, &tctx)?;
+                            Ok((out.next, out.changed || is_new))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkSeen {
                 tab_id, seen_turn, ..
             } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                let target_seen = seen_turn.max(m.last_turn);
-                if !m.unread && m.seen_turn >= target_seen {
-                    let seq = self.store.head_seq().unwrap_or(0);
-                    return Ok(json!({ "seq": seq, "thread": m }));
-                }
-                m.unread = false;
-                m.seen_turn = target_seen;
-                // Preserve updated_at / last_activity_at: clicking to read must not bump activity order.
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
-                Ok(json!({ "seq": ev.seq, "thread": m }))
+                let tctx = self.transition_ctx_from_store(&[]);
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let out = apply_event(&st, ThreadEvent::MarkSeen { seen_turn }, &tctx)?;
+                            Ok((out.next, out.changed))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadRename { tab_id, title, .. } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                if let Some(clean) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    m.title = clean.to_string();
-                    m.title_source = "manual".to_string();
-                } else {
-                    m.title_source = "auto".to_string();
-                }
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
-                Ok(json!({ "seq": ev.seq, "thread": m }))
+                let tctx = self.transition_ctx_from_store(&[]);
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let is_new = opt.is_none();
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let out = apply_event(
+                                &st,
+                                ThreadEvent::Rename {
+                                    title: title.clone(),
+                                },
+                                &tctx,
+                            )?;
+                            Ok((out.next, out.changed || is_new))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadArchive {
                 tab_id, archived, ..
             } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                if archived {
-                    m.archived_at = Some(now);
-                    m.settled = true;
-                    if m.settled_at.is_none() {
-                        m.settled_at = Some(now);
+                let (tctx, settings) = self.transition_ctx_and_settings();
+                let live_activity = if archived {
+                    let cs = self.core_client.snapshot().await;
+                    if cs.connected
+                        && cs
+                            .panes
+                            .iter()
+                            .any(|p| p.tab == tab_id && p.terminal.is_some())
+                    {
+                        Some(live_summary_for_tab(&cs, &tab_id, tctx.now_ms).activity)
+                    } else {
+                        None
                     }
-                    m.unread = false;
-                    m.seen_turn = m.seen_turn.max(m.last_turn);
-                    m.pinned_at = None;
-                    m.snoozed_until = None;
                 } else {
-                    m.archived_at = None;
-                    m.settled = false;
-                    m.settled_at = None;
-                }
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
-                if archived {
-                    let _ = unload_local_thread(
+                    None
+                };
+                let mut should_unload = false;
+                let mut was_unloaded = false;
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let is_new = opt.is_none();
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            was_unloaded = st.dormant.is_unloaded();
+                            let out = apply_event(
+                                &st,
+                                ThreadEvent::Archive {
+                                    archived,
+                                    live_activity: live_activity.clone(),
+                                },
+                                &tctx,
+                            )?;
+                            should_unload = out
+                                .effects
+                                .iter()
+                                .any(|ef| matches!(ef, ThreadEffect::AutoUnload { force: true }));
+                            Ok((out.next, out.changed || is_new))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let mut latest = rec;
+                let mut seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                if should_unload {
+                    if let Ok(Some(unload_ev)) = unload_local_thread(
                         &self.store,
                         &self.core_client,
                         &self.events,
@@ -903,16 +1001,28 @@ impl Hub {
                         &tab_id,
                         true,
                     )
-                    .await;
+                    .await
+                    {
+                        seq = seq.max(unload_ev.seq);
+                    }
+                    if let Ok(Some(fresh)) = self.store.get_thread(&tab_id) {
+                        latest = fresh;
+                    }
                 }
+                let auto_resume = !archived
+                    && was_unloaded
+                    && settings
+                        .get("autoResumeOnUnsettle")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                 self.scheduler_notify.notify_one();
-                Ok(
-                    json!({ "seq": ev.seq, "thread": self.store.get_thread(&tab_id).ok().flatten().unwrap_or(m) }),
-                )
+                Ok(json!({ "seq": seq, "thread": latest, "autoResume": auto_resume }))
             }
             DomainRequest::ThreadDelete { tab_id, .. } => {
+                // Gather workspace/pane metadata BEFORE deleting row+snapshot from SQLite.
                 let existing_meta = self.store.get_thread(&tab_id).ok().flatten();
                 let cs = self.core_client.snapshot().await;
+                let settings = self.store.get_settings_map().unwrap_or_default();
                 let mut folder = existing_meta
                     .as_ref()
                     .and_then(|m| m.snapshot.as_ref())
@@ -932,15 +1042,24 @@ impl Hub {
                         .find(|sp| sp.tabs.iter().any(|t| t.id == tab_id))
                         .map(|sp| sp.folder.clone());
                 }
+
+                // Atomically persist tombstone and broadcast delete_thread BEFORE killing terminals
+                // or removing worktrees so the background reconciler can never resurrect this tab.
+                let ev = self
+                    .store
+                    .delete_thread_with_bus(&core_id, &tab_id, true, Some(&self.events))
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                let mut seen_terms = BTreeSet::new();
                 for p in cs.panes.iter().filter(|p| p.tab == tab_id) {
                     if let Some(ref tid) = p.terminal {
-                        let _ = self.core_client.kill_terminal(tid).await;
-                        let _ = self.core_client.rm_terminal(tid).await;
+                        if seen_terms.insert(tid.clone()) {
+                            let _ = self.core_client.kill_terminal(tid).await;
+                            let _ = self.core_client.rm_terminal(tid).await;
+                        }
                     }
                 }
                 let mut wt_reason: &'static str = "no-folder";
                 if let Some(ref cwd_path) = folder {
-                    let settings = self.store.get_settings_map().unwrap_or_default();
                     let wc_rule = settings
                         .get("worktreeCleanup")
                         .cloned()
@@ -976,26 +1095,14 @@ impl Hub {
                     }
                 }
                 self.scheduler_notify.notify_one();
-                if let Some(ev) = self
-                    .store
-                    .delete_thread(&tab_id)
-                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
-                {
-                    let _ = self.events.send(DomainEvent::StatePatch {
-                        core_id: core_id.clone(),
-                        machine: None,
-                        seq: ev.seq,
-                        kind: ev.kind,
-                        entity_id: ev.entity_id,
-                        payload: ev.payload,
-                    });
+                if let Some(ev) = ev {
                     Ok(json!({ "seq": ev.seq, "deleted": true, "worktree_cleanup": wt_reason }))
                 } else {
                     Ok(json!({ "deleted": false, "worktree_cleanup": wt_reason }))
                 }
             }
             DomainRequest::ThreadUnload { tab_id, force, .. } => {
-                let unloaded = unload_local_thread(
+                let unloaded_ev = unload_local_thread(
                     &self.store,
                     &self.core_client,
                     &self.events,
@@ -1003,18 +1110,25 @@ impl Hub {
                     &tab_id,
                     force,
                 )
-                .await;
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e))?;
                 Ok(json!({
-                    "unloaded": unloaded,
+                    "unloaded": unloaded_ev.is_some(),
+                    "seq": unloaded_ev.as_ref().map(|e| e.seq),
                     "thread": self.store.get_thread(&tab_id).ok().flatten(),
                 }))
             }
             DomainRequest::ThreadAckDormantPane { tab_id, .. } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
+                let tctx = self.transition_ctx_from_store(&[]);
+                let existing_pending = self
+                    .store
+                    .get_thread(&tab_id)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.pending_close_panes)
+                    .unwrap_or_default();
                 let cs = self.core_client.snapshot().await;
-                let mut terms_to_rm: BTreeSet<String> = m
-                    .pending_close_panes
+                let mut terms_to_rm: BTreeSet<String> = existing_pending
                     .iter()
                     .filter_map(|p| p.terminal.clone())
                     .collect();
@@ -1032,96 +1146,192 @@ impl Hub {
                 for tid in terms_to_rm {
                     let _ = self.core_client.rm_terminal(&tid).await;
                 }
-                m.dormant_pane_synced = true;
-                m.pending_close_panes.clear();
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
-                Ok(json!({ "seq": ev.seq, "thread": m }))
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let is_new = opt.is_none();
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let out = apply_event(&st, ThreadEvent::AckDormantPane, &tctx)?;
+                            Ok((out.next, out.changed || is_new))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadResume {
                 tab_id,
                 fallback_snapshot,
                 ..
             } => {
-                let now = now_ms();
-                let mut m = self.get_or_init_thread(&tab_id, now);
-                if !m.pending_close_panes.is_empty() {
-                    let cs = self.core_client.snapshot().await;
-                    let pending = std::mem::take(&mut m.pending_close_panes);
-                    for pcp in pending {
-                        if let Some(ref tid) = pcp.terminal {
-                            let should_rm = cs
-                                .terminals
-                                .get(tid)
-                                .map(|t| t.term_state == "finished")
-                                .unwrap_or(true);
-                            if should_rm {
-                                let _ = self.core_client.rm_terminal(tid).await;
+                let existing_pre = self.store.get_thread(&tab_id).ok().flatten();
+                if let Some(ref m) = existing_pre {
+                    if !m.pending_close_panes.is_empty() {
+                        let cs = self.core_client.snapshot().await;
+                        for pcp in &m.pending_close_panes {
+                            if let Some(ref tid) = pcp.terminal {
+                                let should_rm = cs
+                                    .terminals
+                                    .get(tid)
+                                    .map(|t| t.term_state == "finished")
+                                    .unwrap_or(true);
+                                if should_rm {
+                                    let _ = self.core_client.rm_terminal(tid).await;
+                                }
                             }
                         }
                     }
                 }
-                let mut snap = m.snapshot.clone().unwrap_or_else(|| ThreadSnapshot {
+                let mut fb_snap =
+                    fallback_snapshot.and_then(|v| parse_fallback_snapshot(&tab_id, v));
+                let existing_snap = existing_pre.and_then(|m| m.snapshot);
+                let (fb_sf, ex_sf, sec_files): (Option<String>, Option<String>, Vec<String>) = (
+                    fb_snap
+                        .as_ref()
+                        .filter(|s| !s.session_file.trim().is_empty() && !s.session_file_exists)
+                        .map(|s| s.session_file.clone()),
+                    existing_snap
+                        .as_ref()
+                        .filter(|s| !s.session_file.trim().is_empty() && !s.session_file_exists)
+                        .map(|s| s.session_file.clone()),
+                    existing_snap
+                        .as_ref()
+                        .map(|s| {
+                            s.secondary_panes
+                                .iter()
+                                .map(|p| {
+                                    if !p.session_file.trim().is_empty() && !p.session_file_exists {
+                                        p.session_file.clone()
+                                    } else {
+                                        String::new()
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                );
+                let (fb_exists, ex_exists, sec_exists) = if fb_sf.is_some()
+                    || ex_sf.is_some()
+                    || sec_files.iter().any(|s| !s.is_empty())
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let chk =
+                            |raw: &str| expand_tilde_nonempty(raw).is_some_and(|p| p.is_file());
+                        (
+                            fb_sf.as_deref().is_some_and(chk),
+                            ex_sf.as_deref().is_some_and(chk),
+                            sec_files
+                                .iter()
+                                .map(|s| !s.is_empty() && chk(s))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    (false, false, Vec::new())
+                };
+                if fb_exists {
+                    if let Some(ref mut fb) = fb_snap {
+                        fb.session_file_exists = true;
+                    }
+                }
+                let tctx = self.transition_ctx_from_store(&[]);
+                let home_cwd = clean_display_path(&home_dir());
+                let (rec, ev_opt) = self
+                    .store
+                    .transition_thread(
+                        &core_id,
+                        &tab_id,
+                        MutationPolicy::UpsertIfNotDeleted,
+                        Some(&self.events),
+                        |opt| {
+                            let is_new = opt.is_none();
+                            let st = opt
+                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let mut out = apply_event(
+                                &st,
+                                ThreadEvent::Resume {
+                                    fallback_snapshot: fb_snap.clone(),
+                                    home_cwd: home_cwd.clone(),
+                                    extra_panes: Vec::new(),
+                                },
+                                &tctx,
+                            )?;
+                            if let Some(ref mut sn) = out.next.snapshot {
+                                if ex_exists {
+                                    sn.session_file_exists = true;
+                                }
+                                for (idx, sp_pane) in sn.secondary_panes.iter_mut().enumerate() {
+                                    if sec_exists.get(idx).copied().unwrap_or(false) {
+                                        sp_pane.session_file_exists = true;
+                                    }
+                                }
+                            }
+                            let changed = out.changed || is_new || ex_exists;
+                            Ok((out.next, changed))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                let snap = rec.snapshot.clone().unwrap_or_else(|| ThreadSnapshot {
                     tab_id: tab_id.clone(),
                     agent: "shell".into(),
-                    machine: None,
-                    session_id: String::new(),
-                    session_file: String::new(),
-                    session_file_exists: false,
-                    cwd: clean_display_path(&home_dir()),
-                    branch: None,
-                    is_scratch: false,
-                    title: m.title.clone(),
-                    preview_lines: vec![],
-                    captured_at: now,
+                    cwd: home_cwd,
+                    title: rec.title.clone(),
+                    captured_at: tctx.now_ms,
+                    ..Default::default()
                 });
-                if let Some(fb) = fallback_snapshot.as_ref().and_then(|v| v.as_object()) {
-                    if snap.cwd.is_empty() {
-                        if let Some(c) = fb.get("cwd").and_then(|v| v.as_str()) {
-                            snap.cwd = c.to_string();
-                        }
-                    }
-                    if snap.agent == "shell" || snap.agent.is_empty() {
-                        if let Some(a) = fb.get("agent").and_then(|v| v.as_str()) {
-                            snap.agent = a.to_string();
-                        }
-                    }
-                    if snap.session_id.is_empty() {
-                        if let Some(sid) = fb.get("sessionId").and_then(|v| v.as_str()) {
-                            snap.session_id = sid.to_string();
-                        }
-                    }
-                    if snap.session_file.is_empty() {
-                        if let Some(sf) = fb.get("sessionFile").and_then(|v| v.as_str()) {
-                            snap.session_file = sf.to_string();
-                            let sf_owned = sf.to_string();
-                            snap.session_file_exists = tokio::task::spawn_blocking(move || {
-                                expand_tilde(&sf_owned).is_file()
-                            })
-                            .await
-                            .unwrap_or(false);
-                        }
-                    }
-                }
-                if !snap.session_file.is_empty() && !snap.session_file_exists {
-                    let sf_owned = snap.session_file.clone();
-                    snap.session_file_exists =
-                        tokio::task::spawn_blocking(move || expand_tilde(&sf_owned).is_file())
-                            .await
-                            .unwrap_or(false);
-                }
                 let argv = build_resume_command(&snap, &self.paths.app_home);
-                m.unloaded = false;
-                m.dormant_pane_synced = true;
-                m.snapshot = Some(snap.clone());
-                m.updated_at = now;
-                let ev = self.save_and_emit_thread(&core_id, &m)?;
+                let secondary_commands: Vec<Value> = snap
+                    .secondary_panes
+                    .iter()
+                    .map(|sp_pane| {
+                        let sec_snap = ThreadSnapshot {
+                            tab_id: tab_id.clone(),
+                            agent: sp_pane.agent.clone(),
+                            machine: None,
+                            session_id: sp_pane.session_id.clone(),
+                            session_file: sp_pane.session_file.clone(),
+                            session_file_exists: sp_pane.session_file_exists,
+                            cwd: if sp_pane.cwd.trim().is_empty() {
+                                snap.cwd.clone()
+                            } else {
+                                sp_pane.cwd.clone()
+                            },
+                            branch: sp_pane.branch.clone().or_else(|| snap.branch.clone()),
+                            is_scratch: snap.is_scratch,
+                            title: sp_pane.title.clone(),
+                            preview_lines: Vec::new(),
+                            captured_at: snap.captured_at,
+                            secondary_panes: Vec::new(),
+                        };
+                        let sec_argv = build_resume_command(&sec_snap, &self.paths.app_home);
+                        json!({
+                            "agent": sec_snap.agent,
+                            "cwd": sec_snap.cwd,
+                            "title": sec_snap.title,
+                            "argv": sec_argv,
+                        })
+                    })
+                    .collect();
                 Ok(json!({
-                    "seq": ev.seq,
+                    "seq": seq,
                     "argv": argv,
                     "cwd": snap.cwd,
                     "snapshot": snap,
-                    "thread": m,
+                    "thread": rec,
+                    "secondary_commands": secondary_commands,
                 }))
             }
             DomainRequest::ProjectUpsert {
@@ -1133,54 +1343,37 @@ impl Hub {
                 allow_home_git,
                 ..
             } => {
-                let norm = normalize_folder(&folder);
+                let Some((key, norm)) = canonical_project_identity(&folder) else {
+                    return Ok(json!({ "skipped": true }));
+                };
                 let settings = self.store.get_settings_map().unwrap_or_default();
-                if norm.is_empty() || is_scratch_folder(&norm, &settings) {
+                if is_scratch_folder(&norm, &settings) {
                     return Ok(json!({ "skipped": true }));
                 }
-                if is_home_folder(&norm) && !allow_home_git {
-                    let is_git = self
-                        .store
+                let is_home_git = if is_home_folder(&norm) {
+                    self.store
                         .get_git_cache(&norm)
                         .ok()
                         .flatten()
-                        .map(|g| g.is_git || g.common_dir.is_some())
-                        .unwrap_or(false);
-                    if !is_git {
-                        return Ok(json!({ "skipped": true }));
-                    }
-                }
-                let key = format!("local::{}", norm);
-                let existing = self.store.list_projects().unwrap_or_default();
-                let prev = existing.get(&key).cloned();
-                let now = now_ms();
-                let other_colors: Vec<String> = existing
-                    .iter()
-                    .filter(|(k, _)| k.as_str() != key)
-                    .filter_map(|(_, v)| v.color.clone())
-                    .collect();
-                let fallback_name = std::path::Path::new(&norm)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Project")
-                    .to_string();
-                let resolved_name = if custom_name == Some(true) {
-                    name.unwrap_or(fallback_name)
-                } else if let Some(ref p) = prev {
-                    if p.custom_name {
-                        p.name.clone()
-                    } else {
-                        name.unwrap_or(fallback_name)
-                    }
+                        .or_else(|| {
+                            self.store
+                                .get_git_cache(&normalize_folder(&folder))
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some_and(|g| g.is_git || g.common_dir.is_some())
                 } else {
-                    name.unwrap_or(fallback_name)
+                    false
                 };
-                let resolved_color = color
-                    .or_else(|| prev.as_ref().and_then(|p| p.color.clone()))
-                    .unwrap_or_else(|| pick_distinct_color(&other_colors, &norm));
-                let existing_favicon = prev
-                    .as_ref()
-                    .map(|p| p.favicon_path.clone())
+                if is_home_folder(&norm) && !allow_home_git && !is_home_git {
+                    return Ok(json!({ "skipped": true }));
+                }
+                let existing_favicon = self
+                    .store
+                    .get_project(&key)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.favicon_path)
                     .filter(|s| !s.is_empty());
                 let resolved_favicon = match existing_favicon {
                     Some(f) => f,
@@ -1194,139 +1387,131 @@ impl Hub {
                         .unwrap_or_default()
                     }
                 };
-                let rec = ProjectRecord {
-                    key: key.clone(),
-                    folder: norm.clone(),
-                    machine: None,
-                    name: resolved_name,
-                    custom_name: custom_name
-                        .unwrap_or_else(|| prev.as_ref().map(|p| p.custom_name).unwrap_or(false)),
-                    color: Some(resolved_color),
-                    custom_color: custom_color
-                        .unwrap_or_else(|| prev.as_ref().map(|p| p.custom_color).unwrap_or(false)),
+                let clean_color = color
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let now = now_ms();
+                let spec = ProjectUpsertSpec {
+                    folder: norm,
+                    name,
+                    custom_name,
+                    color: clean_color,
+                    custom_color,
+                    allow_home_git,
+                    is_home_git,
                     favicon_path: resolved_favicon,
-                    favicon_checked_at: prev.as_ref().map(|p| p.favicon_checked_at).unwrap_or(now),
-                    sort_order: prev
-                        .as_ref()
-                        .map(|p| p.sort_order)
-                        .unwrap_or(existing.len() as i32),
-                    created_at: prev.as_ref().map(|p| p.created_at).unwrap_or(now),
-                    updated_at: now,
-                    archived_at: None,
+                    default_sort_order: 0,
+                    is_auto_reconcile: false,
+                    now_ms: now,
                 };
-                let (seq, ev) = self
+                let (rec_opt, ev_opt) = self
                     .store
-                    .upsert_project(&rec)
-                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                let _ = self.events.send(DomainEvent::StatePatch {
-                    core_id: core_id.clone(),
-                    machine: None,
-                    seq,
-                    kind: ev.kind,
-                    entity_id: ev.entity_id,
-                    payload: ev.payload,
-                });
+                    .transition_project(
+                        &core_id,
+                        &key,
+                        MutationPolicy::CreateForce,
+                        Some(&self.events),
+                        |pctx| {
+                            let mut spec_tx = spec.clone();
+                            spec_tx.default_sort_order = pctx.next_sort_order;
+                            let Some(next) = apply_project_upsert(
+                                pctx.existing.as_ref(),
+                                pctx.is_deleted,
+                                &spec_tx,
+                                &settings,
+                                &pctx.other_colors,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            let changed = pctx.existing.as_ref() != Some(&next);
+                            Ok(Some((next, changed)))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let Some(rec) = rec_opt else {
+                    return Ok(json!({ "skipped": true }));
+                };
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 Ok(json!({ "seq": seq, "project": rec }))
             }
             DomainRequest::ProjectRename { key, name, .. } => {
-                let Some(mut rec) = self.store.get_project(&key).ok().flatten() else {
-                    return Err(RpcErr::new(
-                        "not_found",
-                        format!("Project not found: {}", key),
-                    ));
-                };
-                rec.name = name;
-                rec.custom_name = true;
-                rec.updated_at = now_ms();
-                let (seq, ev) = self
+                let now = now_ms();
+                let (rec_opt, ev_opt) = self
                     .store
-                    .upsert_project(&rec)
-                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                let _ = self.events.send(DomainEvent::StatePatch {
-                    core_id: core_id.clone(),
-                    machine: None,
-                    seq,
-                    kind: ev.kind,
-                    entity_id: ev.entity_id,
-                    payload: ev.payload,
-                });
+                    .transition_project(
+                        &core_id,
+                        &key,
+                        MutationPolicy::ExistingOnly,
+                        Some(&self.events),
+                        |pctx| {
+                            let next =
+                                apply_project_rename(&key, pctx.existing.as_ref(), &name, now)?;
+                            let changed = pctx.existing.as_ref() != Some(&next);
+                            Ok(Some((next, changed)))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let rec = rec_opt.ok_or_else(|| {
+                    RpcErr::new("not_found", format!("Project not found: {}", key))
+                })?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 Ok(json!({ "seq": seq, "project": rec }))
             }
             DomainRequest::ProjectSetColor { key, color, .. } => {
-                let mut rec = if color.is_some() {
-                    let Some(r) = self.store.get_project(&key).ok().flatten() else {
-                        return Err(RpcErr::new(
-                            "not_found",
-                            format!("Project not found: {}", key),
-                        ));
-                    };
-                    r
-                } else {
-                    let existing = self.store.list_projects().unwrap_or_default();
-                    let Some(mut r) = existing.get(&key).cloned() else {
-                        return Err(RpcErr::new(
-                            "not_found",
-                            format!("Project not found: {}", key),
-                        ));
-                    };
-                    let other_colors: Vec<String> = existing
-                        .iter()
-                        .filter(|(k, _)| k.as_str() != key)
-                        .filter_map(|(_, v)| v.color.clone())
-                        .collect();
-                    r.color = Some(pick_distinct_color(&other_colors, &r.folder));
-                    r
-                };
-                if color.is_some() {
-                    rec.color = color.clone();
-                }
-                rec.custom_color = color.is_some();
-                rec.updated_at = now_ms();
-                let (seq, ev) = self
+                let now = now_ms();
+                let (rec_opt, ev_opt) = self
                     .store
-                    .upsert_project(&rec)
-                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                let _ = self.events.send(DomainEvent::StatePatch {
-                    core_id: core_id.clone(),
-                    machine: None,
-                    seq,
-                    kind: ev.kind,
-                    entity_id: ev.entity_id,
-                    payload: ev.payload,
-                });
+                    .transition_project(
+                        &core_id,
+                        &key,
+                        MutationPolicy::ExistingOnly,
+                        Some(&self.events),
+                        |pctx| {
+                            let next = apply_project_set_color(
+                                &key,
+                                pctx.existing.as_ref(),
+                                color.clone(),
+                                &pctx.other_colors,
+                                now,
+                            )?;
+                            let changed = pctx.existing.as_ref() != Some(&next);
+                            Ok(Some((next, changed)))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let rec = rec_opt.ok_or_else(|| {
+                    RpcErr::new("not_found", format!("Project not found: {}", key))
+                })?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 Ok(json!({ "seq": seq, "project": rec }))
             }
             DomainRequest::ProjectReorder { order, .. } => {
-                let mut patch = Map::new();
-                patch.insert("projectOrder".into(), json!(order));
-                let ev = self
+                let emitted = self
                     .store
-                    .update_settings_patch(&patch)
+                    .reorder_projects_with_bus(&core_id, &order, Some(&self.events))
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                let _ = self.events.send(DomainEvent::StatePatch {
-                    core_id: core_id.clone(),
-                    machine: None,
-                    seq: ev.seq,
-                    kind: ev.kind,
-                    entity_id: ev.entity_id,
-                    payload: ev.payload.clone(),
-                });
-                Ok(json!({ "seq": ev.seq, "settings": ev.payload }))
+                let seq = emitted
+                    .last()
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                let projects = self.store.list_projects().unwrap_or_default();
+                Ok(json!({ "seq": seq, "projects": projects }))
             }
             DomainRequest::ProjectRemove { key, .. } => {
                 if let Some(ev) = self
                     .store
-                    .remove_project(&key)
+                    .remove_project_with_bus(&core_id, &key, true, Some(&self.events))
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
                 {
-                    let _ = self.events.send(DomainEvent::StatePatch {
-                        core_id: core_id.clone(),
-                        machine: None,
-                        seq: ev.seq,
-                        kind: ev.kind,
-                        entity_id: ev.entity_id,
-                        payload: ev.payload,
-                    });
                     Ok(json!({ "seq": ev.seq, "removed": true }))
                 } else {
                     Ok(json!({ "removed": false }))
@@ -1335,16 +1520,8 @@ impl Hub {
             DomainRequest::SettingsUpdate { patch, .. } => {
                 let ev = self
                     .store
-                    .update_settings_patch(&patch)
+                    .update_settings_patch_with_bus(&core_id, &patch, Some(&self.events))
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                let _ = self.events.send(DomainEvent::StatePatch {
-                    core_id: core_id.clone(),
-                    machine: None,
-                    seq: ev.seq,
-                    kind: ev.kind,
-                    entity_id: ev.entity_id,
-                    payload: ev.payload.clone(),
-                });
                 self.scheduler_notify.notify_one();
                 let mut clean_settings = ev.payload.clone();
                 let overrides = clean_settings
@@ -1357,20 +1534,20 @@ impl Hub {
             }
             DomainRequest::SettingsResetMachine { key, .. } => {
                 let ev = if let Some(ref k) = key {
-                    self.store.reset_settings_keys(&[k.as_str()])
+                    self.store.reset_settings_keys_with_bus(
+                        &core_id,
+                        &[k.as_str()],
+                        Some(&self.events),
+                    )
                 } else {
-                    self.store.reset_settings_keys(MACHINE_SCOPED_KEYS)
+                    self.store.reset_settings_keys_with_bus(
+                        &core_id,
+                        MACHINE_SCOPED_KEYS,
+                        Some(&self.events),
+                    )
                 }
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
 
-                let _ = self.events.send(DomainEvent::StatePatch {
-                    core_id: core_id.clone(),
-                    machine: None,
-                    seq: ev.seq,
-                    kind: ev.kind,
-                    entity_id: ev.entity_id,
-                    payload: ev.payload.clone(),
-                });
                 self.scheduler_notify.notify_one();
                 let mut clean_settings = ev.payload.clone();
                 let overrides = clean_settings
@@ -1543,63 +1720,29 @@ impl Hub {
         }
     }
 
-    fn get_or_init_thread(&self, tab_id: &str, now: i64) -> ThreadRecord {
-        if let Ok(Some(m)) = self.store.get_thread(tab_id) {
-            return m;
-        }
-        ThreadRecord {
-            id: tab_id.to_string(),
-            space_id: String::new(),
-            title: "Thread".into(),
-            title_source: "auto".into(),
-            _last_seen_tab_name: String::new(),
-            jsonl_title: String::new(),
-            jsonl_title_checked_at: 0,
-            session_discovery_checked_at: 0,
-            created_at: now,
-            updated_at: now,
-            last_activity_at: now,
-            last_status: "idle".into(),
-            working_since: None,
-            working_left_at: None,
-            settled: false,
-            settled_at: None,
-            settled_reason: None,
-            settled_while_working: false,
-            snoozed_until: None,
-            snoozed_at: None,
-            woke_from_snooze: false,
-            pinned_at: None,
-            archived_at: None,
-            seen_turn: 0,
-            last_turn: 0,
-            unread: false,
-            unloaded: false,
-            unloaded_at: None,
-            dormant_pane_synced: true,
-            pending_close_panes: vec![],
-            snapshot: None,
-        }
+    fn transition_ctx_and_settings(&self) -> (TransitionCtx, Map<String, Value>) {
+        let settings = self.store.get_settings_map().unwrap_or_default();
+        let tctx = self.transition_ctx_from_store(&[&settings]);
+        (tctx, settings)
     }
 
-    fn save_and_emit_thread(
-        &self,
-        core_id: &str,
-        rec: &ThreadRecord,
-    ) -> Result<crate::protocol::domain::EventLogEntry, RpcErr> {
-        let ev = self
-            .store
-            .upsert_thread(rec)
-            .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-        let _ = self.events.send(DomainEvent::StatePatch {
-            core_id: core_id.to_string(),
-            machine: None,
-            seq: ev.seq,
-            kind: ev.kind.clone(),
-            entity_id: ev.entity_id.clone(),
-            payload: ev.payload.clone(),
-        });
-        Ok(ev)
+    fn transition_ctx_from_store(&self, cached: &[&Map<String, Value>]) -> TransitionCtx {
+        let fetched;
+        let settings = if let Some(first) = cached.first() {
+            *first
+        } else {
+            fetched = self.store.get_settings_map().unwrap_or_default();
+            &fetched
+        };
+        let hysteresis_ms = settings
+            .get("workingHysteresisMs")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2000)
+            .max(0);
+        TransitionCtx {
+            now_ms: now_ms(),
+            working_hysteresis_ms: hysteresis_ms,
+        }
     }
 
     pub async fn reconcile_peers(self: &Arc<Self>) {
@@ -1746,6 +1889,143 @@ impl Hub {
     }
 }
 
+fn map_mutation_err(e: StoreMutationError) -> RpcErr {
+    match e {
+        StoreMutationError::Store(se) => RpcErr::new("internal_error", se.to_string()),
+        StoreMutationError::Domain(de) => match de {
+            DomainError::ThreadBusy => RpcErr::new(
+                de.code(),
+                "Thread is actively working or waiting for approval",
+            ),
+            DomainError::ThreadDeleted => RpcErr::new(de.code(), "Thread was deleted"),
+            DomainError::ProjectDeleted(ref k) => {
+                RpcErr::new(de.code(), format!("Project was deleted: {}", k))
+            }
+            DomainError::NotFound(ref id) => {
+                RpcErr::new(de.code(), format!("Thread not found: {}", id))
+            }
+            DomainError::ProjectNotFound(ref k) => {
+                RpcErr::new(de.code(), format!("Project not found: {}", k))
+            }
+            DomainError::InvalidInput(msg) => RpcErr::new("invalid_params", msg),
+        },
+    }
+}
+
+fn live_summary_for_tab(cs: &CoreSnapshot, tab_id: &str, now: i64) -> TabLiveSummary {
+    let tab_panes: Vec<&CorePane> = cs.panes.iter().filter(|p| p.tab == tab_id).collect();
+    let fallback_tab = CoreTab {
+        id: tab_id.to_string(),
+        ..Default::default()
+    };
+    let tab_ref = cs
+        .spaces
+        .iter()
+        .flat_map(|sp| sp.tabs.iter())
+        .find(|t| t.id == tab_id)
+        .unwrap_or(&fallback_tab);
+    evaluate_tab_live(&tab_panes, &cs.terminals, tab_ref, now)
+}
+
+fn parse_fallback_snapshot(tab_id: &str, val: Value) -> Option<ThreadSnapshot> {
+    let obj = val.as_object()?;
+    let get_s = |camel: &str, snake: &str| {
+        obj.get(camel)
+            .or_else(|| obj.get(snake))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let raw_preview = obj
+        .get("previewLines")
+        .or_else(|| obj.get("preview_lines"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let preview_lines = sanitize_preview_lines(&raw_preview, DORMANT_PREVIEW_LINE_CAP);
+    let secondary_panes: Vec<SecondaryPaneSnapshot> = obj
+        .get("secondaryPanes")
+        .or_else(|| obj.get("secondary_panes"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    Some(ThreadSnapshot {
+        tab_id: {
+            let t = get_s("tabId", "tab_id");
+            if t.is_empty() {
+                tab_id.to_string()
+            } else {
+                t
+            }
+        },
+        agent: get_s("agent", "agent"),
+        machine: None,
+        session_id: get_s("sessionId", "session_id"),
+        session_file: get_s("sessionFile", "session_file"),
+        session_file_exists: obj
+            .get("sessionFileExists")
+            .or_else(|| obj.get("session_file_exists"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        cwd: get_s("cwd", "cwd"),
+        branch: obj
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        is_scratch: obj
+            .get("isScratch")
+            .or_else(|| obj.get("is_scratch"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        title: get_s("title", "title"),
+        preview_lines,
+        captured_at: obj
+            .get("capturedAt")
+            .or_else(|| obj.get("captured_at"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        secondary_panes,
+    })
+}
+
+fn stamp_forwarded_response(res: &mut Value, alias: &str) {
+    let Some(obj) = res.as_object_mut() else {
+        return;
+    };
+    if let Some(snap_val) = obj.get_mut("snapshot") {
+        if let Ok(mut snap) = serde_json::from_value::<MachineStateSnapshot>(snap_val.clone()) {
+            stamp_machine_alias(&mut snap, alias);
+            *snap_val = serde_json::to_value(snap).unwrap_or_else(|_| snap_val.clone());
+        } else if let Some(snap_obj) = snap_val.as_object_mut() {
+            snap_obj.insert("machine".into(), Value::String(alias.to_string()));
+        }
+    }
+    if let Some(snap_obj) = obj
+        .get_mut("thread")
+        .and_then(|t| t.as_object_mut())
+        .and_then(|t| t.get_mut("snapshot"))
+        .and_then(|s| s.as_object_mut())
+    {
+        snap_obj.insert("machine".into(), Value::String(alias.to_string()));
+    }
+    if let Some(proj_obj) = obj.get_mut("project").and_then(|p| p.as_object_mut()) {
+        proj_obj.insert("machine".into(), Value::String(alias.to_string()));
+    }
+    if let Some(git_obj) = obj.get_mut("git").and_then(|g| g.as_object_mut()) {
+        for v in git_obj.values_mut() {
+            if let Some(rec_obj) = v.as_object_mut() {
+                rec_obj.insert("machine".into(), Value::String(alias.to_string()));
+            }
+        }
+    }
+}
+
 fn stamp_machine_alias(snap: &mut MachineStateSnapshot, alias: &str) {
     snap.machine = Some(alias.to_string());
     for proj in snap.projects.values_mut() {
@@ -1795,11 +2075,15 @@ fn apply_remote_patch_to_snapshot(
                 } else {
                     entity_id.to_string()
                 };
+                snap.deleted_projects.retain(|k| k != &key);
                 snap.projects.insert(key, rec);
             }
         }
         "remove_project" => {
             snap.projects.remove(entity_id);
+            if !entity_id.is_empty() && !snap.deleted_projects.iter().any(|k| k == entity_id) {
+                snap.deleted_projects.push(entity_id.to_string());
+            }
             if let Some(rest) = entity_id.strip_prefix("local::") {
                 snap.projects.remove(&format!("{}::{}", alias, rest));
                 snap.projects.retain(|_, v| v.folder != rest);
@@ -1999,6 +2283,34 @@ async fn run_ssh_peer_loop(
             c.arg(&remote_cmd);
             c
         } else {
+            let trimmed_target = target.trim();
+            if !is_safe_ssh_target(trimmed_target) {
+                drain_queued_peer_requests(
+                    &mut req_rx,
+                    "invalid_target",
+                    &format!("unsafe SSH target {:?}", target),
+                );
+                update_peer_status(
+                    &hub,
+                    PeerStatusInfo {
+                        core_id: core_id.clone(),
+                        name: local_alias.clone(),
+                        target: target.clone(),
+                        via,
+                        state: "unreachable".into(),
+                        daemon_version: None,
+                        protocol_version: None,
+                        protocol_mismatch: false,
+                        error_code: Some("invalid_target".into()),
+                        message: Some(
+                            "SSH host target cannot begin with '-' or contain whitespace".into(),
+                        ),
+                        head_seq: last_seq,
+                    },
+                )
+                .await;
+                break;
+            }
             let mut c = Command::new("ssh");
             c.args([
                 "-T",
@@ -2008,7 +2320,8 @@ async fn run_ssh_peer_loop(
                 "ServerAliveInterval=15",
                 "-o",
                 "ServerAliveCountMax=4",
-                &target,
+                "--",
+                trimmed_target,
                 &remote_cmd,
             ]);
             c
@@ -2408,10 +2721,12 @@ async fn run_ssh_peer_loop(
             .map(str::to_string);
 
         // Hydrate via state.snapshot or sync.since
+        let mut sync_req_seq: u64 = 1;
+        let mut active_sync_req_id = format!("sync-init-{}", sync_req_seq);
         let init_req = if last_seq > 0 {
-            json!({ "type": "req", "id": "sync-init", "method": "sync.since", "params": { "after_seq": last_seq } })
+            json!({ "type": "req", "id": active_sync_req_id, "method": "sync.since", "params": { "after_seq": last_seq } })
         } else {
-            json!({ "type": "req", "id": "sync-init", "method": "state.snapshot", "params": { "machine": "local" } })
+            json!({ "type": "req", "id": active_sync_req_id, "method": "state.snapshot", "params": { "machine": "local" } })
         };
         let mut init_line = serde_json::to_string(&init_req).unwrap_or_default();
         init_line.push('\n');
@@ -2420,6 +2735,8 @@ async fn run_ssh_peer_loop(
 
         let mut pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>> = HashMap::new();
         let mut rbuf = String::new();
+        let mut synced_initial = false;
+        let mut buffered_patches: Vec<(i64, String, String, Value)> = Vec::new();
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -2450,7 +2767,7 @@ async fn run_ssh_peer_loop(
                     let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
                     if typ == "res" {
                         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                        if id == "sync-init" {
+                        if id == active_sync_req_id {
                             if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
                                 let res = v.get("result").cloned().unwrap_or(Value::Null);
                                 let snap_opt = res.get("snapshot").or_else(|| {
@@ -2466,17 +2783,27 @@ async fn run_ssh_peer_loop(
                                     }
                                 } else if res.get("mode").and_then(|x| x.as_str()) == Some("delta") {
                                     if let Some(hseq) = res.get("head_seq").and_then(|x| x.as_i64()) {
-                                        last_seq = hseq;
+                                        last_seq = last_seq.max(hseq);
                                     }
                                     if let Some(arr) = res.get("events").and_then(|x| x.as_array()) {
                                         for ev_val in arr {
                                             if let Some(seq) = ev_val.get("seq").and_then(|x| x.as_i64()) {
+                                                if seq > last_seq {
+                                                    last_seq = seq;
+                                                }
                                                 let kind = ev_val.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                                 let eid = ev_val.get("entity_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                                 let payload = ev_val.get("payload").cloned().unwrap_or(Value::Null);
                                                 emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, eid, payload).await;
                                             }
                                         }
+                                    }
+                                }
+                                synced_initial = true;
+                                for (seq, kind, eid, payload) in buffered_patches.drain(..) {
+                                    if seq > last_seq {
+                                        last_seq = seq;
+                                        emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, eid, payload).await;
                                     }
                                 }
                                 update_peer_status(&hub, PeerStatusInfo {
@@ -2511,13 +2838,33 @@ async fn run_ssh_peer_loop(
                         if ev_name == "state.patch" {
                             if let Some(data) = v.get("data") {
                                 let seq = v.get("seq").and_then(|x| x.as_i64()).or_else(|| data.get("seq").and_then(|x| x.as_i64())).unwrap_or(0);
-                                if seq > last_seq {
-                                    last_seq = seq;
-                                }
                                 let kind = data.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                 let entity_id = data.get("entity_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                 let payload = data.get("payload").cloned().unwrap_or(Value::Null);
-                                emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, entity_id, payload).await;
+                                if !synced_initial {
+                                    buffered_patches.push((seq, kind, entity_id, payload));
+                                } else {
+                                    if seq > last_seq {
+                                        last_seq = seq;
+                                    }
+                                    emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, entity_id, payload).await;
+                                }
+                            }
+                        } else if ev_name == "sync.reset_required" {
+                            synced_initial = false;
+                            buffered_patches.clear();
+                            sync_req_seq = sync_req_seq.wrapping_add(1);
+                            active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+                            let reset_req = json!({
+                                "type": "req",
+                                "id": active_sync_req_id,
+                                "method": "state.snapshot",
+                                "params": { "machine": "local" }
+                            });
+                            let mut reset_line = serde_json::to_string(&reset_req).unwrap_or_default();
+                            reset_line.push('\n');
+                            if stdin.write_all(reset_line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                                break;
                             }
                         }
                     }
@@ -2579,6 +2926,46 @@ async fn update_peer_status(hub: &Hub, status: PeerStatusInfo) {
         .await
         .insert(status.core_id.clone(), status.clone());
     let _ = hub.events.send(DomainEvent::PeerStatusChanged(status));
+}
+
+#[cfg(test)]
+impl Hub {
+    pub(crate) fn new_for_test(
+        paths: DaemonPaths,
+        store: Arc<Store>,
+        core_client: Arc<CoreClient>,
+        git_pr: Arc<GitPrWorker>,
+        events: EventBus,
+    ) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            paths,
+            store,
+            core_client,
+            git_pr,
+            events,
+            local_core_id: RwLock::new("core-local".into()),
+            cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
+            scheduler_notify: Arc::new(Notify::new()),
+            peer_conns: Mutex::new(BTreeMap::new()),
+            peer_statuses: RwLock::new(BTreeMap::new()),
+            remote_snapshots: RwLock::new(BTreeMap::new()),
+            alias_to_core: RwLock::new(BTreeMap::new()),
+            core_to_alias: RwLock::new(BTreeMap::new()),
+            last_cleanup: RwLock::new(json!({ "running": false })),
+            next_fwd_id: AtomicU64::new(1),
+            shutdown_tx,
+            managed_by_app: AtomicBool::new(false),
+            active_app_clients: AtomicUsize::new(0),
+            saw_app_client: AtomicBool::new(false),
+            app_client_notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+fn is_safe_ssh_target(t: &str) -> bool {
+    let s = t.trim();
+    !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 #[cfg(test)]
@@ -2681,6 +3068,7 @@ mod tests {
             machines: Vec::new(),
             cleanup: json!({}),
             deleted_tabs: Vec::new(),
+            deleted_projects: Vec::new(),
         };
 
         let proj_payload = json!({
@@ -2813,7 +3201,21 @@ mod tests {
             "devbox",
         );
         assert!(snap.projects.is_empty());
+        assert!(snap
+            .deleted_projects
+            .contains(&"local::/srv/repo".to_string()));
         assert_eq!(snap.head_seq, 7);
+
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            8,
+            "upsert_project",
+            "local::/srv/repo",
+            &proj_payload,
+            "devbox",
+        );
+        assert!(snap.deleted_projects.is_empty());
+        assert_eq!(snap.head_seq, 8);
     }
 
     #[test]
@@ -2822,12 +3224,15 @@ mod tests {
             target_core: Some("all".into()),
             machine: Some("all".into()),
         };
-        assert!(!t_all.is_explicit_remote("core-local"));
+        assert_eq!(t_all.resolve("core-local"), ResolvedTarget::Local);
         let t_remote = TargetSpec {
             target_core: None,
             machine: Some("devbox".into()),
         };
-        assert!(t_remote.is_explicit_remote("core-local"));
+        assert_eq!(
+            t_remote.resolve("core-local"),
+            ResolvedTarget::RemoteMachine("devbox".into())
+        );
     }
 
     #[tokio::test]
@@ -2911,6 +3316,7 @@ mod tests {
                 dormant_pane_synced: true,
                 pending_close_panes: vec![],
                 snapshot: None,
+                ..Default::default()
             })
             .expect("seed tb-blk");
 
@@ -3012,6 +3418,7 @@ mod tests {
                 dormant_pane_synced: true,
                 pending_close_panes: vec![],
                 snapshot: None,
+                ..Default::default()
             })
             .expect("seed tb-seen");
 
@@ -3089,5 +3496,353 @@ mod tests {
         let stored2 = store.get_thread("tb-seen").unwrap().unwrap();
         assert_eq!(stored2.updated_at, orig_updated);
         assert_eq!(stored2.last_activity_at, orig_activity);
+
+        // No-op dismiss_woke and mark_seen on an untracked tab_id must NOT create a synthetic row
+        let _ = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadDismissWoke {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-untracked".into(),
+                },
+            )
+            .await
+            .expect("dismiss_woke untracked ok");
+        let _ = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadMarkSeen {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-untracked".into(),
+                    seen_turn: 0,
+                },
+            )
+            .await
+            .expect("mark_seen 0 untracked ok");
+        assert!(store.get_thread("tb-untracked").unwrap().is_none());
+        assert_eq!(store.head_seq().unwrap(), seq_after_first);
+    }
+
+    fn make_test_hub(
+        store: Arc<Store>,
+        core_client: Arc<CoreClient>,
+        events: EventBus,
+        app_home: &std::path::Path,
+    ) -> Arc<Hub> {
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-local".into()),
+        );
+        let mut paths = DaemonPaths::resolve(Some("test"), Some(0));
+        paths.app_home = app_home.to_path_buf();
+        Arc::new(Hub::new_for_test(paths, store, core_client, git_pr, events))
+    }
+
+    #[tokio::test]
+    async fn test_thread_delete_and_project_remove_record_tombstones_forcefully() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec = codec_for(1).expect("codec v1");
+
+        // Deleting an unpersisted thread still persists tombstone via force_tombstone=true
+        let del_res = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadDelete {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-orphan".into(),
+                },
+            )
+            .await
+            .expect("delete orphan ok");
+        assert_eq!(del_res["deleted"], json!(true));
+        assert!(store.list_deleted_tabs().unwrap().contains("tb-orphan"));
+
+        // ProjectUpsert -> ProjectRemove -> deleted_projects tombstone -> explicit ProjectUpsert clears
+        let repo_dir = tmp.path().join("my-proj");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let up1 = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectUpsert {
+                    target: TargetSpec::default(),
+                    folder: repo_dir.to_string_lossy().to_string(),
+                    name: Some("MyProj".into()),
+                    custom_name: Some(true),
+                    color: None,
+                    custom_color: None,
+                    allow_home_git: false,
+                },
+            )
+            .await
+            .expect("project.upsert ok");
+        let pkey = up1["project"]["key"].as_str().unwrap().to_string();
+
+        let rem = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectRemove {
+                    target: TargetSpec::default(),
+                    key: pkey.clone(),
+                },
+            )
+            .await
+            .expect("project.remove ok");
+        assert_eq!(rem["removed"], json!(true));
+        assert!(store.list_deleted_projects().unwrap().contains(&pkey));
+
+        // Explicit ProjectUpsert (CreateForce) restores and clears tombstone
+        let _ = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectUpsert {
+                    target: TargetSpec::default(),
+                    folder: repo_dir.to_string_lossy().to_string(),
+                    name: Some("MyProj".into()),
+                    custom_name: Some(true),
+                    color: None,
+                    custom_color: None,
+                    allow_home_git: false,
+                },
+            )
+            .await
+            .expect("re-upsert ok");
+        assert!(!store.list_deleted_projects().unwrap().contains(&pkey));
+    }
+
+    #[tokio::test]
+    async fn test_thread_archive_rejects_busy_and_resume_unarchives_dormant() {
+        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab, CoreTerminal};
+
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let mut terms = BTreeMap::new();
+        terms.insert(
+            "t-busy".into(),
+            CoreTerminal {
+                address: "t-busy".into(),
+                status: "working".into(),
+                term_state: "live".into(),
+                turn: 1,
+                agent: "claude".into(),
+                ..Default::default()
+            },
+        );
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                core_id: Some("core-local".into()),
+                connected: true,
+                terminals: terms,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "repo".into(),
+                    folder: "/tmp/repo".into(),
+                    tabs: vec![CoreTab {
+                        id: "tb-arch".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                panes: vec![CorePane {
+                    pane: "p1".into(),
+                    tab: "tb-arch".into(),
+                    space: "sp1".into(),
+                    terminal: Some("t-busy".into()),
+                    status: "working".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = make_test_hub(
+            Arc::clone(&store),
+            Arc::clone(&core_client),
+            events,
+            tmp.path(),
+        );
+        let codec = codec_for(1).expect("codec v1");
+
+        let err = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadArchive {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-arch".into(),
+                    archived: true,
+                },
+            )
+            .await
+            .expect_err("busy thread archive must fail");
+        assert_eq!(err.code, "thread_busy");
+
+        // Switch live status to completed, clear panes -> archive dormant thread cleanly -> resume unarchives
+        let mut terms2 = BTreeMap::new();
+        terms2.insert(
+            "t-busy".into(),
+            CoreTerminal {
+                address: "t-busy".into(),
+                status: "completed".into(),
+                term_state: "live".into(),
+                turn: 1,
+                agent: "claude".into(),
+                ..Default::default()
+            },
+        );
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                core_id: Some("core-local".into()),
+                connected: true,
+                terminals: terms2,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "repo".into(),
+                    folder: "/tmp/repo".into(),
+                    tabs: vec![CoreTab {
+                        id: "tb-arch".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                panes: vec![CorePane {
+                    pane: "p1".into(),
+                    tab: "tb-arch".into(),
+                    space: "sp1".into(),
+                    terminal: Some("t-busy".into()),
+                    status: "completed".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+        // Mark archived (AutoUnload won't kill without live socket, so also seed secondary pane + dormant directly via store transition or check archived state)
+        let _ = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadArchive {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-arch".into(),
+                    archived: true,
+                },
+            )
+            .await
+            .expect("completed thread archives");
+        assert!(store
+            .get_thread("tb-arch")
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some());
+
+        let resumed = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadResume {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-arch".into(),
+                    fallback_snapshot: Some(json!({
+                        "agent": "codex",
+                        "cwd": "/tmp/repo",
+                        "secondaryPanes": [{ "agent": "shell", "cwd": "/tmp/repo" }]
+                    })),
+                },
+            )
+            .await
+            .expect("resume unarchives");
+        assert!(resumed["thread"]["archivedAt"].is_null());
+        assert_eq!(resumed["thread"]["unloaded"], json!(false));
+        assert_eq!(resumed["secondary_commands"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn safe_ssh_target_blocks_flag_injection() {
+        assert!(is_safe_ssh_target("mbp"));
+        assert!(is_safe_ssh_target("user@gpu-box.tailnet.ts.net"));
+        assert!(!is_safe_ssh_target(""));
+        assert!(!is_safe_ssh_target("-oProxyCommand=id"));
+        assert!(!is_safe_ssh_target(" -oProxyCommand=id"));
+        assert!(!is_safe_ssh_target("host extra"));
+    }
+
+    #[tokio::test]
+    async fn state_snapshot_all_and_local_and_resolve_target_core_all_fallback() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(16);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = make_test_hub(store, core_client, events, tmp.path());
+        let codec = codec_for(1).expect("codec v1");
+
+        // target_core="all" + machine="missing-remote" must resolve the machine alias, not return Some("all")
+        let err = hub
+            .resolve_target_core(&TargetSpec {
+                target_core: Some("all".into()),
+                machine: Some("missing-remote".into()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "target_offline");
+        assert!(err.message.contains("missing-remote"));
+
+        let rpc_to_json = |r: RpcResult| -> Value {
+            match r {
+                RpcResult::Json(v) => v,
+                RpcResult::Raw(raw) => serde_json::from_str(raw.get()).expect("valid json"),
+            }
+        };
+
+        // machine="all" returns AllSnapshotsResp (machines + peers)
+        let all_res = rpc_to_json(
+            hub.execute_local(
+                codec.as_ref(),
+                DomainRequest::StateSnapshot {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some("all".into()),
+                    },
+                },
+            )
+            .await
+            .expect("machine=all ok"),
+        );
+        assert!(all_res.get("machines").is_some());
+        assert!(all_res.get("peers").is_some());
+        assert!(all_res.get("snapshot").is_none());
+
+        // machine="local" returns SingleSnapshotResp (snapshot only)
+        let local_res = rpc_to_json(
+            hub.execute_local(
+                codec.as_ref(),
+                DomainRequest::StateSnapshot {
+                    target: TargetSpec {
+                        target_core: None,
+                        machine: Some("local".into()),
+                    },
+                },
+            )
+            .await
+            .expect("machine=local ok"),
+        );
+        assert!(local_res.get("snapshot").is_some());
+        assert!(local_res.get("machines").is_none());
     }
 }

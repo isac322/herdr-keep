@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Uninstall herdr-keep from Herdr and restore prior keys/programs configuration."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -21,6 +23,10 @@ def default_app_home() -> Path:
     if env_home:
         return Path(os.path.expanduser(env_home)).resolve()
     return (Path.home() / ".config" / "herdr-app").resolve()
+
+
+def is_default_user_app_home(app_home: Path) -> bool:
+    return app_home.resolve() == (Path.home() / ".config" / "herdr-app").resolve()
 
 
 def load_json(path: Path, fallback):
@@ -83,6 +89,8 @@ def restore_sections(file_path: Path, backups: list, existed_flag) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Uninstall herdr-keep from Herdr.")
     parser.add_argument("--app-home", type=Path, default=None, help="Target Herdr config folder (default: $HERDR_APP_HOME or ~/.config/herdr-app)")
+    parser.add_argument("--daemon-only", action="store_true", help="Remove only herdr-keepd daemon and agent hooks (preserve GUI mods, themes, layout, keys, programs)")
+    parser.add_argument("--no-restart-daemon", action="store_true", help="Do not stop/restart herdr-keepd during uninstall (use when managed externally)")
     args = parser.parse_args()
 
     root = repo_root()
@@ -93,41 +101,54 @@ def main() -> int:
     if not isinstance(ledger, dict):
         ledger = {}
 
-    mod_names = ledger.get("mods") or [m["name"] for m in manifest.get("mods", [])]
     layout_name = ledger.get("layout") or manifest.get("layout", "keep")
-    theme_names = ledger.get("themes") or manifest.get("themes", ["keep", "keep-light"])
+    skip_daemon_stop = args.no_restart_daemon or os.environ.get("HERDR_KEEP_NO_RESTART_DAEMON") == "1"
 
-    for mod_name in mod_names:
-        shutil.rmtree(app_home / "mods" / mod_name, ignore_errors=True)
+    if not args.daemon_only:
+        mod_names = ledger.get("mods") or [m["name"] for m in manifest.get("mods", [])]
+        theme_names = ledger.get("themes") or manifest.get("themes", ["keep", "keep-light"])
 
-    (app_home / "layouts" / f"{layout_name}.json").unlink(missing_ok=True)
-    for theme_name in theme_names:
-        (app_home / "themes" / f"{theme_name}.json").unlink(missing_ok=True)
+        for mod_name in mod_names:
+            shutil.rmtree(app_home / "mods" / mod_name, ignore_errors=True)
+
+        (app_home / "layouts" / f"{layout_name}.json").unlink(missing_ok=True)
+        (app_home / "layouts" / ".state" / f"{layout_name}.json").unlink(missing_ok=True)
+        for theme_name in theme_names:
+            (app_home / "themes" / f"{theme_name}.json").unlink(missing_ok=True)
 
     shutil.rmtree(app_home / "agent-hooks" / "claude-plugin", ignore_errors=True)
     hooks_dir = app_home / "agent-hooks"
     if hooks_dir.is_dir() and not any(hooks_dir.iterdir()):
         hooks_dir.rmdir()
 
-    stopped_bins: set[Path] = set()
-    for candidate in (
-        ledger.get("daemonBin"),
-        app_home / "bin" / "herdr-keepd",
-        app_home / "bin" / "herdr-keepd.exe",
-    ):
-        if not candidate:
-            continue
-        bin_path = Path(str(candidate))
-        if bin_path.is_file():
-            resolved = bin_path.resolve()
-            if resolved not in stopped_bins:
-                stopped_bins.add(resolved)
-                subprocess.run([str(bin_path), "stop"], capture_output=True)
+    if not skip_daemon_stop:
+        stopped_bins: set[Path] = set()
+        for candidate in (
+            ledger.get("daemonBin"),
+            app_home / "bin" / "herdr-keepd",
+            app_home / "bin" / "herdr-keepd.exe",
+        ):
+            if not candidate:
+                continue
+            bin_path = Path(str(candidate))
+            if bin_path.is_file():
+                resolved = bin_path.resolve()
+                if resolved not in stopped_bins:
+                    stopped_bins.add(resolved)
+                    try:
+                        subprocess.run(
+                            [str(bin_path), "stop"],
+                            env={**os.environ, "HERDR_APP_HOME": str(app_home)},
+                            capture_output=True,
+                            timeout=5,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
 
     for script_name in ("herdr-keepd", "herdr-keepd.exe", "herdr-hook-json.sh", "herdr-hook-json.py", "herdr-record-session.sh"):
         (app_home / "bin" / script_name).unlink(missing_ok=True)
 
-    if args.app_home is None and "geminiHooksBackup" in ledger:
+    if "geminiHooksBackup" in ledger:
         gemini_hooks_path = Path.home() / ".gemini" / "config" / "hooks.json"
         if gemini_hooks_path.is_file():
             gemini_hooks = load_json(gemini_hooks_path, None)
@@ -141,6 +162,37 @@ def main() -> int:
                     gemini_hooks_path.unlink(missing_ok=True)
                 else:
                     write_json(gemini_hooks_path, gemini_hooks)
+
+    if is_default_user_app_home(app_home) and "codexHooksBackup" in ledger:
+        codex_hooks_path = Path.home() / ".codex" / "hooks.json"
+        if codex_hooks_path.is_file():
+            codex_hooks = load_json(codex_hooks_path, None)
+            if isinstance(codex_hooks, dict):
+                backup_val = ledger.get("codexHooksBackup", ABSENT)
+                if isinstance(backup_val, dict):
+                    for k, old_val in backup_val.items():
+                        if old_val == ABSENT:
+                            codex_hooks.pop(k, None)
+                        else:
+                            codex_hooks[k] = old_val
+                elif backup_val == ABSENT:
+                    codex_hooks.pop("herdr-session", None)
+                else:
+                    codex_hooks["herdr-session"] = backup_val
+                if ledger.get("codexHooksExisted") is False and not codex_hooks:
+                    codex_hooks_path.unlink(missing_ok=True)
+                else:
+                    write_json(codex_hooks_path, codex_hooks)
+
+    if args.daemon_only:
+        for k in ("daemonBin", "daemonSource", "geminiHooksBackup", "geminiHooksExisted", "codexHooksBackup", "codexHooksExisted"):
+            ledger.pop(k, None)
+        if ledger.get("mods"):
+            write_json(ledger_path, ledger)
+        else:
+            ledger_path.unlink(missing_ok=True)
+        print(f"Uninstalled herdr-keepd daemon and agent hooks from {app_home} (preserved GUI mods, layout, themes, keys, programs).")
+        return 0
 
     restore_sections(
         app_home / "keys.json",

@@ -154,6 +154,7 @@ class MockElement {
 }
 
 let inRender = false;
+let activeFocusedInput = null;
 
 class MockInputState {
   constructor(opts = {}) {
@@ -179,7 +180,11 @@ class MockInputState {
     this._listeners[ev] = fn;
   }
   focus() {
+    if (activeFocusedInput && activeFocusedInput !== this) {
+      activeFocusedInput.focused = false;
+    }
     this.focused = true;
+    activeFocusedInput = this;
   }
   is_focused() {
     return this.focused;
@@ -188,6 +193,8 @@ class MockInputState {
     if (inRender) throw new Error("InputState.release() cannot be called during render");
     if (!this.released) {
       this.released = true;
+      this.focused = false;
+      if (activeFocusedInput === this) activeFocusedInput = null;
       stats.inputReleased++;
     }
   }
@@ -643,10 +650,15 @@ function loadModuleFile(filePath, extraImports = {}) {
 const schemaMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_schema_version.js"));
 const clientMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_client.js"), { "./keep_schema_version.js": schemaMod });
 const i18nMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_i18n.js"));
+const uiMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_ui.js"), {
+  "./keep_i18n.js": i18nMod,
+  "./keep_client.js": clientMod,
+});
 const core = loadModuleFile(path.join(REPO_ROOT, "src", "keep_core.js"), {
   "./keep_i18n.js": i18nMod,
   "./keep_schema_version.js": schemaMod,
   "./keep_client.js": clientMod,
+  "./keep_ui.js": uiMod,
 });
 const browserMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_folder_browser.js"), { "./keep_core.js": core });
 const modClasses = {};
@@ -657,6 +669,7 @@ for (const entry of manifest.mods) {
     "./keep_i18n.js": i18nMod,
     "./keep_schema_version.js": schemaMod,
     "./keep_client.js": clientMod,
+    "./keep_ui.js": uiMod,
   });
   assert.equal(typeof loaded.default, "function", `${entry.name} must export default View class`);
   modClasses[entry.name] = loaded.default;
@@ -1248,8 +1261,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
       },
     },
   };
+  view._cancelWorkTick?.();
+  view._cancelWorkTick = null;
   view.workTickScheduled = false;
-  view.workTickGen++;
   view.render(timerCx);
   assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
   assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
@@ -1257,6 +1271,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   scheduledWorkTimers[0].fn(timerCx);
   assert.equal(view.workTickScheduled, false, "Timer callback clears workTickScheduled");
   assert.equal(workNotifyCount, 1, "Timer callback triggers notify() when window is visible");
+  assert.equal(view._scope?.cleanupCount, 0, "Fired one-shot timer removes itself from view scope cleanups");
 
   resetLayout({ sideHidden: true });
   view.render(timerCx);
@@ -2161,8 +2176,15 @@ core.clearToast();
       { core_id: "c-miss1", name: "vps1", target: "vps1", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
       { core_id: "c-miss2", name: "vps2", target: "vps2", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
     ]);
-    const notInstMultiText = collectText(dBnView.render(dBnCx)).join(" ");
-    assert.ok(notInstMultiText.includes("vps1") && notInstMultiText.includes("vps2"), "keep-banner lists multiple not_installed peers");
+    const notInstMultiTree = dBnView.render(dBnCx);
+    const notInstMultiText = collectText(notInstMultiTree).join(" ");
+    assert.ok(notInstMultiText.includes("vps1"), "keep-banner shows first not_installed peer");
+    clickElement(notInstMultiTree, "banner-dismiss-peer");
+    const afterDismissText = collectText(dBnView.render(dBnCx)).join(" ");
+    assert.ok(afterDismissText.includes("vps2"), "dismissing first not_installed peer surfaces next peer vps2");
+    core.mutateUi((u) => {
+      u.dismissedPeerAlerts = [];
+    });
 
     // keep-settings (tab: machines): not_installed pill + hint + copy-install-prompt button
     host.machines = [{ name: null, status: "connected" }, { name: "vps1", state: "connected", target: "ssh://vps1" }];
@@ -2409,11 +2431,9 @@ core.clearToast();
     bnTimerView.render(bnTimerCx);
     bnTimerView.close?.();
 
-    const { view: sbToastView, cx: sbToastCx } = mountView("keep-sidebar");
-    let toastNotifyCount = 0;
     const scheduledToastTimers = [];
-    const toastTimerCx = {
-      ...sbToastCx,
+    let toastNotifyCount = 0;
+    const hdrToastCx = Object.assign(makeCx(), {
       notify() {
         toastNotifyCount++;
       },
@@ -2422,32 +2442,38 @@ core.clearToast();
           scheduledToastTimers.push({ ms, fn });
         },
       },
-    };
+    });
+    const hdrToastView = new modClasses["keep-header"]();
+    hdrToastView.init({}, hdrToastCx);
+    await flushAsync();
+    const { view: sbToastView, cx: sbToastCx } = mountView("keep-sidebar");
+
     core.clearToast();
+    scheduledToastTimers.length = 0;
+    toastNotifyCount = 0;
     core.showToast("Toast without setTimeout");
     const toastObj = core.getState().ui.toast;
     assert.ok(toastObj, "showToast sets toast even without global setTimeout");
     assert.ok(toastObj.expiresAt >= toastObj.createdAt + 4900, "showToast stamps ~5000ms expiresAt");
 
-    sbToastView.render(toastTimerCx);
+    sbToastView.render(sbToastCx);
     const expiryTimer = scheduledToastTimers.find((t) => t.ms >= 4800 && t.ms <= 5200);
-    assert.ok(expiryTimer, `Expected ~5s toast expiry timer, got ${JSON.stringify(scheduledToastTimers.map((t) => t.ms))}`);
+    assert.ok(expiryTimer, `Expected ~5s toast expiry timer via keep-header timer provider, got ${JSON.stringify(scheduledToastTimers.map((t) => t.ms))}`);
     assert.ok(core.getState().ui.toast, "Toast remains visible until timer fires");
-    expiryTimer.fn(toastTimerCx);
-    assert.equal(core.getState().ui.toast, null, "keep-sidebar syncToastTimer clears toast when 5s timer fires");
-    assert.ok(toastNotifyCount >= 1, "Clearing toast calls notify()");
+    expiryTimer.fn();
+    assert.equal(core.getState().ui.toast, null, "syncToastTimer clears toast when 5s timer fires");
 
-    // Already-expired toast catch-up branch schedules 0ms cleanup timer
+    // Already-expired toast clears immediately during syncToastTimer without leaking extra timers
     scheduledToastTimers.length = 0;
+    toastNotifyCount = 0;
     core.showToast("Expired toast");
-    core.mutateState((d) => {
-      d.ui.toast.expiresAt = Date.now() - 10;
+    core.mutateUi((d) => {
+      if (d.toast) d.toast.expiresAt = Date.now() - 10;
     });
-    sbToastView.render(toastTimerCx);
-    const expTimer = scheduledToastTimers.find((t) => t.ms === 0);
-    assert.ok(expTimer, "Expired toast schedules 0ms catch-up timer");
-    expTimer.fn(toastTimerCx);
-    assert.equal(core.getState().ui.toast, null, "Expired toast catch-up timer clears toast");
+    hdrToastView.render(hdrToastCx);
+    assert.equal(core.getState().ui.toast, null, "Expired toast clears immediately on syncToastTimer");
+    assert.ok(toastNotifyCount >= 1, "Clearing expired toast notifies keep-header");
+    hdrToastView.close?.();
 
     // Unsettled sleeping active card displays moon/sleeping status in inbox, and deleted tombstone tabs stay hidden
     const prevSpacesUi = host.spaces;
@@ -2906,6 +2932,279 @@ core.clearToast();
     "Context menu shows Resume action for settled sleeping thread with finished terminal"
   );
   assert.ok(!cmSleepTxt.includes(core.t("common.unload")), "Context menu hides Unload action when already sleeping");
+
+  // v0.1.11 Architectural & UX Regressions:
+  // 1) Option 4A: keep-header owns startDaemonSync/stopDaemonSync; keep-sidebar never opens WS sync
+  seedWorkspace();
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "state.snapshot") {
+      return { local_core_id: "local-1", machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } }, peers: [] };
+    }
+    return {};
+  };
+  const { view: sbOnlyView, cx: sbOnlyCx } = mountView("keep-sidebar");
+  await flushAsync();
+  assert.equal(core.getDaemonStatus().status, "disconnected", "keep-sidebar never initiates daemon WS sync");
+  const hdrOwnerCx = Object.assign(makeCx(), { timer: { after() {} } });
+  const { view: hdrOwnerView } = mountView("keep-header", {}, hdrOwnerCx);
+  await flushAsync();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(core.getDaemonStatus().status, "connected", "keep-header owns sole startDaemonSync lifecycle");
+  hdrOwnerView.close?.();
+  assert.equal(core.getDaemonStatus().status, "disconnected", "closing keep-header stops daemon sync cleanly");
+
+  // 2) createViewScope disposes pending timers on close() and shrinks cleanup set after firing
+  const scopeTimers = [];
+  const scopeCx = Object.assign(makeCx(), {
+    timer: {
+      after(ms, fn) {
+        scopeTimers.push({ ms, fn });
+      },
+    },
+  });
+  const { view: sbScopeView } = mountView("keep-sidebar", {}, scopeCx);
+  let firedClosed = false;
+  let firedCompleted = false;
+  sbScopeView._scope.after(20, () => { firedCompleted = true; }, scopeCx);
+  scopeTimers.pop().fn();
+  assert.equal(firedCompleted, true);
+  assert.equal(sbScopeView._scope.cleanupCount, 0, "Fired one-shot timer prunes itself from view scope cleanups");
+  sbScopeView._scope.after(50, () => { firedClosed = true; }, scopeCx);
+  assert.equal(sbScopeView._scope.cleanupCount, 1);
+  sbScopeView.close?.();
+  scopeTimers.pop().fn();
+  assert.equal(firedClosed, false, "Pending scope timer must never fire after view.close()");
+
+  // 3) keep-sidebar narrow width hides sb-footer-keys, wide shows it, By-Project honors projectFilter & uxGroupAttention, 3L 84px scratch preserved
+  seedWorkspace();
+  const { view: sbNarrowView, cx: sbNarrowCx } = mountView("keep-sidebar");
+  sbNarrowView.viewW = 252;
+  assert.ok(!collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"), "Narrow 252px sidebar hides sb-footer-keys");
+  sbNarrowView.viewW = 320;
+  assert.ok(collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"), "Wide 320px sidebar renders sb-footer-keys");
+  assert.equal(sbNarrowView.cardRowHeight({ branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] }, core.getSettings()), 84, "Local scratch card keeps 3-line 84px height");
+
+  core.updateSettings({ boringSidebarEnabled: true, uxGroupAttention: true });
+  host.panes = host.panes.map((p) => (p.tab === "tb1" || p.tab === "tb2" ? { ...p, status: "blocked" } : p));
+  host.terminals = host.terminals.map((tm) => (tm.address === "term1" || tm.address === "term2" ? { ...tm, status: "blocked" } : tm));
+  host.agents = host.agents.map((ag) => (ag.address === "term1" || ag.address === "term2" ? { ...ag, status: "blocked" } : ag));
+  core.mutateState((d) => {
+    d.threads.tb1 = { ...(d.threads.tb1 || { id: "tb1", spaceId: "sp1" }), lastStatus: "pending_approval", settled: false };
+    d.threads.tb2 = { ...(d.threads.tb2 || { id: "tb2", spaceId: "sp1" }), lastStatus: "pending_approval", settled: false };
+    d.ui.projectFilter = "repo:local:/tmp/alpha/.git";
+  });
+  sbNarrowView._modelCache = null;
+  const byProjTree = sbNarrowView.render(sbNarrowCx);
+  const byProjText = collectText(byProjTree).join(" ");
+  assert.ok(collectIds(byProjTree).includes("pg-grp-repo:local:/tmp/alpha/.git"), "By-Project shows filtered project group");
+  assert.ok(!collectIds(byProjTree).includes("pg-grp-local::/tmp/idle-proj"), "projectFilter hides unrelated project groups");
+  assert.ok(
+    byProjText.includes(core.t("sidebar.inAttentionCount", { n: 2 })),
+    `By-Project with uxGroupAttention shows inAttentionCount, got: ${byProjText}`
+  );
+  core.updateSettings({ boringSidebarEnabled: false });
+  sbNarrowView.close?.();
+
+  // 4) keep-dormant disables resume button while keep.ui.resumingByTab is active
+  seedWorkspace();
+  host.spaces[0].tabs[0].id = "tb-dorm-busy";
+  host.panes = [{ pane: "p-dorm-busy", tab: "tb-dorm-busy", mod: "keep-dormant", props: { tabId: "tb-dorm-busy", snapshot: { agent: "claude", title: "Sleeping", cwd: "/tmp/alpha" } } }];
+  core.mutateUi((u) => {
+    u.resumingByTab = { "tb-dorm-busy": { dormantPane: "p-dorm-busy", startedAt: Date.now() } };
+  });
+  const { view: dormBusyView, cx: dormBusyCx } = mountView("keep-dormant", { tabId: "tb-dorm-busy", snapshot: { agent: "claude", title: "Sleeping", cwd: "/tmp/alpha" } });
+  const dormBusyTree = dormBusyView.render(dormBusyCx);
+  const resumeBtn = findById(dormBusyTree, "dormant-resume-primary").node;
+  assert.equal(resumeBtn?._meta?.handlers?.click, undefined, "keep-dormant disables resume click while resumingByTab is active");
+  assert.ok(collectText(resumeBtn).join(" ").includes(core.t("common.loading")), "keep-dormant shows loading label while resuming");
+  dormBusyView.close?.();
+
+  // 5) keep-new-thread renders error notice & stays open when createNewThread fails closed
+  seedWorkspace();
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "workspace.prepare_thread") return { ok: false, error: "Worktree branch conflict" };
+    return {};
+  };
+  core.mutateState((d) => {
+    d.gitCache = { ...(d.gitCache || {}), [core.locKey(null, "/tmp/alpha")]: { isGit: true, commonDir: "/tmp/alpha/.git", root: "/tmp/alpha" } };
+  });
+  const { view: ntFailView, cx: ntFailCx } = mountView("keep-new-thread", {});
+  await flushAsync();
+  ntFailView.isGit = true;
+  ntFailView.worktreeMode = "worktree";
+  const closedBeforeFail = host.closedOverlays.length;
+  await ntFailView.submit(ntFailCx);
+  const ntFailTxt = collectText(ntFailView.render(ntFailCx)).join(" ");
+  assert.equal(host.closedOverlays.length, closedBeforeFail, "Failed createNewThread keeps keep-new-thread dialog open");
+  assert.ok(ntFailTxt.includes("Worktree branch conflict"), "keep-new-thread displays backend error text");
+  ntFailView.close?.();
+  sbOnlyView.close?.();
+
+  // 6) KeepFiles preserves loaded entries when loadMore fails, retries append, and keeps binary preview un-truncated
+  seedWorkspace();
+  resetLayout({ panelTab: "files" });
+  let filesCallIdx = 0;
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "fs.files") {
+      filesCallIdx++;
+      if (filesCallIdx === 1) {
+        return { cwd: "/tmp/alpha", entries: ["src/", "README.md"], total: 4, hasMore: true, truncated: false, partial: false, error: null };
+      }
+      if (filesCallIdx === 2) {
+        return { cwd: "/tmp/alpha", entries: [], total: 4, hasMore: true, error: "Page 2 timed out" };
+      }
+      return { cwd: "/tmp/alpha", entries: ["Cargo.toml", "main.rs"], total: 4, hasMore: false, error: null };
+    }
+    if (method === "fs.read") {
+      return { path: "/tmp/alpha/huge.bin", ok: true, binary: true, truncated: true, text: "" };
+    }
+    return {};
+  };
+  const { view: filesErrView, cx: filesErrCx } = mountView("keep-files");
+  filesErrView.render(filesErrCx);
+  await flushAsync();
+  await filesErrView.loadMore(filesErrCx);
+  const filesErrTree = filesErrView.render(filesErrCx);
+  assert.ok(findById(filesErrTree, "keep-files-list").node, "KeepFiles keeps already-loaded virtual list visible on loadMore failure");
+  assert.ok(findById(filesErrTree, "files-retry").node, "KeepFiles shows retry button when loadMore fails");
+  clickElement(filesErrTree, "files-retry");
+  await flushAsync();
+  assert.equal(filesErrView.entries.includes("Cargo.toml"), true, "files-retry resumes append pagination cleanly");
+  assert.equal(filesErrView.loadError, null, "files-retry clears loadError after append succeeds");
+  assert.equal(findById(filesErrView.render(filesErrCx), "files-retry").node, null, "files-retry removes error banner after append succeeds");
+  await filesErrView.openPreview("huge.bin", filesErrCx);
+  assert.equal(filesErrView.fileTruncated, false, "Binary preview rejection must not stamp fileTruncated=true");
+  filesErrView.close?.();
+
+  // 7) keep-context-menu 'mem' (resume) awaits async resumeThread before closing overlay
+  core.stopDaemonSync({ disconnect: true });
+  seedWorkspace();
+  host.wsMockActive = true;
+  let releaseCtxResume;
+  let signalCtxResumeStarted;
+  const ctxResumeStartedP = new Promise((r) => { signalCtxResumeStarted = r; });
+  host.rpcHandler = async (method) => {
+    if (method === "state.snapshot") {
+      return {
+        local_core_id: "local-1",
+        machines: {
+          "local-1": {
+            projects: {},
+            threads: { tb3: { id: "tb3", spaceId: "sp1", title: "Settled Thread", settled: true, unloaded: true, unloadedAt: Date.now() - 30000 } },
+            settings: {},
+          },
+        },
+        peers: [],
+      };
+    }
+    if (method === "thread.resume") {
+      signalCtxResumeStarted?.();
+      await new Promise((res) => { releaseCtxResume = res; });
+      return { argv: ["claude", "--resume", "s-ctx"], secondary_commands: [] };
+    }
+    return {};
+  };
+  core.startDaemonSync();
+  await flushAsync();
+  await new Promise((r) => setTimeout(r, 25));
+  const { view: cmResView, cx: cmResCx, props: cmResProps } = mountView("keep-context-menu", { overlay: "ov-cm-resume-async", tabId: "tb3", spaceId: "sp1", triggerId: "hdr-more" });
+  const cmResTree = cmResView.render(cmResCx);
+  const cmResId = collectIds(cmResTree).find((id) => id.startsWith("cm-mem-"));
+  assert.ok(cmResId);
+  clickElement(cmResTree, cmResId);
+  assert.equal(host.closedOverlays.includes(cmResProps.overlay), false, "cm-mem-* awaits async resumeThread before closing overlay");
+  await ctxResumeStartedP;
+  assert.equal(host.closedOverlays.includes(cmResProps.overlay), false, "cm-mem-* stays open while thread.resume RPC is in flight");
+  releaseCtxResume?.();
+  await flushAsync();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(host.closedOverlays.includes(cmResProps.overlay), "cm-mem-* closes overlay after resumeThread completes");
+  cmResView.close?.();
+  core.stopDaemonSync({ disconnect: true });
+
+  // 8) KeepHeader preserving sync timer.after when AsyncApp c2 in startDaemonSync lacks timer.after
+  core.stopDaemonSync({ disconnect: true });
+  seedWorkspace();
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "state.snapshot") return { local_core_id: "local-1", machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } }, peers: [] };
+    return {};
+  };
+  const hdrSyncCx = makeCx();
+  hdrSyncCx.spawn = (fn) => {
+    const cAsyncNoTimer = {
+      sleep: hdrSyncCx.sleep,
+      notify() {},
+    };
+    host.asyncTasks.push(Promise.resolve().then(() => fn(cAsyncNoTimer)).catch(() => {}));
+  };
+  const { view: hdrAsyncView } = (() => {
+    host.props = { overlay: "self-keep-header-async-timer" };
+    const view = new modClasses["keep-header"]();
+    view.init?.(host.props, hdrSyncCx);
+    return { view };
+  })();
+  await flushAsync();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(typeof uiMod.syncDefaultTimerProvider()?.after, "function", "startDaemonSync(cAsync) without timer.after preserves sync View timer.after");
+  hdrAsyncView.close?.();
+
+  // 9) Dismissing keep-context-menu while async directAsync item is in-flight prevents delayed closePopupAction + cm-pin awaits autoResume
+  core.stopDaemonSync({ disconnect: true });
+  seedWorkspace();
+  host.wsMockActive = true;
+  let releasePinResume;
+  let sigPinResume;
+  const pinResumeP = new Promise((r) => { sigPinResume = r; });
+  host.rpcHandler = async (method) => {
+    if (method === "state.snapshot") {
+      return {
+        local_core_id: "local-1",
+        machines: {
+          "local-1": {
+            projects: {},
+            threads: { tb3: { id: "tb3", spaceId: "sp1", title: "Settled Thread", settled: true, unloaded: true, unloadedAt: Date.now() - 30000 } },
+            settings: { autoResumeOnUnsettle: true },
+          },
+        },
+        peers: [],
+      };
+    }
+    if (method === "thread.resume") {
+      sigPinResume?.();
+      await new Promise((res) => { releasePinResume = res; });
+      return { argv: ["claude", "--resume", "s-pin"], secondary_commands: [] };
+    }
+    return {};
+  };
+  core.startDaemonSync();
+  await flushAsync();
+  await new Promise((r) => setTimeout(r, 25));
+  core.mutateState((d) => {
+    d.settings = { ...core.getSettings(), autoResumeOnUnsettle: true };
+  });
+  const { view: cmPinView, cx: cmPinCx, props: cmPinProps } = mountView("keep-context-menu", { overlay: "ov-cm-dismissed", tabId: "tb3", spaceId: "sp1", triggerId: "hdr-more" });
+  const cmPinTree = cmPinView.render(cmPinCx);
+  const cmPinId = collectIds(cmPinTree).find((id) => id.startsWith("cm-pin-"));
+  assert.ok(cmPinId);
+  clickElement(cmPinTree, cmPinId);
+  await pinResumeP;
+  assert.equal(host.closedOverlays.includes(cmPinProps.overlay), false, "cm-pin awaits async resumeThread when autoResumeOnUnsettle=true");
+  cmPinView.close?.();
+  host.props = { overlay: "ov-cm-newer" };
+  releasePinResume?.();
+  await flushAsync();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(host.closedOverlays.includes(cmPinProps.overlay), false, "Closed keep-context-menu ignores deferred finally closePopupAction");
+  assert.equal(host.closedOverlays.includes("ov-cm-newer"), false, "Closed keep-context-menu never closes newer overlay");
+  core.stopDaemonSync({ disconnect: true });
+
+  host.wsMockActive = false;
+  host.rpcHandler = async () => ({});
 }
 
 // ---------------------------------------------------------------------------

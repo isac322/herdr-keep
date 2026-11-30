@@ -25,7 +25,10 @@ import {
   zedBtn,
   zedKbd,
   zedDialogFrame,
-  bindModTimerContext,
+  createViewScope,
+  AsyncLoader,
+  normalizeKey,
+  flexTruncateText,
   t,
 } from "./keep_core.js";
 import { FolderBrowserController } from "./keep_folder_browser.js";
@@ -33,9 +36,12 @@ import { FolderBrowserController } from "./keep_folder_browser.js";
 export default class KeepNewProject extends View {
   init(_props, cx) {
     const p = props() || {};
-    this._closed = false;
+    this._scope = createViewScope(this, cx);
+    this._loader = new AsyncLoader({
+      view: this,
+      fields: { loading: "scanning", loadingMore: null, showLoading: null, error: "error" },
+    });
     this._submitting = false;
-    this._scanGen = 0;
     this.machine = p.machine || null;
     this.openTabNow = Boolean(p.openTabNow);
     this.browsing = Boolean(p.openBrowser);
@@ -62,7 +68,6 @@ export default class KeepNewProject extends View {
     this.queryInput.on("submit", (_e, c2) => this.submit(c2));
 
     this.handle = cx.focus_handle();
-    this._unbindTimer = bindModTimerContext(cx);
     if (this.browsing) {
       this.browser.filterInput.focus();
     } else {
@@ -70,25 +75,25 @@ export default class KeepNewProject extends View {
     }
 
     if (!checking()) {
-      cx.timer.after(40, () => {
+      this._scope.after(40, () => {
         if (!this._closed && !this.browsing) {
           this.queryInput?.focus();
         }
       });
-      cx.spawn(async (c2) => {
+      this._scope.spawn(async (c2, isClosed) => {
         await refreshMachinesList();
-        if (this._closed) return;
+        if (isClosed()) return;
         c2.notify();
         if (this.browsing) {
           const cfg = getMachineSettings(this.machine)?.projectsBaseDir?.trim() || "";
           if (!this.machine && cfg) {
             this.cloneBase = await resolveProjectsBaseDir(this.machine).catch(() => "");
           }
-          if (this._closed) return;
+          if (isClosed()) return;
           this.browser.open(this.machine, this.getBrowserStartDir(p.folder), c2);
           this.browser.filterInput.focus();
           c2.notify();
-        } else if (this._scanGen === 0) {
+        } else {
           await this.loadHostData(c2);
         }
       });
@@ -96,39 +101,39 @@ export default class KeepNewProject extends View {
   }
 
   close() {
-    this._closed = true;
-    this._unbindTimer?.();
-    this._unbindTimer = null;
+    this._loader?.cancel();
+    this._scope?.close();
+    this._scope = null;
     this.queryInput?.release();
     this.browser?.release();
     this.handle?.release();
   }
 
   async loadHostData(cx) {
-    const gen = ++this._scanGen;
     const targetMachine = this.machine;
-    this.scanning = true;
-    this.error = null;
-    cx?.notify?.();
-    let scanError = null;
-    const [cb, repos] = await Promise.all([
-      resolveProjectsBaseDir(targetMachine).catch(() => ""),
-      discoverMachineRepos(targetMachine, {
-        onError: (msg) => {
-          if (!scanError && msg) scanError = msg;
-        },
-      }).catch((e) => {
-        if (!scanError) scanError = e?.message || t("daemon.offline");
-        return [];
-      }),
-    ]);
-    if (this._closed || gen !== this._scanGen) return;
-    this.cloneBase = cb || "";
-    this.discoveredRepos = Array.isArray(repos) ? repos : [];
-    this.scanning = false;
-    this.error = this.discoveredRepos.length === 0 ? scanError : null;
-    if (this.selectedIdx >= this.getItems().length) this.selectedIdx = 0;
-    cx?.notify?.();
+    await this._loader.run(
+      async (isStale) => {
+        let scanError = null;
+        const [cb, repos] = await Promise.all([
+          resolveProjectsBaseDir(targetMachine).catch(() => ""),
+          discoverMachineRepos(targetMachine, {
+            onError: (msg) => {
+              if (!scanError && msg) scanError = msg;
+            },
+          }).catch((e) => {
+            if (!scanError) scanError = e?.message || t("daemon.offline");
+            return [];
+          }),
+        ]);
+        if (isStale() || this._closed || (this.machine ?? null) !== (targetMachine ?? null)) return null;
+        this.cloneBase = cb || "";
+        this.discoveredRepos = Array.isArray(repos) ? repos : [];
+        if (this.selectedIdx >= this.getItems().length) this.selectedIdx = 0;
+        if (this.discoveredRepos.length === 0 && scanError) return { error: scanError };
+        return null;
+      },
+      { cx, showLoadingDelayMs: 0 }
+    );
   }
 
   selectMachine(name, cx) {
@@ -137,6 +142,7 @@ export default class KeepNewProject extends View {
       this.queryInput.focus();
       return;
     }
+    this._loader?.cancel();
     this.machine = next;
     this.error = null;
     this.selectedIdx = 0;
@@ -145,7 +151,7 @@ export default class KeepNewProject extends View {
     this.queryInput.focus();
     cx.notify();
     if (!checking()) {
-      cx.spawn(async (c2) => this.loadHostData(c2));
+      this._scope?.spawn(async (c2) => this.loadHostData(c2));
     }
   }
 
@@ -302,7 +308,8 @@ export default class KeepNewProject extends View {
         },
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
-          if (ev.key === "escape" || ev.key === "Escape") {
+          const nk = normalizeKey(ev);
+          if (nk.key === "escape" && nk.unmodified) {
             c2?.stop_propagation?.();
             this.browsing = false;
             this.queryInput.focus();
@@ -339,8 +346,8 @@ export default class KeepNewProject extends View {
       onClose: () => closeOverlay(props()?.overlay),
       focusHandle: this.handle,
       onKeyDown: (ev, c2) => {
-        const k = ev.key;
-        if (k === "escape" || k === "Escape") {
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) {
           c2?.stop_propagation?.();
           if (this.query.length > 0) {
             this.query = "";
@@ -352,15 +359,15 @@ export default class KeepNewProject extends View {
           } else {
             closeOverlay(props()?.overlay);
           }
-        } else if ((k === "down" || k === "ArrowDown") && items.length > 0) {
+        } else if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified && items.length > 0) {
           c2?.stop_propagation?.();
           this.selectedIdx = (safeIdx + 1) % items.length;
           c2.notify();
-        } else if ((k === "up" || k === "ArrowUp") && items.length > 0) {
+        } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified && items.length > 0) {
           c2?.stop_propagation?.();
           this.selectedIdx = (safeIdx - 1 + items.length) % items.length;
           c2.notify();
-        } else if (k === "enter" || k === "Enter") {
+        } else if (nk.key === "enter" && nk.unmodified) {
           c2?.stop_propagation?.();
           this.submit(c2);
         }
@@ -406,7 +413,7 @@ export default class KeepNewProject extends View {
                       if (!on) sh.bg(c.hover);
                     })
                     .on_click((_e, c2) => this.selectMachine(m.name, c2))
-                    .child(svg(I(icon)).w(12).h(12).text_color(on ? c.accent : c.muted))
+                    .child(svg(I(icon)).w(12).h(12).text_color(on ? c.accentText : c.muted))
                     .child(div().text_size(UI.fsControl).font_medium().text_color(on ? c.fg : c.muted).child(m.name ? `@${m.name}` : m.label))
                     .when(Boolean(m.name), (el) => el.child(div().w(5).h(5).rounded_full().bg(isOnline ? c.done : c.blocked)));
                 })
@@ -549,7 +556,7 @@ export default class KeepNewProject extends View {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(svg(I(item.icon)).w(13).h(13).text_color(c.accent))
+                            .child(svg(I(item.icon)).w(13).h(13).text_color(c.accentText))
                         : renderProjectIcon(item.name, { size: 16, c })
                     )
                     .child(
@@ -557,8 +564,8 @@ export default class KeepNewProject extends View {
                         .flex_1()
                         .min_w(0)
                         .gap(1)
-                        .child(div().text_size(UI.fsBody).font_medium().text_color(on ? c.fg : c.muted).truncate().child(item.name))
-                        .child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(item.displayPath || item.path || ""))
+                        .child(flexTruncateText(item.name, { size: UI.fsBody, weight: "medium", color: on ? c.fg : c.muted, flex: false }))
+                        .child(flexTruncateText(item.displayPath || item.path || "", { size: UI.fsMeta, color: c.dim, flex: false }))
                     )
                 )
                 .child(
@@ -603,7 +610,7 @@ export default class KeepNewProject extends View {
             .bg(c.errorSurface)
             .items_center()
             .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
-            .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.error).truncate().child(this.error))
+            .child(flexTruncateText(this.error, { size: UI.fsSub, color: c.error }))
         )
       )
       // 4. Full-Bleed Footer Bar
@@ -632,7 +639,7 @@ export default class KeepNewProject extends View {
                 this.queryInput.focus();
                 c2.notify();
               })
-              .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(12).h(12).text_color(c.accent)))
+              .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(12).h(12).text_color(c.accentText)))
               .child(div().text_size(UI.fsControl).font_medium().text_color(this.openTabNow ? c.fg : c.muted).child(t("newProject.openAfterAdd")))
           )
           .child(
