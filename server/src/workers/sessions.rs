@@ -2,12 +2,20 @@ use crate::config::home_dir;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionDiscoveryFilter {
+    pub min_modified_ms: Option<i64>,
+    pub exclude_session_ids: BTreeSet<String>,
+    pub exclude_session_files: BTreeSet<String>,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +75,38 @@ fn modified_ns(p: &Path) -> u128 {
         .unwrap_or(0)
 }
 
+fn file_mtime_ms(p: &Path) -> Option<i64> {
+    let mtime = fs::metadata(p).and_then(|m| m.modified()).ok()?;
+    let dur = mtime.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(dur.as_millis()).ok()
+}
+
+fn passes_filter(sid: &str, path: &Path, filter: Option<&SessionDiscoveryFilter>) -> bool {
+    let Some(f) = filter else {
+        return true;
+    };
+    if !sid.is_empty() && f.exclude_session_ids.contains(sid) {
+        return false;
+    }
+    let disp = clean_display_path(path);
+    if f.exclude_session_files.contains(&disp) {
+        return false;
+    }
+    let canon = clean_display_path(&canonical_path(path));
+    if f.exclude_session_files.contains(&canon) {
+        return false;
+    }
+    if let Some(min_ms) = f.min_modified_ms {
+        let Some(mtime_ms) = file_mtime_ms(path) else {
+            return false;
+        };
+        if mtime_ms + 2_000 < min_ms {
+            return false;
+        }
+    }
+    true
+}
+
 fn list_sorted_by_mtime(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Vec::new();
@@ -79,7 +119,7 @@ fn list_sorted_by_mtime(dir: &Path, ext: &str) -> Vec<PathBuf> {
         }
     }
     items.sort_by_key(|a| std::cmp::Reverse(a.0));
-    items.into_iter().take(16).map(|(_, p)| p).collect()
+    items.into_iter().take(64).map(|(_, p)| p).collect()
 }
 
 fn walk_codex_jsonl(dir: &Path, depth_left: usize, out: &mut Vec<(u128, PathBuf)>) {
@@ -530,10 +570,124 @@ pub fn read_session_jsonl_title(agent_kind: &str, session_file: &str) -> String 
     }
 }
 
-pub fn read_agy_conversation_meta_from_db(
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: u32) -> Option<u32> {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(y) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+/// Howard Hinnant's `days_from_civil` formula: days since 1970-01-01.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_ascii_digits<T: std::str::FromStr>(s: &str) -> Option<T> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<T>().ok()
+}
+
+pub(crate) fn parse_iso_timestamp_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 || !s.is_ascii() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year: i64 = parse_ascii_digits(&s[0..4])?;
+    let month: u32 = parse_ascii_digits(&s[5..7])?;
+    let day: u32 = parse_ascii_digits(&s[8..10])?;
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day {
+        return None;
+    }
+
+    let hour: i64 = parse_ascii_digits(&s[11..13])?;
+    let minute: i64 = parse_ascii_digits(&s[14..16])?;
+    let second: i64 = parse_ascii_digits(&s[17..19])?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    let rest = &s[19..];
+    let (frac_ms, tz_raw) = if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+        let mut ms = 0_i64;
+        for (idx, &b) in after_dot.as_bytes()[..frac_len].iter().take(3).enumerate() {
+            let d = (b - b'0') as i64;
+            ms += match idx {
+                0 => d * 100,
+                1 => d * 10,
+                _ => d,
+            };
+        }
+        (ms, &after_dot[frac_len..])
+    } else {
+        (0_i64, rest)
+    };
+
+    let tz = tz_raw.trim();
+    let offset_ms: i64 = if tz.is_empty() || tz.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let rest_off = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-'))?;
+        let sign = if tz.starts_with('+') { 1_i64 } else { -1_i64 };
+        let (oh, om): (i64, i64) = match rest_off.len() {
+            5 if rest_off.as_bytes()[2] == b':' => (
+                parse_ascii_digits(&rest_off[0..2])?,
+                parse_ascii_digits(&rest_off[3..5])?,
+            ),
+            4 => (
+                parse_ascii_digits(&rest_off[0..2])?,
+                parse_ascii_digits(&rest_off[2..4])?,
+            ),
+            2 => (parse_ascii_digits(&rest_off[0..2])?, 0),
+            _ => return None,
+        };
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3_600 + om * 60) * 1_000
+    };
+
+    let days = days_from_civil(year, month, day);
+    let day_secs = hour * 3_600 + minute * 60 + second;
+    let total_secs = days.checked_mul(86_400)?.checked_add(day_secs)?;
+    let local_ms = total_secs.checked_mul(1_000)?.checked_add(frac_ms)?;
+    local_ms.checked_sub(offset_ms)
+}
+
+pub fn read_agy_conversation_meta_from_db_filtered(
     db_path: &Path,
     cwd: &str,
     session_id: &str,
+    filter: Option<&SessionDiscoveryFilter>,
 ) -> Option<DiscoveredSession> {
     if !db_path.is_file() {
         return None;
@@ -578,7 +732,7 @@ pub fn read_agy_conversation_meta_from_db(
 
     let mut stmt = conn
         .prepare(
-            "SELECT conversation_id, COALESCE(title, ''), COALESCE(workspace_uris, '')
+            "SELECT conversation_id, COALESCE(title, ''), COALESCE(workspace_uris, ''), COALESCE(last_modified_time, '')
              FROM conversation_summaries
              WHERE COALESCE(parent_conversation_id, '') = ''
              ORDER BY last_modified_time DESC LIMIT 80",
@@ -590,13 +744,25 @@ pub fn read_agy_conversation_meta_from_db(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })
         .ok()?;
 
     let mut fallback: Option<DiscoveredSession> = None;
     for row in rows.flatten() {
-        let (cid, title, uris_raw) = row;
+        let (cid, title, uris_raw, lmt_raw) = row;
+        if let Some(f) = filter {
+            if f.exclude_session_ids.contains(&cid) {
+                continue;
+            }
+            if let Some(min_ms) = f.min_modified_ms {
+                match parse_iso_timestamp_ms(&lmt_raw) {
+                    Some(row_ms) if row_ms + 2_000 >= min_ms => {}
+                    _ => continue,
+                }
+            }
+        }
         let uris: Vec<String> =
             serde_json::from_str(&uris_raw).unwrap_or_else(|_| vec![uris_raw.clone()]);
         let matches = uris.iter().any(|u| {
@@ -630,14 +796,36 @@ pub fn read_agy_conversation_meta_from_db(
     fallback
 }
 
-pub fn read_agy_conversation_meta(cwd: &str, session_id: &str) -> Option<DiscoveredSession> {
-    let db_path = home_dir().join(".gemini/antigravity-cli/conversation_summaries.db");
-    read_agy_conversation_meta_from_db(&db_path, cwd, session_id)
+#[allow(dead_code)]
+pub fn read_agy_conversation_meta_from_db(
+    db_path: &Path,
+    cwd: &str,
+    session_id: &str,
+) -> Option<DiscoveredSession> {
+    read_agy_conversation_meta_from_db_filtered(db_path, cwd, session_id, None)
 }
 
-pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
+pub fn read_agy_conversation_meta_filtered(
+    cwd: &str,
+    session_id: &str,
+    filter: Option<&SessionDiscoveryFilter>,
+) -> Option<DiscoveredSession> {
+    let db_path = home_dir().join(".gemini/antigravity-cli/conversation_summaries.db");
+    read_agy_conversation_meta_from_db_filtered(&db_path, cwd, session_id, filter)
+}
+
+#[allow(dead_code)]
+pub fn read_agy_conversation_meta(cwd: &str, session_id: &str) -> Option<DiscoveredSession> {
+    read_agy_conversation_meta_filtered(cwd, session_id, None)
+}
+
+pub fn discover_session_filtered(
+    agent: &str,
+    raw_cwd: &str,
+    filter: Option<&SessionDiscoveryFilter>,
+) -> DiscoveredSession {
     if agent == "agy" {
-        return read_agy_conversation_meta(raw_cwd, "").unwrap_or_default();
+        return read_agy_conversation_meta_filtered(raw_cwd, "", filter).unwrap_or_default();
     }
     let target_cwd = canonical_path(&expand_tilde(raw_cwd));
     let home = home_dir();
@@ -645,21 +833,6 @@ pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
     let mut sfile = String::new();
 
     if agent == "claude" {
-        for f in list_sorted_by_mtime(&home.join(".claude/sessions"), "json") {
-            if let Ok(txt) = fs::read_to_string(&f) {
-                if let Ok(obj) = serde_json::from_str::<Value>(&txt) {
-                    let cwd_val = obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-                    let s_val = obj.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
-                    if !cwd_val.is_empty()
-                        && !s_val.is_empty()
-                        && canonical_path(Path::new(cwd_val)) == target_cwd
-                    {
-                        sid = s_val.to_string();
-                        break;
-                    }
-                }
-            }
-        }
         let clean_cwd = clean_display_path(&target_cwd);
         let enc_full = clean_cwd.replace(['/', '\\', '.', '_', ':'], "-");
         let enc_slash = clean_cwd.replace(['/', '\\'], "-");
@@ -668,18 +841,46 @@ pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
             .into_iter()
             .map(|e| projects_root.join(e))
             .find(|d| d.is_dir());
+
+        for f in list_sorted_by_mtime(&home.join(".claude/sessions"), "json") {
+            if let Ok(txt) = fs::read_to_string(&f) {
+                if let Ok(obj) = serde_json::from_str::<Value>(&txt) {
+                    let cwd_val = obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+                    let s_val = obj.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                    if !cwd_val.is_empty()
+                        && !s_val.is_empty()
+                        && canonical_path(Path::new(cwd_val)) == target_cwd
+                        && passes_filter(s_val, &f, filter)
+                    {
+                        let exact_rejected = pdir.as_ref().is_some_and(|dir| {
+                            let exact = dir.join(format!("{}.jsonl", s_val));
+                            exact.is_file() && !passes_filter(s_val, &exact, filter)
+                        });
+                        if !exact_rejected {
+                            sid = s_val.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(pdir) = pdir {
             if !sid.is_empty() {
                 let exact = pdir.join(format!("{}.jsonl", sid));
-                if exact.is_file() {
+                if exact.is_file() && passes_filter(&sid, &exact, filter) {
                     sfile = clean_display_path(&exact);
                 }
             } else {
-                let files = list_sorted_by_mtime(&pdir, "jsonl");
-                if let Some(first) = files.first() {
-                    sfile = clean_display_path(first);
-                    if let Some(stem) = first.file_stem().and_then(|s| s.to_str()) {
-                        sid = stem.to_string();
+                for cand in list_sorted_by_mtime(&pdir, "jsonl") {
+                    let stem = cand
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if passes_filter(&stem, &cand, filter) {
+                        sfile = clean_display_path(&cand);
+                        sid = stem;
+                        break;
                     }
                 }
             }
@@ -688,7 +889,15 @@ pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
         let mut candidates: Vec<(u128, PathBuf)> = Vec::new();
         walk_codex_jsonl(&home.join(".codex/sessions"), 3, &mut candidates);
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, f) in candidates.into_iter().take(12) {
+        let mut inspected = 0usize;
+        for (_, f) in candidates {
+            if !passes_filter("", &f, filter) {
+                continue;
+            }
+            inspected += 1;
+            if inspected > 24 {
+                break;
+            }
             let line = read_first_line(&f);
             if let Ok(obj) = serde_json::from_str::<Value>(&line) {
                 if let Some(payload) = obj.get("payload") {
@@ -697,6 +906,7 @@ pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
                     if !cwd_val.is_empty()
                         && !id_val.is_empty()
                         && canonical_path(Path::new(cwd_val)) == target_cwd
+                        && passes_filter(id_val, &f, filter)
                     {
                         sid = id_val.to_string();
                         sfile = clean_display_path(&f);
@@ -713,19 +923,26 @@ pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
             .join(format!(".{}", agent))
             .join("agent/sessions")
             .join(enc);
-        let files = list_sorted_by_mtime(&base, "jsonl");
-        if let Some(first) = files.first() {
-            sfile = clean_display_path(first);
-            let line = read_first_line(first);
+        for cand in list_sorted_by_mtime(&base, "jsonl") {
+            if !passes_filter("", &cand, filter) {
+                continue;
+            }
+            let mut cand_sid = String::new();
+            let line = read_first_line(&cand);
             if let Ok(obj) = serde_json::from_str::<Value>(&line) {
                 if let Some(id_val) = obj.get("id").and_then(|v| v.as_str()) {
-                    sid = id_val.trim().to_string();
+                    cand_sid = id_val.trim().to_string();
                 }
             }
-            if sid.is_empty() {
-                if let Some(stem) = first.file_stem().and_then(|s| s.to_str()) {
-                    sid = stem.rsplit('_').next().unwrap_or(stem).to_string();
+            if cand_sid.is_empty() {
+                if let Some(stem) = cand.file_stem().and_then(|s| s.to_str()) {
+                    cand_sid = stem.rsplit('_').next().unwrap_or(stem).to_string();
                 }
+            }
+            if passes_filter(&cand_sid, &cand, filter) {
+                sfile = clean_display_path(&cand);
+                sid = cand_sid;
+                break;
             }
         }
     }
@@ -735,6 +952,10 @@ pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
         session_file: sfile,
         title: String::new(),
     }
+}
+
+pub fn discover_session(agent: &str, raw_cwd: &str) -> DiscoveredSession {
+    discover_session_filtered(agent, raw_cwd, None)
 }
 
 fn find_hc_bin() -> Option<PathBuf> {
@@ -910,8 +1131,48 @@ pub fn run_hook_cli(agent: &str) -> i32 {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) struct TestHomeGuard {
+    prev_home: Option<std::ffi::OsString>,
+    prev_userprofile: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl TestHomeGuard {
+    pub(crate) fn set(path: &Path) -> Self {
+        let prev_home = env::var_os("HOME");
+        let prev_userprofile = env::var_os("USERPROFILE");
+        env::set_var("HOME", path);
+        env::set_var("USERPROFILE", path);
+        Self {
+            prev_home,
+            prev_userprofile,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHomeGuard {
+    fn drop(&mut self) {
+        if let Some(v) = self.prev_home.take() {
+            env::set_var("HOME", v);
+        } else {
+            env::remove_var("HOME");
+        }
+        if let Some(v) = self.prev_userprofile.take() {
+            env::set_var("USERPROFILE", v);
+        } else {
+            env::remove_var("USERPROFILE");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn clean_harness_title_strips_status_prefixes_and_rejects_noise() {
@@ -1023,5 +1284,301 @@ mod tests {
         let fallback = read_agy_conversation_meta_from_db(&db_path, &cwd_str, "").expect("cwd hit");
         assert_eq!(fallback.session_id, "cid-1");
         assert_eq!(fallback.title, "Real Session One");
+    }
+
+    #[test]
+    fn parse_iso_timestamp_ms_parses_agy_and_iso_variants() {
+        // 2026-11-29 13:36:02.293994+00:00
+        let ms_agy = parse_iso_timestamp_ms("2026-11-29 13:36:02.293994+00:00")
+            .expect("parse sqlite microsecond timestamp");
+        assert_eq!(ms_agy, 1_795_959_362_293);
+
+        // 2026-11-30T04:50:15Z
+        let ms_z = parse_iso_timestamp_ms("2026-11-30T04:50:15Z").expect("parse Z timestamp");
+        assert_eq!(ms_z, 1_796_014_215_000);
+
+        // Single-digit fractional second + positive/negative offsets + compact offset
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-11-30T04:50:15.5Z"),
+            Some(1_796_014_215_500)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-11-30T13:50:15+09:00"),
+            Some(1_796_014_215_000)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-11-29T23:50:15-0500"),
+            Some(1_796_014_215_000)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-11-29 10:00:00"),
+            Some(1_795_946_400_000)
+        );
+        // Leap day vs non-leap day
+        assert!(parse_iso_timestamp_ms("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_iso_timestamp_ms("2026-02-29T00:00:00Z").is_none());
+        assert!(parse_iso_timestamp_ms("2026-11-30T25:00:00Z").is_none());
+        assert!(parse_iso_timestamp_ms("not-a-timestamp").is_none());
+    }
+
+    #[test]
+    fn read_agy_conversation_meta_from_db_filtered_respects_min_modified_and_excludes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_dir = dir.path().join("repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let db_path = dir.path().join("conversation_summaries.db");
+
+        let conn = Connection::open(&db_path).expect("open sqlite");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                last_modified_time TEXT
+            );",
+        )
+        .expect("create table");
+        let uri_json =
+            serde_json::to_string(&vec![format!("file://{}", repo_dir.display())]).expect("json");
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "cid-old",
+                "Old Session",
+                "",
+                uri_json,
+                "2026-11-29 13:36:02.293994+00:00"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "cid-claimed",
+                "Claimed Newer Session",
+                "",
+                uri_json,
+                "2026-11-30T04:50:15Z"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "cid-mine",
+                "My New Session",
+                "",
+                uri_json,
+                "2026-11-30T04:50:10Z"
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let cwd_str = repo_dir.to_string_lossy().to_string();
+        let min_ms = parse_iso_timestamp_ms("2026-11-30T04:50:00Z").unwrap();
+
+        // Filter rejects cid-old (too old) and cid-claimed (excluded), returning cid-mine.
+        let mut excl = BTreeSet::new();
+        excl.insert("cid-claimed".to_string());
+        let filter = SessionDiscoveryFilter {
+            min_modified_ms: Some(min_ms),
+            exclude_session_ids: excl,
+            exclude_session_files: BTreeSet::new(),
+        };
+        let hit =
+            read_agy_conversation_meta_from_db_filtered(&db_path, &cwd_str, "", Some(&filter))
+                .expect("should find cid-mine");
+        assert_eq!(hit.session_id, "cid-mine");
+        assert_eq!(hit.title, "My New Session");
+
+        // Rejects everything if min_modified_ms is after all rows (outside 2s tolerance).
+        let strict_filter = SessionDiscoveryFilter {
+            min_modified_ms: Some(parse_iso_timestamp_ms("2026-11-30T04:50:18Z").unwrap()),
+            exclude_session_ids: BTreeSet::new(),
+            exclude_session_files: BTreeSet::new(),
+        };
+        assert!(read_agy_conversation_meta_from_db_filtered(
+            &db_path,
+            &cwd_str,
+            "",
+            Some(&strict_filter)
+        )
+        .is_none());
+
+        // Within 2s jitter tolerance still succeeds.
+        let jitter_filter = SessionDiscoveryFilter {
+            min_modified_ms: Some(parse_iso_timestamp_ms("2026-11-30T04:50:16.5Z").unwrap()),
+            exclude_session_ids: BTreeSet::new(),
+            exclude_session_files: BTreeSet::new(),
+        };
+        let jitter_hit = read_agy_conversation_meta_from_db_filtered(
+            &db_path,
+            &cwd_str,
+            "",
+            Some(&jitter_filter),
+        )
+        .expect("within 2s jitter");
+        assert_eq!(jitter_hit.session_id, "cid-claimed");
+
+        // Exact session_id lookup ignores filter even if old and in exclude_session_ids.
+        let mut exact_excl = BTreeSet::new();
+        exact_excl.insert("cid-old".to_string());
+        let exact_filter = SessionDiscoveryFilter {
+            min_modified_ms: Some(parse_iso_timestamp_ms("2026-11-30T05:00:00Z").unwrap()),
+            exclude_session_ids: exact_excl,
+            exclude_session_files: BTreeSet::new(),
+        };
+        let exact_hit = read_agy_conversation_meta_from_db_filtered(
+            &db_path,
+            &cwd_str,
+            "cid-old",
+            Some(&exact_filter),
+        )
+        .expect("exact sid lookup ignores filter");
+        assert_eq!(exact_hit.title, "Old Session");
+    }
+
+    #[test]
+    fn discover_session_filtered_omp_and_claude_skip_older_and_claimed_files() {
+        let _lock = TEST_HOME_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir_tmp = dir.path().join("home");
+        let repo_dir = dir.path().join("repo");
+        fs::create_dir_all(&home_dir_tmp).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let _guard = TestHomeGuard::set(&home_dir_tmp);
+
+        let canon_repo = canonical_path(&repo_dir);
+        let clean_repo = clean_display_path(&canon_repo);
+        let now_sys = SystemTime::now();
+        let now_ms =
+            i64::try_from(now_sys.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap();
+
+        // 1. OMP: old file + claimed newest file + unclaimed newer file
+        let omp_enc = format!(
+            "--{}--",
+            clean_repo
+                .trim_matches(['/', '\\'])
+                .replace(['/', '\\'], "-")
+        );
+        let omp_dir = home_dir_tmp.join(".omp/agent/sessions").join(omp_enc);
+        fs::create_dir_all(&omp_dir).unwrap();
+
+        let omp_old = omp_dir.join("2026-11-28_omp-old.jsonl");
+        let omp_claimed = omp_dir.join("2026-11-30_omp-claimed.jsonl");
+        let omp_mine = omp_dir.join("2026-11-30_omp-mine.jsonl");
+        {
+            let f_old = File::create(&omp_old).unwrap();
+            writeln!(&f_old, r#"{{"id":"omp-old","type":"session"}}"#).unwrap();
+            f_old
+                .set_modified(now_sys - Duration::from_secs(600))
+                .unwrap();
+
+            let f_mine = File::create(&omp_mine).unwrap();
+            writeln!(&f_mine, r#"{{"id":"omp-mine","type":"session"}}"#).unwrap();
+            f_mine
+                .set_modified(now_sys - Duration::from_secs(1))
+                .unwrap();
+
+            let f_claimed = File::create(&omp_claimed).unwrap();
+            writeln!(&f_claimed, r#"{{"id":"omp-claimed","type":"session"}}"#).unwrap();
+            f_claimed.set_modified(now_sys).unwrap();
+        }
+
+        // Only omp_old exists relative to a strict min_modified_ms when omp_claimed & omp_mine are excluded
+        let mut omp_excl_ids = BTreeSet::new();
+        omp_excl_ids.insert("omp-claimed".to_string());
+        let omp_filter = SessionDiscoveryFilter {
+            min_modified_ms: Some(now_ms - 10_000),
+            exclude_session_ids: omp_excl_ids,
+            exclude_session_files: BTreeSet::new(),
+        };
+        let omp_hit =
+            discover_session_filtered("omp", &repo_dir.to_string_lossy(), Some(&omp_filter));
+        assert_eq!(omp_hit.session_id, "omp-mine");
+        assert_eq!(omp_hit.session_file, clean_display_path(&omp_mine));
+
+        // If omp_mine is also excluded by file path, omp_old must NOT be returned because it's older than min_modified_ms
+        let mut omp_excl_files = BTreeSet::new();
+        omp_excl_files.insert(clean_display_path(&omp_mine));
+        let omp_filter_none = SessionDiscoveryFilter {
+            min_modified_ms: Some(now_ms - 10_000),
+            exclude_session_ids: ["omp-claimed".to_string()].into_iter().collect(),
+            exclude_session_files: omp_excl_files,
+        };
+        let omp_miss =
+            discover_session_filtered("omp", &repo_dir.to_string_lossy(), Some(&omp_filter_none));
+        assert!(omp_miss.session_id.is_empty());
+        assert!(omp_miss.session_file.is_empty());
+
+        // 2. Claude: .claude/sessions/*.json with excluded sid keeps searching + .claude/projects/*/*.jsonl skips old/claimed
+        let claude_sessions = home_dir_tmp.join(".claude/sessions");
+        let claude_enc = clean_repo.replace(['/', '\\', '.', '_', ':'], "-");
+        let claude_proj = home_dir_tmp.join(".claude/projects").join(claude_enc);
+        fs::create_dir_all(&claude_sessions).unwrap();
+        fs::create_dir_all(&claude_proj).unwrap();
+
+        let s_claimed_json = claude_sessions.join("101.json");
+        let s_claimed_jsonl = claude_proj.join("cl-claimed.jsonl");
+        let s_old_jsonl = claude_proj.join("cl-old.jsonl");
+        let s_mine_jsonl = claude_proj.join("cl-mine.jsonl");
+        fs::write(
+            &s_claimed_json,
+            serde_json::json!({ "cwd": canon_repo, "sessionId": "cl-claimed" }).to_string(),
+        )
+        .unwrap();
+        {
+            let f1 = File::create(&s_claimed_jsonl).unwrap();
+            writeln!(
+                &f1,
+                r#"{{"type":"user","message":{{"role":"user","content":"claimed"}}}}"#
+            )
+            .unwrap();
+            f1.set_modified(now_sys).unwrap();
+
+            let f2 = File::create(&s_old_jsonl).unwrap();
+            writeln!(
+                &f2,
+                r#"{{"type":"user","message":{{"role":"user","content":"old"}}}}"#
+            )
+            .unwrap();
+            f2.set_modified(now_sys - Duration::from_secs(600)).unwrap();
+
+            let f3 = File::create(&s_mine_jsonl).unwrap();
+            writeln!(
+                &f3,
+                r#"{{"type":"user","message":{{"role":"user","content":"mine"}}}}"#
+            )
+            .unwrap();
+            f3.set_modified(now_sys - Duration::from_secs(1)).unwrap();
+        }
+
+        let cl_filter = SessionDiscoveryFilter {
+            min_modified_ms: Some(now_ms - 10_000),
+            exclude_session_ids: ["cl-claimed".to_string()].into_iter().collect(),
+            exclude_session_files: BTreeSet::new(),
+        };
+        let cl_hit =
+            discover_session_filtered("claude", &repo_dir.to_string_lossy(), Some(&cl_filter));
+        assert_eq!(cl_hit.session_id, "cl-mine");
+        assert_eq!(cl_hit.session_file, clean_display_path(&s_mine_jsonl));
+
+        // Also test second .claude/sessions/*.json entry found after skipping excluded first entry
+        let s_mine_json = claude_sessions.join("102.json");
+        fs::write(
+            &s_mine_json,
+            serde_json::json!({ "cwd": canon_repo, "sessionId": "cl-mine-2" }).to_string(),
+        )
+        .unwrap();
+        let cl_filter_2 = SessionDiscoveryFilter {
+            min_modified_ms: Some(now_ms - 10_000),
+            exclude_session_ids: ["cl-claimed".to_string()].into_iter().collect(),
+            exclude_session_files: BTreeSet::new(),
+        };
+        let cl_hit_2 =
+            discover_session_filtered("claude", &repo_dir.to_string_lossy(), Some(&cl_filter_2));
+        assert_eq!(cl_hit_2.session_id, "cl-mine-2");
     }
 }

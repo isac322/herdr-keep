@@ -1,5 +1,5 @@
 use crate::config::home_dir;
-use crate::core_client::{CoreClient, CorePane, CoreSpace, CoreTab, CoreTerminal};
+use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreSpace, CoreTab, CoreTerminal};
 use crate::protocol::domain::{
     DomainEvent, PendingClosePane, ProjectRecord, ThreadRecord, ThreadSnapshot,
 };
@@ -9,9 +9,9 @@ use crate::workers::fs_api::detect_project_favicon;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::scheduler::DeadlineEvalCtx;
 use crate::workers::sessions::{
-    clean_display_path, clean_harness_title, detect_agent_from_argv, detect_agent_kind,
-    discover_session, expand_tilde, is_auto_placeholder_title, read_agy_conversation_meta,
-    read_session_jsonl_title,
+    canonical_path, clean_display_path, clean_harness_title, detect_agent_from_argv,
+    detect_agent_kind, discover_session_filtered, expand_tilde, is_auto_placeholder_title,
+    read_agy_conversation_meta_filtered, read_session_jsonl_title, SessionDiscoveryFilter,
 };
 use futures_util::future::join_all;
 use serde_json::Value;
@@ -24,7 +24,7 @@ pub struct ReconcileState {
     pub last_git_sweep_at: i64,
     pub tab_enrich_checked_at: HashMap<String, (i64, String)>,
     pub agy_meta_cache: HashMap<(String, String, String), (i64, String)>,
-    pub session_probe_cache: HashMap<(String, String), (i64, String)>,
+    pub session_probe_cache: HashMap<(String, String, String), (i64, String)>,
 }
 
 pub struct ReconcileOutcome {
@@ -37,6 +37,7 @@ enum TitleProbeKey {
         cwd: String,
         sid: String,
         space_folder: String,
+        filter: Option<SessionDiscoveryFilter>,
     },
     JsonlFile {
         ag_kind: String,
@@ -45,9 +46,11 @@ enum TitleProbeKey {
         space_folder: String,
     },
     DiscoverAndJsonl {
+        tab_id: String,
         ag_kind: String,
         cwd: String,
         space_folder: String,
+        filter: SessionDiscoveryFilter,
     },
 }
 
@@ -55,6 +58,7 @@ struct PendingEnrichTask {
     tab_id: String,
     key: TitleProbeKey,
     ag_kind: String,
+    clear_stale_on_empty: bool,
 }
 
 fn oklch_to_hex(l_val: f64, c_val: f64, h_deg: f64) -> String {
@@ -390,32 +394,133 @@ fn extract_live_pane_title(
     String::new()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn maybe_enqueue_title_probe(
-    tab_id: &str,
-    tab_panes: &[&CorePane],
-    terminals: &BTreeMap<String, CoreTerminal>,
-    sp_folder: &str,
-    snapshot: Option<&ThreadSnapshot>,
-    title_source: &str,
-    live_pane_title: &str,
-    best_agent: Option<&str>,
-    jsonl_title_checked_at: i64,
-    session_discovery_checked_at: i64,
-    now: i64,
-    state: &mut ReconcileState,
-    pending_enrich: &mut Vec<PendingEnrichTask>,
-) {
-    if title_source == "manual" {
+fn insert_claimed_file(set: &mut BTreeSet<String>, raw: &str) {
+    let tr = raw.trim();
+    if tr.is_empty() {
         return;
     }
-    let Some(ag_kind) = best_agent.filter(|a| !a.is_empty() && *a != "shell") else {
-        return;
-    };
-    if ag_kind != "agy" && !live_pane_title.is_empty() {
-        return;
-    }
+    set.insert(tr.to_string());
+    let p = Path::new(tr);
+    set.insert(clean_display_path(p));
+    set.insert(clean_display_path(&canonical_path(p)));
+    let exp = expand_tilde(tr);
+    set.insert(clean_display_path(&exp));
+    set.insert(clean_display_path(&canonical_path(&exp)));
+}
 
+fn collect_claimed_sessions(
+    snap: &CoreSnapshot,
+    threads: &BTreeMap<String, ThreadRecord>,
+) -> HashMap<String, (BTreeSet<String>, BTreeSet<String>)> {
+    let mut claimed: HashMap<String, (BTreeSet<String>, BTreeSet<String>)> = HashMap::new();
+    for (tab_id, rec) in threads {
+        if let Some(ref th_snap) = rec.snapshot {
+            let entry = claimed.entry(tab_id.clone()).or_default();
+            let sid = th_snap.session_id.trim();
+            if !sid.is_empty() {
+                entry.0.insert(sid.to_string());
+            }
+            insert_claimed_file(&mut entry.1, &th_snap.session_file);
+        }
+    }
+    for p in &snap.panes {
+        if let Some(term) = p.terminal.as_ref().and_then(|a| snap.terminals.get(a)) {
+            let entry = claimed.entry(p.tab.clone()).or_default();
+            for key in ["keep.session_id", "t3.session_id"] {
+                if let Some(val) = term.labels.get(key) {
+                    let tr = val.trim();
+                    if !tr.is_empty() {
+                        entry.0.insert(tr.to_string());
+                    }
+                }
+            }
+            for key in ["keep.session_file", "t3.session_file"] {
+                if let Some(val) = term.labels.get(key) {
+                    insert_claimed_file(&mut entry.1, val);
+                }
+            }
+        }
+        if matches!(
+            p.mod_name.as_deref(),
+            Some("keep-dormant") | Some("t3-dormant")
+        ) {
+            if let Some(snap_obj) = p
+                .props
+                .as_ref()
+                .and_then(|pr| pr.get("snapshot"))
+                .and_then(|v| v.as_object())
+            {
+                let entry = claimed.entry(p.tab.clone()).or_default();
+                if let Some(sid) = snap_obj.get("sessionId").and_then(|v| v.as_str()) {
+                    let tr = sid.trim();
+                    if !tr.is_empty() {
+                        entry.0.insert(tr.to_string());
+                    }
+                }
+                if let Some(sf) = snap_obj.get("sessionFile").and_then(|v| v.as_str()) {
+                    insert_claimed_file(&mut entry.1, sf);
+                }
+            }
+        }
+    }
+    claimed
+}
+
+fn build_discovery_filter_for_tab(
+    tab_id: &str,
+    min_modified_ms: Option<i64>,
+    claimed_by_tab: &HashMap<String, (BTreeSet<String>, BTreeSet<String>)>,
+) -> SessionDiscoveryFilter {
+    let mut exclude_session_ids = BTreeSet::new();
+    let mut exclude_session_files = BTreeSet::new();
+    for (other_id, (sids, sfiles)) in claimed_by_tab {
+        if other_id == tab_id {
+            continue;
+        }
+        exclude_session_ids.extend(sids.iter().cloned());
+        exclude_session_files.extend(sfiles.iter().cloned());
+    }
+    SessionDiscoveryFilter {
+        min_modified_ms,
+        exclude_session_ids,
+        exclude_session_files,
+    }
+}
+
+fn file_is_excluded(file: &str, filter: &SessionDiscoveryFilter) -> bool {
+    let tr = file.trim();
+    if tr.is_empty() {
+        return false;
+    }
+    if filter.exclude_session_files.contains(tr) {
+        return true;
+    }
+    let p = Path::new(tr);
+    if filter
+        .exclude_session_files
+        .contains(&clean_display_path(p))
+        || filter
+            .exclude_session_files
+            .contains(&clean_display_path(&canonical_path(p)))
+    {
+        return true;
+    }
+    let exp = expand_tilde(tr);
+    filter
+        .exclude_session_files
+        .contains(&clean_display_path(&exp))
+        || filter
+            .exclude_session_files
+            .contains(&clean_display_path(&canonical_path(&exp)))
+}
+
+fn resolve_lead_agent_info<'a, 'b>(
+    tab_panes: &[&'a CorePane],
+    terminals: &'a BTreeMap<String, CoreTerminal>,
+    best_agent: Option<&'b str>,
+    snapshot: Option<&ThreadSnapshot>,
+) -> Option<(&'b str, Option<&'a CoreTerminal>, String, String)> {
+    let ag_kind = best_agent.filter(|a| !a.is_empty() && *a != "shell")?;
     let lead_term = tab_panes
         .iter()
         .find_map(|p| {
@@ -427,15 +532,15 @@ fn maybe_enqueue_title_probe(
                 .iter()
                 .find_map(|p| p.terminal.as_ref().and_then(|a| terminals.get(a)))
         });
-
     let sid = lead_term
         .and_then(|t| {
             t.labels
                 .get("keep.session_id")
                 .or_else(|| t.labels.get("t3.session_id"))
         })
-        .cloned()
-        .or_else(|| snapshot.map(|s| s.session_id.clone()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| snapshot.map(|s| s.session_id.trim().to_string()))
         .unwrap_or_default();
     let sfile = lead_term
         .and_then(|t| {
@@ -443,9 +548,50 @@ fn maybe_enqueue_title_probe(
                 .get("keep.session_file")
                 .or_else(|| t.labels.get("t3.session_file"))
         })
-        .cloned()
-        .or_else(|| snapshot.map(|s| s.session_file.clone()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| snapshot.map(|s| s.session_file.trim().to_string()))
         .unwrap_or_default();
+    Some((ag_kind, lead_term, sid, sfile))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_enqueue_title_probe(
+    tab_id: &str,
+    tab_panes: &[&CorePane],
+    terminals: &BTreeMap<String, CoreTerminal>,
+    sp_folder: &str,
+    snapshot: Option<&ThreadSnapshot>,
+    title_source: &str,
+    live_pane_title: &str,
+    best_agent: Option<&str>,
+    status: &str,
+    max_turn: i64,
+    rec_created_at: i64,
+    claimed_by_tab: &HashMap<String, (BTreeSet<String>, BTreeSet<String>)>,
+    jsonl_title_checked_at: i64,
+    session_discovery_checked_at: i64,
+    now: i64,
+    state: &mut ReconcileState,
+    pending_enrich: &mut Vec<PendingEnrichTask>,
+) {
+    if title_source == "manual" {
+        return;
+    }
+    let Some((ag_kind, lead_term, sid, sfile)) =
+        resolve_lead_agent_info(tab_panes, terminals, best_agent, snapshot)
+    else {
+        return;
+    };
+    if ag_kind != "agy" && !live_pane_title.is_empty() {
+        return;
+    }
+
+    // Skip cwd fallback on brand-new untouched sessions so they never steal another tab's title.
+    if sid.is_empty() && sfile.is_empty() && max_turn == 0 && status == "idle" {
+        return;
+    }
+
     let tab_cwd = lead_term
         .map(|t| t.cwd.as_str())
         .filter(|c| !c.trim().is_empty())
@@ -469,15 +615,33 @@ fn maybe_enqueue_title_probe(
         .map(|(ts, s)| (*ts, s.as_str()))
         .unwrap_or((jsonl_title_checked_at, ""));
     let sid_changed = !sid.is_empty() && sid != prev_sid;
-    if !sid_changed && now - last_checked < 15_000 {
+    if !sid_changed && last_checked > 0 && now - last_checked < 15_000 {
         return;
     }
+
+    let discovery_filter = if sid.is_empty() && sfile.is_empty() {
+        let min_modified_ms = lead_term
+            .and_then(|t| t.created_ms)
+            .unwrap_or(rec_created_at);
+        Some(build_discovery_filter_for_tab(
+            tab_id,
+            Some(min_modified_ms),
+            claimed_by_tab,
+        ))
+    } else {
+        None
+    };
 
     let key = if ag_kind == "agy" {
         Some(TitleProbeKey::Agy {
             cwd: tab_cwd,
             sid: sid.clone(),
             space_folder: sp_folder.to_string(),
+            filter: if sid.is_empty() {
+                discovery_filter
+            } else {
+                None
+            },
         })
     } else if !sfile.is_empty() {
         Some(TitleProbeKey::JsonlFile {
@@ -487,33 +651,48 @@ fn maybe_enqueue_title_probe(
             space_folder: sp_folder.to_string(),
         })
     } else if !tab_cwd.is_empty() {
-        let disc_at = state
-            .session_probe_cache
-            .get(&(ag_kind.to_string(), tab_cwd.clone()))
-            .map(|(ts, _)| *ts)
-            .unwrap_or(session_discovery_checked_at);
-        if now - disc_at >= 30_000 {
-            Some(TitleProbeKey::DiscoverAndJsonl {
-                ag_kind: ag_kind.to_string(),
-                cwd: tab_cwd,
-                space_folder: sp_folder.to_string(),
-            })
-        } else if let Some((_, cached_file)) = state
-            .session_probe_cache
-            .get(&(ag_kind.to_string(), tab_cwd.clone()))
-        {
+        let filter = discovery_filter.unwrap_or_else(|| {
+            let min_modified_ms = lead_term
+                .and_then(|t| t.created_ms)
+                .unwrap_or(rec_created_at);
+            build_discovery_filter_for_tab(tab_id, Some(min_modified_ms), claimed_by_tab)
+        });
+        let cache_key = (tab_id.to_string(), ag_kind.to_string(), tab_cwd.clone());
+        let cached = state.session_probe_cache.get(&cache_key);
+        let cache_fresh = cached.is_some_and(|(ts, _)| *ts > 0 && now - *ts < 30_000);
+        let db_fresh =
+            session_discovery_checked_at > 0 && now - session_discovery_checked_at < 30_000;
+        if let Some((_, cached_file)) = cached.filter(|_| cache_fresh) {
             if !cached_file.is_empty() {
-                Some(TitleProbeKey::JsonlFile {
-                    ag_kind: ag_kind.to_string(),
-                    file: cached_file.clone(),
-                    cwd: tab_cwd,
-                    space_folder: sp_folder.to_string(),
-                })
+                if file_is_excluded(cached_file, &filter) {
+                    Some(TitleProbeKey::DiscoverAndJsonl {
+                        tab_id: tab_id.to_string(),
+                        ag_kind: ag_kind.to_string(),
+                        cwd: tab_cwd,
+                        space_folder: sp_folder.to_string(),
+                        filter,
+                    })
+                } else {
+                    Some(TitleProbeKey::JsonlFile {
+                        ag_kind: ag_kind.to_string(),
+                        file: cached_file.clone(),
+                        cwd: tab_cwd,
+                        space_folder: sp_folder.to_string(),
+                    })
+                }
             } else {
                 None
             }
-        } else {
+        } else if cached.is_none() && db_fresh {
             None
+        } else {
+            Some(TitleProbeKey::DiscoverAndJsonl {
+                tab_id: tab_id.to_string(),
+                ag_kind: ag_kind.to_string(),
+                cwd: tab_cwd,
+                space_folder: sp_folder.to_string(),
+                filter,
+            })
         }
     } else {
         None
@@ -527,6 +706,7 @@ fn maybe_enqueue_title_probe(
             tab_id: tab_id.to_string(),
             key: k,
             ag_kind: ag_kind.to_string(),
+            clear_stale_on_empty: sid_changed,
         });
     }
 }
@@ -653,6 +833,7 @@ pub async fn reconcile_local_once(
         for p in &snap.panes {
             panes_by_tab.entry(p.tab.clone()).or_default().push(p);
         }
+        let claimed_by_tab = collect_claimed_sessions(&snap, &cur_threads);
 
         let mut folders_to_refresh = Vec::new();
         let mut finished_tabs = Vec::new();
@@ -776,7 +957,57 @@ pub async fn reconcile_local_once(
                         dirty = true;
                     }
 
+                    let pending_term_ids: HashSet<&str> = next
+                        .pending_close_panes
+                        .iter()
+                        .filter_map(|p| p.terminal.as_deref())
+                        .collect();
+                    // Clear dormant flag only when an actual live terminal in snap.terminals re-attaches
+                    let has_live_term = tab_panes.iter().any(|p| {
+                        p.terminal
+                            .as_deref()
+                            .filter(|addr| !pending_term_ids.contains(*addr))
+                            .and_then(|addr| snap.terminals.get(addr))
+                            .is_some_and(|t| t.term_state != "finished")
+                    });
+                    let dormant_pane = tab_panes.iter().find(|p| {
+                        matches!(
+                            p.mod_name.as_deref(),
+                            Some("keep-dormant") | Some("t3-dormant")
+                        )
+                    });
+                    let has_keep_dormant = tab_panes
+                        .iter()
+                        .any(|p| p.mod_name.as_deref() == Some("keep-dormant"));
+                    let has_legacy_dormant = tab_panes
+                        .iter()
+                        .any(|p| p.mod_name.as_deref() == Some("t3-dormant"));
+
                     if next.title_source != "manual" {
+                        // Self-heal polluted auto rows on brand-new untouched live agent tabs.
+                        if !next.unloaded
+                            && dormant_pane.is_none()
+                            && has_live_term
+                            && !next.jsonl_title.is_empty()
+                            && max_turn == 0
+                            && status == "idle"
+                        {
+                            if let Some((_, lead_term, sid, sfile)) = resolve_lead_agent_info(
+                                tab_panes,
+                                &snap.terminals,
+                                best_agent.as_deref(),
+                                next.snapshot.as_ref(),
+                            ) {
+                                if lead_term.is_some_and(|t| t.term_state != "finished")
+                                    && sid.is_empty()
+                                    && sfile.is_empty()
+                                {
+                                    next.jsonl_title.clear();
+                                    dirty = true;
+                                }
+                            }
+                        }
+
                         let is_agy = best_agent.as_deref() == Some("agy")
                             || next.snapshot.as_ref().is_some_and(|s| s.agent == "agy");
                         let fallback = if !cur_tab_name.is_empty() {
@@ -900,31 +1131,6 @@ pub async fn reconcile_local_once(
                         dirty = true;
                     }
 
-                    let pending_term_ids: HashSet<&str> = next
-                        .pending_close_panes
-                        .iter()
-                        .filter_map(|p| p.terminal.as_deref())
-                        .collect();
-                    // Clear dormant flag only when an actual live terminal in snap.terminals re-attaches
-                    let has_live_term = tab_panes.iter().any(|p| {
-                        p.terminal
-                            .as_deref()
-                            .filter(|addr| !pending_term_ids.contains(*addr))
-                            .and_then(|addr| snap.terminals.get(addr))
-                            .is_some_and(|t| t.term_state != "finished")
-                    });
-                    let dormant_pane = tab_panes.iter().find(|p| {
-                        matches!(
-                            p.mod_name.as_deref(),
-                            Some("keep-dormant") | Some("t3-dormant")
-                        )
-                    });
-                    let has_keep_dormant = tab_panes
-                        .iter()
-                        .any(|p| p.mod_name.as_deref() == Some("keep-dormant"));
-                    let has_legacy_dormant = tab_panes
-                        .iter()
-                        .any(|p| p.mod_name.as_deref() == Some("t3-dormant"));
                     if has_live_term && next.unloaded {
                         next.unloaded = false;
                         next.dormant_pane_synced = true;
@@ -976,6 +1182,10 @@ pub async fn reconcile_local_once(
                         &next.title_source,
                         &live_pane_title,
                         best_agent.as_deref(),
+                        &status,
+                        max_turn,
+                        next.created_at,
+                        &claimed_by_tab,
                         next.jsonl_title_checked_at,
                         next.session_discovery_checked_at,
                         now,
@@ -1094,6 +1304,7 @@ pub async fn reconcile_local_once(
                     if let Ok(ev) = store.upsert_thread(&rec) {
                         threads_written += 1;
                         let title_source = rec.title_source.clone();
+                        let rec_created_at = rec.created_at;
                         cur_threads.insert(rec.id.clone(), rec);
                         let _ = events.send(DomainEvent::StatePatch {
                             core_id: core_id.to_string(),
@@ -1112,6 +1323,10 @@ pub async fn reconcile_local_once(
                             &title_source,
                             &live_pane_title,
                             best_agent.as_deref(),
+                            &status,
+                            max_turn,
+                            rec_created_at,
+                            &claimed_by_tab,
                             0,
                             0,
                             now,
@@ -1132,30 +1347,32 @@ pub async fn reconcile_local_once(
             .retain(|_, (ts, _)| now - *ts < 300_000);
         state
             .session_probe_cache
-            .retain(|_, (ts, _)| now - *ts < 300_000);
+            .retain(|(tid, _, _), (ts, _)| active_tab_ids.contains(tid) && now - *ts < 300_000);
 
         // Execute deduplicated blocking title probes off Tokio worker threads
         let mut did_enrich_io = false;
         if !pending_enrich.is_empty() {
-            type ProbeResultEntry = (String, Option<(String, String, String)>);
             let mut uniq_probes: BTreeSet<TitleProbeKey> = BTreeSet::new();
-            let mut probe_results: HashMap<TitleProbeKey, ProbeResultEntry> = HashMap::new();
+            let mut probe_results: HashMap<TitleProbeKey, String> = HashMap::new();
             for task in &pending_enrich {
                 if let TitleProbeKey::Agy {
                     cwd,
                     sid,
                     space_folder,
+                    filter: None,
                 } = &task.key
                 {
-                    if let Some((ts, title)) =
-                        state
-                            .agy_meta_cache
-                            .get(&(cwd.clone(), sid.clone(), space_folder.clone()))
-                    {
-                        let ttl = if title.is_empty() { 1_500 } else { 15_000 };
-                        if now - *ts < ttl {
-                            probe_results.insert(task.key.clone(), (title.clone(), None));
-                            continue;
+                    if !sid.is_empty() {
+                        if let Some((ts, title)) = state.agy_meta_cache.get(&(
+                            cwd.clone(),
+                            sid.clone(),
+                            space_folder.clone(),
+                        )) {
+                            let ttl = if title.is_empty() { 1_500 } else { 15_000 };
+                            if now - *ts < ttl {
+                                probe_results.insert(task.key.clone(), title.clone());
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1171,6 +1388,7 @@ pub async fn reconcile_local_once(
                             cwd,
                             sid,
                             space_folder,
+                            filter,
                         } => {
                             let enrich_span = tracing::info_span!(
                                 "worker.reconciler.title_enrich",
@@ -1178,9 +1396,12 @@ pub async fn reconcile_local_once(
                                 found_title = tracing::field::Empty
                             );
                             let _g = enrich_span.enter();
-                            let clean = read_agy_conversation_meta(&cwd, &sid)
-                                .map(|meta| clean_harness_title(&meta.title, &cwd, &space_folder))
-                                .unwrap_or_default();
+                            let clean =
+                                read_agy_conversation_meta_filtered(&cwd, &sid, filter.as_ref())
+                                    .map(|meta| {
+                                        clean_harness_title(&meta.title, &cwd, &space_folder)
+                                    })
+                                    .unwrap_or_default();
                             enrich_span.record("found_title", !clean.is_empty());
                             (k_out, clean, None)
                         }
@@ -1202,9 +1423,11 @@ pub async fn reconcile_local_once(
                             (k_out, clean, None)
                         }
                         TitleProbeKey::DiscoverAndJsonl {
+                            tab_id,
                             ag_kind,
                             cwd,
                             space_folder,
+                            filter,
                         } => {
                             let enrich_span = tracing::info_span!(
                                 "worker.reconciler.title_enrich",
@@ -1212,7 +1435,8 @@ pub async fn reconcile_local_once(
                                 found_title = tracing::field::Empty
                             );
                             let _g = enrich_span.enter();
-                            let eff_file = discover_session(&ag_kind, &cwd).session_file;
+                            let eff_file = discover_session_filtered(&ag_kind, &cwd, Some(&filter))
+                                .session_file;
                             let clean = if !eff_file.is_empty() {
                                 let raw_title = read_session_jsonl_title(&ag_kind, &eff_file);
                                 clean_harness_title(&raw_title, &cwd, &space_folder)
@@ -1220,7 +1444,7 @@ pub async fn reconcile_local_once(
                                 String::new()
                             };
                             enrich_span.record("found_title", !clean.is_empty());
-                            (k_out, clean, Some((ag_kind, cwd, eff_file)))
+                            (k_out, clean, Some((tab_id, ag_kind, cwd, eff_file)))
                         }
                     })
                 });
@@ -1230,26 +1454,31 @@ pub async fn reconcile_local_once(
                         ref cwd,
                         ref sid,
                         ref space_folder,
+                        filter: None,
                     } = key
                     {
-                        state.agy_meta_cache.insert(
-                            (cwd.clone(), sid.clone(), space_folder.clone()),
-                            (now, clean.clone()),
-                        );
+                        if !sid.is_empty() {
+                            state.agy_meta_cache.insert(
+                                (cwd.clone(), sid.clone(), space_folder.clone()),
+                                (now, clean.clone()),
+                            );
+                        }
                     }
-                    if let Some((ag, dcwd, sfile)) = disc_opt {
-                        state.session_probe_cache.insert((ag, dcwd), (now, sfile));
+                    if let Some((tid, ag, dcwd, sfile)) = disc_opt {
+                        state
+                            .session_probe_cache
+                            .insert((tid, ag, dcwd), (now, sfile));
                     }
-                    probe_results.insert(key, (clean, None));
+                    probe_results.insert(key, clean);
                 }
             }
 
-            let has_hits = pending_enrich.iter().any(|t| {
+            let has_updates = pending_enrich.iter().any(|t| {
                 probe_results
                     .get(&t.key)
-                    .is_some_and(|(s, _)| !s.is_empty())
+                    .is_some_and(|s| !s.is_empty() || t.clear_stale_on_empty)
             });
-            if has_hits {
+            if has_updates {
                 let fresh_snap = core_client.snapshot().await;
                 let mut fresh_panes_by_tab: HashMap<&str, Vec<&CorePane>> = HashMap::new();
                 for p in &fresh_snap.panes {
@@ -1258,29 +1487,28 @@ pub async fn reconcile_local_once(
                         .or_default()
                         .push(p);
                 }
-                let space_folder_by_id: HashMap<&str, &str> = fresh_snap
-                    .spaces
-                    .iter()
-                    .map(|s| (s.id.as_str(), s.folder.as_str()))
-                    .collect();
 
                 for task in pending_enrich {
-                    let Some((clean, _)) = probe_results.get(&task.key) else {
+                    let Some(clean) = probe_results.get(&task.key) else {
                         continue;
                     };
-                    if clean.is_empty() {
-                        continue;
-                    }
-                    let _ = &task.ag_kind;
                     let Ok(Some(mut fresh_rec)) = store.get_thread(&task.tab_id) else {
                         continue;
                     };
                     if fresh_rec.title_source == "manual" {
                         continue;
                     }
-                    let sp_folder = space_folder_by_id
-                        .get(fresh_rec.space_id.as_str())
-                        .copied()
+                    let sp_info = fresh_snap
+                        .spaces
+                        .iter()
+                        .find(|s| s.id == fresh_rec.space_id);
+                    let sp_folder = sp_info.map(|s| s.folder.as_str()).unwrap_or("");
+                    let sp_name = sp_info.map(|s| s.name.as_str()).unwrap_or("");
+                    let fresh_tab =
+                        sp_info.and_then(|s| s.tabs.iter().find(|t| t.id == fresh_rec.id));
+                    let cur_tab_name = fresh_tab
+                        .filter(|t| t.named)
+                        .map(|t| t.name.trim())
                         .unwrap_or("");
                     let live_now = fresh_panes_by_tab
                         .get(task.tab_id.as_str())
@@ -1288,6 +1516,39 @@ pub async fn reconcile_local_once(
                             extract_live_pane_title(tpanes, &fresh_snap.terminals, sp_folder)
                         })
                         .unwrap_or_default();
+
+                    if clean.is_empty() {
+                        if task.clear_stale_on_empty && !fresh_rec.jsonl_title.is_empty() {
+                            fresh_rec.jsonl_title.clear();
+                            fresh_rec.title = if !live_now.is_empty() {
+                                live_now
+                            } else if !cur_tab_name.is_empty() {
+                                cur_tab_name.to_string()
+                            } else if !sp_name.is_empty() && sp_name != "No project" {
+                                sp_name.to_string()
+                            } else if let Some(t) = fresh_tab {
+                                format!("Thread {}", t.index)
+                            } else {
+                                "Thread".to_string()
+                            };
+                            fresh_rec.jsonl_title_checked_at = now;
+                            fresh_rec.updated_at = now;
+                            if let Ok(ev) = store.upsert_thread(&fresh_rec) {
+                                threads_written += 1;
+                                cur_threads.insert(fresh_rec.id.clone(), fresh_rec);
+                                let _ = events.send(DomainEvent::StatePatch {
+                                    core_id: core_id.to_string(),
+                                    machine: None,
+                                    seq: ev.seq,
+                                    kind: ev.kind,
+                                    entity_id: ev.entity_id,
+                                    payload: ev.payload,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+
                     if !live_now.is_empty() && task.ag_kind != "agy" {
                         continue;
                     }
@@ -1295,6 +1556,9 @@ pub async fn reconcile_local_once(
                         fresh_rec.jsonl_title = clean.clone();
                         fresh_rec.title = clean.clone();
                         fresh_rec.jsonl_title_checked_at = now;
+                        if matches!(task.key, TitleProbeKey::DiscoverAndJsonl { .. }) {
+                            fresh_rec.session_discovery_checked_at = now;
+                        }
                         fresh_rec.updated_at = now;
                         if let Ok(ev) = store.upsert_thread(&fresh_rec) {
                             threads_written += 1;
@@ -1755,17 +2019,41 @@ pub async fn unload_local_thread(
 
         let existing = store.get_thread(tab_id).ok().flatten();
         let mut discovered_title = String::new();
-        if (session_id.is_empty() || (!session_file_exists && agent_kind != "agy"))
+        let term_turn = lead_term.map(|t| t.turn).or_else(|| {
+            hc_detail
+                .as_ref()
+                .and_then(|d| d.get("turn"))
+                .and_then(|v| v.as_i64())
+        });
+        let skip_untouched_fallback = session_id.is_empty()
+            && session_file.is_empty()
+            && term_turn == Some(0)
+            && normalize_pane_status(Some(lead_pane), lead_term) == "idle";
+        if !skip_untouched_fallback
+            && (session_id.is_empty() || (!session_file_exists && agent_kind != "agy"))
             && agent_kind != "shell"
         {
+            let all_threads = store.list_threads().unwrap_or_default();
+            let claimed_by_tab = collect_claimed_sessions(&snap, &all_threads);
+            let min_modified_ms = lead_term
+                .and_then(|t| t.created_ms)
+                .or_else(|| {
+                    hc_detail
+                        .as_ref()
+                        .and_then(|d| d.get("created_ms"))
+                        .and_then(|v| v.as_i64())
+                })
+                .or_else(|| existing.as_ref().map(|m| m.created_at));
+            let filter = build_discovery_filter_for_tab(tab_id, min_modified_ms, &claimed_by_tab);
             let ag_c = agent_kind.clone();
             let cwd_c = cwd.clone();
             let sid_c = session_id.clone();
             let (disc, exists) = tokio::task::spawn_blocking(move || {
                 let disc = if ag_c == "agy" {
-                    read_agy_conversation_meta(&cwd_c, &sid_c).unwrap_or_default()
+                    read_agy_conversation_meta_filtered(&cwd_c, &sid_c, Some(&filter))
+                        .unwrap_or_default()
                 } else {
-                    discover_session(&ag_c, &cwd_c)
+                    discover_session_filtered(&ag_c, &cwd_c, Some(&filter))
                 };
                 let exists =
                     !disc.session_file.is_empty() && expand_tilde(&disc.session_file).is_file();
@@ -2020,6 +2308,7 @@ mod tests {
         // sid change resets 15s throttle immediately
         let mut state = ReconcileState::default();
         let mut pending = Vec::new();
+        let empty_claims = HashMap::new();
         maybe_enqueue_title_probe(
             "tb1",
             &[&p3],
@@ -2029,6 +2318,10 @@ mod tests {
             "auto",
             "ignored for agy",
             Some("agy"),
+            "idle",
+            0,
+            100_000,
+            &empty_claims,
             0,
             0,
             100_000,
@@ -2047,6 +2340,10 @@ mod tests {
             "auto",
             "ignored for agy",
             Some("agy"),
+            "idle",
+            0,
+            100_000,
+            &empty_claims,
             0,
             0,
             101_000,
@@ -2069,6 +2366,10 @@ mod tests {
             "auto",
             "ignored for agy",
             Some("agy"),
+            "idle",
+            0,
+            100_000,
+            &empty_claims,
             0,
             0,
             101_500,
@@ -2076,6 +2377,7 @@ mod tests {
             &mut pending,
         );
         assert_eq!(pending.len(), 1);
+        assert!(pending[0].clear_stale_on_empty);
     }
 
     #[tokio::test]
@@ -2533,5 +2835,274 @@ mod tests {
             healed.dormant_pane_synced,
             "keep-dormant pane without pending closes self-heals dormant_pane_synced"
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_agy_tab_skips_old_cwd_titles_and_clears_stale_on_sid_attach() {
+        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
+        use rusqlite::Connection;
+
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_tmp = tmp.path().join("home");
+        let repo_dir = tmp.path().join("repo");
+        let db_dir = home_tmp.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let _home_guard = crate::workers::sessions::TestHomeGuard::set(&home_tmp);
+
+        let db_path = db_dir.join("conversation_summaries.db");
+        let uri_json =
+            serde_json::to_string(&vec![format!("file://{}", repo_dir.display())]).unwrap();
+        {
+            let conn = Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    parent_conversation_id TEXT,
+                    workspace_uris TEXT,
+                    last_modified_time TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    "cid-old",
+                    "Old Unclaimed Session",
+                    "",
+                    uri_json,
+                    "2026-11-29 10:00:00+00:00"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    "cid-tab1",
+                    "Tab 1 Active Session",
+                    "",
+                    uri_json,
+                    "2026-11-30 05:00:00+00:00"
+                ],
+            )
+            .unwrap();
+        }
+
+        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let events = EventBus::new(64);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let git_pr = GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        );
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let mut rstate = ReconcileState::default();
+
+        let make_snap = |fresh_sid: Option<&str>, fresh_turn: i64, fresh_status: &str| {
+            let mut terminals = BTreeMap::new();
+            let mut l1 = BTreeMap::new();
+            l1.insert("keep.agent".into(), "agy".into());
+            l1.insert("keep.session_id".into(), "cid-tab1".into());
+            terminals.insert(
+                "term-1".into(),
+                CoreTerminal {
+                    address: "term-1".into(),
+                    agent: "agy".into(),
+                    status: "idle".into(),
+                    term_state: "live".into(),
+                    turn: 1,
+                    cwd: repo_str.clone(),
+                    labels: l1,
+                    ..Default::default()
+                },
+            );
+            let mut l2 = BTreeMap::new();
+            l2.insert("keep.agent".into(), "agy".into());
+            if let Some(s) = fresh_sid {
+                l2.insert("keep.session_id".into(), s.to_string());
+            }
+            terminals.insert(
+                "term-2".into(),
+                CoreTerminal {
+                    address: "term-2".into(),
+                    agent: "agy".into(),
+                    status: fresh_status.into(),
+                    term_state: "live".into(),
+                    turn: fresh_turn,
+                    cwd: repo_str.clone(),
+                    labels: l2,
+                    created_ms: Some(1_796_015_000_000),
+                    ..Default::default()
+                },
+            );
+            CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                terminals,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "demo".into(),
+                    folder: repo_str.clone(),
+                    tabs: vec![
+                        CoreTab {
+                            id: "tb-claimed".into(),
+                            space_id: "sp1".into(),
+                            index: 1,
+                            ..Default::default()
+                        },
+                        CoreTab {
+                            id: "tb-fresh".into(),
+                            space_id: "sp1".into(),
+                            index: 2,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                panes: vec![
+                    CorePane {
+                        pane: "p1".into(),
+                        tab: "tb-claimed".into(),
+                        space: "sp1".into(),
+                        terminal: Some("term-1".into()),
+                        cwd: repo_str.clone(),
+                        ..Default::default()
+                    },
+                    CorePane {
+                        pane: "p2".into(),
+                        tab: "tb-fresh".into(),
+                        space: "sp1".into(),
+                        terminal: Some("term-2".into()),
+                        cwd: repo_str.clone(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }
+        };
+
+        // 1. Brand-new untouched agy tab (turn: 0, status: idle, no sid) does not steal old/claimed title.
+        core_client
+            .set_snapshot_for_test(make_snap(None, 0, "idle"))
+            .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let claimed = store.get_thread("tb-claimed").unwrap().unwrap();
+        assert_eq!(claimed.title, "Tab 1 Active Session");
+        let fresh = store.get_thread("tb-fresh").unwrap().unwrap();
+        assert_eq!(fresh.jsonl_title, "");
+        assert_eq!(fresh.title, "demo");
+
+        // 2. Self-heals an existing polluted jsonl_title when untouched (turn: 0, idle, no sid).
+        let mut polluted = fresh.clone();
+        polluted.jsonl_title = "Old Unclaimed Session".into();
+        polluted.title = "Old Unclaimed Session".into();
+        store.upsert_thread(&polluted).unwrap();
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let self_healed = store.get_thread("tb-fresh").unwrap().unwrap();
+        assert_eq!(self_healed.jsonl_title, "");
+        assert_eq!(self_healed.title, "demo");
+
+        // 3. Once keep.session_id attaches to a brand-new conversation with no summary yet,
+        //    any stale jsonl_title is cleared.
+        let mut stale_active = self_healed.clone();
+        stale_active.jsonl_title = "Stale Before Sid".into();
+        stale_active.title = "Stale Before Sid".into();
+        store.upsert_thread(&stale_active).unwrap();
+        core_client
+            .set_snapshot_for_test(make_snap(Some("cid-new"), 1, "working"))
+            .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let cleared_on_sid = store.get_thread("tb-fresh").unwrap().unwrap();
+        assert_eq!(cleared_on_sid.jsonl_title, "");
+        assert_eq!(cleared_on_sid.title, "demo");
+
+        // 4. Once summary appears for cid-new (after probe throttle), the new title applies.
+        {
+            let conn = Connection::open(&db_path).expect("open sqlite");
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    "cid-new",
+                    "Brand New Agy Task",
+                    "",
+                    uri_json,
+                    "2026-11-30 05:05:00+00:00"
+                ],
+            )
+            .unwrap();
+        }
+        for (ts, _) in rstate.tab_enrich_checked_at.values_mut() {
+            *ts -= 20_000;
+        }
+        for (ts, _) in rstate.agy_meta_cache.values_mut() {
+            *ts -= 20_000;
+        }
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let updated = store.get_thread("tb-fresh").unwrap().unwrap();
+        assert_eq!(updated.jsonl_title, "Brand New Agy Task");
+        assert_eq!(updated.title, "Brand New Agy Task");
+
+        // 5. Unloading an untouched agy tab (turn: 0, idle, no sid) does not stamp old session_id.
+        core_client
+            .set_snapshot_for_test(make_snap(None, 0, "idle"))
+            .await;
+        assert!(
+            unload_local_thread(
+                &store,
+                &core_client,
+                &events,
+                "core-test",
+                "tb-fresh",
+                false
+            )
+            .await
+        );
+        let unloaded = store.get_thread("tb-fresh").unwrap().unwrap();
+        let snap = unloaded.snapshot.expect("dormant snapshot");
+        assert_eq!(snap.agent, "agy");
+        assert_eq!(snap.session_id, "");
     }
 }

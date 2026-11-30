@@ -194,7 +194,7 @@ export class FolderBrowserController {
       .child(
         h_flex()
           .flex_none()
-          .h(46)
+          .h(36)
           .p(0)
           .gap(0)
           .bg(c.chrome)
@@ -205,8 +205,8 @@ export class FolderBrowserController {
               icon: "home",
               tip: t("browser.homeTip"),
               flush: true,
-              size: 40,
-              iconSize: 15,
+              size: 32,
+              iconSize: 14,
               onClick: (_e, c2) => c2.spawn(async (c3) => this.navigate("~", c3)),
             })
           )
@@ -216,22 +216,22 @@ export class FolderBrowserController {
               icon: "arrow-up",
               tip: t("browser.upTip"),
               flush: true,
-              size: 40,
-              iconSize: 15,
+              size: 32,
+              iconSize: 14,
               onClick: (_e, c2) => {
                 const up = parentDir(this.cwd);
                 c2.spawn(async (c3) => this.navigate(up, c3));
               },
             })
           )
-          .child(Input.new(this.pathInput).flex_1().min_w(0).px(10).text_size(UI.fsControl).text_color(c.fg))
+          .child(Input.new(this.pathInput).flex_1().min_w(0).px(8).text_size(UI.fsControl).text_color(c.fg))
           .child(
             zedBtn(c, {
               id: "fb-go",
               label: t("browser.go"),
               size: "sm",
               flush: true,
-              minW: 54,
+              minW: 44,
               onClick: (_e, c2) => {
                 const target = this.pathInput.value().trim() || "~";
                 c2.spawn(async (c3) => this.navigate(target, c3));
@@ -245,8 +245,8 @@ export class FolderBrowserController {
               tip: this.showHidden ? t("browser.hideHiddenTip") : t("browser.showHiddenTip"),
               active: this.showHidden,
               flush: true,
-              size: 40,
-              iconSize: 15,
+              size: 32,
+              iconSize: 14,
               onClick: (_e, c2) => {
                 this.showHidden = !this.showHidden;
                 c2.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
@@ -259,8 +259,8 @@ export class FolderBrowserController {
               icon: "refresh-cw",
               tip: t("common.refresh"),
               flush: true,
-              size: 40,
-              iconSize: 15,
+              size: 32,
+              iconSize: 14,
               onClick: (_e, c2) => c2.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false })),
             })
           )
@@ -271,8 +271,8 @@ export class FolderBrowserController {
               tip: t("browser.closeTip"),
               flush: true,
               bg: c.raised,
-              size: 46,
-              iconSize: 15,
+              size: 36,
+              iconSize: 14,
               onClick: (_e, c2) => onCancel?.(c2),
             })
           )
@@ -282,9 +282,9 @@ export class FolderBrowserController {
         h_flex()
           .id("fb-filter-wrap")
           .flex_none()
-          .h(38)
-          .px(12)
-          .gap(8)
+          .h(32)
+          .px(10)
+          .gap(6)
           .bg(c.raised)
           .items_center()
           .on_key_down((ev, c2) => {
@@ -293,7 +293,7 @@ export class FolderBrowserController {
               this.clearFilter(c2);
             }
           })
-          .child(svg(I("search")).w(14).h(14).flex_none().text_color(c.dim))
+          .child(svg(I("search")).w(13).h(13).flex_none().text_color(c.dim))
           .child(Input.new(this.filterInput).flex_1().min_w(0).text_size(UI.fsControl).text_color(c.fg))
           .when(Boolean(this.filterQuery), (el) =>
             el.child(
@@ -302,8 +302,8 @@ export class FolderBrowserController {
                 icon: "x",
                 tip: t("browser.clearFilterTip"),
                 flush: true,
-                size: 36,
-                iconSize: 13,
+                size: 30,
+                iconSize: 12,
                 onClick: (_e, c2) => this.clearFilter(c2),
               })
             )
@@ -319,14 +319,14 @@ export class FolderBrowserController {
           .w_full()
           .bg(c.popover)
           .when(this.showLoading && this.dirs.length === 0, (el) =>
-            el.child(div().px(14).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("browser.loadingOn", { host: machineLabel })))
+            el.child(div().px(12).py(10).text_size(UI.fsControl).text_color(c.dim).child(t("browser.loadingOn", { host: machineLabel })))
           )
           .when(!this.loading && Boolean(this.error), (el) =>
             el.child(
               h_flex()
                 .w_full()
-                .px(14)
-                .py(12)
+                .px(12)
+                .py(10)
                 .gap(8)
                 .bg(c.errorSurface)
                 .items_center()
@@ -348,8 +348,8 @@ export class FolderBrowserController {
           .when(!this.loading && !this.error && this.dirs.length === 0, (el) =>
             el.child(
               div()
-                .px(14)
-                .py(14)
+                .px(12)
+                .py(10)
                 .text_size(UI.fsControl)
                 .text_color(c.dim)
                 .child(this.filterQuery ? t("browser.emptyFilter", { q: this.filterQuery }) : t("browser.emptyDir"))
@@ -370,7 +370,7 @@ export class FolderBrowserController {
                         return h_flex()
                           .w_full()
                           .h(UI.rowH)
-                          .px(14)
+                          .px(11)
                           .bg(c.chrome)
                           .items_center()
                           .justify_center()
@@ -381,32 +381,32 @@ export class FolderBrowserController {
                       return h_flex()
                         .w_full()
                         .h(UI.rowH)
-                        .px(14)
+                        .px(11)
                         .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
                         .items_center()
                         .justify_between()
-                        .gap(10)
+                        .gap(8)
                         .cursor_pointer()
                         .hover((sh) => sh.bg(c.hover))
                         .child(
                           h_flex()
                             .flex_1()
                             .min_w(0)
-                            .gap(10)
+                            .gap(8)
                             .items_center()
-                            .child(svg(I("folder")).w(16).h(16).text_color(d.isGit ? c.accent : c.muted))
+                            .child(svg(I("folder")).w(14).h(14).text_color(d.isGit ? c.accent : c.muted))
                             .child(div().text_size(UI.fsBody).text_color(c.fg).truncate().child(d.name))
                         )
                         .child(
                           h_flex()
                             .flex_none()
-                            .gap(8)
+                            .gap(6)
                             .items_center()
                             .when(d.isGit, (e2) =>
                               e2.child(
                                 div()
-                                  .px(8)
-                                  .h(22)
+                                  .px(6)
+                                  .h(18)
                                   .bg(c.raised)
                                   .flex()
                                   .items_center()
@@ -415,7 +415,7 @@ export class FolderBrowserController {
                                   .child(t("browser.gitPill"))
                               )
                             )
-                            .child(svg(I("chevron-right")).w(14).h(14).text_color(c.dim))
+                            .child(svg(I("chevron-right")).w(13).h(13).text_color(c.dim))
                         );
                     })
                 )
@@ -436,14 +436,14 @@ export class FolderBrowserController {
       .child(
         zedDlgFoot(c, {
           leftEl: h_flex()
-            .gap(8)
+            .gap(6)
             .items_center()
             .min_w(0)
             .when(this.isGit, (el) =>
               el.child(
                 div()
-                  .px(8)
-                  .h(22)
+                  .px(6)
+                  .h(19)
                   .bg(c.raised)
                   .flex()
                   .items_center()
@@ -471,8 +471,8 @@ export class FolderBrowserController {
             .p(0)
             .gap(0)
             .items_center()
-            .child(zedBtn(c, { id: "fb-cancel", label: t("common.cancel"), flush: true, minW: 88, onClick: (_e, c2) => onCancel?.(c2) }))
-            .child(zedBtn(c, { id: "fb-select", label: t("browser.selectFolder"), variant: "primary", flush: true, minW: 120, onClick: (_e, c2) => onSelect?.(this.cwd, c2) })),
+            .child(zedBtn(c, { id: "fb-cancel", label: t("common.cancel"), flush: true, minW: 72, onClick: (_e, c2) => onCancel?.(c2) }))
+            .child(zedBtn(c, { id: "fb-select", label: t("browser.selectFolder"), variant: "primary", flush: true, minW: 96, onClick: (_e, c2) => onSelect?.(this.cwd, c2) })),
         })
       );
   }

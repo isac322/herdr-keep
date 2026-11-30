@@ -39,12 +39,14 @@ import {
   zedKbd,
   zedPopupFrame,
   t,
+  bindModTimerContext,
 } from "./keep_core.js";
 
 const TRIAGE_IDS = new Set(["pin", "snooze", "settle", "mem"]);
 
 export default class KeepContextMenu extends View {
   init(_props, cx) {
+    this._unbindTimer = bindModTimerContext(cx);
     this.at = 0;
     this._busy = false;
     this._settingRename = false;
@@ -106,6 +108,8 @@ export default class KeepContextMenu extends View {
   }
 
   close() {
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     const p = props();
     if (p?.mode === "project" && !this._renameCancelled) {
       this.commitProjectRename(null, false);

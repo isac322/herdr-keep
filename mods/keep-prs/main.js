@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, spaces } from "herdr";
-import { C, UI, getState, getAllProjects, resolveEffectiveProject, settleThread, formatRelativeAge, openExternalUrl, isScratchFolder, isHomeFolder, locKey, listMachinePrs, zedBtn, zedIconBtn, zedDlgHead, zedDlgFoot, zedDialogFrame, getSettings, t } from "./keep_core.js";
+import { C, UI, bindModTimerContext, getState, getAllProjects, resolveEffectiveProject, settleThread, formatRelativeAge, openExternalUrl, isScratchFolder, isHomeFolder, locKey, listMachinePrs, zedBtn, zedIconBtn, zedDlgHead, zedDlgFoot, zedDialogFrame, getSettings, t } from "./keep_core.js";
 
 const FILTERS = ["OPEN", "MERGED", "CLOSED", "ALL"];
 const FILTER_LABEL_KEYS = {
@@ -13,6 +13,7 @@ const FILTER_LABEL_KEYS = {
 
 export default class KeepPullRequests extends View {
   init(_props, cx) {
+    this._unbindTimer = bindModTimerContext(cx);
     this._closed = false;
     this.filter = "OPEN";
     this.loading = true;
@@ -27,6 +28,8 @@ export default class KeepPullRequests extends View {
 
   close() {
     this._closed = true;
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     this.handle?.release();
   }
 
@@ -54,8 +57,8 @@ export default class KeepPullRequests extends View {
 
     return zedDialogFrame(c, {
       id: "keep-prs-card",
-      width: 740,
-      height: 540,
+      width: 660,
+      height: 470,
       onClose: () => closeOverlay(props()?.overlay),
       focusHandle: this.handle,
       onKeyDown: (ev) => {
@@ -76,7 +79,7 @@ export default class KeepPullRequests extends View {
               .items_center()
               .child(
                 div()
-                  .px(12)
+                  .px(10)
                   .text_size(UI.fsMeta)
                   .text_color(c.dim)
                   .child(t("prs.shownCount", { n: shown.length }))
@@ -106,7 +109,7 @@ export default class KeepPullRequests extends View {
         h_flex()
           .flex_none()
           .w_full()
-          .h(38)
+          .h(32)
           .p(0)
           .gap(0)
           .bg(c.chrome)
@@ -147,9 +150,9 @@ export default class KeepPullRequests extends View {
           .bg(c.popover)
           .overflow_y_scrollbar()
           .gap(0)
-          .when(this.loading, (el) => el.child(div().px(16).py(18).text_size(UI.fsBody).text_color(c.dim).child(t("prs.loading"))))
+          .when(this.loading, (el) => el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.loading"))))
           .when(!this.loading && shown.length === 0, (el) =>
-            el.child(div().px(16).py(18).text_size(UI.fsBody).text_color(c.dim).child(t("prs.empty")))
+            el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.empty")))
           )
           .children(
             shown.map((pr, idx) => {
@@ -180,12 +183,12 @@ export default class KeepPullRequests extends View {
                 .child(
                   h_flex()
                     .w_full()
-                    .px(16)
-                    .py(12)
+                    .px(12)
+                    .py(9)
                     .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
                     .items_center()
                     .justify_between()
-                    .gap(12)
+                    .gap(10)
                     .hover((sh) => sh.bg(c.hover))
                     .child(
                       v_flex()
@@ -213,7 +216,7 @@ export default class KeepPullRequests extends View {
                               label: t("common.settle"),
                               variant: "primary",
                               size: "sm",
-                              minW: 76,
+                              minW: 64,
                               onClick: () => settleThread(matchTabId, "pr_dialog"),
                             })
                           )
@@ -223,7 +226,7 @@ export default class KeepPullRequests extends View {
                             id: `pr-open-${pr.number}`,
                             label: t("common.open"),
                             size: "sm",
-                            minW: 72,
+                            minW: 60,
                             onClick: (_e, c2) => openExternalUrl(pr.url, c2),
                           })
                         )
@@ -235,7 +238,7 @@ export default class KeepPullRequests extends View {
       .child(
         zedDlgFoot(c, {
           leftEl: div().text_size(UI.fsSub).text_color(c.dim).child(t("prs.totalCount", { n: shown.length })),
-          rightEl: zedBtn(c, { id: "prs-done", label: t("common.close"), flush: true, minW: 88, onClick: () => closeOverlay(props()?.overlay) }),
+          rightEl: zedBtn(c, { id: "prs-done", label: t("common.close"), flush: true, minW: 72, onClick: () => closeOverlay(props()?.overlay) }),
         })
       ),
     });

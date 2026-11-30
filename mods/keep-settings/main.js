@@ -49,6 +49,7 @@ import {
   zedSeg,
   zedStepper,
   t,
+  bindModTimerContext,
   getActiveLocale,
   getLanguageSetting,
   detectSystemLocale,
@@ -101,6 +102,7 @@ export default class KeepSettings extends View {
     this.projectsDirInput = mkLocInput("projectsBaseDir", t("settings.locProjectsPlaceholder"));
     this.worktreeDirInput = mkLocInput("worktreeBaseDir", "~/.keep-worktrees");
     this.scratchDirInput = mkLocInput("scratchBaseDir", "~/.herdr/scratch");
+    this._unbindTimer = bindModTimerContext(cx);
     this.browsingLoc = null;
     this.browser = new FolderBrowserController();
     this.handle = cx.focus_handle();
@@ -187,6 +189,8 @@ export default class KeepSettings extends View {
 
   close() {
     this._closed = true;
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     this.projectsDirInput?.release();
     this.worktreeDirInput?.release();
     this.scratchDirInput?.release();
@@ -210,13 +214,13 @@ export default class KeepSettings extends View {
 
     return h_flex()
       .w_full()
-      .h(44)
-      .px(14)
+      .h(36)
+      .px(12)
       .py(0)
       .bg(c.chrome)
       .items_center()
       .justify_between()
-      .gap(12)
+      .gap(10)
       .child(
         h_flex()
           .flex_1()
@@ -237,8 +241,8 @@ export default class KeepSettings extends View {
                   return h_flex()
                     .id(`set-scope-${m.name || "local"}`)
                     .h_full()
-                    .px(12)
-                    .gap(6)
+                    .px(10)
+                    .gap(5)
                     .items_center()
                     .bg(on ? c.selected : c.chrome)
                     .border_b(on ? 2 : 0)
@@ -294,33 +298,33 @@ export default class KeepSettings extends View {
       .opacity(highlightNeeds && dimOff ? 0.68 : 1)
       .child(
         zedRailRow(c, {
-          minH: 54,
-          px: 16,
-          py: 11,
+          minH: 44,
+          px: 12,
+          py: 9,
           railColor,
           bg: bg || c.popover,
           child: h_flex()
             .w_full()
-            .gap(16)
+            .gap(12)
             .items_center()
             .justify_between()
             .child(
               v_flex()
                 .flex_1()
                 .min_w(0)
-                .gap(4)
+                .gap(3)
                 .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).truncate().child(title))
                 .when(Boolean(desc), (el) => el.child(div().text_size(UI.fsSub).text_color(c.dim).child(desc)))
             )
             .child(
               h_flex()
                 .flex_none()
-                .gap(10)
+                .gap(8)
                 .items_center()
                 .child(
                   div()
-                    .w(28)
-                    .h(28)
+                    .w(26)
+                    .h(26)
                     .flex_none()
                     .flex()
                     .items_center()
@@ -331,8 +335,8 @@ export default class KeepSettings extends View {
                           id: `${idPrefix}-reset`,
                           icon: "rotate-ccw",
                           tip: t("common.resetToDefault"),
-                          size: 28,
-                          iconSize: 14,
+                          size: 26,
+                          iconSize: 13,
                           onClick: resetAction,
                         })
                       )
@@ -786,26 +790,26 @@ export default class KeepSettings extends View {
           const desc = p.kind === "after" ? t("snooze.afterMin", { n: p.minutes }) : t("snooze.atDayTime", { day: p.day, time: p.time });
           return h_flex()
             .w_full()
-            .h(42)
-            .px(16)
+            .h(36)
+            .px(12)
             .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
             .items_center()
             .justify_between()
             .child(
               h_flex()
-                .gap(10)
+                .gap(8)
                 .items_center()
-                .child(svg(I("clock")).w(15).h(15).text_color(c.muted))
+                .child(svg(I("clock")).w(14).h(14).text_color(c.muted))
                 .child(div().text_size(UI.fsBody).text_color(c.fg).child(item ? `${item.label} (${item.sub})` : desc))
             )
-            .child(zedIconBtn(c, { id: `snz-del-${idx}`, icon: "x", tip: t("snooze.removePreset"), size: 28, iconSize: 13, onClick: () => removePreset(idx) }));
+            .child(zedIconBtn(c, { id: `snz-del-${idx}`, icon: "x", tip: t("snooze.removePreset"), size: 24, iconSize: 13, onClick: () => removePreset(idx) }));
         })
       )
       .when(presets.length < 8, (el) =>
         el.child(
           h_flex()
-            .px(16)
-            .py(10)
+            .px(12)
+            .py(8)
             .flex_wrap()
             .gap(6)
             .bg(c.chrome)
@@ -850,15 +854,15 @@ export default class KeepSettings extends View {
         title,
         desc,
         h_flex()
-          .h(32)
+          .h(28)
           .p(0)
           .gap(0)
           .items_center()
           .child(
             Input.new(inputRef)
-              .w(224)
+              .w(196)
               .h_full()
-              .px(10)
+              .px(9)
               .bg(c.raised)
               .text_size(UI.fsSub)
               .text_color(c.fg)
@@ -1115,12 +1119,12 @@ export default class KeepSettings extends View {
       .child(
         h_flex()
           .w_full()
-          .px(16)
-          .py(12)
+          .px(12)
+          .py(9)
           .bg(c.chrome)
           .items_center()
           .justify_between()
-          .gap(12)
+          .gap(10)
           .child(
             v_flex()
               .gap(3)
@@ -1292,18 +1296,18 @@ export default class KeepSettings extends View {
       .gap(0)
       .child(zedColHead(c, t("settings.secArchived", { count: list.length })))
       .when(list.length === 0, (el) =>
-        el.child(div().px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("settings.noArchived")))
+        el.child(div().px(12).py(12).text_size(UI.fsControl).text_color(c.dim).child(t("settings.noArchived")))
       )
       .children(
         list.map((m, idx) =>
           h_flex()
             .w_full()
-            .px(16)
-            .py(12)
+            .px(12)
+            .py(9)
             .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
             .items_center()
             .justify_between()
-            .gap(12)
+            .gap(10)
             .child(
               v_flex()
                 .flex_1()
@@ -1412,17 +1416,17 @@ export default class KeepSettings extends View {
       .child(
         h_flex()
           .w_full()
-          .px(16)
-          .py(12)
+          .px(12)
+          .py(9)
           .items_center()
           .justify_between()
           .gap(8)
           .child(
             h_flex()
-              .gap(10)
+              .gap(8)
               .items_center()
               .min_w(0)
-              .child(svg(I("monitor")).w(16).h(16).flex_none().text_color(c.muted))
+              .child(svg(I("monitor")).w(15).h(15).flex_none().text_color(c.muted))
               .child(
                 v_flex()
                   .gap(2)
@@ -1464,8 +1468,8 @@ export default class KeepSettings extends View {
       .when(remotes.length === 0, (el) =>
         el.child(
           div()
-            .px(16)
-            .py(14)
+            .px(12)
+            .py(10)
             .bg(c.rowAlt)
             .text_size(UI.fsControl)
             .text_color(c.dim)
@@ -1523,10 +1527,10 @@ export default class KeepSettings extends View {
 
           return v_flex()
             .w_full()
-            .px(16)
-            .py(12)
+            .px(12)
+            .py(9)
             .bg(idx % 2 === 0 ? c.rowAlt : "#00000000")
-            .gap(8)
+            .gap(6)
             .child(
               h_flex()
                 .items_center()
@@ -1781,29 +1785,29 @@ export default class KeepSettings extends View {
           const statusTone = !this.agentsLoaded ? "neutral" : ok ? "done" : "error";
           return h_flex()
             .w_full()
-            .px(16)
-            .py(12)
+            .px(12)
+            .py(9)
             .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
             .items_center()
             .justify_between()
-            .gap(12)
+            .gap(10)
             .child(
               h_flex()
                 .flex_1()
                 .min_w(0)
-                .gap(12)
+                .gap(10)
                 .items_center()
                 .when(Boolean(def), (el) =>
                   el.child(
                     div()
-                      .w(30)
-                      .h(30)
+                      .w(26)
+                      .h(26)
                       .flex_none()
                       .bg(c.raised)
                       .flex()
                       .items_center()
                       .justify_center()
-                      .child(renderAgentIcon(def, 18, { c }))
+                      .child(renderAgentIcon(def, 16, { c }))
                   )
                 )
                 .child(
@@ -1848,8 +1852,8 @@ export default class KeepSettings extends View {
     const nativeLink = (id, icon, label, section) =>
       zedRailRow(c, {
         id,
-        h: 34,
-        px: 14,
+        h: 28,
+        px: 11,
         hoverBg: c.hover,
         onClick: () => {
           closeOverlay(props()?.overlay);
@@ -1912,8 +1916,8 @@ export default class KeepSettings extends View {
       const locMeta = this.browsingLoc;
       return zedDialogFrame(c, {
         id: "keep-settings-card",
-        width: 880,
-        height: 620,
+        width: 800,
+        height: 560,
         onClose: () => {
           this.browsingLoc = null;
           this.handle.focus();
@@ -1950,8 +1954,8 @@ export default class KeepSettings extends View {
 
     return zedDialogFrame(c, {
       id: "keep-settings-card",
-      width: 880,
-      height: 620,
+      width: 800,
+      height: 560,
       onClose: () => closeOverlay(props()?.overlay),
       focusHandle: this.handle,
       onKeyDown: (ev) => {
@@ -1978,7 +1982,7 @@ export default class KeepSettings extends View {
             // Left Flush Settings Navigation Rail (borderless Monotone Step Bleed)
             .child(
               v_flex()
-                .w(224)
+                .w(196)
                 .flex_none()
                 .h_full()
                 .min_h(0)

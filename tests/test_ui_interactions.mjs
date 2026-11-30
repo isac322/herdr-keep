@@ -318,18 +318,23 @@ const makeCx = () => {
       after(ms, fn) {
         if (ms > 500) return;
         host.asyncTasks.push(
-          new Promise((res) =>
-            setTimeout(() => {
+          new Promise((res) => {
+            const t = setTimeout(() => {
               try {
                 fn(cx);
               } catch {}
               res();
-            }, 0)
-          )
+            }, 0);
+            t.unref?.();
+          })
         );
       },
     },
-    sleep: async () => {},
+    sleep: (ms = 0) =>
+      new Promise((res) => {
+        const t = setTimeout(res, Math.max(0, Number(ms) || 0));
+        t.unref?.();
+      }),
     write_to_clipboard: (v) => host.clipboard.push(v),
     open_url: (u) => host.openedUrls.push(u),
   };
@@ -628,8 +633,6 @@ function loadModuleFile(filePath, extraImports = {}) {
     Uint8Array,
     TextDecoder,
     console,
-    setTimeout,
-    clearTimeout,
     queueMicrotask,
   };
   sandbox.globalThis = sandbox;
@@ -2292,6 +2295,146 @@ core.clearToast();
   const dmTree = dmView.render(dmCx);
   for (const id of ["dormant-copy-sid", "dormant-resume-primary", "dormant-resume-keep", "dormant-delete"]) {
     clickElement(dmTree, id);
+  }
+}
+
+// --- (10b) QuickJS No-Timer Parity (Toast Auto-Dismiss, RPC Dialogs & Compact Dialog Scale) ---
+{
+  const findCardProps = (tree, id) => findById(tree, id)?.node?._meta?.props || null;
+
+  // Assert host.wsMockActive RPC dialogs succeed without global setTimeout/clearTimeout and use compact card sizes
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    if (method === "fs.repos") {
+      return { repos: [{ name: "alpha-repo", path: "/Users/tester/workspace/alpha-repo" }], warnings: [] };
+    }
+    if (method === "fs.dirs") {
+      return {
+        cwd: params.path === "~" ? "/home/remote" : params.path || "/home/remote",
+        isGit: false,
+        dirs: [{ name: "remote-dir", path: "/home/remote/remote-dir", isGit: true }],
+        total: 1,
+        hasMore: false,
+        truncated: false,
+        partial: false,
+        error: null,
+      };
+    }
+    if (method === "fs.stat") {
+      return { path: "~", expanded: "/home/remote", canonical: "/home/remote", exists: true, isDir: true, home: "/home/remote" };
+    }
+    if (method === "pr.list") {
+      return { prs: [] };
+    }
+    return {};
+  };
+
+  try {
+    // 1. keep-new-project: compact card (520x400) & browser (600x440), remote fs.repos + fs.dirs work without setTimeout
+    const { view: npCompactView, cx: npCompactCx } = mountView("keep-new-project", { machine: "gpu-box" });
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 20));
+    await flushAsync();
+    assert.equal(npCompactView.discoveredRepos.length, 1, "keep-new-project discovers remote repos without global setTimeout");
+    const npCard = findCardProps(npCompactView.render(npCompactCx), "keep-new-project-card");
+    assert.equal(npCard?.w, 520, "keep-new-project compact width === 520");
+    assert.equal(npCard?.h, 400, "keep-new-project compact height === 400");
+
+    clickElement(npCompactView.render(npCompactCx), "np-browse");
+    await flushAsync();
+    assert.equal(npCompactView.browsing, true, "keep-new-project opens remote folder browser");
+    assert.equal(npCompactView.browser.dirs.length, 1, "FolderBrowserController loads remote dirs without global setTimeout");
+    const npBrowserCard = findCardProps(npCompactView.render(npCompactCx), "keep-new-project-card");
+    assert.equal(npBrowserCard?.w, 600, "keep-new-project folder browser width === 600");
+    assert.equal(npBrowserCard?.h, 440, "keep-new-project folder browser height === 440");
+    clickElement(npCompactView.render(npCompactCx), "fb-close");
+    npCompactView.close?.();
+
+    // 2. keep-new-thread compact card (520x412)
+    const { view: ntCompactView, cx: ntCompactCx } = mountView("keep-new-thread", {});
+    await flushAsync();
+    const ntCard = findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card");
+    assert.equal(ntCard?.w, 520, "keep-new-thread compact width === 520");
+    assert.equal(ntCard?.h, 412, "keep-new-thread compact height === 412");
+    ntCompactView.close?.();
+
+    // 3. keep-confirm compact card (420x184)
+    const { view: cfCompactView, cx: cfCompactCx } = mountView("keep-confirm", {
+      title: "Confirm",
+      message: "Proceed?",
+      action: { type: "unpin", tabId: "tb1" },
+    });
+    const cfCard = findCardProps(cfCompactView.render(cfCompactCx), "keep-confirm-card");
+    assert.equal(cfCard?.w, 420, "keep-confirm compact width === 420");
+    assert.equal(cfCard?.h, 184, "keep-confirm compact height === 184");
+    cfCompactView.close?.();
+
+    // 4. keep-prs compact card (660x470)
+    const { view: prCompactView, cx: prCompactCx } = mountView("keep-prs", {});
+    await flushAsync();
+    const prCard = findCardProps(prCompactView.render(prCompactCx), "keep-prs-card");
+    assert.equal(prCard?.w, 660, "keep-prs compact width === 660");
+    assert.equal(prCard?.h, 470, "keep-prs compact height === 470");
+    prCompactView.close?.();
+
+    // 5. keep-settings compact card (800x560)
+    const { view: stCompactView, cx: stCompactCx } = mountView("keep-settings", {});
+    await flushAsync();
+    const stCard = findCardProps(stCompactView.render(stCompactCx), "keep-settings-card");
+    assert.equal(stCard?.w, 800, "keep-settings compact width === 800");
+    assert.equal(stCard?.h, 560, "keep-settings compact height === 560");
+    stCompactView.close?.();
+
+    // 6. keep-banner mount & close() cleanup + sidebar toast auto-dismiss without global setTimeout
+    const { view: bnTimerView, cx: bnTimerCx } = mountView("keep-banner");
+    bnTimerView.render(bnTimerCx);
+    bnTimerView.close?.();
+
+    const { view: sbToastView, cx: sbToastCx } = mountView("keep-sidebar");
+    let toastNotifyCount = 0;
+    const scheduledToastTimers = [];
+    const toastTimerCx = {
+      ...sbToastCx,
+      notify() {
+        toastNotifyCount++;
+      },
+      timer: {
+        after(ms, fn) {
+          scheduledToastTimers.push({ ms, fn });
+        },
+      },
+    };
+    core.clearToast();
+    core.showToast("Toast without setTimeout");
+    const toastObj = core.getState().ui.toast;
+    assert.ok(toastObj, "showToast sets toast even without global setTimeout");
+    assert.ok(toastObj.expiresAt >= toastObj.createdAt + 4900, "showToast stamps ~5000ms expiresAt");
+
+    sbToastView.render(toastTimerCx);
+    const expiryTimer = scheduledToastTimers.find((t) => t.ms >= 4800 && t.ms <= 5200);
+    assert.ok(expiryTimer, `Expected ~5s toast expiry timer, got ${JSON.stringify(scheduledToastTimers.map((t) => t.ms))}`);
+    assert.ok(core.getState().ui.toast, "Toast remains visible until timer fires");
+    expiryTimer.fn(toastTimerCx);
+    assert.equal(core.getState().ui.toast, null, "keep-sidebar syncToastTimer clears toast when 5s timer fires");
+    assert.ok(toastNotifyCount >= 1, "Clearing toast calls notify()");
+
+    // Already-expired toast catch-up branch schedules 0ms cleanup timer
+    scheduledToastTimers.length = 0;
+    core.showToast("Expired toast");
+    core.mutateState((d) => {
+      d.ui.toast.expiresAt = Date.now() - 10;
+    });
+    sbToastView.render(toastTimerCx);
+    const expTimer = scheduledToastTimers.find((t) => t.ms === 0);
+    assert.ok(expTimer, "Expired toast schedules 0ms catch-up timer");
+    expTimer.fn(toastTimerCx);
+    assert.equal(core.getState().ui.toast, null, "Expired toast catch-up timer clears toast");
+    sbToastView.close?.();
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    core.clearToast();
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
   }
 }
 

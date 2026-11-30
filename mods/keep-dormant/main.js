@@ -1,10 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, spaces, focused, nextCommand } from "herdr";
-import { C, I, UI, hostCodeFont, t, agentMeta, renderAgentIcon, getState, getSettings, formatRelativeAge, unsettleThread, resumeThread, deleteThread, copyToClipboard, lookupThreadMeta, normalizeTabId, zedBtn, zedPill, zedColHead, zedDlgFoot, zedFloatCard } from "./keep_core.js";
+import { C, I, UI, hostCodeFont, t, bindModTimerContext, agentMeta, renderAgentIcon, getState, getSettings, formatRelativeAge, unsettleThread, resumeThread, deleteThread, copyToClipboard, lookupThreadMeta, normalizeTabId, zedBtn, zedPill, zedColHead, zedDlgFoot, zedFloatCard } from "./keep_core.js";
 
 export default class KeepDormant extends View {
   init(_props, cx) {
+    this._unbindTimer = bindModTimerContext(cx);
     this.handle = cx.focus_handle();
     this.copied = false;
     cx.spawn(async (cx) => {
@@ -20,6 +21,8 @@ export default class KeepDormant extends View {
   }
 
   close() {
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     this.handle?.release();
   }
 

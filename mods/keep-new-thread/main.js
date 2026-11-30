@@ -24,6 +24,7 @@ import {
   zedKbd,
   zedFloatCard,
   zedDialogFrame,
+  bindModTimerContext,
   t,
 } from "./keep_core.js";
 
@@ -75,6 +76,7 @@ export default class KeepNewThread extends View {
     this.branchInput.on("submit", (_e, c2) => this.submit(c2));
 
     this.handle = cx.focus_handle();
+    this._unbindTimer = bindModTimerContext(cx);
     this.searchInput.focus();
 
     if (!checking()) {
@@ -89,6 +91,8 @@ export default class KeepNewThread extends View {
 
   close() {
     this._closed = true;
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     this.searchInput?.release();
     this.branchInput?.release();
     this.handle?.release();
@@ -293,8 +297,8 @@ export default class KeepNewThread extends View {
 
     return zedDialogFrame(c, {
       id: "keep-new-thread-card",
-      width: 580,
-      height: 492,
+      width: 520,
+      height: 412,
       onClose: () => closeOverlay(props()?.overlay),
       focusHandle: this.handle,
       onKeyDown: (ev, c2) => {
@@ -345,7 +349,7 @@ export default class KeepNewThread extends View {
             .child(
               h_flex()
                 .flex_none()
-                .h(46)
+                .h(36)
                 .w_full()
                 .p(0)
                 .gap(0)
@@ -354,13 +358,13 @@ export default class KeepNewThread extends View {
                 .child(
                   h_flex()
                     .flex_none()
-                    .w(44)
+                    .w(36)
                     .h_full()
                     .items_center()
                     .justify_center()
                     .child(svg(I("search")).w(UI.icon).h(UI.icon).text_color(c.muted))
                 )
-                .child(Input.new(this.searchInput).flex_1().min_w(0).pr(8).text_size(UI.fsBody).text_color(c.fg))
+                .child(Input.new(this.searchInput).flex_1().min_w(0).pr(6).text_size(UI.fsBody).text_color(c.fg))
                 .when(this.query.length > 0, (el) =>
                   el.child(
                     zedIconBtn(c, {
@@ -368,8 +372,8 @@ export default class KeepNewThread extends View {
                       icon: "x",
                       tip: t("browser.clearFilterTip"),
                       flush: true,
-                      size: 40,
-                      iconSize: 13,
+                      size: 32,
+                      iconSize: 12,
                       onClick: (_e, c2) => {
                         this.query = "";
                         this.searchInput.set_value("");
@@ -387,8 +391,8 @@ export default class KeepNewThread extends View {
                     tip: t("common.close"),
                     flush: true,
                     bg: c.raised,
-                    size: 46,
-                    iconSize: 15,
+                    size: 36,
+                    iconSize: 14,
                     onClick: () => closeOverlay(props()?.overlay),
                   })
                 )
@@ -405,8 +409,8 @@ export default class KeepNewThread extends View {
                 .when(filtered.length === 0, (el) =>
                   el.child(
                     div()
-                      .px(16)
-                      .py(22)
+                      .px(12)
+                      .py(14)
                       .text_size(UI.fsControl)
                       .text_color(c.dim)
                       .child(t("newThread.noMatches", { q: this.query }))
@@ -431,14 +435,14 @@ export default class KeepNewThread extends View {
                       .id(rowId)
                       .w_full()
                       .flex_none()
-                      .h(42)
-                      .px(14)
+                      .h(34)
+                      .px(11)
                       .border_l(on ? 3 : 0)
                       .border_color(c.accent)
                       .bg(rowBg)
                       .items_center()
                       .justify_between()
-                      .gap(10)
+                      .gap(8)
                       .cursor_pointer()
                       .hover((sh) => {
                         if (!on) sh.bg(c.hover);
@@ -451,9 +455,9 @@ export default class KeepNewThread extends View {
                         h_flex()
                           .flex_1()
                           .min_w(0)
-                          .gap(10)
+                          .gap(8)
                           .items_center()
-                          .child(renderProjectIcon(item.name, { isScratch: item.isScratch, size: 18, c, color: item.color, faviconPath: item.faviconPath }))
+                          .child(renderProjectIcon(item.name, { isScratch: item.isScratch, size: 16, c, color: item.color, faviconPath: item.faviconPath }))
                           .child(div().text_size(UI.fsBody).font_medium().text_color(on ? c.fg : c.muted).truncate().child(label))
                           .when(Boolean(item.machine), (e2) =>
                             e2.child(div().text_size(UI.fsMeta).text_color(c.accent).flex_none().child(`@${item.machine}`))
@@ -462,13 +466,13 @@ export default class KeepNewThread extends View {
                       .child(
                         h_flex()
                           .flex_none()
-                          .gap(8)
+                          .gap(6)
                           .items_center()
                           .when(Boolean(branchTxt), (e2) =>
                             e2.child(
                               div()
-                                .px(8)
-                                .h(22)
+                                .px(6)
+                                .h(19)
                                 .bg(c.raised)
                                 .flex()
                                 .items_center()
@@ -480,8 +484,8 @@ export default class KeepNewThread extends View {
                           .when(item.isScratch, (e2) =>
                             e2.child(
                               div()
-                                .px(8)
-                                .h(22)
+                                .px(6)
+                                .h(19)
                                 .bg(c.raised)
                                 .flex()
                                 .items_center()
@@ -493,7 +497,7 @@ export default class KeepNewThread extends View {
                           // Permanent return-key slot keeps branch/scratch tags aligned across active/inactive rows
                           .child(
                             h_flex()
-                              .w(20)
+                              .w(18)
                               .flex_none()
                               .items_center()
                               .justify_center()
@@ -507,37 +511,37 @@ export default class KeepNewThread extends View {
                     .id("nt-add-proj-link")
                     .w_full()
                     .flex_none()
-                    .h(40)
-                    .px(14)
+                    .h(32)
+                    .px(11)
                     .bg(filtered.length % 2 === 1 ? c.rowAlt : "#00000000")
                     .items_center()
-                    .gap(10)
+                    .gap(8)
                     .cursor_pointer()
                     .hover((sh) => sh.bg(c.hover))
                     .on_click(() => {
                       closeOverlay(props()?.overlay);
                       openNewProjectDialog({});
                     })
-                    .child(svg(I("plus")).w(15).h(15).text_color(c.dim))
+                    .child(svg(I("plus")).w(14).h(14).text_color(c.dim))
                     .child(div().text_size(UI.fsControl).font_medium().text_color(c.muted).child(t("newThread.addProjectRow")))
                 )
             )
-            // 3. Zero-Shift Locked 2-Band Bottom Dock (Fixed 38px Band 1 + Fixed 44px Band 2)
+            // 3. Zero-Shift Locked 2-Band Bottom Dock (Fixed 32px Band 1 + Fixed 36px Band 2)
             .child(
               v_flex()
                 .flex_none()
                 .w_full()
                 .p(0)
                 .gap(0)
-                // Band 1: Fixed 38px context strip (branch input / scratch machines / path preview)
+                // Band 1: Fixed 32px context strip (branch input / scratch machines / path preview)
                 .child(
                   h_flex()
                     .id("nt-context-band")
                     .flex_none()
                     .w_full()
-                    .h(38)
-                    .px(12)
-                    .gap(8)
+                    .h(32)
+                    .px(10)
+                    .gap(6)
                     .bg(c.raised)
                     .items_center()
                     .justify_between()
@@ -548,20 +552,20 @@ export default class KeepNewThread extends View {
                           .min_w(0)
                           .gap(6)
                           .items_center()
-                          .child(svg(I("search")).w(13).h(13).flex_none().text_color(c.dim))
+                          .child(svg(I("search")).w(12).h(12).flex_none().text_color(c.dim))
                           .child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(t("newThread.noMatches", { q: this.query })))
                       )
                     )
                     .when(!noMatches && worktreeAllowed && activeWorktreeMode === "worktree", (el) =>
                       el
-                        .child(svg(I("git-branch")).w(14).h(14).flex_none().text_color(c.accent))
+                        .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.accent))
                         .child(div().text_size(UI.fsMeta).font_medium().text_color(c.muted).flex_none().child(t("details.branch")))
                         .child(
                           Input.new(this.branchInput)
                             .flex_1()
                             .min_w(0)
-                            .h(26)
-                            .px(8)
+                            .h(22)
+                            .px(6)
                             .bg(c.chrome)
                             .text_size(UI.fsSub)
                             .text_color(c.fg)
@@ -582,9 +586,9 @@ export default class KeepNewThread extends View {
                                 const icon = m.name ? "server" : "monitor";
                                 return h_flex()
                                   .id(`nt-m-${m.name || "local"}`)
-                                  .h(28)
-                                  .px(8)
-                                  .gap(5)
+                                  .h(22)
+                                  .px(7)
+                                  .gap(4)
                                   .items_center()
                                   .bg(on ? c.selected : c.popover)
                                   .cursor_pointer()
@@ -595,7 +599,7 @@ export default class KeepNewThread extends View {
                                     this.selectMachine(m.name, c2);
                                     this.searchInput.focus();
                                   })
-                                  .child(svg(I(icon)).w(12).h(12).text_color(on ? c.accent : c.muted))
+                                  .child(svg(I(icon)).w(11).h(11).text_color(on ? c.accent : c.muted))
                                   .child(
                                     div()
                                       .text_size(UI.fsMeta)
@@ -616,7 +620,7 @@ export default class KeepNewThread extends View {
                             .min_w(0)
                             .gap(6)
                             .items_center()
-                            .child(svg(I(isScratch ? "terminal" : worktreeAllowed ? "git-branch" : "folder")).w(13).h(13).flex_none().text_color(c.dim))
+                            .child(svg(I(isScratch ? "terminal" : worktreeAllowed ? "git-branch" : "folder")).w(12).h(12).flex_none().text_color(c.dim))
                             .child(
                               div()
                                 .text_size(UI.fsMeta)
@@ -638,25 +642,25 @@ export default class KeepNewThread extends View {
                         )
                     )
                 )
-                // Band 2: Fixed 44px flush action bar with locked horizontal slot widths
+                // Band 2: Fixed 36px flush action bar with locked horizontal slot widths
                 .child(
                   h_flex()
                     .flex_none()
                     .w_full()
-                    .h(44)
+                    .h(36)
                     .p(0)
                     .gap(0)
                     .bg(c.chrome)
                     .items_center()
-                    // Slot 1: Fixed 160px Agent Dropdown Trigger
+                    // Slot 1: Fixed 140px Agent Dropdown Trigger
                     .child(
                       h_flex()
                         .id("nt-agent-toggle")
                         .flex_none()
-                        .w(160)
+                        .w(140)
                         .h_full()
-                        .px(12)
-                        .gap(8)
+                        .px(10)
+                        .gap(6)
                         .items_center()
                         .justify_between()
                         .bg(this.showAgents ? c.selected : c.raised)
@@ -673,19 +677,19 @@ export default class KeepNewThread extends View {
                           h_flex()
                             .flex_1()
                             .min_w(0)
-                            .gap(8)
+                            .gap(6)
                             .items_center()
-                            .child(renderAgentIcon(curDef, 16, { c }))
+                            .child(renderAgentIcon(curDef, 14, { c }))
                             .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).truncate().child(curDef.name))
                         )
-                        .child(svg(I(this.showAgents ? "chevron-up" : "chevron-down")).w(12).h(12).flex_none().text_color(c.dim))
+                        .child(svg(I(this.showAgents ? "chevron-up" : "chevron-down")).w(11).h(11).flex_none().text_color(c.dim))
                     )
-                    // Slot 2: Fixed 156px Local | Worktree Toggle (always mounted, disabled in place when !worktreeAllowed)
+                    // Slot 2: Fixed 136px Local | Worktree Toggle (always mounted, disabled in place when !worktreeAllowed)
                     .child(
                       h_flex()
                         .id("nt-mode-slot")
                         .flex_none()
-                        .w(156)
+                        .w(136)
                         .h_full()
                         .p(0)
                         .gap(0)
@@ -700,7 +704,7 @@ export default class KeepNewThread extends View {
                             const on = activeWorktreeMode === opt.value;
                             return h_flex()
                               .id(`nt-mode-${opt.value}`)
-                              .w(78)
+                              .w(68)
                               .h_full()
                               .items_center()
                               .justify_center()
@@ -729,7 +733,7 @@ export default class KeepNewThread extends View {
                         )
                     )
                     .child(div().flex_1().h_full().bg(c.chrome))
-                    // Slot 3: Fixed 128px Full-Bleed Primary Start CTA
+                    // Slot 3: Fixed 100px Full-Bleed Primary Start CTA
                     .child(
                       zedBtn(c, {
                         id: "nt-start",
@@ -738,7 +742,7 @@ export default class KeepNewThread extends View {
                         kbd: "↵",
                         variant: "primary",
                         flush: true,
-                        minW: 128,
+                        minW: 100,
                         disabled: noMatches || this._submitting,
                         onClick: (_e, c2) => this.submit(c2),
                       })
@@ -766,17 +770,17 @@ export default class KeepNewThread extends View {
               div()
                 .absolute()
                 .left(10)
-                .bottom(52)
+                .bottom(42)
                 .child(
                   zedFloatCard(c, {
                     id: "nt-agent-popover",
-                    width: 224,
+                    width: 204,
                     radius: 8,
                     bg: c.popover,
                     elevation: "popup",
                     child: v_flex()
                       .w_full()
-                      .py(4)
+                      .py(3)
                       .gap(0)
                       .children(
                         AGENT_CHOICES.map((k, idx) => {
@@ -786,9 +790,9 @@ export default class KeepNewThread extends View {
                           return h_flex()
                             .id(`nt-ag-${k}`)
                             .w_full()
-                            .h(34)
-                            .px(10)
-                            .gap(8)
+                            .h(28)
+                            .px(9)
+                            .gap(7)
                             .items_center()
                             .justify_between()
                             .border_l(on ? 3 : 0)
@@ -812,7 +816,7 @@ export default class KeepNewThread extends View {
                                 .min_w(0)
                                 .gap(8)
                                 .items_center()
-                                .child(renderAgentIcon(def, 16, { c }))
+                                .child(renderAgentIcon(def, 14, { c }))
                                 .child(div().text_size(UI.fsControl).font_medium().text_color(on ? c.fg : c.muted).truncate().child(def.name))
                             )
                             .when(on, (e2) => e2.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accent)));

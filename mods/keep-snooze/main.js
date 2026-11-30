@@ -19,10 +19,12 @@ import {
   zedBtn,
   zedRailRow,
   zedPopupFrame,
+  bindModTimerContext,
 } from "./keep_core.js";
 
 export default class KeepSnooze extends View {
   init(_props, cx) {
+    this._unbindTimer = bindModTimerContext(cx);
     this.customText = "45m";
     this.invalid = false;
     this.input = InputState.new({ placeholder: t("snooze.placeholder"), value: "45m" });
@@ -39,6 +41,8 @@ export default class KeepSnooze extends View {
   }
 
   close() {
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     const p = props();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.input?.release();

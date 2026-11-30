@@ -1,13 +1,14 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, Editor, EditorState } from "gpui-base";
 import { focused, spaces, panes, layout, watchFolder, home, checking, readTextFile, theme, settings as hostSettings } from "herdr";
-import { C, I, UI, hostCodeFont, getState, getPanelAnim, isPanelOpen, findLayoutNode, parentDir, listMachineFiles, readMachineFile, isWindowsDriveRoot, zedIconBtn, zedBtn, zedColHead, t } from "./keep_core.js";
+import { C, I, UI, hostCodeFont, bindModTimerContext, getState, getPanelAnim, isPanelOpen, findLayoutNode, parentDir, listMachineFiles, readMachineFile, isWindowsDriveRoot, zedIconBtn, zedBtn, zedColHead, t } from "./keep_core.js";
 
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const FILES_PAGE_LIMIT = 120;
 
 export default class KeepFiles extends View {
-  init(_props, _cx) {
+  init(_props, cx) {
+    this._unbindTimer = bindModTimerContext(cx);
     this._closed = false;
     this.rootKey = "";
     this.cwd = null;
@@ -32,6 +33,8 @@ export default class KeepFiles extends View {
 
   close() {
     this._closed = true;
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     this.stopWatch();
     this.releasePreview();
   }

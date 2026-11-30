@@ -242,7 +242,7 @@ const mockModules = {
   },
 };
 
-function loadEsmInVm(filePath, extraImports = {}) {
+function loadEsmInVm(filePath, extraImports = {}, { omitGlobals = [] } = {}) {
   let src = fs.readFileSync(filePath, "utf8")
     .replace(
       /^import\s+\*\s+as\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
@@ -331,6 +331,7 @@ function loadEsmInVm(filePath, extraImports = {}) {
     clearTimeout,
     queueMicrotask,
   };
+  for (const key of omitGlobals) delete sandbox[key];
   sandbox.globalThis = sandbox;
   vm.runInNewContext(src, sandbox, { filename: filePath });
   return sandbox.__exports;
@@ -2591,4 +2592,296 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   }
 
   console.log("PASS Part J: Static icon/i18n/font parity, machine reset, omp/omo, unsettle skipAutoResume, syncHostChrome & Windows path checks");
+}
+
+// ── Part K: QuickJS No-Timer Parity & Daemon Outbox Error Handling ────────────
+{
+  const omit = ["setTimeout", "clearTimeout", "TextDecoder", "TextEncoder"];
+  const loadQuickJsSandboxModules = (customWsMod = null) => {
+    const schema = loadEsmInVm(SCHEMA_PATH, {}, { omitGlobals: omit });
+    const i18n = loadEsmInVm(I18N_PATH, {}, { omitGlobals: omit });
+    const clientExtra = { "./keep_schema_version.js": schema };
+    if (customWsMod) clientExtra.websocket = customWsMod;
+    const client = loadEsmInVm(CLIENT_PATH, clientExtra, { omitGlobals: omit });
+    const coreQjs = loadEsmInVm(
+      CORE_PATH,
+      {
+        "./keep_schema_version.js": schema,
+        "./keep_client.js": client,
+        "./keep_i18n.js": i18n,
+      },
+      { omitGlobals: omit }
+    );
+    return { schema, i18n, client, coreQjs };
+  };
+
+  // 1. KeepClient operates with NO global setTimeout/clearTimeout/TextDecoder and decodes UTF-8 Uint8Array frames
+  let rawHangIds = new Set();
+  const rawWsMod = {
+    WebSocket: {
+      connect: async () => {
+        const queue = [];
+        const waiters = [];
+        let closed = false;
+        const pushFrame = (payload) => {
+          if (closed) return;
+          if (waiters.length > 0) waiters.shift().resolve(payload);
+          else queue.push(payload);
+        };
+        return {
+          write: async (line) => {
+            const msg = JSON.parse(String(line));
+            if (msg.type === "hello") {
+              const w = {
+                type: "welcome",
+                id: msg.id,
+                ok: true,
+                negotiated_schema: msg.client?.schema_version ?? 1,
+                server_schema_range: { min: 1, max: 1 },
+                server_version: "0.1.8",
+                local_core_id: "qjs-core",
+                session: "default",
+              };
+              queueMicrotask(() => pushFrame(new Uint8Array(Buffer.from(JSON.stringify(w), "utf8"))));
+            } else if (msg.type === "req") {
+              if (rawHangIds.has(msg.method)) return;
+              let result = {};
+              if (msg.method === "fs.repos") {
+                result = { repos: [{ name: "한글-레포 🚀", path: "/srv/한글-레포" }], warnings: [] };
+              } else if (msg.method === "fs.dirs") {
+                result = { cwd: "/srv", dirs: [{ name: "한글폴더", path: "/srv/한글폴더", isGit: true }], total: 1, hasMore: false, error: null };
+              } else if (msg.method === "thread.settle") {
+                result = { ok: true, settled: true };
+              }
+              const resObj = { type: "res", id: msg.id, ok: true, result };
+              queueMicrotask(() => pushFrame(new Uint8Array(Buffer.from(JSON.stringify(resObj), "utf8"))));
+            }
+          },
+          read: () => {
+            if (queue.length > 0) return Promise.resolve(queue.shift());
+            if (closed) return Promise.reject(new Error("ws closed"));
+            return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+          },
+          close: async () => {
+            closed = true;
+            while (waiters.length > 0) waiters.shift().reject(new Error("ws closed"));
+          },
+        };
+      },
+    },
+  };
+
+  const { client: qjsClientMod, coreQjs } = loadQuickJsSandboxModules(rawWsMod);
+  assert.equal(typeof qjsClientMod.__sandbox.setTimeout, "undefined", "QuickJS client sandbox has no global setTimeout");
+  assert.equal(typeof qjsClientMod.__sandbox.clearTimeout, "undefined", "QuickJS client sandbox has no global clearTimeout");
+  assert.equal(typeof qjsClientMod.__sandbox.TextDecoder, "undefined", "QuickJS client sandbox has no global TextDecoder");
+  assert.equal(typeof coreQjs.__sandbox.setTimeout, "undefined", "QuickJS core sandbox has no global setTimeout");
+  assert.equal(typeof coreQjs.__sandbox.TextEncoder, "undefined", "QuickJS core sandbox has no global TextEncoder");
+
+  const qjsClient = new qjsClientMod.KeepClient({
+    autoReconnect: false,
+    readWsConfig: async () => ({ url: "ws://127.0.0.1:4444/ws", token: "qjs-tok" }),
+    timerProvider: {
+      sleep: (ms) =>
+        new Promise((res) => {
+          const delay = Math.max(0, Number(ms) || 0);
+          const t = setTimeout(res, delay);
+          if (delay >= 500) t.unref?.();
+        }),
+    },
+  });
+  await qjsClient.connect();
+  const reposRes = await qjsClient.request("fs.repos", { machine: "air" });
+  assert.equal(reposRes.repos?.[0]?.name, "한글-레포 🚀", "UTF-8 fallback decodes multibyte & emoji Uint8Array WS frames");
+  const dirsRes = await qjsClient.request("fs.dirs", { path: "/srv" });
+  assert.equal(dirsRes.dirs?.[0]?.name, "한글폴더");
+  const settleRes = await qjsClient.request("thread.settle", { tab_id: "tb-qjs", settled: true });
+  assert.equal(settleRes.settled, true);
+
+  // Timeout works via timerProvider.sleep without global setTimeout
+  rawHangIds.add("fs.stat");
+  await assert.rejects(
+    () => qjsClient.request("fs.stat", { path: "~" }, { timeoutMs: 25 }),
+    (err) => err?.code === "timeout",
+    "KeepClient.request triggers KeepClientError('timeout') via timerProvider.sleep"
+  );
+  rawHangIds.delete("fs.stat");
+  await qjsClient.disconnect({ keepReconnectFalse: true });
+
+  // 2. showToast/clearToast & bindModTimerContext auto-expiry in no-timer coreQjs
+  const prevSpacesK = host.spaces;
+  const prevPanesK = host.panes;
+  const prevHandlerK = host.rpcHandler;
+  const { coreQjs: coreOutbox } = loadQuickJsSandboxModules();
+  try {
+    host.shared.clear();
+    let resolveSleepToast = null;
+    const sleepCalls = [];
+    const unbind = coreOutbox.bindModTimerContext({
+      spawn(fn) {
+        fn({
+          sleep: (ms) => {
+            sleepCalls.push(ms);
+            return new Promise((res) => {
+              resolveSleepToast = res;
+            });
+          },
+          timer: { after() {} },
+        });
+      },
+      timer: { after() {} },
+    });
+
+    coreOutbox.showToast("QuickJS toast notice");
+    const tState = coreOutbox.getState().ui.toast;
+    assert.ok(tState && tState.message === "QuickJS toast notice", "showToast works without global setTimeout");
+    assert.equal(tState.expiresAt, tState.createdAt + 5000, "showToast stamps 5000ms expiresAt");
+    assert.ok(sleepCalls.includes(5000), "showToast arms 5000ms safe timer through bound mod provider");
+    resolveSleepToast?.();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(coreOutbox.getState().ui.toast, null, "showToast safe timer auto-clears toast when sleep resolves");
+    coreOutbox.clearToast();
+    unbind();
+
+    // 3. Outbox handling: permanent/JS error drops entry + toasts + resyncs; transient peer_offline/target_offline stays queued & flushes on peer.status/state.snapshot
+    host.spaces = [{ id: "sp-k", name: "Proj K", folder: "/tmp/proj-k", tabs: [{ id: "tb-k", index: 1, name: "Tab K", named: true }] }];
+    host.panes = [{ pane: "p-k", tab: "tb-k", terminal: "t-k" }];
+    host.wsMockActive = true;
+    const seenMethods = [];
+    let failMode = "permanent";
+    host.rpcHandler = async (method, params) => {
+      seenMethods.push({ method, params });
+      if (method === "state.snapshot") {
+        return {
+          seq: 1,
+          local_core_id: "local-1",
+          machines: {
+            "local-1": {
+              core_id: "local-1",
+              is_local: true,
+              snapshot: { threads: {}, projects: {}, settings: {} },
+            },
+          },
+          peers: [],
+        };
+      }
+      if (method === "thread.settle" && failMode === "permanent") {
+        const err = new Error("invalid tab parameter");
+        err.code = "invalid_params";
+        throw err;
+      }
+      if (method === "thread.pin" && failMode === "js_bare") {
+        throw new Error("setTimeout is not defined");
+      }
+      if (method === "thread.settle" && params?.machine === "gpu-remote" && failMode === "peer_offline") {
+        const err = new Error("peer offline");
+        err.code = "peer_offline";
+        throw err;
+      }
+      if (method === "thread.pin" && params?.machine === "gpu-remote" && failMode === "target_offline") {
+        const err = new Error("target offline");
+        err.code = "target_offline";
+        throw err;
+      }
+      return { ok: true };
+    };
+
+    const unbindSync = coreOutbox.bindModTimerContext({
+      spawn(fn) {
+        fn({
+          sleep: (ms) =>
+            new Promise((res) => {
+              const delay = Math.max(0, Number(ms) || 0);
+              const t = setTimeout(res, delay);
+              if (delay >= 500) t.unref?.();
+            }),
+          timer: { after() {} },
+        });
+      },
+      timer: { after() {} },
+    });
+
+    coreOutbox.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Push initial state.snapshot so _syncedMachines allows outbox/UI checks
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "local-1",
+      data: { snapshot: { threads: {}, projects: {}, settings: {} } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Permanent RPC error -> dropped + toast + snapshot resync
+    seenMethods.length = 0;
+    coreOutbox.clearToast();
+    failMode = "permanent";
+    coreOutbox.settleThread("tb-k", "manual");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "Permanent error drops outbox entry instead of infinite retry");
+    assert.ok(String(coreOutbox.getState().ui.toast?.message || "").includes("invalid tab parameter"), "Dropped permanent error surfaces toast");
+    assert.ok(seenMethods.some((c) => c.method === "state.snapshot"), "Dropped permanent error triggers snapshot resync");
+
+    // Bare JS Error (no code) -> treated as non-transient -> dropped + toast
+    coreOutbox.clearToast();
+    failMode = "js_bare";
+    coreOutbox.pinThread("tb-k");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "Bare JS Error is not retained indefinitely in outbox");
+    assert.ok(String(coreOutbox.getState().ui.toast?.message || "").includes("setTimeout is not defined"), "Bare JS Error surfaces toast");
+
+    // Transient peer_offline keeps entry queued, then peer.status=connected flushes it
+    coreOutbox.clearToast();
+    failMode = "peer_offline";
+    host.shared.set("keep.rpcOutbox", [
+      { id: "ob-peer-1", createdAt: Date.now(), method: "thread.settle", params: { machine: "gpu-remote", tab_id: "tb-rem", settled: true } },
+    ]);
+    await coreOutbox.flushDaemonRpcOutbox();
+    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 1, "peer_offline keeps outbox entry queued");
+    assert.equal(coreOutbox.getState().ui.toast, null, "Transient peer_offline emits no false error toast");
+
+    failMode = "ok";
+    seenMethods.length = 0;
+    host._activeWsPush?.({
+      type: "event",
+      event: "peer.status",
+      data: { core_id: "rem-gpu", name: "gpu-remote", state: "connected" },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "peer.status connected flushes queued outbox immediately");
+    assert.ok(seenMethods.some((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-rem"));
+
+    // Transient target_offline stays queued, then state.snapshot flushes it once recovered
+    failMode = "target_offline";
+    host.shared.set("keep.rpcOutbox", [
+      { id: "ob-tgt-1", createdAt: Date.now(), method: "thread.pin", params: { machine: "gpu-remote", tab_id: "tb-rem2", pinned: true } },
+    ]);
+    await coreOutbox.flushDaemonRpcOutbox();
+    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 1, "target_offline keeps outbox entry queued");
+
+    failMode = "ok";
+    seenMethods.length = 0;
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "local-1",
+      data: { snapshot: { threads: {}, projects: {}, settings: {} } },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "state.snapshot flushes queued target_offline outbox");
+    assert.ok(seenMethods.some((c) => c.method === "thread.pin" && c.params?.tab_id === "tb-rem2"));
+
+    unbindSync();
+  } finally {
+    coreOutbox.stopDaemonSync({ disconnect: true });
+    coreOutbox.clearToast();
+    host.shared.clear();
+    host.wsMockActive = false;
+    host.rpcHandler = prevHandlerK;
+    host.spaces = prevSpacesK;
+    host.panes = prevPanesK;
+  }
+
+  console.log("PASS Part K: QuickJS no-timer KeepClient, UTF-8 fallback, toast expiry & outbox transient/permanent error handling");
 }
