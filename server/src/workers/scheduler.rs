@@ -1,10 +1,11 @@
-use crate::core_client::{CoreClient, CoreSnapshot};
+use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal};
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, Store};
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
-    normalize_folder, reconcile_local_once, unload_local_thread, ReconcileState,
+    normalize_folder, normalize_pane_status, reconcile_local_once, unload_local_thread,
+    ReconcileState,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -29,6 +30,15 @@ const GIT_READONLY_FLAGS: [&str; 5] = [
     "-c",
     "diff.autoRefreshIndex=false",
 ];
+
+fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> bool {
+    let t = pane.terminal.as_ref().and_then(|a| terminals.get(a));
+    let s = normalize_pane_status(Some(pane), t);
+    matches!(
+        s.as_str(),
+        "working" | "pending_approval" | "awaiting_input"
+    )
+}
 
 pub(crate) fn rule_is_active(rule: &Value) -> bool {
     let mode = rule.get("mode").and_then(|v| v.as_str()).unwrap_or("off");
@@ -295,15 +305,7 @@ pub async fn run_storage_cleanup(
                 .panes
                 .iter()
                 .filter(|p| p.tab == tab.id)
-                .any(|p| {
-                    let s = p
-                        .terminal
-                        .as_ref()
-                        .and_then(|a| snap.terminals.get(a))
-                        .map(|t| t.status.as_str())
-                        .unwrap_or(p.status.as_str());
-                    matches!(s, "working" | "pending_approval" | "awaiting_input")
-                });
+                .any(|p| is_pane_busy(p, &snap.terminals));
             if is_busy {
                 kept += 1;
                 continue;
@@ -535,15 +537,7 @@ pub async fn evaluate_deadlines_with_ctx(
                         .and_then(|a| snap.terminals.get(a))
                         .is_some_and(|t| t.term_state != "finished")
                 });
-                let is_busy = tab_panes.iter().any(|p| {
-                    let s = p
-                        .terminal
-                        .as_ref()
-                        .and_then(|a| snap.terminals.get(a))
-                        .map(|t| t.status.as_str())
-                        .unwrap_or(p.status.as_str());
-                    matches!(s, "working" | "pending_approval" | "awaiting_input")
-                });
+                let is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
                 let is_snoozed = m.snoozed_until.is_some() && !m.woke_from_snooze;
                 if m.last_status == "working" {
                     if let Some(left_at) = m.working_left_at {
@@ -972,6 +966,15 @@ mod tests {
                 ..Default::default()
             },
         );
+        terminals.insert(
+            "t-blocked".into(),
+            CoreTerminal {
+                address: "t-blocked".into(),
+                status: "blocked".into(),
+                term_state: "live".into(),
+                ..Default::default()
+            },
+        );
 
         core_client
             .set_snapshot_for_test(CoreSnapshot {
@@ -1001,6 +1004,12 @@ mod tests {
                             index: 3,
                             ..Default::default()
                         },
+                        CoreTab {
+                            id: "tb-blocked".into(),
+                            space_id: "sp1".into(),
+                            index: 4,
+                            ..Default::default()
+                        },
                     ],
                     ..Default::default()
                 }],
@@ -1024,6 +1033,13 @@ mod tests {
                         tab: "tb-fin".into(),
                         space: "sp1".into(),
                         terminal: Some("t-fin".into()),
+                        ..Default::default()
+                    },
+                    CorePane {
+                        pane: "p-blocked".into(),
+                        tab: "tb-blocked".into(),
+                        space: "sp1".into(),
+                        terminal: Some("t-blocked".into()),
                         ..Default::default()
                     },
                 ],
@@ -1074,6 +1090,9 @@ mod tests {
         store
             .upsert_thread(&mk_settled("tb-fin", now - 20_000, now - 20_000))
             .unwrap();
+        store
+            .upsert_thread(&mk_settled("tb-blocked", now - 60_000, now - 60_000))
+            .unwrap();
 
         let next_dl =
             evaluate_deadlines_with_ctx(&store, &core_client, &events, "core-test", None).await;
@@ -1081,6 +1100,10 @@ mod tests {
         assert!(
             !store.get_thread("tb-busy").unwrap().unwrap().unloaded,
             "busy settled thread must not unload while working"
+        );
+        assert!(
+            !store.get_thread("tb-blocked").unwrap().unwrap().unloaded,
+            "blocked settled thread must not unload while awaiting approval/input"
         );
         assert!(
             !store.get_thread("tb-post").unwrap().unwrap().unloaded,

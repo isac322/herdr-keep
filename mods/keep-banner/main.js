@@ -1,9 +1,18 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { focused, spaces, layout } from "herdr";
-import { C, I, UI, t, getState, getSettings, findLayoutNode, formatTimeLeft, formatTimeClock, formatRelativeAge, wakeThread, unsettleThread, dismissWoke, resumeThread, getDaemonStatus, getDaemonPeers, formatLocalMachineScope, reconnectDaemon, refreshDaemonPeers, openSettingsDialog, CLIENT_SCHEMA_VERSION, zedBtn } from "./keep_core.js";
+import { C, I, UI, t, bindModTimerContext, getState, getSettings, findLayoutNode, formatTimeLeft, formatTimeClock, formatRelativeAge, wakeThread, unsettleThread, dismissWoke, resumeThread, getDaemonStatus, getDaemonPeers, formatLocalMachineScope, reconnectDaemon, refreshDaemonPeers, openSettingsDialog, CLIENT_SCHEMA_VERSION, zedBtn } from "./keep_core.js";
 
 export default class KeepBanner extends View {
+  init(_props, cx) {
+    this._unbindTimer = bindModTimerContext(cx);
+  }
+
+  close() {
+    this._unbindTimer?.();
+    this._unbindTimer = null;
+  }
+
   render(_cx) {
     const lTree = layout();
     const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");

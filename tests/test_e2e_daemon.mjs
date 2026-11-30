@@ -223,7 +223,7 @@ function connectHerdrAdapter(url) {
   });
 }
 
-function loadSdkClient(fakeHome) {
+function loadSdkClient(fakeHome, { noTimers = false } = {}) {
   const schemaSrc = fs.readFileSync(path.join(REPO_ROOT, "src", "keep_schema_version.js"), "utf8");
   const clientSrc = fs.readFileSync(path.join(REPO_ROOT, "src", "keep_client.js"), "utf8");
 
@@ -277,6 +277,11 @@ function loadSdkClient(fakeHome) {
       clearTimeout,
       console,
     };
+    if (noTimers) {
+      delete sb.setTimeout;
+      delete sb.clearTimeout;
+      delete sb.TextDecoder;
+    }
     vm.runInNewContext(code, sb, { filename: filePath });
     return sb.__exports;
   };
@@ -1156,6 +1161,113 @@ try {
       try { await execFileAsync(DAEMON_BIN, ["stop"], { env: appEnv, timeout: 10000 }); } catch {}
       try { await appCore?.close(); } catch {}
       try { fs.rmSync(appTmp, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  // E2E-16: QuickJS no-timer KeepClient settles thread over RPC, sleeps after grace, & persists across restart
+  {
+    const qjsTmp = fs.mkdtempSync(path.join(shortTmpBase, "hk-qjs-"));
+    const qjsEnv = {
+      ...process.env,
+      HOME: path.join(qjsTmp, "home"),
+      HERDR_KEEPD_STATE_DIR: path.join(qjsTmp, "state"),
+      HERDR_CORE_SOCK: makeCoreSock(qjsTmp, "core-qjs"),
+      HERDR_APP_HOME: path.join(qjsTmp, "app"),
+      RUST_LOG: "error",
+    };
+    const qjsProj = path.join(qjsTmp, "qjs-proj");
+    fs.mkdirSync(qjsProj, { recursive: true });
+    fs.mkdirSync(qjsEnv.HOME, { recursive: true });
+    fs.mkdirSync(qjsEnv.HERDR_APP_HOME, { recursive: true });
+    let qjsCore = null;
+    let cQjs = null;
+    try {
+      qjsCore = await startMockCore(qjsEnv.HERDR_CORE_SOCK, {
+        coreId: "core-qjs",
+        cwd: qjsProj,
+        spaces: [{
+          id: "sp-qjs",
+          name: "qjs-proj",
+          folder: qjsProj,
+          tabs: [{
+            id: "tb-qjs-settle",
+            name: "QJS Settle Tab",
+            named: true,
+            root: {
+              type: "row",
+              id: "tb-qjs-settle",
+              children: [{ id: "p-qjs", type: "block", content: { terminal: "t-qjs-1" } }],
+            },
+          }],
+        }],
+        terminals: [{
+          address: "t-qjs-1",
+          cwd: qjsProj,
+          state: "live",
+          status: "idle",
+          agent: "claude",
+        }],
+      });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: qjsEnv, timeout: 20000 });
+      const qjsWsPath = path.join(qjsEnv.HERDR_KEEPD_STATE_DIR, "ws.json");
+      await waitForFile(qjsWsPath);
+
+      const sdkNoTimer = loadSdkClient(qjsEnv.HOME, { noTimers: true });
+      const makeNoTimerClient = () =>
+        new sdkNoTimer.KeepClient({
+          autoReconnect: false,
+          readWsConfig: async () => JSON.parse(await fsp.readFile(qjsWsPath, "utf8")),
+          timerProvider: {
+            sleep: (ms) =>
+              new Promise((resolve) => {
+                const t = setTimeout(resolve, Math.max(0, Number(ms) || 0));
+                t.unref?.();
+              }),
+          },
+        });
+
+      cQjs = makeNoTimerClient();
+      await cQjs.connect();
+      await cQjs.updateMachineSettings({ unloadGraceSeconds: 1 });
+      await cQjs.settleThread("tb-qjs-settle", true, "manual");
+
+      const snapImmediate = await cQjs.getSnapshot(null);
+      const localImmediate = snapImmediate.machines[snapImmediate.local_core_id];
+      assert.equal(localImmediate.threads["tb-qjs-settle"]?.settled, true, "settleThread via no-timer KeepClient persists settled=true");
+
+      let sleptSnap = localImmediate.threads["tb-qjs-settle"];
+      const dl = Date.now() + 8000;
+      while (Date.now() < dl && !sleptSnap?.unloaded) {
+        await sleep(250);
+        const s = await cQjs.getSnapshot(null);
+        sleptSnap = s.machines[s.local_core_id]?.threads?.["tb-qjs-settle"];
+      }
+      assert.equal(sleptSnap?.unloaded, true, "Scheduler transitions settled idle thread to unloaded=true within grace");
+      assert.ok(
+        qjsCore.rpcCalls.some((c) => c.method === "terminal.kill" && c.params?.terminal === "t-qjs-1"),
+        "Scheduler calls terminal.kill when sleeping settled thread"
+      );
+
+      await cQjs.disconnect();
+      cQjs = null;
+      await execFileAsync(DAEMON_BIN, ["stop"], { env: qjsEnv, timeout: 20000 });
+      await sleep(150);
+
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: qjsEnv, timeout: 20000 });
+      await waitForFile(qjsWsPath);
+
+      cQjs = makeNoTimerClient();
+      await cQjs.connect();
+      const snapAfterRestart = await cQjs.getSnapshot(null);
+      const persisted = snapAfterRestart.machines[snapAfterRestart.local_core_id]?.threads?.["tb-qjs-settle"];
+      assert.equal(persisted?.settled, true, "settled=true persists across daemon restart");
+      assert.equal(persisted?.unloaded, true, "unloaded=true persists across daemon restart without popping back up");
+      console.log("PASS E2E-16: QuickJS no-timer KeepClient settles thread, scheduler sleeps after grace, & state persists across restart");
+    } finally {
+      try { await cQjs?.disconnect(); } catch {}
+      try { await execFileAsync(DAEMON_BIN, ["stop"], { env: qjsEnv, timeout: 20000 }); } catch {}
+      try { await qjsCore?.close(); } catch {}
+      try { fs.rmSync(qjsTmp, { recursive: true, force: true }); } catch {}
     }
   }
 

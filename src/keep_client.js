@@ -13,6 +13,60 @@ const MIN_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
 
+let _defaultTimerProvider = null;
+
+/**
+ * Registers the active mod runtime timer provider ({ sleep, after }) for environments without global setTimeout.
+ */
+export function setDefaultTimerProvider(provider) {
+  _defaultTimerProvider = provider || null;
+}
+
+/**
+ * Schedules a cancellable one-shot timer without assuming global setTimeout/clearTimeout exist.
+ */
+export function scheduleSafeTimer(delayMs, fn, provider = null) {
+  const ms = Math.max(0, Number(delayMs) || 0);
+  let cancelled = false;
+  const p = provider || _defaultTimerProvider;
+  if (p && typeof p.sleep === "function") {
+    try {
+      Promise.resolve(p.sleep(ms))
+        .then(() => {
+          if (!cancelled) fn();
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    } catch {}
+  }
+  if (p && typeof p.after === "function") {
+    try {
+      p.after(ms, () => {
+        if (!cancelled) fn();
+      });
+      return () => {
+        cancelled = true;
+      };
+    } catch {}
+  }
+  if (typeof globalThis !== "undefined" && typeof globalThis.setTimeout === "function") {
+    const id = globalThis.setTimeout(() => {
+      if (!cancelled) fn();
+    }, ms);
+    return () => {
+      cancelled = true;
+      if (typeof globalThis.clearTimeout === "function") {
+        globalThis.clearTimeout(id);
+      }
+    };
+  }
+  return () => {
+    cancelled = true;
+  };
+}
+
 export function defaultWsJsonPath(session = "default") {
   const h = typeof home === "function" ? String(home() || "").replace(/[\\/]+$/, "") : "";
   const sess = String(session || "default").trim() || "default";
@@ -25,10 +79,60 @@ export async function defaultReadWsConfig(session = "default") {
   return JSON.parse(raw);
 }
 
+function decodeUtf8BytesFallback(bytes) {
+  let out = "";
+  let i = 0;
+  const len = bytes.length;
+  while (i < len) {
+    const b1 = bytes[i++];
+    if (b1 < 0x80) {
+      out += String.fromCharCode(b1);
+    } else if ((b1 & 0xe0) === 0xc0 && i < len) {
+      const b2 = bytes[i++];
+      if ((b2 & 0xc0) === 0x80) {
+        const cp = ((b1 & 0x1f) << 6) | (b2 & 0x3f);
+        out += cp >= 0x80 ? String.fromCharCode(cp) : "\ufffd";
+      } else {
+        out += "\ufffd";
+      }
+    } else if ((b1 & 0xf0) === 0xe0 && i + 1 < len) {
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      if ((b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80) {
+        const cp = ((b1 & 0x0f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+        out += cp >= 0x800 && (cp < 0xd800 || cp > 0xdfff) ? String.fromCharCode(cp) : "\ufffd";
+      } else {
+        out += "\ufffd";
+      }
+    } else if ((b1 & 0xf8) === 0xf0 && i + 2 < len) {
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      const b4 = bytes[i++];
+      if ((b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80 && (b4 & 0xc0) === 0x80) {
+        let cp = ((b1 & 0x07) << 18) | ((b2 & 0x3f) << 12) | ((b3 & 0x3f) << 6) | (b4 & 0x3f);
+        if (cp >= 0x10000 && cp <= 0x10ffff) {
+          cp -= 0x10000;
+          out += String.fromCharCode(0xd800 | (cp >> 10), 0xdc00 | (cp & 0x3ff));
+        } else {
+          out += "\ufffd";
+        }
+      } else {
+        out += "\ufffd";
+      }
+    } else {
+      out += "\ufffd";
+    }
+  }
+  return out;
+}
+
 function decodeMessageText(raw) {
   if (typeof raw === "string") return raw;
   if (raw instanceof Uint8Array) {
-    return new TextDecoder().decode(raw);
+    if (typeof TextDecoder === "function") {
+      return new TextDecoder().decode(raw);
+    }
+    return decodeUtf8BytesFallback(raw);
   }
   return String(raw ?? "");
 }
@@ -67,6 +171,7 @@ export class KeepClient {
     this.readWsConfig = opts.readWsConfig || (() => defaultReadWsConfig(this.session));
     this.connectSocket = opts.connectSocket || ((url) => WebSocket.connect(url));
     this.autoReconnect = opts.autoReconnect !== false;
+    this.timerProvider = opts.timerProvider || null;
 
     this._ws = null;
     this._closed = false;
@@ -134,7 +239,7 @@ export class KeepClient {
 
   _rejectAllPending(code, message) {
     for (const [, p] of this._pending) {
-      clearTimeout(p.timer);
+      p.cancelTimer?.();
       p.reject(new KeepClientError(code, message));
     }
     this._pending.clear();
@@ -166,7 +271,7 @@ export class KeepClient {
       });
     }
     if (this._reconnectTimer) {
-      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer();
       this._reconnectTimer = null;
     }
 
@@ -192,7 +297,7 @@ export class KeepClient {
     if (keepReconnectFalse) this._closed = true;
     this._gen++;
     if (this._reconnectTimer) {
-      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer();
       this._reconnectTimer = null;
     }
     const ws = this._ws;
@@ -357,7 +462,7 @@ export class KeepClient {
           const pending = this._pending.get(String(msg.id));
           if (pending) {
             this._pending.delete(String(msg.id));
-            clearTimeout(pending.timer);
+            pending.cancelTimer?.();
             if (msg.ok) {
               pending.resolve(msg.result);
             } else {
@@ -399,14 +504,21 @@ export class KeepClient {
 
   _scheduleRetry(gen, delayMs) {
     if (!this.autoReconnect || this._closed || gen !== this._gen) return;
-    if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
-    this._backoffMs = Math.min(MAX_RECONNECT_MS, Math.max(MIN_RECONNECT_MS, this._backoffMs * 2));
-    this._reconnectTimer = setTimeout(() => {
+    if (this._reconnectTimer) {
+      this._reconnectTimer();
       this._reconnectTimer = null;
-      if (!this._closed && gen === this._gen) {
-        this._runLifecycle(gen);
-      }
-    }, delayMs);
+    }
+    this._backoffMs = Math.min(MAX_RECONNECT_MS, Math.max(MIN_RECONNECT_MS, this._backoffMs * 2));
+    this._reconnectTimer = scheduleSafeTimer(
+      delayMs,
+      () => {
+        this._reconnectTimer = null;
+        if (!this._closed && gen === this._gen) {
+          this._runLifecycle(gen);
+        }
+      },
+      this.timerProvider
+    );
   }
 
   async request(method, params = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
@@ -422,14 +534,18 @@ export class KeepClient {
     }
     const id = `r-${this._nextId++}`;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this._pending.delete(id);
-        reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      this._pending.set(id, { resolve, reject, timer });
+      const cancelTimer = scheduleSafeTimer(
+        timeoutMs,
+        () => {
+          this._pending.delete(id);
+          reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
+        },
+        this.timerProvider
+      );
+      this._pending.set(id, { resolve, reject, cancelTimer });
       this._enqueueWrite(ws, { type: "req", id, method, params }).catch((err) => {
         if (this._pending.has(id)) {
-          clearTimeout(timer);
+          cancelTimer();
           this._pending.delete(id);
           reject(err);
         }

@@ -25,6 +25,7 @@ import {
   removeProject,
   startDaemonSync,
   stopDaemonSync,
+  bindModTimerContext,
   checkPendingDaemonReconnect,
   flushDaemonRpcOutbox,
   syncHostChrome,
@@ -133,11 +134,14 @@ export default class KeepSidebar extends View {
     this.lastMachinesSig = "";
     this.workTickScheduled = false;
     this.workTickGen = 0;
+    this._toastTimerId = null;
+    this._toastTimerGen = 0;
     this._filterPress = null;
     this._snoozePress = null;
     this._modelCache = null;
     this._lastSearchFirstMatch = null;
     this.viewH = 0;
+    this._unbindTimer = bindModTimerContext(cx);
 
     this.createSearchInput();
 
@@ -242,9 +246,51 @@ export default class KeepSidebar extends View {
   close() {
     this._closed = true;
     stopDaemonSync({ disconnect: true });
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     this.workTickGen++;
     this.workTickScheduled = false;
+    this._toastTimerGen++;
+    this._toastTimerId = null;
     this.search?.release();
+  }
+
+  syncToastTimer(toast, now, cx) {
+    if (checking() || this._closed || !toast) {
+      if (this._toastTimerId) {
+        this._toastTimerGen++;
+        this._toastTimerId = null;
+      }
+      return;
+    }
+    const expiresAt = Number(toast.expiresAt) || ((Number(toast.createdAt) || now) + 5000);
+    const rem = expiresAt - now;
+    if (rem <= 0) {
+      const expKey = `exp:${toast.id}`;
+      if (this._toastTimerId === expKey) return;
+      this._toastTimerId = expKey;
+      const gen = ++this._toastTimerGen;
+      cx.timer.after(0, (c2) => {
+        if (this._closed || this._toastTimerGen !== gen) return;
+        this._toastTimerId = null;
+        if (getState().ui.toast?.id === toast.id) {
+          clearToast();
+          c2.notify();
+        }
+      });
+      return;
+    }
+    if (this._toastTimerId === toast.id) return;
+    this._toastTimerId = toast.id;
+    const gen = ++this._toastTimerGen;
+    cx.timer.after(rem + 25, (c2) => {
+      if (this._closed || this._toastTimerGen !== gen) return;
+      this._toastTimerId = null;
+      if (getState().ui.toast?.id === toast.id) {
+        clearToast();
+        c2.notify();
+      }
+    });
   }
 
   syncWorkingTimer(workingItems, now, cx) {
@@ -840,6 +886,7 @@ export default class KeepSidebar extends View {
     if (!checking()) {
       checkPendingDaemonReconnect();
       flushDaemonRpcOutbox(cx);
+      this.syncToastTimer(st.ui?.toast || null, now, cx);
     }
     const dStatus = getDaemonStatus();
     const dPeers = getDaemonPeers();

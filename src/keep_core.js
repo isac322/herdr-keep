@@ -5,7 +5,7 @@ import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import * as fs from "fs/promises";
 import { MESSAGES, SUPPORTED_LOCALES, normalizeLocale, translate } from "./keep_i18n.js";
-import { KeepClient, KeepClientError, CLIENT_SCHEMA_VERSION, CLIENT_RELEASE_VERSION } from "./keep_client.js";
+import { KeepClient, KeepClientError, scheduleSafeTimer, setDefaultTimerProvider, CLIENT_SCHEMA_VERSION, CLIENT_RELEASE_VERSION } from "./keep_client.js";
 
 export { CLIENT_SCHEMA_VERSION, CLIENT_RELEASE_VERSION };
 import {
@@ -79,15 +79,15 @@ export const UI = {
   },
   barH: 46,
   panelHeadH: 42,
-  dlgHeadH: 44,
-  dlgFootH: 44,
-  colHeadH: 32,
-  rowH: 38,
-  btnH: 34,
-  btnSmH: 30,
-  iconBtn: 32,
-  icon: 16,
-  iconSm: 14,
+  dlgHeadH: 36,
+  dlgFootH: 36,
+  colHeadH: 26,
+  rowH: 30,
+  btnH: 28,
+  btnSmH: 24,
+  iconBtn: 28,
+  icon: 14,
+  iconSm: 13,
   popupPad: 0,
   popupPadTop: 0,
   popupPadBottom: 0,
@@ -195,8 +195,35 @@ export function openExternalUrl(url, cx = null) {
   else exec("xdg-open", [u]).catch(() => {});
 }
 
+function encodeUtf8BytesFallback(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    let cp = str.charCodeAt(i);
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + (((cp - 0xd800) << 10) | (next - 0xdc00));
+        i++;
+        bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else {
+        bytes.push(0xef, 0xbf, 0xbd);
+      }
+    } else if (cp >= 0xd800 && cp <= 0xdfff) {
+      bytes.push(0xef, 0xbf, 0xbd);
+    } else {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
 function utf8ToBase64(str) {
-  const bytes = new TextEncoder().encode(String(str ?? ""));
+  const s = String(str ?? "");
+  const bytes = typeof TextEncoder === "function" ? new TextEncoder().encode(s) : encodeUtf8BytesFallback(s);
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) {
     bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -953,7 +980,7 @@ export function zedBtn(
   { id, label, icon = null, kbd = null, variant = "default", size = "sm", flush = false, minW = null, onClick, onMouseDown = null, tooltip = null, disabled = false }
 ) {
   const h = size === "xs" ? UI.btnSmH : UI.btnH;
-  const px = flush ? 16 : size === "xs" ? 11 : 14;
+  const px = flush ? 12 : size === "xs" ? 9 : 11;
   let bg = c.raised;
   let fg = c.fg;
   let hovBg = c.hover;
@@ -990,7 +1017,7 @@ export function zedBtn(
     .px(px)
     .rounded(0)
     .bg(bg)
-    .gap(6)
+    .gap(5)
     .items_center()
     .justify_center();
 
@@ -1015,7 +1042,7 @@ export function zedBtn(
     el = el.opacity(0.55);
   }
 
-  if (icon) el = el.child(svg(I(icon)).w(size === "xs" ? UI.iconSm : 15).h(size === "xs" ? UI.iconSm : 15).text_color(fg));
+  if (icon) el = el.child(svg(I(icon)).w(size === "xs" ? UI.iconSm : 14).h(size === "xs" ? UI.iconSm : 14).text_color(fg));
   if (label != null && label !== "") {
     let lbl = div()
       .text_size(size === "xs" ? UI.fsSub : UI.fsControl)
@@ -1095,7 +1122,7 @@ export function zedPill(c, { id = null, label, tone = "neutral", dot = false, pu
     violet: { bg: c.violetSurface, fg: c.violet },
   };
   const t = tones[tone] || tones.neutral;
-  let el = h_flex().flex_none().h(26).px(8).rounded(3).bg(t.bg).items_center().gap(5);
+  let el = h_flex().flex_none().h(22).px(7).rounded(3).bg(t.bg).items_center().gap(4);
   if (id) el = el.id(id);
   if (tooltip && id) el = el.tooltip(tooltip);
   if (onClick && id) {
@@ -1106,12 +1133,12 @@ export function zedPill(c, { id = null, label, tone = "neutral", dot = false, pu
       .on_click(onClick);
   }
   if (dot) {
-    let dotEl = div().w(6).h(6).rounded_full().bg(t.fg);
+    let dotEl = div().w(5).h(5).rounded_full().bg(t.fg);
     if (pulseDot) dotEl = dotEl.loop("opacity", { from: 0.4, to: 1, period: 1150 });
     el = el.child(dotEl);
   }
   if (icon) {
-    let iconEl = svg(I(icon)).w(13).h(13).flex_none().text_color(t.fg);
+    let iconEl = svg(I(icon)).w(12).h(12).flex_none().text_color(t.fg);
     if (spin) iconEl = iconEl.spin(900);
     el = el.child(iconEl);
   }
@@ -1127,7 +1154,7 @@ export function zedColHead(c, leftLabel, rightEl = null, borderTop = false) {
     .flex_none()
     .w_full()
     .h(UI.colHeadH)
-    .px(14)
+    .px(12)
     .bg(c.chrome)
     .when(borderTop, (x) => x.mt(4))
     .items_center()
@@ -1145,17 +1172,17 @@ export function zedDlgHead(c, { icon = null, iconColor = null, title, rightEl = 
     .flex_none()
     .w_full()
     .h(UI.dlgHeadH)
-    .pl(14)
+    .pl(12)
     .pr(0)
     .bg(c.chrome)
     .items_stretch()
     .justify_between()
-    .gap(8)
+    .gap(6)
     .child(
       h_flex()
         .flex_1()
         .min_w(0)
-        .gap(8)
+        .gap(7)
         .items_center()
         .when(Boolean(icon), (el) => el.child(svg(I(icon)).w(UI.icon).h(UI.icon).text_color(iconColor || c.muted)))
         .child(div().text_size(UI.fsTitle).font_semibold().text_color(c.fg).truncate().child(title || ""))
@@ -1168,7 +1195,7 @@ export function zedDlgHead(c, { icon = null, iconColor = null, title, rightEl = 
         .items_stretch()
         .when(Boolean(rightEl), (el) => el.child(h_flex().h_full().items_center().child(rightEl)))
         .when(Boolean(onClose), (el) =>
-          el.child(zedIconBtn(c, { id: closeId, icon: "x", tip: t("common.close"), size: UI.dlgHeadH, iconSize: 15, flush: true, bg: c.raised, onClick: onClose }))
+          el.child(zedIconBtn(c, { id: closeId, icon: "x", tip: t("common.close"), size: UI.dlgHeadH, iconSize: 14, flush: true, bg: c.raised, onClick: onClose }))
         )
     );
 }
@@ -1178,12 +1205,12 @@ export function zedDlgFoot(c, { leftEl = null, rightEl = null }) {
     .flex_none()
     .w_full()
     .h(UI.dlgFootH)
-    .pl(14)
+    .pl(12)
     .pr(0)
     .bg(c.chrome)
     .items_stretch()
     .justify_between()
-    .gap(10)
+    .gap(8)
     .child(div().flex_1().min_w(0).flex().items_center().when(Boolean(leftEl), (el) => el.child(leftEl)))
     .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().h_full().gap(0).items_stretch().child(rightEl)));
 }
@@ -1816,7 +1843,11 @@ let _syncUnsubEvent = null;
 let _daemonSnapshotPromise = null;
 let _lastSyncedLocalCoreId = null;
 let _lastHandledReconnectTs = 0;
-let _toastTimer = null;
+let _cancelToastTimer = null;
+let _cancelOutboxRetryTimer = null;
+let _outboxRetryBackoffMs = 1500;
+let _syncTimerProvider = null;
+const _modTimerEntries = [];
 const _daemonHomeCache = new Map();
 const _daemonHomePending = new Map();
 const _lastSeqByCore = new Map();
@@ -1826,12 +1857,136 @@ const _resumingTabs = new Set();
 const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
 const OUTBOX_MAX_ENTRIES = 200;
 const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
-const PERMANENT_OUTBOX_ERR_CODES = new Set(["invalid_params", "unknown_method", "not_found"]);
+const OUTBOX_RETRY_MIN_MS = 1500;
+const OUTBOX_RETRY_MAX_MS = 10000;
+const TRANSIENT_OUTBOX_ERR_CODES = new Set([
+  "target_offline",
+  "peer_offline",
+  "disconnected",
+  "daemon_offline",
+  "connect_failed",
+  "timeout",
+  "handshake_failed",
+]);
+const PERMANENT_OUTBOX_ERR_CODES = new Set([
+  "invalid_params",
+  "unknown_method",
+  "not_found",
+  "peer_not_installed",
+  "peer_version_incompatible",
+  "unauthorized",
+  "server_too_old",
+  "client_too_old",
+]);
+const SILENT_OUTBOX_METHODS = new Set(["thread.mark_seen", "thread.ack_dormant_pane"]);
 let _outboxSeq = 0;
 let _outboxFlushRunning = false;
 let _localStartAttemptedAt = 0;
 let _localStartInFlight = false;
 const _syncedMachines = new Set();
+
+function makeTimerProviderFromCx(cx) {
+  if (!cx) return null;
+  const hasSleep = typeof cx.sleep === "function";
+  const hasAfter = typeof cx.timer?.after === "function";
+  if (!hasSleep && !hasAfter) return null;
+  return {
+    sleep: hasSleep ? (ms) => cx.sleep(ms) : null,
+    after: hasAfter ? (ms, cb) => cx.timer.after(ms, cb) : null,
+  };
+}
+
+function syncDefaultTimerProvider() {
+  for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
+    const entry = _modTimerEntries[i];
+    if (!entry?.disposed && typeof entry.provider?.sleep === "function") {
+      setDefaultTimerProvider(entry.provider);
+      return entry.provider;
+    }
+  }
+  if (typeof _syncTimerProvider?.sleep === "function") {
+    setDefaultTimerProvider(_syncTimerProvider);
+    return _syncTimerProvider;
+  }
+  for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
+    const entry = _modTimerEntries[i];
+    if (!entry?.disposed && entry.provider) {
+      setDefaultTimerProvider(entry.provider);
+      return entry.provider;
+    }
+  }
+  setDefaultTimerProvider(_syncTimerProvider);
+  return _syncTimerProvider;
+}
+
+/**
+ * Binds a GPUI mod view context so KeepClient timers work without global setTimeout.
+ */
+export function bindModTimerContext(cx) {
+  if ((typeof checking === "function" && checking()) || !cx) {
+    return () => {};
+  }
+  const entry = {
+    disposed: false,
+    provider: makeTimerProviderFromCx(cx),
+  };
+  _modTimerEntries.push(entry);
+  syncDefaultTimerProvider();
+
+  if (typeof cx.spawn === "function" && !entry.provider?.sleep) {
+    try {
+      cx.spawn(async (cAsync) => {
+        if (entry.disposed) return;
+        const asyncProv = makeTimerProviderFromCx(cAsync);
+        if (asyncProv) {
+          entry.provider = {
+            sleep: asyncProv.sleep
+              ? (ms) => {
+                  if (entry.disposed) return new Promise(() => {});
+                  return asyncProv.sleep(ms);
+                }
+              : null,
+            after: asyncProv.after || entry.provider?.after || null,
+          };
+          syncDefaultTimerProvider();
+        }
+      });
+    } catch {}
+  }
+
+  return () => {
+    entry.disposed = true;
+    const idx = _modTimerEntries.indexOf(entry);
+    if (idx >= 0) _modTimerEntries.splice(idx, 1);
+    syncDefaultTimerProvider();
+  };
+}
+
+function clearOutboxRetryTimer() {
+  if (_cancelOutboxRetryTimer) {
+    _cancelOutboxRetryTimer();
+    _cancelOutboxRetryTimer = null;
+  }
+}
+
+function scheduleOutboxRetry(cx = null) {
+  if (typeof checking === "function" && checking()) return;
+  if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected() || _cancelOutboxRetryTimer) {
+    return;
+  }
+  const delay = _outboxRetryBackoffMs;
+  _outboxRetryBackoffMs = Math.min(OUTBOX_RETRY_MAX_MS, Math.round(_outboxRetryBackoffMs * 1.8));
+  _cancelOutboxRetryTimer = scheduleSafeTimer(
+    delay,
+    () => {
+      _cancelOutboxRetryTimer = null;
+      if (_daemonSyncOwner && _daemonClient && _daemonClient.isConnected() && readRpcOutbox().length > 0) {
+        flushDaemonRpcOutbox(cx).catch(() => {});
+      }
+    },
+    syncDefaultTimerProvider()
+  );
+}
 
 function toRpcTargetParams(target) {
   if (!target) return {};
@@ -1906,9 +2061,15 @@ export async function flushDaemonRpcOutbox(cx = null) {
     return 0;
   }
   const snapshot = readRpcOutbox();
-  if (snapshot.length === 0) return 0;
+  if (snapshot.length === 0) {
+    clearOutboxRetryTimer();
+    _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
+    return 0;
+  }
   _outboxFlushRunning = true;
   let flushed = 0;
+  let droppedUserFacingErr = null;
+  let hasTransientBlocked = false;
   try {
     const blockedTargets = new Set();
     for (const entry of snapshot) {
@@ -1924,10 +2085,15 @@ export async function flushDaemonRpcOutbox(cx = null) {
         removeOutboxEntryById(entry.id);
         flushed++;
       } catch (err) {
-        const code = err?.code || "";
-        if (PERMANENT_OUTBOX_ERR_CODES.has(code)) {
+        const code = typeof err?.code === "string" ? err.code : "";
+        const isTransient = TRANSIENT_OUTBOX_ERR_CODES.has(code);
+        if (!isTransient || PERMANENT_OUTBOX_ERR_CODES.has(code)) {
           removeOutboxEntryById(entry.id);
+          if (!SILENT_OUTBOX_METHODS.has(entry.method) && !droppedUserFacingErr) {
+            droppedUserFacingErr = err?.message || code || t("daemon.offline");
+          }
         } else {
+          hasTransientBlocked = true;
           blockedTargets.add(targetKey);
         }
       }
@@ -1936,9 +2102,22 @@ export async function flushDaemonRpcOutbox(cx = null) {
   } finally {
     _outboxFlushRunning = false;
   }
+  if (droppedUserFacingErr) {
+    showToast(droppedUserFacingErr);
+    syncSnapshotFromDaemon(cx).catch(() => {});
+  }
+  if (flushed > 0) {
+    _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
+  }
   // If another popup queued while flushing on a live connection, drain once more.
   if (flushed > 0 && _daemonSyncOwner && _daemonClient && _daemonClient.isConnected() && readRpcOutbox().length > 0) {
     return flushed + (await flushDaemonRpcOutbox(cx));
+  }
+  if (hasTransientBlocked || readRpcOutbox().length > 0) {
+    scheduleOutboxRetry(cx);
+  } else {
+    clearOutboxRetryTimer();
+    _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
   }
   return flushed;
 }
@@ -2560,6 +2739,10 @@ export function startDaemonSync(cx = null) {
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;
+  _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
+  clearOutboxRetryTimer();
+  _syncTimerProvider = makeTimerProviderFromCx(cx);
+  syncDefaultTimerProvider();
   _daemonClient = new KeepClient({
     clientKind: "herdr-app",
     clientName: "herdr-keep",
@@ -2583,6 +2766,7 @@ export function startDaemonSync(cx = null) {
     if (!ev || ev.type !== "event") return;
     if (ev.event === "state.snapshot") {
       applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+      flushDaemonRpcOutbox(cx).catch(() => {});
     } else if (ev.event === "state.patch") {
       applyStatePatchEvent(ev);
     } else if (ev.event === "peer.status" && ev.data) {
@@ -2591,6 +2775,11 @@ export function startDaemonSync(cx = null) {
       if (idx >= 0) peers[idx] = ev.data;
       else peers.push(ev.data);
       setShared("keep.daemonPeers", peers);
+      if (ev.data.state === "connected") {
+        clearOutboxRetryTimer();
+        _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
+        flushDaemonRpcOutbox(cx).catch(() => {});
+      }
     } else if (ev.event === "cleanup.status" && ev.data?.cleanup) {
       mutateState((d) => {
         d.cleanup = { ...(d.cleanup || {}), ...ev.data.cleanup };
@@ -2605,6 +2794,9 @@ export function startDaemonSync(cx = null) {
 
 export function stopDaemonSync({ disconnect = true } = {}) {
   _daemonSyncOwner = false;
+  clearOutboxRetryTimer();
+  _syncTimerProvider = null;
+  syncDefaultTimerProvider();
   try { _syncUnsubStatus?.(); } catch {}
   try { _syncUnsubEvent?.(); } catch {}
   _syncUnsubStatus = null;
@@ -2614,6 +2806,7 @@ export function stopDaemonSync({ disconnect = true } = {}) {
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;
+  _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
   if (disconnect && _daemonClient) {
     _daemonClient.disconnect({ keepReconnectFalse: true }).catch(() => {});
     _daemonClient = null;
@@ -2762,27 +2955,28 @@ export function setUi(patch) {
 
 export function showToast(message, undoAction = null) {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  if (_toastTimer) {
-    clearTimeout(_toastTimer);
-    _toastTimer = null;
+  if (_cancelToastTimer) {
+    _cancelToastTimer();
+    _cancelToastTimer = null;
   }
+  const now = Date.now();
   mutateState((st) => {
-    st.ui.toast = { id, message, undoAction, createdAt: Date.now() };
+    st.ui.toast = { id, message, undoAction, createdAt: now, expiresAt: now + 5000 };
   });
   if (!(typeof checking === "function" && checking())) {
-    _toastTimer = setTimeout(() => {
-      _toastTimer = null;
+    _cancelToastTimer = scheduleSafeTimer(5000, () => {
+      _cancelToastTimer = null;
       if (getState().ui.toast?.id === id) {
         clearToast();
       }
-    }, 5000);
+    });
   }
 }
 
 export function clearToast() {
-  if (_toastTimer) {
-    clearTimeout(_toastTimer);
-    _toastTimer = null;
+  if (_cancelToastTimer) {
+    _cancelToastTimer();
+    _cancelToastTimer = null;
   }
   setUi({ toast: null });
 }
@@ -4315,6 +4509,7 @@ export function pinThread(tabId) {
     method: "thread.pin",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), pinned: true },
     threadKey: tabId,
+    dedupeKey: `pin:${tabId}`,
     patch: {
       pinnedAt: now,
       snoozedUntil: null,
@@ -4355,6 +4550,7 @@ export function unpinThread(tabId, skipConfirm = false) {
     method: "thread.pin",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), pinned: false },
     threadKey: tabId,
+    dedupeKey: `pin:${tabId}`,
     patch: { pinnedAt: null },
   });
 }
@@ -4396,6 +4592,7 @@ export function settleThread(tabId, reason = "manual") {
     method: "thread.settle",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), settled: true, reason },
     threadKey: tabId,
+    dedupeKey: `settle:${tabId}`,
     patch: {
       settled: true,
       settledAt: now,
@@ -4433,6 +4630,7 @@ export function unsettleThread(tabId, { skipAutoResume = false } = {}) {
     method: "thread.settle",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), settled: false, reason: null },
     threadKey: tabId,
+    dedupeKey: `settle:${tabId}`,
     patch: { settled: false, settledAt: null, settledReason: null, settledWhileWorking: false },
   });
   if (shouldResume) {
@@ -4461,6 +4659,7 @@ export function snoozeThread(tabId, untilMs) {
     method: "thread.snooze",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), until_ms: untilMs },
     threadKey: tabId,
+    dedupeKey: `snooze:${tabId}`,
     patch: {
       snoozedUntil: untilMs,
       snoozedAt: now,
@@ -4499,6 +4698,7 @@ export function wakeThread(tabId) {
     method: "thread.wake",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine) },
     threadKey: tabId,
+    dedupeKey: `snooze:${tabId}`,
     patch: {
       snoozedUntil: null,
       snoozedAt: null,
@@ -4521,6 +4721,7 @@ export function dismissWoke(tabId) {
     method: "thread.dismiss_woke",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine) },
     threadKey: tabId,
+    dedupeKey: `dismiss_woke:${tabId}`,
     patch: { wokeFromSnooze: false },
   });
 }
@@ -4541,6 +4742,7 @@ export function markUnread(tabId, unread = true) {
     method: "thread.mark_unread",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), unread },
     threadKey: tabId,
+    dedupeKey: `mark_unread:${tabId}`,
     patch: unread ? { unread: true } : { unread: false, ...(nextSeenTurn !== undefined ? { seenTurn: nextSeenTurn } : {}) },
   });
 }
@@ -4583,6 +4785,7 @@ export function archiveThread(tabId, skipConfirm = false) {
     method: "thread.archive",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), archived: true },
     threadKey: tabId,
+    dedupeKey: `archive:${tabId}`,
     patch: {
       archivedAt: now,
       settled: true,
@@ -4612,6 +4815,7 @@ export function unarchiveThread(tabId) {
     method: "thread.archive",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), archived: false },
     threadKey: tabId,
+    dedupeKey: `archive:${tabId}`,
     patch: { archivedAt: null, settled: false, settledAt: null },
   });
 }
@@ -5632,6 +5836,7 @@ export function handleUndoToast() {
         reason: act.prev.settledReason || null,
       },
       threadKey: act.tabId,
+      dedupeKey: `settle:${act.tabId}`,
       patch: {
         settled: Boolean(act.prev.settled),
         settledAt: act.prev.settledAt ?? null,

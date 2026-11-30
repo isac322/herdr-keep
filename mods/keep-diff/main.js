@@ -1,10 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout, watchFolder, home, checking } from "herdr";
-import { C, I, UI, hostCodeFont, getState, getPanelAnim, isPanelOpen, findLayoutNode, fetchGitDiff, isWindowsDriveRoot, zedIconBtn, t } from "./keep_core.js";
+import { C, I, UI, hostCodeFont, bindModTimerContext, getState, getPanelAnim, isPanelOpen, findLayoutNode, fetchGitDiff, isWindowsDriveRoot, zedIconBtn, t } from "./keep_core.js";
 
 export default class KeepDiff extends View {
-  init(_props, _cx) {
+  init(_props, cx) {
+    this._unbindTimer = bindModTimerContext(cx);
     this._closed = false;
     this.cwd = null;
     this.machine = null;
@@ -22,6 +23,8 @@ export default class KeepDiff extends View {
 
   close() {
     this._closed = true;
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     this.stopWatch();
   }
 

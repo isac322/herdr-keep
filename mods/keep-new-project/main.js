@@ -25,6 +25,7 @@ import {
   zedBtn,
   zedKbd,
   zedDialogFrame,
+  bindModTimerContext,
   t,
 } from "./keep_core.js";
 import { FolderBrowserController } from "./keep_folder_browser.js";
@@ -61,6 +62,7 @@ export default class KeepNewProject extends View {
     this.queryInput.on("submit", (_e, c2) => this.submit(c2));
 
     this.handle = cx.focus_handle();
+    this._unbindTimer = bindModTimerContext(cx);
     if (this.browsing) {
       this.browser.filterInput.focus();
     } else {
@@ -95,6 +97,8 @@ export default class KeepNewProject extends View {
 
   close() {
     this._closed = true;
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     this.queryInput?.release();
     this.browser?.release();
     this.handle?.release();
@@ -289,8 +293,8 @@ export default class KeepNewProject extends View {
     if (this.browsing) {
       return zedDialogFrame(c, {
         id: "keep-new-project-card",
-        width: 700,
-        height: 530,
+        width: 600,
+        height: 440,
         onClose: () => {
           this.browsing = false;
           this.queryInput.focus();
@@ -330,8 +334,8 @@ export default class KeepNewProject extends View {
 
     return zedDialogFrame(c, {
       id: "keep-new-project-card",
-      width: 580,
-      height: 472,
+      width: 520,
+      height: 400,
       onClose: () => closeOverlay(props()?.overlay),
       focusHandle: this.handle,
       onKeyDown: (ev, c2) => {
@@ -369,7 +373,7 @@ export default class KeepNewProject extends View {
       .child(
         h_flex()
           .flex_none()
-          .h(44)
+          .h(36)
           .p(0)
           .gap(0)
           .bg(c.chrome)
@@ -391,8 +395,8 @@ export default class KeepNewProject extends View {
                   return h_flex()
                     .id(`np-m-${m.name || "local"}`)
                     .h_full()
-                    .px(12)
-                    .gap(6)
+                    .px(10)
+                    .gap(5)
                     .items_center()
                     .bg(on ? c.selected : c.chrome)
                     .border_b(on ? 2 : 0)
@@ -402,17 +406,17 @@ export default class KeepNewProject extends View {
                       if (!on) sh.bg(c.hover);
                     })
                     .on_click((_e, c2) => this.selectMachine(m.name, c2))
-                    .child(svg(I(icon)).w(13).h(13).text_color(on ? c.accent : c.muted))
+                    .child(svg(I(icon)).w(12).h(12).text_color(on ? c.accent : c.muted))
                     .child(div().text_size(UI.fsControl).font_medium().text_color(on ? c.fg : c.muted).child(m.name ? `@${m.name}` : m.label))
-                    .when(Boolean(m.name), (el) => el.child(div().w(6).h(6).rounded_full().bg(isOnline ? c.done : c.blocked)));
+                    .when(Boolean(m.name), (el) => el.child(div().w(5).h(5).rounded_full().bg(isOnline ? c.done : c.blocked)));
                 })
               )
               .child(
                 h_flex()
                   .id("np-m-add")
                   .h_full()
-                  .px(10)
-                  .gap(5)
+                  .px(8)
+                  .gap(4)
                   .items_center()
                   .cursor_pointer()
                   .hover((sh) => sh.bg(c.hover))
@@ -431,8 +435,8 @@ export default class KeepNewProject extends View {
               tip: t("common.close"),
               flush: true,
               bg: c.raised,
-              size: 44,
-              iconSize: 15,
+              size: 36,
+              iconSize: 14,
               onClick: () => closeOverlay(props()?.overlay),
             })
           )
@@ -441,7 +445,7 @@ export default class KeepNewProject extends View {
       .child(
         h_flex()
           .flex_none()
-          .h(44)
+          .h(36)
           .p(0)
           .gap(0)
           .bg(c.raised)
@@ -449,13 +453,13 @@ export default class KeepNewProject extends View {
           .child(
             h_flex()
               .flex_none()
-              .w(42)
+              .w(34)
               .h_full()
               .items_center()
               .justify_center()
-              .child(svg(I("search")).w(15).h(15).text_color(c.muted))
+              .child(svg(I("search")).w(14).h(14).text_color(c.muted))
           )
-          .child(Input.new(this.queryInput).flex_1().min_w(0).pr(8).text_size(UI.fsBody).text_color(c.fg))
+          .child(Input.new(this.queryInput).flex_1().min_w(0).pr(6).text_size(UI.fsBody).text_color(c.fg))
           .when(this.query.length > 0, (el) =>
             el.child(
               zedIconBtn(c, {
@@ -463,8 +467,8 @@ export default class KeepNewProject extends View {
                 icon: "x",
                 tip: t("browser.clearFilterTip"),
                 flush: true,
-                size: 38,
-                iconSize: 13,
+                size: 32,
+                iconSize: 12,
                 onClick: (_e, c2) => {
                   this.query = "";
                   this.error = null;
@@ -482,7 +486,7 @@ export default class KeepNewProject extends View {
               label: pickLabel,
               icon: "folder",
               flush: true,
-              minW: 112,
+              minW: 88,
               onClick: (_e, c2) => c2.spawn(async (c3) => this.browse(c3)),
             })
           )
@@ -497,10 +501,10 @@ export default class KeepNewProject extends View {
           .gap(0)
           .bg(c.popover)
           .when(this.scanning && items.length === 0 && !this.query.trim(), (el) =>
-            el.child(div().px(16).py(20).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.scanning")))
+            el.child(div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.scanning")))
           )
           .when(!this.scanning && items.length === 0, (el) =>
-            el.child(div().px(16).py(20).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.noMatches")))
+            el.child(div().px(12).py(14).text_size(UI.fsControl).text_color(c.dim).child(t("newProject.noMatches")))
           )
           .children(
             items.map((item, i) => {
@@ -510,14 +514,14 @@ export default class KeepNewProject extends View {
                 .id(item.id)
                 .w_full()
                 .flex_none()
-                .h(50)
-                .px(14)
+                .h(42)
+                .px(11)
                 .border_l(on ? 3 : 0)
                 .border_color(c.accent)
                 .bg(on ? c.selected : i % 2 === 1 ? c.rowAlt : "#00000000")
                 .items_center()
                 .justify_between()
-                .gap(10)
+                .gap(8)
                 .cursor_pointer()
                 .hover((sh) => {
                   if (!on) sh.bg(c.hover);
@@ -533,26 +537,26 @@ export default class KeepNewProject extends View {
                   h_flex()
                     .flex_1()
                     .min_w(0)
-                    .gap(10)
+                    .gap(8)
                     .items_center()
                     .child(
                       item.icon
                         ? div()
-                            .w(24)
-                            .h(24)
+                            .w(22)
+                            .h(22)
                             .bg(c.raised)
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(svg(I(item.icon)).w(14).h(14).text_color(c.accent))
-                        : renderProjectIcon(item.name, { size: 18, c })
+                            .child(svg(I(item.icon)).w(13).h(13).text_color(c.accent))
+                        : renderProjectIcon(item.name, { size: 16, c })
                     )
                     .child(
                       v_flex()
                         .flex_1()
                         .min_w(0)
-                        .gap(2)
+                        .gap(1)
                         .child(div().text_size(UI.fsBody).font_medium().text_color(on ? c.fg : c.muted).truncate().child(item.name))
                         .child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(item.displayPath || item.path || ""))
                     )
@@ -560,13 +564,13 @@ export default class KeepNewProject extends View {
                 .child(
                   h_flex()
                     .flex_none()
-                    .gap(8)
+                    .gap(6)
                     .items_center()
                     .when(Boolean(badgeTxt), (e2) =>
                       e2.child(
                         div()
-                          .px(8)
-                          .h(22)
+                          .px(6)
+                          .h(19)
                           .bg(c.raised)
                           .flex()
                           .items_center()
@@ -577,7 +581,7 @@ export default class KeepNewProject extends View {
                     )
                     .child(
                       h_flex()
-                        .w(20)
+                        .w(18)
                         .flex_none()
                         .items_center()
                         .justify_center()
@@ -593,12 +597,12 @@ export default class KeepNewProject extends View {
           h_flex()
             .flex_none()
             .w_full()
-            .px(14)
-            .py(8)
-            .gap(8)
+            .px(11)
+            .py(6)
+            .gap(6)
             .bg(c.errorSurface)
             .items_center()
-            .child(svg(I("alert-circle")).w(14).h(14).flex_none().text_color(c.error))
+            .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
             .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.error).truncate().child(this.error))
         )
       )
@@ -607,7 +611,7 @@ export default class KeepNewProject extends View {
         h_flex()
           .flex_none()
           .w_full()
-          .h(46)
+          .h(36)
           .p(0)
           .gap(0)
           .bg(c.chrome)
@@ -617,8 +621,8 @@ export default class KeepNewProject extends View {
             h_flex()
               .id("np-open-tab")
               .h_full()
-              .px(14)
-              .gap(8)
+              .px(11)
+              .gap(6)
               .items_center()
               .bg(this.openTabNow ? c.selected : c.chrome)
               .cursor_pointer()
@@ -628,7 +632,7 @@ export default class KeepNewProject extends View {
                 this.queryInput.focus();
                 c2.notify();
               })
-              .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(13).h(13).text_color(c.accent)))
+              .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(12).h(12).text_color(c.accent)))
               .child(div().text_size(UI.fsControl).font_medium().text_color(this.openTabNow ? c.fg : c.muted).child(t("newProject.openAfterAdd")))
           )
           .child(
@@ -638,7 +642,7 @@ export default class KeepNewProject extends View {
               kbd: this._submitting ? null : "↵",
               variant: "primary",
               flush: true,
-              minW: 120,
+              minW: 96,
               disabled: noMatches || this._submitting,
               onClick: (_e, c2) => this.submit(c2),
             })

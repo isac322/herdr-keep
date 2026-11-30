@@ -1,16 +1,19 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay } from "herdr";
-import { C, UI, t, unpinThread, archiveThread, deleteThread, removeProject, zedBtn, zedDlgHead, zedDlgFoot, zedDialogFrame } from "./keep_core.js";
+import { C, UI, t, bindModTimerContext, unpinThread, archiveThread, deleteThread, removeProject, zedBtn, zedDlgHead, zedDlgFoot, zedDialogFrame } from "./keep_core.js";
 
 export default class KeepConfirm extends View {
   init(_props, cx) {
+    this._unbindTimer = bindModTimerContext(cx);
     this._submitting = false;
     this.handle = cx.focus_handle();
     this.handle.focus();
   }
 
   close() {
+    this._unbindTimer?.();
+    this._unbindTimer = null;
     this.handle?.release();
   }
 
@@ -45,8 +48,8 @@ export default class KeepConfirm extends View {
     };
     return zedDialogFrame(c, {
       id: "keep-confirm-card",
-      width: 480,
-      height: 224,
+      width: 420,
+      height: 184,
       modal: true,
       onClose: () => {
         if (!this._submitting) closeOverlay(p.overlay);
@@ -74,8 +77,8 @@ export default class KeepConfirm extends View {
         .child(
           v_flex()
             .flex_1()
-            .px(18)
-            .py(16)
+            .px(14)
+            .py(12)
             .bg(c.popover)
             .justify_center()
             .child(div().text_size(UI.fsBody).text_color(c.muted).child(p.message || t("confirm.defaultMsg")))
@@ -92,7 +95,7 @@ export default class KeepConfirm extends View {
                   id: "confirm-cancel",
                   label: t("common.cancel"),
                   flush: true,
-                  minW: 88,
+                  minW: 72,
                   disabled: this._submitting,
                   onClick: () => closeOverlay(p.overlay),
                 })
@@ -103,7 +106,7 @@ export default class KeepConfirm extends View {
                   label: p.confirmLabel || t("common.confirm"),
                   variant: p.destructive ? "danger" : "primary",
                   flush: true,
-                  minW: 104,
+                  minW: 86,
                   disabled: this._submitting,
                   onClick: (_e, c2) => triggerConfirm(c2),
                 })

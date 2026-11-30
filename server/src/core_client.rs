@@ -28,6 +28,7 @@ pub struct CoreTerminal {
     pub argv: Vec<String>,
     pub changed_at: Option<i64>,
     pub working_since: Option<i64>,
+    pub created_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -785,6 +786,9 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                 if let Some(turn) = payload.get("turn").and_then(|v| v.as_i64()) {
                     entry.turn = turn;
                 }
+                if let Some(created_ms) = payload.get("created_ms").and_then(|v| v.as_i64()) {
+                    entry.created_ms = Some(created_ms);
+                }
                 if kind == "foreground" {
                     if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
                         entry.program = name.to_string();
@@ -1103,6 +1107,7 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         argv,
         changed_at: v.get("changed_at").and_then(|x| x.as_i64()),
         working_since: v.get("working_since").and_then(|x| x.as_i64()),
+        created_ms: v.get("created_ms").and_then(|x| x.as_i64()),
     };
     let status_ms = v
         .get("status_ms")
@@ -1475,15 +1480,44 @@ mod tests {
         .expect("parse terminal without status_ms");
         assert_eq!(without_ms.status, "working");
         assert_eq!(without_ms.working_since, None);
+        assert_eq!(without_ms.created_ms, None);
 
         let with_ms = parse_terminal(&json!({
             "address": "t-withms",
             "status": { "app": "claude", "state": "working" },
             "status_ms": 999_888i64,
+            "created_ms": 1_795_951_000_123i64,
             "turn": 2
         }))
         .expect("parse terminal with status_ms");
         assert_eq!(with_ms.status, "working");
         assert_eq!(with_ms.working_since, Some(999_888i64));
+        assert_eq!(with_ms.created_ms, Some(1_795_951_000_123i64));
+    }
+
+    #[tokio::test]
+    async fn applies_created_ms_from_record_event_payload() {
+        let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "created",
+                    "terminal": "t-rec",
+                    "data": {
+                        "record": {
+                            "address": "t-rec",
+                            "cwd": "/tmp/repo",
+                            "created_ms": 1_796_000_111_222i64,
+                            "turn": 0
+                        }
+                    }
+                }),
+            )
+            .await
+        );
+        let snap = client.snapshot().await;
+        let t = snap.terminals.get("t-rec").expect("t-rec present");
+        assert_eq!(t.created_ms, Some(1_796_000_111_222i64));
     }
 }

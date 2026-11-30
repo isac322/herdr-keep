@@ -32,10 +32,17 @@ import {
   zedBtn,
   zedPill,
   t,
+  bindModTimerContext,
 } from "./keep_core.js";
 
 export default class KeepHeader extends View {
+  close() {
+    this._unbindTimer?.();
+    this._unbindTimer = null;
+  }
+
   init(_props, cx) {
+    this._unbindTimer = bindModTimerContext(cx);
     this._titlePress = null;
     this._snoozePress = null;
     this._morePress = null;
@@ -292,8 +299,8 @@ export default class KeepHeader extends View {
             el.child(
               h_flex()
                 .flex_none()
-                .h(26)
-                .px(8)
+                .h(22)
+                .px(7)
                 .bg(c.raised)
                 .items_center()
                 .gap(5)
