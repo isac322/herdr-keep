@@ -848,9 +848,14 @@ impl Hub {
             } => {
                 let now = now_ms();
                 let mut m = self.get_or_init_thread(&tab_id, now);
+                let target_seen = seen_turn.max(m.last_turn);
+                if !m.unread && m.seen_turn >= target_seen {
+                    let seq = self.store.head_seq().unwrap_or(0);
+                    return Ok(json!({ "seq": seq, "thread": m }));
+                }
                 m.unread = false;
-                m.seen_turn = seen_turn.max(m.last_turn);
-                m.updated_at = now;
+                m.seen_turn = target_seen;
+                // Preserve updated_at / last_activity_at: clicking to read must not bump activity order.
                 let ev = self.save_and_emit_thread(&core_id, &m)?;
                 Ok(json!({ "seq": ev.seq, "thread": m }))
             }
@@ -2964,5 +2969,125 @@ mod tests {
         assert!(!stored.unread);
         assert_eq!(res["thread"]["settledWhileWorking"], json!(true));
         assert_eq!(res["thread"]["unread"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn test_thread_mark_seen_preserves_timestamps_and_noops_when_seen() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let created_ts = 1_700_000_000_000i64;
+        let orig_updated = 1_700_000_050_000i64;
+        let orig_activity = 1_700_000_040_000i64;
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-seen".into(),
+                space_id: "sp-1".into(),
+                title: "Seen Thread".into(),
+                title_source: "manual".into(),
+                _last_seen_tab_name: String::new(),
+                jsonl_title: String::new(),
+                jsonl_title_checked_at: 0,
+                session_discovery_checked_at: 0,
+                created_at: created_ts,
+                updated_at: orig_updated,
+                last_activity_at: orig_activity,
+                last_status: "idle".into(),
+                working_since: None,
+                working_left_at: None,
+                settled: false,
+                settled_at: None,
+                settled_reason: None,
+                settled_while_working: false,
+                snoozed_until: None,
+                snoozed_at: None,
+                woke_from_snooze: false,
+                pinned_at: None,
+                archived_at: None,
+                seen_turn: 2,
+                last_turn: 5,
+                unread: true,
+                unloaded: false,
+                unloaded_at: None,
+                dormant_pane_synced: true,
+                pending_close_panes: vec![],
+                snapshot: None,
+            })
+            .expect("seed tb-seen");
+
+        let (shutdown_tx, _) = watch::channel(false);
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-local".into()),
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut paths = DaemonPaths::resolve(Some("test"), Some(0));
+        paths.app_home = tmp.path().to_path_buf();
+        let hub = Arc::new(Hub {
+            paths,
+            store: Arc::clone(&store),
+            core_client,
+            git_pr,
+            events,
+            local_core_id: RwLock::new("core-local".into()),
+            cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
+            scheduler_notify: Arc::new(Notify::new()),
+            peer_conns: Mutex::new(BTreeMap::new()),
+            peer_statuses: RwLock::new(BTreeMap::new()),
+            remote_snapshots: RwLock::new(BTreeMap::new()),
+            alias_to_core: RwLock::new(BTreeMap::new()),
+            core_to_alias: RwLock::new(BTreeMap::new()),
+            last_cleanup: RwLock::new(json!({ "running": false })),
+            next_fwd_id: AtomicU64::new(1),
+            shutdown_tx,
+            managed_by_app: AtomicBool::new(false),
+            active_app_clients: AtomicUsize::new(0),
+            saw_app_client: AtomicBool::new(false),
+            app_client_notify: Arc::new(Notify::new()),
+        });
+        let codec = codec_for(1).expect("codec v1");
+        let seq_before = store.head_seq().unwrap();
+
+        // First mark_seen clears unread and advances seen_turn without bumping updated_at/last_activity_at
+        let res1 = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadMarkSeen {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-seen".into(),
+                    seen_turn: 3,
+                },
+            )
+            .await
+            .expect("first mark_seen ok");
+        let seq_after_first = store.head_seq().unwrap();
+        assert!(seq_after_first > seq_before);
+        let stored1 = store.get_thread("tb-seen").unwrap().unwrap();
+        assert!(!stored1.unread);
+        assert_eq!(stored1.seen_turn, 5);
+        assert_eq!(stored1.updated_at, orig_updated);
+        assert_eq!(stored1.last_activity_at, orig_activity);
+        assert_eq!(res1["thread"]["updatedAt"], json!(orig_updated));
+
+        // Second mark_seen when already read is a strict no-op (no event emitted, timestamps untouched)
+        let res2 = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadMarkSeen {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-seen".into(),
+                    seen_turn: 5,
+                },
+            )
+            .await
+            .expect("second mark_seen ok");
+        assert_eq!(store.head_seq().unwrap(), seq_after_first);
+        assert_eq!(res2["seq"], json!(seq_after_first));
+        let stored2 = store.get_thread("tb-seen").unwrap().unwrap();
+        assert_eq!(stored2.updated_at, orig_updated);
+        assert_eq!(stored2.last_activity_at, orig_activity);
     }
 }

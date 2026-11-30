@@ -2638,7 +2638,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                 ok: true,
                 negotiated_schema: msg.client?.schema_version ?? 1,
                 server_schema_range: { min: 1, max: 1 },
-                server_version: "0.1.9",
+                server_version: "0.1.10",
                 local_core_id: "qjs-core",
                 session: "default",
               };
@@ -2717,6 +2717,29 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.shared.clear();
     let resolveSleepToast = null;
     const sleepCalls = [];
+    const afterCalls = [];
+    const unbindPref = coreOutbox.bindModTimerContext({
+      spawn(fn) {
+        fn({
+          sleep: (ms) => {
+            sleepCalls.push(ms);
+            return new Promise((res) => {
+              resolveSleepToast = res;
+            });
+          },
+          timer: { after(ms, cb) { afterCalls.push({ ms, cb }); } },
+        });
+      },
+      timer: { after(ms, cb) { afterCalls.push({ ms, cb }); } },
+    });
+
+    coreOutbox.showToast("QuickJS toast prefer after");
+    assert.ok(afterCalls.some((x) => x.ms === 5000), "showToast prefers live View timer.after over exited async sleep");
+    assert.equal(sleepCalls.length, 0, "sleep is skipped when live View timer.after exists");
+    afterCalls.find((x) => x.ms === 5000)?.cb?.();
+    assert.equal(coreOutbox.getState().ui.toast, null, "showToast timer.after callback clears toast cleanly");
+    unbindPref();
+
     const unbind = coreOutbox.bindModTimerContext({
       spawn(fn) {
         fn({
@@ -2726,17 +2749,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               resolveSleepToast = res;
             });
           },
-          timer: { after() {} },
         });
       },
-      timer: { after() {} },
     });
 
     coreOutbox.showToast("QuickJS toast notice");
     const tState = coreOutbox.getState().ui.toast;
     assert.ok(tState && tState.message === "QuickJS toast notice", "showToast works without global setTimeout");
     assert.equal(tState.expiresAt, tState.createdAt + 5000, "showToast stamps 5000ms expiresAt");
-    assert.ok(sleepCalls.includes(5000), "showToast arms 5000ms safe timer through bound mod provider");
+    assert.ok(sleepCalls.includes(5000), "showToast arms 5000ms safe timer through sleep fallback when timer.after is absent");
     resolveSleepToast?.();
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(coreOutbox.getState().ui.toast, null, "showToast safe timer auto-clears toast when sleep resolves");
@@ -2795,10 +2816,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               const t = setTimeout(res, delay);
               if (delay >= 500) t.unref?.();
             }),
-          timer: { after() {} },
         });
       },
-      timer: { after() {} },
     });
 
     coreOutbox.startDaemonSync();
@@ -2917,7 +2936,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                   ok: true,
                   negotiated_schema: msg.client?.schema_version ?? 1,
                   server_schema_range: { min: 1, max: 1 },
-                  server_version: "0.1.9",
+                  server_version: "0.1.10",
                   local_core_id: "c-rec",
                   session: "default",
                 })
@@ -3140,4 +3159,142 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   }
 
   console.log("PASS Part L: WebSocket closed-write auto-recovery, transient client release, tombstone close & dormant merge");
+}
+
+// ── Part M: KeepClient Handshake EOF/Timeout, mark_seen No-Op Guard, & Overlay RPC Broker ──
+{
+  const schemaM = loadEsmInVm(SCHEMA_PATH);
+  const hsEofWsMod = {
+    WebSocket: {
+      connect: async () => ({
+        write: async () => {},
+        read: async () => null,
+        close: async () => {},
+      }),
+    },
+  };
+  const cEofMod = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaM, websocket: hsEofWsMod });
+  const cEof = new cEofMod.KeepClient({
+    autoReconnect: false,
+    readWsConfig: async () => ({ url: "ws://127.0.0.1:4999/ws", token: "tok" }),
+  });
+  await assert.rejects(
+    () => cEof.connect({ timeoutMs: 200 }),
+    (err) => err?.code === "disconnected",
+    "ws.read() === null during handshake rejects connect() immediately instead of hanging"
+  );
+
+  const hsHangWsMod = {
+    WebSocket: {
+      connect: async () => ({
+        write: async () => {},
+        read: () => new Promise(() => {}),
+        close: async () => {},
+      }),
+    },
+  };
+  const cHangMod = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaM, websocket: hsHangWsMod });
+  const cHang = new cHangMod.KeepClient({
+    autoReconnect: false,
+    readWsConfig: async () => ({ url: "ws://127.0.0.1:4998/ws", token: "tok" }),
+  });
+  await assert.rejects(
+    () => cHang.connect({ timeoutMs: 30 }),
+    (err) => err?.code === "timeout",
+    "connect({ timeoutMs }) rejects cleanly on hung handshake"
+  );
+  await cHang.disconnect({ keepReconnectFalse: true });
+
+  const makeCoreM = () => {
+    const schema = loadEsmInVm(SCHEMA_PATH);
+    const i18n = loadEsmInVm(I18N_PATH);
+    const client = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schema });
+    return loadEsmInVm(CORE_PATH, { "./keep_schema_version.js": schema, "./keep_client.js": client, "./keep_i18n.js": i18n });
+  };
+
+  const prevWsM = host.wsMockActive;
+  const prevSpacesM = host.spaces;
+  const prevHandlerM = host.rpcHandler;
+  const coreSidebar = makeCoreM();
+  const coreOverlay = makeCoreM();
+  let unbindOverlay = () => {};
+  try {
+    host.shared.clear();
+    host.spaces = [
+      {
+        id: "sp-m",
+        name: "Proj M",
+        folder: "/tmp/proj-m",
+        tabs: [
+          { id: "tb-read", index: 1, name: "Read Tab", named: true },
+          { id: "tb-unread", index: 2, name: "Unread Tab", named: true },
+        ],
+      },
+    ];
+    coreSidebar.mutateState((d) => {
+      d.threads["tb-read"] = { id: "tb-read", spaceId: "sp-m", title: "Read Tab", unread: false, seenTurn: 3, lastTurn: 3 };
+      d.threads["tb-unread"] = { id: "tb-unread", spaceId: "sp-m", title: "Unread Tab", unread: true, seenTurn: 1, lastTurn: 4 };
+    });
+    host.shared.set("keep.rpcOutbox", []);
+    coreSidebar.selectThread("tb-read");
+    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "selectThread does NOT enqueue thread.mark_seen when already read");
+    coreSidebar.selectThread("tb-unread");
+    const mSeenBox = host.shared.get("keep.rpcOutbox") || [];
+    assert.equal(mSeenBox.length, 1, "selectThread enqueues thread.mark_seen when unread is true");
+    assert.equal(mSeenBox[0].method, "thread.mark_seen");
+    host.shared.set("keep.rpcOutbox", []);
+
+    host.wsMockActive = true;
+    let directSocketOpenCount = 0;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.dirs") {
+        directSocketOpenCount++;
+        return {
+          cwd: "/home/gpu",
+          isGit: false,
+          dirs: [{ name: `brokered-${params.machine || "local"}`, path: "/home/gpu/repo", isGit: true }],
+          total: 1,
+          hasMore: false,
+          error: null,
+        };
+      }
+      return {};
+    };
+
+    coreSidebar.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(host.shared.get("keep.rpcBrokerOwner")?.active, true, "Connected sidebar advertises active RPC broker");
+
+    unbindOverlay = coreOverlay.bindModTimerContext({
+      timer: {
+        after(ms, cb) {
+          const t = setTimeout(cb, ms);
+          t.unref?.();
+        },
+      },
+    });
+    const dirPromise = coreOverlay.listMachineDirectories("~", "gpu-box");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal((host.shared.get("keep.rpcBrokerReqs") || []).length, 1, "Overlay queues fs.dirs request into shared RPC broker");
+    coreSidebar.pumpDaemonRpcBroker();
+    const dirRes = await dirPromise;
+    assert.equal(dirRes.dirs?.[0]?.name, "brokered-gpu-box", "Overlay receives fs.dirs result through keep-sidebar single WebSocket broker");
+    assert.equal(directSocketOpenCount, 1, "Overlay reused sidebar socket without opening duplicate RPC request");
+
+    // Fallback when broker owner drops while queued
+    const fallbackPromise = coreOverlay.listMachineDirectories("~", "gpu-box");
+    await new Promise((r) => setTimeout(r, 15));
+    host.shared.set("keep.rpcBrokerOwner", { active: false, ts: Date.now() });
+    const fallbackRes = await fallbackPromise;
+    assert.equal(fallbackRes.dirs?.[0]?.name, "brokered-gpu-box", "Overlay cleanly falls back to direct KeepClient if broker owner deactivates");
+  } finally {
+    unbindOverlay();
+    coreSidebar.stopDaemonSync({ disconnect: true });
+    host.shared.clear();
+    host.wsMockActive = prevWsM;
+    host.spaces = prevSpacesM;
+    host.rpcHandler = prevHandlerM;
+  }
+
+  console.log("PASS Part M: KeepClient handshake EOF/timeout guards, mark_seen no-op guard & shared overlay RPC broker");
 }

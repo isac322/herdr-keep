@@ -29,6 +29,17 @@ export function scheduleSafeTimer(delayMs, fn, provider = null) {
   const ms = Math.max(0, Number(delayMs) || 0);
   let cancelled = false;
   const p = provider || _defaultTimerProvider;
+  // Prefer cx.timer.after (bound to live View lifetime) over async spawn sleep.
+  if (p && typeof p.after === "function") {
+    try {
+      p.after(ms, () => {
+        if (!cancelled) fn();
+      });
+      return () => {
+        cancelled = true;
+      };
+    } catch {}
+  }
   if (p && typeof p.sleep === "function") {
     try {
       Promise.resolve(p.sleep(ms))
@@ -36,16 +47,6 @@ export function scheduleSafeTimer(delayMs, fn, provider = null) {
           if (!cancelled) fn();
         })
         .catch(() => {});
-      return () => {
-        cancelled = true;
-      };
-    } catch {}
-  }
-  if (p && typeof p.after === "function") {
-    try {
-      p.after(ms, () => {
-        if (!cancelled) fn();
-      });
       return () => {
         cancelled = true;
       };
@@ -239,6 +240,7 @@ export class KeepClient {
     this._connectingGen = null;
     const waiters = this._connectWaiters.splice(0, this._connectWaiters.length);
     for (const w of waiters) {
+      w.cancelTimer?.();
       if (err) w.reject(err);
       else w.resolve(this.getStatus());
     }
@@ -256,9 +258,9 @@ export class KeepClient {
     if (!ws || this._ws !== ws) return;
     this._gen++;
     this._ws = null;
-    this._connectingGen = null;
     const msg = err?.message || "Connection closed";
     this._rejectAllPending("disconnected", msg);
+    this._resolveConnectWaiters(new KeepClientError("disconnected", msg));
     this._setStatus({ status: "disconnected", errorCode: "disconnected", message: msg });
     try {
       const p = ws.close?.();
@@ -279,20 +281,35 @@ export class KeepClient {
     return next;
   }
 
-  async connect() {
+  async connect({ timeoutMs = 10000 } = {}) {
     this._closed = false;
     if (this.statusInfo.status === "connected" && this._ws) {
       return this.getStatus();
     }
+    const addWaiter = () =>
+      new Promise((resolve, reject) => {
+        const waiter = { resolve, reject, cancelTimer: null };
+        waiter.cancelTimer = scheduleSafeTimer(
+          timeoutMs,
+          () => {
+            const idx = this._connectWaiters.indexOf(waiter);
+            if (idx >= 0) this._connectWaiters.splice(idx, 1);
+            if (this._connectingGen === this._gen && this._connectWaiters.length === 0) {
+              this._connectingGen = null;
+            }
+            reject(new KeepClientError("timeout", `Daemon connect timed out after ${timeoutMs}ms`));
+          },
+          this.timerProvider
+        );
+        this._connectWaiters.push(waiter);
+      });
     if (
       this.statusInfo.status === "connecting" &&
       this._connectingGen !== null &&
       this._connectingGen === this._gen &&
       !this._reconnectTimer
     ) {
-      return new Promise((resolve, reject) => {
-        this._connectWaiters.push({ resolve, reject });
-      });
+      return addWaiter();
     }
     if (this._reconnectTimer) {
       this._reconnectTimer();
@@ -301,9 +318,7 @@ export class KeepClient {
 
     const gen = ++this._gen;
     this._connectingGen = gen;
-    const waitPromise = new Promise((resolve, reject) => {
-      this._connectWaiters.push({ resolve, reject });
-    });
+    const waitPromise = addWaiter();
 
     this._runLifecycle(gen);
     return waitPromise;
@@ -328,13 +343,14 @@ export class KeepClient {
     this._ws = null;
     this._rejectAllPending("disconnected", "Client disconnected");
     this._resolveConnectWaiters(new KeepClientError("disconnected", "Client disconnected"));
+    this._setStatus({ status: "disconnected", errorCode: null, message: null, managedByApp: false });
     if (ws) {
       try {
-        await ws.close();
+        const p = ws.close?.();
+        if (p && typeof p.then === "function") {
+          Promise.race([p.catch(() => {}), new Promise((r) => scheduleSafeTimer(500, r, this.timerProvider))]);
+        }
       } catch {}
-    }
-    if (keepReconnectFalse) {
-      this._setStatus({ status: "disconnected", errorCode: null, message: null, managedByApp: false });
     }
   }
 
@@ -511,7 +527,9 @@ export class KeepClient {
         this._resolveConnectWaiters(new KeepClientError("disconnected", e?.message || "Connection closed during handshake"));
       }
     } finally {
-      if (this._connectingGen === gen) {
+      if (this._connectWaiters.length > 0 && (this._connectingGen === gen || (gen === this._gen && this.statusInfo.status === "connecting"))) {
+        this._resolveConnectWaiters(new KeepClientError("disconnected", "Connection closed during handshake"));
+      } else if (this._connectingGen === gen) {
         this._connectingGen = null;
       }
       if (this._ws === ws) {
@@ -551,11 +569,14 @@ export class KeepClient {
       throw new KeepClientError("disconnected", "Client disconnected");
     }
     if (!this.isConnected()) {
+      const staleWs = this._ws;
       try {
-        await this.connect();
+        await this.connect({ timeoutMs: Math.min(timeoutMs, 10000) });
       } catch (err) {
         if (!_retried && !this._closed && isClosedSocketError(err)) {
-          await this.disconnect({ keepReconnectFalse: false });
+          if (this._ws === staleWs && !this._connectingGen) {
+            await this.disconnect({ keepReconnectFalse: false });
+          }
           return this.request(method, params, { timeoutMs, _retried: true });
         }
         throw err;

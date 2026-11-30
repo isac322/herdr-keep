@@ -172,7 +172,6 @@ export class FolderBrowserController {
   }
 
   render(c, { onCancel, onSelect }, _cx) {
-    const headerHostLabel = this.machine ? t("browser.remoteHostHeader", { machine: this.machine }) : t("browser.localHostHeader");
     const loadingHostLabel = this.machine || t("browser.localShort");
     const totalTxt = this.partial ? `${this.total}+` : String(this.total);
     const rightCount =
@@ -312,6 +311,7 @@ export class FolderBrowserController {
       )
       .child(
         h_flex()
+          .id("fb-host-header")
           .flex_none()
           .w_full()
           .h(UI.colHeadH)
@@ -320,7 +320,24 @@ export class FolderBrowserController {
           .items_center()
           .justify_between()
           .gap(8)
-          .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).truncate().child(headerHostLabel))
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .items_center()
+              .gap(5)
+              .child(div().flex_none().text_size(UI.fsMeta).child(this.machine ? "🌐" : "💻"))
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .text_size(UI.fsMeta)
+                  .font_semibold()
+                  .text_color(c.dim)
+                  .truncate()
+                  .child(this.machine ? this.machine : t("browser.localShort"))
+              )
+          )
           .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(rightCount))
       )
       // Virtualized dynamic directory list

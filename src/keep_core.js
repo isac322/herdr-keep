@@ -1858,6 +1858,14 @@ const _tabCloseRequestedAt = new Map();
 const TAB_CLOSE_RETRY_MS = 5000;
 const _resumingTabs = new Set();
 const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
+const RPC_BROKER_OWNER_KEY = "keep.rpcBrokerOwner";
+const RPC_BROKER_REQ_KEY = "keep.rpcBrokerReqs";
+const RPC_BROKER_RESP_KEY = "keep.rpcBrokerResps";
+const RPC_BROKER_POLL_MS = 30;
+const RPC_BROKER_PICKUP_GRACE_MS = 1500;
+const RPC_BROKER_RESP_TTL_MS = 60000;
+const _brokerInFlight = new Set();
+let _brokerSeq = 0;
 const OUTBOX_MAX_ENTRIES = 200;
 const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
 const OUTBOX_RETRY_MIN_MS = 1500;
@@ -1900,6 +1908,17 @@ function makeTimerProviderFromCx(cx) {
 }
 
 function syncDefaultTimerProvider() {
+  for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
+    const entry = _modTimerEntries[i];
+    if (!entry?.disposed && typeof entry.provider?.after === "function") {
+      setDefaultTimerProvider(entry.provider);
+      return entry.provider;
+    }
+  }
+  if (typeof _syncTimerProvider?.after === "function") {
+    setDefaultTimerProvider(_syncTimerProvider);
+    return _syncTimerProvider;
+  }
   for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
     const entry = _modTimerEntries[i];
     if (!entry?.disposed && typeof entry.provider?.sleep === "function") {
@@ -2211,8 +2230,158 @@ export function releaseTransientRpcClient() {
   }
 }
 
+export function pumpDaemonRpcBroker(cx = null) {
+  if (typeof checking === "function" && checking()) return;
+  if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected()) return;
+  const queue = shared(RPC_BROKER_REQ_KEY);
+  if (!Array.isArray(queue) || queue.length === 0) return;
+
+  const toRun = [];
+  for (const item of queue) {
+    if (!item?.id || !item?.method) continue;
+    if (_brokerInFlight.has(item.id)) continue;
+    _brokerInFlight.add(item.id);
+    toRun.push(item);
+  }
+  setShared(RPC_BROKER_REQ_KEY, []);
+  if (toRun.length === 0) return;
+
+  const writeResp = (id, payload) => {
+    const now = Date.now();
+    const prev = shared(RPC_BROKER_RESP_KEY);
+    const next = prev && typeof prev === "object" ? { ...prev } : {};
+    for (const [k, v] of Object.entries(next)) {
+      if (!v || now - (v.ts || 0) > RPC_BROKER_RESP_TTL_MS) {
+        delete next[k];
+      }
+    }
+    const entries = Object.entries(next);
+    if (entries.length >= 100) {
+      entries.sort((a, b) => (a[1]?.ts || 0) - (b[1]?.ts || 0));
+      for (let i = 0; i <= entries.length - 100; i++) {
+        delete next[entries[i][0]];
+      }
+    }
+    next[id] = { ...payload, ts: now };
+    setShared(RPC_BROKER_RESP_KEY, next);
+    cx?.notify?.();
+  };
+
+  for (const req of toRun) {
+    Promise.resolve()
+      .then(() => _daemonClient.request(req.method, req.params || {}, { timeoutMs: req.timeoutMs || 15000 }))
+      .then(
+        (result) => {
+          _brokerInFlight.delete(req.id);
+          writeResp(req.id, { ok: true, result: result ?? {} });
+        },
+        (err) => {
+          _brokerInFlight.delete(req.id);
+          writeResp(req.id, {
+            ok: false,
+            error: {
+              code: typeof err?.code === "string" ? err.code : "rpc_error",
+              message: err?.message || String(err || "RPC failed"),
+              details: err?.details ?? null,
+            },
+          });
+        }
+      );
+  }
+}
+
+function canUseDaemonRpcBroker() {
+  if (_daemonSyncOwner) return false;
+  const owner = shared(RPC_BROKER_OWNER_KEY);
+  const st = getDaemonStatus();
+  return Boolean(owner?.active && st?.status === "connected");
+}
+
+function removeBrokerReqById(id) {
+  const queue = shared(RPC_BROKER_REQ_KEY);
+  if (!Array.isArray(queue) || queue.length === 0) return false;
+  const filtered = queue.filter((item) => item?.id !== id);
+  if (filtered.length !== queue.length) {
+    setShared(RPC_BROKER_REQ_KEY, filtered);
+    return true;
+  }
+  return false;
+}
+
+function sendBrokeredRpc(method, params = {}, opts = {}) {
+  const timeoutMs = Math.max(100, Number(opts?.timeoutMs) || 15000);
+  const pickupGraceMs = Math.max(100, Number(opts?.pickupGraceMs) || RPC_BROKER_PICKUP_GRACE_MS);
+  const id = `brk-${Date.now()}-${++_brokerSeq}-${Math.random().toString(36).slice(2, 6)}`;
+  const startedAt = Date.now();
+  const prevQueue = Array.isArray(shared(RPC_BROKER_REQ_KEY)) ? shared(RPC_BROKER_REQ_KEY) : [];
+  setShared(RPC_BROKER_REQ_KEY, [...prevQueue, { id, method, params: params || {}, timeoutMs, createdAt: startedAt }]);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let cancelPoll = null;
+    const cleanup = () => {
+      if (cancelPoll) {
+        cancelPoll();
+        cancelPoll = null;
+      }
+    };
+    const fallbackDirect = () => {
+      const client = ensureRpcClient();
+      if (!client || client._closed) {
+        reject(new KeepClientError("disconnected", "Daemon client unavailable"));
+        return;
+      }
+      client.request(method, params, opts).then(resolve, reject);
+    };
+    const poll = () => {
+      if (settled) return;
+      const resps = shared(RPC_BROKER_RESP_KEY);
+      if (resps && typeof resps === "object" && id in resps) {
+        settled = true;
+        cleanup();
+        const entry = resps[id];
+        const nextResps = { ...resps };
+        delete nextResps[id];
+        setShared(RPC_BROKER_RESP_KEY, nextResps);
+        if (entry?.ok) {
+          resolve(entry.result);
+        } else {
+          const eObj = entry?.error || {};
+          reject(new KeepClientError(eObj.code || "rpc_error", eObj.message || "RPC failed", eObj.details));
+        }
+        return;
+      }
+
+      const elapsed = Date.now() - startedAt;
+      const curQueue = shared(RPC_BROKER_REQ_KEY);
+      const stillQueued = Array.isArray(curQueue) && curQueue.some((item) => item?.id === id);
+      if (stillQueued && (!canUseDaemonRpcBroker() || elapsed >= pickupGraceMs)) {
+        settled = true;
+        cleanup();
+        removeBrokerReqById(id);
+        fallbackDirect();
+        return;
+      }
+      if (elapsed >= timeoutMs) {
+        settled = true;
+        cleanup();
+        removeBrokerReqById(id);
+        reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
+        return;
+      }
+      cancelPoll = scheduleSafeTimer(RPC_BROKER_POLL_MS, poll, syncDefaultTimerProvider());
+    };
+    cancelPoll = scheduleSafeTimer(RPC_BROKER_POLL_MS, poll, syncDefaultTimerProvider());
+  });
+}
+
 function sendDaemonRpc(fn) {
   if (typeof checking === "function" && checking()) return Promise.resolve(null);
+  if (canUseDaemonRpcBroker()) {
+    const proxy = Object.create(KeepClient.prototype);
+    proxy.request = (method, params = {}, opts = {}) => sendBrokeredRpc(method, params, opts);
+    return Promise.resolve().then(() => fn(proxy));
+  }
   const client = ensureRpcClient();
   if (!client) return Promise.resolve(null);
   return Promise.resolve().then(() => {
@@ -2897,8 +3066,11 @@ export function startDaemonSync(cx = null) {
   _syncUnsubStatus = _daemonClient.onStatus((st) => {
     setShared("keep.daemonStatus", st);
     if (st.status === "connected") {
+      setShared(RPC_BROKER_OWNER_KEY, { active: true, ts: Date.now() });
+      pumpDaemonRpcBroker(cx);
       syncSnapshotFromDaemon(cx);
     } else {
+      setShared(RPC_BROKER_OWNER_KEY, { active: false, ts: Date.now() });
       syncHostChrome();
       if (st.status === "disconnected" && (st.errorCode === "daemon_offline" || st.errorCode === "connect_failed")) {
         maybeAutoStartLocalDaemon();
@@ -2950,6 +3122,10 @@ export function stopDaemonSync({ disconnect = true } = {}) {
   _pendingDeletedTabs.clear();
   _tabCloseRequestedAt.clear();
   _syncedMachines.clear();
+  _brokerInFlight.clear();
+  setShared(RPC_BROKER_OWNER_KEY, { active: false, ts: Date.now() });
+  setShared(RPC_BROKER_REQ_KEY, []);
+  setShared(RPC_BROKER_RESP_KEY, {});
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;
@@ -5011,31 +5187,27 @@ export function selectThread(tabId) {
   const meta = st.threads[tabId];
   const machine = getTabMachine(tabId);
   const seenTurn = meta?.lastTurn || 0;
-  if (meta?.settled) {
+  const needsMarkSeen = Boolean(meta && (meta.unread || (meta.seenTurn || 0) < seenTurn));
+  const nextViewing = meta?.settled ? tabId : null;
+  if ((st.ui?.viewingSettledTab || null) !== nextViewing || needsMarkSeen) {
     mutateState((draft) => {
-      draft.ui.viewingSettledTab = tabId;
-      if (draft.threads[tabId]) {
+      draft.ui.viewingSettledTab = nextViewing;
+      if (needsMarkSeen && draft.threads[tabId]) {
         draft.threads[tabId].unread = false;
-        draft.threads[tabId].seenTurn = draft.threads[tabId].lastTurn || 0;
-      }
-    });
-  } else {
-    mutateState((draft) => {
-      draft.ui.viewingSettledTab = null;
-      if (draft.threads[tabId]) {
-        draft.threads[tabId].unread = false;
-        draft.threads[tabId].seenTurn = draft.threads[tabId].lastTurn || 0;
+        draft.threads[tabId].seenTurn = Math.max(draft.threads[tabId].seenTurn || 0, seenTurn);
       }
     });
   }
   run("tab.select", { id: tabId });
-  enqueueDaemonMutation({
-    method: "thread.mark_seen",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), seen_turn: seenTurn },
-    threadKey: tabId,
-    patch: { unread: false, seenTurn },
-    dedupeKey: `mark_seen:${tabId}`,
-  });
+  if (needsMarkSeen) {
+    enqueueDaemonMutation({
+      method: "thread.mark_seen",
+      params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), seen_turn: seenTurn },
+      threadKey: tabId,
+      patch: { unread: false, seenTurn },
+      dedupeKey: `mark_seen:${tabId}`,
+    });
+  }
 }
 
 // =========================================================================
