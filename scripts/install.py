@@ -457,7 +457,7 @@ def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
         return
     client_cfg = schema_cfg.get("client") or {}
     schema_v = int(client_cfg.get("schema_version", 1))
-    rel_v = str(client_cfg.get("release_version") or "0.1.6")
+    rel_v = str(client_cfg.get("release_version") or "0.1.7")
     content = (
         "// Auto-synced from protocol/schema_version.json by scripts/install.py.\n"
         "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.\n\n"
@@ -506,7 +506,7 @@ def main() -> int:
         ledger = {}
 
     ledger["name"] = manifest.get("name", "herdr-keep")
-    ledger["version"] = manifest.get("version", "0.1.6")
+    ledger["version"] = manifest.get("version", "0.1.7")
     layout_name = manifest.get("layout", "keep")
     mods_dir = app_home / "mods"
 
@@ -636,7 +636,7 @@ def main() -> int:
                 )
             else:
                 server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
-                server_rel = str((server_cfg or {}).get("release_version") or "0.1.6")
+                server_rel = str((server_cfg or {}).get("release_version") or "0.1.7")
                 tag = args.release_tag or f"v{server_rel}"
                 base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
                 failures = []

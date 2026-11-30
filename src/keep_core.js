@@ -47,12 +47,36 @@ export function I(name) {
   return /\.[a-z0-9]+$/i.test(s) ? `mods/keep-sidebar/icons/${s}` : `mods/keep-sidebar/icons/${s}.svg`;
 }
 
+export function hostUiFontSize() {
+  const v = Number(hostSettings?.()?.ui_font_size);
+  return Number.isFinite(v) && v >= 9 && v <= 24 ? v : 13;
+}
+
+export function hostCodeFont() {
+  const hs = typeof hostSettings === "function" ? hostSettings() : null;
+  const v = Number(hs?.font_size);
+  return {
+    family: hs?.font_family || null,
+    size: Number.isFinite(v) && v >= 9 && v <= 28 ? v : 14,
+  };
+}
+
 export const UI = {
-  fsTitle: 15,
-  fsBody: 14,
-  fsControl: 13.5,
-  fsSub: 12.5,
-  fsMeta: 11.5,
+  get fsTitle() {
+    return Math.round((hostUiFontSize() + 1.5) * 10) / 10;
+  },
+  get fsBody() {
+    return hostUiFontSize();
+  },
+  get fsControl() {
+    return Math.round((hostUiFontSize() - 0.2) * 10) / 10;
+  },
+  get fsSub() {
+    return Math.max(9.5, Math.round((hostUiFontSize() - 1) * 10) / 10);
+  },
+  get fsMeta() {
+    return Math.max(9, Math.round((hostUiFontSize() - 2) * 10) / 10);
+  },
   barH: 46,
   panelHeadH: 42,
   dlgHeadH: 44,
@@ -64,7 +88,12 @@ export const UI = {
   iconBtn: 32,
   icon: 16,
   iconSm: 14,
-  popupPad: 18,
+  popupPad: 0,
+  popupPadTop: 0,
+  popupPadBottom: 0,
+  popupMenuW: 244,
+  popupSnoozeW: 264,
+  popupFilterW: 244,
 };
 
 export function isMacPlatform() {
@@ -139,17 +168,17 @@ export function primaryEnterHint() {
   return isMacPlatform() ? "⌘↵" : "Ctrl+↵";
 }
 
-export function popupAnchor(bounds, popupW = 260, align = "left", gutter = 0) {
+export function popupAnchor(bounds, popupW = 260, align = "left", gutter = 0, topGutter = gutter) {
   if (!bounds || typeof bounds.x !== "number" || typeof bounds.y !== "number") return undefined;
   const rawX =
     align === "right"
       ? Math.max(8, Math.round(bounds.x + (bounds.width || 0) - popupW))
       : Math.max(8, Math.round(bounds.x));
   const rawY = Math.max(8, Math.round(bounds.y + (bounds.height || 0) + 4));
-  if (!gutter) return { x: rawX, y: rawY };
+  if (!gutter && !topGutter) return { x: rawX, y: rawY };
   return {
     x: Math.max(4, Math.round(rawX - gutter)),
-    y: Math.max(4, Math.round(rawY - gutter)),
+    y: Math.max(4, Math.round(rawY - topGutter)),
   };
 }
 
@@ -369,12 +398,11 @@ export function toggleAnchoredPopup({ triggerId, pressState = null, mod, width =
   if (cur?.open && cur.triggerId !== triggerId) {
     closeActivePopup("switch");
   }
-  const at = popupAnchor(pressState?.bounds, width, align, UI.popupPad);
+  const at = popupAnchor(pressState?.bounds, width, align, 0, 0);
   const overlayId = openOverlay({
     mod,
     kind: "popup",
-    frame: "none",
-    width: width + UI.popupPad * 2,
+    width,
     ...(at ? { at } : {}),
     props: { ...props, triggerId },
   });
@@ -675,6 +703,11 @@ export { SUPPORTED_LOCALES as I18N_LOCALES, MESSAGES as I18N_MESSAGES, normalize
 
 export function getLocalHostLabel() {
   return shared("keep.localHostLabel") || t("common.thisComputer");
+}
+
+export function formatLocalMachineScope() {
+  const host = shared("keep.localHostLabel");
+  return host ? t("daemon.localHostNamed", { host }) : t("daemon.localHostUnnamed");
 }
 
 export async function refreshLocalHostLabel() {
@@ -992,7 +1025,7 @@ export function zedBtn(
     el = el.child(lbl);
   }
   if (kbd) {
-    el = el.child(div().text_size(11.5).opacity(0.72).text_color(fg).child(kbd));
+    el = el.child(div().text_size(UI.fsMeta).opacity(0.72).text_color(fg).child(kbd));
   }
   return el;
 }
@@ -1082,7 +1115,7 @@ export function zedPill(c, { id = null, label, tone = "neutral", dot = false, pu
     if (spin) iconEl = iconEl.spin(900);
     el = el.child(iconEl);
   }
-  return el.child(div().text_size(12).font_medium().text_color(t.fg).child(label));
+  return el.child(div().text_size(UI.fsSub).font_medium().text_color(t.fg).child(label));
 }
 
 export function zedKbd(c, text) {
@@ -1158,7 +1191,7 @@ export function zedDlgFoot(c, { leftEl = null, rightEl = null }) {
 /**
  * Multi-layer unclipped elevation shadow card: NEVER places overflow_hidden on the same div as shadow_*!
  */
-export function zedFloatCard(c, { id = null, width = null, height = null, maxW = null, maxH = null, radius = 8, bg = null, stopProp = true, child }) {
+export function zedFloatCard(c, { id = null, width = null, height = null, maxW = null, maxH = null, radius = 8, bg = null, elevation = "dialog", stopProp = true, child }) {
   const fill = (el) => (height != null ? el.size_full() : el.w_full());
   let inner = v_flex()
     .relative()
@@ -1169,9 +1202,14 @@ export function zedFloatCard(c, { id = null, width = null, height = null, maxW =
     .child(div().absolute().top(0).left(0).right(0).h(1).bg(c.rimTop));
   inner = fill(inner);
 
-  const layer3 = fill(div().rounded(radius).shadow_lg().border_1().border_color(c.floatEdge)).child(inner);
-  const layer2 = fill(div().rounded(radius).shadow_xl()).child(layer3);
-  let layer1 = div().relative().rounded(radius).shadow_2xl();
+  let layer1 = div().relative().rounded(radius);
+  if (elevation === "popup") {
+    layer1 = layer1.shadow_md().border_1().border_color(c.floatEdge).child(inner);
+  } else {
+    const layer3 = fill(div().rounded(radius).shadow_lg().border_1().border_color(c.floatEdge)).child(inner);
+    const layer2 = fill(div().rounded(radius).shadow_xl()).child(layer3);
+    layer1 = layer1.shadow_2xl().child(layer2);
+  }
   if (id) layer1 = layer1.id(id);
   if (width != null) layer1 = layer1.w(width);
   else layer1 = layer1.w_full();
@@ -1179,7 +1217,7 @@ export function zedFloatCard(c, { id = null, width = null, height = null, maxW =
   if (maxW != null) layer1 = layer1.max_w(maxW);
   if (maxH != null) layer1 = layer1.max_h(maxH);
   if (stopProp) layer1 = layer1.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
-  return layer1.child(layer2);
+  return layer1;
 }
 
 export function zedDialogFrame(c, { id = "dlg-frame", width = 560, height = null, maxH = "92%", modal = false, onClose = null, focusHandle = null, onKeyDown = null, child }) {
@@ -1207,20 +1245,13 @@ export function zedDialogFrame(c, { id = "dlg-frame", width = 560, height = null
     .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 8, bg: c.popover, stopProp: true, child }));
 }
 
-export function zedPopupFrame(c, { id = "popup-frame", width = null, radius = 8, onDismiss = null, focusHandle = null, onKeyDown = null, child }) {
-  return div()
-    .id(`${id}-wrap`)
-    .w_full()
-    .p(UI.popupPad)
-    .bg("#00000000")
-    .when(Boolean(focusHandle), (el) => el.track_focus(focusHandle))
-    .when(Boolean(onKeyDown), (el) => el.on_key_down(onKeyDown))
-    .when(Boolean(onDismiss), (el) =>
-      el.on_mouse_down("left", (_e, cx) => {
-        onDismiss(cx);
-      })
-    )
-    .child(zedFloatCard(c, { id, width, radius, bg: c.popover, stopProp: true, child }));
+export function zedPopupFrame(c, { id = "popup-frame", width = null, radius: _radius = 8, onDismiss: _onDismiss = null, focusHandle = null, onKeyDown = null, child }) {
+  let el = div().id(id).bg(c.popover);
+  el = width != null ? el.w(width) : el.w_full();
+  return el
+    .when(Boolean(focusHandle), (x) => x.track_focus(focusHandle))
+    .when(Boolean(onKeyDown), (x) => x.on_key_down(onKeyDown))
+    .child(child);
 }
 
 export function zedSwitch(c, id, checked, onClick) {
@@ -1269,7 +1300,7 @@ export function zedSeg(c, idPrefix, options, value, onSelect, { flush = false, h
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(13)
+        .text_size(UI.fsControl)
         .text_color(on ? c.fg : c.muted)
         .hover((sh) => {
           if (!on) sh.bg(c.hover).text_color(c.fg);
@@ -1297,13 +1328,13 @@ export function zedStepper(c, idPrefix, label, onMinus, onPlus, valueW = 84) {
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(14)
+        .text_size(UI.fsBody)
         .text_color(c.muted)
         .hover((sh) => sh.bg(c.hover).text_color(c.fg))
         .on_click(onMinus)
         .child("−")
     )
-    .child(div().w(valueW).text_size(13).font_medium().text_color(c.fg).flex().items_center().justify_center().child(label))
+    .child(div().w(valueW).text_size(UI.fsControl).font_medium().text_color(c.fg).flex().items_center().justify_center().child(label))
     .child(
       div()
         .id(`${idPrefix}-plus`)
@@ -1313,7 +1344,7 @@ export function zedStepper(c, idPrefix, label, onMinus, onPlus, valueW = 84) {
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(14)
+        .text_size(UI.fsBody)
         .text_color(c.muted)
         .hover((sh) => sh.bg(c.hover).text_color(c.fg))
         .on_click(onPlus)
@@ -1695,7 +1726,10 @@ export function updateSettings(patch) {
   if (Object.keys(syncedPatch).length > 0) {
     const prevSynced = shared("keep.syncedSettings") || {};
     setShared("keep.syncedSettings", { ...prevSynced, ...syncedPatch });
-    sendDaemonRpc((c) => c.updateMachineSettings(syncedPatch, null)).catch(() => {});
+    enqueueDaemonMutation({
+      method: "settings.update",
+      params: { patch: syncedPatch },
+    });
   }
   return next;
 }
@@ -1726,7 +1760,10 @@ export function updateMachineSettings(machine = null, patch = {}) {
       [mk]: nextOv,
     },
   });
-  sendDaemonRpc((c) => c.updateMachineSettings(patch, mk)).catch(() => {});
+  enqueueDaemonMutation({
+    method: "settings.update",
+    params: { ...toRpcTargetParams(mk), patch },
+  });
   return next;
 }
 
@@ -1742,7 +1779,10 @@ export function resetMachineSettings(machine = null, key = null) {
       }
     }
     const next = updateSettings(patch);
-    sendDaemonRpc((c) => c.resetMachineSettings(key, null)).catch(() => {});
+    enqueueDaemonMutation({
+      method: "settings.reset_machine",
+      params: { key },
+    });
     return next;
   }
   const cur = getSettings();
@@ -1758,7 +1798,10 @@ export function resetMachineSettings(machine = null, key = null) {
     }
   }
   const next = updateSettings({ machineSettings: ms });
-  sendDaemonRpc((c) => c.resetMachineSettings(key, mk)).catch(() => {});
+  enqueueDaemonMutation({
+    method: "settings.reset_machine",
+    params: { ...toRpcTargetParams(mk), key },
+  });
   return next;
 }
 
@@ -1780,6 +1823,168 @@ const _lastSeqByCore = new Map();
 const _dormantAckPending = new Map();
 const DORMANT_SPLIT_RETRY_MS = 5000;
 const _resumingTabs = new Set();
+const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
+const OUTBOX_MAX_ENTRIES = 200;
+const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
+const PERMANENT_OUTBOX_ERR_CODES = new Set(["invalid_params", "unknown_method", "not_found"]);
+let _outboxSeq = 0;
+let _outboxFlushRunning = false;
+let _localStartAttemptedAt = 0;
+let _localStartInFlight = false;
+const _syncedMachines = new Set();
+
+function toRpcTargetParams(target) {
+  if (!target) return {};
+  if (typeof target === "string") {
+    return target === "local" ? {} : { machine: target };
+  }
+  if (typeof target === "object") {
+    const out = {};
+    if (target.targetCore) out.target_core = target.targetCore;
+    if (target.target_core) out.target_core = target.target_core;
+    if (target.machine) out.machine = target.machine;
+    return out;
+  }
+  return {};
+}
+
+function readRpcOutbox() {
+  const raw = shared(OUTBOX_SHARED_KEY);
+  return Array.isArray(raw) ? raw : [];
+}
+
+function enqueueDaemonMutation({
+  method,
+  params = {},
+  threadKey = null,
+  patch = null,
+  projectKey = null,
+  projectPatch = null,
+  projectRemove = false,
+  dedupeKey = null,
+}) {
+  if (typeof checking === "function" && checking()) return null;
+  if (!method) return null;
+  const now = Date.now();
+  const prev = readRpcOutbox();
+  let next = dedupeKey ? prev.filter((item) => item?.dedupeKey !== dedupeKey) : [...prev];
+  if (next.length >= OUTBOX_MAX_ENTRIES) {
+    next = next.slice(-(OUTBOX_MAX_ENTRIES - 1));
+  }
+  const entry = {
+    id: `${now}-${++_outboxSeq}-${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: now,
+    method,
+    params,
+    threadKey,
+    patch,
+    projectKey,
+    projectPatch,
+    projectRemove: Boolean(projectRemove),
+    dedupeKey,
+  };
+  next.push(entry);
+  setShared(OUTBOX_SHARED_KEY, next);
+  if (_daemonSyncOwner && _daemonClient && _daemonClient.isConnected()) {
+    flushDaemonRpcOutbox().catch(() => {});
+  }
+  return entry;
+}
+
+function removeOutboxEntryById(entryId) {
+  const latest = readRpcOutbox();
+  if (latest.length === 0) return;
+  const filtered = latest.filter((item) => item?.id !== entryId);
+  if (filtered.length !== latest.length) {
+    setShared(OUTBOX_SHARED_KEY, filtered);
+  }
+}
+
+export async function flushDaemonRpcOutbox(cx = null) {
+  if (typeof checking === "function" && checking()) return 0;
+  if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected() || _outboxFlushRunning) {
+    return 0;
+  }
+  const snapshot = readRpcOutbox();
+  if (snapshot.length === 0) return 0;
+  _outboxFlushRunning = true;
+  let flushed = 0;
+  try {
+    const blockedTargets = new Set();
+    for (const entry of snapshot) {
+      if (!entry?.id || !entry?.method) {
+        if (entry?.id) removeOutboxEntryById(entry.id);
+        continue;
+      }
+      if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected()) break;
+      const targetKey = entry.params?.machine || "local";
+      if (blockedTargets.has(targetKey)) continue;
+      try {
+        await _daemonClient.request(entry.method, entry.params || {});
+        removeOutboxEntryById(entry.id);
+        flushed++;
+      } catch (err) {
+        const code = err?.code || "";
+        if (PERMANENT_OUTBOX_ERR_CODES.has(code)) {
+          removeOutboxEntryById(entry.id);
+        } else {
+          blockedTargets.add(targetKey);
+        }
+      }
+    }
+    if (flushed > 0) cx?.notify?.();
+  } finally {
+    _outboxFlushRunning = false;
+  }
+  // If another popup queued while flushing on a live connection, drain once more.
+  if (flushed > 0 && _daemonSyncOwner && _daemonClient && _daemonClient.isConnected() && readRpcOutbox().length > 0) {
+    return flushed + (await flushDaemonRpcOutbox(cx));
+  }
+  return flushed;
+}
+
+function applyPendingOutboxOverlay(threadsMap, projectsMap) {
+  const queue = readRpcOutbox();
+  if (queue.length === 0) return;
+  for (const entry of queue) {
+    if (!entry) continue;
+    if (threadsMap && entry.threadKey && entry.patch && typeof entry.patch === "object") {
+      const existing = threadsMap[entry.threadKey];
+      if (entry.method === "thread.mark_seen") {
+        if (existing) {
+          const curLast = existing.lastTurn || 0;
+          const pSeen = entry.patch.seenTurn || 0;
+          threadsMap[entry.threadKey] = {
+            ...existing,
+            seenTurn: Math.max(existing.seenTurn || 0, pSeen),
+            ...(pSeen >= curLast ? { unread: false } : {}),
+          };
+        }
+      } else if (entry.method === "thread.ack_dormant_pane") {
+        if (existing) {
+          threadsMap[entry.threadKey] = { ...existing, ...entry.patch };
+        }
+      } else {
+        const base = existing || { id: entry.threadKey, createdAt: entry.createdAt || Date.now() };
+        threadsMap[entry.threadKey] = {
+          ...base,
+          ...entry.patch,
+          updatedAt: Math.max(base.updatedAt || 0, entry.createdAt || 0),
+        };
+      }
+    }
+    if (projectsMap && entry.projectKey) {
+      if (entry.projectRemove) {
+        delete projectsMap[entry.projectKey];
+      } else if (entry.projectPatch && typeof entry.projectPatch === "object") {
+        projectsMap[entry.projectKey] = {
+          ...(projectsMap[entry.projectKey] || {}),
+          ...entry.projectPatch,
+        };
+      }
+    }
+  }
+}
 
 function resolveDaemonTarget(machine = null) {
   const m = typeof machine === "string" ? machine.trim() : "";
@@ -1840,6 +2045,7 @@ export function getDaemonStatus() {
       serverVersion: null,
       localCoreId: null,
       session: "default",
+      managedByApp: false,
     }
   );
 }
@@ -1979,6 +2185,7 @@ function applyServerFullSnapshot(snapRes) {
         }
       }
     }
+    applyPendingOutboxOverlay(mergedThreads, mergedProjects);
     d.projects = mergedProjects;
     d.threads = mergedThreads;
     d.gitCache = mergedGit;
@@ -1986,6 +2193,13 @@ function applyServerFullSnapshot(snapRes) {
     if (mergedMachines) d.machines = mergedMachines;
     if (mergedCleanup) d.cleanup = { ...d.cleanup, ...mergedCleanup };
   });
+
+  const hasLocalEntry = Boolean(
+    (localCoreId && machinesMap[localCoreId]) ||
+      Object.values(machinesMap).some((m) => m && m.machine == null)
+  );
+  if (hasLocalEntry) _syncedMachines.add("local");
+  for (const alias of coveredRemoteAliases) _syncedMachines.add(alias);
 
   if (syncedLocal || Object.keys(remoteMachineSettings).length > 0) {
     mergeSyncedSettingsIntoShared(syncedLocal, remoteMachineSettings);
@@ -1998,6 +2212,7 @@ function applySingleMachineSnapshot(coreId, mSnap) {
   const isLocal = coreId === localCoreId || mSnap.machine == null;
   const mAlias = isLocal ? null : mSnap.machine || null;
   if (Number.isFinite(mSnap.head_seq)) _lastSeqByCore.set(coreId, mSnap.head_seq);
+  _syncedMachines.add(isLocal ? "local" : mAlias || "local");
 
   mutateState((d) => {
     // Remove previous entries belonging to this host before applying fresh host snapshot
@@ -2041,6 +2256,7 @@ function applySingleMachineSnapshot(coreId, mSnap) {
     }
     if (isLocal && Array.isArray(mSnap.machines)) d.machines = mSnap.machines;
     if (isLocal && mSnap.cleanup) d.cleanup = { ...d.cleanup, ...mSnap.cleanup };
+    applyPendingOutboxOverlay(d.threads, d.projects);
   });
 
   if (mSnap.settings) {
@@ -2069,6 +2285,7 @@ function applyStatePatchEvent(ev) {
   if (cid && Number.isFinite(seq)) {
     _lastSeqByCore.set(cid, seq);
   }
+  _syncedMachines.add(mAlias || "local");
 
   if (kind === "update_settings") {
     if (payload && typeof payload === "object") {
@@ -2115,6 +2332,7 @@ function applyStatePatchEvent(ev) {
     } else if (kind === "upsert_pr_cache" && payload?.root && payload?.branch) {
       d.prCache[prCacheKey(mAlias, payload.root, payload.branch)] = { ...payload, machine: mAlias };
     }
+    applyPendingOutboxOverlay(d.threads, d.projects);
   });
 }
 
@@ -2123,6 +2341,7 @@ async function syncSnapshotFromDaemon(cx = null) {
   if (_daemonSnapshotPromise) return _daemonSnapshotPromise;
   _daemonSnapshotPromise = (async () => {
     try {
+      await flushDaemonRpcOutbox(cx);
       const localCid = _daemonClient.statusInfo?.localCoreId || null;
       const lastSeq = localCid ? _lastSeqByCore.get(localCid) : undefined;
       if (localCid && localCid === _lastSyncedLocalCoreId && Number.isFinite(lastSeq) && lastSeq > 0) {
@@ -2142,6 +2361,7 @@ async function syncSnapshotFromDaemon(cx = null) {
             if (Number.isFinite(deltaRes.head_seq)) {
               _lastSeqByCore.set(evCid, deltaRes.head_seq);
             }
+            _syncedMachines.add("local");
             refreshDaemonPeers().catch(() => {});
             reconcileDormantPanes();
             syncHostChrome();
@@ -2150,6 +2370,7 @@ async function syncSnapshotFromDaemon(cx = null) {
           }
           if (deltaRes?.mode === "snapshot" && deltaRes.snapshot) {
             applySingleMachineSnapshot(deltaRes.core_id || localCid, deltaRes.snapshot);
+            _syncedMachines.add("local");
             refreshDaemonPeers().catch(() => {});
             reconcileDormantPanes();
             syncHostChrome();
@@ -2160,6 +2381,7 @@ async function syncSnapshotFromDaemon(cx = null) {
       }
       const snapRes = await _daemonClient.getSnapshot(null);
       applyServerFullSnapshot(snapRes);
+      _syncedMachines.add("local");
       reconcileDormantPanes();
       syncHostChrome();
       cx?.notify?.();
@@ -2182,7 +2404,13 @@ export function markTabSeen(tabId, seenTurn = 0) {
     }
   });
   const m = getTabMachine(tabId);
-  sendDaemonRpc((c) => c.markSeen(wireTabIdForMachine(tabId, m), nextSeen, resolveDaemonTarget(m))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.mark_seen",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(m)), tab_id: wireTabIdForMachine(tabId, m), seen_turn: nextSeen },
+    threadKey: tabId,
+    patch: { unread: false, seenTurn: nextSeen },
+    dedupeKey: `mark_seen:${tabId}`,
+  });
 }
 
 export function reconcileDormantPanes() {
@@ -2207,6 +2435,10 @@ export function reconcileDormantPanes() {
   const now = Date.now();
   for (const [tabId, meta] of Object.entries(st.threads || {})) {
     if (!meta || !liveTabs.has(tabId)) continue;
+    if (_daemonSyncOwner) {
+      const mKey = getTabMachine(tabId) || "local";
+      if (!_syncedMachines.has(mKey)) continue;
+    }
     const tabPanes = panesByTab.get(tabId) || [];
     const termPanes = tabPanes.filter((p) => p.terminal);
     const dormantPanes = tabPanes.filter((p) => p.mod === "keep-dormant");
@@ -2263,7 +2495,13 @@ export function reconcileDormantPanes() {
         });
         _dormantAckPending.delete(tabId);
         const m = getTabMachine(tabId);
-        sendDaemonRpc((c) => c.ackDormantPane(wireTabIdForMachine(tabId, m), resolveDaemonTarget(m))).catch(() => {});
+        enqueueDaemonMutation({
+          method: "thread.ack_dormant_pane",
+          params: { ...toRpcTargetParams(resolveDaemonTarget(m)), tab_id: wireTabIdForMachine(tabId, m) },
+          threadKey: tabId,
+          patch: { dormantPaneSynced: true },
+          dedupeKey: `ack_dormant:${tabId}`,
+        });
       }
     } else if (!meta.unloaded && termPanes.length > 0 && (dormantPanes.length > 0 || legacyDormantPanes.length > 0)) {
       for (const dp of [...dormantPanes, ...legacyDormantPanes]) {
@@ -2288,10 +2526,40 @@ export function checkPendingDaemonReconnect() {
   }
 }
 
+async function maybeAutoStartLocalDaemon() {
+  if (typeof checking === "function" && checking()) return;
+  if (!_daemonSyncOwner || !_daemonClient) return;
+  const now = Date.now();
+  if (_localStartInFlight || now - _localStartAttemptedAt < LOCAL_DAEMON_START_COOLDOWN_MS) return;
+  _localStartAttemptedAt = now;
+  _localStartInFlight = true;
+  try {
+    const sess = _daemonClient.session || "default";
+    const args = ["serve", "--daemon", "--managed-by-app", "--session", sess];
+    let res = null;
+    if (isMacPlatform()) {
+      const stableExe = `${String(home() || "").replace(/[\\/]+$/, "")}/.local/libexec/herdr-keepd/herdr-keepd`;
+      res = await exec(stableExe, args, { timeout: 10000 }).catch(() => ({ code: -1 }));
+    }
+    if (!res || res.code !== 0) {
+      res = await exec("herdr-keepd", args, { timeout: 10000 }).catch(() => ({ code: -1 }));
+    }
+    if (res?.code === 0 && _daemonSyncOwner && _daemonClient && !_daemonClient.isConnected()) {
+      _daemonClient.reconnect().catch(() => {});
+    }
+  } finally {
+    _localStartInFlight = false;
+  }
+}
+
 export function startDaemonSync(cx = null) {
   if (typeof checking === "function" && checking()) return;
   stopDaemonSync({ disconnect: true });
   _daemonSyncOwner = true;
+  _syncedMachines.clear();
+  _localStartAttemptedAt = 0;
+  _localStartInFlight = false;
+  _outboxFlushRunning = false;
   _daemonClient = new KeepClient({
     clientKind: "herdr-app",
     clientName: "herdr-keep",
@@ -2304,6 +2572,9 @@ export function startDaemonSync(cx = null) {
       syncSnapshotFromDaemon(cx);
     } else {
       syncHostChrome();
+      if (st.status === "disconnected" && (st.errorCode === "daemon_offline" || st.errorCode === "connect_failed")) {
+        maybeAutoStartLocalDaemon();
+      }
     }
     cx?.notify?.();
   });
@@ -2339,6 +2610,10 @@ export function stopDaemonSync({ disconnect = true } = {}) {
   _syncUnsubStatus = null;
   _syncUnsubEvent = null;
   _dormantAckPending.clear();
+  _syncedMachines.clear();
+  _localStartAttemptedAt = 0;
+  _localStartInFlight = false;
+  _outboxFlushRunning = false;
   if (disconnect && _daemonClient) {
     _daemonClient.disconnect({ keepReconnectFalse: true }).catch(() => {});
     _daemonClient = null;
@@ -2969,7 +3244,7 @@ export async function cloneGitRepository({ url, destFolder, machine = null }) {
     if (res?.ok) return { ok: true, folder: res.folder || expanded };
     return { ok: false, error: res?.error || t("newProject.cloneFailed") };
   } catch (e) {
-    return { ok: false, error: e?.message || t("daemon.offline") };
+    return { ok: false, error: e?.message || t("daemon.offlineOn", { host: formatLocalMachineScope() }) };
   }
 }
 
@@ -3036,7 +3311,7 @@ export async function discoverMachineRepos(machine = null, { limit = 40, onError
     if (Array.isArray(res?.repos)) rawRepos = res.repos;
     if (Array.isArray(res?.warnings)) warnings = res.warnings.filter(Boolean);
   } catch (e) {
-    rpcErr = e?.message || t("daemon.offline");
+    rpcErr = e?.message || t("daemon.offlineOn", { host: formatLocalMachineScope() });
   }
 
   const excluded = new Set();
@@ -3100,7 +3375,7 @@ export async function listMachineDirectories(dirPath, on = null, showHidden = fa
       hasMore: false,
       truncated: false,
       partial: false,
-      error: e?.message || t("daemon.offline"),
+      error: e?.message || t("daemon.offlineOn", { host: formatLocalMachineScope() }),
     };
   }
   return {
@@ -3111,7 +3386,7 @@ export async function listMachineDirectories(dirPath, on = null, showHidden = fa
     hasMore: false,
     truncated: false,
     partial: false,
-    error: t("daemon.offline"),
+    error: t("daemon.offlineOn", { host: formatLocalMachineScope() }),
   };
 }
 
@@ -3144,7 +3419,7 @@ export async function listMachineFiles(dirPath, on = null, opts = {}) {
       total: 0,
       hasMore: false,
       partial: false,
-      error: e?.message || t("daemon.offline"),
+      error: e?.message || t("daemon.offlineOn", { host: formatLocalMachineScope() }),
     };
   }
   return {
@@ -3153,7 +3428,7 @@ export async function listMachineFiles(dirPath, on = null, opts = {}) {
     total: 0,
     hasMore: false,
     partial: false,
-    error: t("daemon.offline"),
+    error: t("daemon.offlineOn", { host: formatLocalMachineScope() }),
   };
 }
 
@@ -3304,19 +3579,20 @@ export function registerProject({ name, folder, machine = null, color = undefine
       draft.ui.removedProjectKeys = draft.ui.removedProjectKeys.filter((k) => k !== key);
     }
   });
-  sendDaemonRpc((c) =>
-    c.upsertProject(
-      {
-        folder: normFolder,
-        name: saved?.name || finalName,
-        custom_name: saved?.customName,
-        color: saved?.color,
-        custom_color: saved?.customColor,
-        allow_home_git: Boolean(allowHomeGit),
-      },
-      resolveDaemonTarget(targetMachine)
-    )
-  ).catch(() => {});
+  enqueueDaemonMutation({
+    method: "project.upsert",
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(targetMachine)),
+      folder: normFolder,
+      name: saved?.name || finalName,
+      custom_name: saved?.customName,
+      color: saved?.color,
+      custom_color: saved?.customColor,
+      allow_home_git: Boolean(allowHomeGit),
+    },
+    projectKey: key,
+    projectPatch: saved,
+  });
   return saved;
 }
 
@@ -3337,6 +3613,7 @@ export function setProjectColor(projectKey, colorHexOrNull = null) {
   const hit = resolvePersistedProjectTarget(projectKey);
   if (!hit) return null;
   const { proj, pKey } = hit;
+  let updatedProj = null;
   mutateState((draft) => {
     const existing = draft.projects[pKey];
     const otherColors = Object.entries(draft.projects)
@@ -3346,7 +3623,7 @@ export function setProjectColor(projectKey, colorHexOrNull = null) {
     const nextColor = colorHexOrNull
       ? String(colorHexOrNull).trim()
       : pickDistinctProjectColor(otherColors, proj.folder || proj.name);
-    draft.projects[pKey] = {
+    updatedProj = {
       key: pKey,
       name: existing?.name || proj.name || "Project",
       customName: Boolean(existing?.customName),
@@ -3360,10 +3637,16 @@ export function setProjectColor(projectKey, colorHexOrNull = null) {
       color: nextColor,
       customColor: Boolean(colorHexOrNull),
     };
+    draft.projects[pKey] = updatedProj;
   });
   const m = proj.machine ?? null;
   const wireColor = colorHexOrNull ? String(colorHexOrNull).trim() : null;
-  sendDaemonRpc((c) => c.setProjectColor(wireProjectKeyForMachine(pKey, m), wireColor, resolveDaemonTarget(m))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "project.set_color",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(m)), key: wireProjectKeyForMachine(pKey, m), color: wireColor },
+    projectKey: pKey,
+    projectPatch: updatedProj,
+  });
   return getState().projects[pKey] || null;
 }
 
@@ -3373,13 +3656,14 @@ export function renameProject(projectKey, newName) {
   const hit = resolvePersistedProjectTarget(projectKey);
   if (!hit) return null;
   const { proj, pKey } = hit;
+  let updatedProj = null;
   mutateState((draft) => {
     const existing = draft.projects[pKey];
     const otherColors = Object.entries(draft.projects)
       .filter(([k]) => k !== pKey)
       .map(([, v]) => v?.color)
       .filter(Boolean);
-    draft.projects[pKey] = {
+    updatedProj = {
       key: pKey,
       folder: existing?.folder || canonicalComparePath(proj.folder, proj.machine ?? null),
       machine: proj.machine ?? null,
@@ -3393,12 +3677,18 @@ export function renameProject(projectKey, newName) {
       customName: true,
       updatedAt: Date.now(),
     };
+    draft.projects[pKey] = updatedProj;
   });
   for (const spId of proj.spaceIds || []) {
     run("space.rename", { id: spId, name: cleanName });
   }
   const m = proj.machine ?? null;
-  sendDaemonRpc((c) => c.renameProject(wireProjectKeyForMachine(pKey, m), cleanName, resolveDaemonTarget(m))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "project.rename",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(m)), key: wireProjectKeyForMachine(pKey, m), name: cleanName },
+    projectKey: pKey,
+    projectPatch: updatedProj,
+  });
   return getState().projects[pKey] || null;
 }
 
@@ -3493,7 +3783,12 @@ export function removeProject(projectKey, { closeSpaces = false } = {}) {
 
   if (pKey) {
     const m = proj?.machine ?? null;
-    sendDaemonRpc((c) => c.removeProject(wireProjectKeyForMachine(pKey, m), resolveDaemonTarget(m))).catch(() => {});
+    enqueueDaemonMutation({
+      method: "project.remove",
+      params: { ...toRpcTargetParams(resolveDaemonTarget(m)), key: wireProjectKeyForMachine(pKey, m) },
+      projectKey: pKey,
+      projectRemove: true,
+    });
   }
 
   if (closeSpaces && targetSpaces.length > 0) {
@@ -3788,7 +4083,12 @@ export function resetAutoTitle(tabId) {
     m.updatedAt = Date.now();
   });
   const machine = getTabMachine(tabId);
-  sendDaemonRpc((c) => c.renameThread(wireTabIdForMachine(tabId, machine), null, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.rename",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), title: null },
+    threadKey: tabId,
+    patch: { titleSource: "auto" },
+  });
   showToast(t("toast.titleAutoRestored"));
   return getState().threads[tabId] || null;
 }
@@ -4011,7 +4311,21 @@ export function pinThread(tabId) {
     st.threads[tabId] = m;
   });
   run("tab.unsettle", { id: tabId });
-  sendDaemonRpc((c) => c.pinThread(wireTabIdForMachine(tabId, machine), true, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.pin",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), pinned: true },
+    threadKey: tabId,
+    patch: {
+      pinnedAt: now,
+      snoozedUntil: null,
+      snoozedAt: null,
+      wokeFromSnooze: false,
+      settled: false,
+      settledAt: null,
+      settledReason: null,
+      settledWhileWorking: false,
+    },
+  });
   const m = getState().threads[tabId];
   if (m?.unloaded && ms.autoResumeOnUnsettle) {
     resumeThread(tabId);
@@ -4037,7 +4351,12 @@ export function unpinThread(tabId, skipConfirm = false) {
       m.updatedAt = Date.now();
     }
   });
-  sendDaemonRpc((c) => c.pinThread(wireTabIdForMachine(tabId, machine), false, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.pin",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), pinned: false },
+    threadKey: tabId,
+    patch: { pinnedAt: null },
+  });
 }
 
 export function settleThread(tabId, reason = "manual") {
@@ -4048,6 +4367,8 @@ export function settleThread(tabId, reason = "manual") {
   const agentMap = new Map(agents().map((a) => [a.address, a]));
   const { status, maxTurn } = pickHighestStatus(tabPanes, termMap, agentMap, null);
   const isCurrentlyActive = status === "working" || status === "pending_approval" || status === "awaiting_input";
+  let nextLastTurn = maxTurn || 0;
+  let nextSeenTurn = maxTurn || 0;
   mutateState((st) => {
     const m = st.threads[tabId] || { id: tabId, createdAt: now };
     m.settled = true;
@@ -4063,13 +4384,33 @@ export function settleThread(tabId, reason = "manual") {
     m.wokeFromSnooze = false;
     m.pinnedAt = null;
     m.updatedAt = now;
+    nextLastTurn = m.lastTurn;
+    nextSeenTurn = m.seenTurn;
     st.threads[tabId] = m;
   });
   const activeTab = focused()?.tab;
   if (tabId && tabId !== activeTab) {
     run("tab.settle", { id: tabId });
   }
-  sendDaemonRpc((c) => c.settleThread(wireTabIdForMachine(tabId, machine), true, reason, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.settle",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), settled: true, reason },
+    threadKey: tabId,
+    patch: {
+      settled: true,
+      settledAt: now,
+      settledReason: reason,
+      settledWhileWorking: isCurrentlyActive,
+      ...(status && status !== "idle" ? { lastStatus: status } : {}),
+      lastTurn: nextLastTurn,
+      seenTurn: nextSeenTurn,
+      unread: false,
+      snoozedUntil: null,
+      snoozedAt: null,
+      wokeFromSnooze: false,
+      pinnedAt: null,
+    },
+  });
 }
 
 export function unsettleThread(tabId, { skipAutoResume = false } = {}) {
@@ -4088,7 +4429,12 @@ export function unsettleThread(tabId, { skipAutoResume = false } = {}) {
     shouldResume = !skipAutoResume && Boolean(m.unloaded && ms.autoResumeOnUnsettle);
   });
   run("tab.unsettle", { id: tabId });
-  sendDaemonRpc((c) => c.settleThread(wireTabIdForMachine(tabId, machine), false, null, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.settle",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), settled: false, reason: null },
+    threadKey: tabId,
+    patch: { settled: false, settledAt: null, settledReason: null, settledWhileWorking: false },
+  });
   if (shouldResume) {
     resumeThread(tabId);
   }
@@ -4111,7 +4457,20 @@ export function snoozeThread(tabId, untilMs) {
     st.threads[tabId] = m;
   });
   run("tab.settle", { id: tabId });
-  sendDaemonRpc((c) => c.snoozeThread(wireTabIdForMachine(tabId, machine), untilMs, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.snooze",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), until_ms: untilMs },
+    threadKey: tabId,
+    patch: {
+      snoozedUntil: untilMs,
+      snoozedAt: now,
+      wokeFromSnooze: false,
+      settled: false,
+      settledAt: null,
+      settledWhileWorking: false,
+      pinnedAt: null,
+    },
+  });
   if (ms.unloadSnoozedWhenIdle) {
     unloadThread(tabId);
   }
@@ -4136,7 +4495,20 @@ export function wakeThread(tabId) {
     shouldResume = Boolean(m.unloaded && ms.autoResumeOnUnsettle);
   });
   run("tab.unsettle", { id: tabId });
-  sendDaemonRpc((c) => c.wakeThread(wireTabIdForMachine(tabId, machine), resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.wake",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine) },
+    threadKey: tabId,
+    patch: {
+      snoozedUntil: null,
+      snoozedAt: null,
+      wokeFromSnooze: false,
+      settled: false,
+      settledAt: null,
+      settledReason: null,
+      settledWhileWorking: false,
+    },
+  });
   if (shouldResume) resumeThread(tabId);
 }
 
@@ -4145,18 +4517,32 @@ export function dismissWoke(tabId) {
   mutateState((st) => {
     if (st.threads[tabId]) st.threads[tabId].wokeFromSnooze = false;
   });
-  sendDaemonRpc((c) => c.dismissWoke(wireTabIdForMachine(tabId, machine), resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.dismiss_woke",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine) },
+    threadKey: tabId,
+    patch: { wokeFromSnooze: false },
+  });
 }
 
 export function markUnread(tabId, unread = true) {
   const machine = getTabMachine(tabId);
+  let nextSeenTurn = undefined;
   mutateState((st) => {
     const m = st.threads[tabId] || { id: tabId, createdAt: Date.now() };
     m.unread = unread;
-    if (!unread) m.seenTurn = m.lastTurn || 0;
+    if (!unread) {
+      m.seenTurn = m.lastTurn || 0;
+      nextSeenTurn = m.seenTurn;
+    }
     st.threads[tabId] = m;
   });
-  sendDaemonRpc((c) => c.markUnread(wireTabIdForMachine(tabId, machine), unread, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.mark_unread",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), unread },
+    threadKey: tabId,
+    patch: unread ? { unread: true } : { unread: false, ...(nextSeenTurn !== undefined ? { seenTurn: nextSeenTurn } : {}) },
+  });
 }
 
 export function archiveThread(tabId, skipConfirm = false) {
@@ -4176,8 +4562,10 @@ export function archiveThread(tabId, skipConfirm = false) {
     return;
   }
   const machine = getTabMachine(tabId);
+  const now = Date.now();
+  let nextSettledAt = now;
+  let nextSeenTurn = 0;
   mutateState((st) => {
-    const now = Date.now();
     const m = st.threads[tabId] || { id: tabId, createdAt: now };
     m.archivedAt = now;
     m.settled = true;
@@ -4187,9 +4575,24 @@ export function archiveThread(tabId, skipConfirm = false) {
     m.pinnedAt = null;
     m.snoozedUntil = null;
     m.updatedAt = now;
+    nextSettledAt = m.settledAt;
+    nextSeenTurn = m.seenTurn;
     st.threads[tabId] = m;
   });
-  sendDaemonRpc((c) => c.archiveThread(wireTabIdForMachine(tabId, machine), true, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.archive",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), archived: true },
+    threadKey: tabId,
+    patch: {
+      archivedAt: now,
+      settled: true,
+      settledAt: nextSettledAt,
+      unread: false,
+      seenTurn: nextSeenTurn,
+      pinnedAt: null,
+      snoozedUntil: null,
+    },
+  });
   unloadThread(tabId, true);
 }
 
@@ -4205,7 +4608,12 @@ export function unarchiveThread(tabId) {
     }
   });
   run("tab.unsettle", { id: tabId });
-  sendDaemonRpc((c) => c.archiveThread(wireTabIdForMachine(tabId, machine), false, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.archive",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), archived: false },
+    threadKey: tabId,
+    patch: { archivedAt: null, settled: false, settledAt: null },
+  });
 }
 
 export async function deleteThread(tabId, skipConfirm = false) {
@@ -4270,7 +4678,13 @@ export function selectThread(tabId) {
     });
   }
   run("tab.select", { id: tabId });
-  sendDaemonRpc((c) => c.markSeen(wireTabIdForMachine(tabId, machine), seenTurn, resolveDaemonTarget(machine))).catch(() => {});
+  enqueueDaemonMutation({
+    method: "thread.mark_seen",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), seen_turn: seenTurn },
+    threadKey: tabId,
+    patch: { unread: false, seenTurn },
+    dedupeKey: `mark_seen:${tabId}`,
+  });
 }
 
 // =========================================================================
@@ -5034,12 +5448,28 @@ export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null) 
   const now = Date.now();
   const dStatus = getDaemonStatus();
   const dPeers = getDaemonPeers();
+  const curMeta = activeFocused?.tab ? nextState.threads[activeFocused.tab] : null;
+  const activeSpace = activeFocused?.tab
+    ? allSpaces.find((sp) => sp.tabs?.some((tb) => tb.id === activeFocused.tab))
+    : null;
+  const activeMachine = activeSpace?.machine ?? curMeta?.snapshot?.machine ?? null;
+  const activePeerDisconnected = Boolean(
+    activeMachine &&
+      dPeers.some(
+        (p) =>
+          p?.name === activeMachine &&
+          !p?.protocol_mismatch &&
+          p?.state !== "not_installed" &&
+          p?.error_code !== "not_installed" &&
+          (p?.state === "unreachable" || p?.state === "reconnecting" || p?.state === "offline")
+      )
+  );
   const daemonBannerNeeded =
     dStatus.status === "incompatible" ||
     (dStatus.status === "disconnected" &&
       (dStatus.errorCode === "daemon_offline" || dStatus.errorCode === "connect_failed")) ||
-    dPeers.some((p) => p?.protocol_mismatch || p?.state === "not_installed" || p?.error_code === "not_installed");
-  const curMeta = activeFocused?.tab ? nextState.threads[activeFocused.tab] : null;
+    dPeers.some((p) => p?.protocol_mismatch || p?.state === "not_installed" || p?.error_code === "not_installed") ||
+    activePeerDisconnected;
   const bannerNeeded = Boolean(
     daemonBannerNeeded ||
       (curMeta &&
@@ -5193,14 +5623,22 @@ export function handleUndoToast() {
       d.threads[act.tabId] = act.prev;
     });
     if (!act.prev.settled) run("tab.unsettle", { id: act.tabId });
-    sendDaemonRpc((c) =>
-      c.settleThread(
-        wireTabIdForMachine(act.tabId, machine),
-        Boolean(act.prev.settled),
-        act.prev.settledReason || null,
-        resolveDaemonTarget(machine)
-      )
-    ).catch(() => {});
+    enqueueDaemonMutation({
+      method: "thread.settle",
+      params: {
+        ...toRpcTargetParams(resolveDaemonTarget(machine)),
+        tab_id: wireTabIdForMachine(act.tabId, machine),
+        settled: Boolean(act.prev.settled),
+        reason: act.prev.settledReason || null,
+      },
+      threadKey: act.tabId,
+      patch: {
+        settled: Boolean(act.prev.settled),
+        settledAt: act.prev.settledAt ?? null,
+        settledReason: act.prev.settledReason ?? null,
+        settledWhileWorking: Boolean(act.prev.settledWhileWorking),
+      },
+    });
   } else if (act.type === "wake") {
     wakeThread(act.tabId);
   } else if (act.type === "unarchive") {

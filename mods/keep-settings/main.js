@@ -25,6 +25,7 @@ import {
   formatSnoozePresetItem,
   refreshMachinesList,
   getMachineOptions,
+  getLocalHostLabel,
   probeMachineAgents,
   getDaemonStatus,
   getDaemonPeers,
@@ -1361,6 +1362,19 @@ export default class KeepSettings extends View {
                 })
             : t("daemon.offline");
     const daemonTone = dStatus.status === "connected" ? "done" : dStatus.status === "connecting" ? "working" : "blocked";
+    const localHostLabel = getLocalHostLabel();
+    const localRowTitle =
+      localHostLabel && localHostLabel !== t("common.thisComputer")
+        ? `${t("common.thisComputer")} (${localHostLabel})`
+        : t("common.thisComputer");
+    const localPillLabel =
+      dStatus.status === "connected"
+        ? t("settings.online")
+        : dStatus.status === "connecting"
+          ? t("settings.machineStateConnecting")
+          : dStatus.status === "incompatible"
+            ? dStatus.errorCode || "incompatible"
+            : t("settings.machineStateOffline");
     const peerByName = new Map(dPeers.filter((p) => p?.name).map((p) => [p.name, p]));
 
     const stateLabel = (st) => {
@@ -1413,7 +1427,7 @@ export default class KeepSettings extends View {
                 v_flex()
                   .gap(2)
                   .min_w(0)
-                  .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).child(t("common.thisComputer")))
+                  .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).child(localRowTitle))
                   .child(
                     div()
                       .text_size(UI.fsSub)
@@ -1444,7 +1458,7 @@ export default class KeepSettings extends View {
                   })
                 )
               )
-              .child(zedPill(c, { label: t("settings.online"), tone: daemonTone, dot: true }))
+              .child(zedPill(c, { label: localPillLabel, tone: daemonTone, dot: true }))
           )
       )
       .when(remotes.length === 0, (el) =>
@@ -1468,11 +1482,38 @@ export default class KeepSettings extends View {
               peer?.state === "not_installed" ||
               peer?.error_code === "not_installed"
           );
+          const peerState = peer?.state || m.daemonState || null;
+          const peerUnreachable = Boolean(
+            !protoMismatch &&
+              !notInstalled &&
+              peer &&
+              (peerState === "unreachable" || peerState === "reconnecting" || peerState === "offline")
+          );
           const daemonVer = m.daemonVersion || peer?.daemon_version || null;
           const protoVer = m.protocolVersion ?? peer?.protocol_version ?? null;
           const errCode = m.daemonErrorCode || peer?.error_code || "incompatible";
-          const isOnline = !protoMismatch && !notInstalled && (m.state === "connected" || m.layout === "ready");
-          const tone = protoMismatch || notInstalled ? "blocked" : isOnline ? "done" : m.state === "connecting" ? "working" : "blocked";
+          const isOnline = !protoMismatch && !notInstalled && !peerUnreachable && (m.state === "connected" || m.layout === "ready");
+          const tone =
+            protoMismatch || notInstalled || peerUnreachable
+              ? peerState === "reconnecting"
+                ? "working"
+                : "blocked"
+              : isOnline
+                ? "done"
+                : m.state === "connecting"
+                  ? "working"
+                  : "blocked";
+          const pillLabel = protoMismatch
+            ? errCode
+            : notInstalled
+              ? t("settings.machineStateNotInstalled")
+              : peerUnreachable
+                ? peerState === "reconnecting"
+                  ? t("settings.machineStateConnecting")
+                  : t("settings.machineStateUnreachable")
+                : isOnline
+                  ? t("settings.machineStateConnected")
+                  : stateLabel(m.state || "offline");
           const busy = Boolean(this.machineBusy[m.name]);
           const needsLogin = m.state === "needs_login";
           const loginCmd = `hc machine login ${m.name}`;
@@ -1518,13 +1559,7 @@ export default class KeepSettings extends View {
                     .items_center()
                     .child(
                       zedPill(c, {
-                        label: protoMismatch
-                          ? errCode
-                          : notInstalled
-                            ? t("settings.machineStateNotInstalled")
-                            : isOnline
-                              ? t("settings.machineStateConnected")
-                              : stateLabel(m.state || "offline"),
+                        label: pillLabel,
                         tone,
                         dot: true,
                       })
@@ -1591,6 +1626,28 @@ export default class KeepSettings extends View {
                         cx.notify();
                       },
                     })
+                  )
+              )
+            )
+            .when(peerUnreachable && !protoMismatch && !notInstalled, (el) =>
+              el.child(
+                h_flex()
+                  .px(10)
+                  .py(8)
+                  .bg(c.blockedSurface)
+                  .items_center()
+                  .gap(8)
+                  .child(
+                    div()
+                      .text_size(UI.fsSub)
+                      .text_color(c.blocked)
+                      .truncate()
+                      .child(
+                        t("daemon.peerDisconnectedHint", {
+                          name: m.name,
+                          detail: peer?.message || peer?.error_code || peerState || "unreachable",
+                        })
+                      )
                   )
               )
             )
@@ -1666,7 +1723,7 @@ export default class KeepSettings extends View {
         })
       )
       .when(Boolean(this.machineNotice), (el) =>
-        el.child(div().px(12).py(6).text_size(11).text_color(c.done).child(this.machineNotice))
+        el.child(div().px(12).py(6).text_size(UI.fsMeta).text_color(c.done).child(this.machineNotice))
       )
       .child(
         h_flex()

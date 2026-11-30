@@ -67,6 +67,19 @@ mod imp {
     #[inline]
     pub fn hide_window_async(_cmd: &mut tokio::process::Command) {}
 
+    pub fn is_process_alive(pid: u32) -> bool {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const EPERM: i32 = 1;
+        // Signal 0 probes existence without delivering a signal; EPERM still means the PID exists.
+        (unsafe { kill(pid as i32, 0) == 0 })
+            || io::Error::last_os_error().raw_os_error() == Some(EPERM)
+    }
+
     pub async fn stop_daemon(sock_path: &Path, ws_json_path: &Path, pid_path: &Path) -> i32 {
         let pid_opt = fs::read_to_string(pid_path)
             .ok()
@@ -247,6 +260,35 @@ mod imp {
     #[inline]
     pub fn hide_window_async(cmd: &mut tokio::process::Command) {
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    pub fn is_process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dwDesiredAccess: u32,
+                bInheritHandle: i32,
+                dwProcessId: u32,
+            ) -> *mut c_void;
+            fn GetExitCodeProcess(hProcess: *mut c_void, lpExitCode: *mut u32) -> i32;
+            fn CloseHandle(hObject: *mut c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code) != 0;
+            let _ = CloseHandle(h);
+            ok && code == STILL_ACTIVE
+        }
     }
 
     pub async fn stop_daemon(sock_path: &Path, ws_json_path: &Path, pid_path: &Path) -> i32 {

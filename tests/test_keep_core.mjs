@@ -810,9 +810,30 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.AGENT_DEFS.omo.icon, "mods/keep-sidebar/icons/omo-native.svg");
   assert.equal(core.AGENT_DEFS.omo.tint, true);
   assert.equal(core.AGENT_DEFS.omo.tile, undefined);
-  assert.equal(core.UI.fsBody, 14);
+  assert.equal(core.UI.fsTitle, 14.5);
+  assert.equal(core.UI.fsBody, 13);
+  assert.equal(core.UI.fsControl, 12.8);
+  assert.equal(core.UI.fsSub, 12);
+  assert.equal(core.UI.fsMeta, 11);
   assert.equal(core.UI.barH, 46);
-  assert.equal(core.UI.popupPad, 18);
+  assert.equal(core.UI.popupPad, 0);
+  assert.equal(core.UI.popupMenuW, 244);
+  assert.equal(core.UI.popupSnoozeW, 264);
+  assert.equal(core.UI.popupFilterW, 244);
+  const prevHostSettings = { ...host.settings };
+  try {
+    host.settings = { ...prevHostSettings, ui_font_size: 15, font_size: 16, font_family: "JetBrains Mono" };
+    assert.equal(core.UI.fsBody, 15);
+    assert.equal(core.UI.fsControl, 14.8);
+    assert.equal(core.UI.fsSub, 14);
+    assert.equal(core.UI.fsMeta, 13);
+    assert.equal(core.UI.fsTitle, 16.5);
+    const cf = core.hostCodeFont();
+    assert.equal(cf.family, "JetBrains Mono");
+    assert.equal(cf.size, 16);
+  } finally {
+    host.settings = prevHostSettings;
+  }
   assert.equal(core.detectAgentKind("oh-my-openagent"), "omo");
   assert.equal(core.detectAgentKind("omo"), "omo");
   assert.equal(core.detectAgentKind("oh-my-pi"), "omp");
@@ -1061,8 +1082,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(p1.suppressOpen, false);
     assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-more", pressState: p1, mod: "keep-context-menu", width: 280 }), true);
     assert.equal(host.overlays.length, 1);
-    assert.equal(host.overlays[0].spec.frame, "none", "toggleAnchoredPopup opens frame:'none' popup for transparent shadow gutter");
-    assert.equal(host.overlays[0].spec.width, 280 + core.UI.popupPad * 2, "toggleAnchoredPopup pads overlay width for popup shadow gutter");
+    assert.equal(host.overlays[0].spec.frame, undefined, "toggleAnchoredPopup uses compact native popup frame");
+    assert.equal(host.overlays[0].spec.width, 280, "toggleAnchoredPopup uses exact popup width without shadow gutter padding");
     const ov1 = host.overlays[0].id;
     assert.equal(host.shared.get("keep.activePopup")?.open, true);
 
@@ -1104,9 +1125,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const p6 = core.capturePopupTriggerPress("hdr-snooze", { bounds: { x: 740, y: 10, width: 24, height: 24 } });
     assert.equal(p6.suppressOpen, false);
     assert.ok(host.closedOverlays.includes(ov5));
-    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-snooze", pressState: p6, mod: "keep-snooze", width: 324 }), true);
-    assert.equal(host.overlays.at(-1).spec.frame, "none");
-    assert.equal(host.overlays.at(-1).spec.width, 324 + core.UI.popupPad * 2);
+    assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-snooze", pressState: p6, mod: "keep-snooze", width: core.UI.popupSnoozeW }), true);
+    assert.equal(host.overlays.at(-1).spec.frame, undefined);
+    assert.equal(host.overlays.at(-1).spec.width, core.UI.popupSnoozeW);
     assert.equal(host.shared.get("keep.activePopup")?.triggerId, "hdr-snooze");
     assert.equal(host.shared.get("keep.activePopup")?.open, true);
   }
@@ -1738,6 +1759,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const writtenFiles = new Map();
   const prevWriteFile = host.writeTextFileImpl;
   const syncRpcCalls = [];
+  host.shared.delete("keep.rpcOutbox");
   core.stopDaemonSync({ disconnect: true });
   await new Promise((r) => setTimeout(r, 10));
   host.wsMockActive = true;
@@ -1922,6 +1944,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const prevSpaces11 = host.spaces;
   const prevFocused11 = host.focused;
   try {
+    host.shared.delete("keep.rpcOutbox");
     core.stopDaemonSync({ disconnect: true });
     await new Promise((r) => setTimeout(r, 10));
     host.wsMockActive = true;
@@ -2362,6 +2385,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       return {};
     };
     try {
+      host.shared.delete("keep.rpcOutbox");
       core.startDaemonSync();
       await new Promise((r) => setTimeout(r, 40));
       host.runs.length = 0;
@@ -2434,6 +2458,135 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       core.stopDaemonSync({ disconnect: true });
       host.wsMockActive = false;
       host.rpcHandler = prevHandler;
+    }
+  }
+
+  // Compact native popup anchor + shared rpcOutbox + _syncedMachines gate + managed-by-app auto-start
+  {
+    assert.equal(core.UI.popupPadTop, 0);
+    assert.equal(core.UI.popupPadBottom, 0);
+    assert.deepEqual(
+      { ...core.popupAnchor({ x: 300, y: 7, width: 24, height: 24 }, core.UI.popupMenuW, "right", 0, 0) },
+      { x: 80, y: 35 },
+      "popupAnchor clears top bar using 0px outer gutter on compact native popups"
+    );
+
+    const prevHandler = host.rpcHandler;
+    const prevExec = host.execImpl;
+    const prevSpaces = host.spaces;
+    const prevPanes = host.panes;
+    try {
+      host.shared.delete("keep.rpcOutbox");
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = false;
+
+      // 1) Offline mutations enqueue synchronously into shared("keep.rpcOutbox")
+      host.spaces = [{ id: "sp-ob", index: 1, name: "ob", folder: "/tmp/ob", tabs: [{ id: "tb-ob1", index: 1, name: "1", named: false, active: true, settled: false }, { id: "tb-ob2", index: 2, name: "2", named: false, active: false, settled: true }] }];
+      host.panes = [
+        { pane: "p-ob1", tab: "tb-ob1", terminal: "t-ob1", cwd: "/tmp/ob" },
+        { pane: "p-ob2", tab: "tb-ob2", mod: "keep-dormant" },
+      ];
+      core.settleThread("tb-ob1", "manual");
+      core.pinThread("tb-ob2");
+      core.pinThread("rem-down/tb-rem1");
+
+      const queued = host.shared.get("keep.rpcOutbox");
+      assert.equal(Array.isArray(queued) ? queued.length : 0, 3, "Offline/popup mutations queue synchronously in keep.rpcOutbox");
+      assert.equal(queued[0].method, "thread.settle");
+      assert.equal(queued[1].method, "thread.pin");
+      assert.equal(queued[2].params?.machine, "rem-down");
+
+      // 2) Gate snapshot resolves lazily; verify reconcileDormantPanes skips before snapshot AND outbox overlay protects optimistic state
+      let releaseSnap = null;
+      const snapGate = new Promise((res) => { releaseSnap = res; });
+      const sentCalls = [];
+      host.wsMockActive = true;
+      host.rpcHandler = async (method, params) => {
+        sentCalls.push({ method, params });
+        if (method === "state.snapshot") {
+          await snapGate;
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 10,
+                projects: {},
+                threads: {
+                  "tb-ob1": { id: "tb-ob1", spaceId: "sp-ob", settled: false },
+                  "tb-ob2": { id: "tb-ob2", spaceId: "sp-ob", pinnedAt: null },
+                  "tb-gate": { id: "tb-gate", spaceId: "sp-ob", unloaded: true, dormantPaneSynced: false },
+                },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (params?.machine === "rem-down") {
+          const err = new Error("peer offline");
+          err.code = "peer_offline";
+          throw err;
+        }
+        return { ok: true };
+      };
+
+      host.spaces.push({ id: "sp-gate", index: 2, name: "gate", folder: "/tmp/gate", tabs: [{ id: "tb-gate", index: 1, name: "G", named: true, active: false, settled: true }] });
+      host.panes.push({ pane: "p-gate", tab: "tb-gate", terminal: null });
+      core.mutateState((d) => {
+        d.threads["tb-gate"] = { id: "tb-gate", spaceId: "sp-gate", unloaded: true, dormantPaneSynced: false };
+      });
+      host.runs.length = 0;
+
+      core.startDaemonSync();
+      await new Promise((r) => setTimeout(r, 15));
+      // Snapshot still blocked; pre-snapshot reconcileDormantPanes must NOT touch tb-gate
+      core.reconcileDormantPanes();
+      assert.ok(!host.runs.some((r) => r.cmd === "pane.split" && r.args?.props?.tabId === "tb-gate"), "reconcileDormantPanes waits until local snapshot sync completes");
+
+      releaseSnap();
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.ok(sentCalls.some((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-ob1" && c.params?.settled === true), "Outbox flushes queued settleThread on connect");
+      assert.ok(sentCalls.some((c) => c.method === "thread.pin" && c.params?.tab_id === "tb-ob2" && c.params?.pinned === true), "Outbox flushes queued pinThread on connect");
+      assert.ok(host.runs.some((r) => r.cmd === "pane.split" && r.args?.props?.tabId === "tb-gate"), "reconcileDormantPanes runs once local snapshot arrives");
+
+      const remaining = host.shared.get("keep.rpcOutbox") || [];
+      assert.equal(remaining.length, 1, "Failed remote outbox entry stays queued while local entries flush");
+      assert.equal(remaining[0].params?.machine, "rem-down");
+      assert.equal(core.getState().threads["rem-down/tb-rem1"]?.pinnedAt > 0, true, "applyPendingOutboxOverlay keeps pending optimistic thread mutation across stale snapshot");
+
+      // 3) Auto-start local daemon invokes --managed-by-app with 10s cooldown
+      host.shared.delete("keep.rpcOutbox");
+      core.stopDaemonSync({ disconnect: true });
+      const execInvocations = [];
+      host.wsMockActive = false;
+      host.execImpl = async (cmd, args) => {
+        execInvocations.push({ cmd, args });
+        return { code: 0, stdout: "", stderr: "" };
+      };
+      core.startDaemonSync();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(execInvocations.length >= 1, "Auto-start spawns local daemon when ws.json missing");
+      assert.deepEqual(
+        [...execInvocations[0].args],
+        ["serve", "--daemon", "--managed-by-app", "--session", "default"],
+        "Auto-start passes --daemon --managed-by-app"
+      );
+      const countAfterFirst = execInvocations.length;
+      await core.reconnectDaemon();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(execInvocations.length, countAfterFirst, "10s auto-start cooldown suppresses duplicate spawns on immediate retry");
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      host.shared.delete("keep.rpcOutbox");
+      host.wsMockActive = false;
+      host.rpcHandler = prevHandler;
+      host.execImpl = prevExec;
+      host.spaces = prevSpaces;
+      host.panes = prevPanes;
     }
   }
 

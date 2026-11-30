@@ -10,6 +10,7 @@ import {
   middleTruncate,
   refreshLocalHostLabel,
   getLocalHostLabel,
+  formatLocalMachineScope,
   isTwoLineCard,
   SCRATCH_PROJECT_KEY,
   formatDurationCompact,
@@ -25,6 +26,7 @@ import {
   startDaemonSync,
   stopDaemonSync,
   checkPendingDaemonReconnect,
+  flushDaemonRpcOutbox,
   syncHostChrome,
   getDaemonStatus,
   getDaemonPeers,
@@ -150,7 +152,6 @@ export default class KeepSidebar extends View {
         await refreshLocalHostLabel();
         if (this._closed) return;
         startDaemonSync(c2);
-        reconcileDormantPanes();
         c2.notify();
       });
     }
@@ -166,7 +167,7 @@ export default class KeepSidebar extends View {
           if (meta?.settled) unsettleThread(tabId);
           else settleThread(tabId, "shortcut");
         } else if (cmd === "open_snooze" && tabId) {
-          toggleAnchoredPopup({ triggerId: `cmd-snz-${tabId}`, mod: "keep-snooze", width: 324, props: { tabId } });
+          toggleAnchoredPopup({ triggerId: `cmd-snz-${tabId}`, mod: "keep-snooze", width: UI.popupSnoozeW, props: { tabId } });
         } else if (cmd === "toggle_pin" && tabId) {
           const meta = getState().threads[tabId];
           if (meta?.pinnedAt != null) unpinThread(tabId);
@@ -221,12 +222,12 @@ export default class KeepSidebar extends View {
         } else if (cmd === "open_new_thread") {
           openNewThreadDialog({});
         } else if (cmd === "open_project_filter") {
-          toggleAnchoredPopup({ triggerId: "cmd-filter", mod: "keep-project-filter", width: 296, props: {} });
+          toggleAnchoredPopup({ triggerId: "cmd-filter", mod: "keep-project-filter", width: UI.popupFilterW, props: {} });
         } else if (cmd === "open_prs") {
           openPrsDialog({});
         } else if (cmd === "open_context_menu" && tabId) {
           closeActivePopup("switch");
-          openOverlay({ mod: "keep-context-menu", kind: "popup", frame: "none", width: 308 + UI.popupPad * 2, props: { tabId, spaceId: f?.space } });
+          openOverlay({ mod: "keep-context-menu", kind: "popup", width: UI.popupMenuW, props: { tabId, spaceId: f?.space } });
         } else if (cmd === "open_diff") {
           openRightPanel("diff", cCmd);
         } else if (cmd === "open_files") {
@@ -444,7 +445,7 @@ export default class KeepSidebar extends View {
                 triggerId: snoozeTriggerId,
                 pressState: this._snoozePress,
                 mod: "keep-snooze",
-                width: 324,
+                width: UI.popupSnoozeW,
                 align: "left",
                 props: { tabId: item.tabId, title: item.title },
               });
@@ -479,7 +480,7 @@ export default class KeepSidebar extends View {
           dismissWoke(item.tabId);
         })
         .child(svg(I("bell")).w(11).h(11).text_color(c.blocked))
-        .child(div().text_size(11.5).font_medium().text_color(c.blocked).child(t("badge.shortWoke")));
+        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.blocked).child(t("badge.shortWoke")));
     } else if (inAttn && (item.unread || item.liveStatus === "completed") && !item.isBlocked && !item.isWorkingNow) {
       rightSlot = h_flex()
         .id(`ra-attn-stl-${item.tabId}`)
@@ -495,7 +496,7 @@ export default class KeepSidebar extends View {
           cx?.stop_propagation?.();
           settleThread(item.tabId, "manual");
         })
-        .child(div().text_size(11.5).font_medium().text_color(c.done).child(t("common.settle")));
+        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.done).child(t("common.settle")));
     } else if (item.isWorkingNow) {
       const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
       rightSlot = h_flex()
@@ -503,7 +504,7 @@ export default class KeepSidebar extends View {
         .gap(4)
         .items_center()
         .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
-        .child(div().text_size(12).font_medium().text_color(c.working).child(workDur || t("badge.shortWork")));
+        .child(div().text_size(UI.fsSub).font_medium().text_color(c.working).child(workDur || t("badge.shortWork")));
     } else if (item.badge && item.badge.id !== "sleeping") {
       if (item.badge.id === "pending_approval") {
         rightSlot = h_flex()
@@ -511,38 +512,38 @@ export default class KeepSidebar extends View {
           .gap(4)
           .items_center()
           .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
-          .child(div().text_size(12).font_semibold().text_color(c.blocked).child(t("badge.shortApprove")));
+          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.blocked).child(t("badge.shortApprove")));
       } else if (item.badge.id === "awaiting_input") {
         rightSlot = h_flex()
           .h(20)
           .gap(4)
           .items_center()
           .child(svg(I("edit")).w(12).h(12).flex_none().text_color(c.indigo))
-          .child(div().text_size(12).font_semibold().text_color(c.indigo).child(t("badge.shortInput")));
+          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.indigo).child(t("badge.shortInput")));
       } else if (item.badge.id === "plan_ready") {
         rightSlot = h_flex()
           .h(20)
           .gap(4)
           .items_center()
           .child(svg(I("sparkles")).w(12).h(12).flex_none().text_color(c.violet))
-          .child(div().text_size(12).font_semibold().text_color(c.violet).child(t("badge.shortPlan")));
+          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.violet).child(t("badge.shortPlan")));
       } else if (item.badge.id === "failed") {
         rightSlot = h_flex()
           .h(20)
           .gap(4)
           .items_center()
           .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
-          .child(div().text_size(12).font_semibold().text_color(c.error).child(t("badge.shortFail")));
+          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.error).child(t("badge.shortFail")));
       } else {
         rightSlot = h_flex()
           .h(20)
           .gap(4)
           .items_center()
           .child(svg(I("check")).w(12).h(12).flex_none().text_color(c.done))
-          .child(div().text_size(12).font_medium().text_color(c.done).child(age || t("badge.shortDone")));
+          .child(div().text_size(UI.fsSub).font_medium().text_color(c.done).child(age || t("badge.shortDone")));
       }
     } else {
-      rightSlot = div().h(20).flex().items_center().text_size(12).text_color(c.dim).child(age);
+      rightSlot = div().h(20).flex().items_center().text_size(UI.fsSub).text_color(c.dim).child(age);
     }
 
     const hasDiff = Boolean(pr && ((pr.additions || 0) > 0 || (pr.deletions || 0) > 0));
@@ -574,10 +575,9 @@ export default class KeepSidebar extends View {
         openOverlay({
           mod: "keep-context-menu",
           kind: "popup",
-          frame: "none",
-          width: 308 + UI.popupPad * 2,
+          width: UI.popupMenuW,
           at: ev?.position
-            ? { x: Math.max(0, Math.round(ev.position.x - UI.popupPad)), y: Math.max(0, Math.round(ev.position.y - UI.popupPad)) }
+            ? { x: Math.max(0, Math.round(ev.position.x)), y: Math.max(0, Math.round(ev.position.y)) }
             : "pointer",
           props: { tabId: item.tabId, spaceId: item.spaceId },
         });
@@ -651,7 +651,7 @@ export default class KeepSidebar extends View {
                       el.child(
                         h_flex()
                           .gap(4)
-                          .text_size(11)
+                          .text_size(UI.fsMeta)
                           .child(div().text_color(c.diffAdd).child(`+${pr.additions || 0}`))
                           .child(div().text_color(c.diffDel).child(`−${pr.deletions || 0}`))
                       )
@@ -659,7 +659,7 @@ export default class KeepSidebar extends View {
                     .when(Boolean(pr), (el) =>
                       el.child(
                         div()
-                          .text_size(11)
+                          .text_size(UI.fsMeta)
                           .font_medium()
                           .text_color(pr.state === "MERGED" ? c.violet : pr.state === "CLOSED" ? c.error : c.done)
                           .child(`#${pr.number}`)
@@ -749,10 +749,9 @@ export default class KeepSidebar extends View {
             openOverlay({
               mod: "keep-context-menu",
               kind: "popup",
-              frame: "none",
-              width: 308 + UI.popupPad * 2,
+              width: UI.popupMenuW,
               at: ev?.position
-                ? { x: Math.max(0, Math.round(ev.position.x - UI.popupPad)), y: Math.max(0, Math.round(ev.position.y - UI.popupPad)) }
+                ? { x: Math.max(0, Math.round(ev.position.x)), y: Math.max(0, Math.round(ev.position.y)) }
                 : "pointer",
               props: { tabId: item.tabId, spaceId: item.spaceId },
             });
@@ -838,7 +837,10 @@ export default class KeepSidebar extends View {
       arr.push(p);
     }
 
-    if (!checking()) checkPendingDaemonReconnect();
+    if (!checking()) {
+      checkPendingDaemonReconnect();
+      flushDaemonRpcOutbox(cx);
+    }
     const dStatus = getDaemonStatus();
     const dPeers = getDaemonPeers();
     const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
@@ -1097,7 +1099,7 @@ export default class KeepSidebar extends View {
         .on_click(onClick)
         .child(svg(I(icon)).w(15).h(15).text_color(c.muted))
         .when(countBadge > 0, (el) =>
-          el.child(div().text_size(12).font_medium().text_color(c.muted).child(`${countBadge}`))
+          el.child(div().text_size(UI.fsSub).font_medium().text_color(c.muted).child(`${countBadge}`))
         )
         .when(notifDot, (el) => el.child(div().absolute().right(3).top(3).w(6).h(6).rounded_full().bg(c.blocked)));
 
@@ -1169,7 +1171,7 @@ export default class KeepSidebar extends View {
               pressState: press,
               bounds: captureAnchorBounds(ev),
               mod: "keep-context-menu",
-              width: 308,
+              width: UI.popupMenuW,
               align: "right",
               props: {
                 mode: "project",
@@ -1212,7 +1214,7 @@ export default class KeepSidebar extends View {
                         .bg(c.raised)
                         .flex()
                         .items_center()
-                        .text_size(11)
+                        .text_size(UI.fsMeta)
                         .text_color(c.muted)
                         .flex_none()
                         .child(pg.machine)
@@ -1242,7 +1244,7 @@ export default class KeepSidebar extends View {
                             pressState: this._projMenuPress,
                             bounds: captureAnchorBounds(ev),
                             mod: "keep-context-menu",
-                            width: 308,
+                            width: UI.popupMenuW,
                             align: "right",
                             props: {
                               mode: "project",
@@ -1607,7 +1609,7 @@ export default class KeepSidebar extends View {
                         triggerId: "sb-filter-proj",
                         pressState: this._filterPress,
                         mod: "keep-project-filter",
-                        width: 296,
+                        width: UI.popupFilterW,
                         align: "left",
                         props: { projects: projectList },
                       });
@@ -1760,23 +1762,55 @@ export default class KeepSidebar extends View {
                     const remoteMachines = getMachineOptions().filter((m) => m.name !== null);
                     const dStatus = getDaemonStatus();
                     const dPeers = getDaemonPeers();
-                    const needsAttn =
-                      dStatus.status === "incompatible" ||
-                      (dStatus.status === "disconnected" && Boolean(dStatus.errorCode)) ||
-                      dPeers.some((p) => p?.protocol_mismatch || p?.state === "not_installed" || p?.error_code === "not_installed") ||
-                      remoteMachines.some(
-                        (m) =>
-                          m.state === "needs_login" ||
-                          m.state === "unreachable" ||
-                          m.layout === "unavailable" ||
-                          m.protocolMismatch ||
-                          m.daemonState === "not_installed" ||
-                          m.daemonErrorCode === "not_installed"
-                      );
+                    const issues = [];
+                    if (dStatus.status === "incompatible") {
+                      issues.push(`${formatLocalMachineScope()}: ${dStatus.errorCode || "incompatible"}`);
+                    } else if (dStatus.status === "disconnected" && Boolean(dStatus.errorCode)) {
+                      issues.push(`${formatLocalMachineScope()}: ${t("settings.machineStateOffline")}`);
+                    }
+                    const seenNames = new Set();
+                    for (const p of dPeers) {
+                      const pName = p?.name || p?.target;
+                      if (!pName || seenNames.has(pName)) continue;
+                      if (p?.protocol_mismatch) {
+                        seenNames.add(pName);
+                        issues.push(`${pName}: ${p.error_code || "incompatible"}`);
+                      } else if (p?.state === "not_installed" || p?.error_code === "not_installed") {
+                        seenNames.add(pName);
+                        issues.push(`${pName}: ${t("settings.machineStateNotInstalled")}`);
+                      } else if (p?.state === "unreachable" || p?.state === "reconnecting" || p?.state === "offline") {
+                        seenNames.add(pName);
+                        issues.push(
+                          `${pName}: ${
+                            p.state === "reconnecting"
+                              ? t("settings.machineStateConnecting")
+                              : t("settings.machineStateUnreachable")
+                          }`
+                        );
+                      }
+                    }
+                    for (const m of remoteMachines) {
+                      if (!m.name || seenNames.has(m.name)) continue;
+                      if (m.protocolMismatch) {
+                        seenNames.add(m.name);
+                        issues.push(`${m.name}: ${m.daemonErrorCode || "incompatible"}`);
+                      } else if (m.daemonState === "not_installed" || m.daemonErrorCode === "not_installed") {
+                        seenNames.add(m.name);
+                        issues.push(`${m.name}: ${t("settings.machineStateNotInstalled")}`);
+                      } else if (m.state === "needs_login") {
+                        seenNames.add(m.name);
+                        issues.push(`${m.name}: ${t("settings.machineStateNeedsLogin")}`);
+                      } else if (m.state === "unreachable" || m.layout === "unavailable") {
+                        seenNames.add(m.name);
+                        issues.push(`${m.name}: ${t("settings.machineStateUnreachable")}`);
+                      }
+                    }
+                    const needsAttn = issues.length > 0;
+                    const tipText = needsAttn ? `${t("sidebar.machines")} — ${issues.join(", ")}` : t("sidebar.machines");
                     return footerBadgeBtn(
                       "sb-footer-machines",
                       "server",
-                      t("sidebar.machines"),
+                      tipText,
                       remoteMachines.length,
                       () => openSettingsDialog({ tab: "machines" }),
                       needsAttn

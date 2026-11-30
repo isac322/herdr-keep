@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout, watchFolder, home, checking } from "herdr";
-import { C, I, UI, getState, getPanelAnim, isPanelOpen, findLayoutNode, fetchGitDiff, isWindowsDriveRoot, zedIconBtn, t } from "./keep_core.js";
+import { C, I, UI, hostCodeFont, getState, getPanelAnim, isPanelOpen, findLayoutNode, fetchGitDiff, isWindowsDriveRoot, zedIconBtn, t } from "./keep_core.js";
 
 export default class KeepDiff extends View {
   init(_props, _cx) {
@@ -169,6 +169,8 @@ export default class KeepDiff extends View {
     }
 
     const c = C();
+    const cf = hostCodeFont();
+    const lineH = Math.max(22, Math.round(cf.size * 1.65));
     const locLabel = this.cwd ? (this.machine ? `${this.machine}:${this.cwd}` : `${this.cwd}`) : t("diff.noWorkspace");
     const panelOut = getPanelAnim() !== "open";
     const filesOpen = !this.collapsed.files;
@@ -268,7 +270,7 @@ export default class KeepDiff extends View {
                       v_virtual_list(
                         "keep-diff-patch",
                         this.lines.length,
-                        23,
+                        lineH,
                         (i) => String(i),
                         (range) =>
                           this.lines.slice(range.start, range.end).map((item) => {
@@ -277,7 +279,17 @@ export default class KeepDiff extends View {
                             else if (item.kind === "-") fg = c.error;
                             else if (item.kind === "@") fg = c.working;
                             else if (item.kind === "d") fg = c.fg;
-                            return div().w_full().h(23).px(14).flex().items_center().text_size(13).text_color(fg).truncate().child(item.text);
+                            return div()
+                              .w_full()
+                              .h(lineH)
+                              .px(14)
+                              .flex()
+                              .items_center()
+                              .when(Boolean(cf.family), (el) => el.font_family(cf.family))
+                              .text_size(cf.size)
+                              .text_color(fg)
+                              .truncate()
+                              .child(item.text);
                           })
                       ).size_full()
                     )

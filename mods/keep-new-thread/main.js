@@ -773,6 +773,7 @@ export default class KeepNewThread extends View {
                     width: 224,
                     radius: 8,
                     bg: c.popover,
+                    elevation: "popup",
                     child: v_flex()
                       .w_full()
                       .py(4)

@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, Editor, EditorState } from "gpui-base";
 import { focused, spaces, panes, layout, watchFolder, home, checking, readTextFile, theme, settings as hostSettings } from "herdr";
-import { C, I, UI, getState, getPanelAnim, isPanelOpen, findLayoutNode, parentDir, listMachineFiles, readMachineFile, isWindowsDriveRoot, zedIconBtn, zedBtn, zedColHead, t } from "./keep_core.js";
+import { C, I, UI, hostCodeFont, getState, getPanelAnim, isPanelOpen, findLayoutNode, parentDir, listMachineFiles, readMachineFile, isWindowsDriveRoot, zedIconBtn, zedBtn, zedColHead, t } from "./keep_core.js";
 
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const FILES_PAGE_LIMIT = 120;
@@ -245,6 +245,7 @@ export default class KeepFiles extends View {
 
     const c = C();
     const hs = typeof hostSettings === "function" ? hostSettings() : null;
+    const cf = hostCodeFont();
     const headerTitle = this.cwd ? (this.machine ? `${this.machine}:${this.cwd}` : `${this.cwd}`) : t("files.noWorkspace");
     const panelOut = getPanelAnim() !== "open";
     const hasPreview = Boolean(this.selectedFile);
@@ -467,8 +468,8 @@ export default class KeepFiles extends View {
                     .child(
                       this.editorState
                         ? Editor.new(this.editorState)
-                            .when(Boolean(hs?.font_family), (el) => el.font_family(hs.font_family))
-                            .text_size(13)
+                            .when(Boolean(cf.family), (el) => el.font_family(cf.family))
+                            .text_size(cf.size)
                             .flex_1()
                             .min_h(0)
                         : div().p(14).text_size(UI.fsSub).text_color(c.dim).child(this.fileError || t("files.loadingFile"))

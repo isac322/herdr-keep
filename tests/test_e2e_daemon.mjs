@@ -1090,6 +1090,75 @@ try {
     }
   }
 
+  // E2E-15: --managed-by-app auto-exits after the last herdr-app WebSocket client disconnects
+  {
+    const { spawn } = await import("node:child_process");
+    const appTmp = fs.mkdtempSync(path.join(os.tmpdir(), "keepd-e2e-app-"));
+    const appEnv = {
+      ...process.env,
+      HOME: path.join(appTmp, "home"),
+      HERDR_KEEPD_STATE_DIR: path.join(appTmp, "state"),
+      HERDR_CORE_SOCK: makeCoreSock(appTmp, "core-app"),
+      HERDR_APP_HOME: path.join(appTmp, "app"),
+      RUST_LOG: "error",
+    };
+    fs.mkdirSync(appEnv.HOME, { recursive: true });
+    let appCore = null;
+    let cManaged = null;
+    let child = null;
+    try {
+      appCore = await startMockCore(appEnv.HERDR_CORE_SOCK, { coreId: "core-app-managed" });
+      child = spawn(DAEMON_BIN, ["serve", "--managed-by-app", "--idle-exit-secs", "1"], {
+        env: appEnv,
+        stdio: "ignore",
+      });
+      let exitCode = null;
+      const exitPromise = new Promise((resolve) => {
+        child.once("exit", (code) => {
+          exitCode = code;
+          resolve(code);
+        });
+      });
+
+      const appWsPath = path.join(appEnv.HERDR_KEEPD_STATE_DIR, "ws.json");
+      await waitForFile(appWsPath);
+      const wsMeta = JSON.parse(await fsp.readFile(appWsPath, "utf8"));
+      assert.equal(wsMeta.managed_by_app, true, "ws.json advertises managed_by_app=true");
+
+      cManaged = new KeepClient({
+        autoReconnect: false,
+        clientKind: "herdr-app",
+        readWsConfig: async () => JSON.parse(await fsp.readFile(appWsPath, "utf8")),
+      });
+      await cManaged.connect();
+      assert.equal(cManaged.getStatus().managedByApp, true, "welcome advertises managedByApp=true");
+
+      const stOut = await execFileAsync(DAEMON_BIN, ["status", "--json"], { env: appEnv, timeout: 10000 });
+      const stJson = JSON.parse(stOut.stdout);
+      assert.equal(stJson.running, true);
+      assert.equal(stJson.managed_by_app, true, "status --json reports managed_by_app=true");
+
+      // Stay alive while herdr-app client remains connected (longer than idle_exit_secs=1)
+      await sleep(1600);
+      assert.equal(exitCode, null, "managed daemon stays alive while herdr-app WS is connected");
+
+      // Disconnect last herdr-app client -> should auto-exit after ~1s idle grace
+      await cManaged.disconnect();
+      const waited = await Promise.race([
+        exitPromise,
+        sleep(6000).then(() => "timeout"),
+      ]);
+      assert.notEqual(waited, "timeout", "managed daemon exits promptly after last herdr-app disconnects");
+      console.log("PASS E2E-15: --managed-by-app stays alive while connected and auto-exits on last herdr-app disconnect");
+    } finally {
+      try { await cManaged?.disconnect(); } catch {}
+      try { child?.kill("SIGKILL"); } catch {}
+      try { await execFileAsync(DAEMON_BIN, ["stop"], { env: appEnv, timeout: 10000 }); } catch {}
+      try { await appCore?.close(); } catch {}
+      try { fs.rmSync(appTmp, { recursive: true, force: true }); } catch {}
+    }
+  }
+
   console.log("\nALL E2E HERDR-KEEPD DAEMON TESTS PASSED!");
 } finally {
   try { await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 }); } catch {}

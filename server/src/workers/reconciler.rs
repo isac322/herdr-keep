@@ -954,6 +954,14 @@ pub async fn reconcile_local_once(
                             if has_legacy_dormant && !has_keep_dormant && next.dormant_pane_synced {
                                 next.dormant_pane_synced = false;
                                 dirty = true;
+                            } else if has_keep_dormant
+                                && !has_legacy_dormant
+                                && tab_panes.iter().all(|p| p.terminal.is_none())
+                                && !next.dormant_pane_synced
+                                && next.pending_close_panes.is_empty()
+                            {
+                                next.dormant_pane_synced = true;
+                                dirty = true;
                             }
                         }
                     }
@@ -2457,6 +2465,73 @@ mod tests {
         assert!(
             fin.unloaded,
             "finished terminal anchor must not clear unloaded flag"
+        );
+
+        // Clean keep-dormant pane with empty pending_close_panes self-heals dormant_pane_synced=true
+        let mut kd_unsynced = mk_unloaded("tb-kd-heal", vec![]);
+        kd_unsynced.dormant_pane_synced = false;
+        store.upsert_thread(&kd_unsynced).expect("seed tb-kd-heal");
+        core_client
+            .set_snapshot_for_test(crate::core_client::CoreSnapshot {
+                core_id: Some("core-test".into()),
+                core_name: None,
+                connected: true,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "repo".into(),
+                    folder: "/tmp/repo".into(),
+                    machine: None,
+                    tabs: vec![CoreTab {
+                        id: "tb-kd-heal".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        name: "Dormant Heal".into(),
+                        named: true,
+                        active: false,
+                        settled: true,
+                        settled_at: Some(now - 5_000),
+                        changed_at: Some(now - 5_000),
+                        working_since: None,
+                    }],
+                    ..Default::default()
+                }],
+                panes: vec![CorePane {
+                    pane: "p-kd-heal".into(),
+                    tab: "tb-kd-heal".into(),
+                    space: "sp1".into(),
+                    terminal: None,
+                    program: String::new(),
+                    cwd: String::new(),
+                    branch: None,
+                    title: String::new(),
+                    status: "idle".into(),
+                    mod_name: Some("keep-dormant".into()),
+                    props: Some(serde_json::json!({
+                        "tabId": "tb-kd-heal",
+                        "snapshot": { "agent": "claude", "cwd": "/tmp/repo" }
+                    })),
+                    ..Default::default()
+                }],
+                terminals: std::collections::BTreeMap::new(),
+                machines: Vec::new(),
+            })
+            .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let healed = store.get_thread("tb-kd-heal").unwrap().unwrap();
+        assert!(healed.unloaded);
+        assert!(
+            healed.dormant_pane_synced,
+            "keep-dormant pane without pending closes self-heals dormant_pane_synced"
         );
     }
 }

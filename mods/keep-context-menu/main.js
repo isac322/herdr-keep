@@ -154,7 +154,7 @@ export default class KeepContextMenu extends View {
           run: () => {
             if (isSnoozed) wakeThread(tabId);
             else {
-              const id = openOverlay({ mod: "keep-snooze", kind: "popup", frame: "none", width: 324 + UI.popupPad * 2, props: { tabId, triggerId: "cm-snooze" } });
+              const id = openOverlay({ mod: "keep-snooze", kind: "popup", width: UI.popupSnoozeW, props: { tabId, triggerId: "cm-snooze" } });
               markPopupOpened("cm-snooze", id);
             }
           },
@@ -244,8 +244,8 @@ export default class KeepContextMenu extends View {
     const sel = actIdx === this.at;
     return zedRailRow(c, {
       id: `cm-${item.id}-${idx}`,
-      h: 36,
-      px: 12,
+      h: 28,
+      px: 9,
       railColor: sel ? (item.danger ? c.error : c.selRail) : "#00000000",
       bg: sel ? (item.danger ? c.errorSurface : c.selected) : idx % 2 === 1 ? c.rowAlt : "#00000000",
       hoverBg: item.danger ? c.errorSurface : c.hover,
@@ -262,13 +262,13 @@ export default class KeepContextMenu extends View {
         .w_full()
         .items_center()
         .justify_between()
-        .gap(8)
+        .gap(6)
         .child(
           h_flex()
-            .gap(8)
+            .gap(6)
             .items_center()
             .min_w(0)
-            .child(svg(I(item.icon)).w(15).h(15).text_color(item.danger ? c.error : sel ? c.fg : c.muted))
+            .child(svg(I(item.icon)).w(14).h(14).text_color(item.danger ? c.error : sel ? c.fg : c.muted))
             .child(div().text_size(UI.fsControl).font_medium().text_color(item.danger ? c.error : sel ? c.fg : c.muted).truncate().child(item.label))
         )
         .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut))),
@@ -335,7 +335,7 @@ export default class KeepContextMenu extends View {
 
     return zedPopupFrame(c, {
       id: "keep-context-menu-popup",
-      width: 308,
+      width: UI.popupMenuW,
       onDismiss: () => {
         this._renameCancelled = true;
         closePopupAction(p);
@@ -362,19 +362,19 @@ export default class KeepContextMenu extends View {
         .bg(c.popover)
         .child(
           h_flex()
-            .h(42)
-            .px(12)
+            .h(30)
+            .px(9)
             .bg(c.chrome)
             .items_center()
             .justify_between()
-            .gap(8)
+            .gap(6)
             .child(
               h_flex()
                 .flex_1()
                 .min_w(0)
-                .gap(8)
+                .gap(6)
                 .items_center()
-                .child(renderProjectIcon(curName, { size: 16, c, color: curColor, faviconPath: curFav }))
+                .child(renderProjectIcon(curName, { size: 14, c, color: curColor, faviconPath: curFav }))
                 .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).truncate().child(curName))
                 .when(Boolean(p.machine), (el) =>
                   el.child(div().text_size(UI.fsMeta).text_color(c.accent).flex_none().child(`@${p.machine}`))
@@ -384,9 +384,9 @@ export default class KeepContextMenu extends View {
         )
         .child(
           v_flex()
-            .px(12)
-            .py(10)
-            .gap(8)
+            .px(9)
+            .py(7)
+            .gap(6)
             .bg(c.raised)
             .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.projectColor")))
             .child(
@@ -397,15 +397,15 @@ export default class KeepContextMenu extends View {
                 .gap(4)
                 .child(
                   h_flex()
-                    .gap(5)
+                    .gap(4)
                     .items_center()
                     .children(
                       PROJECT_QUICK_SWATCHES.map((hex, i) => {
                         const sel = isCustomColor && curColor && curColor.toLowerCase() === hex.toLowerCase();
                         return div()
                           .id(`cm-proj-col-${i}`)
-                          .w(18)
-                          .h(18)
+                          .w(16)
+                          .h(16)
                           .rounded_full()
                           .bg(hex)
                           .border_1()
@@ -436,15 +436,15 @@ export default class KeepContextMenu extends View {
         .when(Boolean(this.renameInput), (el) =>
           el.child(
             v_flex()
-              .px(12)
-              .py(9)
-              .gap(6)
+              .px(9)
+              .py(7)
+              .gap(5)
               .bg(c.popover)
               .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.renameProjectLabel")))
               .child(
                 h_flex()
                   .w_full()
-                  .h(32)
+                  .h(28)
                   .p(0)
                   .gap(0)
                   .bg(c.chrome)
@@ -454,7 +454,7 @@ export default class KeepContextMenu extends View {
                       .flex_1()
                       .min_w(0)
                       .h_full()
-                      .px(9)
+                      .px(8)
                       .flex()
                       .items_center()
                       .child(Input.new(this.renameInput).w_full().text_size(UI.fsControl).text_color(c.fg))
@@ -466,8 +466,8 @@ export default class KeepContextMenu extends View {
                       tip: t("common.confirm"),
                       flush: true,
                       bg: c.raised,
-                      size: 32,
-                      iconSize: 14,
+                      size: 28,
+                      iconSize: 13,
                       onClick: (_e, c2) => this.commitProjectRename(c2, true),
                     })
                   )
@@ -476,11 +476,11 @@ export default class KeepContextMenu extends View {
         )
         .child(
           v_flex()
-            .py(4)
+            .py(3)
             .gap(0)
             .children(
               actions.map((item, idx) => {
-                if (item.sep) return div().my(4).h(1).bg(c.raised);
+                if (item.sep) return div().my(2).h(1).bg(c.raised);
                 return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
               })
             )
@@ -504,7 +504,7 @@ export default class KeepContextMenu extends View {
 
     return zedPopupFrame(c, {
       id: "keep-context-menu-popup",
-      width: 308,
+      width: UI.popupMenuW,
       onDismiss: () => closePopupAction(props()),
       focusHandle: this.handle,
       onKeyDown: (ev, cx) => {
@@ -545,9 +545,9 @@ export default class KeepContextMenu extends View {
                           return h_flex()
                             .id(`cm-grid-${it.id}`)
                             .flex_1()
-                            .h(40)
-                            .px(12)
-                            .gap(6)
+                            .h(30)
+                            .px(9)
+                            .gap(5)
                             .items_center()
                             .justify_between()
                             .bg(sel ? c.selected : altCell ? c.chrome : c.raised)
@@ -564,10 +564,10 @@ export default class KeepContextMenu extends View {
                             })
                             .child(
                               h_flex()
-                                .gap(6)
+                                .gap(5)
                                 .items_center()
                                 .min_w(0)
-                                .child(svg(I(it.icon)).w(15).h(15).text_color(sel ? c.fg : c.muted))
+                                .child(svg(I(it.icon)).w(14).h(14).text_color(sel ? c.fg : c.muted))
                                 .child(div().text_size(UI.fsControl).font_medium().text_color(sel ? c.fg : c.muted).truncate().child(it.shortLabel))
                             )
                             .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut)));
@@ -578,11 +578,11 @@ export default class KeepContextMenu extends View {
             )
             .child(
               v_flex()
-                .py(4)
+                .py(3)
                 .gap(0)
                 .children(
                   utilityItems.map((item, idx) => {
-                    if (item.sep) return idx === 0 ? div() : div().my(4).h(1).bg(c.raised);
+                    if (item.sep) return idx === 0 ? div() : div().my(2).h(1).bg(c.raised);
                     return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
                   })
                 )
@@ -591,11 +591,11 @@ export default class KeepContextMenu extends View {
         .when(!showTriageGrid, (el) =>
           el.child(
             v_flex()
-              .py(4)
+              .py(3)
               .gap(0)
               .children(
                 items.map((item, idx) => {
-                  if (item.sep) return div().my(4).h(1).bg(c.raised);
+                  if (item.sep) return div().my(2).h(1).bg(c.raised);
                   return this.renderMenuRow(c, item, idx, actionable.indexOf(item));
                 })
               )
@@ -604,12 +604,12 @@ export default class KeepContextMenu extends View {
         // Stepped footer strip
         .child(
           h_flex()
-            .h(34)
-            .px(12)
+            .h(26)
+            .px(9)
             .bg(c.chrome)
             .items_center()
             .justify_between()
-            .gap(8)
+            .gap(6)
             .child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(title))
             .child(zedKbd(c, isPinned ? t("ctx.pinnedTag") : t("ctx.menuTag")))
         ),

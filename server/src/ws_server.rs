@@ -168,6 +168,7 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
         "version": SERVER_RELEASE_VERSION,
         "core_id": local_cid,
         "session": hub.paths.session,
+        "managed_by_app": hub.is_managed_by_app(),
         "schema_range": { "min": range.min, "max": range.max },
     });
     write_atomic_private(
@@ -220,12 +221,33 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+struct AppClientGuard(Option<Arc<Hub>>);
+
+impl AppClientGuard {
+    fn maybe_track(hub: &Arc<Hub>, client_kind: &str) -> Self {
+        if client_kind == "herdr-app" {
+            hub.on_app_client_connected();
+            Self(Some(Arc::clone(hub)))
+        } else {
+            Self(None)
+        }
+    }
+}
+
+impl Drop for AppClientGuard {
+    fn drop(&mut self) {
+        if let Some(hub) = self.0.take() {
+            hub.on_app_client_disconnected();
+        }
+    }
+}
+
 async fn negotiate_first_frame(
     hub: &Hub,
     raw: &str,
     expected_token: Option<&str>,
     allow_peer_hello: bool,
-) -> Result<(Arc<dyn WireCodec>, Value), (Value, u16)> {
+) -> Result<(Arc<dyn WireCodec>, Value, String), (Value, u16)> {
     let range = server_schema_range();
     let local_cid = hub.local_core_id().await;
 
@@ -276,9 +298,10 @@ async fn negotiate_first_frame(
                         "server_version": SERVER_RELEASE_VERSION,
                         "local_core_id": local_cid,
                         "session": hub.paths.session,
+                        "managed_by_app": hub.is_managed_by_app(),
                         "capabilities": ["ssh-hub", "fs-rpc", "sqlite-wal", "protocol-describe"],
                     });
-                    Ok((codec, welcome))
+                    Ok((codec, welcome, client.kind))
                 }
                 Err(ne) => {
                     let err = json!({
@@ -325,7 +348,7 @@ async fn negotiate_first_frame(
                         "local_version": SERVER_RELEASE_VERSION,
                         "schema_range": { "min": range.min, "max": range.max },
                     });
-                    Ok((codec, welcome))
+                    Ok((codec, welcome, "peer".to_string()))
                 }
                 Err(ne) => {
                     let err = json!({
@@ -468,12 +491,12 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
-    let codec: Arc<dyn WireCodec> =
+    let (codec, client_kind): (Arc<dyn WireCodec>, String) =
         match negotiate_first_frame(&hub, &first_raw, Some(&expected_token), false)
             .instrument(hs_span)
             .await
         {
-            Ok((codec, welcome)) => {
+            Ok((codec, welcome, client_kind)) => {
                 if ws_tx
                     .send(Message::Text(
                         serde_json::to_string(&welcome).unwrap_or_default(),
@@ -483,7 +506,7 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                 {
                     return;
                 }
-                codec
+                (codec, client_kind)
             }
             Err((err_json, close_code)) => {
                 let _ = ws_tx
@@ -507,6 +530,8 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                 return;
             }
         };
+
+    let _app_guard = AppClientGuard::maybe_track(&hub, &client_kind);
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     let mut ev_rx = hub.events.subscribe();
@@ -693,7 +718,7 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         .instrument(hs_span)
         .await
     {
-        Ok((codec, welcome)) => {
+        Ok((codec, welcome, _client_kind)) => {
             let mut s = serde_json::to_string(&welcome).unwrap_or_default();
             s.push('\n');
             if write_half.write_all(s.as_bytes()).await.is_err()
