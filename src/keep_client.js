@@ -169,6 +169,15 @@ function isClosedSocketError(err) {
   return /websocket.*closed|connection.*closed|actor stopped/i.test(msg);
 }
 
+function wsUrlFromCfg(cfg) {
+  return cfg?.url || `ws://${cfg?.host || "127.0.0.1"}:${cfg?.port}/ws`;
+}
+
+function endpointKeyFromCfg(cfg) {
+  if (!cfg || (!cfg.port && !cfg.url)) return null;
+  return `${wsUrlFromCfg(cfg)}|${cfg.token || ""}`;
+}
+
 export class KeepClient {
   constructor(opts = {}) {
     this.session = opts.session || "default";
@@ -176,6 +185,7 @@ export class KeepClient {
     this.clientName = opts.clientName || "herdr-keep";
     this.clientVersion = opts.clientVersion || CLIENT_RELEASE_VERSION;
     this.schemaVersion = Number.isInteger(opts.schemaVersion) ? opts.schemaVersion : CLIENT_SCHEMA_VERSION;
+    this.subscribeEvents = opts.subscribeEvents !== false;
     this.readWsConfig = opts.readWsConfig || (() => defaultReadWsConfig(this.session));
     this.connectSocket = opts.connectSocket || ((url) => WebSocket.connect(url));
     this.autoReconnect = opts.autoReconnect !== false;
@@ -187,17 +197,22 @@ export class KeepClient {
     this._nextId = 1;
     this._writeChain = Promise.resolve();
     this._pending = new Map();
+    this._pendingWaiters = [];
+    this._activeRequestCount = 0;
     this._eventListeners = new Set();
     this._statusListeners = new Set();
     this._connectWaiters = [];
     this._connectingGen = null;
     this._reconnectTimer = null;
+    this._authProbeTimer = null;
+    this._authFailureKey = null;
     this._backoffMs = MIN_RECONNECT_MS;
 
     this.statusInfo = {
       status: "disconnected", // disconnected | connecting | connected | incompatible | error
       errorCode: null,
       message: null,
+      lastFailure: null,
       clientSchema: this.schemaVersion,
       serverSchemaRange: null,
       negotiatedSchema: null,
@@ -244,6 +259,55 @@ export class KeepClient {
       if (err) w.reject(err);
       else w.resolve(this.getStatus());
     }
+    this._notifyPendingWaiters();
+  }
+
+  isBusy() {
+    return (
+      this._activeRequestCount > 0 ||
+      this._pending.size > 0 ||
+      this._connectingGen !== null ||
+      this._connectWaiters.length > 0
+    );
+  }
+
+  _notifyPendingWaiters() {
+    if (this.isBusy() || this._pendingWaiters.length === 0) return;
+    const waiters = this._pendingWaiters.splice(0, this._pendingWaiters.length);
+    for (const fn of waiters) {
+      try {
+        fn(true);
+      } catch {}
+    }
+  }
+
+  pendingCount() {
+    return this._pending.size + (this._activeRequestCount > 0 && this._pending.size === 0 ? 1 : 0);
+  }
+
+  waitForIdle(timeoutMs = 1500) {
+    if (!this.isBusy()) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let done = false;
+      let cancelTimer = null;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        cancelTimer?.();
+        const idx = this._pendingWaiters.indexOf(finish);
+        if (idx >= 0) this._pendingWaiters.splice(idx, 1);
+        resolve(ok);
+      };
+      this._pendingWaiters.push(finish);
+      cancelTimer = scheduleSafeTimer(timeoutMs, () => finish(false), this.timerProvider);
+    });
+  }
+
+  _cancelAuthProbe() {
+    if (this._authProbeTimer) {
+      this._authProbeTimer();
+      this._authProbeTimer = null;
+    }
   }
 
   _rejectAllPending(code, message) {
@@ -252,6 +316,7 @@ export class KeepClient {
       p.reject(new KeepClientError(code, message));
     }
     this._pending.clear();
+    this._notifyPendingWaiters();
   }
 
   _invalidateBrokenSocket(ws, err) {
@@ -261,7 +326,12 @@ export class KeepClient {
     const msg = err?.message || "Connection closed";
     this._rejectAllPending("disconnected", msg);
     this._resolveConnectWaiters(new KeepClientError("disconnected", msg));
-    this._setStatus({ status: "disconnected", errorCode: "disconnected", message: msg });
+    this._setStatus({
+      status: "disconnected",
+      errorCode: "disconnected",
+      message: msg,
+      lastFailure: { status: "disconnected", errorCode: "disconnected", message: msg },
+    });
     try {
       const p = ws.close?.();
       p?.catch?.(() => {});
@@ -296,6 +366,7 @@ export class KeepClient {
             if (idx >= 0) this._connectWaiters.splice(idx, 1);
             if (this._connectingGen === this._gen && this._connectWaiters.length === 0) {
               this._connectingGen = null;
+              this._notifyPendingWaiters();
             }
             reject(new KeepClientError("timeout", `Daemon connect timed out after ${timeoutMs}ms`));
           },
@@ -315,6 +386,8 @@ export class KeepClient {
       this._reconnectTimer();
       this._reconnectTimer = null;
     }
+    this._cancelAuthProbe();
+    this._authFailureKey = null;
 
     const gen = ++this._gen;
     this._connectingGen = gen;
@@ -327,6 +400,8 @@ export class KeepClient {
   async reconnect() {
     if (this._closed) return this.getStatus();
     this._backoffMs = MIN_RECONNECT_MS;
+    this._cancelAuthProbe();
+    this._authFailureKey = null;
     await this.disconnect({ keepReconnectFalse: false });
     if (this._closed) return this.getStatus();
     return this.connect();
@@ -339,11 +414,23 @@ export class KeepClient {
       this._reconnectTimer();
       this._reconnectTimer = null;
     }
+    this._cancelAuthProbe();
+    this._authFailureKey = null;
     const ws = this._ws;
     this._ws = null;
     this._rejectAllPending("disconnected", "Client disconnected");
     this._resolveConnectWaiters(new KeepClientError("disconnected", "Client disconnected"));
-    this._setStatus({ status: "disconnected", errorCode: null, message: null, managedByApp: false });
+    if (keepReconnectFalse) {
+      this._setStatus({
+        status: "disconnected",
+        errorCode: null,
+        message: null,
+        lastFailure: null,
+        managedByApp: false,
+      });
+    } else {
+      this._setStatus({ status: "disconnected", managedByApp: false });
+    }
     if (ws) {
       try {
         const p = ws.close?.();
@@ -357,7 +444,8 @@ export class KeepClient {
   async _runLifecycle(gen) {
     if (this._closed || gen !== this._gen) return;
     this._connectingGen = gen;
-    this._setStatus({ status: "connecting", errorCode: null, message: null });
+    // Preserve sticky lastFailure/errorCode across reconnect attempts so banners don't flicker.
+    this._setStatus({ status: "connecting" });
 
     let cfg;
     try {
@@ -365,18 +453,21 @@ export class KeepClient {
     } catch (e) {
       if (this._closed || gen !== this._gen) return;
       const msg = e?.message || "herdr-keepd ws.json not found (daemon offline)";
-      this._setStatus({ status: "disconnected", errorCode: "daemon_offline", message: msg });
+      const failure = { status: "disconnected", errorCode: "daemon_offline", message: msg };
+      this._setStatus({ ...failure, lastFailure: failure });
       this._resolveConnectWaiters(new KeepClientError("daemon_offline", msg));
       this._scheduleRetry(gen, this._backoffMs);
       return;
     }
     if (this._closed || gen !== this._gen) return;
 
-    const url = cfg?.url || `ws://${cfg?.host || "127.0.0.1"}:${cfg?.port}/ws`;
+    const url = wsUrlFromCfg(cfg);
     const token = cfg?.token || "";
-    if (!cfg?.port && !cfg?.url) {
+    const endpointKey = endpointKeyFromCfg(cfg);
+    if (!endpointKey) {
       const err = new KeepClientError("daemon_offline", "Invalid ws.json: missing port/url");
-      this._setStatus({ status: "disconnected", errorCode: "daemon_offline", message: err.message });
+      const failure = { status: "disconnected", errorCode: "daemon_offline", message: err.message };
+      this._setStatus({ ...failure, lastFailure: failure });
       this._resolveConnectWaiters(err);
       this._scheduleRetry(gen, this._backoffMs);
       return;
@@ -388,7 +479,8 @@ export class KeepClient {
     } catch (e) {
       if (this._closed || gen !== this._gen) return;
       const msg = e?.message || `Failed to connect to ${url}`;
-      this._setStatus({ status: "disconnected", errorCode: "connect_failed", message: msg });
+      const failure = { status: "disconnected", errorCode: "connect_failed", message: msg };
+      this._setStatus({ ...failure, lastFailure: failure });
       this._resolveConnectWaiters(new KeepClientError("connect_failed", msg));
       this._scheduleRetry(gen, this._backoffMs);
       return;
@@ -414,20 +506,25 @@ export class KeepClient {
           name: this.clientName,
           version: this.clientVersion,
           schema_version: this.schemaVersion,
+          subscribe_events: this.subscribeEvents,
         },
       });
     } catch (e) {
       this._ws = null;
       try { await ws.close(); } catch {}
       if (this._closed || gen !== this._gen) return;
-      this._setStatus({ status: "disconnected", errorCode: "handshake_failed", message: e?.message || "Send failed" });
-      this._resolveConnectWaiters(new KeepClientError("handshake_failed", e?.message || "Send failed"));
+      const msg = e?.message || "Send failed";
+      const failure = { status: "disconnected", errorCode: "handshake_failed", message: msg };
+      this._setStatus({ ...failure, lastFailure: failure });
+      this._resolveConnectWaiters(new KeepClientError("handshake_failed", msg));
       this._scheduleRetry(gen, this._backoffMs);
       return;
     }
 
     // Strict single outstanding ws.read() loop
     let incompatible = false;
+    let authTerminal = false;
+    let otherTerminalError = false;
     try {
       while (!this._closed && gen === this._gen && this._ws === ws) {
         const raw = await ws.read();
@@ -451,10 +548,10 @@ export class KeepClient {
               `Incompatible schema: client=${this.schemaVersion}, server=[${sRange.min}..${sRange.max}]`,
               msg
             );
+            const failure = { status: "incompatible", errorCode: "server_too_old", message: err.message };
             this._setStatus({
-              status: "incompatible",
-              errorCode: "server_too_old",
-              message: err.message,
+              ...failure,
+              lastFailure: failure,
               serverSchemaRange: sRange,
               serverVersion: msg.server_version || null,
               negotiatedSchema: null,
@@ -466,10 +563,12 @@ export class KeepClient {
           }
 
           this._backoffMs = MIN_RECONNECT_MS;
+          this._authFailureKey = null;
           this._setStatus({
             status: "connected",
             errorCode: null,
             message: null,
+            lastFailure: null,
             serverSchemaRange: sRange,
             negotiatedSchema: msg.negotiated_schema,
             serverVersion: msg.server_version || null,
@@ -486,10 +585,45 @@ export class KeepClient {
           const isVersion = code === "server_too_old" || code === "client_too_old";
           if (isVersion) incompatible = true;
           const err = new KeepClientError(code, msg.message || code, msg);
-          this._setStatus({
+          const failure = {
             status: isVersion ? "incompatible" : "error",
             errorCode: code,
             message: msg.message || code,
+          };
+          if (code === "unauthorized") {
+            let freshCfg = null;
+            try {
+              freshCfg = await this.readWsConfig();
+            } catch {}
+            if (this._closed || gen !== this._gen) {
+              try { await ws.close(); } catch {}
+              break;
+            }
+            const freshKey = endpointKeyFromCfg(freshCfg);
+            this._setStatus({
+              ...failure,
+              lastFailure: failure,
+              serverSchemaRange: msg.server_schema_range || null,
+              serverVersion: msg.server_version || null,
+              negotiatedSchema: null,
+            });
+            this._resolveConnectWaiters(err);
+            try { await ws.close(); } catch {}
+            if (freshKey && freshKey !== endpointKey) {
+              // Token/port updated on disk since read — retry quickly.
+              otherTerminalError = true;
+              this._backoffMs = MIN_RECONNECT_MS;
+            } else {
+              // Unchanged token/port — enter terminal unauthorized state with fs probe only.
+              authTerminal = true;
+              this._authFailureKey = endpointKey;
+            }
+            break;
+          }
+          if (!isVersion) otherTerminalError = true;
+          this._setStatus({
+            ...failure,
+            lastFailure: failure,
             serverSchemaRange: msg.server_schema_range || null,
             serverVersion: msg.server_version || null,
             negotiatedSchema: null,
@@ -504,6 +638,7 @@ export class KeepClient {
           if (pending) {
             this._pending.delete(String(msg.id));
             pending.cancelTimer?.();
+            this._notifyPendingWaiters();
             if (msg.ok) {
               pending.resolve(msg.result);
             } else {
@@ -531,18 +666,52 @@ export class KeepClient {
         this._resolveConnectWaiters(new KeepClientError("disconnected", "Connection closed during handshake"));
       } else if (this._connectingGen === gen) {
         this._connectingGen = null;
+        this._notifyPendingWaiters();
       }
       if (this._ws === ws) {
         this._ws = null;
       }
       this._rejectAllPending("disconnected", "Connection closed");
       if (!this._closed && gen === this._gen) {
-        if (!incompatible) {
-          this._setStatus({ status: "disconnected" });
+        if (authTerminal) {
+          this._scheduleAuthProbe(gen, endpointKey);
+        } else {
+          if (!incompatible && !otherTerminalError) {
+            const errCode = this.statusInfo.errorCode || "disconnected";
+            const msg = this.statusInfo.message || "Connection closed";
+            const failure = this.statusInfo.lastFailure || { status: "disconnected", errorCode: errCode, message: msg };
+            this._setStatus({ status: "disconnected", errorCode: errCode, message: msg, lastFailure: failure });
+          }
+          this._scheduleRetry(gen, incompatible ? SLOW_RETRY_INCOMPATIBLE_MS : this._backoffMs);
         }
-        this._scheduleRetry(gen, incompatible ? SLOW_RETRY_INCOMPATIBLE_MS : this._backoffMs);
       }
     }
+  }
+
+  _scheduleAuthProbe(gen, staleKey) {
+    this._cancelAuthProbe();
+    if (!this.autoReconnect || this._closed || gen !== this._gen) return;
+    this._authProbeTimer = scheduleSafeTimer(
+      SLOW_RETRY_INCOMPATIBLE_MS,
+      async () => {
+        this._authProbeTimer = null;
+        if (this._closed || gen !== this._gen) return;
+        let cfg = null;
+        try {
+          cfg = await this.readWsConfig();
+        } catch {}
+        if (this._closed || gen !== this._gen) return;
+        const freshKey = endpointKeyFromCfg(cfg);
+        if (freshKey && freshKey !== staleKey) {
+          this._authFailureKey = null;
+          this._backoffMs = MIN_RECONNECT_MS;
+          this._runLifecycle(gen);
+        } else {
+          this._scheduleAuthProbe(gen, staleKey);
+        }
+      },
+      this.timerProvider
+    );
   }
 
   _scheduleRetry(gen, delayMs) {
@@ -568,48 +737,56 @@ export class KeepClient {
     if (this._closed) {
       throw new KeepClientError("disconnected", "Client disconnected");
     }
-    if (!this.isConnected()) {
-      const staleWs = this._ws;
-      try {
-        await this.connect({ timeoutMs: Math.min(timeoutMs, 10000) });
-      } catch (err) {
-        if (!_retried && !this._closed && isClosedSocketError(err)) {
-          if (this._ws === staleWs && !this._connectingGen) {
-            await this.disconnect({ keepReconnectFalse: false });
-          }
-          return this.request(method, params, { timeoutMs, _retried: true });
-        }
-        throw err;
-      }
-    }
-    const ws = this._ws;
-    if (!ws || !this.isConnected()) {
-      throw new KeepClientError(this.statusInfo.errorCode || "disconnected", this.statusInfo.message || "Not connected");
-    }
-    const id = `r-${this._nextId++}`;
-    return new Promise((resolve, reject) => {
-      const cancelTimer = scheduleSafeTimer(
-        timeoutMs,
-        () => {
-          this._pending.delete(id);
-          reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
-        },
-        this.timerProvider
-      );
-      this._pending.set(id, { resolve, reject, cancelTimer });
-      this._enqueueWrite(ws, { type: "req", id, method, params }).catch((err) => {
-        if (this._pending.has(id)) {
-          cancelTimer();
-          this._pending.delete(id);
+    this._activeRequestCount++;
+    try {
+      if (!this.isConnected()) {
+        const staleWs = this._ws;
+        try {
+          await this.connect({ timeoutMs: Math.min(timeoutMs, 10000) });
+        } catch (err) {
           if (!_retried && !this._closed && isClosedSocketError(err)) {
-            this._invalidateBrokenSocket(ws, err);
-            resolve(this.request(method, params, { timeoutMs, _retried: true }));
-            return;
+            if (this._ws === staleWs && !this._connectingGen) {
+              await this.disconnect({ keepReconnectFalse: false });
+            }
+            return await this.request(method, params, { timeoutMs, _retried: true });
           }
-          reject(err);
+          throw err;
         }
+      }
+      const ws = this._ws;
+      if (!ws || !this.isConnected()) {
+        throw new KeepClientError(this.statusInfo.errorCode || "disconnected", this.statusInfo.message || "Not connected");
+      }
+      const id = `r-${this._nextId++}`;
+      return await new Promise((resolve, reject) => {
+        const cancelTimer = scheduleSafeTimer(
+          timeoutMs,
+          () => {
+            this._pending.delete(id);
+            this._notifyPendingWaiters();
+            reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
+          },
+          this.timerProvider
+        );
+        this._pending.set(id, { resolve, reject, cancelTimer });
+        this._enqueueWrite(ws, { type: "req", id, method, params }).catch((err) => {
+          if (this._pending.has(id)) {
+            cancelTimer();
+            this._pending.delete(id);
+            this._notifyPendingWaiters();
+            if (!_retried && !this._closed && isClosedSocketError(err)) {
+              this._invalidateBrokenSocket(ws, err);
+              resolve(this.request(method, params, { timeoutMs, _retried: true }));
+              return;
+            }
+            reject(err);
+          }
+        });
       });
-    });
+    } finally {
+      this._activeRequestCount = Math.max(0, this._activeRequestCount - 1);
+      this._notifyPendingWaiters();
+    }
   }
 
   // ── Stable Domain RPC Convenience API (layout-agnostic) ──
@@ -619,7 +796,8 @@ export class KeepClient {
   }
 
   getSnapshot(target = null) {
-    return this.request("state.snapshot", toTargetParams(target));
+    const params = target === "local" ? { machine: "local" } : toTargetParams(target);
+    return this.request("state.snapshot", params);
   }
 
   syncSince(target = null, afterSeq = 0) {

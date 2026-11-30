@@ -386,7 +386,8 @@ impl WireCodec for V1Codec {
                 "peer.status",
                 "git_pr.updated",
                 "cleanup.status",
-                "core.disconnected"
+                "core.disconnected",
+                "sync.reset_required"
             ],
         })
     }
@@ -395,7 +396,16 @@ impl WireCodec for V1Codec {
 pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
     match req {
         DomainRequest::ProtocolDescribe => ("protocol.describe".into(), json!({})),
-        DomainRequest::StateSnapshot { .. } => ("state.snapshot".into(), json!({})),
+        DomainRequest::StateSnapshot { target } => {
+            let mut params = Map::new();
+            if let Some(ref core_id) = target.target_core {
+                params.insert("target_core".into(), json!(core_id));
+            }
+            if let Some(ref machine) = target.machine {
+                params.insert("machine".into(), json!(machine));
+            }
+            ("state.snapshot".into(), Value::Object(params))
+        }
         DomainRequest::SyncSince { after_seq, .. } => {
             ("sync.since".into(), json!({ "after_seq": after_seq }))
         }
@@ -558,5 +568,31 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
             ("cleanup.run".into(), json!({ "force": force }))
         }
         DomainRequest::PeerRefresh => ("peer.refresh".into(), json!({})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_state_snapshot_preserves_target_fields() {
+        let req = DomainRequest::StateSnapshot {
+            target: TargetSpec {
+                target_core: Some("core-peer".into()),
+                machine: Some("local".into()),
+            },
+        };
+        let (method, params) = encode_domain_request_v1(&req);
+        assert_eq!(method, "state.snapshot");
+        assert_eq!(params["target_core"], json!("core-peer"));
+        assert_eq!(params["machine"], json!("local"));
+
+        let empty_req = DomainRequest::StateSnapshot {
+            target: TargetSpec::default(),
+        };
+        let (m2, p2) = encode_domain_request_v1(&empty_req);
+        assert_eq!(m2, "state.snapshot");
+        assert_eq!(p2, json!({}));
     }
 }

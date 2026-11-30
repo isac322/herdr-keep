@@ -1,5 +1,9 @@
 use crate::config::home_dir;
-use crate::workers::sessions::{canonical_path, clean_display_path, expand_tilde};
+use crate::domain::path::{canonical_path, clean_display_path, expand_tilde_nonempty};
+use crate::workers::git_cmd::{
+    generate_safe_worktree_leaf, run_git_async, run_git_blocking, validate_git_branch_name,
+    GitError,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -7,10 +11,8 @@ use std::env;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use tokio::process::Command as AsyncCommand;
 use tokio::sync::Semaphore;
 use tracing::Instrument;
 
@@ -102,11 +104,7 @@ pub fn list_dirs(
     let _g = span.enter();
     let eff_lim = limit.clamp(1, 1000);
     let q_lower = query.trim().to_lowercase();
-    let expanded = expand_tilde(if raw_path.trim().is_empty() {
-        "~"
-    } else {
-        raw_path
-    });
+    let expanded = expand_tilde_nonempty(raw_path).unwrap_or_else(home_dir);
 
     if !expanded.is_dir() {
         return DirsResult {
@@ -253,11 +251,7 @@ pub fn list_files(raw_path: &str, offset: usize, limit: usize, query: &str) -> F
     let _g = span.enter();
     let eff_lim = limit.clamp(1, 2000);
     let q_lower = query.trim().to_lowercase();
-    let expanded = expand_tilde(if raw_path.trim().is_empty() {
-        "~"
-    } else {
-        raw_path
-    });
+    let expanded = expand_tilde_nonempty(raw_path).unwrap_or_else(home_dir);
 
     let real = match fs::canonicalize(&expanded) {
         Ok(r) => r,
@@ -455,7 +449,9 @@ pub fn discover_repos_with_warnings(
             }
             _ => (2, spec.as_str()),
         };
-        let expanded = expand_tilde(raw_root);
+        let Some(expanded) = expand_tilde_nonempty(raw_root) else {
+            continue;
+        };
         if !expanded.is_dir() {
             continue;
         }
@@ -560,7 +556,16 @@ pub fn discover_repos_with_warnings(
 }
 
 pub fn stat_path(raw: &str) -> Value {
-    let expanded = expand_tilde(raw);
+    let Some(expanded) = expand_tilde_nonempty(raw) else {
+        return json!({
+            "path": raw,
+            "expanded": "",
+            "canonical": "",
+            "exists": false,
+            "isDir": false,
+            "home": clean_display_path(&home_dir()),
+        });
+    };
     let exists = expanded.exists();
     let is_dir = expanded.is_dir();
     let canon = if exists {
@@ -578,66 +583,14 @@ pub fn stat_path(raw: &str) -> Value {
     })
 }
 
-fn run_git_blocking_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-) -> Result<std::process::Output, String> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0");
-    crate::platform::hide_window(cmd);
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(format!("git timed out after {}s", timeout.as_secs()));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(e.to_string());
-            }
-        }
-    };
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
 pub fn clone_repo(url: &str, dest_folder: &str) -> Value {
-    let expanded = expand_tilde(dest_folder);
+    let clean_url = url.trim();
+    if clean_url.is_empty() || clean_url.starts_with('-') {
+        return json!({ "ok": false, "error": "Invalid repository URL" });
+    }
+    let Some(expanded) = expand_tilde_nonempty(dest_folder) else {
+        return json!({ "ok": false, "error": "Invalid destination folder" });
+    };
     if expanded.as_os_str().is_empty() {
         return json!({ "ok": false, "error": "Invalid destination folder" });
     }
@@ -652,21 +605,16 @@ pub fn clone_repo(url: &str, dest_folder: &str) -> Value {
             return json!({ "ok": false, "error": e.to_string() });
         }
     }
-    let mut clone_cmd = Command::new("git");
-    clone_cmd.arg("clone").arg("--").arg(url).arg(&expanded);
-    match run_git_blocking_with_timeout(&mut clone_cmd, Duration::from_secs(120)) {
-        Ok(out) if out.status.success() => {
+    let dest_str = expanded.to_string_lossy().into_owned();
+    match run_git_blocking(
+        None,
+        &["clone", "--", clean_url, &dest_str],
+        Duration::from_secs(120),
+    ) {
+        Ok(_) => {
             json!({ "ok": true, "folder": clean_display_path(&canonical_path(&expanded)) })
         }
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            json!({
-                "ok": false,
-                "error": if !err.is_empty() { err } else if !stdout.is_empty() { stdout } else { "git clone failed".into() }
-            })
-        }
-        Err(e) => json!({ "ok": false, "error": e }),
+        Err(e) => json!({ "ok": false, "error": e.best_message() }),
     }
 }
 
@@ -677,10 +625,17 @@ fn diff_semaphore() -> &'static Arc<Semaphore> {
     DIFF_SEM.get_or_init(|| Arc::new(Semaphore::new(DIFF_MAX_CONCURRENCY)))
 }
 
-fn parse_diff_output(diff_raw: &str) -> Vec<Value> {
+fn parse_diff_output(diff_raw: &str) -> (Vec<Value>, bool) {
+    const MAX_DIFF_LINES: usize = 2000;
     let mut diff_lines = Vec::new();
-    for line in diff_raw.lines().take(2000) {
+    let mut truncated = false;
+    for (idx, line) in diff_raw.lines().enumerate() {
+        if idx >= MAX_DIFF_LINES {
+            truncated = true;
+            break;
+        }
         let clipped = if line.len() > 4000 {
+            truncated = true;
             format!("{}…", line.chars().take(1500).collect::<String>())
         } else if line.is_empty() {
             " ".to_string()
@@ -700,33 +655,13 @@ fn parse_diff_output(diff_raw: &str) -> Vec<Value> {
         };
         diff_lines.push(json!({ "kind": kind, "text": clipped }));
     }
-    diff_lines
+    (diff_lines, truncated)
 }
 
-async fn run_git_diff_cmd_async(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = AsyncCommand::new("git");
-    cmd.args([
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "diff.autoRefreshIndex=false",
-    ])
-    .args(args)
-    .current_dir(dir)
-    .stdin(Stdio::null())
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .kill_on_drop(true);
-    crate::platform::hide_window_async(&mut cmd);
-    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+async fn run_git_diff_cmd_async(dir: &Path, args: &[&str]) -> Result<String, GitError> {
+    run_git_async(Some(dir), args, Duration::from_secs(5))
         .await
-        .ok()?
-        .ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        None
-    }
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub async fn git_diff_for_dir_async(cwd: &str) -> Value {
@@ -736,13 +671,24 @@ pub async fn git_diff_for_dir_async(cwd: &str) -> Value {
         diff_lines = tracing::field::Empty
     );
     async move {
-        let expanded = expand_tilde(cwd);
+        let Some(expanded) = expand_tilde_nonempty(cwd) else {
+            return json!({
+                "cwd": "",
+                "repoRoot": null,
+                "statusLines": [],
+                "diffLines": [],
+                "truncated": false,
+                "error": "invalid_path",
+            });
+        };
         if !expanded.is_dir() {
             return json!({
                 "cwd": clean_display_path(&expanded),
                 "repoRoot": null,
                 "statusLines": [],
                 "diffLines": [],
+                "truncated": false,
+                "error": Value::Null,
             });
         }
 
@@ -753,37 +699,76 @@ pub async fn git_diff_for_dir_async(cwd: &str) -> Value {
             run_git_diff_cmd_async(&expanded, &["diff", "HEAD", "--no-color"]),
         );
 
-        let repo_root = rev_res
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let status_lines: Vec<String> = status_res
-            .map(|s| {
-                s.lines()
-                    .filter(|l| !l.is_empty())
-                    .take(120)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut err_msg: Option<String> = None;
+        let repo_root = match rev_res {
+            Ok(s) => {
+                let t = s.trim().to_string();
+                (!t.is_empty()).then_some(t)
+            }
+            Err(e) => {
+                if e.is_timeout() || matches!(e, GitError::SpawnFailed { .. }) {
+                    err_msg = Some(e.best_message());
+                }
+                None
+            }
+        };
+        let mut status_truncated = false;
+        let status_lines: Vec<String> = match status_res {
+            Ok(s) => {
+                let mut lines = Vec::new();
+                for (idx, l) in s.lines().filter(|l| !l.is_empty()).enumerate() {
+                    if idx >= 120 {
+                        status_truncated = true;
+                        break;
+                    }
+                    lines.push(l.to_string());
+                }
+                lines
+            }
+            Err(e) => {
+                if repo_root.is_some() && err_msg.is_none() {
+                    err_msg = Some(e.best_message());
+                }
+                Vec::new()
+            }
+        };
 
         let diff_raw = match diff_head_res {
-            Some(s) => s,
-            None if repo_root.is_some() => {
+            Ok(s) => s,
+            Err(e) if repo_root.is_some() => {
                 let (staged, work) = tokio::join!(
                     run_git_diff_cmd_async(&expanded, &["diff", "--cached", "--no-color"]),
                     run_git_diff_cmd_async(&expanded, &["diff", "--no-color"]),
                 );
-                [staged.unwrap_or_default(), work.unwrap_or_default()]
-                    .into_iter()
-                    .filter(|x| !x.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                let mut parts = Vec::new();
+                match staged {
+                    Ok(s) if !s.is_empty() => parts.push(s),
+                    Err(se) if err_msg.is_none() => err_msg = Some(se.best_message()),
+                    _ => {}
+                }
+                match work {
+                    Ok(w) if !w.is_empty() => parts.push(w),
+                    Err(we) if err_msg.is_none() => err_msg = Some(we.best_message()),
+                    _ => {}
+                }
+                if parts.is_empty() && err_msg.is_none() && e.is_timeout() {
+                    err_msg = Some(e.best_message());
+                }
+                parts.join("\n")
             }
-            None => String::new(),
+            Err(e) => {
+                if (e.is_timeout() || matches!(e, GitError::SpawnFailed { .. }))
+                    && err_msg.is_none()
+                {
+                    err_msg = Some(e.best_message());
+                }
+                String::new()
+            }
         };
         drop(permit);
 
-        let diff_lines = parse_diff_output(&diff_raw);
+        let (diff_lines, diff_truncated) = parse_diff_output(&diff_raw);
+        let truncated = status_truncated || diff_truncated;
         tracing::Span::current().record("status_lines", status_lines.len() as i64);
         tracing::Span::current().record("diff_lines", diff_lines.len() as i64);
 
@@ -792,6 +777,8 @@ pub async fn git_diff_for_dir_async(cwd: &str) -> Value {
             "repoRoot": repo_root,
             "statusLines": status_lines,
             "diffLines": diff_lines,
+            "truncated": truncated,
+            "error": err_msg,
         })
     }
     .instrument(span)
@@ -806,60 +793,94 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
         diff_lines = tracing::field::Empty
     );
     let _g = span.enter();
-    let expanded = expand_tilde(cwd);
+    let Some(expanded) = expand_tilde_nonempty(cwd) else {
+        return json!({
+            "cwd": "",
+            "repoRoot": null,
+            "statusLines": [],
+            "diffLines": [],
+            "truncated": false,
+            "error": "invalid_path",
+        });
+    };
     if !expanded.is_dir() {
         return json!({
             "cwd": clean_display_path(&expanded),
             "repoRoot": null,
             "statusLines": [],
             "diffLines": [],
+            "truncated": false,
+            "error": Value::Null,
         });
     }
-    let git_flags = [
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "diff.autoRefreshIndex=false",
-    ];
-    let run_git = |args: &[&str]| -> Option<String> {
-        let mut cmd = Command::new("git");
-        cmd.args(git_flags).args(args).current_dir(&expanded);
-        crate::platform::hide_window(&mut cmd);
-        let out = cmd.output().ok()?;
-        if out.status.success() {
-            Some(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
+    let run_git = |args: &[&str]| -> Result<String, GitError> {
+        run_git_blocking(Some(&expanded), args, Duration::from_secs(5))
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    let mut err_msg: Option<String> = None;
+    let repo_root = match run_git(&["rev-parse", "--show-toplevel"]) {
+        Ok(s) => {
+            let t = s.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        }
+        Err(e) => {
+            if e.is_timeout() || matches!(e, GitError::SpawnFailed { .. }) {
+                err_msg = Some(e.best_message());
+            }
             None
         }
     };
-
-    let repo_root = run_git(&["rev-parse", "--show-toplevel"]).map(|s| s.trim().to_string());
-    let status_lines: Vec<String> = run_git(&["status", "--short"])
-        .map(|s| {
-            s.lines()
-                .filter(|l| !l.is_empty())
-                .take(120)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let diff_raw = match run_git(&["diff", "HEAD", "--no-color"]) {
-        Some(s) => s,
-        None if repo_root.is_some() => {
-            let staged = run_git(&["diff", "--cached", "--no-color"]).unwrap_or_default();
-            let work = run_git(&["diff", "--no-color"]).unwrap_or_default();
-            [staged, work]
-                .into_iter()
-                .filter(|x| !x.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
+    let mut status_truncated = false;
+    let status_lines: Vec<String> = match run_git(&["status", "--short"]) {
+        Ok(s) => {
+            let mut lines = Vec::new();
+            for (idx, l) in s.lines().filter(|l| !l.is_empty()).enumerate() {
+                if idx >= 120 {
+                    status_truncated = true;
+                    break;
+                }
+                lines.push(l.to_string());
+            }
+            lines
         }
-        None => String::new(),
+        Err(e) => {
+            if repo_root.is_some() && err_msg.is_none() {
+                err_msg = Some(e.best_message());
+            }
+            Vec::new()
+        }
     };
 
-    let diff_lines = parse_diff_output(&diff_raw);
+    let diff_raw = match run_git(&["diff", "HEAD", "--no-color"]) {
+        Ok(s) => s,
+        Err(e) if repo_root.is_some() => {
+            let mut parts = Vec::new();
+            match run_git(&["diff", "--cached", "--no-color"]) {
+                Ok(s) if !s.is_empty() => parts.push(s),
+                Err(se) if err_msg.is_none() => err_msg = Some(se.best_message()),
+                _ => {}
+            }
+            match run_git(&["diff", "--no-color"]) {
+                Ok(w) if !w.is_empty() => parts.push(w),
+                Err(we) if err_msg.is_none() => err_msg = Some(we.best_message()),
+                _ => {}
+            }
+            if parts.is_empty() && err_msg.is_none() && e.is_timeout() {
+                err_msg = Some(e.best_message());
+            }
+            parts.join("\n")
+        }
+        Err(e) => {
+            if (e.is_timeout() || matches!(e, GitError::SpawnFailed { .. })) && err_msg.is_none() {
+                err_msg = Some(e.best_message());
+            }
+            String::new()
+        }
+    };
+
+    let (diff_lines, diff_truncated) = parse_diff_output(&diff_raw);
+    let truncated = status_truncated || diff_truncated;
 
     span.record("status_lines", status_lines.len() as i64);
     span.record("diff_lines", diff_lines.len() as i64);
@@ -869,6 +890,8 @@ pub fn git_diff_for_dir(cwd: &str) -> Value {
         "repoRoot": repo_root,
         "statusLines": status_lines,
         "diffLines": diff_lines,
+        "truncated": truncated,
+        "error": err_msg,
     })
 }
 
@@ -934,25 +957,17 @@ pub fn prepare_thread_workspace(
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
-        if raw.is_empty() {
-            format!("{}/{}", home.trim_end_matches('/'), rel)
-        } else {
-            clean_display_path(&expand_tilde(raw))
-                .trim_end_matches('/')
-                .to_string()
-        }
+        expand_tilde_nonempty(raw)
+            .map(|p| clean_display_path(&p).trim_end_matches('/').to_string())
+            .unwrap_or_else(|| format!("{}/{}", home.trim_end_matches('/'), rel))
     };
 
-    let mut target_folder = if folder.trim().is_empty() {
-        home.clone()
-    } else {
-        clean_display_path(&expand_tilde(folder))
-            .trim_end_matches('/')
-            .to_string()
-    };
+    let mut target_folder = expand_tilde_nonempty(folder)
+        .map(|p| clean_display_path(&p).trim_end_matches('/').to_string())
+        .unwrap_or_else(|| home.clone());
     let mut base_project_folder = target_folder.clone();
     let mut is_worktree = false;
-    let mut warning: Option<String> = None;
+    let warning: Option<String> = None;
 
     if is_scratch {
         let scratch_base = resolve_base("scratchBaseDir", ".herdr/scratch");
@@ -977,70 +992,83 @@ pub fn prepare_thread_workspace(
             .unwrap_or(0);
         let dir_name = format!("scratch-{}-{}-{}", ts_secs, clean_slug, rand_hex);
         let scratch_dir = PathBuf::from(&scratch_base).join(dir_name);
-        let _ = fs::create_dir_all(&scratch_dir);
+        if let Err(e) = fs::create_dir_all(&scratch_dir) {
+            return json!({
+                "ok": false,
+                "error": format!("Failed to create scratch directory {}: {}", scratch_dir.display(), e),
+            });
+        }
         target_folder = clean_display_path(&scratch_dir);
         base_project_folder = String::new();
-    } else if worktree_mode == Some("worktree") && !target_folder.is_empty() {
-        let mut top_cmd = Command::new("git");
-        top_cmd
-            .args(["rev-parse", "--show-toplevel"])
-            .current_dir(&target_folder);
-        if let Ok(top_out) = run_git_blocking_with_timeout(&mut top_cmd, Duration::from_secs(10)) {
-            if top_out.status.success() {
-                let repo_root = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
-                let repo_name = Path::new(&repo_root)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("repo");
-                let safe_branch = branch_name
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        s.chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-') {
-                                    c
-                                } else {
-                                    '-'
-                                }
-                            })
-                            .collect::<String>()
-                    })
-                    .unwrap_or_else(|| {
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        format!("keep/{}", ts)
-                    });
-                let wt_root = resolve_base("worktreeBaseDir", ".keep-worktrees");
-                let wt_base = PathBuf::from(&wt_root).join(repo_name);
-                let _ = fs::create_dir_all(&wt_base);
-                let wt_path = wt_base.join(safe_branch.replace('/', "-"));
-                let mut wt_cmd = Command::new("git");
-                wt_cmd
-                    .args(["worktree", "add", "-b", &safe_branch])
-                    .arg(&wt_path)
-                    .current_dir(&repo_root);
-                match run_git_blocking_with_timeout(&mut wt_cmd, Duration::from_secs(30)) {
-                    Ok(wt_out) if wt_out.status.success() => {
-                        target_folder = clean_display_path(&wt_path);
-                        is_worktree = true;
-                    }
-                    Ok(wt_out) => {
-                        let msg = String::from_utf8_lossy(&wt_out.stderr).trim().to_string();
-                        warning = Some(if msg.is_empty() {
-                            "git worktree add failed".into()
-                        } else {
-                            msg
-                        });
-                    }
-                    Err(e) => {
-                        warning = Some(e);
-                    }
-                }
-            }
+    } else if worktree_mode == Some("worktree") {
+        if target_folder.is_empty() {
+            return json!({ "ok": false, "error": "Target workspace folder is empty" });
         }
+        let repo_root = match run_git_blocking(
+            Some(Path::new(&target_folder)),
+            &["rev-parse", "--show-toplevel"],
+            Duration::from_secs(10),
+        ) {
+            Ok(top_out) => {
+                let s = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+                if s.is_empty() {
+                    return json!({ "ok": false, "error": "git rev-parse returned empty repository root" });
+                }
+                s
+            }
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "error": format!("Failed to locate git repository at {}: {}", target_folder, e.best_message()),
+                });
+            }
+        };
+
+        let repo_name = Path::new(&repo_root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo");
+        let ts_secs = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let rand_hex: String = {
+            let mut b = [0u8; 3];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut b);
+            hex::encode(b)
+        };
+        let safe_branch = match branch_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_br) => match validate_git_branch_name(raw_br) {
+                Ok(valid) => valid,
+                Err(e) => return json!({ "ok": false, "error": e.best_message() }),
+            },
+            None => format!("keep/{}-{}", ts_secs, rand_hex),
+        };
+
+        let wt_root = resolve_base("worktreeBaseDir", ".keep-worktrees");
+        let wt_base = PathBuf::from(&wt_root).join(repo_name);
+        if let Err(e) = fs::create_dir_all(&wt_base) {
+            return json!({
+                "ok": false,
+                "error": format!("Failed to create worktree base directory {}: {}", wt_base.display(), e),
+            });
+        }
+        let leaf = generate_safe_worktree_leaf(&safe_branch.replace('/', "-"), ts_secs, &rand_hex);
+        let wt_path = wt_base.join(leaf);
+        let wt_path_str = wt_path.to_string_lossy().into_owned();
+        if let Err(e) = run_git_blocking(
+            Some(Path::new(&repo_root)),
+            &["worktree", "add", "-b", &safe_branch, "--", &wt_path_str],
+            Duration::from_secs(30),
+        ) {
+            return json!({
+                "ok": false,
+                "error": format!("Failed to create git worktree: {}", e.best_message()),
+            });
+        }
+        target_folder = clean_display_path(&wt_path);
+        is_worktree = true;
     }
 
     let claude_plugin_dir = app_home.join("agent-hooks/claude-plugin");
@@ -1072,8 +1100,38 @@ pub fn prepare_thread_workspace(
     })
 }
 
+fn trim_incomplete_trailing_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    let back = len.min(4);
+    for i in 1..=back {
+        let idx = len - i;
+        let b = buf[idx];
+        if b < 0x80 {
+            return;
+        }
+        if (b & 0xC0) != 0x80 {
+            let expected = if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                buf.truncate(idx);
+                return;
+            };
+            if i < expected {
+                buf.truncate(idx);
+            }
+            return;
+        }
+    }
+}
+
 pub fn read_file_text(raw_path: &str, max_bytes: usize) -> Value {
-    let p = expand_tilde(raw_path);
+    let Some(p) = expand_tilde_nonempty(raw_path) else {
+        return json!({ "ok": false, "error": "Invalid path" });
+    };
     if p.as_os_str().is_empty() {
         return json!({ "ok": false, "error": "Invalid path" });
     }
@@ -1092,12 +1150,9 @@ pub fn read_file_text(raw_path: &str, max_bytes: usize) -> Value {
     let truncated = buf.len() > cap;
     if truncated {
         buf.truncate(cap);
-        while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
-            // Avoid splitting a multi-byte UTF-8 sequence at cap boundary
-            buf.pop();
-        }
     }
-    if buf.iter().take(8192).any(|&b| b == 0) || buf.contains(&0) {
+    // Check NUL BEFORE O(1) trailing UTF-8 boundary trim so binary files never trigger multi-byte scans.
+    if buf.contains(&0) {
         return json!({
             "ok": true,
             "path": clean_display_path(&p),
@@ -1105,6 +1160,9 @@ pub fn read_file_text(raw_path: &str, max_bytes: usize) -> Value {
             "truncated": truncated,
             "text": Value::Null,
         });
+    }
+    if truncated {
+        trim_incomplete_trailing_utf8(&mut buf);
     }
     let text = String::from_utf8_lossy(&buf).into_owned();
     json!({
@@ -1324,23 +1382,23 @@ mod tests {
         // Unborn repo with staged change
         let repo = dir.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        Command::new("git")
+        std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(&repo)
             .output()
             .unwrap();
-        Command::new("git")
+        std::process::Command::new("git")
             .args(["config", "user.email", "test@example.com"])
             .current_dir(&repo)
             .output()
             .unwrap();
-        Command::new("git")
+        std::process::Command::new("git")
             .args(["config", "user.name", "Test"])
             .current_dir(&repo)
             .output()
             .unwrap();
         fs::write(repo.join("a.txt"), "hello\n").unwrap();
-        Command::new("git")
+        std::process::Command::new("git")
             .args(["add", "a.txt"])
             .current_dir(&repo)
             .output()
@@ -1352,7 +1410,7 @@ mod tests {
         assert!(!a_unborn["diffLines"].as_array().unwrap().is_empty());
 
         // Committed repo with unstaged modification
-        Command::new("git")
+        std::process::Command::new("git")
             .args([
                 "-c",
                 "commit.gpgsign=false",
@@ -1371,6 +1429,8 @@ mod tests {
         let a_mod = git_diff_for_dir_async(&repo.to_string_lossy()).await;
         assert_eq!(a_mod, s_mod);
         assert!(!a_mod["diffLines"].as_array().unwrap().is_empty());
+        assert_eq!(a_mod["truncated"], json!(false));
+        assert!(a_mod["error"].is_null());
     }
 
     #[test]
@@ -1394,11 +1454,62 @@ mod tests {
         assert_eq!(trunc_res["truncated"], json!(true));
         assert_eq!(trunc_res["text"].as_str().unwrap().len(), 1024);
 
+        // Multi-byte UTF-8 boundary truncation trims at most 3 trailing bytes in O(1)
+        let utf8_path = dir.path().join("utf8.txt");
+        let mut utf8_bytes = vec![b'a'; 1023];
+        utf8_bytes.extend_from_slice("한글".as_bytes());
+        fs::write(&utf8_path, &utf8_bytes).unwrap();
+        let utf8_res = read_file_text(&utf8_path.to_string_lossy(), 1024);
+        assert_eq!(utf8_res["ok"], json!(true));
+        assert_eq!(utf8_res["binary"], json!(false));
+        assert_eq!(utf8_res["truncated"], json!(true));
+        assert_eq!(utf8_res["text"].as_str().unwrap().len(), 1023);
+
+        // Binary file with leading invalid UTF-8 bytes + late NUL byte finishes cleanly
         let bin_path = dir.path().join("bin.dat");
-        fs::write(&bin_path, b"abc\0def").unwrap();
-        let bin_res = read_file_text(&bin_path.to_string_lossy(), 4096);
+        let mut bin_bytes = vec![0xFFu8; 1023];
+        bin_bytes.push(0);
+        bin_bytes.extend_from_slice(b"tail");
+        fs::write(&bin_path, &bin_bytes).unwrap();
+        let bin_res = read_file_text(&bin_path.to_string_lossy(), 1024);
         assert_eq!(bin_res["ok"], json!(true));
         assert_eq!(bin_res["binary"], json!(true));
         assert!(bin_res["text"].is_null());
+    }
+
+    #[test]
+    fn prepare_thread_workspace_fails_closed_on_bad_worktree_or_branch() {
+        let dir = TempDir::new().unwrap();
+        let plain = dir.path().join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let settings = serde_json::Map::new();
+
+        // Worktree requested on non-git folder must fail closed with ok: false
+        let non_git = prepare_thread_workspace(
+            &plain.to_string_lossy(),
+            Some("worktree"),
+            Some("feat/test"),
+            false,
+            None,
+            None,
+            None,
+            &settings,
+            dir.path(),
+        );
+        assert_eq!(non_git["ok"], json!(false));
+
+        // Invalid branch name (option injection `-rf`) must fail closed
+        let bad_branch = prepare_thread_workspace(
+            &plain.to_string_lossy(),
+            Some("worktree"),
+            Some("-rf"),
+            false,
+            None,
+            None,
+            None,
+            &settings,
+            dir.path(),
+        );
+        assert_eq!(bad_branch["ok"], json!(false));
     }
 }

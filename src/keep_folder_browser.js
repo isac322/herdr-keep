@@ -1,6 +1,19 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { I, UI, t, parentDir, listMachineDirectories, zedIconBtn, zedBtn, zedColHead, zedDlgFoot } from "./keep_core.js";
+import {
+  I,
+  UI,
+  t,
+  parentDir,
+  listMachineDirectories,
+  zedIconBtn,
+  zedBtn,
+  zedDlgFoot,
+  AsyncLoader,
+  normalizeKey,
+  flexTruncateText,
+  scheduleSafeTimer,
+} from "./keep_core.js";
 
 const PAGE_LIMIT = 100;
 
@@ -9,6 +22,7 @@ const PAGE_LIMIT = 100;
  */
 export class FolderBrowserController {
   constructor() {
+    this._closed = false;
     this.machine = null;
     this.cwd = "~";
     this.prevCwd = null;
@@ -20,31 +34,40 @@ export class FolderBrowserController {
     this.loading = false;
     this.loadingMore = false;
     this.showLoading = false;
-    this.navGen = 0;
     this.filterGen = 0;
     this.filterQuery = "";
     this._settingFilter = false;
+    this._cancelFilterTimer = null;
     this.error = null;
     this.showHidden = false;
+    this._loader = new AsyncLoader({ view: this });
     this.pathInput = InputState.new({ placeholder: t("browser.pathPlaceholder") });
     this.filterInput = InputState.new({ placeholder: t("browser.filterPlaceholder") });
     this.filterInput.on("change", (_e, c2) => {
-      if (this._settingFilter) return;
+      if (this._settingFilter || this._closed) return;
       this.filterQuery = this.filterInput.value();
       const fg = ++this.filterGen;
-      if (c2?.timer?.after) {
-        c2.timer.after(120, (cT) => {
-          if (this.filterGen === fg) {
-            this.navigate(this.cwd, cT, { resetFilter: false });
-          }
-        });
-      } else {
-        c2?.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
+      if (this._cancelFilterTimer) {
+        this._cancelFilterTimer();
+        this._cancelFilterTimer = null;
       }
+      this._cancelFilterTimer = scheduleSafeTimer(120, () => {
+        this._cancelFilterTimer = null;
+        if (!this._closed && this.filterGen === fg) {
+          c2?.spawn?.(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
+          if (!c2?.spawn) this.navigate(this.cwd, c2, { resetFilter: false });
+        }
+      });
     });
   }
 
   release() {
+    this._closed = true;
+    this._loader?.cancel();
+    if (this._cancelFilterTimer) {
+      this._cancelFilterTimer();
+      this._cancelFilterTimer = null;
+    }
     this.pathInput?.release();
     this.filterInput?.release();
   }
@@ -53,6 +76,10 @@ export class FolderBrowserController {
     if (!this.filterQuery && !this.filterInput.value()) return;
     this.filterQuery = "";
     this.filterGen++;
+    if (this._cancelFilterTimer) {
+      this._cancelFilterTimer();
+      this._cancelFilterTimer = null;
+    }
     this._settingFilter = true;
     this.filterInput.set_value("");
     this._settingFilter = false;
@@ -60,6 +87,8 @@ export class FolderBrowserController {
   }
 
   open(machine, initialPath, cx) {
+    this._closed = false;
+    this._loader?.cancel();
     this.machine = machine || null;
     this.error = null;
     this.prevCwd = null;
@@ -69,6 +98,10 @@ export class FolderBrowserController {
     this.partial = false;
     this.loadingMore = false;
     this.filterQuery = "";
+    if (this._cancelFilterTimer) {
+      this._cancelFilterTimer();
+      this._cancelFilterTimer = null;
+    }
     this._settingFilter = true;
     this.filterInput.set_value("");
     this._settingFilter = false;
@@ -81,8 +114,8 @@ export class FolderBrowserController {
   }
 
   async navigate(targetPath, cx, { resetFilter = true, fallbackToHome = false } = {}) {
+    if (this._closed) return;
     const prev = this.cwd;
-    const gen = ++this.navGen;
     const nextTarget = targetPath && String(targetPath).trim() ? String(targetPath).trim() : "~";
     if (resetFilter && this.filterQuery) {
       this.filterQuery = "";
@@ -91,84 +124,69 @@ export class FolderBrowserController {
       this.filterInput.set_value("");
       this._settingFilter = false;
     }
-    this.loading = true;
-    this.loadingMore = false;
-    this.showLoading = false;
-    this.error = null;
-
-    cx?.timer?.after?.(180, (cT) => {
-      if (this.navGen === gen && this.loading) {
-        this.showLoading = true;
-        cT.notify();
-      }
-    });
-
-    let res = await listMachineDirectories(nextTarget, this.machine, this.showHidden, {
-      offset: 0,
-      limit: PAGE_LIMIT,
-      query: this.filterQuery,
-    });
-    if (this.navGen !== gen) return;
-
-    if (fallbackToHome && nextTarget !== "~" && res.error && /^Not a directory:/i.test(String(res.error))) {
-      res = await listMachineDirectories("~", this.machine, this.showHidden, {
-        offset: 0,
-        limit: PAGE_LIMIT,
-        query: this.filterQuery,
-      });
-      if (this.navGen !== gen) return;
-    }
-
-    this.loading = false;
-    this.showLoading = false;
-    const resolvedCwd = res.cwd || nextTarget;
-    if (prev && prev !== resolvedCwd) {
-      this.prevCwd = prev;
-    }
-    this.cwd = resolvedCwd;
-    this.isGit = Boolean(res.isGit);
-    this.dirs = res.dirs || [];
-    this.total = Number.isFinite(res.total) ? res.total : this.dirs.length;
-    this.hasMore = Boolean(res.hasMore);
-    this.partial = Boolean(res.partial);
-    this.error = res.error || null;
-    this.pathInput.set_value(this.cwd);
-    cx?.notify();
+    await this._loader.run(
+      async (isStale) => {
+        let res = await listMachineDirectories(nextTarget, this.machine, this.showHidden, {
+          offset: 0,
+          limit: PAGE_LIMIT,
+          query: this.filterQuery,
+        });
+        if (isStale() || this._closed) return null;
+        if (fallbackToHome && nextTarget !== "~" && res.error && /^Not a directory:/i.test(String(res.error))) {
+          res = await listMachineDirectories("~", this.machine, this.showHidden, {
+            offset: 0,
+            limit: PAGE_LIMIT,
+            query: this.filterQuery,
+          });
+          if (isStale() || this._closed) return null;
+        }
+        const resolvedCwd = res.cwd || nextTarget;
+        if (prev && prev !== resolvedCwd) {
+          this.prevCwd = prev;
+        }
+        this.cwd = resolvedCwd;
+        this.isGit = Boolean(res.isGit);
+        this.dirs = res.dirs || [];
+        this.total = Number.isFinite(res.total) ? res.total : this.dirs.length;
+        this.hasMore = Boolean(res.hasMore);
+        this.partial = Boolean(res.partial);
+        this.pathInput.set_value(this.cwd);
+        return res;
+      },
+      { cx, showLoadingDelayMs: 180 }
+    );
   }
 
   async loadMore(cx) {
-    if (this.loading || this.loadingMore || !this.hasMore) return;
-    const gen = this.navGen;
-    this.loadingMore = true;
-    cx?.notify();
-
-    const res = await listMachineDirectories(this.cwd, this.machine, this.showHidden, {
-      offset: this.dirs.length,
-      limit: PAGE_LIMIT,
-      query: this.filterQuery,
-    });
-    if (this.navGen !== gen) return;
-
-    this.loadingMore = false;
-    if (res.error) {
-      this.error = res.error;
-    } else if (Array.isArray(res.dirs) && res.dirs.length > 0) {
-      const seen = new Set(this.dirs.map((d) => d.path));
-      const merged = [...this.dirs];
-      for (const d of res.dirs) {
-        if (!seen.has(d.path)) {
-          seen.add(d.path);
-          merged.push(d);
+    if (this._closed || !this.hasMore) return;
+    await this._loader.runAppend(
+      async (isStale) => {
+        const res = await listMachineDirectories(this.cwd, this.machine, this.showHidden, {
+          offset: this.dirs.length,
+          limit: PAGE_LIMIT,
+          query: this.filterQuery,
+        });
+        if (isStale() || this._closed) return null;
+        if (!res.error && Array.isArray(res.dirs) && res.dirs.length > 0) {
+          const seen = new Set(this.dirs.map((d) => d.path));
+          const merged = [...this.dirs];
+          for (const d of res.dirs) {
+            if (!seen.has(d.path)) {
+              seen.add(d.path);
+              merged.push(d);
+            }
+          }
+          this.dirs = merged;
+          this.total = Number.isFinite(res.total) ? Math.max(this.total, res.total) : merged.length;
+          this.hasMore = Boolean(res.hasMore);
+          this.partial = Boolean(res.partial);
+        } else if (!res.error) {
+          this.hasMore = false;
         }
-      }
-      this.dirs = merged;
-      this.total = Number.isFinite(res.total) ? Math.max(this.total, res.total) : merged.length;
-      this.hasMore = Boolean(res.hasMore);
-      this.partial = Boolean(res.partial);
-    } else {
-      this.hasMore = false;
-    }
-    cx?.notify();
+        return res;
+      },
+      { cx }
+    );
   }
 
   render(c, { onCancel, onSelect }, _cx) {
@@ -184,7 +202,7 @@ export class FolderBrowserController {
     const displayItems = this.hasMore
       ? [...this.dirs, { __loadMore: true, path: "__LOAD_MORE__", name: this.loadingMore ? t("browser.loadingMoreRow") : t("browser.loadMoreRow") }]
       : this.dirs;
-    const showList = this.dirs.length > 0 && (this.loading || !this.error);
+    const showList = this.dirs.length > 0;
 
     return v_flex()
       .size_full()
@@ -288,7 +306,8 @@ export class FolderBrowserController {
           .bg(c.raised)
           .items_center()
           .on_key_down((ev, c2) => {
-            if (ev.key === "escape" && this.filterQuery) {
+            const nk = normalizeKey(ev);
+            if (nk.key === "escape" && nk.unmodified && this.filterQuery) {
               c2.stop_propagation();
               this.clearFilter(c2);
             }
@@ -327,41 +346,28 @@ export class FolderBrowserController {
               .items_center()
               .gap(5)
               .child(div().flex_none().text_size(UI.fsMeta).child(this.machine ? "🌐" : "💻"))
-              .child(
-                div()
-                  .flex_1()
-                  .min_w(0)
-                  .text_size(UI.fsMeta)
-                  .font_semibold()
-                  .text_color(c.dim)
-                  .truncate()
-                  .child(this.machine ? this.machine : t("browser.localShort"))
-              )
+              .child(flexTruncateText(this.machine ? this.machine : t("browser.localShort"), { size: UI.fsMeta, weight: "semibold", color: c.dim }))
           )
           .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(rightCount))
       )
-      // Virtualized dynamic directory list
-      .child(
-        div()
-          .relative()
-          .flex_1()
-          .min_h(0)
-          .w_full()
-          .bg(c.popover)
-          .when(this.showLoading && this.dirs.length === 0, (el) =>
-            el.child(div().px(12).py(10).text_size(UI.fsControl).text_color(c.dim).child(t("browser.loadingOn", { host: loadingHostLabel })))
-          )
-          .when(!this.loading && Boolean(this.error), (el) =>
-            el.child(
+      // Error banner sits above virtual-list flex container so retry buttons are never overlapped by Scrollbar
+      .when(!this.loading && Boolean(this.error), (el) =>
+        el.child(
+          h_flex()
+            .flex_none()
+            .w_full()
+            .px(12)
+            .py(10)
+            .gap(8)
+            .bg(c.errorSurface)
+            .items_center()
+            .justify_between()
+            .child(flexTruncateText(this.error, { size: UI.fsControl, color: c.error }))
+            .child(
               h_flex()
-                .w_full()
-                .px(12)
-                .py(10)
-                .gap(8)
-                .bg(c.errorSurface)
+                .flex_none()
                 .items_center()
-                .justify_between()
-                .child(div().flex_1().min_w(0).text_size(UI.fsControl).text_color(c.error).truncate().child(this.error))
+                .gap(6)
                 .when(Boolean(this.prevCwd && this.prevCwd !== this.cwd), (e2) =>
                   e2.child(
                     zedBtn(c, {
@@ -373,7 +379,32 @@ export class FolderBrowserController {
                     })
                   )
                 )
+                .child(
+                  zedBtn(c, {
+                    id: "fb-retry",
+                    label: t("common.refresh"),
+                    icon: "refresh-cw",
+                    size: "xs",
+                    onClick: (_e, c2) =>
+                      c2.spawn(async (c3) => {
+                        if (this.dirs.length > 0 && this.hasMore) await this.loadMore(c3);
+                        else await this.navigate(this.cwd, c3, { resetFilter: false });
+                      }),
+                  })
+                )
             )
+        )
+      )
+      // Virtualized dynamic directory list
+      .child(
+        div()
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .bg(c.popover)
+          .when(this.showLoading && this.dirs.length === 0, (el) =>
+            el.child(div().px(12).py(10).text_size(UI.fsControl).text_color(c.dim).child(t("browser.loadingOn", { host: loadingHostLabel })))
           )
           .when(!this.loading && !this.error && this.dirs.length === 0, (el) =>
             el.child(
@@ -406,7 +437,7 @@ export class FolderBrowserController {
                           .justify_center()
                           .cursor_pointer()
                           .hover((sh) => sh.bg(c.hover))
-                          .child(div().text_size(UI.fsControl).font_medium().text_color(c.accent).child(d.name));
+                          .child(div().text_size(UI.fsControl).font_medium().text_color(c.accentText).child(d.name));
                       }
                       return h_flex()
                         .w_full()
@@ -424,8 +455,8 @@ export class FolderBrowserController {
                             .min_w(0)
                             .gap(8)
                             .items_center()
-                            .child(svg(I("folder")).w(14).h(14).text_color(d.isGit ? c.accent : c.muted))
-                            .child(div().text_size(UI.fsBody).text_color(c.fg).truncate().child(d.name))
+                            .child(svg(I("folder")).w(14).h(14).flex_none().text_color(d.isGit ? c.accentText : c.muted))
+                            .child(flexTruncateText(d.name, { size: UI.fsBody, color: c.fg }))
                         )
                         .child(
                           h_flex()

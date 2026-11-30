@@ -17,6 +17,8 @@ pub struct ClientIdentity {
     #[serde(default)]
     pub version: String,
     pub schema_version: u32,
+    #[serde(default = "default_true", alias = "subscribeEvents")]
+    pub subscribe_events: bool,
 }
 
 fn default_client_kind() -> String {
@@ -35,8 +37,15 @@ pub struct TargetSpec {
     pub machine: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedTarget {
+    Local,
+    RemoteCore(String),
+    RemoteMachine(String),
+}
+
 impl TargetSpec {
-    pub fn is_explicit_remote(&self, local_core_id: &str) -> bool {
+    pub fn resolve(&self, local_core_id: &str) -> ResolvedTarget {
         if let Some(ref cid) = self.target_core {
             let trimmed = cid.trim();
             if !trimmed.is_empty()
@@ -44,16 +53,16 @@ impl TargetSpec {
                 && trimmed != "all"
                 && trimmed != local_core_id
             {
-                return true;
+                return ResolvedTarget::RemoteCore(trimmed.to_string());
             }
         }
         if let Some(ref m) = self.machine {
             let trimmed = m.trim();
             if !trimmed.is_empty() && trimmed != "local" && trimmed != "all" {
-                return true;
+                return ResolvedTarget::RemoteMachine(trimmed.to_string());
             }
         }
-        false
+        ResolvedTarget::Local
     }
 }
 
@@ -93,7 +102,25 @@ pub struct PendingClosePane {
     pub terminal: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SecondaryPaneSnapshot {
+    pub agent: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub session_file: String,
+    #[serde(default)]
+    pub session_file_exists: bool,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSnapshot {
     pub tab_id: String,
@@ -118,6 +145,12 @@ pub struct ThreadSnapshot {
     pub preview_lines: Vec<String>,
     #[serde(default)]
     pub captured_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_panes: Vec<SecondaryPaneSnapshot>,
+}
+
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -183,6 +216,65 @@ pub struct ThreadRecord {
     pub pending_close_panes: Vec<PendingClosePane>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<ThreadSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_active_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_msg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub revision: i64,
+}
+
+impl Default for ThreadRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            space_id: String::new(),
+            title: String::new(),
+            title_source: default_auto(),
+            _last_seen_tab_name: String::new(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
+            created_at: 0,
+            updated_at: 0,
+            last_activity_at: 0,
+            last_status: default_idle(),
+            working_since: None,
+            working_left_at: None,
+            settled: false,
+            settled_at: None,
+            settled_reason: None,
+            settled_while_working: false,
+            snoozed_until: None,
+            snoozed_at: None,
+            woke_from_snooze: false,
+            pinned_at: None,
+            archived_at: None,
+            seen_turn: 0,
+            last_turn: 0,
+            unread: false,
+            unloaded: false,
+            unloaded_at: None,
+            dormant_pane_synced: true,
+            pending_close_panes: Vec::new(),
+            snapshot: None,
+            shelf: None,
+            settled_active_anchor: None,
+            status_kind: None,
+            status_msg: None,
+            status_progress: None,
+            last_known_agent: None,
+            revision: 0,
+        }
+    }
 }
 
 fn default_auto() -> String {
@@ -197,7 +289,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitInfoRecord {
     pub cwd: String,
@@ -213,6 +305,8 @@ pub struct GitInfoRecord {
     pub is_worktree: bool,
     pub dirty: bool,
     pub ahead_count: i64,
+    #[serde(default)]
+    pub ahead_known: bool,
 }
 
 impl GitInfoRecord {
@@ -226,6 +320,7 @@ impl GitInfoRecord {
             && self.is_worktree == other.is_worktree
             && self.dirty == other.dirty
             && self.ahead_count == other.ahead_count
+            && self.ahead_known == other.ahead_known
     }
 }
 
@@ -314,6 +409,8 @@ pub struct MachineStateSnapshot {
     pub cleanup: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_tabs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_projects: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -592,6 +689,164 @@ impl DomainRequest {
             Self::PeerRefresh => "peer.refresh",
         }
     }
+
+    /// Returns a concurrency-serialization key for mutating RPCs (`None` for parallel read/IO RPCs).
+    /// Mutating requests sharing a `(connection, scope)` run in strict FIFO order without head-of-line
+    /// blocking unrelated threads, read RPCs, or local clicks behind slow remote/worktree operations.
+    pub fn mutation_scope(&self) -> Option<String> {
+        let tgt = self
+            .target()
+            .and_then(|t| {
+                t.machine
+                    .as_deref()
+                    .or(t.target_core.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "local" && *s != "all")
+            })
+            .unwrap_or("local");
+        match self {
+            Self::ThreadPin { tab_id, .. }
+            | Self::ThreadSettle { tab_id, .. }
+            | Self::ThreadSnooze { tab_id, .. }
+            | Self::ThreadWake { tab_id, .. }
+            | Self::ThreadDismissWoke { tab_id, .. }
+            | Self::ThreadMarkUnread { tab_id, .. }
+            | Self::ThreadMarkSeen { tab_id, .. }
+            | Self::ThreadRename { tab_id, .. }
+            | Self::ThreadArchive { tab_id, .. }
+            | Self::ThreadDelete { tab_id, .. }
+            | Self::ThreadUnload { tab_id, .. }
+            | Self::ThreadAckDormantPane { tab_id, .. }
+            | Self::ThreadResume { tab_id, .. } => Some(format!("{}::thread::{}", tgt, tab_id)),
+            Self::ProjectUpsert { .. }
+            | Self::ProjectRename { .. }
+            | Self::ProjectSetColor { .. }
+            | Self::ProjectReorder { .. }
+            | Self::ProjectRemove { .. }
+            | Self::SettingsUpdate { .. }
+            | Self::SettingsResetMachine { .. }
+            | Self::CleanupRun { .. } => Some(format!("{}::machine_meta", tgt)),
+            Self::ProtocolDescribe
+            | Self::StateSnapshot { .. }
+            | Self::SyncSince { .. }
+            | Self::FsDirs { .. }
+            | Self::FsFiles { .. }
+            | Self::FsRepos { .. }
+            | Self::FsStat { .. }
+            | Self::FsClone { .. }
+            | Self::FsDiff { .. }
+            | Self::FsRead { .. }
+            | Self::EnvProbeAgents { .. }
+            | Self::WorkspacePrepareThread { .. }
+            | Self::GitRefresh { .. }
+            | Self::PrList { .. }
+            | Self::PeerRefresh => None,
+        }
+    }
+
+    /// Rewrites all hub-prefixed tab IDs and project keys (`<alias>/...` and `<alias>::...`) into
+    /// peer-local namespace (`...` and `local::...`) and clears `target` prior to forwarding.
+    pub fn strip_peer_alias(&mut self, alias: &str) {
+        let tab_prefix = format!("{}/", alias);
+        let proj_prefix = format!("{}::", alias);
+        let strip_tab = |id: &mut String| {
+            if let Some(rest) = id.strip_prefix(&tab_prefix) {
+                *id = rest.to_string();
+            }
+        };
+        let rewrite_proj = |key: &mut String| {
+            if let Some(rest) = key.strip_prefix(&proj_prefix) {
+                *key = format!("local::{}", rest);
+            }
+        };
+        match self {
+            Self::StateSnapshot { target }
+            | Self::SyncSince { target, .. }
+            | Self::SettingsResetMachine { target, .. }
+            | Self::FsDirs { target, .. }
+            | Self::FsFiles { target, .. }
+            | Self::FsRepos { target, .. }
+            | Self::FsStat { target, .. }
+            | Self::FsClone { target, .. }
+            | Self::FsDiff { target, .. }
+            | Self::FsRead { target, .. }
+            | Self::EnvProbeAgents { target }
+            | Self::WorkspacePrepareThread { target, .. }
+            | Self::GitRefresh { target, .. }
+            | Self::PrList { target, .. }
+            | Self::CleanupRun { target, .. }
+            | Self::ProjectUpsert { target, .. } => {
+                *target = TargetSpec::default();
+            }
+            Self::ThreadPin { target, tab_id, .. }
+            | Self::ThreadSettle { target, tab_id, .. }
+            | Self::ThreadSnooze { target, tab_id, .. }
+            | Self::ThreadWake { target, tab_id }
+            | Self::ThreadDismissWoke { target, tab_id }
+            | Self::ThreadMarkUnread { target, tab_id, .. }
+            | Self::ThreadMarkSeen { target, tab_id, .. }
+            | Self::ThreadRename { target, tab_id, .. }
+            | Self::ThreadArchive { target, tab_id, .. }
+            | Self::ThreadDelete { target, tab_id }
+            | Self::ThreadUnload { target, tab_id, .. }
+            | Self::ThreadAckDormantPane { target, tab_id } => {
+                *target = TargetSpec::default();
+                strip_tab(tab_id);
+            }
+            Self::ThreadResume {
+                target,
+                tab_id,
+                fallback_snapshot,
+            } => {
+                *target = TargetSpec::default();
+                strip_tab(tab_id);
+                if let Some(Value::Object(ref mut obj)) = fallback_snapshot {
+                    for k in ["tabId", "tab_id"] {
+                        if let Some(s) = obj.get(k).and_then(|v| v.as_str()).map(str::to_string) {
+                            if let Some(rest) = s.strip_prefix(&tab_prefix) {
+                                obj.insert(k.to_string(), Value::String(rest.to_string()));
+                            }
+                        }
+                    }
+                    if obj.get("machine").and_then(|v| v.as_str()) == Some(alias) {
+                        obj.remove("machine");
+                    }
+                }
+            }
+            Self::ProjectRename { target, key, .. }
+            | Self::ProjectSetColor { target, key, .. }
+            | Self::ProjectRemove { target, key } => {
+                *target = TargetSpec::default();
+                rewrite_proj(key);
+            }
+            Self::ProjectReorder { target, order } => {
+                *target = TargetSpec::default();
+                for entry in order.iter_mut() {
+                    rewrite_proj(entry);
+                }
+            }
+            Self::SettingsUpdate { target, patch } => {
+                *target = TargetSpec::default();
+                if let Some(Value::Array(ref mut arr)) = patch.get_mut("projectOrder") {
+                    for item in arr.iter_mut() {
+                        if let Some(s) = item.as_str().map(str::to_string) {
+                            if let Some(rest) = s.strip_prefix(&proj_prefix) {
+                                *item = Value::String(format!("local::{}", rest));
+                            }
+                        }
+                    }
+                }
+                if let Some(Value::Object(ref mut ov)) = patch.get_mut("projectCleanupOverrides") {
+                    let old_map = std::mem::take(ov);
+                    for (mut k, v) in old_map {
+                        rewrite_proj(&mut k);
+                        ov.insert(k, v);
+                    }
+                }
+            }
+            Self::ProtocolDescribe | Self::PeerRefresh => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -624,6 +879,8 @@ pub enum DomainEvent {
     CleanupStatus { core_id: String, cleanup: Value },
     #[serde(rename = "core.disconnected")]
     CoreDisconnected { core_id: String, reason: String },
+    #[serde(rename = "sync.reset_required")]
+    SyncResetRequired { core_id: String, reason: String },
 }
 
 impl DomainEvent {
@@ -635,6 +892,7 @@ impl DomainEvent {
             Self::GitPrUpdated { .. } => "git_pr.updated",
             Self::CleanupStatus { .. } => "cleanup.status",
             Self::CoreDisconnected { .. } => "core.disconnected",
+            Self::SyncResetRequired { .. } => "sync.reset_required",
         }
     }
 
@@ -644,7 +902,8 @@ impl DomainEvent {
             | Self::StateSnapshot { core_id, .. }
             | Self::GitPrUpdated { core_id, .. }
             | Self::CleanupStatus { core_id, .. }
-            | Self::CoreDisconnected { core_id, .. } => core_id,
+            | Self::CoreDisconnected { core_id, .. }
+            | Self::SyncResetRequired { core_id, .. } => core_id,
             Self::PeerStatusChanged(p) => &p.core_id,
         }
     }

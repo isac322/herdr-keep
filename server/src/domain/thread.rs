@@ -1,0 +1,1942 @@
+use crate::domain::DomainError;
+use crate::protocol::domain::{
+    PendingClosePane, SecondaryPaneSnapshot, ThreadRecord, ThreadSnapshot,
+};
+
+pub const DORMANT_PREVIEW_LINE_CAP: usize = 14;
+
+/// Strips ANSI CSI/OSC/ESC sequences, applies carriage-return line overwrites and CSI K line
+/// erasures, expands tabs cleanly, and removes C0/C1 control characters so snapshots render as
+/// clean plain text.
+pub fn strip_ansi_and_controls(raw: &str) -> String {
+    let mut line: Vec<char> = Vec::new();
+    let mut col: usize = 0;
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: parameter bytes 0x30..=0x3f, intermediate 0x20..=0x2f, final 0x40..=0x7e
+                    i += 1;
+                    let param_start = i;
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    let final_byte = bytes.get(i).copied().unwrap_or(0);
+                    let params = std::str::from_utf8(&bytes[param_start..i]).unwrap_or("");
+                    if i < bytes.len() && (0x40..=0x7e).contains(&final_byte) {
+                        i += 1;
+                    }
+                    if final_byte == b'K' {
+                        match params.trim() {
+                            "" | "0" => {
+                                if col < line.len() {
+                                    line.truncate(col);
+                                }
+                            }
+                            "1" => {
+                                let end = col.min(line.len());
+                                for c in &mut line[..end] {
+                                    *c = ' ';
+                                }
+                            }
+                            "2" => {
+                                line.clear();
+                                col = 0;
+                            }
+                            _ => {}
+                        }
+                    } else if final_byte == b'G' {
+                        let target_col = params
+                            .trim()
+                            .parse::<usize>()
+                            .unwrap_or(1)
+                            .saturating_sub(1);
+                        col = target_col.min(line.len());
+                    }
+                }
+                b']' | b'P' | b'_' | b'^' | b'X' => {
+                    // OSC / DCS / APC / PM / SOS terminated by BEL (\x07) or ST (\x1b\\)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    // 2-byte ESC sequence (plus optional intermediate bytes 0x20..=0x2f)
+                    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if b == b'\r' {
+            col = 0;
+            i += 1;
+            continue;
+        }
+        if b == 0x9b {
+            // 8-bit C1 CSI
+            i += 1;
+            while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+
+        let rest = &raw[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+
+        if ch == '\t' {
+            let spaces = 4 - (col % 4);
+            for _ in 0..spaces {
+                if col < line.len() {
+                    line[col] = ' ';
+                } else {
+                    line.push(' ');
+                }
+                col += 1;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        while line.len() < col {
+            line.push(' ');
+        }
+        if col < line.len() {
+            line[col] = ch;
+        } else {
+            line.push(ch);
+        }
+        col += 1;
+    }
+
+    line.into_iter().collect::<String>().trim_end().to_string()
+}
+
+pub fn sanitize_preview_lines(raw_screen: &str, max_lines: usize) -> Vec<String> {
+    let cleaned: Vec<String> = raw_screen
+        .lines()
+        .map(strip_ansi_and_controls)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if cleaned.len() > max_lines {
+        cleaned[cleaned.len() - max_lines..].to_vec()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockedKind {
+    Permission,
+    Question,
+    Auth,
+    Unknown,
+}
+
+impl BlockedKind {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Question => "question",
+            Self::Auth => "auth",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_status_kind(kind: Option<&str>, legacy_status: &str) -> Self {
+        match kind.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("question") | Some("awaiting_input") | Some("input") => Self::Question,
+            Some("auth") => Self::Auth,
+            Some("permission") => Self::Permission,
+            Some("unknown") => Self::Unknown,
+            _ => {
+                if legacy_status.trim().eq_ignore_ascii_case("awaiting_input") {
+                    Self::Question
+                } else {
+                    Self::Permission
+                }
+            }
+        }
+    }
+
+    pub fn to_legacy_status(self) -> &'static str {
+        match self {
+            Self::Question => "awaiting_input",
+            Self::Permission | Self::Auth | Self::Unknown => "pending_approval",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettledActiveAnchor {
+    Working,
+    Blocked(BlockedKind),
+}
+
+impl SettledActiveAnchor {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Blocked(BlockedKind::Permission) => "blocked:permission",
+            Self::Blocked(BlockedKind::Question) => "blocked:question",
+            Self::Blocked(BlockedKind::Auth) => "blocked:auth",
+            Self::Blocked(BlockedKind::Unknown) => "blocked:unknown",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "working" => Some(Self::Working),
+            "blocked:permission" | "permission" | "pending_approval" => {
+                Some(Self::Blocked(BlockedKind::Permission))
+            }
+            "blocked:question" | "question" | "awaiting_input" => {
+                Some(Self::Blocked(BlockedKind::Question))
+            }
+            "blocked:auth" | "auth" => Some(Self::Blocked(BlockedKind::Auth)),
+            "blocked:unknown" => Some(Self::Blocked(BlockedKind::Unknown)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivityState {
+    Idle,
+    Working {
+        since_ms: i64,
+        progress: Option<u8>,
+        msg: Option<String>,
+    },
+    Blocked {
+        kind: BlockedKind,
+        progress: Option<u8>,
+        msg: Option<String>,
+    },
+    Done,
+    PlanReady,
+    Failed {
+        exit_code: Option<i32>,
+        msg: Option<String>,
+    },
+}
+
+impl ActivityState {
+    pub fn active_anchor(&self) -> Option<SettledActiveAnchor> {
+        match self {
+            Self::Working { .. } => Some(SettledActiveAnchor::Working),
+            Self::Blocked { kind, .. } => Some(SettledActiveAnchor::Blocked(*kind)),
+            _ => None,
+        }
+    }
+
+    pub fn is_busy_for_archive(&self) -> bool {
+        matches!(self, Self::Working { .. } | Self::Blocked { .. })
+    }
+
+    pub fn is_working(&self) -> bool {
+        matches!(self, Self::Working { .. })
+    }
+
+    pub fn as_legacy_status(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working { .. } => "working",
+            Self::Blocked { kind, .. } => kind.to_legacy_status(),
+            Self::Done => "completed",
+            Self::PlanReady => "plan_ready",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    pub fn status_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Blocked { kind, .. } => Some(kind.as_wire()),
+            _ => None,
+        }
+    }
+
+    pub fn status_msg(&self) -> Option<&str> {
+        match self {
+            Self::Working { msg, .. } | Self::Blocked { msg, .. } | Self::Failed { msg, .. } => {
+                msg.as_deref().filter(|s| !s.trim().is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn status_progress(&self) -> Option<u8> {
+        match self {
+            Self::Working { progress, .. } | Self::Blocked { progress, .. } => *progress,
+            _ => None,
+        }
+    }
+
+    pub fn from_wire(
+        raw_status: &str,
+        status_kind: Option<&str>,
+        status_msg: Option<&str>,
+        status_progress: Option<u8>,
+        working_since: Option<i64>,
+        now_ms: i64,
+    ) -> Self {
+        let low = raw_status.trim().to_ascii_lowercase();
+        let clean_msg = status_msg
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match low.as_str() {
+            "working" | "running" | "busy" => Self::Working {
+                since_ms: working_since.unwrap_or(now_ms),
+                progress: status_progress,
+                msg: clean_msg,
+            },
+            "pending_approval" | "blocked" | "approval" | "awaiting_input" | "waiting"
+            | "input" => {
+                let kind = BlockedKind::from_status_kind(status_kind, &low);
+                Self::Blocked {
+                    kind,
+                    progress: status_progress,
+                    msg: clean_msg,
+                }
+            }
+            "plan_ready" | "plan" => Self::PlanReady,
+            "completed" | "done" => Self::Done,
+            "failed" | "error" => Self::Failed {
+                exit_code: None,
+                msg: clean_msg,
+            },
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShelfState {
+    Active {
+        woke_from_snooze: bool,
+    },
+    Pinned {
+        pinned_at: i64,
+    },
+    Settled {
+        settled_at: i64,
+        reason: String,
+        while_active: Option<SettledActiveAnchor>,
+    },
+    Snoozed {
+        snoozed_at: i64,
+        until_ms: i64,
+    },
+    Archived {
+        archived_at: i64,
+        settled_at: i64,
+    },
+}
+
+impl ShelfState {
+    pub fn as_wire(&self) -> &'static str {
+        match self {
+            Self::Active { .. } => "active",
+            Self::Pinned { .. } => "pinned",
+            Self::Settled { .. } => "settled",
+            Self::Snoozed { .. } => "snoozed",
+            Self::Archived { .. } => "archived",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DormantState {
+    Live,
+    Unloading {
+        unloaded_at: i64,
+        pending_close_panes: Vec<PendingClosePane>,
+    },
+    Dormant {
+        unloaded_at: i64,
+    },
+}
+
+impl DormantState {
+    pub fn is_unloaded(&self) -> bool {
+        !matches!(self, Self::Live)
+    }
+
+    pub fn unloaded_at(&self) -> Option<i64> {
+        match self {
+            Self::Live => None,
+            Self::Unloading { unloaded_at, .. } | Self::Dormant { unloaded_at } => {
+                Some(*unloaded_at)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadState {
+    pub id: String,
+    pub space_id: String,
+    pub title: String,
+    pub title_source: String,
+    pub last_seen_tab_name: String,
+    pub jsonl_title: String,
+    pub jsonl_title_checked_at: i64,
+    pub session_discovery_checked_at: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_activity_at: i64,
+    pub shelf: ShelfState,
+    pub activity: ActivityState,
+    pub working_left_at: Option<i64>,
+    pub dormant: DormantState,
+    pub seen_turn: i64,
+    pub last_turn: i64,
+    pub unread: bool,
+    pub snapshot: Option<ThreadSnapshot>,
+    pub last_known_agent: Option<String>,
+    pub revision: i64,
+}
+
+impl ThreadState {
+    pub fn new_default(tab_id: &str, now_ms: i64) -> Self {
+        Self {
+            id: tab_id.to_string(),
+            space_id: String::new(),
+            title: "Thread".to_string(),
+            title_source: "auto".to_string(),
+            last_seen_tab_name: String::new(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
+            created_at: now_ms,
+            updated_at: now_ms,
+            last_activity_at: now_ms,
+            shelf: ShelfState::Active {
+                woke_from_snooze: false,
+            },
+            activity: ActivityState::Idle,
+            working_left_at: None,
+            dormant: DormantState::Live,
+            seen_turn: 0,
+            last_turn: 0,
+            unread: false,
+            snapshot: None,
+            last_known_agent: None,
+            revision: 0,
+        }
+    }
+
+    /// Deterministically converts a v1 `ThreadRecord` DTO into canonical normalized `ThreadState`.
+    /// Normalizes legacy dirty rows using strict shelf precedence: archived > snoozed > settled > pinned > active.
+    pub fn from_record(rec: &ThreadRecord) -> Self {
+        let activity = ActivityState::from_wire(
+            &rec.last_status,
+            rec.status_kind.as_deref(),
+            rec.status_msg.as_deref(),
+            rec.status_progress,
+            rec.working_since,
+            rec.updated_at.max(rec.created_at),
+        );
+
+        let anchor = rec
+            .settled_active_anchor
+            .as_deref()
+            .and_then(SettledActiveAnchor::from_wire)
+            .or_else(|| {
+                if rec.settled_while_working {
+                    activity
+                        .active_anchor()
+                        .or(Some(SettledActiveAnchor::Working))
+                } else {
+                    None
+                }
+            });
+
+        // Respect explicit additive `shelf` when consistent with fields, otherwise normalize by precedence.
+        let normalized_shelf = match rec.shelf.as_deref() {
+            Some("archived") if rec.archived_at.is_some() => ShelfState::Archived {
+                archived_at: rec.archived_at.unwrap(),
+                settled_at: rec.settled_at.unwrap_or_else(|| rec.archived_at.unwrap()),
+            },
+            Some("snoozed") if rec.snoozed_until.is_some() => ShelfState::Snoozed {
+                snoozed_at: rec
+                    .snoozed_at
+                    .unwrap_or_else(|| rec.updated_at.max(rec.created_at)),
+                until_ms: rec.snoozed_until.unwrap(),
+            },
+            Some("settled") if rec.settled => ShelfState::Settled {
+                settled_at: rec
+                    .settled_at
+                    .unwrap_or_else(|| rec.updated_at.max(rec.created_at)),
+                reason: rec
+                    .settled_reason
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "manual".to_string()),
+                while_active: anchor,
+            },
+            Some("pinned") if rec.pinned_at.is_some() => ShelfState::Pinned {
+                pinned_at: rec.pinned_at.unwrap(),
+            },
+            Some("active")
+                if rec.archived_at.is_none()
+                    && rec.snoozed_until.is_none()
+                    && !rec.settled
+                    && rec.pinned_at.is_none() =>
+            {
+                ShelfState::Active {
+                    woke_from_snooze: rec.woke_from_snooze,
+                }
+            }
+            _ => {
+                if let Some(archived_at) = rec.archived_at {
+                    ShelfState::Archived {
+                        archived_at,
+                        settled_at: rec.settled_at.unwrap_or(archived_at),
+                    }
+                } else if let Some(until_ms) = rec.snoozed_until {
+                    ShelfState::Snoozed {
+                        snoozed_at: rec
+                            .snoozed_at
+                            .unwrap_or_else(|| rec.updated_at.max(rec.created_at)),
+                        until_ms,
+                    }
+                } else if rec.settled {
+                    ShelfState::Settled {
+                        settled_at: rec
+                            .settled_at
+                            .unwrap_or_else(|| rec.updated_at.max(rec.created_at)),
+                        reason: rec
+                            .settled_reason
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "manual".to_string()),
+                        while_active: anchor,
+                    }
+                } else if let Some(pinned_at) = rec.pinned_at {
+                    ShelfState::Pinned { pinned_at }
+                } else {
+                    ShelfState::Active {
+                        woke_from_snooze: rec.woke_from_snooze,
+                    }
+                }
+            }
+        };
+
+        let dormant = if rec.unloaded {
+            let u_at = rec
+                .unloaded_at
+                .unwrap_or_else(|| rec.updated_at.max(rec.created_at));
+            if !rec.dormant_pane_synced || !rec.pending_close_panes.is_empty() {
+                DormantState::Unloading {
+                    unloaded_at: u_at,
+                    pending_close_panes: rec.pending_close_panes.clone(),
+                }
+            } else {
+                DormantState::Dormant { unloaded_at: u_at }
+            }
+        } else {
+            DormantState::Live
+        };
+
+        let unread = match normalized_shelf {
+            ShelfState::Settled { .. } | ShelfState::Archived { .. } => false,
+            _ => rec.unread,
+        };
+        let seen_turn = match normalized_shelf {
+            ShelfState::Settled { .. } | ShelfState::Archived { .. } => {
+                rec.seen_turn.max(rec.last_turn)
+            }
+            _ => rec.seen_turn,
+        };
+
+        Self {
+            id: rec.id.clone(),
+            space_id: rec.space_id.clone(),
+            title: rec.title.clone(),
+            title_source: if rec.title_source == "manual" {
+                "manual".into()
+            } else {
+                "auto".into()
+            },
+            last_seen_tab_name: rec._last_seen_tab_name.clone(),
+            jsonl_title: rec.jsonl_title.clone(),
+            jsonl_title_checked_at: rec.jsonl_title_checked_at,
+            session_discovery_checked_at: rec.session_discovery_checked_at,
+            created_at: rec.created_at,
+            updated_at: rec.updated_at,
+            last_activity_at: rec.last_activity_at,
+            shelf: normalized_shelf,
+            activity,
+            working_left_at: rec.working_left_at,
+            dormant,
+            seen_turn,
+            last_turn: rec.last_turn,
+            unread,
+            snapshot: rec.snapshot.clone(),
+            last_known_agent: rec.last_known_agent.clone(),
+            revision: rec.revision,
+        }
+    }
+
+    pub fn to_record(&self) -> ThreadRecord {
+        let (
+            settled,
+            settled_at,
+            settled_reason,
+            settled_while_working,
+            settled_active_anchor,
+            snoozed_until,
+            snoozed_at,
+            woke_from_snooze,
+            pinned_at,
+            archived_at,
+        ) = match &self.shelf {
+            ShelfState::Active { woke_from_snooze } => (
+                false,
+                None,
+                None,
+                false,
+                None,
+                None,
+                None,
+                *woke_from_snooze,
+                None,
+                None,
+            ),
+            ShelfState::Pinned { pinned_at } => (
+                false,
+                None,
+                None,
+                false,
+                None,
+                None,
+                None,
+                false,
+                Some(*pinned_at),
+                None,
+            ),
+            ShelfState::Settled {
+                settled_at,
+                reason,
+                while_active,
+            } => (
+                true,
+                Some(*settled_at),
+                Some(reason.clone()),
+                while_active.is_some(),
+                while_active.map(|a| a.as_wire().to_string()),
+                None,
+                None,
+                false,
+                None,
+                None,
+            ),
+            ShelfState::Snoozed {
+                snoozed_at,
+                until_ms,
+            } => (
+                false,
+                None,
+                None,
+                false,
+                None,
+                Some(*until_ms),
+                Some(*snoozed_at),
+                false,
+                None,
+                None,
+            ),
+            ShelfState::Archived {
+                archived_at,
+                settled_at,
+            } => (
+                true,
+                Some(*settled_at),
+                Some("manual".to_string()),
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+                Some(*archived_at),
+            ),
+        };
+
+        let (working_since, working_left_at) = match &self.activity {
+            ActivityState::Working { since_ms, .. } => (Some(*since_ms), self.working_left_at),
+            _ => (None, None),
+        };
+
+        let (unloaded, unloaded_at, dormant_pane_synced, pending_close_panes) = match &self.dormant
+        {
+            DormantState::Live => (false, None, true, Vec::new()),
+            DormantState::Unloading {
+                unloaded_at,
+                pending_close_panes,
+            } => (true, Some(*unloaded_at), false, pending_close_panes.clone()),
+            DormantState::Dormant { unloaded_at } => (true, Some(*unloaded_at), true, Vec::new()),
+        };
+
+        ThreadRecord {
+            id: self.id.clone(),
+            space_id: self.space_id.clone(),
+            title: self.title.clone(),
+            title_source: self.title_source.clone(),
+            _last_seen_tab_name: self.last_seen_tab_name.clone(),
+            jsonl_title: self.jsonl_title.clone(),
+            jsonl_title_checked_at: self.jsonl_title_checked_at,
+            session_discovery_checked_at: self.session_discovery_checked_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            last_activity_at: self.last_activity_at,
+            last_status: self.activity.as_legacy_status().to_string(),
+            working_since,
+            working_left_at,
+            settled,
+            settled_at,
+            settled_reason,
+            settled_while_working,
+            snoozed_until,
+            snoozed_at,
+            woke_from_snooze,
+            pinned_at,
+            archived_at,
+            seen_turn: self.seen_turn,
+            last_turn: self.last_turn,
+            unread: self.unread,
+            unloaded,
+            unloaded_at,
+            dormant_pane_synced,
+            pending_close_panes,
+            snapshot: self.snapshot.clone(),
+            shelf: Some(self.shelf.as_wire().to_string()),
+            settled_active_anchor,
+            status_kind: self.activity.status_kind().map(str::to_string),
+            status_msg: self.activity.status_msg().map(str::to_string),
+            status_progress: self.activity.status_progress(),
+            last_known_agent: self.last_known_agent.clone(),
+            revision: self.revision,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadEffect {
+    FinishedWorking,
+    AutoUnload { force: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct TransitionCtx {
+    pub now_ms: i64,
+    pub working_hysteresis_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransitionOutcome {
+    pub next: ThreadState,
+    pub changed: bool,
+    pub effects: Vec<ThreadEffect>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeTickInput {
+    pub space_id: String,
+    pub tab_active: bool,
+    pub live_activity: Option<ActivityState>,
+    pub max_turn: i64,
+    pub has_live_term: bool,
+    pub has_dormant_pane: bool,
+    pub has_keep_dormant: bool,
+    pub has_legacy_dormant: bool,
+    pub all_panes_detached: bool,
+    pub recovered_snapshot: Option<ThreadSnapshot>,
+    pub desired_title: Option<(String, String)>, // (title, title_source)
+    pub last_seen_tab_name: Option<String>,
+    pub clear_jsonl_title: bool,
+    pub last_known_agent: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ThreadEvent {
+    Pin {
+        pinned: bool,
+    },
+    Settle {
+        settled: bool,
+        reason: Option<String>,
+        live_activity: Option<ActivityState>,
+        live_turn: Option<i64>,
+    },
+    Snooze {
+        until_ms: i64,
+        auto_unload_if_idle: bool,
+    },
+    Wake,
+    DismissWoke,
+    MarkUnread {
+        unread: bool,
+    },
+    MarkSeen {
+        seen_turn: i64,
+    },
+    Rename {
+        title: Option<String>,
+    },
+    Archive {
+        archived: bool,
+        live_activity: Option<ActivityState>,
+    },
+    Unload {
+        snapshot: ThreadSnapshot,
+        pending_close_panes: Vec<PendingClosePane>,
+        force: bool,
+        live_activity: Option<ActivityState>,
+    },
+    AckDormantPane,
+    Resume {
+        fallback_snapshot: Option<ThreadSnapshot>,
+        home_cwd: String,
+        extra_panes: Vec<SecondaryPaneSnapshot>,
+    },
+    SnoozeExpired,
+    AutoSettle {
+        reason: String,
+    },
+    CleanupArchive,
+    EnrichTitle {
+        jsonl_title: Option<String>,
+        clear_jsonl_title: bool,
+        title: Option<String>,
+        jsonl_title_checked_at: i64,
+        session_discovery_checked_at: Option<i64>,
+    },
+    RuntimeTick(RuntimeTickInput),
+}
+
+fn fields_semantically_equal(a: &ThreadState, b: &ThreadState) -> bool {
+    a.id == b.id
+        && a.space_id == b.space_id
+        && a.title == b.title
+        && a.title_source == b.title_source
+        && a.last_seen_tab_name == b.last_seen_tab_name
+        && a.jsonl_title == b.jsonl_title
+        && a.jsonl_title_checked_at == b.jsonl_title_checked_at
+        && a.session_discovery_checked_at == b.session_discovery_checked_at
+        && a.last_activity_at == b.last_activity_at
+        && a.shelf == b.shelf
+        && a.activity == b.activity
+        && a.working_left_at == b.working_left_at
+        && a.dormant == b.dormant
+        && a.seen_turn == b.seen_turn
+        && a.last_turn == b.last_turn
+        && a.unread == b.unread
+        && a.snapshot == b.snapshot
+        && a.last_known_agent == b.last_known_agent
+}
+
+pub fn merge_resume_snapshot(
+    tab_id: &str,
+    existing: Option<&ThreadSnapshot>,
+    fallback: Option<&ThreadSnapshot>,
+    title_fallback: &str,
+    home_cwd: &str,
+    now_ms: i64,
+    extra_panes: Vec<SecondaryPaneSnapshot>,
+) -> ThreadSnapshot {
+    let mut snap = existing.cloned().unwrap_or_else(|| ThreadSnapshot {
+        tab_id: tab_id.to_string(),
+        agent: "shell".to_string(),
+        machine: None,
+        session_id: String::new(),
+        session_file: String::new(),
+        session_file_exists: false,
+        cwd: String::new(),
+        branch: None,
+        is_scratch: false,
+        title: title_fallback.to_string(),
+        preview_lines: Vec::new(),
+        captured_at: now_ms,
+        secondary_panes: Vec::new(),
+    });
+    if let Some(fb) = fallback {
+        if snap.cwd.trim().is_empty() && !fb.cwd.trim().is_empty() {
+            snap.cwd = fb.cwd.clone();
+        }
+        if (snap.agent.trim().is_empty() || snap.agent == "shell") && !fb.agent.trim().is_empty() {
+            snap.agent = fb.agent.clone();
+        }
+        if snap.session_id.trim().is_empty() && !fb.session_id.trim().is_empty() {
+            snap.session_id = fb.session_id.clone();
+        }
+        if snap.session_file.trim().is_empty() && !fb.session_file.trim().is_empty() {
+            snap.session_file = fb.session_file.clone();
+            snap.session_file_exists = fb.session_file_exists;
+        }
+        if snap.branch.is_none() && fb.branch.is_some() {
+            snap.branch = fb.branch.clone();
+        }
+        if snap.title.trim().is_empty() && !fb.title.trim().is_empty() {
+            snap.title = fb.title.clone();
+        }
+        if snap.preview_lines.is_empty() && !fb.preview_lines.is_empty() {
+            snap.preview_lines = fb.preview_lines.clone();
+        }
+        if !snap.is_scratch && fb.is_scratch {
+            snap.is_scratch = true;
+        }
+        if snap.secondary_panes.is_empty() && !fb.secondary_panes.is_empty() {
+            snap.secondary_panes = fb.secondary_panes.clone();
+        }
+    }
+    if snap.cwd.trim().is_empty() {
+        snap.cwd = home_cwd.to_string();
+    }
+    if snap.agent.trim().is_empty() {
+        snap.agent = "shell".to_string();
+    }
+    if !extra_panes.is_empty() && snap.secondary_panes.is_empty() {
+        snap.secondary_panes = extra_panes;
+    }
+    snap
+}
+
+/// Pure, zero-I/O state transition engine for a single thread.
+pub fn apply_event(
+    state: &ThreadState,
+    event: ThreadEvent,
+    ctx: &TransitionCtx,
+) -> Result<TransitionOutcome, DomainError> {
+    let mut next = state.clone();
+    let mut effects = Vec::new();
+    let mut preserve_updated_at = false;
+    let now = ctx.now_ms;
+
+    match event {
+        ThreadEvent::Pin { pinned } => {
+            if pinned {
+                next.shelf = ShelfState::Pinned { pinned_at: now };
+            } else if matches!(state.shelf, ShelfState::Pinned { .. }) {
+                next.shelf = ShelfState::Active {
+                    woke_from_snooze: false,
+                };
+            }
+        }
+        ThreadEvent::Settle {
+            settled,
+            reason,
+            live_activity,
+            live_turn,
+        } => {
+            if settled {
+                if let Some(act) = live_activity {
+                    if !matches!(act, ActivityState::Idle) {
+                        next.activity = act;
+                        next.working_left_at = None;
+                    }
+                }
+                if let Some(turn) = live_turn {
+                    if turn > next.last_turn {
+                        next.last_turn = turn;
+                    }
+                }
+                let anchor = next.activity.active_anchor();
+                next.shelf = ShelfState::Settled {
+                    settled_at: now,
+                    reason: reason
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "manual".to_string()),
+                    while_active: anchor,
+                };
+                next.unread = false;
+                next.seen_turn = next.seen_turn.max(next.last_turn);
+            } else if matches!(state.shelf, ShelfState::Settled { .. }) {
+                next.shelf = ShelfState::Active {
+                    woke_from_snooze: false,
+                };
+            }
+        }
+        ThreadEvent::Snooze {
+            until_ms,
+            auto_unload_if_idle,
+        } => {
+            next.shelf = ShelfState::Snoozed {
+                snoozed_at: now,
+                until_ms,
+            };
+            if auto_unload_if_idle {
+                effects.push(ThreadEffect::AutoUnload { force: false });
+            }
+        }
+        ThreadEvent::Wake => match state.shelf {
+            ShelfState::Snoozed { .. }
+            | ShelfState::Settled { .. }
+            | ShelfState::Active {
+                woke_from_snooze: true,
+            } => {
+                next.shelf = ShelfState::Active {
+                    woke_from_snooze: false,
+                };
+            }
+            ShelfState::Active {
+                woke_from_snooze: false,
+            }
+            | ShelfState::Pinned { .. }
+            | ShelfState::Archived { .. } => {}
+        },
+        ThreadEvent::DismissWoke => {
+            if let ShelfState::Active {
+                woke_from_snooze: true,
+            } = state.shelf
+            {
+                next.shelf = ShelfState::Active {
+                    woke_from_snooze: false,
+                };
+            }
+        }
+        ThreadEvent::MarkUnread { unread } => {
+            next.unread = unread;
+            if !unread {
+                next.seen_turn = next.seen_turn.max(next.last_turn);
+            }
+        }
+        ThreadEvent::MarkSeen { seen_turn } => {
+            preserve_updated_at = true;
+            let target_seen = seen_turn.max(state.last_turn);
+            if !state.unread && state.seen_turn >= target_seen {
+                return Ok(TransitionOutcome {
+                    next: state.clone(),
+                    changed: false,
+                    effects,
+                });
+            }
+            next.unread = false;
+            next.seen_turn = target_seen;
+        }
+        ThreadEvent::Rename { title } => {
+            if let Some(clean) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                next.title = clean.to_string();
+                next.title_source = "manual".to_string();
+            } else {
+                next.title_source = "auto".to_string();
+            }
+        }
+        ThreadEvent::Archive {
+            archived,
+            live_activity,
+        } => {
+            if archived {
+                if let Some(act) = live_activity {
+                    next.activity = act;
+                    next.working_left_at = None;
+                }
+                if next.activity.is_busy_for_archive() {
+                    return Err(DomainError::ThreadBusy);
+                }
+                let preserved_settled = match state.shelf {
+                    ShelfState::Settled { settled_at, .. }
+                    | ShelfState::Archived { settled_at, .. } => settled_at,
+                    _ => now,
+                };
+                next.shelf = ShelfState::Archived {
+                    archived_at: now,
+                    settled_at: preserved_settled,
+                };
+                next.unread = false;
+                next.seen_turn = next.seen_turn.max(next.last_turn);
+                if !state.dormant.is_unloaded() {
+                    effects.push(ThreadEffect::AutoUnload { force: true });
+                }
+            } else if matches!(state.shelf, ShelfState::Archived { .. }) {
+                next.shelf = ShelfState::Active {
+                    woke_from_snooze: false,
+                };
+            }
+        }
+        ThreadEvent::Unload {
+            snapshot,
+            pending_close_panes,
+            force,
+            live_activity,
+        } => {
+            let eff_activity = live_activity.as_ref().unwrap_or(&state.activity);
+            if !force && eff_activity.is_busy_for_archive() {
+                return Ok(TransitionOutcome {
+                    next: state.clone(),
+                    changed: false,
+                    effects,
+                });
+            }
+            if let Some(la) = live_activity {
+                next.activity = la;
+            }
+            if !snapshot.agent.is_empty() && snapshot.agent != "shell" {
+                next.last_known_agent = Some(snapshot.agent.clone());
+            }
+            next.snapshot = Some(snapshot);
+            next.working_left_at = None;
+            if pending_close_panes.is_empty() {
+                next.dormant = DormantState::Dormant { unloaded_at: now };
+            } else {
+                next.dormant = DormantState::Unloading {
+                    unloaded_at: now,
+                    pending_close_panes,
+                };
+            }
+        }
+        ThreadEvent::AckDormantPane => {
+            if let DormantState::Unloading { unloaded_at, .. } = state.dormant {
+                next.dormant = DormantState::Dormant { unloaded_at };
+            }
+        }
+        ThreadEvent::Resume {
+            fallback_snapshot,
+            home_cwd,
+            extra_panes,
+        } => {
+            let merged = merge_resume_snapshot(
+                &next.id,
+                next.snapshot.as_ref(),
+                fallback_snapshot.as_ref(),
+                &next.title,
+                &home_cwd,
+                now,
+                extra_panes,
+            );
+            if !merged.agent.is_empty() && merged.agent != "shell" {
+                next.last_known_agent = Some(merged.agent.clone());
+            }
+            next.snapshot = Some(merged);
+            next.dormant = DormantState::Live;
+            // Locked decision: resuming an Archived thread explicitly transitions Archived -> Active.
+            if matches!(state.shelf, ShelfState::Archived { .. }) {
+                next.shelf = ShelfState::Active {
+                    woke_from_snooze: false,
+                };
+            }
+        }
+        ThreadEvent::SnoozeExpired => {
+            if let ShelfState::Snoozed { until_ms, .. } = state.shelf {
+                if until_ms <= now {
+                    next.shelf = ShelfState::Active {
+                        woke_from_snooze: true,
+                    };
+                }
+            }
+        }
+        ThreadEvent::AutoSettle { reason } => {
+            if matches!(state.shelf, ShelfState::Active { .. }) {
+                next.shelf = ShelfState::Settled {
+                    settled_at: now,
+                    reason,
+                    while_active: state.activity.active_anchor(),
+                };
+                next.unread = false;
+                next.seen_turn = next.seen_turn.max(next.last_turn);
+            }
+        }
+        ThreadEvent::CleanupArchive => {
+            if let ShelfState::Settled { settled_at, .. } = state.shelf {
+                next.shelf = ShelfState::Archived {
+                    archived_at: now,
+                    settled_at,
+                };
+                next.unread = false;
+                next.seen_turn = next.seen_turn.max(next.last_turn);
+            }
+        }
+        ThreadEvent::RuntimeTick(tick) => {
+            if !tick.space_id.is_empty() && next.space_id != tick.space_id {
+                next.space_id = tick.space_id;
+            }
+            if let Some(seen) = tick.last_seen_tab_name {
+                next.last_seen_tab_name = seen;
+            }
+            if tick.clear_jsonl_title && !next.jsonl_title.is_empty() {
+                next.jsonl_title.clear();
+            }
+            if let Some(ag) = tick
+                .last_known_agent
+                .filter(|s| !s.is_empty() && s != "shell")
+            {
+                next.last_known_agent = Some(ag);
+            }
+            if let Some((t, src)) = tick.desired_title {
+                if (src == "manual" || next.title_source != "manual") && !t.is_empty() {
+                    next.title = t;
+                    if !src.is_empty() {
+                        next.title_source = src;
+                    }
+                }
+            }
+
+            let is_archived = matches!(next.shelf, ShelfState::Archived { .. });
+
+            // Dormant pane reconciliation runs regardless of archive shelf.
+            if tick.has_live_term && next.dormant.is_unloaded() {
+                next.dormant = DormantState::Live;
+            } else if !tick.has_live_term && tick.has_dormant_pane {
+                let u_at = next.dormant.unloaded_at().unwrap_or(now);
+                if next.snapshot.is_none() {
+                    if let Some(recov) = tick.recovered_snapshot {
+                        next.snapshot = Some(recov);
+                    }
+                }
+                if tick.has_legacy_dormant && !tick.has_keep_dormant {
+                    if !matches!(next.dormant, DormantState::Unloading { .. }) {
+                        next.dormant = DormantState::Unloading {
+                            unloaded_at: u_at,
+                            pending_close_panes: Vec::new(),
+                        };
+                    }
+                } else if tick.has_keep_dormant
+                    && !tick.has_legacy_dormant
+                    && tick.all_panes_detached
+                {
+                    let can_ack = match &next.dormant {
+                        DormantState::Live => true,
+                        DormantState::Unloading {
+                            pending_close_panes,
+                            ..
+                        } => pending_close_panes.is_empty(),
+                        DormantState::Dormant { .. } => false,
+                    };
+                    if can_ack {
+                        next.dormant = DormantState::Dormant { unloaded_at: u_at };
+                    }
+                } else if matches!(next.dormant, DormantState::Live) {
+                    next.dormant = DormantState::Dormant { unloaded_at: u_at };
+                }
+            }
+
+            // Archived threads ignore background activity / unread / auto-wake transitions.
+            if !is_archived {
+                if let Some(live_act) = tick.live_activity {
+                    let sig_anchor = live_act.active_anchor();
+                    // Check shelf active anchor / auto-unsettle / snooze auto-wake
+                    match next.shelf.clone() {
+                        ShelfState::Settled {
+                            settled_at,
+                            while_active,
+                            reason,
+                        } => {
+                            if let Some(sig_anc) = sig_anchor {
+                                let new_run_after_settle = match (&live_act, while_active) {
+                                    (
+                                        ActivityState::Working { since_ms, .. },
+                                        Some(SettledActiveAnchor::Working),
+                                    ) => {
+                                        (!next.activity.is_working() && *since_ms > settled_at)
+                                            || tick.max_turn > next.last_turn
+                                    }
+                                    _ => false,
+                                };
+                                let same_anchor =
+                                    while_active == Some(sig_anc) && !new_run_after_settle;
+                                if !same_anchor {
+                                    next.shelf = ShelfState::Active {
+                                        woke_from_snooze: false,
+                                    };
+                                }
+                            } else if while_active.is_some()
+                                && !matches!(next.activity, ActivityState::Working { .. })
+                            {
+                                next.shelf = ShelfState::Settled {
+                                    settled_at,
+                                    reason,
+                                    while_active: None,
+                                };
+                            }
+                        }
+                        ShelfState::Snoozed { .. }
+                            if sig_anchor.is_some()
+                                || matches!(live_act, ActivityState::Failed { .. }) =>
+                        {
+                            next.shelf = ShelfState::Active {
+                                woke_from_snooze: true,
+                            };
+                        }
+                        _ => {}
+                    }
+
+                    // Hysteresis logic:
+                    // - Working -> Blocked(*) | Failed: 0ms hysteresis, NO FinishedWorking, NO unread=true
+                    // - Working -> Idle | Done | PlanReady: apply working_hysteresis_ms
+                    match live_act {
+                        ActivityState::Working {
+                            since_ms,
+                            progress,
+                            msg,
+                        } => {
+                            let new_since = match next.activity {
+                                ActivityState::Working { since_ms: cur, .. } => cur,
+                                _ => since_ms,
+                            };
+                            next.activity = ActivityState::Working {
+                                since_ms: new_since,
+                                progress,
+                                msg,
+                            };
+                            next.working_left_at = None;
+                            if next.unread {
+                                next.unread = false;
+                            }
+                        }
+                        ActivityState::Blocked { .. } | ActivityState::Failed { .. } => {
+                            if next.activity != live_act {
+                                next.activity = live_act;
+                                next.working_left_at = None;
+                                next.last_activity_at = now;
+                            }
+                        }
+                        target_non_working => {
+                            if next.activity.is_working() {
+                                let left_at = match next.working_left_at {
+                                    Some(ts) => ts,
+                                    None => {
+                                        next.working_left_at = Some(now);
+                                        now
+                                    }
+                                };
+                                if now - left_at >= ctx.working_hysteresis_ms.max(0) {
+                                    next.activity = target_non_working;
+                                    next.working_left_at = None;
+                                    next.last_activity_at = now;
+                                    if let ShelfState::Settled {
+                                        settled_at, reason, ..
+                                    } = next.shelf.clone()
+                                    {
+                                        next.shelf = ShelfState::Settled {
+                                            settled_at,
+                                            reason,
+                                            while_active: None,
+                                        };
+                                    }
+                                    effects.push(ThreadEffect::FinishedWorking);
+                                    if !tick.tab_active
+                                        && !matches!(
+                                            next.shelf,
+                                            ShelfState::Settled { .. }
+                                                | ShelfState::Archived { .. }
+                                        )
+                                    {
+                                        next.unread = true;
+                                    }
+                                }
+                            } else if next.activity != target_non_working {
+                                next.activity = target_non_working;
+                                next.working_left_at = None;
+                                next.last_activity_at = now;
+                                if let ShelfState::Settled {
+                                    settled_at, reason, ..
+                                } = next.shelf.clone()
+                                {
+                                    next.shelf = ShelfState::Settled {
+                                        settled_at,
+                                        reason,
+                                        while_active: None,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if tick.max_turn > next.last_turn {
+                    next.last_turn = tick.max_turn;
+                    next.last_activity_at = now;
+                    if tick.tab_active
+                        || matches!(
+                            next.shelf,
+                            ShelfState::Settled { .. } | ShelfState::Archived { .. }
+                        )
+                    {
+                        next.seen_turn = tick.max_turn;
+                        next.unread = false;
+                    } else if !matches!(
+                        next.activity,
+                        ActivityState::Working { .. }
+                            | ActivityState::Blocked { .. }
+                            | ActivityState::Failed { .. }
+                    ) {
+                        next.unread = true;
+                    }
+                }
+                if (tick.tab_active
+                    || matches!(
+                        next.shelf,
+                        ShelfState::Settled { .. } | ShelfState::Archived { .. }
+                    ))
+                    && next.unread
+                {
+                    next.unread = false;
+                    next.seen_turn = next.seen_turn.max(next.last_turn);
+                }
+            }
+        }
+        ThreadEvent::EnrichTitle {
+            jsonl_title,
+            clear_jsonl_title,
+            title,
+            jsonl_title_checked_at,
+            session_discovery_checked_at,
+        } => {
+            if state.title_source == "manual" {
+                return Ok(TransitionOutcome {
+                    next: state.clone(),
+                    changed: false,
+                    effects,
+                });
+            }
+            if clear_jsonl_title {
+                next.jsonl_title.clear();
+            } else if let Some(jt) = jsonl_title {
+                next.jsonl_title = jt;
+            }
+            if let Some(t) = title {
+                if !t.trim().is_empty() {
+                    next.title = t;
+                }
+            }
+            next.jsonl_title_checked_at = jsonl_title_checked_at;
+            if let Some(sd) = session_discovery_checked_at {
+                next.session_discovery_checked_at = sd;
+            }
+        }
+    }
+
+    let changed = !fields_semantically_equal(state, &next);
+    if changed {
+        if !preserve_updated_at {
+            next.updated_at = now;
+        }
+        next.revision = state.revision.saturating_add(1);
+    }
+
+    Ok(TransitionOutcome {
+        next,
+        changed,
+        effects,
+    })
+}
+
+pub fn pick_lead_pane_index<T>(
+    panes: &[T],
+    get_agent: impl Fn(&T) -> Option<&str>,
+    has_sid: impl Fn(&T) -> bool,
+) -> usize {
+    if panes.is_empty() {
+        return 0;
+    }
+    if let Some((idx, _)) = panes.iter().enumerate().find(|(_, item)| has_sid(item)) {
+        return idx;
+    }
+    if let Some((idx, _)) = panes
+        .iter()
+        .enumerate()
+        .find(|(_, item)| matches!(get_agent(item), Some(a) if !a.is_empty() && a != "shell"))
+    {
+        return idx;
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(now_ms: i64) -> TransitionCtx {
+        TransitionCtx {
+            now_ms,
+            working_hysteresis_ms: 2000,
+        }
+    }
+
+    #[test]
+    fn strip_ansi_and_controls_cleans_sgr_osc_cr_erase_and_bel() {
+        assert_eq!(
+            strip_ansi_and_controls("\x1b[1;34m>\x1b[0m Running git status\r\x1b[Kdone"),
+            "done"
+        );
+        assert_eq!(
+            strip_ansi_and_controls("\x1b]0;Window Title\x07\x1b[33mwarning:\x1b[0m unused var"),
+            "warning: unused var"
+        );
+        assert_eq!(
+            strip_ansi_and_controls("\x1b[31merror[E001]\x1b[0m something\x07beep"),
+            "error[E001] somethingbeep"
+        );
+        assert_eq!(strip_ansi_and_controls("a\tb\x01c"), "a   bc");
+
+        let many: Vec<String> = (1..=20)
+            .map(|i| format!("\x1b[32mline {}\x1b[0m", i))
+            .collect();
+        let cleaned = sanitize_preview_lines(&many.join("\n"), DORMANT_PREVIEW_LINE_CAP);
+        assert_eq!(cleaned.len(), 14);
+        assert_eq!(cleaned[0], "line 7");
+        assert_eq!(cleaned[13], "line 20");
+    }
+
+    #[test]
+    fn shelf_mutual_exclusion_holds_across_all_transitions() {
+        let mut st = ThreadState::new_default("tb-1", 100);
+        // Archive -> Pin must clear Archive cleanly
+        let arch_out = apply_event(
+            &st,
+            ThreadEvent::Archive {
+                archived: true,
+                live_activity: None,
+            },
+            &ctx(200),
+        )
+        .unwrap();
+        assert_eq!(
+            arch_out.effects,
+            vec![ThreadEffect::AutoUnload { force: true }]
+        );
+        st = arch_out.next;
+        assert!(matches!(st.shelf, ShelfState::Archived { .. }));
+
+        st = apply_event(&st, ThreadEvent::Pin { pinned: true }, &ctx(300))
+            .unwrap()
+            .next;
+        assert!(matches!(st.shelf, ShelfState::Pinned { pinned_at: 300 }));
+        let rec = st.to_record();
+        assert_eq!(rec.archived_at, None);
+        assert!(!rec.settled);
+        assert_eq!(rec.snoozed_until, None);
+        assert_eq!(rec.pinned_at, Some(300));
+
+        // Archive rejects busy live_activity even if stored state was idle
+        let busy_live = apply_event(
+            &st,
+            ThreadEvent::Archive {
+                archived: true,
+                live_activity: Some(ActivityState::Working {
+                    since_ms: 350,
+                    progress: Some(50),
+                    msg: Some("compiling".into()),
+                }),
+            },
+            &ctx(380),
+        );
+        assert_eq!(busy_live.unwrap_err(), DomainError::ThreadBusy);
+
+        // Archive rejects busy state
+        st.activity = ActivityState::Working {
+            since_ms: 350,
+            progress: Some(50),
+            msg: Some("compiling".into()),
+        };
+        let busy_err = apply_event(
+            &st,
+            ThreadEvent::Archive {
+                archived: true,
+                live_activity: None,
+            },
+            &ctx(400),
+        );
+        assert_eq!(busy_err.unwrap_err(), DomainError::ThreadBusy);
+    }
+
+    #[test]
+    fn settled_active_anchor_distinguishes_working_and_blocked() {
+        let mut st = ThreadState::new_default("tb-anchor", 100);
+        st.activity = ActivityState::Working {
+            since_ms: 100,
+            progress: None,
+            msg: None,
+        };
+        // Settle while Working -> captures SettledActiveAnchor::Working
+        st = apply_event(
+            &st,
+            ThreadEvent::Settle {
+                settled: true,
+                reason: Some("manual".into()),
+                live_activity: None,
+                live_turn: None,
+            },
+            &ctx(200),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            st.shelf,
+            ShelfState::Settled {
+                while_active: Some(SettledActiveAnchor::Working),
+                ..
+            }
+        ));
+
+        // Staying Working -> stays Settled
+        st = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Working {
+                    since_ms: 100,
+                    progress: Some(80),
+                    msg: None,
+                }),
+                ..Default::default()
+            }),
+            &ctx(300),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(st.shelf, ShelfState::Settled { .. }));
+
+        // Working -> Blocked(Permission): MUST immediately unsettle & 0ms hysteresis (no unread!)
+        let out = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Blocked {
+                    kind: BlockedKind::Permission,
+                    progress: None,
+                    msg: Some("Allow bash?".into()),
+                }),
+                max_turn: 2,
+                ..Default::default()
+            }),
+            &ctx(400),
+        )
+        .unwrap();
+        assert!(matches!(
+            out.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
+        assert!(matches!(
+            out.next.activity,
+            ActivityState::Blocked {
+                kind: BlockedKind::Permission,
+                ..
+            }
+        ));
+        assert!(!out.next.unread);
+        assert!(out.effects.is_empty());
+
+        // Now settle while Blocked(Permission)
+        let st_b = apply_event(
+            &out.next,
+            ThreadEvent::Settle {
+                settled: true,
+                reason: None,
+                live_activity: None,
+                live_turn: None,
+            },
+            &ctx(500),
+        )
+        .unwrap()
+        .next;
+        // Same Blocked(Permission) stays settled
+        let same_b = apply_event(
+            &st_b,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Blocked {
+                    kind: BlockedKind::Permission,
+                    progress: None,
+                    msg: None,
+                }),
+                ..Default::default()
+            }),
+            &ctx(600),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(same_b.shelf, ShelfState::Settled { .. }));
+
+        // Blocked(Permission) -> Working MUST unsettle!
+        let to_w = apply_event(
+            &same_b,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Working {
+                    since_ms: 700,
+                    progress: None,
+                    msg: None,
+                }),
+                ..Default::default()
+            }),
+            &ctx(700),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(to_w.shelf, ShelfState::Active { .. }));
+    }
+
+    #[test]
+    fn resume_uses_fallback_cwd_before_home_and_unarchives_archived_threads() {
+        let mut st = ThreadState::new_default("tb-res", 100);
+        st = apply_event(
+            &st,
+            ThreadEvent::Unload {
+                snapshot: ThreadSnapshot {
+                    tab_id: "tb-res".into(),
+                    agent: "shell".into(),
+                    cwd: String::new(),
+                    ..Default::default()
+                },
+                pending_close_panes: vec![],
+                force: true,
+                live_activity: None,
+            },
+            &ctx(150),
+        )
+        .unwrap()
+        .next;
+        let arch_dormant = apply_event(
+            &st,
+            ThreadEvent::Archive {
+                archived: true,
+                live_activity: None,
+            },
+            &ctx(200),
+        )
+        .unwrap();
+        assert!(arch_dormant.effects.is_empty());
+        st = arch_dormant.next;
+        let out = apply_event(
+            &st,
+            ThreadEvent::Resume {
+                fallback_snapshot: Some(ThreadSnapshot {
+                    tab_id: "tb-res".into(),
+                    agent: "codex".into(),
+                    cwd: "/repo/beta".into(),
+                    session_id: "sid-fb".into(),
+                    ..Default::default()
+                }),
+                home_cwd: "/Users/test".into(),
+                extra_panes: vec![],
+            },
+            &ctx(300),
+        )
+        .unwrap();
+        assert!(matches!(
+            out.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
+        assert_eq!(out.next.dormant, DormantState::Live);
+        let snap = out.next.snapshot.unwrap();
+        assert_eq!(snap.cwd, "/repo/beta");
+        assert_eq!(snap.agent, "codex");
+        assert_eq!(snap.session_id, "sid-fb");
+    }
+
+    #[test]
+    fn mark_seen_preserves_timestamps_and_noops_when_clean() {
+        let mut st = ThreadState::new_default("tb-seen", 100);
+        st.unread = true;
+        st.last_turn = 3;
+        st.updated_at = 500;
+        st.last_activity_at = 400;
+
+        let out1 = apply_event(&st, ThreadEvent::MarkSeen { seen_turn: 3 }, &ctx(900)).unwrap();
+        assert!(out1.changed);
+        assert_eq!(out1.next.updated_at, 500);
+        assert_eq!(out1.next.last_activity_at, 400);
+
+        let out2 = apply_event(
+            &out1.next,
+            ThreadEvent::MarkSeen { seen_turn: 3 },
+            &ctx(1200),
+        )
+        .unwrap();
+        assert!(!out2.changed);
+    }
+
+    #[test]
+    fn external_live_term_preserves_snapshot_and_clears_dormant() {
+        let mut st = ThreadState::new_default("tb-ext", 100);
+        st = apply_event(
+            &st,
+            ThreadEvent::Unload {
+                snapshot: ThreadSnapshot {
+                    tab_id: "tb-ext".into(),
+                    agent: "claude".into(),
+                    session_id: "s-123".into(),
+                    cwd: "/repo/a".into(),
+                    ..Default::default()
+                },
+                pending_close_panes: vec![],
+                force: true,
+                live_activity: None,
+            },
+            &ctx(200),
+        )
+        .unwrap()
+        .next;
+        assert!(st.dormant.is_unloaded());
+        let out = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                has_live_term: true,
+                ..Default::default()
+            }),
+            &ctx(300),
+        )
+        .unwrap();
+        assert_eq!(out.next.dormant, DormantState::Live);
+        assert_eq!(out.next.snapshot.unwrap().session_id, "s-123");
+    }
+
+    #[test]
+    fn settled_working_ignores_wall_clock_ticks_and_unsettles_on_new_turn_or_restart() {
+        let mut st = ThreadState::new_default("tb-sw", 100);
+        st.last_turn = 1;
+        st.seen_turn = 1;
+        st.activity = ActivityState::Working {
+            since_ms: 100,
+            progress: Some(10),
+            msg: Some("building".into()),
+        };
+        st = apply_event(
+            &st,
+            ThreadEvent::Settle {
+                settled: true,
+                reason: Some("manual".into()),
+                live_activity: None,
+                live_turn: None,
+            },
+            &ctx(200),
+        )
+        .unwrap()
+        .next;
+
+        // Subsequent ticks where caller passes `since_ms: now` (> settled_at) with same turn/progress/msg
+        // must keep Settled AND produce changed == false (no DB write churn).
+        let tick_same = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Working {
+                    since_ms: 350,
+                    progress: Some(10),
+                    msg: Some("building".into()),
+                }),
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx(350),
+        )
+        .unwrap();
+        assert!(!tick_same.changed);
+        assert!(matches!(tick_same.next.shelf, ShelfState::Settled { .. }));
+        assert_eq!(
+            tick_same.next.activity,
+            ActivityState::Working {
+                since_ms: 100,
+                progress: Some(10),
+                msg: Some("building".into()),
+            }
+        );
+
+        // If a new turn starts while settled+working, it MUST unsettle.
+        let tick_new_turn = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Working {
+                    since_ms: 400,
+                    progress: None,
+                    msg: None,
+                }),
+                max_turn: 2,
+                ..Default::default()
+            }),
+            &ctx(400),
+        )
+        .unwrap();
+        assert!(tick_new_turn.changed);
+        assert!(matches!(
+            tick_new_turn.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
+
+        // Or if it transitions Working -> Idle (after hysteresis) -> Working again, it MUST unsettle.
+        let after_idle = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Done),
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx(300),
+        )
+        .unwrap()
+        .next;
+        let settled_idle = apply_event(
+            &after_idle,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Done),
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx(2500),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            settled_idle.shelf,
+            ShelfState::Settled {
+                while_active: None,
+                ..
+            }
+        ));
+        let restarted = apply_event(
+            &settled_idle,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Working {
+                    since_ms: 3000,
+                    progress: None,
+                    msg: None,
+                }),
+                max_turn: 1,
+                ..Default::default()
+            }),
+            &ctx(3000),
+        )
+        .unwrap();
+        assert!(restarted.changed);
+        assert!(matches!(
+            restarted.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
+    }
+}

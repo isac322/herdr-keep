@@ -2,12 +2,90 @@
 // Authoritative copy: src/keep_core.js (synced into each mods/keep-* folder by scripts/install.py).
 
 import { div, svg, image } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
 import * as fs from "fs/promises";
-import { MESSAGES, SUPPORTED_LOCALES, normalizeLocale, translate } from "./keep_i18n.js";
-import { KeepClient, KeepClientError, scheduleSafeTimer, setDefaultTimerProvider, CLIENT_SCHEMA_VERSION, CLIENT_RELEASE_VERSION } from "./keep_client.js";
+import { MESSAGES, SUPPORTED_LOCALES, normalizeLocale } from "./keep_i18n.js";
+import {
+  KeepClient,
+  KeepClientError,
+  scheduleSafeTimer,
+  CLIENT_SCHEMA_VERSION,
+  CLIENT_RELEASE_VERSION,
+} from "./keep_client.js";
+import {
+  I,
+  hostUiFontSize,
+  hostCodeFont,
+  UI,
+  getHerdrHostLanguage,
+  getLanguageSetting,
+  getActiveLocale,
+  t,
+  registerTimerDisposeHook,
+  makeTimerProviderFromCx,
+  setSyncTimerProviderFromCx,
+  clearSyncTimerProvider,
+  hasActiveModTimerEntries,
+  bindModTimerContext,
+  createViewScope,
+  AsyncLoader,
+  normalizeKey,
+  anyInputFocused,
+  C,
+  flexTruncateText,
+  flexRowClipped,
+  zedIconBtn,
+  zedBtn,
+  zedRailRow,
+  zedPill,
+  zedKbd,
+  zedColHead,
+  zedDlgHead,
+  zedDlgFoot,
+  zedFloatCard,
+  zedDialogFrame,
+  zedPopupFrame,
+  zedSwitch,
+  zedSeg,
+  zedStepper,
+} from "./keep_ui.js";
 
-export { CLIENT_SCHEMA_VERSION, CLIENT_RELEASE_VERSION };
+export {
+  CLIENT_SCHEMA_VERSION,
+  CLIENT_RELEASE_VERSION,
+  I,
+  hostUiFontSize,
+  hostCodeFont,
+  UI,
+  getHerdrHostLanguage,
+  getLanguageSetting,
+  getActiveLocale,
+  t,
+  bindModTimerContext,
+  setSyncTimerProviderFromCx,
+  scheduleSafeTimer,
+  createViewScope,
+  AsyncLoader,
+  normalizeKey,
+  anyInputFocused,
+  C,
+  flexTruncateText,
+  flexRowClipped,
+  zedIconBtn,
+  zedBtn,
+  zedRailRow,
+  zedPill,
+  zedKbd,
+  zedColHead,
+  zedDlgHead,
+  zedDlgFoot,
+  zedFloatCard,
+  zedDialogFrame,
+  zedPopupFrame,
+  zedSwitch,
+  zedSeg,
+  zedStepper,
+};
+
 import {
   spaces,
   panes,
@@ -16,7 +94,6 @@ import {
   focused,
   machines,
   layout,
-  theme,
   settings as hostSettings,
   window as hostWindow,
   keys as hostKeys,
@@ -41,60 +118,6 @@ import {
 export function getClaudePluginDir() {
   return `${appHome().replace(/[\\/]+$/, "")}/agent-hooks/claude-plugin`;
 }
-
-export function I(name) {
-  const s = String(name || "");
-  return /\.[a-z0-9]+$/i.test(s) ? `mods/keep-sidebar/icons/${s}` : `mods/keep-sidebar/icons/${s}.svg`;
-}
-
-export function hostUiFontSize() {
-  const v = Number(hostSettings?.()?.ui_font_size);
-  return Number.isFinite(v) && v >= 9 && v <= 24 ? v : 13;
-}
-
-export function hostCodeFont() {
-  const hs = typeof hostSettings === "function" ? hostSettings() : null;
-  const v = Number(hs?.font_size);
-  return {
-    family: hs?.font_family || null,
-    size: Number.isFinite(v) && v >= 9 && v <= 28 ? v : 14,
-  };
-}
-
-export const UI = {
-  get fsTitle() {
-    return Math.round((hostUiFontSize() + 1.5) * 10) / 10;
-  },
-  get fsBody() {
-    return hostUiFontSize();
-  },
-  get fsControl() {
-    return Math.round((hostUiFontSize() - 0.2) * 10) / 10;
-  },
-  get fsSub() {
-    return Math.max(9.5, Math.round((hostUiFontSize() - 1) * 10) / 10);
-  },
-  get fsMeta() {
-    return Math.max(9, Math.round((hostUiFontSize() - 2) * 10) / 10);
-  },
-  barH: 46,
-  panelHeadH: 42,
-  dlgHeadH: 36,
-  dlgFootH: 36,
-  colHeadH: 26,
-  rowH: 30,
-  btnH: 28,
-  btnSmH: 24,
-  iconBtn: 28,
-  icon: 14,
-  iconSm: 13,
-  popupPad: 0,
-  popupPadTop: 0,
-  popupPadBottom: 0,
-  popupMenuW: 244,
-  popupSnoozeW: 264,
-  popupFilterW: 244,
-};
 
 export function isMacPlatform() {
   return (hostWindow()?.platform || "macos") === "macos";
@@ -668,15 +691,111 @@ export function isManagedWorktreePath(folder, settings = null, machine = null) {
   return norm.includes("/.keep-worktrees/") || Boolean(extractWorktreeRepoName(norm, settings, machine));
 }
 
+export const DORMANT_PREVIEW_LINES = 14;
+
+export function codePointSlice(str, start = 0, end = undefined) {
+  const chars = Array.from(String(str ?? ""));
+  return chars.slice(start, end).join("");
+}
+
+export function firstCodePoint(str) {
+  const it = String(str ?? "")[Symbol.iterator]();
+  const first = it.next();
+  return first.done ? "" : first.value;
+}
+
+export function stripAnsiAndControls(raw) {
+  const input = String(raw ?? "");
+  const line = [];
+  let col = 0;
+  let i = 0;
+  while (i < input.length) {
+    const code = input.charCodeAt(i);
+    if (code === 0x1b) {
+      i++;
+      if (i >= input.length) break;
+      const next = input[i];
+      if (next === "[") {
+        i++;
+        let param = "";
+        while (i < input.length) {
+          const c = input.charCodeAt(i);
+          if (c >= 0x40 && c <= 0x7e) {
+            if (input[i] === "K") {
+              const mode = param === "" ? 0 : parseInt(param, 10);
+              if (mode === 0) line.length = Math.min(col, line.length);
+              else if (mode === 2) {
+                line.length = 0;
+                col = 0;
+              }
+            }
+            i++;
+            break;
+          }
+          param += input[i++];
+        }
+      } else if (next === "]") {
+        i++;
+        while (i < input.length) {
+          if (input.charCodeAt(i) === 0x07) {
+            i++;
+            break;
+          }
+          if (input.charCodeAt(i) === 0x1b && input[i + 1] === "\\") {
+            i += 2;
+            break;
+          }
+          i++;
+        }
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (code === 0x0d) {
+      col = 0;
+      i++;
+      continue;
+    }
+    if (code === 0x08) {
+      if (col > 0) col--;
+      i++;
+      continue;
+    }
+    if (code === 0x09) {
+      const nextStop = col + (8 - (col % 8));
+      while (col < nextStop) {
+        if (col < line.length) line[col] = " ";
+        else line.push(" ");
+        col++;
+      }
+      i++;
+      continue;
+    }
+    if (code < 0x20 || code === 0x7f) {
+      i++;
+      continue;
+    }
+    const cp = input.codePointAt(i);
+    const ch = String.fromCodePoint(cp);
+    i += ch.length;
+    while (line.length < col) line.push(" ");
+    if (col < line.length) line[col] = ch;
+    else line.push(ch);
+    col++;
+  }
+  return line.join("").replace(/[ \t]+$/g, "");
+}
+
 export function projectMonogram(name, colorOverride = null) {
   const clean = String(name || "").trim();
   if (!clean) return { code: "PR", color: colorOverride || MONOGRAM_COLORS[0] };
   const parts = clean.split(/[-_\s/]+/).filter(Boolean);
   let code = "";
   if (parts.length >= 2) {
-    code = (parts[0][0] + parts[1][0]).toUpperCase();
+    code = (firstCodePoint(parts[0]) + firstCodePoint(parts[1])).toUpperCase();
   } else {
-    code = clean.slice(0, 2).toUpperCase();
+    code = codePointSlice(clean, 0, 2).toUpperCase();
   }
   const color = colorOverride || MONOGRAM_COLORS[fnv1aHash(clean) % MONOGRAM_COLORS.length];
   return { code, color };
@@ -720,10 +839,12 @@ export function renderProjectIcon(projectName, { isScratch = false, size = 16, c
 
 export function middleTruncate(str, maxLen = 24) {
   const s = String(str || "");
-  if (!s || s.length <= maxLen || maxLen < 5) return s;
+  if (!s || maxLen < 5) return s;
+  const chars = Array.from(s);
+  if (chars.length <= maxLen) return s;
   const head = Math.floor((maxLen - 1) * 0.48);
   const tail = maxLen - 1 - head;
-  return `${s.slice(0, head)}…${s.slice(s.length - tail)}`;
+  return `${chars.slice(0, head).join("")}…${chars.slice(chars.length - tail).join("")}`;
 }
 
 export { SUPPORTED_LOCALES as I18N_LOCALES, MESSAGES as I18N_MESSAGES, normalizeLocale };
@@ -763,620 +884,6 @@ export function isTwoLineCard(item) {
   const hasDiff = Boolean(hasPr && ((item.pr.additions || 0) > 0 || (item.pr.deletions || 0) > 0));
   const hasExtraTerms = (item.panes?.filter((p) => p.terminal).length || 0) > 1;
   return !hasBranch && !hasScratchMachine && !hasPr && !hasDiff && !hasExtraTerms;
-}
-
-function isHexDark(hex) {
-  if (typeof hex !== "string") return true;
-  const h = hex.replace("#", "");
-  if (h.length < 6) return true;
-  const r = parseInt(h.slice(0, 2), 16);
-  const g = parseInt(h.slice(2, 4), 16);
-  const b = parseInt(h.slice(4, 6), 16);
-  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return true;
-  return (0.299 * r + 0.587 * g + 0.114 * b) < 128;
-}
-
-let _paletteCacheKey = "";
-let _paletteCacheObj = null;
-
-export function C() {
-  const t = theme() || {};
-  const hs = typeof hostSettings === "function" ? hostSettings() : null;
-  const isDark = typeof hs?.dark === "boolean" ? hs.dark : isHexDark(t.background || "#09090b");
-  const key = [
-    isDark ? 1 : 0,
-    t.canvas || "",
-    t.chrome || "",
-    t.surface || "",
-    t.background || "",
-    t.popover || "",
-    t.raised || "",
-    t.hover || "",
-    t.selected || "",
-    t.border || "",
-    t.input || "",
-    t.foreground || "",
-    t.muted || "",
-    t.dim || "",
-    t.accent || "",
-    t.accent_foreground || "",
-    t.solid || "",
-    t.solid_foreground || "",
-    t.working || "",
-    t.blocked || "",
-    t.done || "",
-  ].join("|");
-  if (_paletteCacheKey === key && _paletteCacheObj) {
-    return _paletteCacheObj;
-  }
-
-  let out;
-  if (isDark) {
-    out = {
-      isDark: true,
-      canvas: t.canvas || "#08090b",
-      chrome: t.chrome || "#0e1016",
-      surface: t.surface || "#08090b",
-      background: t.background || "#08090b",
-      popover: t.popover || "#141821",
-      raised: t.raised || "#1a202d",
-      hover: t.hover || "#212838",
-      selected: t.selected || "#24314a",
-      active: "#26334d",
-      btnBg: "#1a202d",
-      inputBg: "#1a202d",
-      codeBg: "#08090b",
-      scrim: "#020308a8",
-      rimTop: "#ffffff20",
-      floatEdge: "#ffffff18",
-      shadowBacking: "#00000048",
-      rowAlt: "#ffffff06",
-      border: t.border || "#1c212c",
-      borderSubtle: "#161a24",
-      borderStrong: "#2d3548",
-      focusBorder: "#3b82f6",
-      input: t.input || "#1a202d",
-      fg: t.foreground || "#f3f4f6",
-      muted: t.muted || "#9ca3af",
-      dim: t.dim || "#868e9c",
-      accent: t.accent || "#3b82f6",
-      accentFg: t.accent_foreground || "#ffffff",
-      accentSurface: "#132035",
-      accentBorder: "#27477a",
-      solid: t.solid || "#f3f4f6",
-      solidFg: t.solid_foreground || "#08090b",
-      selRail: "#3b82f6",
-      working: t.working || "#38bdf8",
-      workingSurface: "#0c2231",
-      workingBorder: "#1b4d6d",
-      blocked: t.blocked || "#f59e0b",
-      blockedSurface: "#291e08",
-      blockedBorder: "#5e4312",
-      done: t.done || "#34d399",
-      doneSurface: "#0b261d",
-      doneBorder: "#1b5943",
-      diffAdd: "#4ade80",
-      diffDel: "#f87171",
-      error: "#f87171",
-      errorFg: "#08090b",
-      errorSurface: "#2e1215",
-      errorBorder: "#6b2329",
-      violet: "#c084fc",
-      violetSurface: "#201638",
-      indigo: "#818cf8",
-      indigoSurface: "#191c3a",
-      indigoSoft: "#111325",
-      indigoBorder: "#363d7a",
-      sleeping: "#868e9c",
-      sleepingSurface: "#151923",
-      switchKnob: "#f3f4f6",
-      switchKnobOff: "#9ca3af",
-    };
-  } else {
-    out = {
-      isDark: false,
-      canvas: t.canvas || "#ffffff",
-      chrome: t.chrome || "#f2f4f8",
-      surface: t.surface || "#ffffff",
-      background: t.background || "#ffffff",
-      popover: t.popover || "#ffffff",
-      raised: t.raised || "#e6eaf1",
-      hover: t.hover || "#dde3ed",
-      selected: t.selected || "#d5e2f7",
-      active: "#ccdcf6",
-      btnBg: "#e6eaf1",
-      inputBg: "#e6eaf1",
-      codeBg: "#f6f8fb",
-      scrim: "#0f172a4a",
-      rimTop: "#ffffffeb",
-      floatEdge: "#0f172a1c",
-      shadowBacking: "#0f172a14",
-      rowAlt: "#0f172a06",
-      border: t.border || "#dde2ec",
-      borderSubtle: "#e6e9ef",
-      borderStrong: "#c5cddc",
-      focusBorder: "#1d4ed8",
-      input: t.input || "#e6eaf1",
-      fg: t.foreground || "#111827",
-      muted: t.muted || "#4b5563",
-      dim: t.dim || "#6b7280",
-      accent: t.accent || "#1d4ed8",
-      accentFg: t.accent_foreground || "#ffffff",
-      accentSurface: "#dbeafe",
-      accentBorder: "#93c5fd",
-      solid: t.solid || "#111827",
-      solidFg: t.solid_foreground || "#ffffff",
-      selRail: "#1d4ed8",
-      working: t.working || "#0369a1",
-      workingSurface: "#e0f2fe",
-      workingBorder: "#7dd3fc",
-      blocked: t.blocked || "#b45309",
-      blockedSurface: "#fef3c7",
-      blockedBorder: "#fcd34d",
-      done: t.done || "#047857",
-      doneSurface: "#dcfce7",
-      doneBorder: "#86efac",
-      diffAdd: "#15803d",
-      diffDel: "#b91c1c",
-      error: "#dc2626",
-      errorFg: "#ffffff",
-      errorSurface: "#fee2e2",
-      errorBorder: "#fca5a5",
-      violet: "#7e22ce",
-      violetSurface: "#ede9fe",
-      indigo: "#4338ca",
-      indigoSurface: "#e0e7ff",
-      indigoSoft: "#eef2ff",
-      indigoBorder: "#a5b4fc",
-      sleeping: "#6b7280",
-      sleepingSurface: "#eaecf0",
-      switchKnob: "#ffffff",
-      switchKnobOff: "#6b7280",
-    };
-  }
-
-  _paletteCacheKey = key;
-  _paletteCacheObj = out;
-  return out;
-}
-
-// =========================================================================
-// Shared Variation C (Monotone Step Bleed, 13px-Calibrated) & Shadow Primitives
-// =========================================================================
-
-export function zedIconBtn(
-  c,
-  { id, icon, tip = "", active = false, bordered = false, flush = false, bg = null, onClick, onMouseDown = null, activeColor = null, size = UI.iconBtn, iconSize = UI.icon, quiet = false }
-) {
-  const fg = active ? activeColor || c.fg : c.muted;
-  const idleBg = bg || (active ? c.selected : bordered ? c.btnBg : "#00000000");
-  let el = div()
-    .flex_none()
-    .rounded(0)
-    .bg(idleBg)
-    .opacity(quiet && !active ? 0.72 : 1)
-    .flex()
-    .items_center()
-    .justify_center()
-    .cursor_pointer()
-    .hover((sh) => sh.bg(active ? c.selected : c.hover).opacity(1))
-    .on_mouse_down("left", (ev, cx) => {
-      cx.stop_propagation();
-      onMouseDown?.(ev, cx);
-    })
-    .on_click((ev, cx) => {
-      cx?.stop_propagation?.();
-      onClick?.(ev, cx);
-    })
-    .child(svg(I(icon)).w(iconSize).h(iconSize).text_color(fg));
-  if (id) el = el.id(id);
-  el = flush ? el.w(size || 38).h_full() : el.w(size).h(size);
-  if (tip) el = el.tooltip(tip);
-  return el;
-}
-
-export function zedBtn(
-  c,
-  { id, label, icon = null, kbd = null, variant = "default", size = "sm", flush = false, minW = null, onClick, onMouseDown = null, tooltip = null, disabled = false }
-) {
-  const h = size === "xs" ? UI.btnSmH : UI.btnH;
-  const px = flush ? 12 : size === "xs" ? 9 : 11;
-  let bg = c.raised;
-  let fg = c.fg;
-  let hovBg = c.hover;
-
-  if (variant === "primary") {
-    bg = c.solid;
-    fg = c.solidFg;
-    hovBg = c.solid;
-  } else if (variant === "danger") {
-    bg = c.error;
-    fg = c.errorFg;
-    hovBg = c.error;
-  } else if (variant === "dangerGhost") {
-    bg = c.errorSurface;
-    fg = c.error;
-    hovBg = c.errorSurface;
-  } else if (variant === "warn") {
-    bg = c.blockedSurface;
-    fg = c.blocked;
-    hovBg = c.blockedSurface;
-  } else if (variant === "ghost") {
-    bg = "#00000000";
-    fg = c.muted;
-    hovBg = c.hover;
-  }
-
-  if (disabled) {
-    bg = c.raised;
-    fg = c.dim;
-  }
-
-  let el = h_flex()
-    .flex_none()
-    .px(px)
-    .rounded(0)
-    .bg(bg)
-    .gap(5)
-    .items_center()
-    .justify_center();
-
-  if (id) el = el.id(id);
-  el = flush ? el.h_full() : el.h(h);
-  if (minW != null) el = el.min_w(minW);
-  if (tooltip) el = el.tooltip(tooltip);
-
-  if (!disabled) {
-    el = el
-      .cursor_pointer()
-      .hover((sh) => (variant === "primary" || variant === "danger" ? sh.opacity(0.9) : sh.bg(hovBg)))
-      .on_mouse_down("left", (ev, cx) => {
-        cx.stop_propagation();
-        onMouseDown?.(ev, cx);
-      })
-      .on_click((ev, cx) => {
-        cx?.stop_propagation?.();
-        onClick?.(ev, cx);
-      });
-  } else {
-    el = el.opacity(0.55);
-  }
-
-  if (icon) el = el.child(svg(I(icon)).w(size === "xs" ? UI.iconSm : 14).h(size === "xs" ? UI.iconSm : 14).text_color(fg));
-  if (label != null && label !== "") {
-    let lbl = div()
-      .text_size(size === "xs" ? UI.fsSub : UI.fsControl)
-      .text_color(fg)
-      .child(label);
-    lbl = variant === "primary" || variant === "danger" ? lbl.font_semibold() : lbl.font_medium();
-    el = el.child(lbl);
-  }
-  if (kbd) {
-    el = el.child(div().text_size(UI.fsMeta).opacity(0.72).text_color(fg).child(kbd));
-  }
-  return el;
-}
-
-export function zedRailRow(
-  c,
-  {
-    id = null,
-    railW = 0,
-    railColor = "#00000000",
-    bg = "#00000000",
-    hoverBg = null,
-    borderBottomColor = null,
-    borderTopColor = null,
-    h = null,
-    minH = null,
-    px = 12,
-    py = 0,
-    col = false,
-    gap = 0,
-    onClick = null,
-    onRightClick = null,
-    onHover = null,
-    tooltip = null,
-    child = null,
-    children = null,
-  }
-) {
-  let content = col ? v_flex().flex_1().min_w(0).px(px).py(py).gap(gap).justify_center() : h_flex().flex_1().min_w(0).px(px).py(py).gap(gap).items_center().justify_between();
-  if (child) content = content.child(child);
-  if (Array.isArray(children) && children.length > 0) content = content.children(children);
-
-  let row = div().w_full().flex().flex_row().items_stretch().bg(bg);
-  if (id) row = row.id(id);
-  if (h != null) row = row.h(h);
-  if (minH != null) row = row.min_h(minH);
-  if (borderTopColor) row = row.border_t(1);
-  if (borderBottomColor) row = row.border_b(1);
-  if (borderTopColor || borderBottomColor) row = row.border_color(borderTopColor || borderBottomColor);
-
-  if (onClick || onHover || onRightClick) {
-    row = row.cursor_pointer();
-    if (hoverBg) row = row.hover((sh) => sh.bg(hoverBg));
-  }
-  if (tooltip && id) row = row.tooltip(tooltip);
-  if (onHover) row = row.on_hover(onHover);
-  if (onClick && id) {
-    row = row.on_click(onClick).on_mouse_down("left", (_e, cx) => cx.stop_propagation());
-  }
-  if (onRightClick && id) {
-    row = row.on_mouse_down("right", onRightClick);
-  }
-
-  if (railW > 0) row = row.child(div().w(railW).flex_none().self_stretch().bg(railColor));
-  return row.child(content);
-}
-
-export function zedPill(c, { id = null, label, tone = "neutral", dot = false, pulseDot = false, icon = null, spin = false, onClick = null, tooltip = null }) {
-  const tones = {
-    neutral: { bg: c.raised, fg: c.muted },
-    done: { bg: c.doneSurface, fg: c.done },
-    working: { bg: c.workingSurface, fg: c.working },
-    blocked: { bg: c.blockedSurface, fg: c.blocked },
-    indigo: { bg: c.indigoSurface, fg: c.indigo },
-    error: { bg: c.errorSurface, fg: c.error },
-    accent: { bg: c.accentSurface, fg: c.accent },
-    violet: { bg: c.violetSurface, fg: c.violet },
-  };
-  const t = tones[tone] || tones.neutral;
-  let el = h_flex().flex_none().h(22).px(7).rounded(3).bg(t.bg).items_center().gap(4);
-  if (id) el = el.id(id);
-  if (tooltip && id) el = el.tooltip(tooltip);
-  if (onClick && id) {
-    el = el
-      .cursor_pointer()
-      .hover((sh) => sh.opacity(0.88))
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click(onClick);
-  }
-  if (dot) {
-    let dotEl = div().w(5).h(5).rounded_full().bg(t.fg);
-    if (pulseDot) dotEl = dotEl.loop("opacity", { from: 0.4, to: 1, period: 1150 });
-    el = el.child(dotEl);
-  }
-  if (icon) {
-    let iconEl = svg(I(icon)).w(12).h(12).flex_none().text_color(t.fg);
-    if (spin) iconEl = iconEl.spin(900);
-    el = el.child(iconEl);
-  }
-  return el.child(div().text_size(UI.fsSub).font_medium().text_color(t.fg).child(label));
-}
-
-export function zedKbd(c, text) {
-  return div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(text);
-}
-
-export function zedColHead(c, leftLabel, rightEl = null, borderTop = false) {
-  let el = h_flex()
-    .flex_none()
-    .w_full()
-    .h(UI.colHeadH)
-    .px(12)
-    .bg(c.chrome)
-    .when(borderTop, (x) => x.mt(4))
-    .items_center()
-    .justify_between()
-    .gap(8)
-    .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).truncate().child(String(leftLabel || "").toUpperCase()));
-  if (rightEl != null) {
-    el = el.child(typeof rightEl === "string" || typeof rightEl === "number" ? div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(String(rightEl)) : rightEl);
-  }
-  return el;
-}
-
-export function zedDlgHead(c, { icon = null, iconColor = null, title, rightEl = null, onClose = null, closeId = "dlg-close" }) {
-  return h_flex()
-    .flex_none()
-    .w_full()
-    .h(UI.dlgHeadH)
-    .pl(12)
-    .pr(0)
-    .bg(c.chrome)
-    .items_stretch()
-    .justify_between()
-    .gap(6)
-    .child(
-      h_flex()
-        .flex_1()
-        .min_w(0)
-        .gap(7)
-        .items_center()
-        .when(Boolean(icon), (el) => el.child(svg(I(icon)).w(UI.icon).h(UI.icon).text_color(iconColor || c.muted)))
-        .child(div().text_size(UI.fsTitle).font_semibold().text_color(c.fg).truncate().child(title || ""))
-    )
-    .child(
-      h_flex()
-        .flex_none()
-        .h_full()
-        .gap(0)
-        .items_stretch()
-        .when(Boolean(rightEl), (el) => el.child(h_flex().h_full().items_center().child(rightEl)))
-        .when(Boolean(onClose), (el) =>
-          el.child(zedIconBtn(c, { id: closeId, icon: "x", tip: t("common.close"), size: UI.dlgHeadH, iconSize: 14, flush: true, bg: c.raised, onClick: onClose }))
-        )
-    );
-}
-
-export function zedDlgFoot(c, { leftEl = null, rightEl = null }) {
-  return h_flex()
-    .flex_none()
-    .w_full()
-    .h(UI.dlgFootH)
-    .pl(12)
-    .pr(0)
-    .bg(c.chrome)
-    .items_stretch()
-    .justify_between()
-    .gap(8)
-    .child(div().flex_1().min_w(0).flex().items_center().when(Boolean(leftEl), (el) => el.child(leftEl)))
-    .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().h_full().gap(0).items_stretch().child(rightEl)));
-}
-
-/**
- * Multi-layer unclipped elevation shadow card: NEVER places overflow_hidden on the same div as shadow_*!
- */
-export function zedFloatCard(c, { id = null, width = null, height = null, maxW = null, maxH = null, radius = 8, bg = null, elevation = "dialog", stopProp = true, child }) {
-  const fill = (el) => (height != null ? el.size_full() : el.w_full());
-  let inner = v_flex()
-    .relative()
-    .bg(bg || c.popover)
-    .rounded(radius)
-    .overflow_hidden()
-    .child(child)
-    .child(div().absolute().top(0).left(0).right(0).h(1).bg(c.rimTop));
-  inner = fill(inner);
-
-  let layer1 = div().relative().rounded(radius);
-  if (elevation === "popup") {
-    layer1 = layer1.shadow_md().border_1().border_color(c.floatEdge).child(inner);
-  } else {
-    const layer3 = fill(div().rounded(radius).shadow_lg().border_1().border_color(c.floatEdge)).child(inner);
-    const layer2 = fill(div().rounded(radius).shadow_xl()).child(layer3);
-    layer1 = layer1.shadow_2xl().child(layer2);
-  }
-  if (id) layer1 = layer1.id(id);
-  if (width != null) layer1 = layer1.w(width);
-  else layer1 = layer1.w_full();
-  if (height != null) layer1 = layer1.h(height);
-  if (maxW != null) layer1 = layer1.max_w(maxW);
-  if (maxH != null) layer1 = layer1.max_h(maxH);
-  if (stopProp) layer1 = layer1.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
-  return layer1;
-}
-
-export function zedDialogFrame(c, { id = "dlg-frame", width = 560, height = null, maxH = "92%", modal = false, onClose = null, focusHandle = null, onKeyDown = null, child }) {
-  return div()
-    .id(`${id}-wrap`)
-    .relative()
-    .size_full()
-    .flex()
-    .items_center()
-    .justify_center()
-    .p(24)
-    .when(Boolean(focusHandle), (el) => el.track_focus(focusHandle))
-    .when(Boolean(onKeyDown), (el) => el.on_key_down(onKeyDown))
-    .child(
-      div()
-        .id(`${id}-scrim`)
-        .absolute()
-        .inset_0()
-        .bg(c.scrim)
-        .on_mouse_down("left", (_e, cx) => {
-          cx.stop_propagation();
-          if (!modal && onClose) onClose(cx);
-        })
-    )
-    .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 8, bg: c.popover, stopProp: true, child }));
-}
-
-export function zedPopupFrame(c, { id = "popup-frame", width = null, radius: _radius = 8, onDismiss: _onDismiss = null, focusHandle = null, onKeyDown = null, child }) {
-  let el = div().id(id).bg(c.popover);
-  el = width != null ? el.w(width) : el.w_full();
-  return el
-    .when(Boolean(focusHandle), (x) => x.track_focus(focusHandle))
-    .when(Boolean(onKeyDown), (x) => x.on_key_down(onKeyDown))
-    .child(child);
-}
-
-export function zedSwitch(c, id, checked, onClick) {
-  return div()
-    .id(id)
-    .relative()
-    .flex_none()
-    .w(40)
-    .h(22)
-    .rounded_full()
-    .bg(checked ? c.accent : c.raised)
-    .cursor_pointer()
-    .hover((sh) => sh.opacity(0.9))
-    .on_click(onClick)
-    .child(
-      div()
-        .id(`${id}-knob`)
-        .absolute()
-        .top(3)
-        .left(checked ? 21 : 3)
-        .w(16)
-        .h(16)
-        .rounded_full()
-        .bg(checked ? c.accentFg : c.switchKnobOff)
-        .spring("left", { response: 180, damping: 0.88 })
-    );
-}
-
-export function zedSeg(c, idPrefix, options, value, onSelect, { flush = false, h = 32 } = {}) {
-  let box = h_flex()
-    .flex_none()
-    .rounded(0)
-    .bg(c.raised)
-    .overflow_hidden()
-    .items_stretch();
-  box = flush ? box.h_full() : box.h(h);
-  return box.children(
-    options.map((opt) => {
-      const on = opt.value === value;
-      let cell = div()
-        .id(`${idPrefix}-${opt.value}`)
-        .h_full()
-        .px(12)
-        .bg(on ? c.selected : "#00000000")
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(UI.fsControl)
-        .text_color(on ? c.fg : c.muted)
-        .hover((sh) => {
-          if (!on) sh.bg(c.hover).text_color(c.fg);
-        })
-        .on_click((_e, c2) => onSelect(opt.value, c2))
-        .child(opt.label);
-      return on ? cell.font_semibold() : cell.font_medium();
-    })
-  );
-}
-
-export function zedStepper(c, idPrefix, label, onMinus, onPlus, valueW = 84) {
-  return h_flex()
-    .flex_none()
-    .h(32)
-    .rounded(0)
-    .bg(c.raised)
-    .overflow_hidden()
-    .child(
-      div()
-        .id(`${idPrefix}-minus`)
-        .w(32)
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(UI.fsBody)
-        .text_color(c.muted)
-        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-        .on_click(onMinus)
-        .child("−")
-    )
-    .child(div().w(valueW).text_size(UI.fsControl).font_medium().text_color(c.fg).flex().items_center().justify_center().child(label))
-    .child(
-      div()
-        .id(`${idPrefix}-plus`)
-        .w(32)
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(UI.fsBody)
-        .text_color(c.muted)
-        .hover((sh) => sh.bg(c.hover).text_color(c.fg))
-        .on_click(onPlus)
-        .child("+")
-    );
 }
 
 export const DEFAULT_SNOOZE_PRESETS = [
@@ -1431,7 +938,6 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
   "autoResumeOnUnsettle",
-  "omoCloseDaemonOnUnload",
   "projectOrder",
   "prPollSeconds",
   "workingHysteresisMs",
@@ -1463,7 +969,6 @@ export const MACHINE_SCOPED_KEYS = [
   "unloadGraceSeconds",
   "unloadSnoozedWhenIdle",
   "autoResumeOnUnsettle",
-  "omoCloseDaemonOnUnload",
   "sidebarAutoSettleOnMerge",
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
@@ -1498,7 +1003,6 @@ export const DEFAULT_SETTINGS = {
   unloadGraceSeconds: 10,
   unloadSnoozedWhenIdle: false,
   autoResumeOnUnsettle: true,
-  omoCloseDaemonOnUnload: true,
   projectOrder: [],
   collapsedProjectKeys: [],
   prPollSeconds: 60,
@@ -1606,13 +1110,6 @@ export async function readHerdrAppearance() {
   return getHerdrAppearance();
 }
 
-export function getHerdrHostLanguage() {
-  const hs = typeof hostSettings === "function" ? hostSettings() : null;
-  const fromHost = normalizeLocale(hs?.language || hs?.locale || hs?.ui_language);
-  if (fromHost) return fromHost;
-  return normalizeLocale(shared("keep.herdrLanguage"));
-}
-
 export async function detectSystemLocale() {
   if (typeof checking === "function" && checking()) return "en";
   const plat = hostWindow()?.platform || "macos";
@@ -1638,21 +1135,6 @@ export async function detectSystemLocale() {
     setShared("keep.systemLocale", detected);
   }
   return detected;
-}
-
-export function getLanguageSetting() {
-  const lang = getSettings().language;
-  return lang === "en" || lang === "ko" ? lang : "system";
-}
-
-export function getActiveLocale() {
-  const pref = getLanguageSetting();
-  if (pref === "en" || pref === "ko") return pref;
-  return getHerdrHostLanguage() || normalizeLocale(shared("keep.systemLocale")) || "en";
-}
-
-export function t(key, vars = null) {
-  return translate(getActiveLocale(), key, vars);
 }
 
 export async function setHerdrAppearance(mode) {
@@ -1844,28 +1326,23 @@ let _daemonSnapshotPromise = null;
 let _lastSyncedLocalCoreId = null;
 let _lastHandledReconnectTs = 0;
 let _cancelToastTimer = null;
+let _toastScheduledId = null;
 let _cancelOutboxRetryTimer = null;
+let _cancelTransientIdleTimer = null;
 let _outboxRetryBackoffMs = 1500;
-let _syncTimerProvider = null;
-const _modTimerEntries = [];
+let _syncBuffering = false;
+let _bufferedSyncEvents = [];
 const _daemonHomeCache = new Map();
 const _daemonHomePending = new Map();
 const _lastSeqByCore = new Map();
 const _dormantAckPending = new Map();
 const DORMANT_SPLIT_RETRY_MS = 5000;
+const TRANSIENT_RPC_IDLE_MS = 30000;
 const _pendingDeletedTabs = new Set();
 const _tabCloseRequestedAt = new Map();
 const TAB_CLOSE_RETRY_MS = 5000;
 const _resumingTabs = new Set();
 const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
-const RPC_BROKER_OWNER_KEY = "keep.rpcBrokerOwner";
-const RPC_BROKER_REQ_KEY = "keep.rpcBrokerReqs";
-const RPC_BROKER_RESP_KEY = "keep.rpcBrokerResps";
-const RPC_BROKER_POLL_MS = 30;
-const RPC_BROKER_PICKUP_GRACE_MS = 1500;
-const RPC_BROKER_RESP_TTL_MS = 60000;
-const _brokerInFlight = new Set();
-let _brokerSeq = 0;
 const OUTBOX_MAX_ENTRIES = 200;
 const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
 const OUTBOX_RETRY_MIN_MS = 1500;
@@ -1888,7 +1365,11 @@ const PERMANENT_OUTBOX_ERR_CODES = new Set([
   "unauthorized",
   "server_too_old",
   "client_too_old",
+  "deleted",
+  "thread_deleted",
+  "thread_busy",
 ]);
+const SILENT_DROP_OUTBOX_ERR_CODES = new Set(["deleted", "thread_deleted"]);
 const SILENT_OUTBOX_METHODS = new Set(["thread.mark_seen", "thread.ack_dormant_pane"]);
 let _outboxSeq = 0;
 let _outboxFlushRunning = false;
@@ -1896,93 +1377,27 @@ let _localStartAttemptedAt = 0;
 let _localStartInFlight = false;
 const _syncedMachines = new Set();
 
-function makeTimerProviderFromCx(cx) {
-  if (!cx) return null;
-  const hasSleep = typeof cx.sleep === "function";
-  const hasAfter = typeof cx.timer?.after === "function";
-  if (!hasSleep && !hasAfter) return null;
-  return {
-    sleep: hasSleep ? (ms) => cx.sleep(ms) : null,
-    after: hasAfter ? (ms, cb) => cx.timer.after(ms, cb) : null,
-  };
+function clearTransientIdleTimer() {
+  if (_cancelTransientIdleTimer) {
+    _cancelTransientIdleTimer();
+    _cancelTransientIdleTimer = null;
+  }
 }
 
-function syncDefaultTimerProvider() {
-  for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
-    const entry = _modTimerEntries[i];
-    if (!entry?.disposed && typeof entry.provider?.after === "function") {
-      setDefaultTimerProvider(entry.provider);
-      return entry.provider;
+function touchTransientIdleTimer() {
+  clearTransientIdleTimer();
+  if (_daemonSyncOwner || !_daemonClient || (typeof checking === "function" && checking())) return;
+  _cancelTransientIdleTimer = scheduleSafeTimer(TRANSIENT_RPC_IDLE_MS, () => {
+    _cancelTransientIdleTimer = null;
+    if (_daemonSyncOwner || !_daemonClient) return;
+    if (_daemonClient.pendingCount?.() > 0) {
+      touchTransientIdleTimer();
+      return;
     }
-  }
-  if (typeof _syncTimerProvider?.after === "function") {
-    setDefaultTimerProvider(_syncTimerProvider);
-    return _syncTimerProvider;
-  }
-  for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
-    const entry = _modTimerEntries[i];
-    if (!entry?.disposed && typeof entry.provider?.sleep === "function") {
-      setDefaultTimerProvider(entry.provider);
-      return entry.provider;
-    }
-  }
-  if (typeof _syncTimerProvider?.sleep === "function") {
-    setDefaultTimerProvider(_syncTimerProvider);
-    return _syncTimerProvider;
-  }
-  for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
-    const entry = _modTimerEntries[i];
-    if (!entry?.disposed && entry.provider) {
-      setDefaultTimerProvider(entry.provider);
-      return entry.provider;
-    }
-  }
-  setDefaultTimerProvider(_syncTimerProvider);
-  return _syncTimerProvider;
-}
-
-/**
- * Binds a GPUI mod view context so KeepClient timers work without global setTimeout.
- */
-export function bindModTimerContext(cx) {
-  if ((typeof checking === "function" && checking()) || !cx) {
-    return () => {};
-  }
-  const entry = {
-    disposed: false,
-    provider: makeTimerProviderFromCx(cx),
-  };
-  _modTimerEntries.push(entry);
-  syncDefaultTimerProvider();
-
-  if (typeof cx.spawn === "function" && !entry.provider?.sleep) {
-    try {
-      cx.spawn(async (cAsync) => {
-        if (entry.disposed) return;
-        const asyncProv = makeTimerProviderFromCx(cAsync);
-        if (asyncProv) {
-          entry.provider = {
-            sleep: asyncProv.sleep
-              ? (ms) => {
-                  if (entry.disposed) return new Promise(() => {});
-                  return asyncProv.sleep(ms);
-                }
-              : null,
-            after: asyncProv.after || entry.provider?.after || null,
-          };
-          syncDefaultTimerProvider();
-        }
-      });
-    } catch {}
-  }
-
-  return () => {
-    entry.disposed = true;
-    const idx = _modTimerEntries.indexOf(entry);
-    if (idx >= 0) _modTimerEntries.splice(idx, 1);
-    syncDefaultTimerProvider();
-    releaseTransientRpcClient();
-  };
+    const stale = _daemonClient;
+    _daemonClient = null;
+    stale.disconnect({ keepReconnectFalse: true }).catch(() => {});
+  });
 }
 
 function clearOutboxRetryTimer() {
@@ -1999,16 +1414,12 @@ function scheduleOutboxRetry(cx = null) {
   }
   const delay = _outboxRetryBackoffMs;
   _outboxRetryBackoffMs = Math.min(OUTBOX_RETRY_MAX_MS, Math.round(_outboxRetryBackoffMs * 1.8));
-  _cancelOutboxRetryTimer = scheduleSafeTimer(
-    delay,
-    () => {
-      _cancelOutboxRetryTimer = null;
-      if (_daemonSyncOwner && _daemonClient && _daemonClient.isConnected() && readRpcOutbox().length > 0) {
-        flushDaemonRpcOutbox(cx).catch(() => {});
-      }
-    },
-    syncDefaultTimerProvider()
-  );
+  _cancelOutboxRetryTimer = scheduleSafeTimer(delay, () => {
+    _cancelOutboxRetryTimer = null;
+    if (_daemonSyncOwner && _daemonClient && _daemonClient.isConnected() && readRpcOutbox().length > 0) {
+      flushDaemonRpcOutbox(cx).catch(() => {});
+    }
+  });
 }
 
 function toRpcTargetParams(target) {
@@ -2104,7 +1515,30 @@ export async function flushDaemonRpcOutbox(cx = null) {
       const targetKey = entry.params?.machine || "local";
       if (blockedTargets.has(targetKey)) continue;
       try {
-        await _daemonClient.request(entry.method, entry.params || {});
+        const rpcRes = await _daemonClient.request(entry.method, entry.params || {});
+        if (rpcRes && typeof rpcRes === "object") {
+          const mAlias = entry.params?.machine || null;
+          mutateState((d) => {
+            if (rpcRes.thread && typeof rpcRes.thread === "object") {
+              const rawId = rpcRes.thread.id || entry.threadKey;
+              if (rawId) {
+                const tabKey = mAlias ? remoteScopedTabKey(mAlias, rawId) : rawId;
+                const snapObj = rpcRes.thread.snapshot
+                  ? { ...rpcRes.thread.snapshot, machine: mAlias ?? rpcRes.thread.snapshot.machine ?? null }
+                  : rpcRes.thread.snapshot;
+                d.threads[tabKey] = { ...rpcRes.thread, id: tabKey, snapshot: snapObj };
+                _pendingDeletedTabs.delete(tabKey);
+              }
+            } else if (rpcRes.project && typeof rpcRes.project === "object" && rpcRes.project.folder) {
+              const pKey = projectStorageKey(mAlias, rpcRes.project.folder);
+              d.projects[pKey] = { ...rpcRes.project, key: pKey, machine: mAlias };
+            } else if (rpcRes.removed === true && entry.projectKey) {
+              delete d.projects[entry.projectKey];
+            } else if (rpcRes.deleted === true && entry.threadKey) {
+              delete d.threads[entry.threadKey];
+            }
+          });
+        }
         removeOutboxEntryById(entry.id);
         flushed++;
       } catch (err) {
@@ -2112,8 +1546,12 @@ export async function flushDaemonRpcOutbox(cx = null) {
         const isTransient = TRANSIENT_OUTBOX_ERR_CODES.has(code);
         if (!isTransient || PERMANENT_OUTBOX_ERR_CODES.has(code)) {
           removeOutboxEntryById(entry.id);
-          if (!SILENT_OUTBOX_METHODS.has(entry.method) && !droppedUserFacingErr) {
-            droppedUserFacingErr = err?.message || code || t("daemon.offline");
+          if (
+            !SILENT_DROP_OUTBOX_ERR_CODES.has(code) &&
+            !SILENT_OUTBOX_METHODS.has(entry.method) &&
+            !droppedUserFacingErr
+          ) {
+            droppedUserFacingErr = code === "thread_busy" ? t("error.threadBusy") : formatDaemonError(err, entry.params?.machine);
           }
         } else {
           hasTransientBlocked = true;
@@ -2145,12 +1583,47 @@ export async function flushDaemonRpcOutbox(cx = null) {
   return flushed;
 }
 
-function applyPendingOutboxOverlay(threadsMap, projectsMap) {
-  const queue = readRpcOutbox();
-  if (queue.length === 0) return;
-  for (const entry of queue) {
+/**
+ * Pure read-time projection of pending RPC outbox mutations + UI flight hints onto daemon state.
+ * Never mutates shared("keep.state"); dropping an outbox item automatically rolls back UI state.
+ */
+function projectWithOutbox(rawThreads, rawProjects, queue = [], ui = null) {
+  const hasQueue = Array.isArray(queue) && queue.length > 0;
+  const hasFlight =
+    (ui?.resumingByTab && Object.keys(ui.resumingByTab).length > 0) ||
+    (ui?.unloadingByTab && Object.keys(ui.unloadingByTab).length > 0);
+  if (!hasQueue && !hasFlight) {
+    return { threads: rawThreads || {}, projects: rawProjects || {} };
+  }
+  const threadsMap = cloneThreadsMap(rawThreads);
+  const projectsMap = cloneShallowMap(rawProjects);
+
+  for (const [tabKey, r] of Object.entries(ui?.resumingByTab || {})) {
+    if (!r) continue;
+    const base = threadsMap[tabKey] || { id: tabKey, createdAt: r.startedAt || Date.now() };
+    threadsMap[tabKey] = {
+      ...base,
+      unloaded: false,
+      dormantPaneSynced: true,
+      resuming: r,
+    };
+  }
+  for (const [tabKey, u] of Object.entries(ui?.unloadingByTab || {})) {
+    if (!u) continue;
+    const base = threadsMap[tabKey] || { id: tabKey, createdAt: Date.now() };
+    threadsMap[tabKey] = {
+      ...base,
+      unloading: true,
+    };
+  }
+
+  for (const entry of queue || []) {
     if (!entry) continue;
-    if (threadsMap && entry.threadKey && entry.patch && typeof entry.patch === "object") {
+    if (entry.method === "thread.delete" && entry.threadKey) {
+      delete threadsMap[entry.threadKey];
+      continue;
+    }
+    if (entry.threadKey && entry.patch && typeof entry.patch === "object") {
       const existing = threadsMap[entry.threadKey];
       if (entry.method === "thread.mark_seen") {
         if (existing) {
@@ -2175,7 +1648,7 @@ function applyPendingOutboxOverlay(threadsMap, projectsMap) {
         };
       }
     }
-    if (projectsMap && entry.projectKey) {
+    if (entry.projectKey) {
       if (entry.projectRemove) {
         delete projectsMap[entry.projectKey];
       } else if (entry.projectPatch && typeof entry.projectPatch === "object") {
@@ -2186,6 +1659,7 @@ function applyPendingOutboxOverlay(threadsMap, projectsMap) {
       }
     }
   }
+  return { threads: threadsMap, projects: projectsMap };
 }
 
 function resolveDaemonTarget(machine = null) {
@@ -2211,8 +1685,9 @@ function ensureRpcClient() {
   }
   if (!_daemonClient) {
     _daemonClient = new KeepClient({
-      clientKind: "herdr-app",
+      clientKind: "herdr-mod-rpc",
       clientName: "herdr-keep",
+      subscribeEvents: false,
       autoReconnect: false,
     });
     _daemonClient.onStatus((st) => {
@@ -2221,173 +1696,82 @@ function ensureRpcClient() {
       }
     });
   }
+  if (!_daemonSyncOwner) touchTransientIdleTimer();
   return _daemonClient;
 }
 
-export function releaseTransientRpcClient() {
-  if (!_daemonSyncOwner && _daemonClient && _modTimerEntries.length === 0) {
-    _daemonClient.disconnect({ keepReconnectFalse: false }).catch(() => {});
+let _activeRpcDispatchCount = 0;
+let _rpcIdleWaiters = [];
+
+function notifyRpcIdleWaiters() {
+  if (_activeRpcDispatchCount > 0 || _rpcIdleWaiters.length === 0) return;
+  const waiters = _rpcIdleWaiters.splice(0, _rpcIdleWaiters.length);
+  for (const fn of waiters) {
+    try {
+      fn(true);
+    } catch {}
   }
 }
 
-export function pumpDaemonRpcBroker(cx = null) {
-  if (typeof checking === "function" && checking()) return;
-  if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected()) return;
-  const queue = shared(RPC_BROKER_REQ_KEY);
-  if (!Array.isArray(queue) || queue.length === 0) return;
-
-  const toRun = [];
-  for (const item of queue) {
-    if (!item?.id || !item?.method) continue;
-    if (_brokerInFlight.has(item.id)) continue;
-    _brokerInFlight.add(item.id);
-    toRun.push(item);
-  }
-  setShared(RPC_BROKER_REQ_KEY, []);
-  if (toRun.length === 0) return;
-
-  const writeResp = (id, payload) => {
-    const now = Date.now();
-    const prev = shared(RPC_BROKER_RESP_KEY);
-    const next = prev && typeof prev === "object" ? { ...prev } : {};
-    for (const [k, v] of Object.entries(next)) {
-      if (!v || now - (v.ts || 0) > RPC_BROKER_RESP_TTL_MS) {
-        delete next[k];
-      }
-    }
-    const entries = Object.entries(next);
-    if (entries.length >= 100) {
-      entries.sort((a, b) => (a[1]?.ts || 0) - (b[1]?.ts || 0));
-      for (let i = 0; i <= entries.length - 100; i++) {
-        delete next[entries[i][0]];
-      }
-    }
-    next[id] = { ...payload, ts: now };
-    setShared(RPC_BROKER_RESP_KEY, next);
-    cx?.notify?.();
-  };
-
-  for (const req of toRun) {
-    Promise.resolve()
-      .then(() => _daemonClient.request(req.method, req.params || {}, { timeoutMs: req.timeoutMs || 15000 }))
-      .then(
-        (result) => {
-          _brokerInFlight.delete(req.id);
-          writeResp(req.id, { ok: true, result: result ?? {} });
-        },
-        (err) => {
-          _brokerInFlight.delete(req.id);
-          writeResp(req.id, {
-            ok: false,
-            error: {
-              code: typeof err?.code === "string" ? err.code : "rpc_error",
-              message: err?.message || String(err || "RPC failed"),
-              details: err?.details ?? null,
-            },
-          });
-        }
-      );
-  }
-}
-
-function canUseDaemonRpcBroker() {
-  if (_daemonSyncOwner) return false;
-  const owner = shared(RPC_BROKER_OWNER_KEY);
-  const st = getDaemonStatus();
-  return Boolean(owner?.active && st?.status === "connected");
-}
-
-function removeBrokerReqById(id) {
-  const queue = shared(RPC_BROKER_REQ_KEY);
-  if (!Array.isArray(queue) || queue.length === 0) return false;
-  const filtered = queue.filter((item) => item?.id !== id);
-  if (filtered.length !== queue.length) {
-    setShared(RPC_BROKER_REQ_KEY, filtered);
-    return true;
-  }
-  return false;
-}
-
-function sendBrokeredRpc(method, params = {}, opts = {}) {
-  const timeoutMs = Math.max(100, Number(opts?.timeoutMs) || 15000);
-  const pickupGraceMs = Math.max(100, Number(opts?.pickupGraceMs) || RPC_BROKER_PICKUP_GRACE_MS);
-  const id = `brk-${Date.now()}-${++_brokerSeq}-${Math.random().toString(36).slice(2, 6)}`;
-  const startedAt = Date.now();
-  const prevQueue = Array.isArray(shared(RPC_BROKER_REQ_KEY)) ? shared(RPC_BROKER_REQ_KEY) : [];
-  setShared(RPC_BROKER_REQ_KEY, [...prevQueue, { id, method, params: params || {}, timeoutMs, createdAt: startedAt }]);
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let cancelPoll = null;
-    const cleanup = () => {
-      if (cancelPoll) {
-        cancelPoll();
-        cancelPoll = null;
-      }
+function waitForActiveRpcDispatches(timeoutMs = 1500) {
+  if (_activeRpcDispatchCount <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let done = false;
+    let cancelTimer = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      cancelTimer?.();
+      const idx = _rpcIdleWaiters.indexOf(finish);
+      if (idx >= 0) _rpcIdleWaiters.splice(idx, 1);
+      resolve(ok);
     };
-    const fallbackDirect = () => {
-      const client = ensureRpcClient();
-      if (!client || client._closed) {
-        reject(new KeepClientError("disconnected", "Daemon client unavailable"));
-        return;
-      }
-      client.request(method, params, opts).then(resolve, reject);
-    };
-    const poll = () => {
-      if (settled) return;
-      const resps = shared(RPC_BROKER_RESP_KEY);
-      if (resps && typeof resps === "object" && id in resps) {
-        settled = true;
-        cleanup();
-        const entry = resps[id];
-        const nextResps = { ...resps };
-        delete nextResps[id];
-        setShared(RPC_BROKER_RESP_KEY, nextResps);
-        if (entry?.ok) {
-          resolve(entry.result);
-        } else {
-          const eObj = entry?.error || {};
-          reject(new KeepClientError(eObj.code || "rpc_error", eObj.message || "RPC failed", eObj.details));
-        }
-        return;
-      }
-
-      const elapsed = Date.now() - startedAt;
-      const curQueue = shared(RPC_BROKER_REQ_KEY);
-      const stillQueued = Array.isArray(curQueue) && curQueue.some((item) => item?.id === id);
-      if (stillQueued && (!canUseDaemonRpcBroker() || elapsed >= pickupGraceMs)) {
-        settled = true;
-        cleanup();
-        removeBrokerReqById(id);
-        fallbackDirect();
-        return;
-      }
-      if (elapsed >= timeoutMs) {
-        settled = true;
-        cleanup();
-        removeBrokerReqById(id);
-        reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
-        return;
-      }
-      cancelPoll = scheduleSafeTimer(RPC_BROKER_POLL_MS, poll, syncDefaultTimerProvider());
-    };
-    cancelPoll = scheduleSafeTimer(RPC_BROKER_POLL_MS, poll, syncDefaultTimerProvider());
+    _rpcIdleWaiters.push(finish);
+    cancelTimer = scheduleSafeTimer(timeoutMs, () => finish(false));
   });
 }
 
-function sendDaemonRpc(fn) {
-  if (typeof checking === "function" && checking()) return Promise.resolve(null);
-  if (canUseDaemonRpcBroker()) {
-    const proxy = Object.create(KeepClient.prototype);
-    proxy.request = (method, params = {}, opts = {}) => sendBrokeredRpc(method, params, opts);
-    return Promise.resolve().then(() => fn(proxy));
+export async function releaseTransientRpcClient() {
+  if (_daemonSyncOwner || !_daemonClient || hasActiveModTimerEntries()) return;
+  const client = _daemonClient;
+  try {
+    await waitForActiveRpcDispatches(1500);
+    await client.waitForIdle(1500);
+    await waitForActiveRpcDispatches(250);
+  } catch {}
+  if (
+    !_daemonSyncOwner &&
+    _daemonClient === client &&
+    !hasActiveModTimerEntries() &&
+    _activeRpcDispatchCount === 0 &&
+    !(typeof client.isBusy === "function" ? client.isBusy() : client.pendingCount?.() > 0)
+  ) {
+    clearTransientIdleTimer();
+    _daemonClient = null;
+    await client.disconnect({ keepReconnectFalse: true }).catch(() => {});
   }
+}
+
+registerTimerDisposeHook(() => {
+  releaseTransientRpcClient().catch(() => {});
+});
+
+function sendDaemonRpc(fn, _opts = {}) {
+  if (typeof checking === "function" && checking()) return Promise.resolve(null);
   const client = ensureRpcClient();
   if (!client) return Promise.resolve(null);
-  return Promise.resolve().then(() => {
-    if (client !== _daemonClient || client._closed) return null;
-    return fn(client);
-  });
+  if (!_daemonSyncOwner) touchTransientIdleTimer();
+  _activeRpcDispatchCount++;
+  return Promise.resolve()
+    .then(() => {
+      if (client !== _daemonClient || client._closed) return null;
+      return fn(client);
+    })
+    .finally(() => {
+      _activeRpcDispatchCount = Math.max(0, _activeRpcDispatchCount - 1);
+      notifyRpcIdleWaiters();
+      if (!_daemonSyncOwner) touchTransientIdleTimer();
+    });
 }
 
 export function getDaemonClient() {
@@ -2543,8 +1927,16 @@ function mergeDormantSnapshots(primary, fallback, fallbackTitle = "Thread", spac
     isScratch: Boolean(p.isScratch ?? f.isScratch),
     title,
     capturedAt: p.capturedAt || f.capturedAt || Date.now(),
-    previewLines: (pLines.length > 0 ? pLines : fLines).slice(-8),
+    previewLines: (pLines.length > 0 ? pLines : fLines)
+      .slice(-DORMANT_PREVIEW_LINES)
+      .map((l) => stripAnsiAndControls(l)),
   };
+}
+
+function normalizeDeletedProjectKey(rawKey, mAlias) {
+  const s = String(rawKey || "").trim();
+  if (!s) return s;
+  return mAlias && s.startsWith("local::") ? `${mAlias}::${s.slice(7)}` : s;
 }
 
 function applyServerFullSnapshot(snapRes) {
@@ -2560,6 +1952,7 @@ function applyServerFullSnapshot(snapRes) {
   const mergedThreads = {};
   const mergedGit = {};
   const mergedPr = {};
+  const deletedProjectKeys = new Set();
   let mergedMachines = null;
   let mergedCleanup = null;
   let syncedLocal = null;
@@ -2574,6 +1967,11 @@ function applyServerFullSnapshot(snapRes) {
     if (mAlias) coveredRemoteAliases.add(mAlias);
     if (Number.isFinite(mSnap.head_seq)) {
       _lastSeqByCore.set(cid, mSnap.head_seq);
+    }
+
+    for (const delK of Array.isArray(mSnap.deleted_projects) ? mSnap.deleted_projects : []) {
+      const k = normalizeDeletedProjectKey(delK, mAlias);
+      if (k) deletedProjectKeys.add(k);
     }
 
     for (const pRec of Object.values(mSnap.projects || {})) {
@@ -2639,7 +2037,7 @@ function applyServerFullSnapshot(snapRes) {
   mutateState((d) => {
     if (pendingRemoteAliases.size > 0) {
       for (const [k, v] of Object.entries(d.projects || {})) {
-        if (v?.machine && pendingRemoteAliases.has(v.machine) && !mergedProjects[k]) {
+        if (v?.machine && pendingRemoteAliases.has(v.machine) && !mergedProjects[k] && !deletedProjectKeys.has(k)) {
           mergedProjects[k] = { ...v };
         }
       }
@@ -2647,7 +2045,7 @@ function applyServerFullSnapshot(snapRes) {
         const slashIdx = k.indexOf("/");
         const aliasFromKey = slashIdx > 0 ? k.slice(0, slashIdx) : null;
         const alias = v?.snapshot?.machine || aliasFromKey;
-        if (alias && pendingRemoteAliases.has(alias) && !mergedThreads[k]) {
+        if (alias && pendingRemoteAliases.has(alias) && !mergedThreads[k] && !_pendingDeletedTabs.has(k)) {
           mergedThreads[k] = v.snapshot ? { ...v, snapshot: { ...v.snapshot } } : { ...v };
         }
       }
@@ -2662,7 +2060,6 @@ function applyServerFullSnapshot(snapRes) {
         }
       }
     }
-    applyPendingOutboxOverlay(mergedThreads, mergedProjects);
     d.projects = mergedProjects;
     d.threads = mergedThreads;
     d.gitCache = mergedGit;
@@ -2691,10 +2088,15 @@ function applySingleMachineSnapshot(coreId, mSnap) {
   if (Number.isFinite(mSnap.head_seq)) _lastSeqByCore.set(coreId, mSnap.head_seq);
   _syncedMachines.add(isLocal ? "local" : mAlias || "local");
 
+  const deletedProjectKeys = new Set();
+  for (const delK of Array.isArray(mSnap.deleted_projects) ? mSnap.deleted_projects : []) {
+    const k = normalizeDeletedProjectKey(delK, mAlias);
+    if (k) deletedProjectKeys.add(k);
+  }
+
   mutateState((d) => {
-    // Remove previous entries belonging to this host before applying fresh host snapshot
     for (const [k, v] of Object.entries(d.projects)) {
-      if ((v?.machine ?? null) === mAlias) delete d.projects[k];
+      if ((v?.machine ?? null) === mAlias || deletedProjectKeys.has(k)) delete d.projects[k];
     }
     for (const [k, v] of Object.entries(d.gitCache)) {
       if ((v?.machine ?? null) === mAlias) delete d.gitCache[k];
@@ -2736,7 +2138,6 @@ function applySingleMachineSnapshot(coreId, mSnap) {
     }
     if (isLocal && Array.isArray(mSnap.machines)) d.machines = mSnap.machines;
     if (isLocal && mSnap.cleanup) d.cleanup = { ...d.cleanup, ...mSnap.cleanup };
-    applyPendingOutboxOverlay(d.threads, d.projects);
   });
 
   if (mSnap.settings) {
@@ -2785,16 +2186,24 @@ function applyStatePatchEvent(ev) {
     return;
   }
 
+  let wokeDormantCheck = null;
+  const tabKey =
+    kind === "upsert_thread" && payload
+      ? (mAlias ? remoteScopedTabKey(mAlias, payload.id || entityId) : (payload.id || entityId))
+      : kind === "delete_thread"
+        ? (mAlias ? remoteScopedTabKey(mAlias, entityId) : entityId)
+        : null;
+  const prevThread = tabKey ? rawDomainState().threads?.[tabKey] || null : null;
+
   mutateState((d) => {
     if (kind === "upsert_project" && payload?.folder) {
       const pKey = projectStorageKey(mAlias, payload.folder);
       d.projects[pKey] = { ...payload, key: pKey, machine: mAlias };
     } else if (kind === "remove_project") {
-      const remKey = mAlias && entityId.startsWith("local::") ? `${mAlias}::${entityId.slice(7)}` : entityId;
+      const remKey = normalizeDeletedProjectKey(entityId, mAlias);
       delete d.projects[remKey];
       delete d.projects[entityId];
-    } else if (kind === "upsert_thread" && payload) {
-      const tabKey = mAlias ? remoteScopedTabKey(mAlias, payload.id || entityId) : (payload.id || entityId);
+    } else if (kind === "upsert_thread" && payload && tabKey) {
       const snapObj = payload.snapshot
         ? { ...payload.snapshot, machine: mAlias ?? payload.snapshot.machine ?? null }
         : payload.snapshot;
@@ -2803,34 +2212,60 @@ function applyStatePatchEvent(ev) {
       if (!payload.unloaded || payload.dormantPaneSynced) {
         _dormantAckPending.delete(tabKey);
       }
-    } else if (kind === "delete_thread") {
-      const tabKey = mAlias ? remoteScopedTabKey(mAlias, entityId) : entityId;
+      if (
+        prevThread &&
+        prevThread.snoozedUntil != null &&
+        !prevThread.wokeFromSnooze &&
+        payload.wokeFromSnooze === true
+      ) {
+        wokeDormantCheck = { tabKey, unloaded: Boolean(payload.unloaded), machine: mAlias };
+      }
+    } else if (kind === "delete_thread" && tabKey) {
       delete d.threads[tabKey];
       _dormantAckPending.delete(tabKey);
-      if (tabKey) _pendingDeletedTabs.add(tabKey);
-      if (d.ui.viewingSettledTab === tabKey) d.ui.viewingSettledTab = null;
+      _pendingDeletedTabs.add(tabKey);
     } else if (kind === "upsert_git_cache" && payload?.cwd) {
       d.gitCache[locKey(mAlias, payload.cwd)] = { ...payload, machine: mAlias };
     } else if (kind === "upsert_pr_cache" && payload?.root && payload?.branch) {
       d.prCache[prCacheKey(mAlias, payload.root, payload.branch)] = { ...payload, machine: mAlias };
     }
-    applyPendingOutboxOverlay(d.threads, d.projects);
   });
-  if (kind === "delete_thread" && _daemonSyncOwner) {
-    const tabKey = mAlias ? remoteScopedTabKey(mAlias, entityId) : entityId;
-    if (tabKey) closeDeletedTabsInHost([tabKey]);
+
+  if (tabKey && ((kind === "upsert_thread" && !payload?.unloaded) || kind === "delete_thread")) {
+    const curUi = getUi();
+    if (curUi.resumingByTab?.[tabKey] || curUi.unloadingByTab?.[tabKey] || (kind === "delete_thread" && curUi.viewingSettledTab === tabKey)) {
+      mutateUi((u) => {
+        if (u.resumingByTab) delete u.resumingByTab[tabKey];
+        if (u.unloadingByTab) delete u.unloadingByTab[tabKey];
+        if (kind === "delete_thread" && u.viewingSettledTab === tabKey) u.viewingSettledTab = null;
+      });
+    }
+  }
+
+  if (wokeDormantCheck && _daemonSyncOwner) {
+    run("tab.unsettle", { id: wokeDormantCheck.tabKey });
+    if (wokeDormantCheck.unloaded && getMachineSettings(wokeDormantCheck.machine).autoResumeOnUnsettle) {
+      resumeThread(wokeDormantCheck.tabKey);
+    }
+  }
+
+  if (kind === "delete_thread" && _daemonSyncOwner && tabKey) {
+    closeDeletedTabsInHost([tabKey]);
   }
 }
 
-async function syncSnapshotFromDaemon(cx = null) {
+async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
   if (!_daemonClient || !_daemonClient.isConnected()) return;
   if (_daemonSnapshotPromise) return _daemonSnapshotPromise;
   _daemonSnapshotPromise = (async () => {
+    _syncBuffering = true;
+    _bufferedSyncEvents = [];
     try {
-      await flushDaemonRpcOutbox(cx);
       const localCid = _daemonClient.statusInfo?.localCoreId || null;
       const lastSeq = localCid ? _lastSeqByCore.get(localCid) : undefined;
-      if (localCid && localCid === _lastSyncedLocalCoreId && Number.isFinite(lastSeq) && lastSeq > 0) {
+      let didDeltaLocal = false;
+
+      if (!forceFull && localCid && localCid === _lastSyncedLocalCoreId && Number.isFinite(lastSeq) && lastSeq > 0) {
         try {
           const deltaRes = await _daemonClient.syncSince(null, lastSeq);
           if (deltaRes?.mode === "delta" && Array.isArray(deltaRes.events)) {
@@ -2848,30 +2283,84 @@ async function syncSnapshotFromDaemon(cx = null) {
               _lastSeqByCore.set(evCid, deltaRes.head_seq);
             }
             _syncedMachines.add("local");
-            refreshDaemonPeers().catch(() => {});
-            reconcileDormantPanes();
-            syncHostChrome();
-            cx?.notify?.();
-            return;
-          }
-          if (deltaRes?.mode === "snapshot" && deltaRes.snapshot) {
+            didDeltaLocal = true;
+          } else if (deltaRes?.mode === "snapshot" && deltaRes.snapshot) {
             applySingleMachineSnapshot(deltaRes.core_id || localCid, deltaRes.snapshot);
             _syncedMachines.add("local");
-            refreshDaemonPeers().catch(() => {});
-            reconcileDormantPanes();
-            syncHostChrome();
-            cx?.notify?.();
-            return;
+            didDeltaLocal = true;
           }
         } catch {}
       }
-      const snapRes = await _daemonClient.getSnapshot(null);
-      applyServerFullSnapshot(snapRes);
-      _syncedMachines.add("local");
+
+      if (didDeltaLocal) {
+        const connectedPeers = getDaemonPeers().filter(
+          (p) => p?.name && p.state === "connected" && !p.protocol_mismatch
+        );
+        if (connectedPeers.length > 0) {
+          await Promise.all(
+            connectedPeers.map((peer) =>
+              _daemonClient
+                .getSnapshot({ machine: peer.name })
+                .then((res) => {
+                  if (res?.snapshot) {
+                    applySingleMachineSnapshot(res.core_id || peer.core_id, res.snapshot);
+                  } else if (res?.machines) {
+                    for (const [cid, ms] of Object.entries(res.machines)) {
+                      if (ms && ms.machine) applySingleMachineSnapshot(cid, ms);
+                    }
+                  }
+                })
+                .catch(() => {})
+            )
+          );
+        }
+        refreshDaemonPeers().catch(() => {});
+      } else {
+        const snapRes = await _daemonClient.getSnapshot(null);
+        applyServerFullSnapshot(snapRes);
+        _syncedMachines.add("local");
+      }
+
+      // Drain buffered live events in sequence order; any gap triggers one bounded full resync.
+      const pendingEvents = _bufferedSyncEvents;
+      _bufferedSyncEvents = [];
+      _syncBuffering = false;
+      let gapDetected = false;
+      for (const ev of pendingEvents) {
+        if (ev.event === "sync.reset_required") {
+          gapDetected = true;
+          break;
+        }
+        if (ev.event === "state.snapshot") {
+          applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+          continue;
+        }
+        if (ev.event !== "state.patch") continue;
+        const cid = ev.core_id || ev.data?.core_id || null;
+        const seq = Number.isFinite(ev.seq) ? ev.seq : ev.data?.seq;
+        const prevSeq = cid ? _lastSeqByCore.get(cid) : undefined;
+        if (prevSeq != null && Number.isFinite(seq)) {
+          if (seq <= prevSeq) continue;
+          if (seq > prevSeq + 1) {
+            gapDetected = true;
+            break;
+          }
+        }
+        applyStatePatchEvent(ev);
+      }
+      if (gapDetected && _daemonClient && _daemonClient.isConnected()) {
+        const resyncSnap = await _daemonClient.getSnapshot(null).catch(() => null);
+        if (resyncSnap) applyServerFullSnapshot(resyncSnap);
+      }
+
+      await flushDaemonRpcOutbox(cx);
+      syncToastTimer(cx);
       reconcileDormantPanes();
       syncHostChrome();
       cx?.notify?.();
     } catch {} finally {
+      _syncBuffering = false;
+      _bufferedSyncEvents = [];
       _daemonSnapshotPromise = null;
     }
   })();
@@ -2883,12 +2372,6 @@ export function markTabSeen(tabId, seenTurn = 0) {
   const meta = getState().threads?.[tabId];
   const nextSeen = Math.max(Number(seenTurn) || 0, meta?.lastTurn || 0);
   if (!meta?.unread && (meta?.seenTurn || 0) >= nextSeen) return;
-  mutateState((d) => {
-    if (d.threads[tabId]) {
-      d.threads[tabId].unread = false;
-      d.threads[tabId].seenTurn = nextSeen;
-    }
-  });
   const m = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.mark_seen",
@@ -2965,7 +2448,12 @@ export function reconcileDormantPanes() {
           isScratch: Boolean(snap.isScratch),
           title: snap.title || meta.title || "Thread",
           capturedAt: snap.capturedAt || now,
-          previewLines: Array.isArray(snap.previewLines) ? snap.previewLines.slice(-8) : [],
+          previewLines: Array.isArray(snap.previewLines)
+            ? snap.previewLines.slice(-DORMANT_PREVIEW_LINES).map((l) => stripAnsiAndControls(l))
+            : [],
+          ...(Array.isArray(snap.secondaryPanes) && snap.secondaryPanes.length > 0
+            ? { secondaryPanes: snap.secondaryPanes }
+            : {}),
         };
         _dormantAckPending.set(tabId, now);
         run("pane.split", {
@@ -2978,21 +2466,18 @@ export function reconcileDormantPanes() {
         for (const p of [...termPanes, ...legacyDormantPanes]) {
           run("pane.close", { pane: p.pane });
         }
-        mutateState((d) => {
-          if (d.threads[tabId]) {
-            d.threads[tabId].unloaded = true;
-            if (d.threads[tabId].unloadedAt == null) d.threads[tabId].unloadedAt = now;
-            d.threads[tabId].dormantPaneSynced = true;
-            d.threads[tabId].pendingClosePanes = [];
-          }
-        });
         _dormantAckPending.delete(tabId);
         const m = getTabMachine(tabId);
         enqueueDaemonMutation({
           method: "thread.ack_dormant_pane",
           params: { ...toRpcTargetParams(resolveDaemonTarget(m)), tab_id: wireTabIdForMachine(tabId, m) },
           threadKey: tabId,
-          patch: { dormantPaneSynced: true },
+          patch: {
+            unloaded: true,
+            unloadedAt: meta.unloadedAt ?? now,
+            dormantPaneSynced: true,
+            pendingClosePanes: [],
+          },
           dedupeKey: `ack_dormant:${tabId}`,
         });
       }
@@ -3000,11 +2485,36 @@ export function reconcileDormantPanes() {
       for (const dp of [...dormantPanes, ...legacyDormantPanes]) {
         run("pane.close", { pane: dp.pane });
       }
-      if (meta.resuming) {
-        mutateState((d) => {
-          if (d.threads[tabId]) d.threads[tabId].resuming = null;
+      if (meta.resuming || getUi().resumingByTab?.[tabId]) {
+        mutateUi((u) => {
+          if (u.resumingByTab) delete u.resumingByTab[tabId];
         });
       }
+    }
+  }
+  // Sweep orphaned or timed-out resumingByTab hints (e.g. tab closed before terminal spawned)
+  const uiResuming = getUi().resumingByTab;
+  if (uiResuming && typeof uiResuming === "object") {
+    const staleKeys = [];
+    for (const [rKey, rVal] of Object.entries(uiResuming)) {
+      if (!liveTabs.has(rKey)) {
+        staleKeys.push(rKey);
+        continue;
+      }
+      const rPanes = panesByTab.get(rKey) || [];
+      const rTermPanes = rPanes.filter((p) => p.terminal);
+      const rDormantPanes = rPanes.filter((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
+      if (!_resumingTabs.has(rKey) && rTermPanes.length > 0 && rDormantPanes.length === 0) {
+        staleKeys.push(rKey);
+      } else if (rTermPanes.length === 0 && now - (rVal?.startedAt || 0) >= 8000) {
+        staleKeys.push(rKey);
+      }
+    }
+    if (staleKeys.length > 0) {
+      mutateUi((u) => {
+        if (!u.resumingByTab) return;
+        for (const k of staleKeys) delete u.resumingByTab[k];
+      });
     }
   }
   syncHostChrome();
@@ -3054,25 +2564,28 @@ export function startDaemonSync(cx = null) {
   _localStartInFlight = false;
   _outboxFlushRunning = false;
   _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
+  _syncBuffering = false;
+  _bufferedSyncEvents = [];
   clearOutboxRetryTimer();
-  _syncTimerProvider = makeTimerProviderFromCx(cx);
-  syncDefaultTimerProvider();
+  setSyncTimerProviderFromCx(cx);
   _daemonClient = new KeepClient({
     clientKind: "herdr-app",
     clientName: "herdr-keep",
+    subscribeEvents: true,
     autoReconnect: true,
   });
 
   _syncUnsubStatus = _daemonClient.onStatus((st) => {
     setShared("keep.daemonStatus", st);
     if (st.status === "connected") {
-      setShared(RPC_BROKER_OWNER_KEY, { active: true, ts: Date.now() });
-      pumpDaemonRpcBroker(cx);
       syncSnapshotFromDaemon(cx);
     } else {
-      setShared(RPC_BROKER_OWNER_KEY, { active: false, ts: Date.now() });
       syncHostChrome();
-      if (st.status === "disconnected" && (st.errorCode === "daemon_offline" || st.errorCode === "connect_failed")) {
+      if (
+        st.status === "disconnected" &&
+        (st.errorCode === "daemon_offline" || st.errorCode === "connect_failed") &&
+        st.lastFailure?.errorCode !== "unauthorized"
+      ) {
         maybeAutoStartLocalDaemon();
       }
     }
@@ -3081,11 +2594,23 @@ export function startDaemonSync(cx = null) {
 
   _syncUnsubEvent = _daemonClient.onEvent((ev) => {
     if (!ev || ev.type !== "event") return;
+    if (ev.event === "sync.reset_required") {
+      syncSnapshotFromDaemon(cx, { forceFull: true });
+      return;
+    }
     if (ev.event === "state.snapshot") {
-      applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
-      flushDaemonRpcOutbox(cx).catch(() => {});
+      if (_syncBuffering) {
+        _bufferedSyncEvents.push(ev);
+      } else {
+        applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+        flushDaemonRpcOutbox(cx).catch(() => {});
+      }
     } else if (ev.event === "state.patch") {
-      applyStatePatchEvent(ev);
+      if (_syncBuffering) {
+        _bufferedSyncEvents.push(ev);
+      } else {
+        applyStatePatchEvent(ev);
+      }
     } else if (ev.event === "peer.status" && ev.data) {
       const peers = [...getDaemonPeers()];
       const idx = peers.findIndex((p) => p.core_id === ev.data.core_id || p.name === ev.data.name);
@@ -3112,20 +2637,18 @@ export function startDaemonSync(cx = null) {
 export function stopDaemonSync({ disconnect = true } = {}) {
   _daemonSyncOwner = false;
   clearOutboxRetryTimer();
-  _syncTimerProvider = null;
-  syncDefaultTimerProvider();
+  clearTransientIdleTimer();
+  clearSyncTimerProvider();
   try { _syncUnsubStatus?.(); } catch {}
   try { _syncUnsubEvent?.(); } catch {}
   _syncUnsubStatus = null;
   _syncUnsubEvent = null;
+  _syncBuffering = false;
+  _bufferedSyncEvents = [];
   _dormantAckPending.clear();
   _pendingDeletedTabs.clear();
   _tabCloseRequestedAt.clear();
   _syncedMachines.clear();
-  _brokerInFlight.clear();
-  setShared(RPC_BROKER_OWNER_KEY, { active: false, ts: Date.now() });
-  setShared(RPC_BROKER_REQ_KEY, []);
-  setShared(RPC_BROKER_RESP_KEY, {});
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;
@@ -3166,25 +2689,59 @@ export async function refreshDaemonPeers() {
   return getDaemonPeers();
 }
 
-export function getState() {
+const DEFAULT_UI_STATE = {
+  searchQuery: "",
+  projectFilter: null,
+  settledVisibleCount: 10,
+  expandedOlderSettled: false,
+  collapsedSections: {},
+  removedProjectKeys: [],
+  viewingSettledTab: null,
+  rightPanelTab: "diff",
+  toast: null,
+  undoStack: [],
+  lastAgent: null,
+  dismissedPeerAlerts: [],
+  resumingByTab: {},
+  unloadingByTab: {},
+};
+
+function normalizeUiState(rawUi) {
+  const src = rawUi && typeof rawUi === "object" ? rawUi : {};
+  return {
+    ...DEFAULT_UI_STATE,
+    ...src,
+    collapsedSections: { ...(src.collapsedSections || {}) },
+    removedProjectKeys: Array.isArray(src.removedProjectKeys) ? [...src.removedProjectKeys] : [],
+    undoStack: Array.isArray(src.undoStack) ? [...src.undoStack] : [],
+    dismissedPeerAlerts: Array.isArray(src.dismissedPeerAlerts) ? [...src.dismissedPeerAlerts] : [],
+    resumingByTab: src.resumingByTab && typeof src.resumingByTab === "object" ? { ...src.resumingByTab } : {},
+    unloadingByTab: src.unloadingByTab && typeof src.unloadingByTab === "object" ? { ...src.unloadingByTab } : {},
+    toast: src.toast ? { ...src.toast } : null,
+  };
+}
+
+export function getUi() {
+  const uiRaw = shared("keep.ui");
+  if (uiRaw && typeof uiRaw === "object") return normalizeUiState(uiRaw);
+  const legacyUi = shared("keep.state")?.ui;
+  return normalizeUiState(legacyUi);
+}
+
+export function mutateUi(fn) {
+  const draft = getUi();
+  const res = fn(draft);
+  const next = normalizeUiState(res === undefined ? draft : res);
+  setShared("keep.ui", next);
+  return next;
+}
+
+function rawDomainState() {
   const raw = shared("keep.state");
   if (raw && typeof raw === "object") {
     return {
       threads: raw.threads && typeof raw.threads === "object" ? raw.threads : {},
       projects: raw.projects && typeof raw.projects === "object" ? raw.projects : {},
-      ui: {
-        searchQuery: "",
-        projectFilter: null,
-        settledVisibleCount: 10,
-        expandedOlderSettled: false,
-        collapsedSections: {},
-        removedProjectKeys: [],
-        viewingSettledTab: null,
-        rightPanelTab: "diff",
-        toast: null,
-        undoStack: [],
-        ...(raw.ui || {}),
-      },
       cleanup: { lastRun: null, running: false, ...(raw.cleanup || {}) },
       prCache: raw.prCache && typeof raw.prCache === "object" ? raw.prCache : {},
       gitCache: raw.gitCache && typeof raw.gitCache === "object" ? raw.gitCache : {},
@@ -3194,22 +2751,25 @@ export function getState() {
   return {
     threads: {},
     projects: {},
-    ui: {
-      searchQuery: "",
-      projectFilter: null,
-      settledVisibleCount: 10,
-      expandedOlderSettled: false,
-      collapsedSections: {},
-      removedProjectKeys: [],
-      viewingSettledTab: null,
-      rightPanelTab: "diff",
-      toast: null,
-      undoStack: [],
-    },
     cleanup: { lastRun: null, running: false },
     prCache: {},
     gitCache: {},
     machines: [],
+  };
+}
+
+export function getState() {
+  const raw = rawDomainState();
+  const ui = getUi();
+  const { threads, projects } = projectWithOutbox(raw.threads, raw.projects, readRpcOutbox(), ui);
+  return {
+    threads,
+    projects,
+    ui,
+    cleanup: raw.cleanup,
+    prCache: raw.prCache,
+    gitCache: raw.gitCache,
+    machines: raw.machines,
   };
 }
 
@@ -3238,26 +2798,33 @@ function cloneShallowMap(raw) {
 }
 
 export function mutateState(fn) {
-  const cur = getState();
+  const raw = rawDomainState();
+  const startUi = getUi();
+  const uiSnapshot = JSON.stringify(startUi);
   const draft = {
-    threads: cloneThreadsMap(cur.threads),
-    projects: cloneShallowMap(cur.projects),
-    ui: {
-      ...cur.ui,
-      collapsedSections: { ...(cur.ui?.collapsedSections || {}) },
-      removedProjectKeys: Array.isArray(cur.ui?.removedProjectKeys) ? [...cur.ui.removedProjectKeys] : [],
-      undoStack: Array.isArray(cur.ui?.undoStack) ? [...cur.ui.undoStack] : [],
-      toast: cur.ui?.toast ? { ...cur.ui.toast } : null,
-    },
-    cleanup: { ...(cur.cleanup || {}) },
-    prCache: { ...(cur.prCache || {}) },
-    gitCache: { ...(cur.gitCache || {}) },
-    machines: Array.isArray(cur.machines) ? [...cur.machines] : [],
+    threads: cloneThreadsMap(raw.threads),
+    projects: cloneShallowMap(raw.projects),
+    ui: normalizeUiState(startUi),
+    cleanup: { ...(raw.cleanup || {}) },
+    prCache: { ...(raw.prCache || {}) },
+    gitCache: { ...(raw.gitCache || {}) },
+    machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
   };
   const res = fn(draft);
   const next = res === undefined ? draft : res;
-  setShared("keep.state", next);
-  return next;
+  if (next.ui && JSON.stringify(next.ui) !== uiSnapshot) {
+    setShared("keep.ui", normalizeUiState(next.ui));
+  }
+  const cleanState = {
+    threads: next.threads && typeof next.threads === "object" ? next.threads : {},
+    projects: next.projects && typeof next.projects === "object" ? next.projects : {},
+    cleanup: { lastRun: null, running: false, ...(next.cleanup || {}) },
+    prCache: next.prCache && typeof next.prCache === "object" ? next.prCache : {},
+    gitCache: next.gitCache && typeof next.gitCache === "object" ? next.gitCache : {},
+    machines: Array.isArray(next.machines) ? next.machines : [],
+  };
+  setShared("keep.state", cleanState);
+  return { ...cleanState, ui: getUi() };
 }
 
 export function batchMutateCache({ gitUpdates = null, prUpdates = null } = {}) {
@@ -3271,9 +2838,46 @@ export function batchMutateCache({ gitUpdates = null, prUpdates = null } = {}) {
 }
 
 export function setUi(patch) {
-  return mutateState((st) => {
-    st.ui = { ...st.ui, ...patch };
-  });
+  return mutateUi((ui) => ({ ...ui, ...(patch || {}) }));
+}
+
+export function syncToastTimer(cx = null) {
+  if (typeof checking === "function" && checking()) return;
+  const toast = getUi().toast;
+  if (!toast) {
+    if (_cancelToastTimer) {
+      _cancelToastTimer();
+      _cancelToastTimer = null;
+    }
+    _toastScheduledId = null;
+    return;
+  }
+  const expiresAt = Number(toast.expiresAt) || (Number(toast.createdAt) || Date.now()) + 5000;
+  const remaining = expiresAt - Date.now();
+  if (remaining <= 0) {
+    clearToast();
+    try { cx?.notify?.(); } catch {}
+    return;
+  }
+  if (_cancelToastTimer && _toastScheduledId === toast.id) return;
+  if (_cancelToastTimer) {
+    _cancelToastTimer();
+    _cancelToastTimer = null;
+  }
+  const tid = toast.id;
+  _toastScheduledId = tid;
+  _cancelToastTimer = scheduleSafeTimer(
+    remaining,
+    () => {
+      _cancelToastTimer = null;
+      _toastScheduledId = null;
+      if (getUi().toast?.id === tid) {
+        clearToast();
+        try { cx?.notify?.(); } catch {}
+      }
+    },
+    cx ? makeTimerProviderFromCx(cx) : null
+  );
 }
 
 export function showToast(message, undoAction = null) {
@@ -3282,18 +2886,10 @@ export function showToast(message, undoAction = null) {
     _cancelToastTimer();
     _cancelToastTimer = null;
   }
+  _toastScheduledId = null;
   const now = Date.now();
-  mutateState((st) => {
-    st.ui.toast = { id, message, undoAction, createdAt: now, expiresAt: now + 5000 };
-  });
-  if (!(typeof checking === "function" && checking())) {
-    _cancelToastTimer = scheduleSafeTimer(5000, () => {
-      _cancelToastTimer = null;
-      if (getState().ui.toast?.id === id) {
-        clearToast();
-      }
-    });
-  }
+  setUi({ toast: { id, message, undoAction, createdAt: now, expiresAt: now + 5000 } });
+  syncToastTimer(null);
 }
 
 export function clearToast() {
@@ -3301,7 +2897,189 @@ export function clearToast() {
     _cancelToastTimer();
     _cancelToastTimer = null;
   }
+  _toastScheduledId = null;
   setUi({ toast: null });
+}
+
+export function formatReasonCode(code) {
+  const s = String(code || "").trim();
+  if (!s) return "";
+  const map = {
+    manual: "reason.manual",
+    pr_dialog: "reason.prDialog",
+    pr_merged: "reason.prMerged",
+    auto_age: "reason.autoAge",
+    herdr: "reason.herdr",
+    not_installed: "reason.notInstalled",
+    peer_not_installed: "reason.peerNotInstalled",
+    peer_offline: "reason.peerOffline",
+    target_offline: "reason.targetOffline",
+    daemon_offline: "reason.daemonOffline",
+    connect_failed: "reason.connectFailed",
+    unauthorized: "reason.unauthorized",
+    server_too_old: "reason.serverTooOld",
+    client_too_old: "reason.clientTooOld",
+    version_mismatch: "reason.versionMismatch",
+    protocol_mismatch: "reason.protocolMismatch",
+    ssh_failed: "reason.sshFailed",
+    timeout: "reason.timeout",
+    thread_busy: "reason.threadBusy",
+  };
+  const key = map[s];
+  if (key) {
+    const tr = t(key);
+    if (tr !== key) return tr;
+  }
+  return s.replace(/_/g, " ");
+}
+
+export function formatDaemonError(err, machine = null) {
+  const code = typeof err?.code === "string" ? err.code : "";
+  const host = machine || formatLocalMachineScope();
+  if (code === "unauthorized") return t("banner.unauthorizedMsg");
+  if (code === "thread_busy") return t("error.threadBusy");
+  if (code === "server_too_old" || code === "client_too_old") {
+    return t("banner.versionMismatchMsg", {
+      host: machine || t("common.thisComputer"),
+      reason: err?.message || code,
+    });
+  }
+  if (code === "peer_offline" || code === "target_offline" || code === "daemon_offline" || code === "connect_failed" || code === "disconnected") {
+    return t("daemon.offlineOn", { host });
+  }
+  return err?.message || formatReasonCode(code) || t("daemon.offlineOn", { host });
+}
+
+export function resolveTabContext(tabId, { exactFirst = true, machine = null } = {}) {
+  const st = getState();
+  const allSpaces = spaces();
+  const allPanes = panes();
+  const sId = String(tabId || "").trim();
+  if (!sId) return { tabId: "", meta: null, space: null, tab: null, machine: machine || null, panes: [] };
+  const norm = normalizeTabId(sId);
+
+  let space = null;
+  let tab = null;
+  if (exactFirst) {
+    for (const sp of allSpaces) {
+      if (machine && (sp.machine ?? null) !== machine) continue;
+      const foundTab = (sp.tabs || []).find((tb) => tb.id === sId);
+      if (foundTab) {
+        space = sp;
+        tab = foundTab;
+        break;
+      }
+    }
+  }
+  if (!tab) {
+    for (const sp of allSpaces) {
+      if (machine && (sp.machine ?? null) !== machine) continue;
+      const foundTab = (sp.tabs || []).find((tb) => tb.id === sId || normalizeTabId(tb.id) === norm);
+      if (foundTab) {
+        space = sp;
+        tab = foundTab;
+        break;
+      }
+    }
+  }
+  const effMachine = space ? (space.machine ?? null) : (machine || (sId.includes("/") ? sId.slice(0, sId.indexOf("/")) : null));
+  let meta = st.threads?.[sId] || null;
+  if (!meta && effMachine) {
+    meta = st.threads?.[remoteScopedTabKey(effMachine, norm)] || null;
+  }
+  if (!meta && !effMachine) {
+    meta = st.threads?.[norm] || null;
+  }
+  if (!meta) {
+    for (const [k, v] of Object.entries(st.threads || {})) {
+      if (normalizeTabId(k) !== norm) continue;
+      const vm = v?.snapshot?.machine ?? (k.includes("/") ? k.slice(0, k.indexOf("/")) : null);
+      if (effMachine && vm && vm !== effMachine) continue;
+      meta = v;
+      break;
+    }
+  }
+  const tabKey = tab?.id || meta?.id || sId;
+  const tabPanes = allPanes.filter(
+    (p) => p && (p.tab === tabKey || (p.tab === sId) || (normalizeTabId(p.tab) === norm && (!effMachine || !p.tab.includes("/") || p.tab.startsWith(`${effMachine}/`))))
+  );
+  return {
+    tabId: tabKey,
+    meta,
+    space,
+    tab,
+    machine: effMachine ?? meta?.snapshot?.machine ?? null,
+    panes: tabPanes,
+  };
+}
+
+export function computeBannerModel(stArg = null, focusArg = null, spacesArg = null) {
+  const nextState = stArg || getState();
+  const activeFocused = focusArg || focused();
+  const allSpaces = spacesArg || spaces();
+  const now = Date.now();
+  const dStatus = getDaemonStatus();
+  const dPeers = getDaemonPeers();
+  const dismissed = new Set(Array.isArray(nextState.ui?.dismissedPeerAlerts) ? nextState.ui.dismissedPeerAlerts : []);
+
+  const ctx = activeFocused?.tab ? resolveTabContext(activeFocused.tab, { exactFirst: true }) : null;
+  const curMeta = ctx?.meta || (activeFocused?.tab ? nextState.threads?.[activeFocused.tab] : null);
+  const activeSpace =
+    ctx?.space ||
+    (activeFocused?.tab ? allSpaces.find((sp) => sp.tabs?.some((tb) => tb.id === activeFocused.tab)) : null);
+  const activeMachine = activeSpace?.machine ?? curMeta?.snapshot?.machine ?? null;
+
+  const isUnauthorized = dStatus.status === "error" && dStatus.errorCode === "unauthorized";
+  const isIncompatible = dStatus.status === "incompatible";
+  const activeFailCode = dStatus.errorCode || dStatus.lastFailure?.errorCode || null;
+  const isDaemonDisconnected =
+    !isUnauthorized &&
+    !isIncompatible &&
+    (dStatus.status === "disconnected" || (dStatus.status === "connecting" && Boolean(dStatus.lastFailure))) &&
+    (activeFailCode === "daemon_offline" || activeFailCode === "connect_failed" || activeFailCode === "disconnected");
+
+  const peerAlertKey = (p) => `${p?.core_id || p?.name || "peer"}:${p?.state || ""}:${p?.error_code || ""}`;
+  const problemPeer =
+    dPeers.find((p) => {
+      if (p?.protocol_mismatch || p?.state === "not_installed" || p?.error_code === "not_installed") {
+        return !dismissed.has(peerAlertKey(p));
+      }
+      if (
+        activeMachine &&
+        p?.name === activeMachine &&
+        (p?.state === "unreachable" || p?.state === "reconnecting" || p?.state === "offline")
+      ) {
+        return !dismissed.has(peerAlertKey(p));
+      }
+      return false;
+    }) || null;
+
+  let threadBanner = null;
+  if (curMeta && activeFocused?.tab) {
+    if (curMeta.wokeFromSnooze) {
+      threadBanner = { kind: "woke", tabId: activeFocused.tab, meta: curMeta, isUnloaded: Boolean(curMeta.unloaded) };
+    } else if (curMeta.snoozedUntil && curMeta.snoozedUntil > now) {
+      threadBanner = { kind: "snoozed", tabId: activeFocused.tab, meta: curMeta, until: curMeta.snoozedUntil };
+    } else if (curMeta.settled) {
+      threadBanner = { kind: "settled", tabId: activeFocused.tab, meta: curMeta };
+    }
+  }
+
+  let kind = null;
+  if (isUnauthorized) kind = "unauthorized";
+  else if (isIncompatible) kind = "incompatible";
+  else if (isDaemonDisconnected) kind = "disconnected";
+  else if (problemPeer) kind = "peer_problem";
+  else if (threadBanner) kind = threadBanner.kind;
+
+  return {
+    visible: Boolean(kind),
+    kind,
+    daemonStatus: dStatus,
+    problemPeer,
+    problemPeerAlertKey: problemPeer ? peerAlertKey(problemPeer) : null,
+    threadBanner,
+  };
 }
 
 // =========================================================================
@@ -3446,27 +3224,6 @@ export function formatDurationCompact(ms) {
 // Exact Herdr Keep State Machine: Status priority & Shelf classification
 // =========================================================================
 
-export function normalizePaneStatus(pane, term, agent = null) {
-  if (!pane && !term && !agent) return null;
-  const rawTermSt = typeof term?.status === "object" && term.status !== null ? term.status.state : term?.status;
-  const st = agent?.status ?? pane?.status ?? rawTermSt ?? null;
-  const state = term?.state || "live";
-  if (state === "finished" || term?.exit_code > 0 || term?.reason === "failed") {
-    if (term?.exit_code && term.exit_code !== 0 && term?.reason !== "killed") return "failed";
-  }
-  if (st === "blocked") {
-    const screenText = String(agent?.title || term?.title || pane?.title || "").toLowerCase();
-    if (screenText.includes("question") || screenText.includes("choose") || screenText.includes("select")) {
-      return "awaiting_input";
-    }
-    return "pending_approval";
-  }
-  if (st === "working") return "working";
-  if (st === "done") return "completed";
-  if (st === "idle") return "idle";
-  return null;
-}
-
 const STATUS_RANK = {
   pending_approval: 9,
   awaiting_input: 8,
@@ -3484,11 +3241,31 @@ export function pickHighestStatus(panesOfTab, termMap, agentMap = null, tab = nu
   let bestRank = 0;
   let bestAgent = null;
   let maxTurn = 0;
-  for (const p of panesOfTab) {
-    const term = p.terminal ? termMap.get(p.terminal) : null;
+  for (const p of panesOfTab || []) {
+    const term = p.terminal ? termMap?.get(p.terminal) : null;
     const agent = p.terminal && agentMap ? agentMap.get(p.terminal) : null;
     if (term?.turn && term.turn > maxTurn) maxTurn = term.turn;
-    const norm = normalizePaneStatus(p, term, agent);
+    const rawTermSt = typeof term?.status === "object" && term?.status !== null ? term.status.state : term?.status;
+    const st = agent?.status ?? p?.status ?? rawTermSt ?? null;
+    const statusKindRaw = String(term?.status_kind ?? term?.status?.kind ?? agent?.status_kind ?? "").trim().toLowerCase();
+    const state = term?.state || "live";
+    let norm = null;
+    if (
+      (state === "finished" || (term?.exit_code != null && term.exit_code > 0) || term?.reason === "failed") &&
+      term?.exit_code &&
+      term.exit_code !== 0 &&
+      term?.reason !== "killed"
+    ) {
+      norm = "failed";
+    } else if (st === "blocked") {
+      norm = statusKindRaw === "question" ? "awaiting_input" : "pending_approval";
+    } else if (st === "working") {
+      norm = "working";
+    } else if (st === "done") {
+      norm = "completed";
+    } else if (st === "idle") {
+      norm = "idle";
+    }
     const r = norm ? STATUS_RANK[norm] || 0 : 0;
     if (r > bestRank) {
       bestRank = r;
@@ -3729,22 +3506,41 @@ export async function resolveProjectsBaseDir(machine = null, machineHome = null,
   return best || `${baseHome === "/" ? "" : baseHome}/workspace`;
 }
 
+const NON_CLONE_WEB_ROUTE_RE =
+  /^(?:issues|pull|pulls|blob|tree|commit|commits|releases|actions|wiki|settings|merge_requests|src|compare)$/i;
+
 export function parseGitCloneUrl(raw) {
   const s = String(raw || "").trim();
-  if (!s || /\s/.test(s)) return null;
+  if (!s || s.startsWith("-") || /\s/.test(s)) return null;
   let pathPart = null;
-  const protoMatch = /^(?:(?:https?|ssh|git):\/\/[^/]+|file:\/\/)\/(.+)$/i.exec(s);
+  let isHttp = false;
+  const protoMatch = /^(?:(https?)|(ssh|git)):\/\/([^/]+)\/(.+)$/i.exec(s);
   if (protoMatch) {
-    pathPart = protoMatch[1];
+    const authority = protoMatch[3];
+    const hostPort = authority.includes("@") ? authority.slice(authority.lastIndexOf("@") + 1) : authority;
+    const host = hostPort.startsWith("[") ? hostPort : hostPort.split(":")[0];
+    if (!host || host.startsWith("-") || /[=\\]/.test(host)) return null;
+    isHttp = Boolean(protoMatch[1]);
+    pathPart = protoMatch[4];
   } else {
-    const scpMatch = /^(?:[a-zA-Z0-9._-]+@)?[a-zA-Z0-9.-]+:([^/].*)$/.exec(s);
-    if (scpMatch && !/^[a-zA-Z]:/.test(s)) {
-      pathPart = scpMatch[1];
+    const fileMatch = /^file:\/\/\/(.+)$/i.exec(s);
+    if (fileMatch) {
+      pathPart = fileMatch[1];
+    } else {
+      const scpMatch = /^(?:[a-zA-Z0-9._-]+@)?([a-zA-Z0-9][a-zA-Z0-9.-]*):([^/].*)$/.exec(s);
+      if (scpMatch && !/^[a-zA-Z]:/.test(s) && scpMatch[2].includes("/")) {
+        pathPart = scpMatch[2];
+      }
     }
   }
   if (!pathPart) return null;
   const cleaned = pathPart.split(/[?#]/)[0].replace(/\/+$/, "");
-  const seg = cleaned.split("/").filter(Boolean).pop() || "";
+  const segments = cleaned.split("/").filter(Boolean);
+  if (segments.length === 0) return null;
+  if (isHttp && segments.some((segment) => NON_CLONE_WEB_ROUTE_RE.test(segment))) {
+    return null;
+  }
+  const seg = segments.pop() || "";
   const repoName = seg.replace(/\.git$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
   if (!repoName || repoName === "." || repoName === "..") return null;
   return { url: s, repoName };
@@ -3952,7 +3748,7 @@ export async function listMachineFiles(dirPath, on = null, opts = {}) {
 export async function fetchGitDiff(cwd, on = null) {
   const target = String(cwd || "").trim();
   if (!target || (typeof checking === "function" && checking())) {
-    return { cwd: target, repoRoot: null, statusLines: [], diffLines: [] };
+    return { cwd: target, repoRoot: null, statusLines: [], diffLines: [], truncated: false, error: null };
   }
   try {
     const res = await sendDaemonRpc((c) => c.fsDiff(target, resolveDaemonTarget(on)));
@@ -3962,10 +3758,28 @@ export async function fetchGitDiff(cwd, on = null) {
         repoRoot: res.repoRoot || null,
         statusLines: Array.isArray(res.statusLines) ? res.statusLines : [],
         diffLines: Array.isArray(res.diffLines) ? res.diffLines : [],
+        truncated: Boolean(res.truncated),
+        error: res.error || null,
       };
     }
-  } catch {}
-  return { cwd: target, repoRoot: null, statusLines: [], diffLines: [] };
+  } catch (e) {
+    return {
+      cwd: target,
+      repoRoot: null,
+      statusLines: [],
+      diffLines: [],
+      truncated: false,
+      error: formatDaemonError(e, on),
+    };
+  }
+  return {
+    cwd: target,
+    repoRoot: null,
+    statusLines: [],
+    diffLines: [],
+    truncated: false,
+    error: formatDaemonError(null, on),
+  };
 }
 
 export async function readMachineFile(rawPath, on = null, maxBytes = 524288) {
@@ -3975,9 +3789,19 @@ export async function readMachineFile(rawPath, on = null, maxBytes = 524288) {
   }
   try {
     const res = await sendDaemonRpc((c) => c.fsRead(target, maxBytes, resolveDaemonTarget(on)));
-    if (res && typeof res === "object") return res;
-  } catch {}
-  return null;
+    if (res && typeof res === "object") {
+      return {
+        ...res,
+        path: res.path || target,
+        truncated: Boolean(res.truncated),
+        binary: Boolean(res.binary),
+        error: res.error || null,
+      };
+    }
+  } catch (e) {
+    return { path: target, truncated: false, binary: false, error: formatDaemonError(e, on) };
+  }
+  return { path: target, truncated: false, binary: false, error: formatDaemonError(null, on) };
 }
 
 export async function probeMachineAgents(on = null) {
@@ -3998,7 +3822,11 @@ export async function probeMachineAgents(on = null) {
 }
 
 export async function listMachinePrs(locs = []) {
-  if (typeof checking === "function" && checking()) return [];
+  if (typeof checking === "function" && checking()) {
+    const empty = [];
+    empty.errors = [];
+    return empty;
+  }
   const byMachine = new Map();
   for (const loc of locs || []) {
     if (!loc?.dir) continue;
@@ -4007,19 +3835,30 @@ export async function listMachinePrs(locs = []) {
     byMachine.get(mk).push(loc.dir);
   }
   const found = [];
+  const errors = [];
   const seenUrls = new Set();
   await Promise.all(
     Array.from(byMachine.entries()).map(async ([machine, folders]) => {
       try {
         const res = await sendDaemonRpc((c) => c.prList(folders, resolveDaemonTarget(machine)));
+        if (Array.isArray(res?.errors)) {
+          for (const errItem of res.errors) {
+            if (errItem) errors.push({ machine, message: typeof errItem === "string" ? errItem : errItem.message || String(errItem) });
+          }
+        } else if (res?.error) {
+          errors.push({ machine, message: String(res.error) });
+        }
         for (const pr of res?.prs || []) {
           if (!pr?.url || seenUrls.has(pr.url)) continue;
           seenUrls.add(pr.url);
           found.push({ ...pr, machine });
         }
-      } catch {}
+      } catch (e) {
+        errors.push({ machine, message: formatDaemonError(e, machine) });
+      }
     })
   );
+  found.errors = errors;
   return found;
 }
 
@@ -4066,51 +3905,49 @@ export function registerProject({ name, folder, machine = null, color = undefine
   const now = Date.now();
   const fallbackName = normFolder === "/" ? "/" : normFolder.split("/").filter(Boolean).pop() || "Project";
   const finalName = String(name || "").trim() || fallbackName;
-  let saved = null;
-  mutateState((draft) => {
-    const prev = draft.projects[key];
-    const existingColors = Object.entries(draft.projects)
-      .filter(([k]) => k !== key)
-      .map(([, v]) => v?.color)
-      .filter(Boolean);
-    const resolvedColor =
-      color !== undefined
-        ? color || pickDistinctProjectColor(existingColors, normFolder)
-        : prev?.color || pickDistinctProjectColor(existingColors, normFolder);
-    saved = {
-      ...(prev || {}),
-      key,
-      name: customName === true ? finalName : prev?.customName ? prev.name : finalName,
-      customName: customName !== undefined ? Boolean(customName) : Boolean(prev?.customName),
-      folder: normFolder,
-      machine: targetMachine,
-      color: resolvedColor,
-      customColor: customColor !== undefined ? Boolean(customColor) : Boolean(prev?.customColor),
-      faviconPath: faviconPath !== undefined ? faviconPath : prev?.faviconPath || "",
-      faviconCheckedAt: prev?.faviconCheckedAt || 0,
-      createdAt: prev?.createdAt || now,
-      updatedAt: now,
-    };
-    draft.projects[key] = saved;
-    if (Array.isArray(draft.ui.removedProjectKeys)) {
-      draft.ui.removedProjectKeys = draft.ui.removedProjectKeys.filter((k) => k !== key);
-    }
-  });
+  const prev = stNow.projects?.[key];
+  const existingColors = Object.entries(stNow.projects || {})
+    .filter(([k]) => k !== key)
+    .map(([, v]) => v?.color)
+    .filter(Boolean);
+  const resolvedColor =
+    color !== undefined
+      ? color || pickDistinctProjectColor(existingColors, normFolder)
+      : prev?.color || pickDistinctProjectColor(existingColors, normFolder);
+  const saved = {
+    ...(prev || {}),
+    key,
+    name: customName === true ? finalName : prev?.customName ? prev.name : finalName,
+    customName: customName !== undefined ? Boolean(customName) : Boolean(prev?.customName),
+    folder: normFolder,
+    machine: targetMachine,
+    color: resolvedColor,
+    customColor: customColor !== undefined ? Boolean(customColor) : Boolean(prev?.customColor),
+    faviconPath: faviconPath !== undefined ? faviconPath : prev?.faviconPath || "",
+    faviconCheckedAt: prev?.faviconCheckedAt || 0,
+    createdAt: prev?.createdAt || now,
+    updatedAt: now,
+  };
+  if (Array.isArray(stNow.ui?.removedProjectKeys) && stNow.ui.removedProjectKeys.includes(key)) {
+    mutateUi((u) => {
+      u.removedProjectKeys = (u.removedProjectKeys || []).filter((k) => k !== key);
+    });
+  }
   enqueueDaemonMutation({
     method: "project.upsert",
     params: {
       ...toRpcTargetParams(resolveDaemonTarget(targetMachine)),
       folder: normFolder,
-      name: saved?.name || finalName,
-      custom_name: saved?.customName,
-      color: saved?.color,
-      custom_color: saved?.customColor,
+      name: saved.name || finalName,
+      custom_name: saved.customName,
+      color: saved.color,
+      custom_color: saved.customColor,
       allow_home_git: Boolean(allowHomeGit),
     },
     projectKey: key,
     projectPatch: saved,
   });
-  return saved;
+  return getState().projects[key] || saved;
 }
 
 function resolvePersistedProjectTarget(projectKey) {
@@ -4130,32 +3967,29 @@ export function setProjectColor(projectKey, colorHexOrNull = null) {
   const hit = resolvePersistedProjectTarget(projectKey);
   if (!hit) return null;
   const { proj, pKey } = hit;
-  let updatedProj = null;
-  mutateState((draft) => {
-    const existing = draft.projects[pKey];
-    const otherColors = Object.entries(draft.projects)
-      .filter(([k]) => k !== pKey)
-      .map(([, v]) => v?.color)
-      .filter(Boolean);
-    const nextColor = colorHexOrNull
-      ? String(colorHexOrNull).trim()
-      : pickDistinctProjectColor(otherColors, proj.folder || proj.name);
-    updatedProj = {
-      key: pKey,
-      name: existing?.name || proj.name || "Project",
-      customName: Boolean(existing?.customName),
-      folder: existing?.folder || canonicalComparePath(proj.folder, proj.machine ?? null),
-      machine: proj.machine ?? null,
-      faviconPath: existing?.faviconPath || proj.faviconPath || "",
-      faviconCheckedAt: existing?.faviconCheckedAt || 0,
-      createdAt: existing?.createdAt || proj.createdAt || Date.now(),
-      updatedAt: Date.now(),
-      ...(existing || {}),
-      color: nextColor,
-      customColor: Boolean(colorHexOrNull),
-    };
-    draft.projects[pKey] = updatedProj;
-  });
+  const st = getState();
+  const existing = st.projects?.[pKey];
+  const otherColors = Object.entries(st.projects || {})
+    .filter(([k]) => k !== pKey)
+    .map(([, v]) => v?.color)
+    .filter(Boolean);
+  const nextColor = colorHexOrNull
+    ? String(colorHexOrNull).trim()
+    : pickDistinctProjectColor(otherColors, proj.folder || proj.name);
+  const updatedProj = {
+    key: pKey,
+    name: existing?.name || proj.name || "Project",
+    customName: Boolean(existing?.customName),
+    folder: existing?.folder || canonicalComparePath(proj.folder, proj.machine ?? null),
+    machine: proj.machine ?? null,
+    faviconPath: existing?.faviconPath || proj.faviconPath || "",
+    faviconCheckedAt: existing?.faviconCheckedAt || 0,
+    createdAt: existing?.createdAt || proj.createdAt || Date.now(),
+    updatedAt: Date.now(),
+    ...(existing || {}),
+    color: nextColor,
+    customColor: Boolean(colorHexOrNull),
+  };
   const m = proj.machine ?? null;
   const wireColor = colorHexOrNull ? String(colorHexOrNull).trim() : null;
   enqueueDaemonMutation({
@@ -4164,7 +3998,7 @@ export function setProjectColor(projectKey, colorHexOrNull = null) {
     projectKey: pKey,
     projectPatch: updatedProj,
   });
-  return getState().projects[pKey] || null;
+  return getState().projects[pKey] || updatedProj;
 }
 
 export function renameProject(projectKey, newName) {
@@ -4173,29 +4007,26 @@ export function renameProject(projectKey, newName) {
   const hit = resolvePersistedProjectTarget(projectKey);
   if (!hit) return null;
   const { proj, pKey } = hit;
-  let updatedProj = null;
-  mutateState((draft) => {
-    const existing = draft.projects[pKey];
-    const otherColors = Object.entries(draft.projects)
-      .filter(([k]) => k !== pKey)
-      .map(([, v]) => v?.color)
-      .filter(Boolean);
-    updatedProj = {
-      key: pKey,
-      folder: existing?.folder || canonicalComparePath(proj.folder, proj.machine ?? null),
-      machine: proj.machine ?? null,
-      color: existing?.color || proj.color || pickDistinctProjectColor(otherColors, proj.folder || cleanName),
-      customColor: Boolean(existing?.customColor),
-      faviconPath: existing?.faviconPath || proj.faviconPath || "",
-      faviconCheckedAt: existing?.faviconCheckedAt || 0,
-      createdAt: existing?.createdAt || proj.createdAt || Date.now(),
-      ...(existing || {}),
-      name: cleanName,
-      customName: true,
-      updatedAt: Date.now(),
-    };
-    draft.projects[pKey] = updatedProj;
-  });
+  const st = getState();
+  const existing = st.projects?.[pKey];
+  const otherColors = Object.entries(st.projects || {})
+    .filter(([k]) => k !== pKey)
+    .map(([, v]) => v?.color)
+    .filter(Boolean);
+  const updatedProj = {
+    key: pKey,
+    folder: existing?.folder || canonicalComparePath(proj.folder, proj.machine ?? null),
+    machine: proj.machine ?? null,
+    color: existing?.color || proj.color || pickDistinctProjectColor(otherColors, proj.folder || cleanName),
+    customColor: Boolean(existing?.customColor),
+    faviconPath: existing?.faviconPath || proj.faviconPath || "",
+    faviconCheckedAt: existing?.faviconCheckedAt || 0,
+    createdAt: existing?.createdAt || proj.createdAt || Date.now(),
+    ...(existing || {}),
+    name: cleanName,
+    customName: true,
+    updatedAt: Date.now(),
+  };
   for (const spId of proj.spaceIds || []) {
     run("space.rename", { id: spId, name: cleanName });
   }
@@ -4206,7 +4037,7 @@ export function renameProject(projectKey, newName) {
     projectKey: pKey,
     projectPatch: updatedProj,
   });
-  return getState().projects[pKey] || null;
+  return getState().projects[pKey] || updatedProj;
 }
 
 export function openLocalFolder(folder, machine = null) {
@@ -4272,29 +4103,18 @@ export function removeProject(projectKey, { closeSpaces = false } = {}) {
   const st = getState();
   const s = getSettings();
   const allSpaces = spaces();
-  const groupingMode = s.sidebarProjectGroupingMode || "repository";
   const proj = getAllProjects(st, allSpaces, s).find((p) => p.key === projectKey || p.persistedKey === projectKey);
   const targetSpaces = proj ? proj.spaceIds || [] : [];
   const pKey = proj?.persistedKey || (proj?.folder ? projectStorageKey(proj.machine, proj.folder) : projectKey);
 
-  mutateState((draft) => {
-    delete draft.projects[projectKey];
-    if (pKey) delete draft.projects[pKey];
-    if (proj?.folder) {
-      const mNorm = normalizeFolderPath(proj.folder);
-      for (const [k, v] of Object.entries(draft.projects)) {
-        if ((v.machine ?? null) === (proj.machine ?? null) && normalizeFolderPath(v.folder) === mNorm) {
-          delete draft.projects[k];
-        }
-      }
-    }
+  mutateUi((u) => {
     if (!closeSpaces && targetSpaces.length > 0 && pKey) {
-      const removed = new Set(draft.ui.removedProjectKeys || []);
+      const removed = new Set(u.removedProjectKeys || []);
       removed.add(pKey);
-      draft.ui.removedProjectKeys = Array.from(removed);
+      u.removedProjectKeys = Array.from(removed);
     }
-    if (draft.ui.projectFilter === projectKey || draft.ui.projectFilter === pKey) {
-      draft.ui.projectFilter = null;
+    if (u.projectFilter === projectKey || u.projectFilter === pKey) {
+      u.projectFilter = null;
     }
   });
 
@@ -4494,7 +4314,7 @@ export function cleanHarnessTitle(raw, { cwd = "", spaceFolder = "" } = {}) {
   const cwdLeaf = folderLeafName(cwd);
   const spaceLeaf = folderLeafName(spaceFolder);
   if ((cwdLeaf && s === cwdLeaf) || (spaceLeaf && s === spaceLeaf)) return "";
-  return s.length > 84 ? `${s.slice(0, 83)}…` : s;
+  return [...s].length > 84 ? `${codePointSlice(s, 0, 83)}…` : s;
 }
 
 function isAutoTabPlaceholder(tabName, spaceName = "") {
@@ -4579,6 +4399,7 @@ export async function readSessionJsonlTitle(agentKind, sessionFile, machine = nu
 
 export function resetAutoTitle(tabId) {
   if (!tabId) return null;
+  const existing = getState().threads[tabId];
   const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId));
   const tab = sp?.tabs?.find((tb) => tb.id === tabId);
   const tabPanes = panes().filter((p) => p.tab === tabId);
@@ -4587,24 +4408,22 @@ export function resetAutoTitle(tabId) {
     cwd: sp?.folder || "",
     spaceFolder: sp?.folder || "",
   });
-  mutateState((draft) => {
-    const m = draft.threads[tabId];
-    if (!m) return;
-    m.titleSource = "auto";
-    m._lastSeenTabName = tab?.named ? tab.name || "" : "";
-    m.title =
-      liveTitle ||
-      m.jsonlTitle ||
-      (sp?.name && sp.name !== "No project" ? sp.name : null) ||
-      (tab?.name && tab.name !== String(tab?.index) ? tab.name : `Thread ${tab?.index || 1}`);
-    m.updatedAt = Date.now();
-  });
+  const cleanTitleFallback =
+    liveTitle ||
+    existing?.jsonlTitle ||
+    (sp?.name && sp.name !== "No project" ? sp.name : null) ||
+    (tab?.name && tab.name !== String(tab?.index) ? tab.name : `Thread ${tab?.index || 1}`);
   const machine = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.rename",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), title: null },
     threadKey: tabId,
-    patch: { titleSource: "auto" },
+    dedupeKey: `rename:${tabId}`,
+    patch: {
+      titleSource: "auto",
+      _lastSeenTabName: tab?.named ? tab.name || "" : "",
+      title: cleanTitleFallback,
+    },
   });
   showToast(t("toast.titleAutoRestored"));
   return getState().threads[tabId] || null;
@@ -4612,8 +4431,34 @@ export function resetAutoTitle(tabId) {
 
 export function classifyThread(tab, space, meta, settings, st, panesOfTab, termMap, nowMs = Date.now(), agentMap = null, cArg = null) {
   const c = cArg || C();
-  const { status: liveStatus, agentKind: liveAgent, maxTurn } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
-  const agentKind = meta?.snapshot?.agent || liveAgent || detectAgentKind(panesOfTab[0]?.program) || "shell";
+  const hasLiveTermPane = panesOfTab.some((p) => p.terminal && termMap?.get(p.terminal)?.state !== "finished");
+  const hasDormantPane = panesOfTab.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
+  let { status: liveStatus, agentKind: liveAgent, maxTurn } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
+  const statusKind = meta?.statusKind || null;
+  if (liveStatus === "pending_approval" && (statusKind === "question" || statusKind === "awaiting_input")) {
+    liveStatus = "awaiting_input";
+  } else if (!liveStatus && meta?.lastStatus && meta.lastStatus !== "idle" && hasLiveTermPane) {
+    liveStatus =
+      meta.lastStatus === "blocked"
+        ? statusKind === "question" || statusKind === "awaiting_input"
+          ? "awaiting_input"
+          : "pending_approval"
+        : meta.lastStatus;
+  }
+
+  const snapValidAgent = meta?.snapshot?.agent && meta.snapshot.agent !== "shell" ? meta.snapshot.agent : null;
+  const liveValidAgent = liveAgent && liveAgent !== "shell" ? liveAgent : null;
+  const storedValidAgent = meta?.lastKnownAgent && meta.lastKnownAgent !== "shell" ? meta.lastKnownAgent : null;
+  const progAgent = detectAgentKind(panesOfTab[0]?.program);
+  const agentKind =
+    snapValidAgent ||
+    liveValidAgent ||
+    storedValidAgent ||
+    liveAgent ||
+    progAgent ||
+    meta?.snapshot?.agent ||
+    meta?.lastKnownAgent ||
+    "shell";
   const agent = agentMeta(agentKind, c);
   const machine = space?.machine ?? meta?.snapshot?.machine ?? null;
   const leadPane = panesOfTab[0] || null;
@@ -4631,8 +4476,6 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
       null
     : null;
 
-  const hasLiveTermPane = panesOfTab.some((p) => p.terminal && termMap?.get(p.terminal)?.state !== "finished");
-  const hasDormantPane = panesOfTab.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
   const isUnloaded = !hasLiveTermPane && (Boolean(meta?.unloaded) || hasDormantPane);
   const settled = Boolean(meta?.settled);
   const pinned = meta?.pinnedAt != null;
@@ -4760,6 +4603,9 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
     isBlocked,
     unread,
     liveStatus,
+    statusKind,
+    statusMsg: meta?.statusMsg || null,
+    statusProgress: meta?.statusProgress ?? null,
     badge,
     shelf,
     createdAt: meta?.createdAt || nowMs,
@@ -4814,19 +4660,7 @@ export function pinThread(tabId) {
   const now = Date.now();
   const machine = getTabMachine(tabId);
   const ms = getMachineSettings(machine);
-  mutateState((st) => {
-    const m = st.threads[tabId] || { id: tabId, createdAt: now };
-    m.pinnedAt = now;
-    m.snoozedUntil = null;
-    m.snoozedAt = null;
-    m.wokeFromSnooze = false;
-    m.settled = false;
-    m.settledAt = null;
-    m.settledReason = null;
-    m.settledWhileWorking = false;
-    m.updatedAt = now;
-    st.threads[tabId] = m;
-  });
+  const wasUnloaded = Boolean(getState().threads[tabId]?.unloaded);
   run("tab.unsettle", { id: tabId });
   enqueueDaemonMutation({
     method: "thread.pin",
@@ -4844,10 +4678,10 @@ export function pinThread(tabId) {
       settledWhileWorking: false,
     },
   });
-  const m = getState().threads[tabId];
-  if (m?.unloaded && ms.autoResumeOnUnsettle) {
-    resumeThread(tabId);
+  if (wasUnloaded && ms.autoResumeOnUnsettle) {
+    return resumeThread(tabId);
   }
+  return false;
 }
 
 export function unpinThread(tabId, skipConfirm = false) {
@@ -4862,13 +4696,6 @@ export function unpinThread(tabId, skipConfirm = false) {
     return;
   }
   const machine = getTabMachine(tabId);
-  mutateState((st) => {
-    const m = st.threads[tabId];
-    if (m) {
-      m.pinnedAt = null;
-      m.updatedAt = Date.now();
-    }
-  });
   enqueueDaemonMutation({
     method: "thread.pin",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), pinned: false },
@@ -4881,32 +4708,14 @@ export function unpinThread(tabId, skipConfirm = false) {
 export function settleThread(tabId, reason = "manual") {
   const now = Date.now();
   const machine = getTabMachine(tabId);
+  const existing = getState().threads[tabId];
   const tabPanes = panes().filter((p) => p.tab === tabId);
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   const agentMap = new Map(agents().map((a) => [a.address, a]));
   const { status, maxTurn } = pickHighestStatus(tabPanes, termMap, agentMap, null);
   const isCurrentlyActive = status === "working" || status === "pending_approval" || status === "awaiting_input";
-  let nextLastTurn = maxTurn || 0;
-  let nextSeenTurn = maxTurn || 0;
-  mutateState((st) => {
-    const m = st.threads[tabId] || { id: tabId, createdAt: now };
-    m.settled = true;
-    m.settledAt = now;
-    m.settledReason = reason;
-    m.settledWhileWorking = isCurrentlyActive;
-    if (status && status !== "idle") m.lastStatus = status;
-    m.lastTurn = Math.max(m.lastTurn || 0, maxTurn || 0);
-    m.seenTurn = Math.max(m.seenTurn || 0, m.lastTurn || 0);
-    m.unread = false;
-    m.snoozedUntil = null;
-    m.snoozedAt = null;
-    m.wokeFromSnooze = false;
-    m.pinnedAt = null;
-    m.updatedAt = now;
-    nextLastTurn = m.lastTurn;
-    nextSeenTurn = m.seenTurn;
-    st.threads[tabId] = m;
-  });
+  const nextLastTurn = Math.max(existing?.lastTurn || 0, maxTurn || 0);
+  const nextSeenTurn = Math.max(existing?.seenTurn || 0, nextLastTurn);
   const activeTab = focused()?.tab;
   if (tabId && tabId !== activeTab) {
     run("tab.settle", { id: tabId });
@@ -4934,20 +4743,10 @@ export function settleThread(tabId, reason = "manual") {
 }
 
 export function unsettleThread(tabId, { skipAutoResume = false } = {}) {
-  const now = Date.now();
   const machine = getTabMachine(tabId);
   const ms = getMachineSettings(machine);
-  let shouldResume = false;
-  mutateState((st) => {
-    const m = st.threads[tabId] || { id: tabId, createdAt: now };
-    m.settled = false;
-    m.settledAt = null;
-    m.settledReason = null;
-    m.settledWhileWorking = false;
-    m.updatedAt = now;
-    st.threads[tabId] = m;
-    shouldResume = !skipAutoResume && Boolean(m.unloaded && ms.autoResumeOnUnsettle);
-  });
+  const existing = getState().threads[tabId];
+  const shouldResume = !skipAutoResume && Boolean(existing?.unloaded && ms.autoResumeOnUnsettle);
   run("tab.unsettle", { id: tabId });
   enqueueDaemonMutation({
     method: "thread.settle",
@@ -4957,26 +4756,14 @@ export function unsettleThread(tabId, { skipAutoResume = false } = {}) {
     patch: { settled: false, settledAt: null, settledReason: null, settledWhileWorking: false },
   });
   if (shouldResume) {
-    resumeThread(tabId);
+    return resumeThread(tabId);
   }
+  return false;
 }
 
 export function snoozeThread(tabId, untilMs) {
   const now = Date.now();
   const machine = getTabMachine(tabId);
-  const ms = getMachineSettings(machine);
-  mutateState((st) => {
-    const m = st.threads[tabId] || { id: tabId, createdAt: now };
-    m.snoozedUntil = untilMs;
-    m.snoozedAt = now;
-    m.wokeFromSnooze = false;
-    m.settled = false;
-    m.settledAt = null;
-    m.settledWhileWorking = false;
-    m.pinnedAt = null;
-    m.updatedAt = now;
-    st.threads[tabId] = m;
-  });
   run("tab.settle", { id: tabId });
   enqueueDaemonMutation({
     method: "thread.snooze",
@@ -4993,29 +4780,13 @@ export function snoozeThread(tabId, untilMs) {
       pinnedAt: null,
     },
   });
-  if (ms.unloadSnoozedWhenIdle) {
-    unloadThread(tabId);
-  }
 }
 
 export function wakeThread(tabId) {
-  const now = Date.now();
   const machine = getTabMachine(tabId);
   const ms = getMachineSettings(machine);
-  let shouldResume = false;
-  mutateState((st) => {
-    const m = st.threads[tabId] || { id: tabId, createdAt: now };
-    m.snoozedUntil = null;
-    m.snoozedAt = null;
-    m.wokeFromSnooze = false;
-    m.settled = false;
-    m.settledAt = null;
-    m.settledReason = null;
-    m.settledWhileWorking = false;
-    m.updatedAt = now;
-    st.threads[tabId] = m;
-    shouldResume = Boolean(m.unloaded && ms.autoResumeOnUnsettle);
-  });
+  const existing = getState().threads[tabId];
+  const shouldResume = Boolean(existing?.unloaded && ms.autoResumeOnUnsettle);
   run("tab.unsettle", { id: tabId });
   enqueueDaemonMutation({
     method: "thread.wake",
@@ -5032,14 +4803,12 @@ export function wakeThread(tabId) {
       settledWhileWorking: false,
     },
   });
-  if (shouldResume) resumeThread(tabId);
+  if (shouldResume) return resumeThread(tabId);
+  return false;
 }
 
 export function dismissWoke(tabId) {
   const machine = getTabMachine(tabId);
-  mutateState((st) => {
-    if (st.threads[tabId]) st.threads[tabId].wokeFromSnooze = false;
-  });
   enqueueDaemonMutation({
     method: "thread.dismiss_woke",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine) },
@@ -5051,16 +4820,8 @@ export function dismissWoke(tabId) {
 
 export function markUnread(tabId, unread = true) {
   const machine = getTabMachine(tabId);
-  let nextSeenTurn = undefined;
-  mutateState((st) => {
-    const m = st.threads[tabId] || { id: tabId, createdAt: Date.now() };
-    m.unread = unread;
-    if (!unread) {
-      m.seenTurn = m.lastTurn || 0;
-      nextSeenTurn = m.seenTurn;
-    }
-    st.threads[tabId] = m;
-  });
+  const existing = getState().threads[tabId];
+  const nextSeenTurn = !unread ? existing?.lastTurn || 0 : undefined;
   enqueueDaemonMutation({
     method: "thread.mark_unread",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), unread },
@@ -5088,22 +4849,9 @@ export function archiveThread(tabId, skipConfirm = false) {
   }
   const machine = getTabMachine(tabId);
   const now = Date.now();
-  let nextSettledAt = now;
-  let nextSeenTurn = 0;
-  mutateState((st) => {
-    const m = st.threads[tabId] || { id: tabId, createdAt: now };
-    m.archivedAt = now;
-    m.settled = true;
-    m.settledAt = m.settledAt || now;
-    m.unread = false;
-    m.seenTurn = Math.max(m.seenTurn || 0, m.lastTurn || 0);
-    m.pinnedAt = null;
-    m.snoozedUntil = null;
-    m.updatedAt = now;
-    nextSettledAt = m.settledAt;
-    nextSeenTurn = m.seenTurn;
-    st.threads[tabId] = m;
-  });
+  const existing = getState().threads[tabId];
+  const nextSettledAt = existing?.settledAt || now;
+  const nextSeenTurn = Math.max(existing?.seenTurn || 0, existing?.lastTurn || 0);
   enqueueDaemonMutation({
     method: "thread.archive",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), archived: true },
@@ -5119,20 +4867,13 @@ export function archiveThread(tabId, skipConfirm = false) {
       snoozedUntil: null,
     },
   });
-  unloadThread(tabId, true);
 }
 
 export function unarchiveThread(tabId) {
   const machine = getTabMachine(tabId);
-  mutateState((st) => {
-    const m = st.threads[tabId];
-    if (m) {
-      m.archivedAt = null;
-      m.settled = false;
-      m.settledAt = null;
-      m.updatedAt = Date.now();
-    }
-  });
+  const ms = getMachineSettings(machine);
+  const existing = getState().threads[tabId];
+  const shouldResume = Boolean(existing?.unloaded && ms.autoResumeOnUnsettle);
   run("tab.unsettle", { id: tabId });
   enqueueDaemonMutation({
     method: "thread.archive",
@@ -5141,6 +4882,8 @@ export function unarchiveThread(tabId) {
     dedupeKey: `archive:${tabId}`,
     patch: { archivedAt: null, settled: false, settledAt: null },
   });
+  if (shouldResume) return resumeThread(tabId);
+  return false;
 }
 
 export async function deleteThread(tabId, skipConfirm = false) {
@@ -5176,9 +4919,13 @@ export async function deleteThread(tabId, skipConfirm = false) {
       await hc(["rm", tid]).catch(() => {});
     }
   }
+  mutateUi((u) => {
+    if (u.viewingSettledTab === tabId) u.viewingSettledTab = null;
+    if (u.resumingByTab) delete u.resumingByTab[tabId];
+    if (u.unloadingByTab) delete u.unloadingByTab[tabId];
+  });
   mutateState((draft) => {
     delete draft.threads[tabId];
-    if (draft.ui.viewingSettledTab === tabId) draft.ui.viewingSettledTab = null;
   });
 }
 
@@ -5189,14 +4936,8 @@ export function selectThread(tabId) {
   const seenTurn = meta?.lastTurn || 0;
   const needsMarkSeen = Boolean(meta && (meta.unread || (meta.seenTurn || 0) < seenTurn));
   const nextViewing = meta?.settled ? tabId : null;
-  if ((st.ui?.viewingSettledTab || null) !== nextViewing || needsMarkSeen) {
-    mutateState((draft) => {
-      draft.ui.viewingSettledTab = nextViewing;
-      if (needsMarkSeen && draft.threads[tabId]) {
-        draft.threads[tabId].unread = false;
-        draft.threads[tabId].seenTurn = Math.max(draft.threads[tabId].seenTurn || 0, seenTurn);
-      }
-    });
+  if ((st.ui?.viewingSettledTab || null) !== nextViewing) {
+    setUi({ viewingSettledTab: nextViewing });
   }
   run("tab.select", { id: tabId });
   if (needsMarkSeen) {
@@ -5220,35 +4961,34 @@ export async function unloadThread(tabId, forceAllowActive = false) {
   const tabPanes = panes().filter((p) => p.tab === tabId);
   const termPanes = tabPanes.filter((p) => p.terminal);
   if (termPanes.length === 0) return false;
-  if (meta?.unloading) return false;
+  if (meta?.unloading || st.ui?.unloadingByTab?.[tabId]) return false;
 
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   for (const p of termPanes) {
-    const t = termMap.get(p.terminal);
-    const s = normalizePaneStatus(p, t);
+    const { status: s } = pickHighestStatus([p], termMap, null, null);
     if (s === "working" || s === "pending_approval" || s === "awaiting_input") return false;
   }
 
-  mutateState((draft) => {
-    const m = draft.threads[tabId] || { id: tabId, createdAt: Date.now() };
-    m.unloading = true;
-    draft.threads[tabId] = m;
+  mutateUi((u) => {
+    if (u.resumingByTab) delete u.resumingByTab[tabId];
+    if (!u.unloadingByTab) u.unloadingByTab = {};
+    u.unloadingByTab[tabId] = { startedAt: Date.now() };
   });
 
   const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId));
   const machine = spaceObj?.machine ?? meta?.snapshot?.machine ?? null;
 
   try {
-    const res = await sendDaemonRpc((c) =>
-      c.unloadThread(wireTabIdForMachine(tabId, machine), forceAllowActive, resolveDaemonTarget(machine))
+    const res = await sendDaemonRpc(
+      (c) => c.unloadThread(wireTabIdForMachine(tabId, machine), forceAllowActive, resolveDaemonTarget(machine)),
+      { directAsync: true }
     );
     if (res && typeof res === "object" && "unloaded" in res) {
       mutateState((draft) => {
         const nextThread = res.thread
-          ? { ...res.thread, id: tabId, snapshot: res.thread.snapshot ? { ...res.thread.snapshot, machine } : res.thread.snapshot, unloading: false }
+          ? { ...res.thread, id: tabId, snapshot: res.thread.snapshot ? { ...res.thread.snapshot, machine } : res.thread.snapshot }
           : draft.threads[tabId];
         if (nextThread) {
-          nextThread.unloading = false;
           draft.threads[tabId] = nextThread;
         }
       });
@@ -5257,11 +4997,12 @@ export async function unloadThread(tabId, forceAllowActive = false) {
     }
   } catch (e) {
     if (e?.code !== "daemon_offline" && e?.code !== "connect_failed" && e?.code !== "disconnected") {
-      mutateState((draft) => {
-        if (draft.threads[tabId]) draft.threads[tabId].unloading = false;
-      });
       return false;
     }
+  } finally {
+    mutateUi((u) => {
+      if (u.unloadingByTab) delete u.unloadingByTab[tabId];
+    });
   }
 
   // Offline / unit-test fallback when daemon is unavailable
@@ -5316,14 +5057,10 @@ export async function unloadThread(tabId, forceAllowActive = false) {
       m.unloaded = true;
       m.unloadedAt = Date.now();
       m.dormantPaneSynced = false;
-      m.unloading = false;
       draft.threads[tabId] = m;
     });
     return true;
   } catch {
-    mutateState((draft) => {
-      if (draft.threads[tabId]) draft.threads[tabId].unloading = false;
-    });
     return false;
   }
 }
@@ -5403,7 +5140,7 @@ export function buildResumeCommand(snapshot) {
   ];
 }
 
-export function resumeThread(tabId, fallbackSnapshot = null) {
+export async function resumeThread(tabId, fallbackSnapshot = null) {
   const st = getState();
   const meta = lookupThreadMeta(st.threads, tabId);
   const metaKey = meta?.id || tabId;
@@ -5411,17 +5148,16 @@ export function resumeThread(tabId, fallbackSnapshot = null) {
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   const hasLiveTerm = tabPanes.some((p) => p.terminal && termMap.get(p.terminal)?.state !== "finished");
   if (hasLiveTerm) {
-    mutateState((draft) => {
-      const dm = lookupThreadMeta(draft.threads, tabId);
-      if (dm) {
-        dm.unloaded = false;
-        dm.resuming = null;
-      }
-    });
-    return;
+    if (st.ui?.resumingByTab?.[metaKey]) {
+      mutateUi((u) => {
+        if (u.resumingByTab) delete u.resumingByTab[metaKey];
+      });
+    }
+    return false;
   }
-  if (_resumingTabs.has(metaKey)) return;
-  if (meta?.resuming && Date.now() - (meta.resuming.startedAt || 0) < 4000) return;
+  if (_resumingTabs.has(metaKey)) return false;
+  const existingResuming = st.ui?.resumingByTab?.[metaKey] || meta?.resuming;
+  if (existingResuming && Date.now() - (existingResuming.startedAt || 0) < 4000) return false;
 
   const spFallback = spaces().find((sp) => sp.tabs?.some((tb) => tb.id === tabId || normalizeTabId(tb.id) === normalizeTabId(tabId)));
   const machine = meta?.snapshot?.machine ?? fallbackSnapshot?.machine ?? spFallback?.machine ?? null;
@@ -5434,48 +5170,107 @@ export function resumeThread(tabId, fallbackSnapshot = null) {
     title: meta?.snapshot?.title || meta?.title || fallbackSnapshot?.title || spFallback?.name || "Thread",
   };
   const dormant = tabPanes.find((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant") || tabPanes[0];
-  if (!dormant) return;
+  if (!dormant) return false;
 
   _resumingTabs.add(metaKey);
-  mutateState((draft) => {
-    const m = draft.threads[metaKey] || { id: metaKey, createdAt: Date.now() };
-    m.snapshot = { ...(m.snapshot || {}), ...mergedSnapshot };
-    m.resuming = { dormantPane: dormant.pane, startedAt: Date.now() };
-    m.unloaded = false;
-    m.dormantPaneSynced = true;
-    draft.threads[metaKey] = m;
+  mutateUi((u) => {
+    if (!u.resumingByTab) u.resumingByTab = {};
+    u.resumingByTab[metaKey] = { dormantPane: dormant.pane, startedAt: Date.now() };
   });
+
+  const spawnSecondaryFallback = () => {
+    for (const sp of mergedSnapshot.secondaryPanes || []) {
+      if (!sp) continue;
+      const secArgv = buildResumeCommand({
+        agent: sp.agent || "shell",
+        machine,
+        sessionId: sp.sessionId || "",
+        sessionFile: sp.sessionFile || "",
+        sessionFileExists: Boolean(sp.sessionFileExists),
+        cwd: sp.cwd || mergedSnapshot.cwd || "",
+        branch: sp.branch || mergedSnapshot.branch || null,
+        isScratch: mergedSnapshot.isScratch,
+        title: sp.title || "",
+      });
+      run("pane.split", {
+        direction: "right",
+        pane: dormant.pane,
+        argv: secArgv,
+      });
+    }
+  };
+
+  const clearUnloadedLocal = () => {
+    mutateState((draft) => {
+      const cur = draft.threads[metaKey];
+      if (cur) {
+        cur.unloaded = false;
+        cur.unloadedAt = null;
+        cur.dormantPaneSynced = false;
+      }
+    });
+  };
 
   const dStatus = getDaemonStatus();
   const canUseDaemon =
     !(typeof checking === "function" && checking()) &&
     (dStatus.status === "connected" || _daemonClient?.getStatus?.()?.status === "connected");
-  if (canUseDaemon) {
-    sendDaemonRpc((c) => c.resumeThread(wireTabIdForMachine(metaKey, machine), mergedSnapshot, resolveDaemonTarget(machine)))
-      .then((res) => {
-        const argv = Array.isArray(res?.argv) && res.argv.length > 0 ? res.argv : buildResumeCommand(mergedSnapshot);
-        run("pane.split", {
-          direction: "right",
-          pane: dormant.pane,
-          argv,
-        });
-      })
-      .catch(() => {
-        run("pane.split", {
-          direction: "right",
-          pane: dormant.pane,
-          argv: buildResumeCommand(mergedSnapshot),
-        });
-      })
-      .finally(() => {
-        _resumingTabs.delete(metaKey);
+  if (!canUseDaemon) {
+    try {
+      clearUnloadedLocal();
+      run("pane.split", {
+        direction: "right",
+        pane: dormant.pane,
+        argv: buildResumeCommand(mergedSnapshot),
       });
-  } else {
+      spawnSecondaryFallback();
+      return true;
+    } finally {
+      _resumingTabs.delete(metaKey);
+    }
+  }
+
+  try {
+    const res = await sendDaemonRpc(
+      (c) => c.resumeThread(wireTabIdForMachine(metaKey, machine), mergedSnapshot, resolveDaemonTarget(machine)),
+      { directAsync: true }
+    );
+    if (res?.thread && typeof res.thread === "object") {
+      mutateState((d) => {
+        const snapObj = res.thread.snapshot
+          ? { ...res.thread.snapshot, machine: machine ?? res.thread.snapshot.machine ?? null }
+          : res.thread.snapshot;
+        d.threads[metaKey] = { ...res.thread, id: metaKey, snapshot: snapObj };
+      });
+    } else {
+      clearUnloadedLocal();
+    }
+    const argv = Array.isArray(res?.argv) && res.argv.length > 0 ? res.argv : buildResumeCommand(mergedSnapshot);
+    run("pane.split", {
+      direction: "right",
+      pane: dormant.pane,
+      argv,
+    });
+    for (const sc of res?.secondary_commands || []) {
+      if (Array.isArray(sc?.argv) && sc.argv.length > 0) {
+        run("pane.split", {
+          direction: "right",
+          pane: dormant.pane,
+          argv: sc.argv,
+        });
+      }
+    }
+    return true;
+  } catch {
+    clearUnloadedLocal();
     run("pane.split", {
       direction: "right",
       pane: dormant.pane,
       argv: buildResumeCommand(mergedSnapshot),
     });
+    spawnSecondaryFallback();
+    return true;
+  } finally {
     _resumingTabs.delete(metaKey);
   }
 }
@@ -5543,463 +5338,12 @@ export async function refreshGitInfo(folder, on = null, { force = false, deferCo
   }
 }
 
-// =========================================================================
-// 100% Event-Driven State Reconciliation (0 polling intervals)
-// + Exact Future-Deadline Scheduling & Coalesced Async Background Work
-// =========================================================================
-
-export function reconcileLiveStateSync() {
-  const now = Date.now();
-  const s = getSettings();
-  const curState = getState();
-  const allSpaces = spaces();
-  const allPanes = panes();
-  const allTerms = terminals();
-  const allAgents = agents();
-  const termMap = new Map(allTerms.map((t) => [t.address, t]));
-  const agentMap = new Map(allAgents.map((a) => [a.address, a]));
-  const panesByTab = new Map();
-  for (const p of allPanes) {
-    if (!p?.tab) continue;
-    let arr = panesByTab.get(p.tab);
-    if (!arr) {
-      arr = [];
-      panesByTab.set(p.tab, arr);
-    }
-    arr.push(p);
-  }
-  const activeFocused = focused();
-
-  const liveTabIds = new Set();
-  const pendingUpdates = [];
-  const toWake = [];
-  const toUnsettleHost = [];
-  const finishedWorkingTabs = [];
-  const toUnloadDue = [];
-  const autoSettleDue = [];
-
-  const hysteresisMs = Math.max(0, Number(s.workingHysteresisMs) ?? 2000);
-  let nextDeadlineAt = null;
-  const pushDeadline = (ts) => {
-    if (ts != null && Number.isFinite(ts) && (nextDeadlineAt == null || ts < nextDeadlineAt)) {
-      nextDeadlineAt = ts;
-    }
-  };
-
-  for (const sp of allSpaces) {
-    const spMs = getMachineSettings(sp.machine ?? null, s);
-    const spGraceMs = Math.max(1, Number(spMs.unloadGraceSeconds) || 10) * 1000;
-    for (const tab of sp.tabs || []) {
-      liveTabIds.add(tab.id);
-      const tabPanes = panesByTab.get(tab.id) || [];
-      const { status, maxTurn, agentKind } = pickHighestStatus(tabPanes, termMap, agentMap, tab);
-      const existing = curState.threads[tab.id];
-      const livePaneTitle = extractSessionTitleFromPane(tabPanes, agentMap, {
-        cwd: sp.folder,
-        spaceFolder: sp.folder,
-      });
-      const curTabName = tab.named ? String(tab.name || "").trim() : "";
-
-      let workingMeta = null;
-      if (!existing) {
-        const initManual = Boolean(curTabName && !isAutoTabPlaceholder(curTabName, sp.name));
-        const initTitle = initManual
-          ? curTabName
-          : livePaneTitle ||
-            (curTabName ? curTabName : sp.name && sp.name !== "No project" ? sp.name : `Thread ${tab.index}`);
-        workingMeta = {
-          id: tab.id,
-          spaceId: sp.id,
-          title: initTitle,
-          titleSource: initManual ? "manual" : "auto",
-          _lastSeenTabName: curTabName,
-          jsonlTitle: "",
-          jsonlTitleCheckedAt: 0,
-          createdAt: now,
-          updatedAt: now,
-          lastActivityAt: tab.changed_at || now,
-          lastStatus: status,
-          workingSince: status === "working" ? tab.working_since || now : null,
-          workingLeftAt: null,
-          settled: Boolean(tab.settled),
-          settledAt: tab.settled_at || (tab.settled ? now : null),
-          settledReason: tab.settled ? "herdr" : null,
-          settledWhileWorking: false,
-          snoozedUntil: null,
-          snoozedAt: null,
-          wokeFromSnooze: false,
-          pinnedAt: null,
-          archivedAt: null,
-          seenTurn: tab.active ? maxTurn : 0,
-          lastTurn: maxTurn,
-          unread: false,
-          unloaded: false,
-          snapshot: null,
-        };
-        pendingUpdates.push({ tabId: tab.id, meta: workingMeta });
-      } else {
-        const next = { ...existing };
-        let dirty = false;
-
-        if (next.spaceId !== sp.id) {
-          next.spaceId = sp.id;
-          dirty = true;
-        }
-
-        let titleSource = next.titleSource;
-        if (!titleSource) {
-          titleSource = curTabName && !isAutoTabPlaceholder(curTabName, sp.name) ? "manual" : "auto";
-          next.titleSource = titleSource;
-          dirty = true;
-        }
-        const prevSeenTab = next._lastSeenTabName;
-        if (curTabName && prevSeenTab !== undefined && curTabName !== prevSeenTab && !isAutoTabPlaceholder(curTabName, sp.name)) {
-          titleSource = "manual";
-          next.titleSource = "manual";
-          if (next.title !== curTabName) {
-            next.title = curTabName;
-          }
-          next._lastSeenTabName = curTabName;
-          dirty = true;
-        } else if (prevSeenTab !== curTabName) {
-          next._lastSeenTabName = curTabName;
-          dirty = true;
-        }
-
-        if (titleSource === "manual") {
-          if (curTabName && !isAutoTabPlaceholder(curTabName, sp.name) && next.title !== curTabName) {
-            next.title = curTabName;
-            dirty = true;
-          }
-        } else {
-          const tabCwd = next.snapshot?.cwd || tabPanes.find((p) => p?.cwd)?.cwd || sp.folder || "";
-          const cleanCachedJsonl = next.jsonlTitle
-            ? cleanHarnessTitle(next.jsonlTitle, { cwd: tabCwd, spaceFolder: sp.folder })
-            : "";
-          if (next.jsonlTitle && cleanCachedJsonl !== next.jsonlTitle) {
-            next.jsonlTitle = cleanCachedJsonl;
-            if (!cleanCachedJsonl) next.jsonlTitleCheckedAt = 0;
-            dirty = true;
-          }
-          const fallbackTitle =
-            (curTabName && !isAutoTabPlaceholder(curTabName, sp.name) ? curTabName : "") ||
-            (sp.name && sp.name !== "No project" ? sp.name : curTabName || `Thread ${tab.index}`);
-          const isAgy = agentKind === "agy" || next.snapshot?.agent === "agy";
-          const nextAutoTitle = isAgy
-            ? next.jsonlTitle || livePaneTitle || fallbackTitle
-            : livePaneTitle || next.jsonlTitle || fallbackTitle;
-          if (nextAutoTitle && next.title !== nextAutoTitle) {
-            next.title = nextAutoTitle;
-            dirty = true;
-          }
-        }
-
-        const prevStatus = existing.lastStatus;
-        if (status === "working") {
-          const effSince = existing.workingSince || tab.working_since || now;
-          if (prevStatus !== "working" || !existing.workingSince || existing.workingLeftAt != null) {
-            next.workingSince = effSince;
-            next.workingLeftAt = null;
-            next.lastActivityAt = now;
-            next.updatedAt = now;
-            dirty = true;
-          }
-        } else if (prevStatus === "working") {
-          next.workingSince = null;
-          next.workingLeftAt = now;
-          next.lastActivityAt = now;
-          next.updatedAt = now;
-          dirty = true;
-          finishedWorkingTabs.push(tab.id);
-          pushDeadline(now + hysteresisMs);
-        } else if (existing.workingLeftAt != null) {
-          const expAt = existing.workingLeftAt + hysteresisMs;
-          if (now >= expAt) {
-            next.workingLeftAt = null;
-            dirty = true;
-          } else {
-            pushDeadline(expAt);
-          }
-        }
-
-        if (maxTurn > (next.lastTurn || 0)) {
-          next.lastTurn = maxTurn;
-          next.lastActivityAt = now;
-          next.updatedAt = now;
-          if (tab.active || next.settled) {
-            next.seenTurn = maxTurn;
-            if (next.settled) next.unread = false;
-          } else {
-            next.unread = true;
-          }
-          dirty = true;
-        }
-        if ((tab.active || next.settled) && next.unread) {
-          next.unread = false;
-          next.seenTurn = next.lastTurn || maxTurn;
-          dirty = true;
-        }
-
-        if (next.snoozedUntil != null && !next.wokeFromSnooze) {
-          const wakeByStatus = status === "working" || status === "pending_approval" || status === "awaiting_input" || status === "failed";
-          const newTurnAfterSnooze = next.snoozedAt && next.lastActivityAt > next.snoozedAt + 1200 && maxTurn > (next.seenTurn || 0);
-          if (now >= next.snoozedUntil || wakeByStatus || newTurnAfterSnooze) {
-            next.snoozedUntil = null;
-            next.snoozedAt = null;
-            next.wokeFromSnooze = true;
-            next.settled = false;
-            next.settledAt = null;
-            next.settledWhileWorking = false;
-            next.updatedAt = now;
-            dirty = true;
-            toWake.push(tab.id);
-          } else {
-            pushDeadline(next.snoozedUntil);
-          }
-        }
-
-        // Asymmetric auto-unsettle: entering working / blocked auto-unsettles unless settled mid-turn
-        const isActiveSignal = status === "working" || status === "pending_approval" || status === "awaiting_input";
-        const newWorkingSession = Boolean(status === "working" && tab.working_since && next.settledAt && tab.working_since > next.settledAt);
-        const stillSameSettledRun = Boolean(
-          next.settledWhileWorking &&
-          isActiveSignal &&
-          next.lastStatus === status &&
-          !newWorkingSession
-        );
-        if (next.settled && !stillSameSettledRun && isActiveSignal) {
-          next.settled = false;
-          next.settledAt = null;
-          next.settledReason = null;
-          next.settledWhileWorking = false;
-          next.updatedAt = now;
-          dirty = true;
-          toUnsettleHost.push(tab.id);
-        } else if (next.settledWhileWorking && !isActiveSignal) {
-          next.settledWhileWorking = false;
-          dirty = true;
-        }
-
-        if (next.lastStatus !== status) {
-          next.lastStatus = status;
-          dirty = true;
-        }
-
-        if (dirty) {
-          pendingUpdates.push({ tabId: tab.id, meta: next });
-        }
-        workingMeta = next;
-      }
-
-      // Evaluate per-machine unload & auto-settle deadlines using post-sync metadata
-      const hasLiveTerm = tabPanes.some((p) => p.terminal);
-      const isBusy = status === "working" || status === "pending_approval" || status === "awaiting_input";
-      if (hasLiveTerm && !isBusy && !workingMeta.unloading && !workingMeta.pendingClosePanes) {
-        if (spMs.unloadSettledWhenIdle && workingMeta.settled && workingMeta.settledAt) {
-          const dueAt = workingMeta.settledAt + spGraceMs;
-          if (now >= dueAt) toUnloadDue.push(tab.id);
-          else pushDeadline(dueAt);
-        } else if (spMs.unloadSnoozedWhenIdle && workingMeta.snoozedUntil && workingMeta.snoozedAt) {
-          const dueAt = workingMeta.snoozedAt + spGraceMs;
-          if (now >= dueAt) toUnloadDue.push(tab.id);
-          else pushDeadline(dueAt);
-        }
-      }
-
-      if (
-        s.sidebarAutoSettleAfterDays != null &&
-        !workingMeta.settled &&
-        !workingMeta.snoozedUntil &&
-        !workingMeta.archivedAt &&
-        workingMeta.pinnedAt == null &&
-        !isBusy
-      ) {
-        const inactiveDays = (now - (workingMeta.lastActivityAt || now)) / 86400000;
-        if (inactiveDays >= s.sidebarAutoSettleAfterDays) {
-          autoSettleDue.push({ tabId: tab.id, sp, tabPanes });
-        }
-      }
-    }
-  }
-
-  const prunedIds = Object.keys(curState.threads).filter((knownId) => !liveTabIds.has(knownId));
-  const toastExpired = Boolean(curState.ui.toast && now - curState.ui.toast.createdAt > 5000);
-  if (curState.ui.toast && !toastExpired) {
-    pushDeadline(curState.ui.toast.createdAt + 5000);
-  }
-
-  // Auto-persist active space folders into st.projects so projects survive closing their last terminal,
-  // while skipping scratch folders and non-git $HOME folders, backfilling colors, and pruning stale $HOME entries.
-  const removedSet = new Set(curState.ui.removedProjectKeys || []);
-  const projectsToAdd = {};
-  const existingProjects = curState.projects || {};
-  const liveProjectKeys = new Set();
-  const homeKeysToPrune = [];
-  const projectColorUpdates = {};
-  const usedProjColors = [];
-  for (const [k, p] of Object.entries(existingProjects)) {
-    const pm = p?.machine ?? null;
-    const pf = normalizeFolderPath(p?.folder || "");
-    const pGi = pf ? curState.gitCache?.[locKey(pm, pf)] || curState.gitCache?.[pf] || null : null;
-    if (!pf || isScratchFolder(pf, s, pm) || (isHomeFolder(pf) && !pGi?.isGit && !pGi?.commonDir)) {
-      homeKeysToPrune.push(k);
-    } else if (p.color) {
-      usedProjColors.push(p.color);
-    }
-  }
-  const prunedHomeSet = new Set(homeKeysToPrune);
-  for (const [k, p] of Object.entries(existingProjects)) {
-    if (prunedHomeSet.has(k) || p?.color) continue;
-    const picked = pickDistinctProjectColor(usedProjColors, p?.folder || k);
-    usedProjColors.push(picked);
-    projectColorUpdates[k] = picked;
-  }
-
-  const hasCoveringProject = (machine, folderNorm, gitInfo) => {
-    const exactKey = projectStorageKey(machine, folderNorm);
-    if ((existingProjects[exactKey] && !prunedHomeSet.has(exactKey)) || projectsToAdd[exactKey]) return true;
-    const canonNorm = canonicalComparePath(folderNorm, machine);
-    const giCommon = gitInfo?.commonDir ? canonicalComparePath(gitInfo.commonDir, machine) : "";
-    for (const [k, p] of [...Object.entries(existingProjects), ...Object.entries(projectsToAdd)]) {
-      if (prunedHomeSet.has(k)) continue;
-      if ((p.machine ?? null) !== (machine ?? null)) continue;
-      if (canonicalComparePath(p.folder, machine) === canonNorm) return true;
-      if (giCommon) {
-        const pGi = curState.gitCache?.[locKey(p.machine ?? null, p.folder)] || curState.gitCache?.[p.folder] || null;
-        if (pGi?.commonDir && canonicalComparePath(pGi.commonDir, machine) === giCommon) return true;
-      }
-    }
-    return false;
-  };
-  for (const sp of allSpaces) {
-    if (!sp.folder || isScratchFolder(sp.folder, s, sp.machine ?? null) || sp.name === "No project") continue;
-    const pm = sp.machine ?? null;
-    const spMs = getMachineSettings(pm, s);
-    const normFolder = normalizeFolderPath(sp.folder);
-    const gi = curState.gitCache?.[locKey(pm, normFolder)] || curState.gitCache?.[normFolder] || null;
-    if (isHomeFolder(normFolder) && !gi?.isGit && !gi?.commonDir) continue;
-    const canonFolder = canonicalComparePath(normFolder, pm);
-    const pKey = projectStorageKey(pm, canonFolder);
-    liveProjectKeys.add(pKey);
-    if (removedSet.has(pKey) || removedSet.has(projectStorageKey(pm, normFolder))) continue;
-    if (hasCoveringProject(pm, normFolder, gi)) continue;
-    if (isManagedWorktreePath(normFolder, spMs, pm) || gi?.isWorktree) continue;
-    const nextColor = pickDistinctProjectColor(usedProjColors, canonFolder);
-    usedProjColors.push(nextColor);
-    projectsToAdd[pKey] = {
-      key: pKey,
-      name: sp.name || (canonFolder === "/" ? "/" : canonFolder.split("/").filter(Boolean).pop()) || "Project",
-      folder: canonFolder,
-      machine: pm,
-      color: nextColor,
-      customColor: false,
-      faviconPath: "",
-      faviconCheckedAt: 0,
-      createdAt: now,
-      updatedAt: now,
-    };
-  }
-  const nextRemoved = (curState.ui.removedProjectKeys || []).filter((k) => liveProjectKeys.has(k));
-  const removedPruned = nextRemoved.length !== (curState.ui.removedProjectKeys || []).length;
-  const projAddKeys = Object.keys(projectsToAdd);
-  const colorUpdateKeys = Object.keys(projectColorUpdates);
-
-  let nextState = curState;
-  const mutated =
-    pendingUpdates.length > 0 ||
-    prunedIds.length > 0 ||
-    toastExpired ||
-    projAddKeys.length > 0 ||
-    homeKeysToPrune.length > 0 ||
-    colorUpdateKeys.length > 0 ||
-    removedPruned;
-  if (mutated) {
-    nextState = mutateState((draft) => {
-      for (const u of pendingUpdates) draft.threads[u.tabId] = u.meta;
-      for (const k of prunedIds) delete draft.threads[k];
-      for (const k of homeKeysToPrune) delete draft.projects[k];
-      for (const k of colorUpdateKeys) {
-        if (draft.projects[k]) draft.projects[k].color = projectColorUpdates[k];
-      }
-      for (const k of projAddKeys) draft.projects[k] = projectsToAdd[k];
-      if (removedPruned) draft.ui.removedProjectKeys = nextRemoved;
-      if (toastExpired) draft.ui.toast = null;
-    });
-  }
-
-  // Check if dormant split/resume pane cleanups are ready right now
-  let needsAsyncPaneOps = false;
-  for (const [tabId, meta] of Object.entries(nextState.threads || {})) {
-    const tabPanes = panesByTab.get(tabId) || [];
-    if (meta.pendingClosePanes?.length > 0 && tabPanes.some((p) => p.mod === "keep-dormant")) {
-      needsAsyncPaneOps = true;
-      break;
-    }
-    if (meta.resuming?.dormantPane && tabPanes.some((p) => p.terminal)) {
-      needsAsyncPaneOps = true;
-      break;
-    }
-  }
-
-  for (const tid of toUnsettleHost) {
-    run("tab.unsettle", { id: tid });
-  }
-  for (const wakeId of toWake) {
-    run("tab.unsettle", { id: wakeId });
-    const wm = nextState.threads[wakeId];
-    const wakeMs = getMachineSettings(getTabMachine(wakeId), s);
-    if (wm?.unloaded && wakeMs.autoResumeOnUnsettle) resumeThread(wakeId);
-  }
-
-  const { workingCount } = syncHostChrome(nextState, activeFocused, allSpaces);
-
-  return {
-    mutated,
-    nextDeadlineAt,
-    finishedWorkingTabs,
-    needsAsyncPaneOps,
-    toUnloadDue,
-    autoSettleDue,
-    workingCount,
-  };
-}
-
 export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null) {
   const nextState = stArg || getState();
   const activeFocused = focusArg || focused();
   const allSpaces = spacesArg || spaces();
-  const now = Date.now();
-  const dStatus = getDaemonStatus();
-  const dPeers = getDaemonPeers();
-  const curMeta = activeFocused?.tab ? nextState.threads[activeFocused.tab] : null;
-  const activeSpace = activeFocused?.tab
-    ? allSpaces.find((sp) => sp.tabs?.some((tb) => tb.id === activeFocused.tab))
-    : null;
-  const activeMachine = activeSpace?.machine ?? curMeta?.snapshot?.machine ?? null;
-  const activePeerDisconnected = Boolean(
-    activeMachine &&
-      dPeers.some(
-        (p) =>
-          p?.name === activeMachine &&
-          !p?.protocol_mismatch &&
-          p?.state !== "not_installed" &&
-          p?.error_code !== "not_installed" &&
-          (p?.state === "unreachable" || p?.state === "reconnecting" || p?.state === "offline")
-      )
-  );
-  const daemonBannerNeeded =
-    dStatus.status === "incompatible" ||
-    (dStatus.status === "disconnected" &&
-      (dStatus.errorCode === "daemon_offline" || dStatus.errorCode === "connect_failed")) ||
-    dPeers.some((p) => p?.protocol_mismatch || p?.state === "not_installed" || p?.error_code === "not_installed") ||
-    activePeerDisconnected;
-  const bannerNeeded = Boolean(
-    daemonBannerNeeded ||
-      (curMeta &&
-        (curMeta.settled ||
-          (curMeta.snoozedUntil && curMeta.snoozedUntil > now && !curMeta.wokeFromSnooze) ||
-          curMeta.wokeFromSnooze))
-  );
+  const bannerModel = computeBannerModel(nextState, activeFocused, allSpaces);
+  const bannerNeeded = Boolean(bannerModel.visible);
   const lTree = layout();
   const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
   if (bannerNode) {
@@ -6018,9 +5362,11 @@ export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null) 
     setBadge(nextBadge);
   }
 
+  const ctx = activeFocused?.tab ? resolveTabContext(activeFocused.tab, { exactFirst: true }) : null;
+  const curMeta = ctx?.meta || (activeFocused?.tab ? nextState.threads?.[activeFocused.tab] : null);
   let nextTitle = "Herdr Keep";
   if (curMeta) {
-    const spObj = allSpaces.find((x) => x.id === curMeta.spaceId);
+    const spObj = ctx?.space || allSpaces.find((x) => x.id === curMeta.spaceId);
     nextTitle = `${curMeta.title} — ${spObj?.name || "Herdr Keep"}`;
   }
   if (nextTitle !== globalThis.__keepLastWinTitle) {
@@ -6142,9 +5488,6 @@ export function handleUndoToast() {
   clearToast();
   if (act.type === "restore_thread_meta" && act.prev) {
     const machine = getTabMachine(act.tabId);
-    mutateState((d) => {
-      d.threads[act.tabId] = act.prev;
-    });
     if (!act.prev.settled) run("tab.unsettle", { id: act.tabId });
     enqueueDaemonMutation({
       method: "thread.settle",
@@ -6180,6 +5523,7 @@ export async function createNewThread({ projectSpaceId, projectName = null, mach
   let argv = null;
 
   let daemonPrepared = false;
+  let daemonErr = null;
   try {
     const prep = await sendDaemonRpc((c) =>
       c.prepareThread(
@@ -6195,6 +5539,9 @@ export async function createNewThread({ projectSpaceId, projectName = null, mach
         resolveDaemonTarget(targetMachine)
       )
     );
+    if (prep && prep.ok === false) {
+      return { ok: false, error: prep.error || formatDaemonError(null, targetMachine) };
+    }
     if (prep?.ok) {
       daemonPrepared = true;
       targetFolder = prep.folder || targetFolder;
@@ -6206,15 +5553,26 @@ export async function createNewThread({ projectSpaceId, projectName = null, mach
         notify({ title: t("notify.wtFailedTitle"), body: prep.warning, level: "warning" });
       }
     }
-  } catch {}
+  } catch (err) {
+    daemonErr = err;
+  }
+
+  if (!daemonPrepared && !isScratch && worktreeMode === "worktree" && !(typeof checking === "function" && checking())) {
+    return { ok: false, error: formatDaemonError(daemonErr, targetMachine) };
+  }
 
   if (!daemonPrepared) {
     if (isScratch) {
       baseProjectFolder = "";
       targetSpaceId = null;
+      if (targetMachine && !targetFolder) {
+        targetFolder = "~";
+      }
     }
     if (agentKind === "claude") {
-      argv = targetMachine ? ["claude", "--plugin-dir", "~/.config/herdr-app/agent-hooks/claude-plugin"] : ["claude", "--plugin-dir", getClaudePluginDir()];
+      argv = targetMachine
+        ? ["sh", "-lc", 'exec claude --plugin-dir "$HOME/.config/herdr-app/agent-hooks/claude-plugin"']
+        : ["claude", "--plugin-dir", getClaudePluginDir()];
     } else if (agentKind === "codex") {
       argv = ["codex", "--no-daemon"];
     } else if (agentKind === "agy") {
@@ -6268,4 +5626,5 @@ export async function createNewThread({ projectSpaceId, projectName = null, mach
       focus: true,
     });
   }
+  return { ok: true };
 }

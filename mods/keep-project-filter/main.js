@@ -20,10 +20,14 @@ import {
   zedPopupFrame,
   captureAnchorBounds,
   toggleAnchoredPopup,
+  createViewScope,
+  normalizeKey,
+  flexTruncateText,
 } from "./keep_core.js";
 
 export default class KeepProjectFilter extends View {
   init(_props, cx) {
+    this._scope = createViewScope(this, cx);
     this.at = -1;
     this.handle = cx.focus_handle();
     this.handle.focus();
@@ -32,6 +36,8 @@ export default class KeepProjectFilter extends View {
   }
 
   close() {
+    this._scope?.close();
+    this._scope = null;
     const p = props();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.handle?.release();
@@ -76,14 +82,15 @@ export default class KeepProjectFilter extends View {
       onDismiss: () => closePopupAction(props()),
       focusHandle: this.handle,
       onKeyDown: (ev, c2) => {
-        if (ev.key === "escape" || ev.key === "Escape") return closePopupAction(props());
-        if (ev.key === "down") {
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) return closePopupAction(props());
+        if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
           this.at = (this.at + 1) % entries.length;
           c2.notify();
-        } else if (ev.key === "up") {
+        } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified) {
           this.at = (this.at - 1 + entries.length) % entries.length;
           c2.notify();
-        } else if (ev.key === "enter") {
+        } else if (nk.key === "enter" && nk.unmodified) {
           selectFilter(entries[this.at] ?? null);
         }
       },
@@ -100,7 +107,7 @@ export default class KeepProjectFilter extends View {
             .items_center()
             .justify_between()
             .gap(6)
-            .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).truncate().child(String(t("filter.title") || "").toUpperCase()))
+            .child(flexTruncateText(String(t("filter.title") || "").toUpperCase(), { size: UI.fsMeta, weight: "semibold", color: c.dim }))
             .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(`${projects.length}`))
         )
         .child(
@@ -176,7 +183,7 @@ export default class KeepProjectFilter extends View {
                         .items_center()
                         .min_w(0)
                         .child(renderProjectIcon(dispName, { isScratch: isScratchProj, size: 14, c, color: p.color, faviconPath: p.faviconPath }))
-                        .child(div().text_size(UI.fsControl).font_medium().text_color(isSel ? c.fg : c.muted).truncate().child(p.machine ? `${dispName} @${p.machine}` : dispName))
+                        .child(flexTruncateText(p.machine ? `${dispName} @${p.machine}` : dispName, { size: UI.fsControl, weight: "medium", color: isSel ? c.fg : c.muted }))
                     )
                     .child(
                       h_flex()

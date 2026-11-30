@@ -19,12 +19,14 @@ import {
   zedBtn,
   zedRailRow,
   zedPopupFrame,
-  bindModTimerContext,
+  createViewScope,
+  normalizeKey,
+  flexTruncateText,
 } from "./keep_core.js";
 
 export default class KeepSnooze extends View {
   init(_props, cx) {
-    this._unbindTimer = bindModTimerContext(cx);
+    this._scope = createViewScope(this, cx);
     this.customText = "45m";
     this.invalid = false;
     this.input = InputState.new({ placeholder: t("snooze.placeholder"), value: "45m" });
@@ -41,8 +43,8 @@ export default class KeepSnooze extends View {
   }
 
   close() {
-    this._unbindTimer?.();
-    this._unbindTimer = null;
+    this._scope?.close();
+    this._scope = null;
     const p = props();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.input?.release();
@@ -105,7 +107,8 @@ export default class KeepSnooze extends View {
       onDismiss: () => closePopupAction(props()),
       focusHandle: this.handle,
       onKeyDown: (ev) => {
-        if (ev.key === "escape" || ev.key === "Escape") closePopupAction(props());
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) closePopupAction(props());
       },
       child: v_flex()
         .w_full()
@@ -197,9 +200,10 @@ export default class KeepSnooze extends View {
                       h_flex()
                         .gap(7)
                         .items_center()
+                        .flex_1()
                         .min_w(0)
-                        .child(svg(I("clock")).w(13).h(13).text_color(c.muted))
-                        .child(div().text_size(UI.fsControl).text_color(c.fg).truncate().child(opt.label))
+                        .child(svg(I("clock")).w(13).h(13).flex_none().text_color(c.muted))
+                        .child(flexTruncateText(opt.label, { size: UI.fsControl, color: c.fg }))
                     )
                     .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(opt.sub)),
                 })

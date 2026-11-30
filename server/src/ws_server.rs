@@ -1,7 +1,7 @@
 use crate::config::write_atomic_private;
 use crate::hub::Hub;
 use crate::platform::{split_server, LocalListener, LocalServerStream};
-use crate::protocol::domain::DomainEvent;
+use crate::protocol::domain::{DomainEvent, DomainRequest};
 use crate::protocol::{
     codec_for, negotiate_client, negotiate_peer, parse_handshake_frame, server_schema_range,
     BroadcastEnvelope, HandshakeFrame, RpcResult, WireCodec, SERVER_RELEASE_VERSION,
@@ -9,6 +9,7 @@ use crate::protocol::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
@@ -31,11 +32,12 @@ fn fill_coalesced_batch(
     batch: &mut Vec<OutFrame>,
     initial_bytes: usize,
     out_rx: &mut mpsc::UnboundedReceiver<String>,
-    ev_rx: &mut broadcast::Receiver<Arc<BroadcastEnvelope>>,
+    mut ev_rx: Option<&mut broadcast::Receiver<Arc<BroadcastEnvelope>>>,
     out_closed: &mut bool,
     ev_closed: &mut bool,
     schema_version: u32,
     lagged_span_name: &'static str,
+    local_cid: &str,
 ) {
     let mut batch_bytes = initial_bytes;
     while batch.len() < MAX_BATCH_FRAMES && batch_bytes < MAX_BATCH_BYTES {
@@ -54,30 +56,44 @@ fn fill_coalesced_batch(
             }
         }
         if !*ev_closed && batch.len() < MAX_BATCH_FRAMES && batch_bytes < MAX_BATCH_BYTES {
-            match ev_rx.try_recv() {
-                Ok(env) => {
-                    let approx = if schema_version == 1 {
-                        env.encode_v1_line().len()
-                    } else {
-                        256
-                    };
-                    batch_bytes = batch_bytes.saturating_add(approx);
-                    batch.push(OutFrame::Event(env));
-                    progressed = true;
-                }
-                Err(broadcast::error::TryRecvError::Empty) => {}
-                Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                    if lagged_span_name == "ws.broadcast_lagged" {
-                        tracing::info_span!("ws.broadcast_lagged", lagged = n as i64)
-                            .in_scope(|| {});
-                    } else {
-                        tracing::info_span!("unix.broadcast_lagged", lagged = n as i64)
-                            .in_scope(|| {});
+            if let Some(rx) = ev_rx.as_deref_mut() {
+                match rx.try_recv() {
+                    Ok(env) => {
+                        let approx = if schema_version == 1 {
+                            env.encode_v1_line().len()
+                        } else {
+                            256
+                        };
+                        batch_bytes = batch_bytes.saturating_add(approx);
+                        batch.push(OutFrame::Event(env));
+                        progressed = true;
                     }
-                    progressed = true;
-                }
-                Err(broadcast::error::TryRecvError::Closed) => {
-                    *ev_closed = true;
+                    Err(broadcast::error::TryRecvError::Empty) => {}
+                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                        if lagged_span_name == "ws.broadcast_lagged" {
+                            tracing::info_span!("ws.broadcast_lagged", lagged = n as i64)
+                                .in_scope(|| {});
+                        } else {
+                            tracing::info_span!("unix.broadcast_lagged", lagged = n as i64)
+                                .in_scope(|| {});
+                        }
+                        let rst =
+                            Arc::new(BroadcastEnvelope::new(DomainEvent::SyncResetRequired {
+                                core_id: local_cid.to_string(),
+                                reason: format!("broadcast_lagged:{n}"),
+                            }));
+                        let approx = if schema_version == 1 {
+                            rst.encode_v1_line().len()
+                        } else {
+                            128
+                        };
+                        batch_bytes = batch_bytes.saturating_add(approx);
+                        batch.push(OutFrame::Event(rst));
+                        progressed = true;
+                    }
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        *ev_closed = true;
+                    }
                 }
             }
         }
@@ -132,6 +148,7 @@ fn domain_event_kind(ev: &DomainEvent) -> &'static str {
         DomainEvent::GitPrUpdated { .. } => "git_pr_updated",
         DomainEvent::CleanupStatus { .. } => "cleanup_status",
         DomainEvent::CoreDisconnected { .. } => "core_disconnected",
+        DomainEvent::SyncResetRequired { .. } => "sync_reset_required",
     }
 }
 
@@ -247,7 +264,7 @@ async fn negotiate_first_frame(
     raw: &str,
     expected_token: Option<&str>,
     allow_peer_hello: bool,
-) -> Result<(Arc<dyn WireCodec>, Value, String), (Value, u16)> {
+) -> Result<(Arc<dyn WireCodec>, Value, String, bool, String), (Value, u16)> {
     let range = server_schema_range();
     let local_cid = hub.local_core_id().await;
 
@@ -301,7 +318,13 @@ async fn negotiate_first_frame(
                         "managed_by_app": hub.is_managed_by_app(),
                         "capabilities": ["ssh-hub", "fs-rpc", "sqlite-wal", "protocol-describe"],
                     });
-                    Ok((codec, welcome, client.kind))
+                    Ok((
+                        codec,
+                        welcome,
+                        client.kind,
+                        client.subscribe_events,
+                        local_cid,
+                    ))
                 }
                 Err(ne) => {
                     let err = json!({
@@ -348,7 +371,7 @@ async fn negotiate_first_frame(
                         "local_version": SERVER_RELEASE_VERSION,
                         "schema_range": { "min": range.min, "max": range.max },
                     });
-                    Ok((codec, welcome, "peer".to_string()))
+                    Ok((codec, welcome, "peer".to_string(), true, local_cid))
                 }
                 Err(ne) => {
                     let err = json!({
@@ -391,15 +414,28 @@ async fn negotiate_first_frame(
     }
 }
 
-async fn process_request_text(hub: &Arc<Hub>, codec: &dyn WireCodec, raw: &str) -> Option<String> {
+enum DecodedFrame {
+    Ready {
+        id: String,
+        method: String,
+        req: DomainRequest,
+    },
+    ErrReply {
+        method: String,
+        reply: String,
+    },
+}
+
+fn decode_request_text(codec: &dyn WireCodec, raw: &str) -> DecodedFrame {
     let parsed: Value = match serde_json::from_str(raw.trim()) {
         Ok(v) => v,
         Err(e) => {
             let v =
                 codec.encode_error("0", "invalid_params", &format!("Invalid JSON: {}", e), None);
-            let s = serde_json::to_string(&v).unwrap_or_default();
-            tracing::Span::current().record("res.bytes", s.len() as i64);
-            return Some(s);
+            return DecodedFrame::ErrReply {
+                method: String::new(),
+                reply: serde_json::to_string(&v).unwrap_or_default(),
+            };
         }
     };
     let id = parsed
@@ -407,45 +443,154 @@ async fn process_request_text(hub: &Arc<Hub>, codec: &dyn WireCodec, raw: &str) 
         .and_then(|v| v.as_str())
         .unwrap_or("0")
         .to_string();
-    let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    tracing::Span::current().record("rpc.method", method);
+    let method = parsed
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    let req = match codec.decode_request(method, params) {
-        Ok(r) => r,
+    match codec.decode_request(&method, params) {
+        Ok(req) => DecodedFrame::Ready { id, method, req },
         Err(e) => {
             let code = match e {
                 crate::protocol::ProtocolError::UnknownMethod(_) => "unknown_method",
                 crate::protocol::ProtocolError::InvalidParams(_) => "invalid_params",
             };
             let v = codec.encode_error(&id, code, &e.to_string(), None);
-            let s = serde_json::to_string(&v).unwrap_or_default();
-            tracing::Span::current().record("res.bytes", s.len() as i64);
-            return Some(s);
+            DecodedFrame::ErrReply {
+                method,
+                reply: serde_json::to_string(&v).unwrap_or_default(),
+            }
         }
-    };
+    }
+}
 
-    let s = match hub.handle_local_request(codec, req).await {
+async fn execute_decoded_request(
+    hub: &Arc<Hub>,
+    codec: &dyn WireCodec,
+    id: &str,
+    req: DomainRequest,
+) -> String {
+    match hub.handle_local_request(codec, req).await {
         Ok(RpcResult::Json(res)) => {
-            let val = codec.encode_response(&id, res);
+            let val = codec.encode_response(id, res);
             serde_json::to_string(&val).unwrap_or_default()
         }
         Ok(RpcResult::Raw(raw)) => {
-            if let Some(encoded) = codec.encode_response_raw(&id, &raw) {
+            if let Some(encoded) = codec.encode_response_raw(id, &raw) {
                 encoded
             } else {
                 let res_val: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
-                let val = codec.encode_response(&id, res_val);
+                let val = codec.encode_response(id, res_val);
                 serde_json::to_string(&val).unwrap_or_default()
             }
         }
         Err(e) => {
-            let val = codec.encode_error(&id, &e.code, &e.message, e.details);
+            let val = codec.encode_error(id, &e.code, &e.message, e.details);
             serde_json::to_string(&val).unwrap_or_default()
         }
-    };
-    tracing::Span::current().record("res.bytes", s.len() as i64);
-    Some(s)
+    }
+}
+
+struct ConnRequestDispatcher {
+    hub: Arc<Hub>,
+    codec: Arc<dyn WireCodec>,
+    out_tx: mpsc::UnboundedSender<String>,
+    scopes: HashMap<String, mpsc::UnboundedSender<(String, DomainRequest, tracing::Span)>>,
+}
+
+impl ConnRequestDispatcher {
+    fn new(
+        hub: Arc<Hub>,
+        codec: Arc<dyn WireCodec>,
+        out_tx: mpsc::UnboundedSender<String>,
+    ) -> Self {
+        Self {
+            hub,
+            codec,
+            out_tx,
+            scopes: HashMap::new(),
+        }
+    }
+
+    fn dispatch(&mut self, raw: &str, transport_span_name: &'static str) {
+        let req_len = raw.len() as i64;
+        let req_span = if transport_span_name == "ws.request" {
+            tracing::info_span!(
+                "ws.request",
+                rpc.method = tracing::field::Empty,
+                req.bytes = req_len,
+                res.bytes = tracing::field::Empty
+            )
+        } else {
+            tracing::info_span!(
+                "unix.request",
+                rpc.method = tracing::field::Empty,
+                req.bytes = req_len,
+                res.bytes = tracing::field::Empty
+            )
+        };
+        match decode_request_text(self.codec.as_ref(), raw) {
+            DecodedFrame::ErrReply { method, reply } => {
+                if !method.is_empty() {
+                    req_span.record("rpc.method", method.as_str());
+                }
+                req_span.record("res.bytes", reply.len() as i64);
+                let _ = self.out_tx.send(reply);
+            }
+            DecodedFrame::Ready { id, method, req } => {
+                req_span.record("rpc.method", method.as_str());
+                if let Some(scope) = req.mutation_scope() {
+                    if let Some(tx) = self.scopes.get(&scope) {
+                        if tx.send((id.clone(), req.clone(), req_span.clone())).is_ok() {
+                            return;
+                        }
+                    }
+                    let (scope_tx, mut scope_rx) =
+                        mpsc::unbounded_channel::<(String, DomainRequest, tracing::Span)>();
+                    let h = Arc::clone(&self.hub);
+                    let c = Arc::clone(&self.codec);
+                    let out = self.out_tx.clone();
+                    tokio::spawn(async move {
+                        while let Some((item_id, item_req, item_span)) = scope_rx.recv().await {
+                            if out.is_closed() {
+                                break;
+                            }
+                            let resp_str = async {
+                                let s = execute_decoded_request(&h, c.as_ref(), &item_id, item_req)
+                                    .await;
+                                tracing::Span::current().record("res.bytes", s.len() as i64);
+                                s
+                            }
+                            .instrument(item_span)
+                            .await;
+                            if out.send(resp_str).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let _ = scope_tx.send((id, req, req_span));
+                    self.scopes.insert(scope, scope_tx);
+                } else {
+                    let h = Arc::clone(&self.hub);
+                    let c = Arc::clone(&self.codec);
+                    let out = self.out_tx.clone();
+                    tokio::spawn(
+                        async move {
+                            if out.is_closed() {
+                                return;
+                            }
+                            let s = execute_decoded_request(&h, c.as_ref(), &id, req).await;
+                            tracing::Span::current().record("res.bytes", s.len() as i64);
+                            let _ = out.send(s);
+                        }
+                        .instrument(req_span),
+                    );
+                }
+            }
+        }
+    }
 }
 
 async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String) {
@@ -491,56 +636,61 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
-    let (codec, client_kind): (Arc<dyn WireCodec>, String) =
-        match negotiate_first_frame(&hub, &first_raw, Some(&expected_token), false)
-            .instrument(hs_span)
-            .await
-        {
-            Ok((codec, welcome, client_kind)) => {
-                if ws_tx
-                    .send(Message::Text(
-                        serde_json::to_string(&welcome).unwrap_or_default(),
-                    ))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                (codec, client_kind)
-            }
-            Err((err_json, close_code)) => {
-                let _ = ws_tx
-                    .send(Message::Text(
-                        serde_json::to_string(&err_json).unwrap_or_default(),
-                    ))
-                    .await;
-                let _ = ws_tx
-                    .send(Message::Close(Some(CloseFrame {
-                        code: CloseCode::Library(close_code),
-                        reason: Cow::Owned(
-                            err_json
-                                .get("code")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("handshake_failed")
-                                .to_string(),
-                        ),
-                    })))
-                    .await;
-                let _ = ws_tx.close().await;
+    let (codec, client_kind, subscribe_events, local_cid): (
+        Arc<dyn WireCodec>,
+        String,
+        bool,
+        String,
+    ) = match negotiate_first_frame(&hub, &first_raw, Some(&expected_token), false)
+        .instrument(hs_span)
+        .await
+    {
+        Ok((codec, welcome, client_kind, subscribe_events, local_cid)) => {
+            if ws_tx
+                .send(Message::Text(
+                    serde_json::to_string(&welcome).unwrap_or_default(),
+                ))
+                .await
+                .is_err()
+            {
                 return;
             }
-        };
+            (codec, client_kind, subscribe_events, local_cid)
+        }
+        Err((err_json, close_code)) => {
+            let _ = ws_tx
+                .send(Message::Text(
+                    serde_json::to_string(&err_json).unwrap_or_default(),
+                ))
+                .await;
+            let _ = ws_tx
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Library(close_code),
+                    reason: Cow::Owned(
+                        err_json
+                            .get("code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("handshake_failed")
+                            .to_string(),
+                    ),
+                })))
+                .await;
+            let _ = ws_tx.close().await;
+            return;
+        }
+    };
 
     let _app_guard = AppClientGuard::maybe_track(&hub, &client_kind);
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let mut ev_rx = hub.events.subscribe();
+    let mut ev_rx = subscribe_events.then(|| hub.events.subscribe());
     let codec_ev = Arc::clone(&codec);
+    let cid_ev = local_cid.clone();
 
     let writer_task = tokio::spawn(async move {
         let mut batch: Vec<OutFrame> = Vec::with_capacity(MAX_BATCH_FRAMES);
         let mut out_closed = false;
-        let mut ev_closed = false;
+        let mut ev_closed = ev_rx.is_none();
         let schema_version = codec_ev.schema_version();
 
         loop {
@@ -562,7 +712,12 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                         }
                     }
                 }
-                ev_res = ev_rx.recv(), if !ev_closed => {
+                ev_res = async {
+                    match ev_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if !ev_closed => {
                     match ev_res {
                         Ok(env) => {
                             initial_bytes = if schema_version == 1 {
@@ -574,7 +729,18 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             tracing::info_span!("ws.broadcast_lagged", lagged = n as i64).in_scope(|| {});
-                            continue;
+                            let rst = Arc::new(BroadcastEnvelope::new(
+                                DomainEvent::SyncResetRequired {
+                                    core_id: cid_ev.clone(),
+                                    reason: format!("broadcast_lagged:{n}"),
+                                },
+                            ));
+                            initial_bytes = if schema_version == 1 {
+                                rst.encode_v1_ws_text().len()
+                            } else {
+                                128
+                            };
+                            batch.push(OutFrame::Event(rst));
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             ev_closed = true;
@@ -589,11 +755,12 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                     &mut batch,
                     initial_bytes,
                     &mut out_rx,
-                    &mut ev_rx,
+                    ev_rx.as_mut(),
                     &mut out_closed,
                     &mut ev_closed,
                     schema_version,
                     "ws.broadcast_lagged",
+                    &cid_ev,
                 );
 
                 let frames = batch.len() as i64;
@@ -653,31 +820,17 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
         }
     });
 
+    let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
     while let Some(msg_res) = ws_rx.next().await {
         match msg_res {
             Ok(Message::Text(txt)) => {
-                let h = Arc::clone(&hub);
-                let c = Arc::clone(&codec);
-                let tx = out_tx.clone();
-                let req_span = tracing::info_span!(
-                    "ws.request",
-                    rpc.method = tracing::field::Empty,
-                    req.bytes = txt.len() as i64,
-                    res.bytes = tracing::field::Empty
-                );
-                tokio::spawn(
-                    async move {
-                        if let Some(resp_str) = process_request_text(&h, c.as_ref(), &txt).await {
-                            let _ = tx.send(resp_str);
-                        }
-                    }
-                    .instrument(req_span),
-                );
+                dispatcher.dispatch(&txt, "ws.request");
             }
             Ok(Message::Close(_)) | Err(_) => break,
             _ => {}
         }
     }
+    drop(dispatcher);
 
     writer_task.abort();
 }
@@ -714,38 +867,40 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
-    let codec: Arc<dyn WireCodec> = match negotiate_first_frame(&hub, first_line.trim(), None, true)
-        .instrument(hs_span)
-        .await
-    {
-        Ok((codec, welcome, _client_kind)) => {
-            let mut s = serde_json::to_string(&welcome).unwrap_or_default();
-            s.push('\n');
-            if write_half.write_all(s.as_bytes()).await.is_err()
-                || write_half.flush().await.is_err()
-            {
+    let (codec, subscribe_events, local_cid): (Arc<dyn WireCodec>, bool, String) =
+        match negotiate_first_frame(&hub, first_line.trim(), None, true)
+            .instrument(hs_span)
+            .await
+        {
+            Ok((codec, welcome, _client_kind, subscribe_events, local_cid)) => {
+                let mut s = serde_json::to_string(&welcome).unwrap_or_default();
+                s.push('\n');
+                if write_half.write_all(s.as_bytes()).await.is_err()
+                    || write_half.flush().await.is_err()
+                {
+                    return;
+                }
+                (codec, subscribe_events, local_cid)
+            }
+            Err((err_json, _)) => {
+                let mut s = serde_json::to_string(&err_json).unwrap_or_default();
+                s.push('\n');
+                let _ = write_half.write_all(s.as_bytes()).await;
+                let _ = write_half.flush().await;
                 return;
             }
-            codec
-        }
-        Err((err_json, _)) => {
-            let mut s = serde_json::to_string(&err_json).unwrap_or_default();
-            s.push('\n');
-            let _ = write_half.write_all(s.as_bytes()).await;
-            let _ = write_half.flush().await;
-            return;
-        }
-    };
+        };
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let mut ev_rx = hub.events.subscribe();
+    let mut ev_rx = subscribe_events.then(|| hub.events.subscribe());
     let codec_ev = Arc::clone(&codec);
+    let cid_ev = local_cid.clone();
 
     let writer_task = tokio::spawn(async move {
         let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
         let mut batch: Vec<OutFrame> = Vec::with_capacity(MAX_BATCH_FRAMES);
         let mut out_closed = false;
-        let mut ev_closed = false;
+        let mut ev_closed = ev_rx.is_none();
         let schema_version = codec_ev.schema_version();
 
         loop {
@@ -767,7 +922,12 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                         }
                     }
                 }
-                ev_res = ev_rx.recv(), if !ev_closed => {
+                ev_res = async {
+                    match ev_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if !ev_closed => {
                     match ev_res {
                         Ok(env) => {
                             initial_bytes = if schema_version == 1 {
@@ -779,7 +939,18 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             tracing::info_span!("unix.broadcast_lagged", lagged = n as i64).in_scope(|| {});
-                            continue;
+                            let rst = Arc::new(BroadcastEnvelope::new(
+                                DomainEvent::SyncResetRequired {
+                                    core_id: cid_ev.clone(),
+                                    reason: format!("broadcast_lagged:{n}"),
+                                },
+                            ));
+                            initial_bytes = if schema_version == 1 {
+                                rst.encode_v1_line().len()
+                            } else {
+                                128
+                            };
+                            batch.push(OutFrame::Event(rst));
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             ev_closed = true;
@@ -794,11 +965,12 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                     &mut batch,
                     initial_bytes,
                     &mut out_rx,
-                    &mut ev_rx,
+                    ev_rx.as_mut(),
                     &mut out_closed,
                     &mut ev_closed,
                     schema_version,
                     "unix.broadcast_lagged",
+                    &cid_ev,
                 );
 
                 let frames = batch.len() as i64;
@@ -860,6 +1032,7 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         }
     });
 
+    let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
     loop {
         let mut buf = String::new();
         match reader.read_line(&mut buf).await {
@@ -869,26 +1042,11 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                 if tr.is_empty() {
                     continue;
                 }
-                let h = Arc::clone(&hub);
-                let c = Arc::clone(&codec);
-                let tx = out_tx.clone();
-                let req_span = tracing::info_span!(
-                    "unix.request",
-                    rpc.method = tracing::field::Empty,
-                    req.bytes = tr.len() as i64,
-                    res.bytes = tracing::field::Empty
-                );
-                tokio::spawn(
-                    async move {
-                        if let Some(resp_str) = process_request_text(&h, c.as_ref(), &tr).await {
-                            let _ = tx.send(resp_str);
-                        }
-                    }
-                    .instrument(req_span),
-                );
+                dispatcher.dispatch(&tr, "unix.request");
             }
         }
     }
+    drop(dispatcher);
 
     writer_task.abort();
 }
@@ -896,6 +1054,24 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DaemonPaths;
+    use crate::core_client::CoreClient;
+    use crate::store::Store;
+    use crate::workers::git_pr::GitPrWorker;
+
+    async fn build_ws_test_hub(tmp: &std::path::Path) -> Arc<Hub> {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = crate::protocol::EventBus::new(16);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-ws-test".into()),
+        );
+        let mut paths = DaemonPaths::resolve(Some("ws-test"), Some(0));
+        paths.app_home = tmp.to_path_buf();
+        Arc::new(Hub::new_for_test(paths, store, core_client, git_pr, events))
+    }
 
     #[test]
     fn coalesced_batch_caps_at_max_frames_and_max_bytes() {
@@ -918,11 +1094,12 @@ mod tests {
             &mut batch,
             0,
             &mut out_rx,
-            &mut ev_rx,
+            Some(&mut ev_rx),
             &mut out_closed,
             &mut ev_closed,
             1,
             "ws.broadcast_lagged",
+            "c1",
         );
         assert_eq!(batch.len(), MAX_BATCH_FRAMES);
 
@@ -938,13 +1115,152 @@ mod tests {
             &mut batch2,
             big.len(),
             &mut big_rx,
-            &mut ev_rx2,
+            Some(&mut ev_rx2),
             &mut out_closed,
             &mut ev_closed,
             1,
             "ws.broadcast_lagged",
+            "c1",
         );
         assert_eq!(batch2.len(), 1);
+    }
+
+    #[test]
+    fn broadcast_lag_emits_sync_reset_required_frame() {
+        let bus = crate::protocol::EventBus::new(2);
+        let mut ev_rx = bus.subscribe();
+        for i in 0..10 {
+            let _ = bus.send(DomainEvent::CleanupStatus {
+                core_id: "core-lag".into(),
+                cleanup: json!({ "i": i }),
+            });
+        }
+
+        let (_out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let mut batch = Vec::new();
+        let mut out_closed = false;
+        let mut ev_closed = false;
+        fill_coalesced_batch(
+            &mut batch,
+            0,
+            &mut out_rx,
+            Some(&mut ev_rx),
+            &mut out_closed,
+            &mut ev_closed,
+            1,
+            "ws.broadcast_lagged",
+            "core-lag",
+        );
+        assert!(
+            batch.iter().any(|frame| matches!(
+                frame,
+                OutFrame::Event(env)
+                    if matches!(&env.event, DomainEvent::SyncResetRequired { core_id, .. } if core_id == "core-lag")
+            )),
+            "lagged receiver must emit DomainEvent::SyncResetRequired"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_subscribe_events_false_and_mod_rpc_skips_events_and_app_count() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let tok = "test-secret".to_string();
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = tok.clone();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_ws_conn(hub_srv, stream, tok_srv).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}", addr))
+            .await
+            .expect("connect");
+        let hello = json!({
+            "type": "hello",
+            "id": "h1",
+            "token": tok,
+            "client": {
+                "name": "keep-sidebar-rpc",
+                "kind": "herdr-mod-rpc",
+                "version": "0.1.11",
+                "schema_version": 1,
+                "subscribe_events": false
+            }
+        });
+        ws.send(Message::Text(hello.to_string())).await.unwrap();
+        let welcome_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let welcome: Value = serde_json::from_str(&welcome_raw).unwrap();
+        assert_eq!(welcome["type"], json!("welcome"));
+        assert_eq!(welcome["ok"], json!(true));
+        assert_eq!(hub.active_app_client_count(), 0);
+
+        // Broadcast an event BEFORE issuing an RPC; subscriber with subscribe_events=false must never receive it
+        let _ = hub.events.send(DomainEvent::CleanupStatus {
+            core_id: "core-ws-test".into(),
+            cleanup: json!({ "running": false }),
+        });
+
+        let req = json!({
+            "type": "req",
+            "id": "r1",
+            "method": "protocol.describe",
+            "params": {}
+        });
+        ws.send(Message::Text(req.to_string())).await.unwrap();
+        let resp_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let resp: Value = serde_json::from_str(&resp_raw).unwrap();
+        assert_eq!(resp["type"], json!("res"));
+        assert_eq!(resp["id"], json!("r1"));
+        assert_eq!(resp["ok"], json!(true));
+
+        let _ = ws.close(None).await;
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn conn_request_dispatcher_serializes_same_scope_fifo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let codec = codec_for(1).expect("codec v1");
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), codec, out_tx);
+
+        // Send 3 renames on the same thread in strict order + an un-scoped protocol.describe
+        for (idx, name) in ["FirstTitle", "SecondTitle", "FinalFifoTitle"]
+            .iter()
+            .enumerate()
+        {
+            let msg = json!({
+                "type": "req",
+                "id": format!("ren-{idx}"),
+                "method": "thread.rename",
+                "params": { "tab_id": "tb-fifo", "title": name }
+            })
+            .to_string();
+            dispatcher.dispatch(&msg, "ws.request");
+        }
+        dispatcher.dispatch(
+            &json!({ "type": "req", "id": "desc-1", "method": "protocol.describe", "params": {} })
+                .to_string(),
+            "ws.request",
+        );
+
+        let mut replies = Vec::new();
+        for _ in 0..4 {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+                .await
+                .expect("reply timeout")
+                .expect("reply some");
+            replies.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        assert!(replies
+            .iter()
+            .any(|v| v["id"] == "desc-1" && v["ok"] == true));
+        let stored = hub.store.get_thread("tb-fifo").unwrap().unwrap();
+        assert_eq!(stored.title, "FinalFifoTitle");
     }
 
     #[test]

@@ -1,19 +1,19 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay } from "herdr";
-import { C, UI, t, bindModTimerContext, unpinThread, archiveThread, deleteThread, removeProject, zedBtn, zedDlgHead, zedDlgFoot, zedDialogFrame } from "./keep_core.js";
+import { C, UI, t, createViewScope, normalizeKey, unpinThread, archiveThread, deleteThread, removeProject, zedBtn, zedDlgHead, zedDlgFoot, zedDialogFrame } from "./keep_core.js";
 
 export default class KeepConfirm extends View {
   init(_props, cx) {
-    this._unbindTimer = bindModTimerContext(cx);
+    this._scope = createViewScope(this, cx);
     this._submitting = false;
     this.handle = cx.focus_handle();
     this.handle.focus();
   }
 
   close() {
-    this._unbindTimer?.();
-    this._unbindTimer = null;
+    this._scope?.close();
+    this._scope = null;
     this.handle?.release();
   }
 
@@ -56,8 +56,9 @@ export default class KeepConfirm extends View {
       },
       focusHandle: this.handle,
       onKeyDown: (ev, c2) => {
-        if ((ev.key === "escape" || ev.key === "Escape") && !this._submitting) closeOverlay(p.overlay);
-        else if (ev.key === "enter" || ev.key === "Enter") triggerConfirm(c2);
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified && !this._submitting) closeOverlay(p.overlay);
+        else if (nk.key === "enter" && nk.unmodified) triggerConfirm(c2);
       },
       child: v_flex()
         .size_full()
