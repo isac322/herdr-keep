@@ -64,6 +64,8 @@ struct LocalSnapshotBorrowed<'a> {
     pr_cache: &'a BTreeMap<String, PrInfoRecord>,
     machines: &'a [Value],
     cleanup: &'a Value,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    deleted_tabs: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -558,6 +560,7 @@ impl Hub {
                             pr_cache: &tables.pr_cache,
                             machines: &cs.machines,
                             cleanup: &cleanup,
+                            deleted_tabs: &tables.deleted_tabs,
                         };
 
                         if target.target_core.as_deref() == Some("all")
@@ -647,6 +650,7 @@ impl Hub {
                                 pr_cache: &tables.pr_cache,
                                 machines: &cs.machines,
                                 cleanup: &cleanup,
+                                deleted_tabs: &tables.deleted_tabs,
                             };
                             Ok(encode_direct_result(
                                 codec,
@@ -1806,11 +1810,15 @@ fn apply_remote_patch_to_snapshot(
                 } else {
                     entity_id.to_string()
                 };
+                snap.deleted_tabs.retain(|id| id != &key);
                 snap.threads.insert(key, rec);
             }
         }
         "delete_thread" => {
             snap.threads.remove(entity_id);
+            if !entity_id.is_empty() && !snap.deleted_tabs.iter().any(|id| id == entity_id) {
+                snap.deleted_tabs.push(entity_id.to_string());
+            }
         }
         "upsert_git_cache" => {
             if let Ok(mut rec) = serde_json::from_value::<GitInfoRecord>(payload.clone()) {
@@ -2667,6 +2675,7 @@ mod tests {
             pr_cache: BTreeMap::new(),
             machines: Vec::new(),
             cleanup: json!({}),
+            deleted_tabs: Vec::new(),
         };
 
         let proj_payload = json!({
@@ -2787,6 +2796,7 @@ mod tests {
         // Regression test: older seq never lowers head_seq
         apply_remote_patch_to_snapshot(&mut snap, 2, "delete_thread", "tb-9", &json!({}), "devbox");
         assert!(!snap.threads.contains_key("tb-9"));
+        assert!(snap.deleted_tabs.contains(&"tb-9".to_string()));
         assert_eq!(snap.head_seq, 6);
 
         apply_remote_patch_to_snapshot(

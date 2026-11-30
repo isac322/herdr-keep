@@ -4,7 +4,7 @@ use crate::protocol::domain::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -87,6 +87,7 @@ pub struct CachedTables {
     pub settings_overrides: Map<String, Value>,
     pub git_cache: BTreeMap<String, GitInfoRecord>,
     pub pr_cache: BTreeMap<String, PrInfoRecord>,
+    pub deleted_tabs: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -325,7 +326,12 @@ impl Store {
                 payload_json TEXT NOT NULL,
                 created_at   INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_event_log_created ON event_log(created_at);",
+             CREATE INDEX IF NOT EXISTS idx_event_log_created ON event_log(created_at);
+
+             CREATE TABLE IF NOT EXISTS deleted_tabs (
+                tab_id     TEXT PRIMARY KEY,
+                deleted_at INTEGER NOT NULL
+             );",
         )?;
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
@@ -807,6 +813,46 @@ impl Store {
         Ok(found)
     }
 
+    fn list_deleted_tabs_conn(conn: &Connection) -> Result<Vec<String>, StoreError> {
+        let mut stmt = conn.prepare_cached("SELECT tab_id FROM deleted_tabs ORDER BY tab_id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_deleted_tabs(&self) -> Result<BTreeSet<String>, StoreError> {
+        let (conn, _wait_us) = self.lock_timed();
+        Ok(Self::list_deleted_tabs_conn(&conn)?.into_iter().collect())
+    }
+
+    pub fn prune_deleted_tabs(&self, still_present: &HashSet<String>) -> Result<usize, StoreError> {
+        let (mut conn, _wait_us) = self.lock_timed();
+        let existing = Self::list_deleted_tabs_conn(&conn)?;
+        let to_remove: Vec<String> = existing
+            .into_iter()
+            .filter(|id| !still_present.contains(id))
+            .collect();
+        if to_remove.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
+            for id in &to_remove {
+                removed += stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        if removed > 0 {
+            self.cache.write().unwrap().invalidate_tables();
+        }
+        Ok(removed)
+    }
+
     /// Strict lock DAG: conn -> cache (never acquire conn while holding cache lock).
     fn load_or_get_tables_inner(&self) -> Result<(Arc<CachedTables>, i64, bool), StoreError> {
         if let Some(arc) = self.cache.read().unwrap().cached_tables.clone() {
@@ -828,6 +874,7 @@ impl Store {
         let settings = Value::Object(full_settings);
         let git_cache = Self::list_git_cache_conn(&conn)?;
         let pr_cache = Self::list_pr_cache_conn(&conn)?;
+        let deleted_tabs = Self::list_deleted_tabs_conn(&conn)?;
         let tables = Arc::new(CachedTables {
             head_seq,
             projects,
@@ -836,6 +883,7 @@ impl Store {
             settings_overrides,
             git_cache,
             pr_cache,
+            deleted_tabs,
         });
         {
             let mut cache = self.cache.write().unwrap();
@@ -890,6 +938,7 @@ impl Store {
             pr_cache: tables.pr_cache.clone(),
             machines,
             cleanup,
+            deleted_tabs: tables.deleted_tabs.clone(),
         })
     }
 
@@ -1102,6 +1151,10 @@ impl Store {
                 snap.captured_at,
             ])?;
         }
+        {
+            let mut dstmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
+            dstmt.execute(params![rec.id])?;
+        }
         let payload = serde_json::to_value(rec)?;
         let ts = now_ms();
         let seq = Self::append_event_tx(&tx, "upsert_thread", &rec.id, &payload, ts)?;
@@ -1137,6 +1190,12 @@ impl Store {
         }
         let payload = json!({ "id": tab_id });
         let ts = now_ms();
+        {
+            let mut tstmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO deleted_tabs(tab_id, deleted_at) VALUES (?1, ?2)",
+            )?;
+            tstmt.execute(params![tab_id, ts])?;
+        }
         let seq = Self::append_event_tx(&tx, "delete_thread", tab_id, &payload, ts)?;
         tx.commit()?;
         let ev = EventLogEntry {
@@ -1591,6 +1650,7 @@ impl Store {
                         pr_cache: tables.pr_cache.clone(),
                         machines,
                         cleanup,
+                        deleted_tabs: tables.deleted_tabs.clone(),
                     }),
                 })
             }
@@ -2162,5 +2222,74 @@ mod tests {
             .unwrap();
         assert!(ov2.contains_key("prPollSeconds"));
         assert!(!ov2.contains_key("unloadGraceSeconds"));
+    }
+
+    #[test]
+    fn deleted_tabs_tombstone_lifecycle() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let now = now_ms();
+        let tr = ThreadRecord {
+            id: "tb-del".into(),
+            space_id: "sp1".into(),
+            title: "Delete Me".into(),
+            title_source: "auto".into(),
+            _last_seen_tab_name: String::new(),
+            jsonl_title: String::new(),
+            jsonl_title_checked_at: 0,
+            session_discovery_checked_at: 0,
+            created_at: now,
+            updated_at: now,
+            last_activity_at: now,
+            last_status: "idle".into(),
+            working_since: None,
+            working_left_at: None,
+            settled: true,
+            settled_at: Some(now),
+            settled_reason: Some("manual".into()),
+            settled_while_working: false,
+            snoozed_until: None,
+            snoozed_at: None,
+            woke_from_snooze: false,
+            pinned_at: None,
+            archived_at: None,
+            seen_turn: 0,
+            last_turn: 0,
+            unread: false,
+            unloaded: true,
+            unloaded_at: Some(now),
+            dormant_pane_synced: true,
+            pending_close_panes: vec![],
+            snapshot: None,
+        };
+        store.upsert_thread(&tr).unwrap();
+        assert!(store.list_deleted_tabs().unwrap().is_empty());
+
+        assert!(store.delete_thread("tb-del").unwrap().is_some());
+        assert!(store.list_deleted_tabs().unwrap().contains("tb-del"));
+        assert_eq!(
+            store.snapshot("c", vec![], json!({})).unwrap().deleted_tabs,
+            vec!["tb-del".to_string()]
+        );
+
+        let present: HashSet<String> = ["tb-del".to_string()].into_iter().collect();
+        assert_eq!(store.prune_deleted_tabs(&present).unwrap(), 0);
+        assert!(store.list_deleted_tabs().unwrap().contains("tb-del"));
+
+        let empty_present: HashSet<String> = HashSet::new();
+        assert_eq!(store.prune_deleted_tabs(&empty_present).unwrap(), 1);
+        assert!(store.list_deleted_tabs().unwrap().is_empty());
+        assert!(store
+            .snapshot("c", vec![], json!({}))
+            .unwrap()
+            .deleted_tabs
+            .is_empty());
+
+        // Deleting again then explicitly re-upserting clears the tombstone
+        store.upsert_thread(&tr).unwrap();
+        store.delete_thread("tb-del").unwrap();
+        assert!(store.list_deleted_tabs().unwrap().contains("tb-del"));
+        store.upsert_thread(&tr).unwrap();
+        assert!(store.list_deleted_tabs().unwrap().is_empty());
     }
 }

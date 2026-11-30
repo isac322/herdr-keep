@@ -2638,7 +2638,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                 ok: true,
                 negotiated_schema: msg.client?.schema_version ?? 1,
                 server_schema_range: { min: 1, max: 1 },
-                server_version: "0.1.8",
+                server_version: "0.1.9",
                 local_core_id: "qjs-core",
                 session: "default",
               };
@@ -2884,4 +2884,260 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   }
 
   console.log("PASS Part K: QuickJS no-timer KeepClient, UTF-8 fallback, toast expiry & outbox transient/permanent error handling");
+}
+
+// ── Part L: WebSocket Closed-Write Auto-Recovery, Tombstone Tab Close & Dormant Merge ──
+{
+  // 1. KeepClient handles ws.read() === null EOF and auto-recovers from "WebSocket connection is closed" write error
+  let wsConnSeq = 0;
+  let readConfigSeq = 0;
+  let closedSocketMode = "normal";
+  let socketCloseCalls = 0;
+  const eofAndRetryWsMod = {
+    WebSocket: {
+      connect: async (url) => {
+        const mySeq = ++wsConnSeq;
+        const queue = [];
+        const waiters = [];
+        let closed = false;
+        const pushFrame = (obj) => {
+          if (closed) return;
+          const line = JSON.stringify(obj);
+          if (waiters.length > 0) waiters.shift().resolve(line);
+          else queue.push(line);
+        };
+        return {
+          write: async (line) => {
+            const msg = JSON.parse(String(line));
+            if (msg.type === "hello") {
+              queueMicrotask(() =>
+                pushFrame({
+                  type: "welcome",
+                  id: msg.id,
+                  ok: true,
+                  negotiated_schema: msg.client?.schema_version ?? 1,
+                  server_schema_range: { min: 1, max: 1 },
+                  server_version: "0.1.9",
+                  local_core_id: "c-rec",
+                  session: "default",
+                })
+              );
+            } else if (msg.type === "req") {
+              if (closedSocketMode === "fail_write_once" && mySeq === 1) {
+                throw new Error("WebSocket connection is closed");
+              }
+              queueMicrotask(() =>
+                pushFrame({
+                  type: "res",
+                  id: msg.id,
+                  ok: true,
+                  result: { url, conn: mySeq, method: msg.method, dirs: [{ name: "src", path: "/tmp/src", isGit: true }], total: 1 },
+                })
+              );
+            }
+          },
+          read: () => {
+            if (queue.length > 0) return Promise.resolve(queue.shift());
+            if (closed) return Promise.resolve(null);
+            return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+          },
+          close: async () => {
+            socketCloseCalls++;
+            closed = true;
+            while (waiters.length > 0) waiters.shift().resolve(null);
+          },
+          triggerEof: () => {
+            closed = true;
+            while (waiters.length > 0) waiters.shift().resolve(null);
+          },
+        };
+      },
+    },
+  };
+
+  const schemaL = loadEsmInVm(SCHEMA_PATH);
+  const clientLMod = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schemaL, websocket: eofAndRetryWsMod });
+  const cL = new clientLMod.KeepClient({
+    autoReconnect: false,
+    readWsConfig: async () => ({ url: `ws://127.0.0.1:${5000 + (++readConfigSeq)}/ws`, token: `tok-${readConfigSeq}` }),
+  });
+
+  await cL.connect();
+  assert.equal(wsConnSeq, 1);
+  // EOF via null resolves read loop cleanly -> status becomes disconnected
+  cL._ws.triggerEof();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(cL.getStatus().status, "disconnected", "ws.read() === null EOF breaks read loop and transitions to disconnected");
+
+  // Simulate an active socket whose underlying actor died mid-write with "WebSocket connection is closed"
+  wsConnSeq = 0;
+  readConfigSeq = 0;
+  socketCloseCalls = 0;
+  await cL.connect();
+  assert.equal(wsConnSeq, 1);
+  closedSocketMode = "fail_write_once";
+  const recoveredRes = await cL.request("fs.dirs", { path: "~" });
+  assert.equal(wsConnSeq, 2, "Closed-socket write failure invalidates old WS and opens a fresh connection");
+  assert.equal(readConfigSeq, 2, "Recovery re-reads fresh ws.json before reconnecting");
+  assert.ok(socketCloseCalls >= 1, "Broken socket is closed during invalidation");
+  assert.equal(recoveredRes.conn, 2, "Request transparently retries once on reconnected socket");
+  assert.equal(recoveredRes.dirs[0]?.name, "src");
+  await cL.disconnect({ keepReconnectFalse: true });
+
+  // 2. releaseTransientRpcClient disconnects overlay client when !_daemonSyncOwner, preserves when _daemonSyncOwner=true
+  const { client: qjsClientL, coreQjs: coreL } = (() => {
+    const schema = loadEsmInVm(SCHEMA_PATH);
+    const i18n = loadEsmInVm(I18N_PATH);
+    const client = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schema });
+    const coreQjs = loadEsmInVm(CORE_PATH, { "./keep_schema_version.js": schema, "./keep_client.js": client, "./keep_i18n.js": i18n });
+    return { client, coreQjs };
+  })();
+
+  const prevWsL = host.wsMockActive;
+  const prevSpacesL = host.spaces;
+  const prevPanesL = host.panes;
+  const prevRunsL = host.runs;
+  const prevHandlerL = host.rpcHandler;
+  try {
+    host.shared.clear();
+    host.runs = [];
+    host.wsMockActive = true;
+    host.rpcHandler = async (method) => {
+      if (method === "fs.stat") return { path: "~", expanded: "/tmp", exists: true, isDir: true };
+      if (method === "state.snapshot") {
+        return {
+          seq: 1,
+          local_core_id: "local-1",
+          machines: { "local-1": { core_id: "local-1", is_local: true, snapshot: { projects: {}, threads: {}, settings: {} } } },
+          peers: [],
+        };
+      }
+      return {};
+    };
+
+    const unbindDlg = coreL.bindModTimerContext({ spawn(fn) { fn({ sleep: async () => {}, timer: { after() {} } }); }, timer: { after() {} } });
+    await coreL.statMachinePath("~");
+    const cTransient = coreL.getDaemonClient();
+    assert.equal(cTransient.isConnected(), true);
+    unbindDlg();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(cTransient.isConnected(), false, "releaseTransientRpcClient closes socket on overlay close when !_daemonSyncOwner");
+
+    // While _daemonSyncOwner=true (keep-sidebar owns sync), unbinding a dialog must NOT disconnect sidebar's client
+    coreL.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(coreL.getDaemonClient().isConnected(), true);
+    const unbindDlg2 = coreL.bindModTimerContext({ spawn(fn) { fn({ sleep: async () => {}, timer: { after() {} } }); }, timer: { after() {} } });
+    unbindDlg2();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(coreL.getDaemonClient().isConnected(), true, "Closing dialog preserves _daemonSyncOwner keep-sidebar WebSocket");
+
+    // 3. delete_thread patch & snapshot.deleted_tabs close leftover tabs in herdr-core and mark isTabPendingDeletion
+    host.spaces = [
+      {
+        id: "sp-del",
+        name: "DelSpace",
+        folder: "/tmp/delspace",
+        tabs: [
+          { id: "tb-del-1", index: 1, name: "web-app", named: true },
+          { id: "tb-keep-1", index: 2, name: "keep", named: true },
+        ],
+      },
+      {
+        id: "sp-last",
+        name: "LastSpace",
+        folder: "/tmp/lastspace",
+        tabs: [{ id: "tb-del-last", index: 1, name: "last", named: true }],
+      },
+    ];
+    host.panes = [
+      { pane: "p-d1", tab: "tb-del-1", mod: "keep-dormant" },
+      { pane: "p-k1", tab: "tb-keep-1", mod: "keep-dormant" },
+      { pane: "p-dl", tab: "tb-del-last", mod: "keep-dormant" },
+    ];
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "local-1",
+      data: {
+        snapshot: {
+          head_seq: 5,
+          projects: {},
+          threads: {
+            "tb-keep-1": { id: "tb-keep-1", unloaded: true, dormantPaneSynced: true },
+          },
+          deleted_tabs: ["tb-del-last"],
+          settings: {},
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(coreL.isTabPendingDeletion("tb-del-last"), true, "snapshot.deleted_tabs marks tab pending deletion");
+    assert.ok(host.runs.some((r) => r.cmd === "space.close" && r.args?.id === "sp-last"), "Closing last tab in space emits space.close");
+
+    host.runs.length = 0;
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.patch",
+      core_id: "local-1",
+      seq: 6,
+      data: { kind: "delete_thread", entity_id: "tb-del-1", payload: { id: "tb-del-1" } },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(coreL.isTabPendingDeletion("tb-del-1"), true, "delete_thread patch marks tab pending deletion");
+    assert.ok(host.runs.some((r) => r.cmd === "tab.close" && r.args?.id === "tb-del-1"), "delete_thread patch emits tab.close when other tabs remain");
+
+    // 4. reconcileDormantPanes preserves rich legacySnap fields when meta.snapshot has shell/empty defaults
+    host.runs.length = 0;
+    host.spaces = [
+      {
+        id: "sp-mig",
+        name: "web-app",
+        folder: "/tmp/web-app-mig",
+        tabs: [{ id: "tb-mig", index: 1, name: "web-app", named: true }],
+      },
+    ];
+    host.panes = [
+      {
+        pane: "p-mig",
+        tab: "tb-mig",
+        mod: "t3-dormant",
+        props: {
+          snapshot: {
+            agent: "agy",
+            sessionId: "22222222-3333-4444-8555-666666666666",
+            cwd: "/tmp/web-app-mig",
+            title: "Retry upload on timeout",
+            previewLines: ["line-a", "line-b"],
+          },
+        },
+      },
+    ];
+    coreL.mutateState((d) => {
+      d.threads["tb-mig"] = {
+        id: "tb-mig",
+        title: "web-app",
+        unloaded: true,
+        dormantPaneSynced: false,
+        snapshot: { agent: "shell", sessionId: "", cwd: "/tmp/web-app-mig", title: "web-app", previewLines: [] },
+      };
+    });
+    coreL.reconcileDormantPanes();
+    const migSplit = host.runs.find((r) => r.cmd === "pane.split" && r.args?.mod === "keep-dormant");
+    assert.ok(migSplit, "reconcileDormantPanes upgrades t3-dormant pane");
+    assert.equal(migSplit.args.props.snapshot.agent, "agy", "mergeDormantSnapshots preserves non-shell agent from legacySnap");
+    assert.equal(migSplit.args.props.snapshot.sessionId, "22222222-3333-4444-8555-666666666666", "mergeDormantSnapshots preserves sessionId");
+    assert.equal(migSplit.args.props.snapshot.title, "Retry upload on timeout", "mergeDormantSnapshots preserves rich title");
+    assert.deepEqual(migSplit.args.props.snapshot.previewLines, ["line-a", "line-b"], "mergeDormantSnapshots preserves previewLines");
+  } finally {
+    coreL.stopDaemonSync({ disconnect: true });
+    host.shared.clear();
+    host.wsMockActive = prevWsL;
+    host.spaces = prevSpacesL;
+    host.panes = prevPanesL;
+    host.runs = prevRunsL;
+    host.rpcHandler = prevHandlerL;
+  }
+
+  console.log("PASS Part L: WebSocket closed-write auto-recovery, transient client release, tombstone close & dormant merge");
 }

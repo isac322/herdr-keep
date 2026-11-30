@@ -1,6 +1,6 @@
 {
   "name": "herdr-keep",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Persistent workspace keep-alive daemon (herdr-keepd), SQLite WAL state store, schema-versioned single-WebSocket SDK (KeepClient), themes, and event-driven workspace mods for Herdr.",
   "minHerdrVersion": "0.1.17",
   "clientSchemaVersion": 1,

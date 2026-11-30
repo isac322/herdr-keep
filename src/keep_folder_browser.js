@@ -172,7 +172,8 @@ export class FolderBrowserController {
   }
 
   render(c, { onCancel, onSelect }, _cx) {
-    const machineLabel = this.machine || t("common.thisComputer");
+    const headerHostLabel = this.machine ? t("browser.remoteHostHeader", { machine: this.machine }) : t("browser.localHostHeader");
+    const loadingHostLabel = this.machine || t("browser.localShort");
     const totalTxt = this.partial ? `${this.total}+` : String(this.total);
     const rightCount =
       this.showLoading || this.loadingMore
@@ -309,7 +310,19 @@ export class FolderBrowserController {
             )
           )
       )
-      .child(zedColHead(c, machineLabel, rightCount))
+      .child(
+        h_flex()
+          .flex_none()
+          .w_full()
+          .h(UI.colHeadH)
+          .px(12)
+          .bg(c.chrome)
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).truncate().child(headerHostLabel))
+          .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(rightCount))
+      )
       // Virtualized dynamic directory list
       .child(
         div()
@@ -319,7 +332,7 @@ export class FolderBrowserController {
           .w_full()
           .bg(c.popover)
           .when(this.showLoading && this.dirs.length === 0, (el) =>
-            el.child(div().px(12).py(10).text_size(UI.fsControl).text_color(c.dim).child(t("browser.loadingOn", { host: machineLabel })))
+            el.child(div().px(12).py(10).text_size(UI.fsControl).text_color(c.dim).child(t("browser.loadingOn", { host: loadingHostLabel })))
           )
           .when(!this.loading && Boolean(this.error), (el) =>
             el.child(
@@ -462,9 +475,6 @@ export class FolderBrowserController {
                   onClick: (_e, c2) => c2.spawn(async (c3) => this.loadMore(c3)),
                 })
               )
-            )
-            .when(!this.isGit && !this.hasMore, (el) =>
-              el.child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(this.machine ? t("browser.remoteFs", { machine: this.machine }) : t("browser.localFs")))
             ),
           rightEl: h_flex()
             .h_full()

@@ -306,7 +306,7 @@ pub async fn run_storage_cleanup(
                 .iter()
                 .filter(|p| p.tab == tab.id)
                 .any(|p| is_pane_busy(p, &snap.terminals));
-            if is_busy {
+            if is_busy || meta.pinned_at.is_some() {
                 kept += 1;
                 continue;
             }
@@ -351,8 +351,20 @@ pub async fn run_storage_cleanup(
                 -1.0
             };
 
+            let is_settled_or_archived = meta.settled || meta.archived_at.is_some();
+            let settled_grace_days = eff_rule
+                .get("worktreeSettledAfterDays")
+                .and_then(|v| v.as_f64())
+                .filter(|&d| d > 0.0);
+            let unchanged_grace_ok = settled_grace_days
+                .map(|d| settled_days >= d || meta.archived_at.is_some())
+                .unwrap_or(true);
+
             let mut reason: Option<&str> = None;
-            if let Some(d) = eff_rule.get("worktreeSettledAfterDays").and_then(|v| v.as_f64()) {
+            if let Some(d) = eff_rule
+                .get("worktreeSettledAfterDays")
+                .and_then(|v| v.as_f64())
+            {
                 if meta.settled && settled_days >= d {
                     reason = Some("settled-days");
                 }
@@ -365,14 +377,25 @@ pub async fn run_storage_cleanup(
                 }
             }
             if reason.is_none()
-                && eff_rule.get("worktreeOnMerge").and_then(|v| v.as_bool()).unwrap_or(false)
+                && is_settled_or_archived
+                && eff_rule
+                    .get("worktreeOnMerge")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
                 && pr.and_then(|p| p.state.as_deref()) == Some("MERGED")
             {
                 reason = Some("pr-merged");
             }
             if reason.is_none()
-                && eff_rule.get("worktreeUnchanged").and_then(|v| v.as_bool()).unwrap_or(false)
-                && gi.map(|g| g.is_worktree && g.ahead_count == 0).unwrap_or(false)
+                && is_settled_or_archived
+                && unchanged_grace_ok
+                && eff_rule
+                    .get("worktreeUnchanged")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                && gi
+                    .map(|g| g.is_worktree && g.ahead_count == 0)
+                    .unwrap_or(false)
             {
                 reason = Some("unchanged");
             }
@@ -1118,5 +1141,198 @@ mod tests {
             "next_deadline respects post_activity + grace_ms (got {:?})",
             next_dl
         );
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_protects_unsettled_pinned_and_grace_period_worktrees() {
+        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
+        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let events = EventBus::new(32);
+        let now = now_ms();
+
+        let mut patch = Map::new();
+        patch.insert(
+            "worktreeCleanup".into(),
+            json!({
+                "mode": "custom",
+                "worktreeOnDelete": true,
+                "worktreeOnMerge": false,
+                "worktreeAfterDays": null,
+                "worktreeSettledAfterDays": 1,
+                "worktreeUnchanged": true,
+                "worktreeKeepWhen": "uncommitted-changes"
+            }),
+        );
+        store.update_settings_patch(&patch).unwrap();
+
+        let sp_dir = dir.path().join("repo");
+        let wt_unsettled = dir.path().join("wt-unsettled");
+        let wt_pinned = dir.path().join("wt-pinned");
+        let wt_recent = dir.path().join("wt-recent");
+        let wt_old = dir.path().join("wt-old");
+        std::fs::create_dir_all(&sp_dir).unwrap();
+        let git_in_sp = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&sp_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_in_sp(&["init", "-q"]);
+        git_in_sp(&["config", "user.email", "t@e.c"]);
+        git_in_sp(&["config", "user.name", "T"]);
+        git_in_sp(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(sp_dir.join("f.txt"), "hi\n").unwrap();
+        git_in_sp(&["add", "f.txt"]);
+        git_in_sp(&["commit", "-q", "-m", "init"]);
+        for (idx, wt) in [&wt_unsettled, &wt_pinned, &wt_recent, &wt_old]
+            .iter()
+            .enumerate()
+        {
+            let br = format!("t3/test-{}", idx);
+            let wt_str = wt.to_string_lossy().to_string();
+            git_in_sp(&["worktree", "add", "-b", &br, &wt_str]);
+        }
+
+        let mk_wt_tab = |id: &str, idx: usize| CoreTab {
+            id: id.into(),
+            space_id: "sp1".into(),
+            index: idx,
+            ..Default::default()
+        };
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "repo".into(),
+                    folder: sp_dir.to_string_lossy().into(),
+                    tabs: vec![
+                        mk_wt_tab("tb-unsettled", 1),
+                        mk_wt_tab("tb-pinned", 2),
+                        mk_wt_tab("tb-recent", 3),
+                        mk_wt_tab("tb-old", 4),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+
+        let mk_rec = |id: &str,
+                      cwd: &std::path::Path,
+                      settled: bool,
+                      settled_at: Option<i64>,
+                      pinned_at: Option<i64>| {
+            ThreadRecord {
+                id: id.into(),
+                space_id: "sp1".into(),
+                title: id.into(),
+                title_source: "manual".into(),
+                _last_seen_tab_name: String::new(),
+                jsonl_title: String::new(),
+                jsonl_title_checked_at: 0,
+                session_discovery_checked_at: 0,
+                created_at: now - 3 * 86_400_000,
+                updated_at: now,
+                last_activity_at: now,
+                last_status: "idle".into(),
+                working_since: None,
+                working_left_at: None,
+                settled,
+                settled_at,
+                settled_reason: settled.then_some("manual".into()),
+                settled_while_working: false,
+                snoozed_until: None,
+                snoozed_at: None,
+                woke_from_snooze: false,
+                pinned_at,
+                archived_at: None,
+                seen_turn: 0,
+                last_turn: 0,
+                unread: false,
+                unloaded: true,
+                unloaded_at: settled_at,
+                dormant_pane_synced: true,
+                pending_close_panes: vec![],
+                snapshot: Some(ThreadSnapshot {
+                    tab_id: id.into(),
+                    agent: "shell".into(),
+                    machine: None,
+                    session_id: String::new(),
+                    session_file: String::new(),
+                    session_file_exists: false,
+                    cwd: cwd.to_string_lossy().into(),
+                    branch: Some("t3/test".into()),
+                    is_scratch: false,
+                    title: id.into(),
+                    preview_lines: vec![],
+                    captured_at: now,
+                }),
+            }
+        };
+
+        let one_hour_ago = now - 3_600_000;
+        let two_days_ago = now - 2 * 86_400_000;
+        store
+            .upsert_thread(&mk_rec("tb-unsettled", &wt_unsettled, false, None, None))
+            .unwrap();
+        store
+            .upsert_thread(&mk_rec(
+                "tb-pinned",
+                &wt_pinned,
+                true,
+                Some(two_days_ago),
+                Some(now),
+            ))
+            .unwrap();
+        store
+            .upsert_thread(&mk_rec(
+                "tb-recent",
+                &wt_recent,
+                true,
+                Some(one_hour_ago),
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_thread(&mk_rec("tb-old", &wt_old, true, Some(two_days_ago), None))
+            .unwrap();
+
+        for cwd in [&wt_unsettled, &wt_pinned, &wt_recent, &wt_old] {
+            store
+                .upsert_git_cache_if_changed(&GitInfoRecord {
+                    cwd: cwd.to_string_lossy().into(),
+                    machine: None,
+                    checked_at: now,
+                    is_git: true,
+                    root: cwd.to_string_lossy().into(),
+                    common_dir: Some(sp_dir.join(".git").to_string_lossy().into()),
+                    branch: Some("t3/test".into()),
+                    is_worktree: true,
+                    dirty: false,
+                    ahead_count: 0,
+                })
+                .unwrap();
+        }
+
+        let summary = run_storage_cleanup(&store, &core_client, &events, "core-test", false).await;
+        assert_eq!(summary["lastRun"]["counts"]["removed"], json!(1));
+        assert!(store.get_thread("tb-unsettled").unwrap().is_some());
+        assert!(store.get_thread("tb-pinned").unwrap().is_some());
+        assert!(store.get_thread("tb-recent").unwrap().is_some());
+        assert!(store.get_thread("tb-old").unwrap().is_none());
+        assert!(store.list_deleted_tabs().unwrap().contains("tb-old"));
     }
 }
