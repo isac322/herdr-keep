@@ -1,20 +1,23 @@
 use crate::config::home_dir;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::BTreeSet;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
+
+pub use crate::domain::path::{canonical_path, clean_display_path, expand_tilde_nonempty};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionDiscoveryFilter {
     pub min_modified_ms: Option<i64>,
     pub exclude_session_ids: BTreeSet<String>,
     pub exclude_session_files: BTreeSet<String>,
+    pub foreground_pid: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -24,46 +27,6 @@ pub struct DiscoveredSession {
     pub session_file: String,
     #[serde(default)]
     pub title: String,
-}
-
-pub fn clean_display_path(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if let Some(stripped) = s
-        .strip_prefix("//?/UNC/")
-        .or_else(|| s.strip_prefix("\\\\?\\UNC\\"))
-    {
-        return format!("//{}", stripped.replace('\\', "/"));
-    }
-    if let Some(stripped) = s.strip_prefix("//?/").or_else(|| s.strip_prefix("\\\\?\\")) {
-        return stripped.replace('\\', "/");
-    }
-    let bytes = s.as_bytes();
-    let is_win_drive = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/');
-    if cfg!(windows) || is_win_drive {
-        return s.replace('\\', "/");
-    }
-    s.to_string()
-}
-
-pub fn expand_tilde(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-    {
-        return home_dir().join(rest);
-    }
-    PathBuf::from(trimmed)
-}
-
-pub fn canonical_path(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn modified_ns(p: &Path) -> u128 {
@@ -359,8 +322,8 @@ pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
     {
         return String::new();
     }
-    if !cwd.trim().is_empty() {
-        let canon = clean_display_path(&canonical_path(&expand_tilde(cwd)));
+    if let Some(exp) = expand_tilde_nonempty(cwd) {
+        let canon = clean_display_path(&canonical_path(&exp));
         let canon_leaf = folder_leaf(&canon);
         if (!canon.is_empty() && trimmed == canon.trim_end_matches('/'))
             || (!canon_leaf.is_empty() && trimmed == canon_leaf)
@@ -368,8 +331,8 @@ pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
             return String::new();
         }
     }
-    if !space_folder.trim().is_empty() {
-        let canon = clean_display_path(&canonical_path(&expand_tilde(space_folder)));
+    if let Some(exp) = expand_tilde_nonempty(space_folder) {
+        let canon = clean_display_path(&canonical_path(&exp));
         let canon_leaf = folder_leaf(&canon);
         if (!canon.is_empty() && trimmed == canon.trim_end_matches('/'))
             || (!canon_leaf.is_empty() && trimmed == canon_leaf)
@@ -514,23 +477,33 @@ fn process_jsonl_title_line(
     }
 }
 
-pub fn read_session_jsonl_title(agent_kind: &str, session_file: &str) -> String {
-    use std::io::{Seek, SeekFrom};
-    if session_file.trim().is_empty() {
-        return String::new();
+fn read_lossy_line<R: std::io::BufRead>(reader: &mut R, scratch: &mut Vec<u8>) -> Option<String> {
+    scratch.clear();
+    match reader.read_until(b'\n', scratch) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(String::from_utf8_lossy(scratch).into_owned()),
     }
-    let path = expand_tilde(session_file);
+}
+
+pub fn read_session_jsonl_title(agent_kind: &str, session_file: &str) -> String {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let Some(path) = expand_tilde_nonempty(session_file) else {
+        return String::new();
+    };
     let Ok(mut f) = File::open(&path) else {
         return String::new();
     };
     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut latest_custom = String::new();
     let mut first_user = String::new();
+    let mut line_buf = Vec::new();
 
     {
-        let reader = BufReader::new(&mut f);
-        for (idx, line_res) in reader.lines().take(120).enumerate() {
-            let Ok(line) = line_res else { break };
+        let mut reader = BufReader::new(&mut f);
+        for idx in 0..120 {
+            let Some(line) = read_lossy_line(&mut reader, &mut line_buf) else {
+                break;
+            };
             process_jsonl_title_line(
                 agent_kind,
                 &line,
@@ -544,13 +517,14 @@ pub fn read_session_jsonl_title(agent_kind: &str, session_file: &str) -> String 
     if file_len > 16_384 {
         let seek_pos = file_len.saturating_sub(65_536);
         if f.seek(SeekFrom::Start(seek_pos)).is_ok() {
-            let reader = BufReader::new(f);
-            for (idx, line_res) in reader.lines().enumerate() {
-                let Ok(line) = line_res else { break };
-                // Skip potential partial first line after arbitrary byte seek
-                if seek_pos > 0 && idx == 0 && !line.trim_start().starts_with('{') {
-                    continue;
-                }
+            let mut reader = BufReader::new(f);
+            if seek_pos > 0 {
+                // Arbitrary byte seek may land mid-UTF-8 codepoint or mid-JSON line;
+                // consume up to the first '\n' as raw bytes so valid trailing lines decode cleanly.
+                let mut discard = Vec::new();
+                let _ = reader.read_until(b'\n', &mut discard);
+            }
+            while let Some(line) = read_lossy_line(&mut reader, &mut line_buf) {
                 let capture_first_user = first_user.is_empty();
                 process_jsonl_title_line(
                     agent_kind,
@@ -712,19 +686,14 @@ pub fn read_agy_conversation_meta_from_db_filtered(
             });
     }
 
-    let raw_cwd = if cwd.trim().is_empty() {
-        String::new()
-    } else {
-        clean_display_path(&expand_tilde(cwd))
-            .trim_end_matches('/')
-            .to_string()
-    };
-    let real_cwd = if cwd.trim().is_empty() {
-        String::new()
-    } else {
-        clean_display_path(&canonical_path(&expand_tilde(cwd)))
-            .trim_end_matches('/')
-            .to_string()
+    let (raw_cwd, real_cwd) = {
+        let exp = expand_tilde_nonempty(cwd)?;
+        (
+            clean_display_path(&exp).trim_end_matches('/').to_string(),
+            clean_display_path(&canonical_path(&exp))
+                .trim_end_matches('/')
+                .to_string(),
+        )
     };
     if raw_cwd.is_empty() && real_cwd.is_empty() {
         return None;
@@ -819,6 +788,62 @@ pub fn read_agy_conversation_meta(cwd: &str, session_id: &str) -> Option<Discove
     read_agy_conversation_meta_filtered(cwd, session_id, None)
 }
 
+fn try_claude_session_file(
+    f: &Path,
+    target_cwd: &Path,
+    pdir: Option<&PathBuf>,
+    filter: Option<&SessionDiscoveryFilter>,
+) -> Option<String> {
+    let txt = fs::read_to_string(f).ok()?;
+    let obj = serde_json::from_str::<Value>(&txt).ok()?;
+    let cwd_val = obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+    let s_val = obj.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+    if s_val.is_empty() {
+        return None;
+    }
+    let cwd_matches = if cwd_val.is_empty() {
+        false
+    } else {
+        canonical_path(Path::new(cwd_val)) == target_cwd
+    };
+    if !cwd_matches || !passes_filter(s_val, f, filter) {
+        return None;
+    }
+    let exact_rejected = pdir.is_some_and(|dir| {
+        let exact = dir.join(format!("{}.jsonl", s_val));
+        exact.is_file() && !passes_filter(s_val, &exact, filter)
+    });
+    if exact_rejected {
+        return None;
+    }
+    Some(s_val.to_string())
+}
+
+pub fn can_scan_fallback_sessions(reported: bool, turn: i64, foreground_name: &str) -> bool {
+    reported
+        || turn > 0
+        || (!foreground_name.trim().is_empty()
+            && !crate::core_client::is_shell_program(foreground_name))
+}
+
+pub fn extract_first_message_title(
+    first_message: Option<&str>,
+    cwd: &str,
+    space_folder: &str,
+) -> String {
+    let Some(raw) = first_message.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let cleaned = strip_xml_blocks(raw);
+    for line in cleaned.lines() {
+        let cand = clean_harness_title(line, cwd, space_folder);
+        if !cand.is_empty() {
+            return cand;
+        }
+    }
+    String::new()
+}
+
 pub fn discover_session_filtered(
     agent: &str,
     raw_cwd: &str,
@@ -827,7 +852,10 @@ pub fn discover_session_filtered(
     if agent == "agy" {
         return read_agy_conversation_meta_filtered(raw_cwd, "", filter).unwrap_or_default();
     }
-    let target_cwd = canonical_path(&expand_tilde(raw_cwd));
+    let Some(expanded_cwd) = expand_tilde_nonempty(raw_cwd) else {
+        return DiscoveredSession::default();
+    };
+    let target_cwd = canonical_path(&expanded_cwd);
     let home = home_dir();
     let mut sid = String::new();
     let mut sfile = String::new();
@@ -842,25 +870,25 @@ pub fn discover_session_filtered(
             .map(|e| projects_root.join(e))
             .find(|d| d.is_dir());
 
-        for f in list_sorted_by_mtime(&home.join(".claude/sessions"), "json") {
-            if let Ok(txt) = fs::read_to_string(&f) {
-                if let Ok(obj) = serde_json::from_str::<Value>(&txt) {
-                    let cwd_val = obj.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-                    let s_val = obj.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
-                    if !cwd_val.is_empty()
-                        && !s_val.is_empty()
-                        && canonical_path(Path::new(cwd_val)) == target_cwd
-                        && passes_filter(s_val, &f, filter)
-                    {
-                        let exact_rejected = pdir.as_ref().is_some_and(|dir| {
-                            let exact = dir.join(format!("{}.jsonl", s_val));
-                            exact.is_file() && !passes_filter(s_val, &exact, filter)
-                        });
-                        if !exact_rejected {
-                            sid = s_val.to_string();
-                            break;
-                        }
-                    }
+        // Deterministic foreground.pid -> ~/.claude/sessions/<pid>.json lookup before scanning.
+        if let Some(fg_pid) = filter.and_then(|f| f.foreground_pid).filter(|&p| p > 0) {
+            let pid_file = home
+                .join(".claude/sessions")
+                .join(format!("{}.json", fg_pid));
+            if pid_file.is_file() {
+                if let Some(hit) =
+                    try_claude_session_file(&pid_file, &target_cwd, pdir.as_ref(), filter)
+                {
+                    sid = hit;
+                }
+            }
+        }
+
+        if sid.is_empty() {
+            for f in list_sorted_by_mtime(&home.join(".claude/sessions"), "json") {
+                if let Some(hit) = try_claude_session_file(&f, &target_cwd, pdir.as_ref(), filter) {
+                    sid = hit;
+                    break;
                 }
             }
         }
@@ -1019,7 +1047,84 @@ fn first_str_in_obj(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Stri
     String::new()
 }
 
+#[cfg(unix)]
+fn send_terminal_labels_unix_socket(
+    sock_path: &Path,
+    term_id: &str,
+    labels: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+    let stream = UnixStream::connect(sock_path).map_err(|e| e.to_string())?;
+    let timeout = Some(Duration::from_secs(2));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+
+    let send_recv = |writer: &mut UnixStream,
+                     reader: &mut BufReader<UnixStream>,
+                     id: u64,
+                     method: &str,
+                     params: Value|
+     -> Result<(), String> {
+        let mut line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|e| e.to_string())?;
+        line.push('\n');
+        writer
+            .write_all(line.as_bytes())
+            .and_then(|_| writer.flush())
+            .map_err(|e| e.to_string())?;
+        let mut resp = String::new();
+        loop {
+            resp.clear();
+            let n = reader.read_line(&mut resp).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("EOF from herdr-core socket".to_string());
+            }
+            let Ok(v) = serde_json::from_str::<Value>(resp.trim()) else {
+                continue;
+            };
+            if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                if let Some(err) = v.get("error") {
+                    return Err(err.to_string());
+                }
+                return Ok(());
+            }
+        }
+    };
+
+    send_recv(&mut writer, &mut reader, 1, "hello", json!({}))?;
+    send_recv(
+        &mut writer,
+        &mut reader,
+        2,
+        "terminal.label",
+        json!({ "terminal": term_id, "labels": labels }),
+    )?;
+    Ok(())
+}
+
 pub fn run_hook_cli(agent: &str) -> i32 {
+    let emit_agy = || {
+        if agent == "agy" {
+            let _ = writeln!(io::stdout(), "{{}}");
+            let _ = io::stdout().flush();
+        }
+    };
+
+    let term_id = env::var("HC_TERMINAL_ID")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if term_id.is_empty() || agent.trim().is_empty() {
+        emit_agy();
+        return 0;
+    }
+
     let mut raw = String::new();
     if !io::stdin().is_terminal() {
         let _ = io::stdin().read_to_string(&mut raw);
@@ -1080,8 +1185,25 @@ pub fn run_hook_cli(agent: &str) -> i32 {
         }
     }
 
-    if let Ok(term_id) = env::var("HC_TERMINAL_ID") {
-        if !term_id.is_empty() && !agent.is_empty() && (!sid.is_empty() || !sfile.is_empty()) {
+    if !sid.is_empty() || !sfile.is_empty() {
+        let mut labels = BTreeMap::new();
+        labels.insert("keep.agent".to_string(), agent.to_string());
+        if !sid.is_empty() {
+            labels.insert("keep.session_id".to_string(), sid.clone());
+        }
+        if !sfile.is_empty() {
+            labels.insert("keep.session_file".to_string(), sfile.clone());
+        }
+
+        #[cfg(unix)]
+        let sock_ok = {
+            let paths = crate::config::DaemonPaths::resolve(None, None);
+            send_terminal_labels_unix_socket(&paths.core_sock_path, &term_id, &labels).is_ok()
+        };
+        #[cfg(not(unix))]
+        let sock_ok = false;
+
+        if !sock_ok {
             if let Some(hc_bin) = find_hc_bin() {
                 let mut cmd = Command::new(hc_bin);
                 cmd.arg("label")
@@ -1123,10 +1245,7 @@ pub fn run_hook_cli(agent: &str) -> i32 {
         }
     }
 
-    if agent == "agy" {
-        let _ = writeln!(io::stdout(), "{{}}");
-        let _ = io::stdout().flush();
-    }
+    emit_agy();
     0
 }
 
@@ -1385,7 +1504,7 @@ mod tests {
         let filter = SessionDiscoveryFilter {
             min_modified_ms: Some(min_ms),
             exclude_session_ids: excl,
-            exclude_session_files: BTreeSet::new(),
+            ..Default::default()
         };
         let hit =
             read_agy_conversation_meta_from_db_filtered(&db_path, &cwd_str, "", Some(&filter))
@@ -1396,8 +1515,7 @@ mod tests {
         // Rejects everything if min_modified_ms is after all rows (outside 2s tolerance).
         let strict_filter = SessionDiscoveryFilter {
             min_modified_ms: Some(parse_iso_timestamp_ms("2026-11-30T04:50:18Z").unwrap()),
-            exclude_session_ids: BTreeSet::new(),
-            exclude_session_files: BTreeSet::new(),
+            ..Default::default()
         };
         assert!(read_agy_conversation_meta_from_db_filtered(
             &db_path,
@@ -1410,8 +1528,7 @@ mod tests {
         // Within 2s jitter tolerance still succeeds.
         let jitter_filter = SessionDiscoveryFilter {
             min_modified_ms: Some(parse_iso_timestamp_ms("2026-11-30T04:50:16.5Z").unwrap()),
-            exclude_session_ids: BTreeSet::new(),
-            exclude_session_files: BTreeSet::new(),
+            ..Default::default()
         };
         let jitter_hit = read_agy_conversation_meta_from_db_filtered(
             &db_path,
@@ -1428,7 +1545,7 @@ mod tests {
         let exact_filter = SessionDiscoveryFilter {
             min_modified_ms: Some(parse_iso_timestamp_ms("2026-11-30T05:00:00Z").unwrap()),
             exclude_session_ids: exact_excl,
-            exclude_session_files: BTreeSet::new(),
+            ..Default::default()
         };
         let exact_hit = read_agy_conversation_meta_from_db_filtered(
             &db_path,
@@ -1493,7 +1610,7 @@ mod tests {
         let omp_filter = SessionDiscoveryFilter {
             min_modified_ms: Some(now_ms - 10_000),
             exclude_session_ids: omp_excl_ids,
-            exclude_session_files: BTreeSet::new(),
+            ..Default::default()
         };
         let omp_hit =
             discover_session_filtered("omp", &repo_dir.to_string_lossy(), Some(&omp_filter));
@@ -1507,6 +1624,7 @@ mod tests {
             min_modified_ms: Some(now_ms - 10_000),
             exclude_session_ids: ["omp-claimed".to_string()].into_iter().collect(),
             exclude_session_files: omp_excl_files,
+            ..Default::default()
         };
         let omp_miss =
             discover_session_filtered("omp", &repo_dir.to_string_lossy(), Some(&omp_filter_none));
@@ -1558,7 +1676,7 @@ mod tests {
         let cl_filter = SessionDiscoveryFilter {
             min_modified_ms: Some(now_ms - 10_000),
             exclude_session_ids: ["cl-claimed".to_string()].into_iter().collect(),
-            exclude_session_files: BTreeSet::new(),
+            ..Default::default()
         };
         let cl_hit =
             discover_session_filtered("claude", &repo_dir.to_string_lossy(), Some(&cl_filter));
@@ -1575,10 +1693,71 @@ mod tests {
         let cl_filter_2 = SessionDiscoveryFilter {
             min_modified_ms: Some(now_ms - 10_000),
             exclude_session_ids: ["cl-claimed".to_string()].into_iter().collect(),
-            exclude_session_files: BTreeSet::new(),
+            ..Default::default()
         };
         let cl_hit_2 =
             discover_session_filtered("claude", &repo_dir.to_string_lossy(), Some(&cl_filter_2));
         assert_eq!(cl_hit_2.session_id, "cl-mine-2");
+
+        // 3. Deterministic foreground_pid lookup picks PID 101's older entry over newer PID 102 when unclaimed
+        let cl_pid_filter = SessionDiscoveryFilter {
+            foreground_pid: Some(101),
+            ..Default::default()
+        };
+        let pid_hit =
+            discover_session_filtered("claude", &repo_dir.to_string_lossy(), Some(&cl_pid_filter));
+        assert_eq!(pid_hit.session_id, "cl-claimed");
+
+        // 4. Empty cwd never scans $HOME
+        let empty_hit = discover_session_filtered("claude", "   ", None);
+        assert!(empty_hit.session_id.is_empty());
+        assert!(empty_hit.session_file.is_empty());
+
+        // 5. Fallback session scan gate blocks idle shells
+        assert!(!can_scan_fallback_sessions(false, 0, "-zsh"));
+        assert!(!can_scan_fallback_sessions(false, 0, "bash"));
+        assert!(can_scan_fallback_sessions(true, 0, "-zsh"));
+        assert!(can_scan_fallback_sessions(false, 1, "-zsh"));
+        assert!(can_scan_fallback_sessions(false, 0, "claude"));
+
+        // 6. First message fallback extracts clean title
+        assert_eq!(
+            extract_first_message_title(
+                Some("<system>ignored</system>\nFix websocket reconnect race"),
+                &clean_repo,
+                &clean_repo
+            ),
+            "Fix websocket reconnect race"
+        );
+    }
+
+    #[test]
+    fn read_session_jsonl_title_recovers_when_tail_seek_lands_mid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("huge-utf8.jsonl");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(br#"{"type":"user","message":{"content":"Initial seed"}}"#);
+        raw.push(b'\n');
+        // Pad > 70KB using 3-byte UTF-8 Hangul chars across lines so file_len - 65536 splits a char
+        let filler_line = format!(
+            "{{\"type\":\"assistant\",\"message\":\"{}\"}}\n",
+            "가".repeat(300)
+        );
+        while raw.len() < 70_000 {
+            raw.extend_from_slice(filler_line.as_bytes());
+        }
+        // Adjust padding by 1 byte if needed so seek_pos lands inside a multi-byte char
+        let target_trail =
+            b"{\"customTitle\":\"Recovered Korean \xED\x95\x9C\xEA\xB8\x80 Title\"}\n";
+        let final_len = raw.len() + target_trail.len();
+        let seek_pos = final_len - 65_536;
+        if seek_pos < raw.len() && (raw[seek_pos] & 0b1100_0000) == 0b1100_0000 {
+            raw.push(b' ');
+        }
+        raw.extend_from_slice(target_trail);
+        fs::write(&file, &raw).unwrap();
+
+        let title = read_session_jsonl_title("claude", &file.to_string_lossy());
+        assert_eq!(title, "Recovered Korean 한글 Title");
     }
 }

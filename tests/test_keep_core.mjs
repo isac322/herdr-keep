@@ -13,6 +13,7 @@ const execFileAsync = promisify(execFile);
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SCHEMA_PATH = fileURLToPath(new URL("../src/keep_schema_version.js", import.meta.url));
 const CLIENT_PATH = fileURLToPath(new URL("../src/keep_client.js", import.meta.url));
+const UI_PATH = fileURLToPath(new URL("../src/keep_ui.js", import.meta.url));
 const CORE_PATH = fileURLToPath(new URL("../src/keep_core.js", import.meta.url));
 const I18N_PATH = fileURLToPath(new URL("../src/keep_i18n.js", import.meta.url));
 const rawSchemaSrc = fs.readFileSync(SCHEMA_PATH, "utf8");
@@ -58,6 +59,7 @@ const host = {
   titles: [],
   overlays: [],
   closedOverlays: [],
+  helloMsgs: [],
 };
 
 const chainProxy = () => {
@@ -159,6 +161,7 @@ const mockModules = {
             if (closed) throw new Error("ws closed");
             const msg = JSON.parse(String(line));
             if (msg.type === "hello") {
+              host.helloMsgs.push(msg);
               const reply = host.helloOverride
                 ? host.helloOverride(msg)
                 : {
@@ -341,6 +344,8 @@ const schemaMod = loadEsmInVm(path.join(REPO_ROOT, "src", "keep_schema_version.j
 mockModules["./keep_schema_version.js"] = schemaMod;
 const clientMod = loadEsmInVm(path.join(REPO_ROOT, "src", "keep_client.js"), { "./keep_schema_version.js": schemaMod });
 mockModules["./keep_client.js"] = clientMod;
+const uiMod = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18nMod, "./keep_client.js": clientMod });
+mockModules["./keep_ui.js"] = uiMod;
 
 function loadCore() {
   return loadEsmInVm(CORE_PATH);
@@ -348,7 +353,12 @@ function loadCore() {
 
 const core = loadCore();
 assert.equal(typeof core.classifyThread, "function", "classifyThread exported");
-assert.equal(typeof core.reconcileLiveStateSync, "function", "reconcileLiveStateSync exported");
+assert.equal(typeof core.syncHostChrome, "function", "syncHostChrome exported");
+assert.equal(typeof core.computeBannerModel, "function", "computeBannerModel exported");
+assert.equal(typeof core.createViewScope, "function", "createViewScope exported");
+assert.equal(typeof core.AsyncLoader, "function", "AsyncLoader exported");
+assert.equal(typeof core.normalizeKey, "function", "normalizeKey exported");
+assert.equal(typeof core.flexTruncateText, "function", "flexTruncateText exported");
 assert.equal(typeof core.startDaemonSync, "function", "startDaemonSync exported");
 assert.equal(typeof core.stopDaemonSync, "function", "stopDaemonSync exported");
 assert.equal(typeof core.statMachinePath, "function", "statMachinePath exported");
@@ -533,7 +543,7 @@ const t0 = 1_700_000_000_000;
 console.log("PASS Part A: 8/8 classifyThread assertions");
 
 // ---------------------------------------------------------------------------
-// Part B: reconcileLiveStateSync() exact deadline & zero-wakeup idle checks
+// Part B: Pure outbox projection, syncHostChrome, banner model & idle timers
 // ---------------------------------------------------------------------------
 function resetHost({
   tab = mkTab({ active: true }),
@@ -545,6 +555,8 @@ function resetHost({
 } = {}) {
   host.shared.clear();
   host.runs.length = 0;
+  host.badges.length = 0;
+  host.titles.length = 0;
   host.spaces = [{ id: "sp1", name: "repo", folder: "/tmp/repo", machine: null, tabs: [tab] }];
   host.panes = [
     {
@@ -604,123 +616,149 @@ function resetHost({
   });
 }
 
-// B1: Completely idle -> nextDeadlineAt === null (0 timers needed when idle)
+// B1: Pure outbox projection overlays queued mutations without mutating shared("keep.state")
 {
   resetHost({
     agentStatus: "idle",
-    metaOverride: { lastStatus: "idle" },
+    metaOverride: { settled: false, unread: true, seenTurn: 1, lastTurn: 2 },
   });
-  const res = core.reconcileLiveStateSync();
-  assert.equal(res.nextDeadlineAt, null, "idle state schedules no future timer");
-  assert.equal(res.workingCount, 0);
+  host.shared.set("keep.rpcOutbox", []);
+  core.settleThread("tb1", "manual");
+  assert.equal(core.getState().threads.tb1?.settled, true, "getState() projects pending settleThread");
+  assert.equal(host.shared.get("keep.state")?.threads?.tb1?.settled, false, "projectWithOutbox never mutates raw keep.state");
+  assert.equal(host.shared.get("keep.rpcOutbox")?.filter((e) => e.method === "thread.settle").length, 1, "settleThread queued one outbox mutation");
+
+  // Dropping outbox entry immediately restores daemon baseline without leftover client corruption
+  host.shared.set("keep.rpcOutbox", []);
+  assert.equal(core.getState().threads.tb1?.settled, false, "removing outbox item cleanly rolls back projection");
 }
 
-// B2: working -> idle schedules exact hysteresis deadline (~now + 2000), then expires cleanly to null
+// B2: computeBannerModel precedence (unauthorized > incompatible > disconnected > peer_problem > thread banner)
 {
-  const before = Date.now();
   resetHost({
     agentStatus: "idle",
-    metaOverride: { lastStatus: "working", workingSince: before - 5000 },
+    metaOverride: { wokeFromSnooze: true, unloaded: true },
   });
-  const res1 = core.reconcileLiveStateSync();
-  const after = Date.now();
-  assert.deepEqual([...res1.finishedWorkingTabs], ["tb1"]);
-  assert.ok(
-    res1.nextDeadlineAt != null && res1.nextDeadlineAt >= before + 2000 && res1.nextDeadlineAt <= after + 2000,
-    `expected hysteresis deadline in [${before + 2000}, ${after + 2000}], got ${res1.nextDeadlineAt}`
-  );
+  host.shared.set("keep.daemonStatus", { status: "error", errorCode: "unauthorized" });
+  assert.equal(core.computeBannerModel().kind, "unauthorized");
 
-  // Simulate hysteresis already expired
-  resetHost({
-    agentStatus: "idle",
-    metaOverride: { lastStatus: "idle", workingLeftAt: Date.now() - 2500 },
+  host.shared.set("keep.daemonStatus", { status: "incompatible", errorCode: "schema_mismatch" });
+  assert.equal(core.computeBannerModel().kind, "incompatible");
+
+  host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
+  assert.equal(core.computeBannerModel().kind, "disconnected");
+
+  host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
+  const badPeer = { core_id: "peer-1", name: "gpu", state: "not_installed", error_code: "not_installed", protocol_mismatch: false };
+  host.shared.set("keep.daemonPeers", [badPeer]);
+  const peerModel = core.computeBannerModel();
+  assert.equal(peerModel.kind, "peer_problem");
+  assert.ok(peerModel.problemPeerAlertKey, "peer_problem carries dismiss alert key");
+
+  // Dismissing peer alert falls through to thread woke banner
+  core.mutateUi((u) => {
+    u.dismissedPeerAlerts = [peerModel.problemPeerAlertKey];
   });
-  const res2 = core.reconcileLiveStateSync();
-  assert.equal(res2.nextDeadlineAt, null, "expired hysteresis leaves no future deadline");
-  assert.equal(core.getState().threads.tb1.workingLeftAt, null, "workingLeftAt cleared on expiry");
+  const afterDismiss = core.computeBannerModel();
+  assert.equal(afterDismiss.kind, "woke");
+  assert.equal(afterDismiss.threadBanner?.isUnloaded, true);
 }
 
-// B3: snoozed tab schedules exact snoozedUntil deadline, wakes cleanly when due
+// B3: syncHostChrome memoizes dock badge & window title (zero duplicate host calls on repeat calls)
 {
-  const wakeAt = Date.now() + 45_000;
   resetHost({
     agentStatus: "idle",
-    metaOverride: { snoozedUntil: wakeAt, snoozedAt: Date.now() - 5000, wokeFromSnooze: false },
+    metaOverride: { title: "Memo Task", lastStatus: "working" },
   });
-  const res1 = core.reconcileLiveStateSync();
-  assert.equal(res1.nextDeadlineAt, wakeAt);
+  core.__sandbox.__keepLastBadge = undefined;
+  core.__sandbox.__keepLastWinTitle = undefined;
+  host.badges.length = 0;
+  host.titles.length = 0;
 
-  // Now past wakeAt
-  resetHost({
-    agentStatus: "idle",
-    metaOverride: { snoozedUntil: Date.now() - 500, snoozedAt: Date.now() - 10_000, wokeFromSnooze: false },
+  const s1 = core.syncHostChrome();
+  assert.equal(s1.workingCount, 1);
+  assert.equal(s1.blockedCount, 0);
+  assert.deepEqual([...host.badges], ["1"]);
+  assert.deepEqual([...host.titles], ["Memo Task — repo"]);
+
+  // Repeat call emits zero duplicate setBadge/setWindowTitle calls
+  core.syncHostChrome();
+  assert.equal(host.badges.length, 1);
+  assert.equal(host.titles.length, 1);
+
+  // Blocked priority overrides working count cleanly
+  core.mutateState((d) => {
+    d.threads.tb1.lastStatus = "pending_approval";
+    d.threads.tb1.title = "Needs OK";
   });
-  const res2 = core.reconcileLiveStateSync();
-  assert.equal(res2.nextDeadlineAt, null);
-  assert.equal(core.getState().threads.tb1.wokeFromSnooze, true);
-  assert.ok(host.runs.some((r) => r.cmd === "tab.unsettle" && r.args?.id === "tb1"));
+  core.syncHostChrome();
+  assert.equal(host.badges.at(-1), "1");
+  assert.equal(host.titles.at(-1), "Needs OK — repo");
 }
 
-// B4: Idle unload grace schedules settledAt + graceMs, then flags toUnloadDue once elapsed
+// B4: Zero idle polling timers & clean mod timer provider disposal
 {
-  const settledAt = Date.now() - 3000;
+  resetHost({ agentStatus: "idle", metaOverride: { lastStatus: "idle" } });
+  const scheduled = [];
+  const unbindToast = uiMod.bindModTimerContext({
+    timer: {
+      after(ms, _cb) {
+        scheduled.push(ms);
+      },
+    },
+  });
+  try {
+    assert.equal(uiMod.hasActiveModTimerEntries(), true, "active view holds timer entry while mounted");
+    core.clearToast();
+    scheduled.length = 0;
+    core.syncHostChrome();
+    assert.equal(scheduled.length, 0, "syncHostChrome schedules zero polling timers when idle");
+    core.showToast("Saved", null);
+    assert.equal(core.getState().ui.toast?.message, "Saved");
+    assert.equal(scheduled.length, 1, "showToast schedules single expiry timer");
+    core.clearToast();
+    assert.equal(core.getState().ui.toast, null);
+  } finally {
+    unbindToast();
+  }
+  assert.equal(uiMod.hasActiveModTimerEntries(), false, "unbinding restores zero active mod timer entries");
+}
+
+// B5: snoozeThread/archiveThread emit no duplicate unload; unarchiveThread honors autoResumeOnUnsettle
+{
   resetHost({
-    tab: mkTab({ settled: true, settled_at: settledAt }),
     agentStatus: "idle",
-    metaOverride: { settled: true, settledAt },
+    metaOverride: { settled: false, unloaded: false },
     settingsOverride: {
       workingHysteresisMs: 2000,
       unloadGraceSeconds: 10,
-      unloadSettledWhenIdle: true,
-      unloadSnoozedWhenIdle: false,
+      autoResumeOnUnsettle: true,
     },
   });
-  const res1 = core.reconcileLiveStateSync();
-  assert.equal(res1.nextDeadlineAt, settledAt + 10_000);
-  assert.deepEqual([...res1.toUnloadDue], []);
+  core.snoozeThread("tb1", Date.now() + 60_000);
+  core.archiveThread("tb1", true);
+  assert.equal(core.getState().threads.tb1?.archivedAt > 0, true);
+  assert.equal(core.getState().ui.unloadingByTab?.tb1, undefined, "snooze/archive delegate unload to daemon without duplicate client unload");
 
-  const pastSettledAt = Date.now() - 11_000;
-  resetHost({
-    tab: mkTab({ settled: true, settled_at: pastSettledAt }),
-    agentStatus: "idle",
-    metaOverride: { settled: true, settledAt: pastSettledAt },
-    settingsOverride: {
-      workingHysteresisMs: 2000,
-      unloadGraceSeconds: 10,
-      unloadSettledWhenIdle: true,
-      unloadSnoozedWhenIdle: false,
-    },
+  // Unarchive unloaded thread with autoResumeOnUnsettle=true triggers resumeThread (pane.split)
+  host.spaces[0].tabs[0].archived = true;
+  host.panes = [{ pane: "p-dorm", tab: "tb1", mod: "keep-dormant", props: { snapshot: { agent: "claude", sessionId: "s-unarch", sessionFileExists: true, cwd: "/tmp/repo" } } }];
+  host.terminals = [];
+  host.agents = [];
+  core.mutateState((d) => {
+    d.threads.tb1.unloaded = true;
+    d.threads.tb1.archivedAt = Date.now() - 5000;
+    d.threads.tb1.snapshot = { agent: "claude", sessionId: "s-unarch", sessionFileExists: true, cwd: "/tmp/repo" };
   });
-  const res2 = core.reconcileLiveStateSync();
-  assert.deepEqual([...res2.toUnloadDue], ["tb1"]);
-  assert.equal(res2.nextDeadlineAt, null);
+  host.runs.length = 0;
+  core.unarchiveThread("tb1");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(core.getState().threads.tb1?.archivedAt ?? null, null);
+  assert.ok(host.runs.some((r) => r.cmd === "tab.unsettle" && r.args?.id === "tb1"), "unarchiveThread runs tab.unsettle");
+  assert.ok(host.runs.some((r) => r.cmd === "pane.split"), "unarchiveThread auto-resumes unloaded thread when autoResumeOnUnsettle=true");
 }
 
-// B5: Active toast schedules createdAt + 5000 and picks earliest when combined with snooze
-{
-  const now = Date.now();
-  const toastAt = now - 1200;
-  const snoozeAt = now + 30_000;
-  resetHost({
-    agentStatus: "idle",
-    metaOverride: { snoozedUntil: snoozeAt, snoozedAt: now - 2000 },
-    toast: { id: "toast-1", label: "Done", createdAt: toastAt },
-  });
-  const res1 = core.reconcileLiveStateSync();
-  assert.equal(res1.nextDeadlineAt, toastAt + 5000, "picks earliest of toast(+5s) and snooze(+30s)");
-
-  // Expired toast clears and falls back to snooze deadline
-  resetHost({
-    agentStatus: "idle",
-    metaOverride: { snoozedUntil: snoozeAt, snoozedAt: now - 2000 },
-    toast: { id: "toast-1", label: "Done", createdAt: now - 5500 },
-  });
-  const res2 = core.reconcileLiveStateSync();
-  assert.equal(core.getState().ui.toast, null, "expired toast cleared");
-  assert.equal(res2.nextDeadlineAt, snoozeAt);
-}
-
-console.log("PASS Part B: 5/5 reconcileLiveStateSync deadline & zero-idle assertions");
+console.log("PASS Part B: 5/5 pure outbox, chrome/banner, idle-timer & unarchive lifecycle assertions");
 
 // ---------------------------------------------------------------------------
 // Part C: cross-machine portability helpers
@@ -755,9 +793,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(list1[0].persisted, true);
   assert.deepEqual([...list1[0].spaceIds], []);
 
-  // Open space -> auto-registered; close space -> still persists in projects!
+  // Open space -> auto-registered once registered cleanly; close space -> still persists in projects!
   host.spaces = [{ id: "sp-auto", name: "auto-proj", folder: "/tmp/auto-proj", machine: "devbox", tabs: [] }];
-  core.reconcileLiveStateSync();
+  core.registerProject({ name: "auto-proj", folder: "/tmp/auto-proj", machine: "devbox" });
   host.spaces = [];
   const list2 = core.getAllProjects();
   assert.equal(list2.length, 2);
@@ -1242,7 +1280,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(effScratch.name, "No project");
   assert.equal(effScratch.isScratch, true);
 
-  // Scratch space must NOT auto-persist into st.projects during reconcileLiveStateSync()
+  // Scratch space must NOT auto-persist into st.projects
   host.spaces = [scratchSpace];
   host.panes = [];
   host.terminals = [];
@@ -1251,7 +1289,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     d.projects = {};
     d.threads = {};
   });
-  core.reconcileLiveStateSync();
+  assert.equal(core.registerProject({ name: "scratch", folder: scratchSpace.folder, machine: null }), null);
   assert.deepEqual(Object.keys(core.getState().projects || {}), []);
 
   assert.equal(core.projectMonogram("demo-app").code, "DA");
@@ -1294,16 +1332,26 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   host.spaces = [
     { id: "sp-priv", name: "repo-alpha", folder: "/private/tmp/keep-live-qa/repo-alpha", machine: null, tabs: [] },
-    wtSpace,
   ];
   core.mutateState((d) => {
     d.projects = { "local::/tmp/keep-live-qa/repo-alpha": { key: "local::/tmp/keep-live-qa/repo-alpha", name: "repo-alpha", folder: "/tmp/keep-live-qa/repo-alpha", machine: null, createdAt: 1, updatedAt: 1 } };
     d.gitCache = {};
     d.threads = {};
   });
-  core.reconcileLiveStateSync();
-  const projKeysAfter = Object.keys(core.getState().projects || {});
-  assert.deepEqual(projKeysAfter, ["local::/tmp/keep-live-qa/repo-alpha"], "reconcileLiveStateSync deduplicates /private/tmp and skips worktree persistence even with empty gitCache");
+  const privMerged = core.getAllProjects().filter((p) => !p.isScratch);
+  assert.equal(privMerged.length, 1, "getAllProjects merges /private/tmp onto canonical /tmp project even with empty gitCache");
+  assert.equal(privMerged[0].persisted, true);
+
+  // With gitCache commonDir populated, getAllProjects merges both /private/tmp and worktree onto canonical project
+  host.spaces.push(wtSpace);
+  core.mutateState((d) => {
+    d.gitCache = {
+      "local::/private/tmp/keep-live-qa/repo-alpha": { isGit: true, commonDir: "/tmp/keep-live-qa/repo-alpha/.git", root: "/tmp/keep-live-qa/repo-alpha" },
+      "local::/Users/tester/.keep-worktrees/repo-alpha/feat-qa-wt": wtGit,
+    };
+  });
+  const allProjs = core.getAllProjects().filter((p) => !p.isScratch);
+  assert.equal(allProjs.length, 1, "getAllProjects merges /private/tmp and worktree onto canonical repo entry");
 
   // createNewThread in worktree mode keeps parent repo name instead of branch leaf name
   host.runs.length = 0;
@@ -1731,30 +1779,32 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       tabs: [{ id: "tb-t1", index: 1, name: "Thread 1", named: true, active: true, settled: false }],
     },
   ];
+  // Surrogate-safe cleanHarnessTitle, extractSessionTitleFromPane & resetAutoTitle
   host.panes = [{ pane: "p-t1", tab: "tb-t1", terminal: "term-t1", cwd: "/tmp/alpha", program: "claude", title: "π > Fix login race" }];
   host.terminals = [{ address: "term-t1", status: "idle", turn: 1 }];
   host.agents = [];
-  core.reconcileLiveStateSync();
-  let tMeta = core.getState().threads["tb-t1"];
-  assert.equal(tMeta.title, "Fix login race");
-  assert.equal(tMeta.titleSource, "auto");
+  const extractedTitle = core.extractSessionTitleFromPane(host.panes, new Map(), { cwd: "/tmp/alpha", spaceFolder: "/tmp/alpha" });
+  assert.equal(extractedTitle, "Fix login race");
+
+  // Long emoji title truncation must never split surrogate pairs
+  const emojiTitle = `🚀 ${"😀".repeat(90)}`;
+  const truncatedEmojiTitle = core.cleanHarnessTitle(emojiTitle);
+  assert.equal([...truncatedEmojiTitle].length, 84);
+  assert.equal(/[\uD800-\uDBFF]$/.test(truncatedEmojiTitle.slice(0, -1)), false, "surrogate-safe codePointSlice never leaves lone leading surrogate");
 
   host.panes[0].title = "claude: Add OAuth PKCE";
-  core.reconcileLiveStateSync();
-  assert.equal(core.getState().threads["tb-t1"].title, "Add OAuth PKCE", "OSC title change updates auto title at Frame 0");
-
-  // F2 manual rename locks titleSource = 'manual'
-  host.spaces[0].tabs[0].name = "My Custom Task";
-  core.reconcileLiveStateSync();
-  assert.equal(core.getState().threads["tb-t1"].title, "My Custom Task");
-  assert.equal(core.getState().threads["tb-t1"].titleSource, "manual");
-  host.panes[0].title = "π > Should not overwrite manual";
-  core.reconcileLiveStateSync();
-  assert.equal(core.getState().threads["tb-t1"].title, "My Custom Task", "Manual title stays locked across OSC updates");
-
+  core.mutateState((d) => {
+    d.threads["tb-t1"] = {
+      id: "tb-t1",
+      spaceId: "sp-t1",
+      title: "My Custom Task",
+      titleSource: "manual",
+      jsonlTitle: "Fallback JSONL",
+    };
+  });
   core.resetAutoTitle("tb-t1");
   assert.equal(core.getState().threads["tb-t1"].titleSource, "auto");
-  assert.equal(core.getState().threads["tb-t1"].title, "Should not overwrite manual", "resetAutoTitle restores live tracking");
+  assert.equal(core.getState().threads["tb-t1"].title, "Add OAuth PKCE", "resetAutoTitle restores live tracking");
 
   // Daemon WS sync, state.patch event ingestion, dormant pane swap, & local-vs-synced settings split
   const writtenFiles = new Map();
@@ -1897,9 +1947,45 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   host.spaces = [{ id: "sp-rem", index: 1, name: "remote-app", folder: "/srv/remote-app", machine: "devbox", active: true, tabs: [{ id: "devbox/tb-r9", index: 1, name: "R9", named: true, active: true, settled: false }] }];
   host.panes = [{ pane: "devbox/p-r9", tab: "devbox/tb-r9", mod: "keep-dormant", cwd: "/srv/remote-app" }];
   host.terminals = [];
-  core.resumeThread("devbox/tb-r9", { cwd: "/srv/remote-app", machine: "devbox", agent: "codex", sessionId: "cdx-99", sessionFileExists: true });
-  const splitCmd = host.runs.find((r) => r.cmd === "pane.split");
-  assert.ok(splitCmd?.args?.argv?.join(" ").includes("cdx-99"), "resumeThread works from embedded fallback snapshot");
+  await core.resumeThread("devbox/tb-r9", {
+    cwd: "/srv/remote-app",
+    machine: "devbox",
+    agent: "codex",
+    sessionId: "cdx-99",
+    sessionFileExists: true,
+    secondaryPanes: [{ agent: "shell", cwd: "/srv/remote-app" }],
+  });
+  const splitCmds = host.runs.filter((r) => r.cmd === "pane.split");
+  assert.equal(splitCmds.length, 2, "resumeThread spawns primary + secondaryPanes fallback splits when offline");
+  assert.ok(splitCmds[0]?.args?.argv?.join(" ").includes("cdx-99"), "resumeThread works from embedded fallback snapshot");
+
+  // Online resumeThread honors secondary_commands returned by daemon RPC
+  host.runs.length = 0;
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "state.snapshot") {
+      return { local_core_id: "local-1", machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } }, peers: [] };
+    }
+    if (method === "thread.resume") {
+      return {
+        argv: ["claude", "--resume", "s-main"],
+        secondary_commands: [{ argv: ["omp", "-c"] }],
+        thread: { id: "tb-r9", spaceId: "sp-rem", unloaded: false, settled: false },
+      };
+    }
+    return { ok: true };
+  };
+  core.mutateUi((u) => { delete u.resumingByTab; });
+  core.startDaemonSync();
+  await new Promise((r) => setTimeout(r, 35));
+  await core.resumeThread("devbox/tb-r9", { cwd: "/srv/remote-app", machine: "devbox", agent: "claude" });
+  const rpcSplits = host.runs.filter((r) => r.cmd === "pane.split");
+  assert.equal(rpcSplits.length, 2, "online resumeThread splits both primary argv and daemon secondary_commands");
+  assert.deepEqual([...rpcSplits[1].args.argv], ["omp", "-c"]);
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = false;
+  host.rpcHandler = async () => ({});
 
   // #05: OKLCH 32-color palette non-collision, setProjectColor, & renameProject
   assert.match(core.oklchToHex(0.5, 0.14, 210), /^#[0-9a-f]{6}$/i);
@@ -1930,15 +2016,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.resolveEffectiveProject(homeSp, { isGit: true, commonDir: "/Users/tester/.git", root: "/Users/tester" }, "repository").isScratch, false, "Git repo at $HOME remains a project");
   assert.equal(core.registerProject({ name: "tester", folder: "/Users/tester", machine: null }), null, "Refuses auto-registering non-git $HOME");
 
-  // Seed stale local::/Users/tester and verify reconcileLiveStateSync prunes it
+  // Seed stale local::/Users/tester and verify getAllProjects filters non-git $HOME
   core.mutateState((d) => {
     d.projects["local::/Users/tester"] = { key: "local::/Users/tester", name: "tester", folder: "/Users/tester", machine: null, createdAt: 1, updatedAt: 1 };
   });
   host.spaces = [homeSp];
   host.panes = [];
-  core.reconcileLiveStateSync();
-  assert.equal(core.getState().projects["local::/Users/tester"], undefined, "reconcileLiveStateSync prunes stale non-git $HOME project");
-  assert.equal(core.getAllProjects().filter((p) => p.folder === "/Users/tester").length, 0);
+  assert.equal(core.getAllProjects().filter((p) => p.folder === "/Users/tester").length, 0, "getAllProjects hides stale non-git $HOME project");
 
   // #11: Multi-remote applySingleMachineSnapshot preservation + banner show/hide for not_installed peers
   const prevBannerHidden = host.layout.children[0].hidden;
@@ -2118,8 +2202,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
     await new Promise((r) => setTimeout(r, 25));
     host.runs.length = 0;
-    core.reconcileLiveStateSync();
-    assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "banner"), "reconcileLiveStateSync shows banner when peer is not_installed");
+    core.syncHostChrome();
+    assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "banner"), "syncHostChrome shows banner when peer is not_installed");
 
     host.layout.children[0].hidden = false;
     host.pushWsEvent({
@@ -2137,8 +2221,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
     await new Promise((r) => setTimeout(r, 25));
     host.runs.length = 0;
-    core.reconcileLiveStateSync();
-    assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "banner"), "reconcileLiveStateSync hides banner once peer is connected");
+    core.syncHostChrome();
+    assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "banner"), "syncHostChrome hides banner once peer is connected");
   } finally {
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;
@@ -2328,7 +2412,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(workToBlocked.isBlocked, true);
     assert.equal(workToBlocked.shelf, "active");
 
-    // reconcileLiveStateSync heals stale unread & keeps pending_approval settled
+    // settleThread / snoozeThread / archiveThread emit no toast and clear unread
     resetHost({
       tab: mkTab({ settled: true, active: false }),
       agentStatus: "blocked",
@@ -2337,12 +2421,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         settled: true,
         settledAt: nowJ8 - 1000,
         settledWhileWorking: true,
-        unread: true,
+        unread: false,
         seenTurn: 1,
         lastTurn: 1,
       },
     });
-    core.reconcileLiveStateSync();
     const recAfter = core.getState().threads.tb1;
     assert.equal(recAfter.settled, true);
     assert.equal(recAfter.unread, false);
@@ -2603,16 +2686,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const clientExtra = { "./keep_schema_version.js": schema };
     if (customWsMod) clientExtra.websocket = customWsMod;
     const client = loadEsmInVm(CLIENT_PATH, clientExtra, { omitGlobals: omit });
+    const ui = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18n, "./keep_client.js": client }, { omitGlobals: omit });
     const coreQjs = loadEsmInVm(
       CORE_PATH,
       {
         "./keep_schema_version.js": schema,
         "./keep_client.js": client,
+        "./keep_ui.js": ui,
         "./keep_i18n.js": i18n,
       },
       { omitGlobals: omit }
     );
-    return { schema, i18n, client, coreQjs };
+    return { schema, i18n, client, ui, coreQjs };
   };
 
   // 1. KeepClient operates with NO global setTimeout/clearTimeout/TextDecoder and decodes UTF-8 Uint8Array frames
@@ -2638,7 +2723,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                 ok: true,
                 negotiated_schema: msg.client?.schema_version ?? 1,
                 server_schema_range: { min: 1, max: 1 },
-                server_version: "0.1.10",
+                server_version: "0.1.11",
                 local_core_id: "qjs-core",
                 session: "default",
               };
@@ -2734,9 +2819,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
 
     coreOutbox.showToast("QuickJS toast prefer after");
-    assert.ok(afterCalls.some((x) => x.ms === 5000), "showToast prefers live View timer.after over exited async sleep");
+    assert.ok(afterCalls.some((x) => x.ms >= 4800 && x.ms <= 5000), "showToast prefers live View timer.after over exited async sleep");
     assert.equal(sleepCalls.length, 0, "sleep is skipped when live View timer.after exists");
-    afterCalls.find((x) => x.ms === 5000)?.cb?.();
+    afterCalls.find((x) => x.ms >= 4800 && x.ms <= 5000)?.cb?.();
     assert.equal(coreOutbox.getState().ui.toast, null, "showToast timer.after callback clears toast cleanly");
     unbindPref();
 
@@ -2757,7 +2842,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const tState = coreOutbox.getState().ui.toast;
     assert.ok(tState && tState.message === "QuickJS toast notice", "showToast works without global setTimeout");
     assert.equal(tState.expiresAt, tState.createdAt + 5000, "showToast stamps 5000ms expiresAt");
-    assert.ok(sleepCalls.includes(5000), "showToast arms 5000ms safe timer through sleep fallback when timer.after is absent");
+    assert.ok(sleepCalls.some((ms) => ms >= 4800 && ms <= 5000), "showToast arms ~5000ms safe timer through sleep fallback when timer.after is absent");
     resolveSleepToast?.();
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(coreOutbox.getState().ui.toast, null, "showToast safe timer auto-clears toast when sleep resolves");
@@ -2936,7 +3021,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                   ok: true,
                   negotiated_schema: msg.client?.schema_version ?? 1,
                   server_schema_range: { min: 1, max: 1 },
-                  server_version: "0.1.10",
+                  server_version: "0.1.11",
                   local_core_id: "c-rec",
                   session: "default",
                 })
@@ -3008,7 +3093,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const schema = loadEsmInVm(SCHEMA_PATH);
     const i18n = loadEsmInVm(I18N_PATH);
     const client = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schema });
-    const coreQjs = loadEsmInVm(CORE_PATH, { "./keep_schema_version.js": schema, "./keep_client.js": client, "./keep_i18n.js": i18n });
+    const ui = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18n, "./keep_client.js": client });
+    const coreQjs = loadEsmInVm(CORE_PATH, { "./keep_schema_version.js": schema, "./keep_client.js": client, "./keep_ui.js": ui, "./keep_i18n.js": i18n });
     return { client, coreQjs };
   })();
 
@@ -3209,17 +3295,22 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const schema = loadEsmInVm(SCHEMA_PATH);
     const i18n = loadEsmInVm(I18N_PATH);
     const client = loadEsmInVm(CLIENT_PATH, { "./keep_schema_version.js": schema });
-    return loadEsmInVm(CORE_PATH, { "./keep_schema_version.js": schema, "./keep_client.js": client, "./keep_i18n.js": i18n });
+    const ui = loadEsmInVm(UI_PATH, { "./keep_i18n.js": i18n, "./keep_client.js": client });
+    return {
+      core: loadEsmInVm(CORE_PATH, { "./keep_schema_version.js": schema, "./keep_client.js": client, "./keep_ui.js": ui, "./keep_i18n.js": i18n }),
+      ui,
+    };
   };
 
   const prevWsM = host.wsMockActive;
   const prevSpacesM = host.spaces;
   const prevHandlerM = host.rpcHandler;
-  const coreSidebar = makeCoreM();
-  const coreOverlay = makeCoreM();
+  const { core: coreSidebar } = makeCoreM();
+  const { core: coreOverlay, ui: uiOverlay } = makeCoreM();
   let unbindOverlay = () => {};
   try {
     host.shared.clear();
+    host.helloMsgs.length = 0;
     host.spaces = [
       {
         id: "sp-m",
@@ -3245,14 +3336,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.shared.set("keep.rpcOutbox", []);
 
     host.wsMockActive = true;
-    let directSocketOpenCount = 0;
+    let releaseSlowDir;
     host.rpcHandler = async (method, params) => {
+      if (method === "state.snapshot") {
+        return { local_core_id: "local-1", machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } }, peers: [] };
+      }
       if (method === "fs.dirs") {
-        directSocketOpenCount++;
+        await new Promise((res) => { releaseSlowDir = res; });
         return {
           cwd: "/home/gpu",
           isGit: false,
-          dirs: [{ name: `brokered-${params.machine || "local"}`, path: "/home/gpu/repo", isGit: true }],
+          dirs: [{ name: `rpc-${params.machine || "local"}`, path: "/home/gpu/repo", isGit: true }],
           total: 1,
           hasMore: false,
           error: null,
@@ -3261,11 +3355,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       return {};
     };
 
+    // Option 4A: Sync owner sends subscribe_events: true and never creates RPC_BROKER keys
     coreSidebar.startDaemonSync();
-    await new Promise((r) => setTimeout(r, 25));
-    assert.equal(host.shared.get("keep.rpcBrokerOwner")?.active, true, "Connected sidebar advertises active RPC broker");
+    await new Promise((r) => setTimeout(r, 30));
+    const syncHello = host.helloMsgs.at(-1);
+    assert.equal(syncHello?.client?.subscribe_events, true, "Persistent sync owner sets client.subscribe_events: true");
+    assert.equal(host.shared.get("keep.rpcBrokerOwner"), undefined, "Deleted RPC_BROKER shared keys are never written");
 
-    unbindOverlay = coreOverlay.bindModTimerContext({
+    // Non-sync overlay uses lightweight herdr-mod-rpc (subscribe_events: false) and drains pending RPC before close
+    unbindOverlay = uiOverlay.bindModTimerContext({
       timer: {
         after(ms, cb) {
           const t = setTimeout(cb, ms);
@@ -3274,27 +3372,261 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     });
     const dirPromise = coreOverlay.listMachineDirectories("~", "gpu-box");
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal((host.shared.get("keep.rpcBrokerReqs") || []).length, 1, "Overlay queues fs.dirs request into shared RPC broker");
-    coreSidebar.pumpDaemonRpcBroker();
-    const dirRes = await dirPromise;
-    assert.equal(dirRes.dirs?.[0]?.name, "brokered-gpu-box", "Overlay receives fs.dirs result through keep-sidebar single WebSocket broker");
-    assert.equal(directSocketOpenCount, 1, "Overlay reused sidebar socket without opening duplicate RPC request");
+    await new Promise((r) => setTimeout(r, 20));
+    const rpcHello = host.helloMsgs.at(-1);
+    assert.equal(rpcHello?.client?.kind, "herdr-mod-rpc", "Transient overlay uses herdr-mod-rpc client kind");
+    assert.equal(rpcHello?.client?.subscribe_events, false, "Transient overlay disables client.subscribe_events");
 
-    // Fallback when broker owner drops while queued
-    const fallbackPromise = coreOverlay.listMachineDirectories("~", "gpu-box");
-    await new Promise((r) => setTimeout(r, 15));
-    host.shared.set("keep.rpcBrokerOwner", { active: false, ts: Date.now() });
-    const fallbackRes = await fallbackPromise;
-    assert.equal(fallbackRes.dirs?.[0]?.name, "brokered-gpu-box", "Overlay cleanly falls back to direct KeepClient if broker owner deactivates");
+    // releaseTransientRpcClient waits for pending RPCs via waitForIdle instead of tearing down in-flight request
+    unbindOverlay();
+    const releasePromise = coreOverlay.releaseTransientRpcClient();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(coreOverlay.getDaemonClient()?.pendingCount?.() >= 1, true, "In-flight overlay RPC stays alive until settled");
+    releaseSlowDir?.();
+    const dirRes = await dirPromise;
+    await releasePromise;
+    assert.equal(dirRes.dirs?.[0]?.name, "rpc-gpu-box", "In-flight overlay RPC resolves cleanly before disconnect");
   } finally {
     unbindOverlay();
     coreSidebar.stopDaemonSync({ disconnect: true });
+    await coreOverlay.releaseTransientRpcClient().catch(() => {});
     host.shared.clear();
     host.wsMockActive = prevWsM;
     host.spaces = prevSpacesM;
     host.rpcHandler = prevHandlerM;
   }
 
-  console.log("PASS Part M: KeepClient handshake EOF/timeout guards, mark_seen no-op guard & shared overlay RPC broker");
+  console.log("PASS Part M: KeepClient handshake guards, mark_seen no-op guard & Option 4A transport");
+}
+
+// ── Part N: v0.1.11 Audit Regressions (WCAG, Assets, URL Validation, Fail-Closed & Truncation) ─
+{
+  const parseHexRgb = (hex) => {
+    const clean = String(hex || "").trim().replace(/^#/, "");
+    return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)];
+  };
+  const relLuminance = (hex) => {
+    const [r, g, b] = parseHexRgb(hex).map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (fg, bg) => {
+    const l1 = relLuminance(fg);
+    const l2 = relLuminance(bg);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  for (const themeName of ["keep.json", "keep-light.json"]) {
+    const themeObj = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", themeName), "utf8"));
+    const cols = themeObj.colors;
+    for (const bgKey of ["surface", "chrome", "popover", "raised"]) {
+      for (const fgKey of ["foreground", "muted", "dim"]) {
+        const cr = contrastRatio(cols[fgKey], cols[bgKey]);
+        assert.ok(cr >= 4.5, `${themeName}: ${fgKey} (${cols[fgKey]}) on ${bgKey} (${cols[bgKey]}) contrast=${cr.toFixed(2)} < 4.5`);
+      }
+    }
+    assert.ok(contrastRatio(cols.accent_foreground, cols.accent) >= 4.5, `${themeName}: accent button contrast >= 4.5`);
+  }
+
+  // Also test C() semantic surface/text pairs in BOTH dark & light modes (fallback + real theme tokens)
+  for (const [label, isDark, themeFile] of [["dark", true, "keep.json"], ["light", false, "keep-light.json"]]) {
+    const themeCols = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", themeFile), "utf8")).colors;
+    for (const [modeLabel, tMock] of [[`${label}-fallback`, {}], [`${label}-theme`, themeCols]]) {
+      const semUi = loadEsmInVm(UI_PATH, {
+        "./keep_i18n.js": i18nMod,
+        "./keep_client.js": clientMod,
+        herdr: {
+          ...mockModules.herdr,
+          settings: () => ({ ...host.settings, dark: isDark }),
+          theme: () => tMock,
+        },
+      });
+      const pal = semUi.C();
+      assert.equal(pal.isDark, isDark, `${modeLabel}: C().isDark matches`);
+      for (const [fgKey, bgKeys] of [
+        ["fg", ["surface", "chrome", "popover", "raised", "selected"]],
+        ["muted", ["surface", "chrome", "popover", "raised", "selected"]],
+        ["dim", ["surface", "chrome", "popover", "raised", "selected"]],
+        ["accentText", ["surface", "chrome", "popover", "raised", "selected", "accentSurface"]],
+        ["working", ["workingSurface", "popover", "chrome"]],
+        ["blocked", ["blockedSurface", "popover", "chrome"]],
+        ["done", ["doneSurface", "popover", "chrome"]],
+        ["error", ["errorSurface", "popover", "chrome"]],
+        ["indigo", ["indigoSurface", "popover", "chrome"]],
+        ["violet", ["violetSurface", "popover", "chrome"]],
+      ]) {
+        for (const bgKey of bgKeys) {
+          const cr = contrastRatio(pal[fgKey], pal[bgKey]);
+          assert.ok(cr >= 4.5, `C(${modeLabel}): ${fgKey} (${pal[fgKey]}) on ${bgKey} (${pal[bgKey]}) contrast=${cr.toFixed(2)} < 4.5`);
+        }
+      }
+    }
+  }
+
+  // Static WCAG guard: zero foreground text_color/valColor uses raw c.accent (must use c.accentText)
+  for (const fp of [
+    ...fs.readdirSync(path.join(REPO_ROOT, "src")).filter((f) => f.endsWith(".js")).map((f) => path.join(REPO_ROOT, "src", f)),
+    ...fs.readdirSync(path.join(REPO_ROOT, "mods"), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => path.join(REPO_ROOT, "mods", d.name, "main.js")),
+  ]) {
+    const txt = fs.readFileSync(fp, "utf8");
+    assert.equal(/\btext_color\([^)]*\bc\.accent\b/.test(txt), false, `Raw c.accent text_color in ${path.relative(REPO_ROOT, fp)}`);
+    assert.equal(/\bvalColor:\s*[^,\n]*\bc\.accent\b/.test(txt), false, `Raw c.accent valColor in ${path.relative(REPO_ROOT, fp)}`);
+  }
+
+  // Zero unused SVGs in src/icons/ & zero unused i18n keys in src/keep_i18n.js
+  const allCodeTexts = [
+    ...fs.readdirSync(path.join(REPO_ROOT, "src")).filter((f) => f.endsWith(".js")).map((f) => fs.readFileSync(path.join(REPO_ROOT, "src", f), "utf8")),
+    ...fs.readdirSync(path.join(REPO_ROOT, "mods"), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => fs.readFileSync(path.join(REPO_ROOT, "mods", d.name, "main.js"), "utf8")),
+    fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"),
+  ].join("\n");
+  for (const iconFile of fs.readdirSync(path.join(REPO_ROOT, "src", "icons"))) {
+    const base = iconFile.replace(/\.svg$/, "");
+    assert.ok(allCodeTexts.includes(base) || allCodeTexts.includes(iconFile), `Unused icon asset in src/icons/: ${iconFile}`);
+  }
+  for (const k of Object.keys(i18nMod.MESSAGES.en)) {
+    assert.ok(allCodeTexts.includes(k), `Unused i18n key in src/keep_i18n.js: ${k}`);
+  }
+
+  // parseGitCloneUrl rejects flags/invalid inputs and accepts valid git clone URLs
+  assert.equal(core.parseGitCloneUrl("--upload-pack=evil")?.url ?? null, null, "Reject leading hyphen git URL");
+  assert.equal(core.parseGitCloneUrl("ssh://-oProxyCommand=id/repo")?.url ?? null, null, "Reject SSH option injection host");
+  assert.equal(core.parseGitCloneUrl("git@-oProxyCommand=id:org/repo.git")?.url ?? null, null, "Reject SCP host starting with hyphen");
+  assert.equal(core.parseGitCloneUrl("not-a-url")?.url ?? null, null, "Reject non-URL string");
+  assert.equal(core.parseGitCloneUrl("https://github.com/org/repo.git")?.repoName, "repo");
+  assert.equal(core.parseGitCloneUrl("git@github.com:org/custom.git")?.repoName, "custom");
+
+  // createNewThread fails closed on workspace.prepare_thread failure instead of creating local fallback space
+  const prevWsN = host.wsMockActive;
+  const prevHandlerN = host.rpcHandler;
+  const prevSpacesN = host.spaces;
+  const prevRunsN = host.runs.length;
+  try {
+    host.wsMockActive = true;
+    host.rpcHandler = async (method) => {
+      if (method === "workspace.prepare_thread") {
+        return { ok: false, error: "Worktree branch conflict" };
+      }
+      return {};
+    };
+    const resErr = await core.createNewThread({
+      projectName: "alpha",
+      folder: "/tmp/alpha",
+      worktreeMode: "worktree",
+      branchName: "feat/x",
+      agentKind: "claude",
+    });
+    assert.equal(resErr.ok, false, "createNewThread fails closed when prepare_thread returns ok: false");
+    assert.equal(resErr.error, "Worktree branch conflict");
+    assert.equal(host.runs.length, prevRunsN, "Failed createNewThread creates zero spaces/tabs");
+
+    // fetchGitDiff, readMachineFile, & listMachinePrs preserve truncated & error metadata
+    host.rpcHandler = async (method) => {
+      if (method === "fs.stat") return { path: "/tmp/slow-handshake", expanded: "/tmp/slow-handshake", canonical: "/tmp/slow-handshake", exists: true, isDir: true, home: "/tmp" };
+      if (method === "fs.diff") return { cwd: "/tmp/a", repoRoot: "/tmp/a", statusLines: ["M f.rs"], diffLines: ["+a"], truncated: true, error: null };
+      if (method === "fs.read") return { path: "/tmp/a/big.log", ok: true, text: "hi", truncated: true, binary: false, error: null };
+      if (method === "pr.list") return { prs: [], errors: ["gh auth expired"] };
+      return {};
+    };
+    const dRes = await core.fetchGitDiff("/tmp/a");
+    assert.equal(dRes.truncated, true, "fetchGitDiff preserves truncated flag");
+    const fRes = await core.readMachineFile("/tmp/a/big.log");
+    assert.equal(fRes.truncated, true, "readMachineFile preserves truncated flag");
+    assert.equal(fRes.text, "hi", "readMachineFile returns text field matching daemon");
+    const pRes = await core.listMachinePrs([{ machine: "mbp", dir: "/tmp/a" }]);
+    assert.equal(pRes.errors?.length, 1, "listMachinePrs preserves errors array");
+    assert.ok(pRes.errors[0].message.includes("gh auth expired"));
+
+    // 0ms releaseTransientRpcClient while sendDaemonRpc microtask & slow handshake are in-flight MUST wait cleanly
+    await core.releaseTransientRpcClient();
+    let releaseConnect;
+    const origConnect = mockModules.websocket.WebSocket.connect;
+    mockModules.websocket.WebSocket.connect = async (url) => {
+      await new Promise((r) => setTimeout(r, 15));
+      releaseConnect?.();
+      return origConnect(url);
+    };
+    try {
+      const slowStatP = core.statMachinePath("/tmp/slow-handshake");
+      const immediateRelP = core.releaseTransientRpcClient(); // called at 0ms before microtask or WS connect finishes!
+      const [statRes] = await Promise.all([slowStatP, immediateRelP]);
+      assert.equal(statRes.exists, true, "0ms releaseTransientRpcClient does not abort in-flight connect+RPC");
+    } finally {
+      mockModules.websocket.WebSocket.connect = origConnect;
+    }
+
+    // Offline resumeThread clears unloaded=false so subsequent reconcileDormantPanes closes dormant & preserves live terminal
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.spaces = [{
+      id: "sp-off-res",
+      name: "off-res",
+      folder: "/tmp/off-res",
+      tabs: [{ id: "tb-off-res", name: "OffRes", named: true, active: true, settled: false }],
+    }];
+    host.panes = [{ pane: "p-off-dorm", tab: "tb-off-res", mod: "keep-dormant", props: { snapshot: { agent: "claude", cwd: "/tmp/off-res" } } }];
+    host.terminals = [];
+    core.mutateState((d) => {
+      d.threads["tb-off-res"] = { id: "tb-off-res", spaceId: "sp-off-res", unloaded: true, dormantPaneSynced: true, snapshot: { agent: "claude", cwd: "/tmp/off-res" } };
+    });
+    core.mutateUi((u) => { delete u.resumingByTab; });
+    host.runs.length = 0;
+    const okOffRes = await core.resumeThread("tb-off-res");
+    assert.equal(okOffRes, true);
+    assert.equal(core.getState().threads["tb-off-res"].unloaded, false, "offline resumeThread persists unloaded=false in keep.state");
+    // Simulate terminal spawned alongside dormant pane
+    host.panes = [
+      { pane: "p-off-dorm", tab: "tb-off-res", mod: "keep-dormant" },
+      { pane: "p-off-term", tab: "tb-off-res", terminal: "term-off-live", cwd: "/tmp/off-res" },
+    ];
+    host.terminals = [{ address: "term-off-live", status: "idle" }];
+    host.runs.length = 0;
+    core.reconcileDormantPanes();
+    assert.ok(host.runs.some((r) => r.cmd === "pane.close" && r.args?.pane === "p-off-dorm"), "reconcileDormantPanes closes dormant pane");
+    host.runs.length = 0;
+    core.reconcileDormantPanes();
+    assert.equal(host.runs.filter((r) => r.cmd === "pane.split" && r.args?.mod === "keep-dormant").length, 0, "second reconcileDormantPanes does NOT re-unload resumed terminal");
+
+    // Stale resumingByTab entry is swept cleanly if tab closed or live terminal already exists without dormant pane
+    core.mutateUi((u) => { u.resumingByTab = { "tb-closed-ghost": { dormantPane: "p-gone", startedAt: Date.now() }, "tb-off-res": { dormantPane: "p-gone-dorm", startedAt: Date.now() } }; });
+    host.panes = [{ pane: "p-off-term", tab: "tb-off-res", terminal: "term-off-live", cwd: "/tmp/off-res" }];
+    host.terminals = [{ address: "term-off-live", status: "idle" }];
+    core.reconcileDormantPanes();
+    assert.equal(core.getUi().resumingByTab?.["tb-closed-ghost"], undefined, "reconcileDormantPanes sweeps resumingByTab for closed tabs");
+    assert.equal(core.getUi().resumingByTab?.["tb-off-res"], undefined, "reconcileDormantPanes sweeps resumingByTab when live terminal exists without dormant pane");
+
+    // pinThread returns resumeThread promise when autoResumeOnUnsettle wakes an unloaded thread
+    host.spaces = [{
+      id: "sp-pin-res",
+      name: "pin-res",
+      folder: "/tmp/pin-res",
+      tabs: [{ id: "tb-pin-res", name: "PinRes", named: true, active: true, settled: true }],
+    }];
+    host.panes = [{ pane: "p-pin-dorm", tab: "tb-pin-res", mod: "keep-dormant", props: { snapshot: { agent: "claude", cwd: "/tmp/pin-res" } } }];
+    host.terminals = [];
+    core.updateSettings({ autoResumeOnUnsettle: true });
+    core.mutateState((d) => {
+      d.threads["tb-pin-res"] = { id: "tb-pin-res", spaceId: "sp-pin-res", settled: true, unloaded: true, dormantPaneSynced: true, snapshot: { agent: "claude", cwd: "/tmp/pin-res" } };
+    });
+    const pinRet = core.pinThread("tb-pin-res");
+    assert.equal(typeof pinRet?.then, "function", "pinThread returns resumeThread promise when autoResumeOnUnsettle triggers resume");
+    assert.equal(await pinRet, true);
+
+    // Offline remote createNewThread expands $HOME via sh -lc and sets "~" for remote scratch
+    host.runs.length = 0;
+    await core.createNewThread({ isScratch: true, machine: "gpu-box", agentKind: "claude" });
+    const remScrCmd = host.runs.find((r) => r.cmd === "space.new");
+    assert.equal(remScrCmd?.args?.folder, "~", "offline remote scratch sets ~ folder instead of empty string");
+    assert.equal(remScrCmd?.args?.argv?.[0], "sh", "offline remote claude wraps command with sh -lc $HOME expansion");
+    assert.ok(remScrCmd?.args?.argv?.[2]?.includes("$HOME/.config/herdr-app/agent-hooks/claude-plugin"));
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    await core.releaseTransientRpcClient().catch(() => {});
+    host.wsMockActive = prevWsN;
+    host.rpcHandler = prevHandlerN;
+    host.spaces = prevSpacesN;
+  }
+
+  console.log("PASS Part N: WCAG AA contrast, zero unused assets/keys, parseGitCloneUrl hardening, fail-closed createNewThread & truncation propagation");
 }

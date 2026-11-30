@@ -493,6 +493,11 @@ try {
 
   const snap0 = await clientA.getSnapshot(null);
   assert.equal(snap0.local_core_id, "core-e2e-local");
+  assert.ok(snap0.machines && Array.isArray(snap0.peers));
+  const snapAllStr = await clientA.getSnapshot("all");
+  assert.ok(snapAllStr.machines && Array.isArray(snapAllStr.peers), 'getSnapshot("all") returns AllSnapshotsResp');
+  const snapLocalStr = await clientA.getSnapshot("local");
+  assert.ok(snapLocalStr.snapshot && !snapLocalStr.machines, 'getSnapshot("local") returns SingleSnapshotResp');
 
   const dirsRes = await clientA.fsDirs({ path: rootTmp, showHidden: false, offset: 0, limit: 50, query: "" });
   assert.equal(dirsRes.error, null);

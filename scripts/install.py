@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Install the herdr-keep skin, themes, layout, hooks, and mods into Herdr."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -29,6 +31,10 @@ def default_app_home() -> Path:
     if env_home:
         return Path(os.path.expanduser(env_home)).resolve()
     return (Path.home() / ".config" / "herdr-app").resolve()
+
+
+def is_default_user_app_home(app_home: Path) -> bool:
+    return app_home.resolve() == (Path.home() / ".config" / "herdr-app").resolve()
 
 
 def resolve_platform(arg: str) -> str:
@@ -116,11 +122,19 @@ def collect_node_ids(node, ids=None) -> set:
     return ids
 
 
-def validate_or_clean_layout_state(app_home: Path, layout_name: str, expected_mods: set, force_reset: bool = False) -> bool:
+def validate_or_clean_layout_state(
+    app_home: Path,
+    layout_name: str,
+    expected_mods: set,
+    force_reset: bool = False,
+    rollback: "RollbackManager | None" = None,
+) -> bool:
     state_path = app_home / "layouts" / ".state" / f"{layout_name}.json"
     if not state_path.is_file():
         return False
     if force_reset:
+        if rollback is not None:
+            rollback.snapshot_file(state_path)
         state_path.unlink(missing_ok=True)
         print(f"Reset cached layout state: {state_path}")
         return True
@@ -143,6 +157,8 @@ def validate_or_clean_layout_state(app_home: Path, layout_name: str, expected_mo
         reason = f"corrupt JSON ({exc})"
 
     if reason:
+        if rollback is not None:
+            rollback.snapshot_file(state_path)
         state_path.unlink(missing_ok=True)
         print(f"Cleared corrupted layout state {state_path}: {reason}")
         return True
@@ -213,7 +229,11 @@ def format_hook_cmd(exe: str, args: str) -> str:
     return f"{quoted} {args}"
 
 
-def verify_daemon_binary(bin_path: Path) -> tuple[bool, str]:
+def verify_daemon_binary(
+    bin_path: Path,
+    expected_client_schema: int | None = None,
+    verify_schema: bool = True,
+) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
             [str(bin_path), "version", "--json"],
@@ -230,9 +250,235 @@ def verify_daemon_binary(bin_path: Path) -> tuple[bool, str]:
         data = json.loads(proc.stdout)
     except ValueError as exc:
         return False, f"invalid version JSON ({exc})"
-    if not isinstance(data, dict) or not isinstance(data.get("schema_range"), dict):
+    sr = data.get("schema_range") if isinstance(data, dict) else None
+    if not isinstance(sr, dict):
         return False, "version JSON missing schema_range"
+    if verify_schema and expected_client_schema is not None:
+        try:
+            s_min = int(sr.get("min"))
+            s_max = int(sr.get("max"))
+        except (TypeError, ValueError):
+            return False, "invalid schema_range bounds in version JSON"
+        if not (s_min <= int(expected_client_schema) <= s_max):
+            return False, (
+                f"incompatible daemon schema range v{s_min}..v{s_max} "
+                f"(client requires v{expected_client_schema})"
+            )
     return True, "ok"
+
+
+class RollbackManager:
+    """Snapshots touched target files and restores prior disk state on install error."""
+
+    def __init__(self) -> None:
+        self._tmp_ctx = tempfile.TemporaryDirectory(prefix="herdr-keep-rollback-")
+        self._backup_root = Path(self._tmp_ctx.name)
+        self._seq = 0
+        self._records: list[tuple[Path, str, object]] = []
+        self._seen: set[Path] = set()
+        self._created_dirs: list[Path] = []
+
+    def track_dir(self, dir_path: Path) -> None:
+        resolved = dir_path.parent.resolve() / dir_path.name if dir_path.parent.exists() else dir_path.resolve()
+        missing_chain: list[Path] = []
+        cur = resolved
+        while cur != cur.parent and not cur.exists():
+            missing_chain.append(cur)
+            cur = cur.parent
+        for d in reversed(missing_chain):
+            if d not in self._created_dirs:
+                self._created_dirs.append(d)
+
+    def snapshot_file(self, target: Path) -> None:
+        key = target.parent.resolve() / target.name
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        if key.is_symlink():
+            self._records.append((key, "symlink", os.readlink(key)))
+        elif key.is_file():
+            backup_path = self._backup_root / f"bak-{self._seq}"
+            self._seq += 1
+            shutil.copy2(key, backup_path)
+            self._records.append((key, "file", backup_path))
+        elif not key.exists():
+            self._records.append((key, "absent", None))
+
+    def snapshot_tree(self, dir_path: Path) -> None:
+        if not dir_path.is_dir():
+            return
+        for p in sorted(dir_path.rglob("*")):
+            if p.is_symlink() or p.is_file():
+                self.snapshot_file(p)
+
+    def rollback(self) -> None:
+        for key, kind, payload in reversed(self._records):
+            try:
+                if kind == "absent":
+                    if key.is_symlink() or key.exists():
+                        key.unlink(missing_ok=True)
+                elif kind == "symlink":
+                    key.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_link = key.parent / f".tmp-{os.getpid()}-link-{key.name}"
+                    try:
+                        tmp_link.unlink(missing_ok=True)
+                        os.symlink(str(payload), tmp_link)
+                        os.replace(tmp_link, key)
+                    except OSError:
+                        tmp_link.unlink(missing_ok=True)
+                        raise
+                elif kind == "file" and isinstance(payload, Path):
+                    copy_file_atomic(payload, key)
+            except OSError:
+                pass
+        for d in reversed(self._created_dirs):
+            try:
+                if d.is_dir() and not any(d.iterdir()):
+                    d.rmdir()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._tmp_ctx.cleanup()
+
+
+def copy_file_tracked(src: Path, dest: Path, rollback: RollbackManager | None = None) -> None:
+    if rollback is not None:
+        rollback.snapshot_file(dest)
+    copy_file_atomic(src, dest)
+
+
+def write_json_tracked(path: Path, data, rollback: RollbackManager | None = None) -> None:
+    if rollback is not None:
+        rollback.snapshot_file(path)
+    write_json(path, data)
+
+
+def write_text_tracked(path: Path, text: str, rollback: RollbackManager | None = None) -> None:
+    if rollback is not None:
+        rollback.snapshot_file(path)
+    write_text_atomic(path, text)
+
+
+def preflight_install(
+    root: Path,
+    app_home: Path,
+    manifest: dict,
+    platform: str,
+    args,
+) -> list[str]:
+    """Phase 1 read-only validation of source tree and existing target JSON before writing."""
+    errors: list[str] = []
+    if not isinstance(manifest, dict):
+        return ["manifest.json must be a JSON object"]
+
+    mods = manifest.get("mods")
+    if not args.daemon_only:
+        if not isinstance(mods, list) or len(mods) == 0:
+            errors.append("manifest.json missing non-empty 'mods' list")
+        else:
+            needs_fb = any(isinstance(m, dict) and m.get("folderBrowser") for m in mods)
+            req_sources = [
+                root / "src" / "keep_schema_version.js",
+                root / "src" / "keep_client.js",
+                root / "src" / "keep_ui.js",
+                root / "src" / "keep_core.js",
+                root / "src" / "keep_i18n.js",
+            ]
+            if needs_fb:
+                req_sources.append(root / "src" / "keep_folder_browser.js")
+            for src_f in req_sources:
+                if not src_f.is_file():
+                    errors.append(f"missing required helper file: {src_f}")
+            if not (root / "src" / "icons").is_dir():
+                errors.append(f"missing icons directory: {root / 'src' / 'icons'}")
+            for entry in mods:
+                if not isinstance(entry, dict) or not entry.get("name") or not isinstance(entry.get("manifest"), dict):
+                    errors.append(f"invalid mod entry in manifest.json: {entry!r}")
+                    continue
+                main_js = root / "mods" / entry["name"] / "main.js"
+                if not main_js.is_file():
+                    errors.append(f"missing mod entrypoint: {main_js}")
+
+        for theme_name in manifest.get("themes", []):
+            tf = root / "themes" / f"{theme_name}.json"
+            if not tf.is_file():
+                errors.append(f"missing theme file: {tf}")
+            else:
+                try:
+                    data = json.loads(tf.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        errors.append(f"theme must be a JSON object: {tf}")
+                except ValueError as exc:
+                    errors.append(f"invalid theme JSON {tf}: {exc}")
+
+        layout_name = manifest.get("layout", "keep")
+        lf = root / "layouts" / f"{layout_name}.json"
+        if not lf.is_file():
+            errors.append(f"missing layout file: {lf}")
+        else:
+            try:
+                data = json.loads(lf.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    errors.append(f"layout must be a JSON object: {lf}")
+            except ValueError as exc:
+                errors.append(f"invalid layout JSON {lf}: {exc}")
+
+        if not args.no_keys:
+            keys_file = "keys.macos.json" if platform == "macos" else "keys.windows.json" if platform == "windows" else "keys.linux.json"
+            kf = root / "config" / keys_file
+            if kf.is_file():
+                try:
+                    load_json(kf, {})
+                except ValueError as exc:
+                    errors.append(f"invalid keymap JSON {kf}: {exc}")
+
+        if not args.no_programs:
+            pf = root / "config" / "programs.keep.json"
+            if pf.is_file():
+                try:
+                    load_json(pf, {})
+                except ValueError as exc:
+                    errors.append(f"invalid programs JSON {pf}: {exc}")
+
+    for plugin_rel in (
+        Path("agent-hooks") / "claude-plugin" / ".claude-plugin" / "plugin.json",
+        Path("agent-hooks") / "claude-plugin" / "hooks" / "hooks.json.tmpl",
+    ):
+        pf = root / plugin_rel
+        if not pf.is_file():
+            errors.append(f"missing Claude plugin template file: {pf}")
+
+    json_targets = [app_home / LEDGER_NAME]
+    if not args.daemon_only:
+        if not args.no_keys:
+            json_targets.append(app_home / "keys.json")
+        if not args.no_programs:
+            json_targets.append(app_home / "programs.json")
+    for tgt in json_targets:
+        if tgt.is_file():
+            try:
+                parsed = json.loads(tgt.read_text(encoding="utf-8"))
+                if not isinstance(parsed, dict):
+                    errors.append(f"existing target JSON is not an object: {tgt}")
+            except ValueError as exc:
+                errors.append(f"existing target JSON is corrupted ({tgt}): {exc}")
+
+    if args.prebuilt_bin:
+        pb = Path(os.path.expanduser(str(args.prebuilt_bin))).resolve()
+        if not pb.is_file():
+            errors.append(f"--prebuilt-bin not found: {pb}")
+
+    return errors
+
+
+def stop_daemon_best_effort(bin_path: Path | None, env: dict | None = None) -> None:
+    if bin_path is None or not bin_path.is_file():
+        return
+    try:
+        subprocess.run([str(bin_path), "stop"], env=env, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def is_daemon_running(bin_path: Path | None, env: dict | None = None) -> bool:
@@ -270,6 +516,8 @@ def try_download_prebuilt_daemon(
     target_platform: str,
     daemon_env: dict | None = None,
     stop_existing: bool = True,
+    expected_client_schema: int | None = None,
+    verify_schema: bool = True,
 ) -> tuple[bool, str]:
     base = base_url.rstrip("/")
     sums_url = f"{base}/SHA256SUMS.txt"
@@ -342,7 +590,11 @@ def try_download_prebuilt_daemon(
 
         if target_platform != "windows":
             set_exec_bit(tmp_bin)
-        ok, reason = verify_daemon_binary(tmp_bin)
+        ok, reason = verify_daemon_binary(
+            tmp_bin,
+            expected_client_schema=expected_client_schema,
+            verify_schema=verify_schema,
+        )
         if not ok:
             return False, f"downloaded binary failed smoke check ({reason})"
 
@@ -372,7 +624,7 @@ def restore_backup_keys(data: dict, section: str, backup: dict) -> None:
         data.pop(section, None)
 
 
-def merge_keys(app_home: Path, root: Path, platform: str, ledger: dict) -> None:
+def merge_keys(app_home: Path, root: Path, platform: str, ledger: dict, rollback: RollbackManager | None = None) -> None:
     keys_file = "keys.macos.json" if platform == "macos" else "keys.windows.json" if platform == "windows" else "keys.linux.json"
     src = load_json(root / "config" / keys_file, {})
     section = "layout:keep"
@@ -413,10 +665,12 @@ def merge_keys(app_home: Path, root: Path, platform: str, ledger: dict) -> None:
     current[section] = cur_sec
     ledger["keysSection"] = section
     ledger["platform"] = platform
+    if rollback is not None:
+        rollback.snapshot_file(keys_path)
     write_json(keys_path, current)
 
 
-def merge_programs(app_home: Path, root: Path, ledger: dict) -> None:
+def merge_programs(app_home: Path, root: Path, ledger: dict, rollback: RollbackManager | None = None) -> None:
     raw = load_json(root / "config" / "programs.keep.json", {})
     src = render_placeholders(raw, str(app_home))
     keep_programs = src.get("programs", {})
@@ -448,6 +702,8 @@ def merge_programs(app_home: Path, root: Path, ledger: dict) -> None:
         cur_programs[k] = v
 
     current["programs"] = cur_programs
+    if rollback is not None:
+        rollback.snapshot_file(prog_path)
     write_json(prog_path, current)
 
 
@@ -457,7 +713,7 @@ def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
         return
     client_cfg = schema_cfg.get("client") or {}
     schema_v = int(client_cfg.get("schema_version", 1))
-    rel_v = str(client_cfg.get("release_version") or "0.1.10")
+    rel_v = str(client_cfg.get("release_version") or "0.1.11")
     content = (
         "// Auto-synced from protocol/schema_version.json by scripts/install.py.\n"
         "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.\n\n"
@@ -482,6 +738,14 @@ def main() -> int:
     parser.add_argument("--release-tag", default=None, help="GitHub Release tag for prebuilt downloads (default: v<server.release_version>)")
     parser.add_argument("--release-base-url", default=None, help="Override base URL for prebuilt release downloads and SHA256SUMS.txt")
     parser.add_argument("--use-path-daemon", action="store_true", help="Use herdr-keepd resolved from PATH (e.g. Nix profile) instead of copying into <app-home>/bin")
+    parser.add_argument("--verify-daemon-bin", action="store_true", help="Verify installed/resolved herdr-keepd version & schema compatibility and fail on mismatch")
+    parser.add_argument("--skip-daemon-schema-check", action="store_true", help="Skip daemon client-schema compatibility range verification")
+    parser.add_argument(
+        "--gemini-hooks",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Install ~/.gemini/config/hooks.json integration: auto (default, only default app-home when Gemini/agy detected), on, or off",
+    )
     parser.add_argument("--daemon-only", action="store_true", help="Install/configure only herdr-keepd daemon and agent hooks (skip GUI mods, themes, layout, keys, programs)")
     parser.add_argument("--start-daemon", action="store_true", help="Restart herdr-keepd daemon in background after installing")
     parser.add_argument("--no-restart-daemon", action="store_true", help="Do not auto-restart an already-running daemon after installing (use when managed by launchd/systemd)")
@@ -492,264 +756,417 @@ def main() -> int:
 
     root = repo_root()
     app_home = Path(os.path.expanduser(str(args.app_home))).resolve() if args.app_home else default_app_home()
-    app_home.mkdir(parents=True, exist_ok=True)
     platform = resolve_platform(args.platform)
 
-    schema_cfg = load_json(root / "protocol" / "schema_version.json", {})
+    try:
+        schema_cfg = load_json(root / "protocol" / "schema_version.json", {})
+    except ValueError as exc:
+        print(f"ERROR: invalid protocol/schema_version.json: {exc}", file=sys.stderr)
+        return 1
+    try:
+        manifest = load_json(root / "manifest.json", {})
+    except ValueError as exc:
+        print(f"ERROR: invalid manifest.json: {exc}", file=sys.stderr)
+        return 1
+
+    # Phase 1: Preflight checks before creating/mutating any target path
+    preflight_errors = preflight_install(root, app_home, manifest, platform, args)
+    if preflight_errors:
+        for err in preflight_errors:
+            print(f"ERROR: preflight failed: {err}", file=sys.stderr)
+        return 1
+
+    expected_client_schema: int | None = None
+    if isinstance(schema_cfg, dict) and isinstance(schema_cfg.get("client"), dict):
+        try:
+            expected_client_schema = int(schema_cfg["client"].get("schema_version", 1))
+        except (TypeError, ValueError):
+            expected_client_schema = 1
+    elif isinstance(manifest, dict) and manifest.get("clientSchemaVersion") is not None:
+        expected_client_schema = int(manifest["clientSchemaVersion"])
+    verify_schema = not args.skip_daemon_schema_check
+
     if isinstance(schema_cfg, dict) and schema_cfg:
         sync_client_schema_version(root, schema_cfg)
 
-    manifest = load_json(root / "manifest.json", {})
     ledger_path = app_home / LEDGER_NAME
-    ledger = load_json(ledger_path, {})
-    if not isinstance(ledger, dict):
-        ledger = {}
+    prev_ledger = load_json(ledger_path, {})
+    if not isinstance(prev_ledger, dict):
+        prev_ledger = {}
+    ledger = dict(prev_ledger)
 
     ledger["name"] = manifest.get("name", "herdr-keep")
-    ledger["version"] = manifest.get("version", "0.1.10")
+    ledger["version"] = manifest.get("version", "0.1.11")
     layout_name = manifest.get("layout", "keep")
     mods_dir = app_home / "mods"
-
-    if not args.daemon_only:
-        ledger["layout"] = layout_name
-        ledger["themes"] = list(manifest.get("themes", []))
-        ledger["mods"] = [m["name"] for m in manifest.get("mods", [])]
-
-        # 1. Icons into keep-sidebar/icons FIRST (atomic copies)
-        icons_src = root / "src" / "icons"
-        icons_dest = app_home / "mods" / "keep-sidebar" / "icons"
-        icons_dest.mkdir(parents=True, exist_ok=True)
-        (icons_dest / "omo.svg").unlink(missing_ok=True)
-        (icons_dest / "omo-native.png").unlink(missing_ok=True)
-        for pat in ("*.svg", "*.png"):
-            for icon_file in icons_src.glob(pat):
-                copy_file_atomic(icon_file, icons_dest / icon_file.name)
-
-        # 2. All 17 mods: write mod.json ("place": "none") FIRST atomically, then SDK/helpers, then main.js LAST
-        #    so a running Herdr watcher never observes a mod folder before mod.json is on disk.
-        schema_src = root / "src" / "keep_schema_version.js"
-        client_src = root / "src" / "keep_client.js"
-        core_src = root / "src" / "keep_core.js"
-        i18n_src = root / "src" / "keep_i18n.js"
-        browser_src = root / "src" / "keep_folder_browser.js"
-        mods_dir.mkdir(parents=True, exist_ok=True)
-
-        for entry in manifest.get("mods", []):
-            mod_name = entry["name"]
-            mod_dest = mods_dir / mod_name
-            mod_dest.mkdir(parents=True, exist_ok=True)
-            (mod_dest / "qa_shim.js").unlink(missing_ok=True)
-            write_json(mod_dest / "mod.json", entry["manifest"])
-            if schema_src.is_file():
-                copy_file_atomic(schema_src, mod_dest / "keep_schema_version.js")
-            if client_src.is_file():
-                copy_file_atomic(client_src, mod_dest / "keep_client.js")
-            copy_file_atomic(core_src, mod_dest / "keep_core.js")
-            if i18n_src.is_file():
-                copy_file_atomic(i18n_src, mod_dest / "keep_i18n.js")
-            if entry.get("folderBrowser") and browser_src.is_file():
-                copy_file_atomic(browser_src, mod_dest / "keep_folder_browser.js")
-            copy_file_atomic(root / "mods" / mod_name / "main.js", mod_dest / "main.js")
-
-        # 3. Themes, layout, and cached layout state validation AFTER all 17 mods are installed
-        themes_dir = app_home / "themes"
-        themes_dir.mkdir(parents=True, exist_ok=True)
-        for theme_name in manifest.get("themes", []):
-            copy_file_atomic(root / "themes" / f"{theme_name}.json", themes_dir / f"{theme_name}.json")
-
-        layouts_dir = app_home / "layouts"
-        layouts_dir.mkdir(parents=True, exist_ok=True)
-        copy_file_atomic(root / "layouts" / f"{layout_name}.json", layouts_dir / f"{layout_name}.json")
-        expected_mods = set(ledger["mods"])
-        validate_or_clean_layout_state(app_home, layout_name, expected_mods, force_reset=args.reset_layout_state)
-
-    # 4. Native Rust herdr-keepd daemon binary, POSIX fallback hook scripts & Claude session plugin
-    bin_dest = app_home / "bin"
-    bin_dest.mkdir(parents=True, exist_ok=True)
-    (bin_dest / "herdr-hook-json.py").unlink(missing_ok=True)
-    for script_name in ("herdr-hook-json.sh", "herdr-record-session.sh"):
-        dst = bin_dest / script_name
-        if (root / "bin" / script_name).is_file():
-            copy_file_atomic(root / "bin" / script_name, dst)
-            set_exec_bit(dst)
-
     daemon_name = "herdr-keepd.exe" if platform == "windows" else "herdr-keepd"
-    daemon_dest = bin_dest / daemon_name
-    run_daemon_bin: Path | None = daemon_dest if daemon_dest.is_file() else None
+    daemon_dest = app_home / "bin" / daemon_name
+    run_daemon_bin: Path | None = None
     hook_daemon_cmd = str(daemon_dest)
-    daemon_installed = False
-    daemon_source = "script-fallback"
     daemon_env = {**os.environ, "HERDR_APP_HOME": str(app_home)}
     daemon_was_running = is_daemon_running(daemon_dest, daemon_env)
     skip_restart = args.no_restart_daemon or os.environ.get("HERDR_KEEP_NO_RESTART_DAEMON") == "1"
 
-    if args.use_path_daemon:
-        if daemon_dest.is_file() or daemon_dest.is_symlink():
-            if not skip_restart:
-                subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
-            daemon_dest.unlink(missing_ok=True)
-        resolved = shutil.which(daemon_name)
-        stable_libexec_bin = Path.home() / ".local" / "libexec" / "herdr-keepd" / daemon_name
-        nix_profile_bin = Path.home() / ".nix-profile" / "bin" / daemon_name
-        user_profile_bin = Path(f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin") / daemon_name
-        if stable_libexec_bin.is_file():
-            run_daemon_bin = stable_libexec_bin
-            hook_daemon_cmd = str(stable_libexec_bin)
-        elif nix_profile_bin.is_file():
-            run_daemon_bin = nix_profile_bin
-            hook_daemon_cmd = str(nix_profile_bin)
-        elif user_profile_bin.is_file():
-            run_daemon_bin = user_profile_bin
-            hook_daemon_cmd = str(user_profile_bin)
-        elif resolved:
-            run_daemon_bin = Path(resolved)
-            hook_daemon_cmd = resolved if not resolved.startswith("/nix/store/") else daemon_name
-        else:
-            print(f"ERROR: --use-path-daemon requested, but '{daemon_name}' was not found on PATH.", file=sys.stderr)
-            return 1
-        if not daemon_was_running:
-            daemon_was_running = is_daemon_running(run_daemon_bin, daemon_env)
-        daemon_installed = True
-        daemon_source = "path"
-    elif args.prebuilt_bin:
-        pb = Path(os.path.expanduser(str(args.prebuilt_bin))).resolve()
-        if not pb.is_file():
-            print(f"ERROR: --prebuilt-bin not found: {pb}", file=sys.stderr)
-            return 1
-        if not skip_restart and daemon_dest.is_file():
-            subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
-        copy_file_atomic(pb, daemon_dest)
-        if platform != "windows":
-            set_exec_bit(daemon_dest)
-        run_daemon_bin = daemon_dest
-        hook_daemon_cmd = str(daemon_dest)
-        daemon_installed = True
-        daemon_source = "prebuilt-arg"
-    elif not args.no_native:
-        # Tier 1: Download verified prebuilt binary from GitHub Releases
-        if not args.no_download:
-            candidates = detect_release_assets(platform)
-            if not candidates:
-                print(
-                    f"WARN: prebuilt download unavailable for platform={platform} arch={py_platform.machine()}; falling back to local cargo build.",
-                    file=sys.stderr,
-                )
+    rollback = RollbackManager()
+    try:
+        rollback.track_dir(app_home)
+        app_home.mkdir(parents=True, exist_ok=True)
+        rollback.snapshot_file(ledger_path)
+
+        if not args.daemon_only:
+            prev_mods = set(prev_ledger.get("mods") or [])
+            prev_themes = set(prev_ledger.get("themes") or [])
+            new_mod_names = [m["name"] for m in manifest.get("mods", [])]
+            new_mod_set = set(new_mod_names)
+            new_theme_list = list(manifest.get("themes", []))
+            new_theme_set = set(new_theme_list)
+
+            ledger["layout"] = layout_name
+            ledger["themes"] = new_theme_list
+            ledger["mods"] = new_mod_names
+
+            # Prune mods removed from manifest.json
+            for dead_mod in sorted(prev_mods - new_mod_set):
+                dead_dir = mods_dir / dead_mod
+                if dead_dir.is_dir():
+                    rollback.snapshot_tree(dead_dir)
+                    shutil.rmtree(dead_dir, ignore_errors=True)
+
+            # Prune removed themes
+            themes_dir = app_home / "themes"
+            for dead_theme in sorted(prev_themes - new_theme_set):
+                dead_theme_path = themes_dir / f"{dead_theme}.json"
+                if dead_theme_path.is_file():
+                    rollback.snapshot_file(dead_theme_path)
+                    dead_theme_path.unlink(missing_ok=True)
+
+            # 1. Icons into keep-sidebar/icons FIRST (atomic copies + set-diff prune stale icons)
+            icons_src = root / "src" / "icons"
+            icons_dest = mods_dir / "keep-sidebar" / "icons"
+            rollback.track_dir(icons_dest)
+            icons_dest.mkdir(parents=True, exist_ok=True)
+            desired_icons: set[str] = set()
+            for pat in ("*.svg", "*.png"):
+                for icon_file in icons_src.glob(pat):
+                    desired_icons.add(icon_file.name)
+                    dst_icon = icons_dest / icon_file.name
+                    copy_file_tracked(icon_file, dst_icon, rollback)
+            for pat in ("*.svg", "*.png"):
+                for existing_icon in icons_dest.glob(pat):
+                    if existing_icon.name not in desired_icons:
+                        rollback.snapshot_file(existing_icon)
+                        existing_icon.unlink(missing_ok=True)
+
+            # 2. All mods: mod.json FIRST atomically, then SDK/helpers (incl keep_ui.js), main.js LAST, plus set-diff prune stale *.js
+            schema_src = root / "src" / "keep_schema_version.js"
+            client_src = root / "src" / "keep_client.js"
+            ui_src = root / "src" / "keep_ui.js"
+            core_src = root / "src" / "keep_core.js"
+            i18n_src = root / "src" / "keep_i18n.js"
+            browser_src = root / "src" / "keep_folder_browser.js"
+            rollback.track_dir(mods_dir)
+            mods_dir.mkdir(parents=True, exist_ok=True)
+
+            for entry in manifest.get("mods", []):
+                mod_name = entry["name"]
+                mod_dest = mods_dir / mod_name
+                rollback.track_dir(mod_dest)
+                mod_dest.mkdir(parents=True, exist_ok=True)
+                rollback.snapshot_tree(mod_dest)
+
+                expected_js = {"main.js", "keep_schema_version.js", "keep_client.js", "keep_ui.js", "keep_core.js", "keep_i18n.js"}
+                if entry.get("folderBrowser"):
+                    expected_js.add("keep_folder_browser.js")
+                for existing_js in mod_dest.glob("*.js"):
+                    if existing_js.name not in expected_js:
+                        existing_js.unlink(missing_ok=True)
+
+                write_json_tracked(mod_dest / "mod.json", entry["manifest"], rollback)
+                if schema_src.is_file():
+                    copy_file_tracked(schema_src, mod_dest / "keep_schema_version.js", rollback)
+                if client_src.is_file():
+                    copy_file_tracked(client_src, mod_dest / "keep_client.js", rollback)
+                if ui_src.is_file():
+                    copy_file_tracked(ui_src, mod_dest / "keep_ui.js", rollback)
+                copy_file_tracked(core_src, mod_dest / "keep_core.js", rollback)
+                if i18n_src.is_file():
+                    copy_file_tracked(i18n_src, mod_dest / "keep_i18n.js", rollback)
+                if entry.get("folderBrowser") and browser_src.is_file():
+                    copy_file_tracked(browser_src, mod_dest / "keep_folder_browser.js", rollback)
+                copy_file_tracked(root / "mods" / mod_name / "main.js", mod_dest / "main.js", rollback)
+
+            # 3. Themes, layout, and cached layout state validation AFTER all mods are installed
+            rollback.track_dir(themes_dir)
+            themes_dir.mkdir(parents=True, exist_ok=True)
+            for theme_name in new_theme_list:
+                dst_theme = themes_dir / f"{theme_name}.json"
+                copy_file_tracked(root / "themes" / f"{theme_name}.json", dst_theme, rollback)
+
+            layouts_dir = app_home / "layouts"
+            rollback.track_dir(layouts_dir)
+            layouts_dir.mkdir(parents=True, exist_ok=True)
+            dst_layout = layouts_dir / f"{layout_name}.json"
+            copy_file_tracked(root / "layouts" / f"{layout_name}.json", dst_layout, rollback)
+            expected_mods = set(ledger["mods"])
+            validate_or_clean_layout_state(app_home, layout_name, expected_mods, force_reset=args.reset_layout_state, rollback=rollback)
+
+        # 4. Native Rust herdr-keepd daemon binary, POSIX fallback hook scripts & Claude session plugin
+        bin_dest = app_home / "bin"
+        rollback.track_dir(bin_dest)
+        bin_dest.mkdir(parents=True, exist_ok=True)
+        legacy_py_hook = bin_dest / "herdr-hook-json.py"
+        if legacy_py_hook.is_file():
+            rollback.snapshot_file(legacy_py_hook)
+            legacy_py_hook.unlink(missing_ok=True)
+        for script_name in ("herdr-hook-json.sh", "herdr-record-session.sh"):
+            dst = bin_dest / script_name
+            if (root / "bin" / script_name).is_file():
+                copy_file_tracked(root / "bin" / script_name, dst, rollback)
+                set_exec_bit(dst)
+
+        daemon_installed = False
+        daemon_source = "script-fallback"
+
+        if args.use_path_daemon:
+            rollback.snapshot_file(daemon_dest)
+            if daemon_dest.is_file() or daemon_dest.is_symlink():
+                if not skip_restart:
+                    stop_daemon_best_effort(daemon_dest, daemon_env)
+                daemon_dest.unlink(missing_ok=True)
+            resolved = shutil.which(daemon_name)
+            stable_libexec_bin = Path.home() / ".local" / "libexec" / "herdr-keepd" / daemon_name
+            nix_profile_bin = Path.home() / ".nix-profile" / "bin" / daemon_name
+            user_profile_bin = Path(f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin") / daemon_name
+            if stable_libexec_bin.is_file():
+                run_daemon_bin = stable_libexec_bin
+                hook_daemon_cmd = str(stable_libexec_bin)
+            elif nix_profile_bin.is_file():
+                run_daemon_bin = nix_profile_bin
+                hook_daemon_cmd = str(nix_profile_bin)
+            elif user_profile_bin.is_file():
+                run_daemon_bin = user_profile_bin
+                hook_daemon_cmd = str(user_profile_bin)
+            elif resolved:
+                run_daemon_bin = Path(resolved)
+                hook_daemon_cmd = resolved if not resolved.startswith("/nix/store/") else daemon_name
             else:
-                server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
-                server_rel = str((server_cfg or {}).get("release_version") or "0.1.10")
-                tag = args.release_tag or f"v{server_rel}"
-                base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
-                failures = []
-                for asset_name in candidates:
-                    ok, info = try_download_prebuilt_daemon(
-                        base_url,
-                        asset_name,
-                        daemon_name,
-                        daemon_dest,
-                        platform,
-                        daemon_env,
-                        stop_existing=not skip_restart,
-                    )
-                    if ok:
-                        run_daemon_bin = daemon_dest
-                        hook_daemon_cmd = str(daemon_dest)
-                        daemon_installed = True
-                        daemon_source = "github-release"
-                        break
-                    failures.append(f"{asset_name}: {info}")
-                if not daemon_installed:
+                raise RuntimeError(f"--use-path-daemon requested, but '{daemon_name}' was not found on PATH.")
+            if not daemon_was_running:
+                daemon_was_running = is_daemon_running(run_daemon_bin, daemon_env)
+            daemon_installed = True
+            daemon_source = "path"
+        elif args.prebuilt_bin:
+            pb = Path(os.path.expanduser(str(args.prebuilt_bin))).resolve()
+            if not pb.is_file():
+                raise RuntimeError(f"--prebuilt-bin not found: {pb}")
+            ok, reason = verify_daemon_binary(
+                pb,
+                expected_client_schema=expected_client_schema,
+                verify_schema=verify_schema,
+            )
+            if not ok:
+                raise RuntimeError(f"--prebuilt-bin failed verification: {reason}")
+            rollback.snapshot_file(daemon_dest)
+            if not skip_restart and daemon_dest.is_file():
+                stop_daemon_best_effort(daemon_dest, daemon_env)
+            copy_file_atomic(pb, daemon_dest)
+            if platform != "windows":
+                set_exec_bit(daemon_dest)
+            run_daemon_bin = daemon_dest
+            hook_daemon_cmd = str(daemon_dest)
+            daemon_installed = True
+            daemon_source = "prebuilt-arg"
+        elif not args.no_native:
+            # Tier 1: Download verified prebuilt binary from GitHub Releases
+            if not args.no_download:
+                candidates = detect_release_assets(platform)
+                if not candidates:
                     print(
-                        f"WARN: prebuilt download failed ({'; '.join(failures)}); falling back to local cargo build.",
+                        f"WARN: prebuilt download unavailable for platform={platform} arch={py_platform.machine()}; falling back to local cargo build.",
                         file=sys.stderr,
                     )
+                else:
+                    server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
+                    server_rel = str((server_cfg or {}).get("release_version") or "0.1.11")
+                    tag = args.release_tag or f"v{server_rel}"
+                    base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
+                    failures = []
+                    rollback.snapshot_file(daemon_dest)
+                    for asset_name in candidates:
+                        ok, info = try_download_prebuilt_daemon(
+                            base_url,
+                            asset_name,
+                            daemon_name,
+                            daemon_dest,
+                            platform,
+                            daemon_env,
+                            stop_existing=not skip_restart,
+                            expected_client_schema=expected_client_schema,
+                            verify_schema=verify_schema,
+                        )
+                        if ok:
+                            run_daemon_bin = daemon_dest
+                            hook_daemon_cmd = str(daemon_dest)
+                            daemon_installed = True
+                            daemon_source = "github-release"
+                            break
+                        failures.append(f"{asset_name}: {info}")
+                    if not daemon_installed:
+                        print(
+                            f"WARN: prebuilt download failed ({'; '.join(failures)}); falling back to local cargo build.",
+                            file=sys.stderr,
+                        )
 
-        # Tier 2: Fall back to local `cargo build --release` when source checkout & toolchain exist
-        if not daemon_installed:
-            cargo_bin = shutil.which("cargo")
-            manifest_toml = root / "server" / "Cargo.toml"
-            if cargo_bin and manifest_toml.is_file():
-                cargo_cmd = (
-                    [os.environ.get("COMSPEC", "cmd.exe"), "/c", cargo_bin]
-                    if platform == "windows" and cargo_bin.lower().endswith((".cmd", ".bat"))
-                    else [cargo_bin]
-                )
-                try:
-                    build_proc = subprocess.run(
-                        [*cargo_cmd, "build", "--release", "--manifest-path", str(manifest_toml)],
-                        capture_output=True,
-                        text=True,
+            # Tier 2: Fall back to local `cargo build --release` when source checkout & toolchain exist
+            if not daemon_installed:
+                cargo_bin = shutil.which("cargo")
+                manifest_toml = root / "server" / "Cargo.toml"
+                if cargo_bin and manifest_toml.is_file():
+                    cargo_cmd = (
+                        [os.environ.get("COMSPEC", "cmd.exe"), "/c", cargo_bin]
+                        if platform == "windows" and cargo_bin.lower().endswith((".cmd", ".bat"))
+                        else [cargo_bin]
                     )
-                except OSError as exc:
-                    build_proc = subprocess.CompletedProcess(cargo_cmd, 1, "", str(exc))
-                built_bin = root / "server" / "target" / "release" / daemon_name
-                if build_proc.returncode == 0 and built_bin.is_file():
-                    ok, reason = verify_daemon_binary(built_bin)
-                    if ok:
-                        if not skip_restart and daemon_dest.is_file():
-                            subprocess.run([str(daemon_dest), "stop"], env=daemon_env, capture_output=True)
-                        copy_file_atomic(built_bin, daemon_dest)
-                        if platform != "windows":
-                            set_exec_bit(daemon_dest)
-                        run_daemon_bin = daemon_dest
-                        hook_daemon_cmd = str(daemon_dest)
-                        daemon_installed = True
-                        daemon_source = "cargo-local"
+                    try:
+                        build_proc = subprocess.run(
+                            [*cargo_cmd, "build", "--release", "--manifest-path", str(manifest_toml)],
+                            capture_output=True,
+                            text=True,
+                        )
+                    except OSError as exc:
+                        build_proc = subprocess.CompletedProcess(cargo_cmd, 1, "", str(exc))
+                    built_bin = root / "server" / "target" / "release" / daemon_name
+                    if build_proc.returncode == 0 and built_bin.is_file():
+                        ok, reason = verify_daemon_binary(
+                            built_bin,
+                            expected_client_schema=expected_client_schema,
+                            verify_schema=verify_schema,
+                        )
+                        if ok:
+                            rollback.snapshot_file(daemon_dest)
+                            if not skip_restart and daemon_dest.is_file():
+                                stop_daemon_best_effort(daemon_dest, daemon_env)
+                            copy_file_atomic(built_bin, daemon_dest)
+                            if platform != "windows":
+                                set_exec_bit(daemon_dest)
+                            run_daemon_bin = daemon_dest
+                            hook_daemon_cmd = str(daemon_dest)
+                            daemon_installed = True
+                            daemon_source = "cargo-local"
+                        else:
+                            print(
+                                f"WARN: locally built herdr-keepd failed verification ({reason}); falling back to POSIX shell hook script (herdr-hook-json.sh).",
+                                file=sys.stderr,
+                            )
                     else:
                         print(
-                            f"WARN: locally built herdr-keepd failed verification ({reason}); falling back to POSIX shell hook script (herdr-hook-json.sh).",
+                            f"WARN: cargo build of herdr-keepd failed ({build_proc.stderr.strip()}); falling back to POSIX shell hook script (herdr-hook-json.sh).",
                             file=sys.stderr,
                         )
                 else:
                     print(
-                        f"WARN: cargo build of herdr-keepd failed ({build_proc.stderr.strip()}); falling back to POSIX shell hook script (herdr-hook-json.sh).",
+                        "WARN: cargo not found or source tree absent; falling back to POSIX shell hook script (herdr-hook-json.sh).",
                         file=sys.stderr,
                     )
-            else:
-                print(
-                    "WARN: cargo not found or source tree absent; falling back to POSIX shell hook script (herdr-hook-json.sh).",
-                    file=sys.stderr,
-                )
 
-    ledger.pop("nativeHelper", None)
-    ledger["daemonBin"] = str(run_daemon_bin) if daemon_installed and run_daemon_bin else None
-    ledger["daemonSource"] = daemon_source
-    has_daemon = daemon_installed or (run_daemon_bin is not None and run_daemon_bin.is_file())
-    hook_exe = str(hook_daemon_cmd) if has_daemon else str(bin_dest / "herdr-hook-json.sh")
-    hook_command = format_hook_cmd(hook_exe, "hook claude" if has_daemon else "claude")
+        if not daemon_installed and not args.use_path_daemon:
+            if daemon_dest.is_file() or daemon_dest.is_symlink():
+                rollback.snapshot_file(daemon_dest)
+                if not skip_restart and daemon_dest.is_file():
+                    stop_daemon_best_effort(daemon_dest, daemon_env)
+                daemon_dest.unlink(missing_ok=True)
+            run_daemon_bin = None
 
-    plugin_src = root / "agent-hooks" / "claude-plugin"
-    plugin_dest = app_home / "agent-hooks" / "claude-plugin"
-    (plugin_dest / ".claude-plugin").mkdir(parents=True, exist_ok=True)
-    (plugin_dest / "hooks").mkdir(parents=True, exist_ok=True)
-    copy_file_atomic(
-        plugin_src / ".claude-plugin" / "plugin.json",
-        plugin_dest / ".claude-plugin" / "plugin.json",
-    )
-    hooks_tmpl_text = (plugin_src / "hooks" / "hooks.json.tmpl").read_text(encoding="utf-8")
-    try:
-        hooks_obj = json.loads(hooks_tmpl_text)
-        def _subst(v):
-            if isinstance(v, str):
-                return v.replace("{{HOOK_COMMAND}}", hook_command).replace("{{APP_HOME}}", str(app_home))
-            if isinstance(v, list):
-                return [_subst(x) for x in v]
-            if isinstance(v, dict):
-                return {k: _subst(val) for k, val in v.items()}
-            return v
-        write_json(plugin_dest / "hooks" / "hooks.json", _subst(hooks_obj))
-    except ValueError:
-        write_text_atomic(
-            plugin_dest / "hooks" / "hooks.json",
-            hooks_tmpl_text.replace("{{HOOK_COMMAND}}", hook_command).replace("{{APP_HOME}}", str(app_home)),
+        if args.verify_daemon_bin:
+            if run_daemon_bin is None or not run_daemon_bin.is_file():
+                raise RuntimeError("--verify-daemon-bin requested, but no herdr-keepd binary is available.")
+            ok, reason = verify_daemon_binary(
+                run_daemon_bin,
+                expected_client_schema=expected_client_schema,
+                verify_schema=verify_schema,
+            )
+            if not ok:
+                raise RuntimeError(f"herdr-keepd binary failed verification: {reason}")
+
+        ledger.pop("nativeHelper", None)
+        ledger["daemonBin"] = str(run_daemon_bin) if daemon_installed and run_daemon_bin else None
+        ledger["daemonSource"] = daemon_source
+        has_daemon = daemon_installed and run_daemon_bin is not None
+        hook_exe = str(hook_daemon_cmd) if has_daemon else str(bin_dest / "herdr-hook-json.sh")
+        hook_command = format_hook_cmd(hook_exe, "hook claude" if has_daemon else "claude")
+
+        plugin_src = root / "agent-hooks" / "claude-plugin"
+        plugin_dest = app_home / "agent-hooks" / "claude-plugin"
+        rollback.snapshot_tree(plugin_dest)
+        rollback.track_dir(plugin_dest / ".claude-plugin")
+        rollback.track_dir(plugin_dest / "hooks")
+        (plugin_dest / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        (plugin_dest / "hooks").mkdir(parents=True, exist_ok=True)
+        copy_file_tracked(
+            plugin_src / ".claude-plugin" / "plugin.json",
+            plugin_dest / ".claude-plugin" / "plugin.json",
+            rollback,
         )
+        hooks_tmpl_text = (plugin_src / "hooks" / "hooks.json.tmpl").read_text(encoding="utf-8")
+        try:
+            hooks_obj = json.loads(hooks_tmpl_text)
+            def _subst(v):
+                if isinstance(v, str):
+                    return v.replace("{{HOOK_COMMAND}}", hook_command).replace("{{APP_HOME}}", str(app_home))
+                if isinstance(v, list):
+                    return [_subst(x) for x in v]
+                if isinstance(v, dict):
+                    return {k: _subst(val) for k, val in v.items()}
+                return v
+            write_json_tracked(plugin_dest / "hooks" / "hooks.json", _subst(hooks_obj), rollback)
+        except ValueError:
+            write_text_tracked(
+                plugin_dest / "hooks" / "hooks.json",
+                hooks_tmpl_text.replace("{{HOOK_COMMAND}}", hook_command).replace("{{APP_HOME}}", str(app_home)),
+                rollback,
+            )
 
-    if args.app_home is None:
-        gemini_dir = Path.home() / ".gemini"
-        gemini_hooks_path = gemini_dir / "config" / "hooks.json"
-        if gemini_hooks_path.is_file() or gemini_dir.exists() or shutil.which("agy"):
+        # Clean legacy codexHooksBackup ONLY if recorded in ledger (never touch unrelated ~/.codex/hooks.json)
+        if is_default_user_app_home(app_home) and "codexHooksBackup" in ledger:
+            codex_hooks_path = Path.home() / ".codex" / "hooks.json"
+            rollback.snapshot_file(codex_hooks_path)
+            if codex_hooks_path.is_file():
+                codex_hooks = load_json(codex_hooks_path, None)
+                if isinstance(codex_hooks, dict):
+                    backup_val = ledger.get("codexHooksBackup", ABSENT)
+                    if isinstance(backup_val, dict):
+                        for k, old_val in backup_val.items():
+                            if old_val == ABSENT:
+                                codex_hooks.pop(k, None)
+                            else:
+                                codex_hooks[k] = old_val
+                    elif backup_val == ABSENT:
+                        codex_hooks.pop("herdr-session", None)
+                    else:
+                        codex_hooks["herdr-session"] = backup_val
+                    if ledger.get("codexHooksExisted") is False and not codex_hooks:
+                        codex_hooks_path.unlink(missing_ok=True)
+                    else:
+                        write_json_tracked(codex_hooks_path, codex_hooks, rollback)
+            ledger.pop("codexHooksBackup", None)
+            ledger.pop("codexHooksExisted", None)
+
+        install_gemini = False
+        if args.gemini_hooks == "on":
+            install_gemini = True
+        elif args.gemini_hooks == "auto" and is_default_user_app_home(app_home):
+            gemini_dir = Path.home() / ".gemini"
+            gemini_hooks_path = gemini_dir / "config" / "hooks.json"
+            install_gemini = gemini_hooks_path.is_file() or gemini_dir.exists() or bool(shutil.which("agy"))
+
+        if install_gemini:
+            gemini_dir = Path.home() / ".gemini"
+            gemini_hooks_path = gemini_dir / "config" / "hooks.json"
             existed = gemini_hooks_path.is_file()
             gemini_hooks = load_json(gemini_hooks_path, {}) if existed else {}
             if isinstance(gemini_hooks, dict):
+                rollback.track_dir(gemini_hooks_path.parent)
+                rollback.snapshot_file(gemini_hooks_path)
                 agy_hook_command = format_hook_cmd(hook_exe, "hook agy" if has_daemon else "agy")
                 desired_herdr_session = {
                     "SessionStart": [{"type": "command", "command": agy_hook_command, "timeout": 5}],
@@ -761,16 +1178,23 @@ def main() -> int:
                     ledger["geminiHooksBackup"] = gemini_hooks.get("herdr-session", ABSENT)
                 if gemini_hooks.get("herdr-session") != desired_herdr_session:
                     gemini_hooks["herdr-session"] = desired_herdr_session
-                    write_json(gemini_hooks_path, gemini_hooks)
+                    write_json_tracked(gemini_hooks_path, gemini_hooks, rollback)
 
-    # 5. Merge keys.json (layout:keep only) and programs.json non-destructively
-    if not args.daemon_only:
-        if not args.no_keys:
-            merge_keys(app_home, root, platform, ledger)
-        if not args.no_programs:
-            merge_programs(app_home, root, ledger)
+        # 5. Merge keys.json (layout:keep only) and programs.json non-destructively
+        if not args.daemon_only:
+            if not args.no_keys:
+                merge_keys(app_home, root, platform, ledger, rollback=rollback)
+            if not args.no_programs:
+                merge_programs(app_home, root, ledger, rollback=rollback)
 
-    write_json(ledger_path, ledger)
+        write_json_tracked(ledger_path, ledger, rollback)
+    except BaseException as exc:
+        rollback.rollback()
+        print(f"ERROR: install failed and rolled back cleanly: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        rollback.close()
+
     if args.daemon_only:
         print(f"Configured herdr-keepd daemon ({hook_daemon_cmd}) and agent hooks at {app_home}")
     else:
@@ -797,7 +1221,7 @@ def main() -> int:
         if run_daemon_bin is None or not run_daemon_bin.is_file():
             print("WARN: herdr-keepd binary not installed; cannot start daemon.", file=sys.stderr)
         else:
-            subprocess.run([str(run_daemon_bin), "stop"], env=daemon_env, capture_output=True)
+            stop_daemon_best_effort(run_daemon_bin, daemon_env)
             start_proc = subprocess.run([str(run_daemon_bin), "serve", "--daemon"], env=daemon_env, capture_output=True, text=True)
             if start_proc.returncode != 0:
                 print(f"ERROR: herdr-keepd serve --daemon failed: {start_proc.stderr.strip()}", file=sys.stderr)

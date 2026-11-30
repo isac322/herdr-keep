@@ -33,15 +33,16 @@
     "input": "#1a202d",
     "foreground": "#f3f4f6",
     "muted": "#9ca3af",
-    "dim": "#868e9c",
-    "accent": "#3b82f6",
+    "dim": "#9aa3b2",
+    "accent": "#2563eb",
+    "accent_text": "#60a5fa",
     "accent_foreground": "#ffffff",
     "solid": "#f3f4f6",
     "solid_foreground": "#08090b",
     "working": "#38bdf8",
     "blocked": "#f59e0b",
     "done": "#34d399",
-    "idle": "#868e9c",
+    "idle": "#9aa3b2",
     "unknown": "#9ca3af"
   }
 }

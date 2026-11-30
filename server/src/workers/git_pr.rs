@@ -1,6 +1,7 @@
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, PrInfoRecord};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, Store};
+use crate::workers::git_cmd::{is_gh_transient_or_auth_error, run_git_async};
 use futures_util::future::join_all;
 use notify::{Event, RecursiveMode, Watcher};
 use serde_json::{json, Value};
@@ -257,89 +258,68 @@ impl GitPrWorker {
             }
             tracing::Span::current().record("cache_hit", false);
 
-            let git_prefix = [
-                "--no-optional-locks",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "diff.autoRefreshIndex=false",
-            ];
-
+            let folder_path = Path::new(folder);
             let (rev_res, st_res) = {
                 let _permit = self.sem.acquire().await.ok()?;
-                let mut rev_cmd = Command::new("git");
-                rev_cmd
-                    .args(git_prefix)
-                    .args([
-                        "rev-parse",
-                        "--path-format=absolute",
-                        "--show-toplevel",
-                        "--git-common-dir",
-                    ])
-                    .current_dir(folder)
-                    .stdin(Stdio::null())
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .kill_on_drop(true);
-                crate::platform::hide_window_async(&mut rev_cmd);
-
-                let mut st_cmd = Command::new("git");
-                st_cmd
-                    .args(git_prefix)
-                    .args(["status", "--porcelain=v2", "--branch"])
-                    .current_dir(folder)
-                    .stdin(Stdio::null())
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .kill_on_drop(true);
-                crate::platform::hide_window_async(&mut st_cmd);
-
                 tokio::join!(
-                    tokio::time::timeout(Duration::from_secs(6), rev_cmd.output()),
-                    tokio::time::timeout(Duration::from_secs(6), st_cmd.output()),
+                    run_git_async(
+                        Some(folder_path),
+                        &[
+                            "rev-parse",
+                            "--path-format=absolute",
+                            "--show-toplevel",
+                            "--git-common-dir",
+                        ],
+                        Duration::from_secs(6),
+                    ),
+                    run_git_async(
+                        Some(folder_path),
+                        &["status", "--porcelain=v2", "--branch"],
+                        Duration::from_secs(6),
+                    ),
                 )
             };
 
             let rev_out = match rev_res {
-                Ok(Ok(o)) if o.status.success() => Some(o),
-                _ => None,
-            };
-            if rev_out.is_none() {
-                let checked_at = now_ms();
-                let rec = GitInfoRecord {
-                    cwd: folder.to_string(),
-                    machine: None,
-                    checked_at,
-                    is_git: false,
-                    root: folder.to_string(),
-                    common_dir: None,
-                    branch: None,
-                    is_worktree: false,
-                    dirty: false,
-                    ahead_count: 0,
-                };
-                return match store.upsert_git_cache_if_changed(&rec) {
-                    Ok((eff, changed, maybe_ev)) => {
-                        self.mem_put_git(eff.clone());
-                        if let Some(ev) = maybe_ev {
-                            let _ = events.send(DomainEvent::StatePatch {
-                                core_id: core_id.to_string(),
-                                machine: None,
-                                seq: ev.seq,
-                                kind: ev.kind,
-                                entity_id: ev.entity_id,
-                                payload: ev.payload,
-                            });
-                        }
-                        tracing::Span::current().record("updated", changed);
-                        Some((eff, changed))
-                    }
-                    Err(_) => {
+                Ok(o) => o,
+                Err(e) => {
+                    if e.is_timeout() {
                         tracing::Span::current().record("updated", false);
-                        Some((rec, false))
+                        return self.mem_get_git(folder).map(|r| (r, false));
                     }
-                };
-            }
+                    let checked_at = now_ms();
+                    let rec = GitInfoRecord {
+                        cwd: folder.to_string(),
+                        machine: None,
+                        checked_at,
+                        is_git: false,
+                        root: folder.to_string(),
+                        common_dir: None,
+                        branch: None,
+                        is_worktree: false,
+                        dirty: false,
+                        ahead_count: 0,
+                        ahead_known: false,
+                    };
+                    return match store.upsert_git_cache_if_changed_with_bus(
+                        core_id,
+                        &rec,
+                        Some(events),
+                    ) {
+                        Ok((eff, changed, _)) => {
+                            self.mem_put_git(eff.clone());
+                            tracing::Span::current().record("updated", changed);
+                            Some((eff, changed))
+                        }
+                        Err(_) => {
+                            tracing::Span::current().record("updated", false);
+                            Some((rec, false))
+                        }
+                    };
+                }
+            };
 
-            let rev_stdout = String::from_utf8_lossy(&rev_out.unwrap().stdout).into_owned();
+            let rev_stdout = String::from_utf8_lossy(&rev_out.stdout).into_owned();
             let rev_lines: Vec<&str> = rev_stdout
                 .lines()
                 .map(str::trim)
@@ -351,58 +331,80 @@ impl GitPrWorker {
                 .copied()
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{}/.git", root));
-            let is_worktree = common_dir != format!("{}/.git", root);
+            let is_worktree = common_dir.replace('\\', "/").trim_end_matches('/')
+                != format!("{}/.git", root.replace('\\', "/").trim_end_matches('/'));
 
             let mut branch: Option<String> = None;
             let mut dirty = false;
             let mut ahead_count: i64 = 0;
-            let mut saw_ab = false;
+            let mut ahead_known = false;
 
-            if let Ok(Ok(st_out)) = st_res {
-                if st_out.status.success() {
-                    for line in String::from_utf8_lossy(&st_out.stdout).lines() {
-                        if line.is_empty() {
-                            continue;
+            if let Ok(st_out) = st_res {
+                for line in String::from_utf8_lossy(&st_out.stdout).lines() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("# branch.head ") {
+                        let b = rest.trim();
+                        if b != "(detached)" && b != "(unknown)" && is_safe_git_ref_token(b) {
+                            branch = Some(b.to_string());
                         }
-                        if let Some(rest) = line.strip_prefix("# branch.head ") {
-                            let b = rest.trim();
-                            if !b.is_empty() && b != "(detached)" && b != "(unknown)" {
-                                branch = Some(b.to_string());
-                            }
-                        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
-                            saw_ab = true;
-                            if let Some(tok) = rest.split_whitespace().find(|t| t.starts_with('+'))
-                            {
-                                ahead_count = tok[1..].parse::<i64>().unwrap_or(0);
-                            }
-                        } else if !line.starts_with('#') {
-                            dirty = true;
+                    } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+                        ahead_known = true;
+                        if let Some(tok) = rest.split_whitespace().find(|t| t.starts_with('+')) {
+                            ahead_count = tok[1..].parse::<i64>().unwrap_or(0);
                         }
+                    } else if !line.starts_with('#') {
+                        dirty = true;
                     }
                 }
             }
 
-            if is_worktree && !saw_ab {
+            if is_worktree && !ahead_known {
                 if let Some(ref br) = branch {
                     if br != "main" && br != "master" {
                         let _permit = self.sem.acquire().await.ok()?;
-                        let mut ah_cmd = Command::new("git");
-                        ah_cmd
-                            .args(git_prefix)
-                            .args(["rev-list", "--count", "main..HEAD"])
-                            .current_dir(folder)
-                            .stdin(Stdio::null())
-                            .env("GIT_TERMINAL_PROMPT", "0")
-                            .kill_on_drop(true);
-                        crate::platform::hide_window_async(&mut ah_cmd);
-                        if let Ok(Ok(ah_out)) =
-                            tokio::time::timeout(Duration::from_secs(6), ah_cmd.output()).await
+                        let mut base_candidates: Vec<String> = Vec::new();
+                        if let Ok(sym_out) = run_git_async(
+                            Some(folder_path),
+                            &[
+                                "symbolic-ref",
+                                "--quiet",
+                                "--short",
+                                "refs/remotes/origin/HEAD",
+                            ],
+                            Duration::from_secs(4),
+                        )
+                        .await
                         {
-                            if ah_out.status.success() {
+                            let sym = String::from_utf8_lossy(&sym_out.stdout).trim().to_string();
+                            if is_safe_git_ref_token(&sym) {
+                                base_candidates.push(sym);
+                            }
+                        }
+                        for fallback_base in ["main", "master", "origin/main", "origin/master"] {
+                            if !base_candidates.iter().any(|b| b == fallback_base) {
+                                base_candidates.push(fallback_base.to_string());
+                            }
+                        }
+                        for base_ref in base_candidates {
+                            if !is_safe_git_ref_token(&base_ref) {
+                                continue;
+                            }
+                            let range = format!("{}..HEAD", base_ref);
+                            if let Ok(ah_out) = run_git_async(
+                                Some(folder_path),
+                                &["rev-list", "--count", "--", &range],
+                                Duration::from_secs(6),
+                            )
+                            .await
+                            {
                                 ahead_count = String::from_utf8_lossy(&ah_out.stdout)
                                     .trim()
                                     .parse::<i64>()
                                     .unwrap_or(0);
+                                ahead_known = true;
+                                break;
                             }
                         }
                     }
@@ -423,20 +425,11 @@ impl GitPrWorker {
                 is_worktree,
                 dirty,
                 ahead_count,
+                ahead_known,
             };
-            match store.upsert_git_cache_if_changed(&rec) {
-                Ok((eff, changed, maybe_ev)) => {
+            match store.upsert_git_cache_if_changed_with_bus(core_id, &rec, Some(events)) {
+                Ok((eff, changed, _)) => {
                     self.mem_put_git(eff.clone());
-                    if let Some(ev) = maybe_ev {
-                        let _ = events.send(DomainEvent::StatePatch {
-                            core_id: core_id.to_string(),
-                            machine: None,
-                            seq: ev.seq,
-                            kind: ev.kind,
-                            entity_id: ev.entity_id,
-                            payload: ev.payload,
-                        });
-                    }
                     tracing::Span::current().record("updated", changed);
                     Some((eff, changed))
                 }
@@ -493,7 +486,9 @@ impl GitPrWorker {
             }
             tracing::Span::current().record("cache_hit", false);
 
-            let gh_out = if git_config_has_remote(common_dir, root) {
+            let gh_out = if is_safe_git_ref_token(branch)
+                && git_config_has_remote(common_dir, root)
+            {
                 let gh_cwd = common_dir.and_then(main_repo_dir_from_common);
                 let _permit = self.sem.acquire().await.ok()?;
                 let mut gh_cmd = Command::new("gh");
@@ -501,9 +496,10 @@ impl GitPrWorker {
                     .args([
                         "pr",
                         "view",
-                        branch,
                         "--json",
                         "number,title,url,state,isDraft,headRefName,baseRefName,additions,deletions",
+                        "--",
+                        branch,
                     ])
                     .current_dir(gh_cwd.as_deref().unwrap_or(root))
                     .stdin(Stdio::null())
@@ -532,36 +528,70 @@ impl GitPrWorker {
                 deletions: None,
             };
 
-            if let Some(Ok(Ok(o))) = gh_out {
-                if o.status.success() {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) {
-                        rec.none = false;
-                        rec.number = v.get("number").and_then(|x| x.as_i64());
-                        rec.title = v.get("title").and_then(|x| x.as_str()).map(str::to_string);
-                        rec.url = v.get("url").and_then(|x| x.as_str()).map(str::to_string);
-                        rec.state = v.get("state").and_then(|x| x.as_str()).map(str::to_string);
-                        rec.is_draft = v.get("isDraft").and_then(|x| x.as_bool());
-                        rec.head_ref_name = v.get("headRefName").and_then(|x| x.as_str()).map(str::to_string);
-                        rec.base_ref_name = v.get("baseRefName").and_then(|x| x.as_str()).map(str::to_string);
-                        rec.additions = v.get("additions").and_then(|x| x.as_i64());
-                        rec.deletions = v.get("deletions").and_then(|x| x.as_i64());
+            let mut definitely_none = !git_config_has_remote(common_dir, root);
+            if !definitely_none {
+                if let Some(Ok(Ok(o))) = gh_out {
+                    if o.status.success() {
+                        match serde_json::from_slice::<Value>(&o.stdout) {
+                            Ok(v) => {
+                                rec.none = false;
+                                rec.number = v.get("number").and_then(|x| x.as_i64());
+                                rec.title =
+                                    v.get("title").and_then(|x| x.as_str()).map(str::to_string);
+                                rec.url =
+                                    v.get("url").and_then(|x| x.as_str()).map(str::to_string);
+                                rec.state =
+                                    v.get("state").and_then(|x| x.as_str()).map(str::to_string);
+                                rec.is_draft = v.get("isDraft").and_then(|x| x.as_bool());
+                                rec.head_ref_name = v
+                                    .get("headRefName")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::to_string);
+                                rec.base_ref_name = v
+                                    .get("baseRefName")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::to_string);
+                                rec.additions = v.get("additions").and_then(|x| x.as_i64());
+                                rec.deletions = v.get("deletions").and_then(|x| x.as_i64());
+                            }
+                            Err(_) => {
+                                tracing::Span::current().record("updated", false);
+                                return self
+                                    .mem_get_pr(root, branch)
+                                    .or_else(|| store.get_pr_cache(root, branch).ok().flatten())
+                                    .map(|r| (r, false));
+                            }
+                        }
+                    } else {
+                        let stderr = String::from_utf8_lossy(&o.stderr);
+                        let low = stderr.to_ascii_lowercase();
+                        if !is_gh_transient_or_auth_error(&stderr)
+                            && (low.contains("no pull requests found")
+                                || low.contains("could not resolve to a pullrequest"))
+                        {
+                            definitely_none = true;
+                        } else {
+                            // Never poison PR cache with `none: true` on timeout, auth, rate-limit, or CLI errors.
+                            tracing::Span::current().record("updated", false);
+                            return self
+                                .mem_get_pr(root, branch)
+                                .or_else(|| store.get_pr_cache(root, branch).ok().flatten())
+                                .map(|r| (r, false));
+                        }
                     }
+                } else {
+                    tracing::Span::current().record("updated", false);
+                    return self
+                        .mem_get_pr(root, branch)
+                        .or_else(|| store.get_pr_cache(root, branch).ok().flatten())
+                        .map(|r| (r, false));
                 }
             }
+            let _ = definitely_none;
 
-            match store.upsert_pr_cache_if_changed(&rec) {
-                Ok((eff, changed, maybe_ev)) => {
+            match store.upsert_pr_cache_if_changed_with_bus(core_id, &rec, Some(events)) {
+                Ok((eff, changed, _)) => {
                     self.mem_put_pr(eff.clone());
-                    if let Some(ev) = maybe_ev {
-                        let _ = events.send(DomainEvent::StatePatch {
-                            core_id: core_id.to_string(),
-                            machine: None,
-                            seq: ev.seq,
-                            kind: ev.kind,
-                            entity_id: ev.entity_id,
-                            payload: ev.payload,
-                        });
-                    }
                     tracing::Span::current().record("updated", changed);
                     Some((eff, changed))
                 }
@@ -668,8 +698,10 @@ impl GitPrWorker {
             for dir in uniq {
                 let sem = Arc::clone(&self.sem);
                 futs.push(tokio::spawn(async move {
-                    let out = {
-                        let _permit = sem.acquire().await.ok()?;
+                    let out_res = {
+                        let Ok(_permit) = sem.acquire().await else {
+                            return Err((dir, "semaphore closed".to_string()));
+                        };
                         let mut gh_cmd = Command::new("gh");
                         gh_cmd
                             .args([
@@ -686,23 +718,49 @@ impl GitPrWorker {
                             .stdin(Stdio::null())
                             .kill_on_drop(true);
                         crate::platform::hide_window_async(&mut gh_cmd);
-                        tokio::time::timeout(Duration::from_secs(6), gh_cmd.output())
-                            .await
-                            .ok()?
-                            .ok()?
+                        tokio::time::timeout(Duration::from_secs(6), gh_cmd.output()).await
                     };
-                    if !out.status.success() {
-                        return None;
+                    match out_res {
+                        Ok(Ok(out)) if out.status.success() => {
+                            match serde_json::from_slice::<Vec<Value>>(&out.stdout) {
+                                Ok(arr) => Ok((dir, arr)),
+                                Err(e) => Err((dir, e.to_string())),
+                            }
+                        }
+                        Ok(Ok(out)) => {
+                            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            Err((
+                                dir,
+                                if err.is_empty() {
+                                    "gh pr list failed".to_string()
+                                } else {
+                                    err
+                                },
+                            ))
+                        }
+                        Ok(Err(e)) => Err((dir, e.to_string())),
+                        Err(_) => Err((dir, "gh pr list timed out".to_string())),
                     }
-                    let arr: Vec<Value> = serde_json::from_slice(&out.stdout).ok()?;
-                    Some((dir, arr))
                 }));
             }
 
-            let mut by_dir = HashMap::new();
+            let mut by_dir: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            let mut first_error: Option<String> = None;
             for f in futs {
-                if let Ok(Some((dir, arr))) = f.await {
-                    by_dir.insert(dir, arr);
+                match f.await {
+                    Ok(Ok((dir, arr))) => {
+                        by_dir.insert(dir, arr);
+                    }
+                    Ok(Err((_dir, err))) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                    Err(e) => {
+                        if first_error.is_none() {
+                            first_error = Some(e.to_string());
+                        }
+                    }
                 }
             }
             for (dir, arr) in by_dir {
@@ -722,9 +780,29 @@ impl GitPrWorker {
                     found.push(item);
                 }
             }
-            json!({ "prs": found })
+            json!({ "prs": found, "error": first_error })
         }
         .instrument(span)
         .await
+    }
+}
+
+fn is_safe_git_ref_token(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_git_ref_token;
+
+    #[test]
+    fn safe_git_ref_token_rejects_flag_injection_and_whitespace() {
+        assert!(is_safe_git_ref_token("feat/v0.1.11"));
+        assert!(is_safe_git_ref_token("origin/main"));
+        assert!(!is_safe_git_ref_token(""));
+        assert!(!is_safe_git_ref_token("-oProxyCommand=id"));
+        assert!(!is_safe_git_ref_token("--upload-pack=evil"));
+        assert!(!is_safe_git_ref_token("branch with space"));
+        assert!(!is_safe_git_ref_token("bad\nref"));
     }
 }

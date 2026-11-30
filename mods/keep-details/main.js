@@ -22,12 +22,20 @@ import {
   showToast,
   zedBtn,
   zedIconBtn,
+  flexTruncateText,
+  createViewScope,
   t,
 } from "./keep_core.js";
 
 export default class KeepDetails extends View {
-  init(_props, _cx) {
+  init(_props, cx) {
+    this._scope = createViewScope(this, cx);
     this.collapsed = { state: false, workspace: false };
+  }
+
+  close() {
+    this._scope?.close();
+    this._scope = null;
   }
 
   sectionHead(c, key, label, _borderTop) {
@@ -47,8 +55,8 @@ export default class KeepDetails extends View {
         this.collapsed[key] = !this.collapsed[key];
         c2.notify();
       })
-      .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).truncate().child(label))
-      .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).text_color(c.dim));
+      .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
+      .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).flex_none().text_color(c.dim));
   }
 
   kv(c, k, v, { valColor = null, actions = null, alt = false } = {}) {
@@ -68,7 +76,7 @@ export default class KeepDetails extends View {
           .justify_end()
           .items_center()
           .gap(6)
-          .child(div().min_w(0).text_size(UI.fsControl).text_color(valColor || c.fg).truncate().child(v))
+          .child(flexTruncateText(v, { size: UI.fsControl, color: valColor || c.fg, align: "right", flex: false }))
           .when(Boolean(actions), (el) => el.child(h_flex().flex_none().items_center().gap(4).child(actions)))
       );
   }
@@ -139,7 +147,7 @@ export default class KeepDetails extends View {
     );
 
     const wsRows = [];
-    wsRows.push((alt) => this.kv(c, t("details.machine"), sp.machine ? `@${sp.machine}` : t("common.thisComputer"), { valColor: sp.machine ? c.accent : c.fg, alt }));
+    wsRows.push((alt) => this.kv(c, t("details.machine"), sp.machine ? `@${sp.machine}` : t("common.thisComputer"), { valColor: sp.machine ? c.accentText : c.fg, alt }));
     wsRows.push((alt) => this.kv(c, t("details.agent"), info.agent.name, { alt }));
     if (sid) {
       wsRows.push((alt) =>

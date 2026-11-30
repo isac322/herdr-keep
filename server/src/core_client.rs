@@ -14,16 +14,23 @@ pub struct CoreTerminal {
     pub address: String,
     pub status: String,
     pub status_kind: String,
+    pub status_msg: Option<String>,
+    pub status_progress: Option<u8>,
+    pub reported: bool,
     pub term_state: String,
     pub exit_code: Option<i32>,
     pub turn: i64,
     pub title: String,
     pub program: String,
+    pub foreground_pid: Option<u32>,
     pub app: String,
     pub cwd: String,
     pub agent: String,
     pub agent_title: String,
     pub agent_status: String,
+    pub first_message: Option<String>,
+    pub records: Vec<Value>,
+    pub keep: Option<bool>,
     pub labels: BTreeMap<String, String>,
     pub argv: Vec<String>,
     pub changed_at: Option<i64>,
@@ -571,12 +578,13 @@ async fn run_terminal_subscription(
     }
 }
 
-fn is_shell_program(raw: &str) -> bool {
+pub fn is_shell_program(raw: &str) -> bool {
     let leaf = raw
         .trim()
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
+        .trim_start_matches('-')
         .to_ascii_lowercase();
     matches!(
         leaf.as_str(),
@@ -594,6 +602,46 @@ fn is_shell_program(raw: &str) -> bool {
             | "login"
             | "tmux"
     )
+}
+
+fn parse_first_message_text(v: Option<&Value>) -> Option<String> {
+    let raw = v?;
+    if let Some(s) = raw.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    if let Some(obj) = raw.as_object() {
+        for k in ["text", "prompt", "message", "content"] {
+            if let Some(s) = obj.get(k).and_then(|x| x.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_records(v: Option<&Value>) -> Vec<Value> {
+    match v {
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(k, val)| {
+                if let Some(obj) = val.as_object() {
+                    let mut cloned = obj.clone();
+                    cloned
+                        .entry("id".to_string())
+                        .or_insert_with(|| Value::String(k.clone()));
+                    Value::Object(cloned)
+                } else {
+                    json!({ "id": k, "value": val })
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn normalize_core_status(raw_state: &str, status_kind: &str) -> String {
@@ -621,12 +669,27 @@ fn apply_status_value(
     match v {
         Value::String(s) => {
             entry.status_kind.clear();
+            entry.status_msg = None;
+            entry.status_progress = None;
+            let trimmed = s.trim();
+            entry.reported = !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("idle");
             entry.status = normalize_core_status(s, "");
         }
         Value::Object(m) => {
+            entry.reported = !m.is_empty();
             let raw_state = m.get("state").and_then(|x| x.as_str()).unwrap_or("idle");
             let kind = m.get("kind").and_then(|x| x.as_str()).unwrap_or("");
             entry.status_kind = kind.to_string();
+            entry.status_msg = m
+                .get("msg")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            entry.status_progress = m
+                .get("progress")
+                .and_then(|x| x.as_u64())
+                .and_then(|n| u8::try_from(n.min(100)).ok());
             let norm = normalize_core_status(raw_state, kind);
             entry.status = norm.clone();
             entry.agent_status = norm;
@@ -636,6 +699,9 @@ fn apply_status_value(
                     if entry.agent.is_empty() || is_shell_program(&entry.agent) {
                         entry.agent = app.to_string();
                     }
+                } else {
+                    entry.app.clear();
+                    entry.agent = entry.program.clone();
                 }
             }
             if let Some(title) = m.get("title").and_then(|x| x.as_str()) {
@@ -645,8 +711,13 @@ fn apply_status_value(
         Value::Null => {
             entry.status = "idle".to_string();
             entry.status_kind.clear();
+            entry.status_msg = None;
+            entry.status_progress = None;
             entry.agent_status.clear();
             entry.agent_title.clear();
+            entry.reported = false;
+            entry.app.clear();
+            entry.agent = entry.program.clone();
         }
         _ => {}
     }
@@ -758,6 +829,11 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                         .map(|n| n as i32);
                     entry.term_state = "finished".to_string();
                     entry.exit_code = exit_code;
+                    entry.status_kind.clear();
+                    entry.status_msg = None;
+                    entry.status_progress = None;
+                    entry.reported = false;
+                    entry.foreground_pid = None;
                     entry.status = if exit_code.is_some_and(|c| c != 0) {
                         "failed".to_string()
                     } else {
@@ -767,6 +843,21 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                 } else if kind == "turn" {
                     if let Some(st) = payload.get("state").and_then(|v| v.as_str()) {
                         let prev_status = entry.status.clone();
+                        entry.status_kind = payload
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        entry.status_msg = payload
+                            .get("msg")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        entry.status_progress = payload
+                            .get("progress")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u8::try_from(n.min(100)).ok());
                         let norm = normalize_core_status(st, &entry.status_kind);
                         entry.status = norm;
                         if entry.status == "working" {
@@ -780,6 +871,18 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                     }
                 }
 
+                if let Some(rep) = payload.get("reported").and_then(|v| v.as_bool()) {
+                    entry.reported = rep;
+                }
+                if let Some(rec_v) = payload.get("records") {
+                    entry.records = parse_records(Some(rec_v));
+                }
+                if let Some(fm_v) = payload.get("first_message") {
+                    entry.first_message = parse_first_message_text(Some(fm_v));
+                }
+                if let Some(keep_v) = payload.get("keep").and_then(|v| v.as_bool()) {
+                    entry.keep = Some(keep_v);
+                }
                 if let Some(title) = payload.get("title").and_then(|v| v.as_str()) {
                     entry.title = title.to_string();
                 }
@@ -790,6 +893,11 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                     entry.created_ms = Some(created_ms);
                 }
                 if kind == "foreground" {
+                    entry.foreground_pid = payload
+                        .get("pid")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n > 0);
                     if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
                         entry.program = name.to_string();
                         if !name.is_empty()
@@ -1073,6 +1181,14 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         "idle".to_string()
     };
 
+    let foreground_pid = v
+        .pointer("/foreground/pid")
+        .and_then(|x| x.as_u64())
+        .or_else(|| v.get("pid").and_then(|x| x.as_u64()))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    let explicit_reported = v.get("reported").and_then(|x| x.as_bool());
+
     let mut term = CoreTerminal {
         address,
         status: init_status,
@@ -1081,6 +1197,17 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
+        status_msg: v
+            .pointer("/status/msg")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        status_progress: v
+            .pointer("/status/progress")
+            .and_then(|x| x.as_u64())
+            .and_then(|n| u8::try_from(n.min(100)).ok()),
+        reported: explicit_reported.unwrap_or(false),
         term_state,
         exit_code,
         turn: v.get("turn").and_then(|x| x.as_i64()).unwrap_or(0),
@@ -1090,6 +1217,7 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
             .unwrap_or("")
             .to_string(),
         program,
+        foreground_pid,
         app,
         cwd,
         agent,
@@ -1103,6 +1231,9 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
+        first_message: parse_first_message_text(v.get("first_message")),
+        records: parse_records(v.get("records")),
+        keep: v.get("keep").and_then(|x| x.as_bool()),
         labels,
         argv,
         changed_at: v.get("changed_at").and_then(|x| x.as_i64()),
@@ -1115,6 +1246,9 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         .and_then(|x| x.as_i64());
     if let Some(st_val) = v.get("status") {
         apply_status_value(&mut term, st_val, status_ms, false);
+    }
+    if let Some(rep) = explicit_reported {
+        term.reported = rep;
     }
     Some(term)
 }
@@ -1519,5 +1653,86 @@ mod tests {
         let snap = client.snapshot().await;
         let t = snap.terminals.get("t-rec").expect("t-rec present");
         assert_eq!(t.created_ms, Some(1_796_000_111_222i64));
+    }
+
+    #[tokio::test]
+    async fn status_null_and_turn_events_clear_stale_status_and_login_shells_recognized() {
+        assert!(is_shell_program("-zsh"));
+        assert!(is_shell_program("/bin/-bash"));
+        assert!(is_shell_program("-fish"));
+        assert!(!is_shell_program("claude"));
+
+        let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+        let term = parse_terminal(&json!({
+            "address": "t-clear",
+            "foreground": { "pid": 4242, "name": "-zsh", "cwd": "/repo", "argv": ["-zsh"] },
+            "status": {
+                "app": "claude",
+                "state": "blocked",
+                "kind": "permission",
+                "msg": "Allow edit?",
+                "progress": 60
+            },
+            "first_message": { "text": "Fix login bug", "sent": true },
+            "records": { "sub1": { "state": "working", "msg": "linting" } },
+            "keep": true,
+            "turn": 1
+        }))
+        .expect("parse terminal");
+        assert!(term.reported);
+        assert_eq!(term.status, "pending_approval");
+        assert_eq!(term.status_kind, "permission");
+        assert_eq!(term.status_msg.as_deref(), Some("Allow edit?"));
+        assert_eq!(term.status_progress, Some(60));
+        assert_eq!(term.foreground_pid, Some(4242));
+        assert_eq!(term.first_message.as_deref(), Some("Fix login bug"));
+        assert_eq!(term.records.len(), 1);
+        assert_eq!(term.keep, Some(true));
+
+        {
+            let mut snap = client.snapshot.write().await;
+            snap.terminals.insert("t-clear".into(), term);
+        }
+
+        // Turn event without `kind` must clear stale `permission` status_kind instead of keeping sticky pending_approval
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "turn",
+                    "terminal": "t-clear",
+                    "data": { "state": "blocked", "turn": 2 }
+                })
+            )
+            .await
+        );
+        // After blocked turn event with empty kind, status_kind must be cleared (defaults to permission if state=blocked, so test idle or question)
+        {
+            let snap = client.snapshot.write().await;
+            let t = snap.terminals.get("t-clear").unwrap();
+            assert_eq!(t.status_kind, "");
+            assert_eq!(t.status_msg, None);
+            assert_eq!(t.status_progress, None);
+        }
+
+        // Transitioning status -> null clears reported, app, status_kind, and resets agent to program
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "status",
+                    "terminal": "t-clear",
+                    "data": { "status": null }
+                })
+            )
+            .await
+        );
+        let snap = client.snapshot().await;
+        let cleared = snap.terminals.get("t-clear").unwrap();
+        assert!(!cleared.reported);
+        assert_eq!(cleared.status, "idle");
+        assert_eq!(cleared.status_kind, "");
+        assert_eq!(cleared.app, "");
+        assert_eq!(cleared.agent, "-zsh");
     }
 }

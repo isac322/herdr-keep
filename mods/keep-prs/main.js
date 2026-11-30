@@ -1,7 +1,31 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, spaces } from "herdr";
-import { C, UI, bindModTimerContext, getState, getAllProjects, resolveEffectiveProject, settleThread, formatRelativeAge, openExternalUrl, isScratchFolder, isHomeFolder, locKey, listMachinePrs, zedBtn, zedIconBtn, zedDlgHead, zedDlgFoot, zedDialogFrame, getSettings, t } from "./keep_core.js";
+import {
+  C,
+  UI,
+  createViewScope,
+  AsyncLoader,
+  normalizeKey,
+  flexTruncateText,
+  getState,
+  getAllProjects,
+  resolveEffectiveProject,
+  settleThread,
+  formatRelativeAge,
+  openExternalUrl,
+  isScratchFolder,
+  isHomeFolder,
+  locKey,
+  listMachinePrs,
+  zedBtn,
+  zedIconBtn,
+  zedDlgHead,
+  zedDlgFoot,
+  zedDialogFrame,
+  getSettings,
+  t,
+} from "./keep_core.js";
 
 const FILTERS = ["OPEN", "MERGED", "CLOSED", "ALL"];
 const FILTER_LABEL_KEYS = {
@@ -13,41 +37,46 @@ const FILTER_LABEL_KEYS = {
 
 export default class KeepPullRequests extends View {
   init(_props, cx) {
-    this._unbindTimer = bindModTimerContext(cx);
-    this._closed = false;
+    this._scope = createViewScope(this, cx);
+    this._loader = new AsyncLoader({ view: this });
     this.filter = "OPEN";
     this.loading = true;
     this.prs = [];
+    this.prErrors = [];
     this.handle = cx.focus_handle();
     this.handle.focus();
-    cx.spawn(async (cx) => {
-      await this.loadPrs();
-      if (!this._closed) cx.notify();
-    });
+    this._scope.spawn((c2) => this.loadPrs(c2));
   }
 
   close() {
-    this._closed = true;
-    this._unbindTimer?.();
-    this._unbindTimer = null;
+    this._loader?.cancel();
+    this._scope?.close();
+    this._scope = null;
     this.handle?.release();
   }
 
-  async loadPrs() {
-    this.loading = true;
-    const st = getState();
-    const seenLocs = new Map();
-    for (const sp of spaces()) {
-      const m = sp.machine ?? null;
-      const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
-      if (!sp.folder || isScratchFolder(sp.folder, null, m) || sp.name === "No project" || (isHomeFolder(sp.folder) && !gi?.isGit && !gi?.commonDir)) continue;
-      if (gi && gi.isGit === false) continue;
-      const k = `${m || "local"}::${gi?.commonDir || sp.folder}`;
-      if (!seenLocs.has(k)) seenLocs.set(k, { dir: gi?.root || sp.folder, machine: m });
-    }
-    const locs = Array.from(seenLocs.values());
-    this.prs = locs.length > 0 ? await listMachinePrs(locs).catch(() => []) : [];
-    this.loading = false;
+  async loadPrs(cx = null) {
+    await this._loader.run(
+      async (isStale) => {
+        const st = getState();
+        const seenLocs = new Map();
+        for (const sp of spaces()) {
+          const m = sp.machine ?? null;
+          const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
+          if (!sp.folder || isScratchFolder(sp.folder, null, m) || sp.name === "No project" || (isHomeFolder(sp.folder) && !gi?.isGit && !gi?.commonDir)) continue;
+          if (gi && gi.isGit === false) continue;
+          const k = `${m || "local"}::${gi?.commonDir || sp.folder}`;
+          if (!seenLocs.has(k)) seenLocs.set(k, { dir: gi?.root || sp.folder, machine: m });
+        }
+        const locs = Array.from(seenLocs.values());
+        const res = locs.length > 0 ? await listMachinePrs(locs) : [];
+        if (isStale() || this._closed) return null;
+        this.prs = Array.isArray(res) ? res : [];
+        this.prErrors = Array.isArray(res?.errors) ? res.errors : [];
+        return null;
+      },
+      { cx, showLoadingDelayMs: 0 }
+    );
   }
 
   render(_cx) {
@@ -62,7 +91,8 @@ export default class KeepPullRequests extends View {
       onClose: () => closeOverlay(props()?.overlay),
       focusHandle: this.handle,
       onKeyDown: (ev) => {
-        if (ev.key === "escape" || ev.key === "Escape") closeOverlay(props()?.overlay);
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) closeOverlay(props()?.overlay);
       },
       child: v_flex()
         .size_full()
@@ -93,10 +123,7 @@ export default class KeepPullRequests extends View {
                   size: UI.dlgHeadH,
                   iconSize: UI.icon,
                   onClick: (_e, c2) => {
-                    c2.spawn(async (c3) => {
-                      await this.loadPrs();
-                      c3.notify();
-                    });
+                    this._scope?.spawn((c3) => this.loadPrs(c3));
                   },
                 })
               ),
@@ -151,7 +178,24 @@ export default class KeepPullRequests extends View {
           .overflow_y_scrollbar()
           .gap(0)
           .when(this.loading, (el) => el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.loading"))))
-          .when(!this.loading && shown.length === 0, (el) =>
+          .when(!this.loading && this.prErrors.length > 0, (el) =>
+            el.child(
+              h_flex()
+                .w_full()
+                .px(12)
+                .py(8)
+                .gap(8)
+                .bg(c.errorSurface)
+                .items_center()
+                .child(
+                  flexTruncateText(
+                    this.prErrors.map((e) => (e.machine ? `@${e.machine}: ${e.message}` : e.message)).join(" · "),
+                    { size: UI.fsSub, color: c.error }
+                  )
+                )
+            )
+          )
+          .when(!this.loading && this.prErrors.length === 0 && shown.length === 0, (el) =>
             el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.empty")))
           )
           .children(
@@ -200,9 +244,9 @@ export default class KeepPullRequests extends View {
                             .gap(8)
                             .items_center()
                             .child(div().text_size(UI.fsSub).font_semibold().text_color(col).flex_none().child(`#${pr.number}`))
-                            .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).truncate().child(pr.title))
+                            .child(flexTruncateText(pr.title, { size: UI.fsBody, weight: "medium", color: c.fg }))
                         )
-                        .child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(subMeta))
+                        .child(flexTruncateText(subMeta, { size: UI.fsSub, color: c.dim, flex: false }))
                     )
                     .child(
                       h_flex()

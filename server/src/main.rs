@@ -1,5 +1,6 @@
 mod config;
 mod core_client;
+mod domain;
 mod hub;
 mod platform;
 mod protocol;
@@ -563,15 +564,12 @@ async fn run_stop(paths: &DaemonPaths) -> i32 {
     .await
 }
 
-#[tokio::main]
-async fn main() {
-    let mut telemetry_guard = telemetry::init_telemetry();
-
+fn main() {
     let cli = Cli::parse();
-    let code = match cli.command {
+    let sync_exit: Option<i32> = match &cli.command {
         Commands::Version { json: as_json } => {
             let range = server_schema_range();
-            if as_json {
+            if *as_json {
                 println!(
                     "{}",
                     json!({
@@ -585,61 +583,9 @@ async fn main() {
                     SERVER_RELEASE_VERSION, range.min, range.max
                 );
             }
-            0
+            Some(0)
         }
-        Commands::Serve {
-            session,
-            port,
-            daemon,
-            managed_by_app,
-            idle_exit_secs,
-            watch_pid,
-        } => {
-            let paths = DaemonPaths::resolve(session.as_deref(), port);
-            let opts = ServeLifecycleOpts {
-                managed_by_app,
-                idle_exit_secs,
-                watch_pid,
-            };
-            if daemon {
-                let no_daemon_paths = DaemonPaths {
-                    bind_port: port,
-                    ..paths.clone()
-                };
-                if platform::connect_local(&paths.daemon_sock_path)
-                    .await
-                    .is_ok()
-                {
-                    0
-                } else {
-                    match ensure_daemon_running(&no_daemon_paths, true, &opts).await {
-                        Ok(()) => 0,
-                        Err(e) => {
-                            eprintln!("{}", e);
-                            1
-                        }
-                    }
-                }
-            } else {
-                run_serve(paths, opts).await
-            }
-        }
-        Commands::Connect {
-            session,
-            no_autostart,
-        } => {
-            let paths = DaemonPaths::resolve(session.as_deref(), None);
-            run_connect(paths, no_autostart).await
-        }
-        Commands::Status { session, json } => {
-            let paths = DaemonPaths::resolve(session.as_deref(), None);
-            run_status(paths, json).await
-        }
-        Commands::Stop { session } => {
-            let paths = DaemonPaths::resolve(session.as_deref(), None);
-            run_stop(&paths).await
-        }
-        Commands::Hook { agent } => run_hook_cli(&agent),
+        Commands::Hook { agent } => Some(run_hook_cli(agent)),
         Commands::Dirs {
             path,
             show_hidden,
@@ -650,16 +596,12 @@ async fn main() {
             let res = list_dirs(
                 path.as_deref().unwrap_or("~"),
                 show_hidden.as_deref() == Some("1"),
-                offset.unwrap_or(0),
-                limit.unwrap_or(100),
+                (*offset).unwrap_or(0),
+                (*limit).unwrap_or(100),
                 query.as_deref().unwrap_or(""),
             );
             print!("{}", format_dirs_tsv(&res));
-            if res.error.is_some() {
-                2
-            } else {
-                0
-            }
+            Some(if res.error.is_some() { 2 } else { 0 })
         }
         Commands::Files {
             path,
@@ -669,34 +611,107 @@ async fn main() {
         } => {
             let res = list_files(
                 path.as_deref().unwrap_or("~"),
-                offset.unwrap_or(0),
-                limit.unwrap_or(120),
+                (*offset).unwrap_or(0),
+                (*limit).unwrap_or(120),
                 query.as_deref().unwrap_or(""),
             );
             print!("{}", format_files_tsv(&res));
-            if res.error.is_some() {
-                2
-            } else {
-                0
-            }
+            Some(if res.error.is_some() { 2 } else { 0 })
         }
         Commands::Repos { limit, specs } => {
-            let repos = discover_repos(limit.unwrap_or(40), &specs);
+            let repos = discover_repos((*limit).unwrap_or(40), specs);
             for r in repos {
                 println!("REPO\t{}\t{}\t{}\t{}", r.path, r.name, r.branch, r.mtime_ms);
             }
-            0
+            Some(0)
         }
         Commands::Session { agent, cwd } => {
-            let res = discover_session(&agent, cwd.as_deref().unwrap_or(""));
+            let res = discover_session(agent, cwd.as_deref().unwrap_or(""));
             println!(
                 "{{\"sessionId\":{},\"sessionFile\":{}}}",
                 serde_json::to_string(&res.session_id).unwrap_or_else(|_| "\"\"".into()),
                 serde_json::to_string(&res.session_file).unwrap_or_else(|_| "\"\"".into()),
             );
-            0
+            Some(0)
         }
+        Commands::Serve { .. }
+        | Commands::Connect { .. }
+        | Commands::Status { .. }
+        | Commands::Stop { .. } => None,
     };
-    telemetry_guard.shutdown();
+
+    if let Some(code) = sync_exit {
+        std::process::exit(code);
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let code = rt.block_on(async move {
+        let mut telemetry_guard = telemetry::init_telemetry();
+        let code = match cli.command {
+            Commands::Serve {
+                session,
+                port,
+                daemon,
+                managed_by_app,
+                idle_exit_secs,
+                watch_pid,
+            } => {
+                let paths = DaemonPaths::resolve(session.as_deref(), port);
+                let opts = ServeLifecycleOpts {
+                    managed_by_app,
+                    idle_exit_secs,
+                    watch_pid,
+                };
+                if daemon {
+                    let no_daemon_paths = DaemonPaths {
+                        bind_port: port,
+                        ..paths.clone()
+                    };
+                    if platform::connect_local(&paths.daemon_sock_path)
+                        .await
+                        .is_ok()
+                    {
+                        0
+                    } else {
+                        match ensure_daemon_running(&no_daemon_paths, true, &opts).await {
+                            Ok(()) => 0,
+                            Err(e) => {
+                                eprintln!("{}", e);
+                                1
+                            }
+                        }
+                    }
+                } else {
+                    run_serve(paths, opts).await
+                }
+            }
+            Commands::Connect {
+                session,
+                no_autostart,
+            } => {
+                let paths = DaemonPaths::resolve(session.as_deref(), None);
+                run_connect(paths, no_autostart).await
+            }
+            Commands::Status { session, json } => {
+                let paths = DaemonPaths::resolve(session.as_deref(), None);
+                run_status(paths, json).await
+            }
+            Commands::Stop { session } => {
+                let paths = DaemonPaths::resolve(session.as_deref(), None);
+                run_stop(&paths).await
+            }
+            Commands::Version { .. }
+            | Commands::Hook { .. }
+            | Commands::Dirs { .. }
+            | Commands::Files { .. }
+            | Commands::Repos { .. }
+            | Commands::Session { .. } => unreachable!(),
+        };
+        telemetry_guard.shutdown();
+        code
+    });
     std::process::exit(code);
 }
