@@ -118,7 +118,7 @@
         "id": { "type": "string" },
         "ok": { "const": false },
         "code": {
-          "enum": ["handshake_required", "unauthorized", "server_too_old", "client_too_old", "peer_version_incompatible"]
+          "enum": ["handshake_required", "unauthorized", "server_too_old", "client_too_old", "peer_version_incompatible", "invalid_params", "internal_error"]
         },
         "message": { "type": "string" },
         "client_schema": { "type": "integer" },
@@ -219,7 +219,7 @@
       "properties": {
         "type": { "const": "event" },
         "event": {
-          "enum": ["state.patch", "state.snapshot", "peer.status", "git_pr.updated", "cleanup.status", "core.disconnected"]
+          "enum": ["state.patch", "state.snapshot", "peer.status", "git_pr.updated", "cleanup.status", "core.disconnected", "sync.reset_required"]
         },
         "core_id": { "type": "string" },
         "seq": { "type": ["integer", "null"] },

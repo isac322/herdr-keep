@@ -49,7 +49,9 @@ import {
   zedSeg,
   zedStepper,
   t,
-  bindModTimerContext,
+  createViewScope,
+  normalizeKey,
+  flexTruncateText,
   getActiveLocale,
   getLanguageSetting,
   detectSystemLocale,
@@ -102,7 +104,7 @@ export default class KeepSettings extends View {
     this.projectsDirInput = mkLocInput("projectsBaseDir", t("settings.locProjectsPlaceholder"));
     this.worktreeDirInput = mkLocInput("worktreeBaseDir", "~/.keep-worktrees");
     this.scratchDirInput = mkLocInput("scratchBaseDir", "~/.herdr/scratch");
-    this._unbindTimer = bindModTimerContext(cx);
+    this._scope = createViewScope(this, cx);
     this.browsingLoc = null;
     this.browser = new FolderBrowserController();
     this.handle = cx.focus_handle();
@@ -112,12 +114,12 @@ export default class KeepSettings extends View {
     });
     this.handle.focus();
     if (!checking()) {
-      cx.spawn(async (c2) => {
+      this._scope.spawn(async (c2, isClosed) => {
         await detectSystemLocale();
         await readHerdrAppearance();
         await refreshMachinesList();
         await this.refreshAgentsCheck();
-        if (!this._closed) c2.notify();
+        if (!isClosed()) c2.notify();
       });
     }
   }
@@ -188,9 +190,8 @@ export default class KeepSettings extends View {
   }
 
   close() {
-    this._closed = true;
-    this._unbindTimer?.();
-    this._unbindTimer = null;
+    this._scope?.close();
+    this._scope = null;
     this.projectsDirInput?.release();
     this.worktreeDirInput?.release();
     this.scratchDirInput?.release();
@@ -252,7 +253,7 @@ export default class KeepSettings extends View {
                       if (!on) sh.bg(c.hover);
                     })
                     .on_click((_e, c2) => this.selectTargetMachine(m.name, c2))
-                    .child(svg(I(m.name ? "server" : "monitor")).w(13).h(13).text_color(on ? c.accent : c.muted))
+                    .child(svg(I(m.name ? "server" : "monitor")).w(13).h(13).text_color(on ? c.accentText : c.muted))
                     .child(div().text_size(UI.fsControl).font_medium().text_color(on ? c.fg : c.muted).child(m.label));
                 })
               )
@@ -312,8 +313,9 @@ export default class KeepSettings extends View {
               v_flex()
                 .flex_1()
                 .min_w(0)
+                .overflow_hidden()
                 .gap(3)
-                .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).truncate().child(title))
+                .child(flexTruncateText(title, { size: UI.fsBody, weight: "medium", color: c.fg, flex: false }))
                 .when(Boolean(desc), (el) => el.child(div().text_size(UI.fsSub).text_color(c.dim).child(desc)))
             )
             .child(
@@ -1127,24 +1129,23 @@ export default class KeepSettings extends View {
           .gap(10)
           .child(
             v_flex()
+              .flex_1()
               .gap(3)
               .min_w(0)
+              .overflow_hidden()
               .child(div().text_size(UI.fsBody).font_semibold().text_color(c.fg).child(t("settings.cleanupRunTitle")))
               .child(
-                div()
-                  .text_size(UI.fsSub)
-                  .text_color(c.muted)
-                  .truncate()
-                  .child(
-                    lastRun
-                      ? t("settings.cleanupLastRun", {
-                          age: formatRelativeAge(lastRun.finishedAt),
-                          removed: lastRun.counts.removed,
-                          kept: lastRun.counts.kept,
-                          failed: lastRun.counts.failed,
-                        })
-                      : t("settings.cleanupNever")
-                  )
+                flexTruncateText(
+                  lastRun
+                    ? t("settings.cleanupLastRun", {
+                        age: formatRelativeAge(lastRun.finishedAt),
+                        removed: lastRun.counts.removed,
+                        kept: lastRun.counts.kept,
+                        failed: lastRun.counts.failed,
+                      })
+                    : t("settings.cleanupNever"),
+                  { size: UI.fsSub, color: c.muted, flex: false }
+                )
               )
           )
           .child(
@@ -1186,7 +1187,7 @@ export default class KeepSettings extends View {
                 .justify_between()
                 .gap(10)
                 .text_size(UI.fsSub)
-                .child(div().text_color(c.fg).truncate().child(en.title || en.tabId))
+                .child(flexTruncateText(en.title || en.tabId, { size: UI.fsSub, color: c.fg }))
                 .child(div().text_color(c.muted).flex_none().child(`${outLabel} (${en.reason})`));
             })
           )
@@ -1267,21 +1268,6 @@ export default class KeepSettings extends View {
             resetAction: ms.autoResumeOnUnsettle !== baseRef.autoResumeOnUnsettle ? () => resetMachineSettings(this.targetMachine, "autoResumeOnUnsettle") : null,
           }
         )
-      )
-      .child(
-        this.row(
-          c,
-          "mem-omo",
-          t("settings.memOmoTitle"),
-          t("settings.memOmoDesc"),
-          zedSwitch(c, "mem-omo", ms.omoCloseDaemonOnUnload, () => updateMachineSettings(this.targetMachine, { omoCloseDaemonOnUnload: !ms.omoCloseDaemonOnUnload })),
-          {
-            modified: ms.omoCloseDaemonOnUnload !== baseRef.omoCloseDaemonOnUnload,
-            dimOff: !ms.omoCloseDaemonOnUnload,
-            highlightNeeds: hl,
-            resetAction: ms.omoCloseDaemonOnUnload !== baseRef.omoCloseDaemonOnUnload ? () => resetMachineSettings(this.targetMachine, "omoCloseDaemonOnUnload") : null,
-          }
-        )
       );
   }
 
@@ -1312,18 +1298,16 @@ export default class KeepSettings extends View {
               v_flex()
                 .flex_1()
                 .min_w(0)
+                .overflow_hidden()
                 .gap(3)
-                .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).truncate().child(m.title || m.id))
+                .child(flexTruncateText(m.title || m.id, { size: UI.fsBody, weight: "medium", color: c.fg, flex: false }))
                 .child(
-                  div()
-                    .text_size(UI.fsSub)
-                    .text_color(c.dim)
-                    .truncate()
-                    .child(
-                      [m.snapshot?.agent || "shell", m.snapshot?.cwd, t("settings.archivedAt", { age: formatRelativeAge(m.archivedAt) })]
-                        .filter(Boolean)
-                        .join(" · ")
-                    )
+                  flexTruncateText(
+                    [m.snapshot?.agent || "shell", m.snapshot?.cwd, t("settings.archivedAt", { age: formatRelativeAge(m.archivedAt) })]
+                      .filter(Boolean)
+                      .join(" · "),
+                    { size: UI.fsSub, color: c.dim, flex: false }
+                  )
                 )
             )
             .child(
@@ -1429,15 +1413,16 @@ export default class KeepSettings extends View {
               .child(svg(I("monitor")).w(15).h(15).flex_none().text_color(c.muted))
               .child(
                 v_flex()
+                  .flex_1()
                   .gap(2)
                   .min_w(0)
+                  .overflow_hidden()
                   .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).child(localRowTitle))
                   .child(
-                    div()
-                      .text_size(UI.fsSub)
-                      .text_color(dStatus.status === "incompatible" ? c.error || c.blocked : c.dim)
-                      .truncate()
-                      .child(`${t("settings.connectedCore", { ver: coreVer ? `hc ${coreVer}` : "local" })} · ${t("daemon.statusLabel")}: ${daemonStatusText}`)
+                    flexTruncateText(
+                      `${t("settings.connectedCore", { ver: coreVer ? `hc ${coreVer}` : "local" })} · ${t("daemon.statusLabel")}: ${daemonStatusText}`,
+                      { size: UI.fsSub, color: dStatus.status === "incompatible" ? c.error || c.blocked : c.dim, flex: false }
+                    )
                   )
               )
           )
@@ -1541,18 +1526,19 @@ export default class KeepSettings extends View {
                     .gap(10)
                     .items_center()
                     .min_w(0)
-                    .child(svg(I("server")).w(16).h(16).text_color(isOnline ? c.accent : c.muted))
+                    .child(svg(I("server")).w(16).h(16).text_color(isOnline ? c.accentText : c.muted))
                     .child(
                       v_flex()
+                        .flex_1()
                         .gap(2)
                         .min_w(0)
-                        .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).truncate().child(m.name))
+                        .overflow_hidden()
+                        .child(flexTruncateText(m.name, { size: UI.fsControl, weight: "medium", color: c.fg, flex: false }))
                         .child(
-                          div()
-                            .text_size(UI.fsSub)
-                            .text_color(c.dim)
-                            .truncate()
-                            .child(`${m.target || "ssh"} · ${stateLabel(m.state || "offline")}${m.version ? ` · hc ${m.version}` : ""}${daemonSuffix}`)
+                          flexTruncateText(
+                            `${m.target || "ssh"} · ${stateLabel(m.state || "offline")}${m.version ? ` · hc ${m.version}` : ""}${daemonSuffix}`,
+                            { size: UI.fsSub, color: c.dim, flex: false }
+                          )
                         )
                     )
                 )
@@ -1593,13 +1579,7 @@ export default class KeepSettings extends View {
                   .bg(c.blockedSurface)
                   .items_center()
                   .gap(8)
-                  .child(
-                    div()
-                      .text_size(UI.fsSub)
-                      .text_color(c.blocked)
-                      .truncate()
-                      .child(t("daemon.peerIncompatible", { name: m.name, code: errCode }))
-                  )
+                  .child(flexTruncateText(t("daemon.peerIncompatible", { name: m.name, code: errCode }), { size: UI.fsSub, color: c.blocked }))
               )
             )
             .when(notInstalled && !protoMismatch, (el) =>
@@ -1611,13 +1591,7 @@ export default class KeepSettings extends View {
                   .items_center()
                   .justify_between()
                   .gap(8)
-                  .child(
-                    div()
-                      .text_size(UI.fsSub)
-                      .text_color(c.blocked)
-                      .truncate()
-                      .child(t("daemon.peerNotInstalledHint", { name: m.name }))
-                  )
+                  .child(flexTruncateText(t("daemon.peerNotInstalledHint", { name: m.name }), { size: UI.fsSub, color: c.blocked }))
                   .child(
                     zedBtn(c, {
                       id: `set-m-copy-keepd-${m.name}`,
@@ -1642,16 +1616,13 @@ export default class KeepSettings extends View {
                   .items_center()
                   .gap(8)
                   .child(
-                    div()
-                      .text_size(UI.fsSub)
-                      .text_color(c.blocked)
-                      .truncate()
-                      .child(
-                        t("daemon.peerDisconnectedHint", {
-                          name: m.name,
-                          detail: peer?.message || peer?.error_code || peerState || "unreachable",
-                        })
-                      )
+                    flexTruncateText(
+                      t("daemon.peerDisconnectedHint", {
+                        name: m.name,
+                        detail: peer?.message || peer?.error_code || peerState || "unreachable",
+                      }),
+                      { size: UI.fsSub, color: c.blocked }
+                    )
                   )
               )
             )
@@ -1664,7 +1635,7 @@ export default class KeepSettings extends View {
                   .items_center()
                   .justify_between()
                   .gap(8)
-                  .child(div().text_size(UI.fsSub).text_color(c.blocked).truncate().child(t("settings.loginRequired", { cmd: loginCmd })))
+                  .child(flexTruncateText(t("settings.loginRequired", { cmd: loginCmd }), { size: UI.fsSub, color: c.blocked }))
                   .child(
                     zedBtn(c, {
                       id: `set-m-copy-${m.name}`,
@@ -1815,8 +1786,8 @@ export default class KeepSettings extends View {
                     .flex_1()
                     .min_w(0)
                     .gap(3)
-                    .child(div().text_size(UI.fsBody).font_medium().text_color(c.fg).child(h.name))
-                    .child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(h.desc))
+                    .child(flexTruncateText(h.name, { size: UI.fsBody, weight: "medium", color: c.fg, flex: false }))
+                    .child(flexTruncateText(h.desc, { size: UI.fsSub, color: c.dim, flex: false }))
                 )
             )
             .child(zedPill(c, { label: statusLabel, tone: statusTone }));
@@ -1907,8 +1878,8 @@ export default class KeepSettings extends View {
           .w_full()
           .gap(10)
           .items_center()
-          .child(svg(I(item.icon)).w(16).h(16).text_color(on ? c.fg : c.muted))
-          .child(div().text_size(UI.fsControl).font_medium().text_color(on ? c.fg : c.muted).truncate().child(t(item.labelKey))),
+          .child(svg(I(item.icon)).w(16).h(16).flex_none().text_color(on ? c.fg : c.muted))
+          .child(flexTruncateText(t(item.labelKey), { size: UI.fsControl, weight: "medium", color: on ? c.fg : c.muted })),
       });
     };
 
@@ -1925,7 +1896,8 @@ export default class KeepSettings extends View {
         },
         focusHandle: this.handle,
         onKeyDown: (ev, c2) => {
-          if (ev.key === "escape" || ev.key === "Escape") {
+          const nk = normalizeKey(ev);
+          if (nk.key === "escape" && nk.unmodified) {
             c2?.stop_propagation?.();
             this.browsingLoc = null;
             this.handle.focus();
@@ -1959,7 +1931,8 @@ export default class KeepSettings extends View {
       onClose: () => closeOverlay(props()?.overlay),
       focusHandle: this.handle,
       onKeyDown: (ev) => {
-        if (ev.key === "escape" || ev.key === "Escape") closeOverlay(props()?.overlay);
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) closeOverlay(props()?.overlay);
       },
       child: v_flex()
         .size_full()
@@ -2050,7 +2023,7 @@ export default class KeepSettings extends View {
                       .items_center()
                       .bg(c.indigoSoft)
                       .child(svg(I("sparkles")).w(15).h(15).flex_none().text_color(c.indigo))
-                      .child(div().text_size(UI.fsSub).text_color(c.fg).truncate().child(t(tabSummaryKeys[this.tab] || "settings.summaryGeneral")))
+                      .child(flexTruncateText(t(tabSummaryKeys[this.tab] || "settings.summaryGeneral"), { size: UI.fsSub, color: c.fg }))
                   )
                 )
                 .child(body)

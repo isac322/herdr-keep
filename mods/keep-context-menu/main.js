@@ -7,6 +7,8 @@ import {
   UI,
   getState,
   getSettings,
+  getMachineSettings,
+  spaceMachine,
   pinThread,
   unpinThread,
   settleThread,
@@ -39,14 +41,18 @@ import {
   zedKbd,
   zedPopupFrame,
   t,
-  bindModTimerContext,
+  createViewScope,
+  normalizeKey,
+  anyInputFocused,
+  flexTruncateText,
 } from "./keep_core.js";
 
 const TRIAGE_IDS = new Set(["pin", "snooze", "settle", "mem"]);
 
 export default class KeepContextMenu extends View {
   init(_props, cx) {
-    this._unbindTimer = bindModTimerContext(cx);
+    this._scope = createViewScope(this, cx);
+    this._closed = false;
     this.at = 0;
     this._busy = false;
     this._settingRename = false;
@@ -84,6 +90,7 @@ export default class KeepContextMenu extends View {
 
   invokeItem(item, cx) {
     if (!item || this._busy) return;
+    const popupProps = props();
     if (item.directAsync) {
       this._busy = true;
       if (cx?.spawn) {
@@ -92,24 +99,29 @@ export default class KeepContextMenu extends View {
             await item.run(cx);
           } finally {
             this._busy = false;
-            closePopupAction(props());
+            if (!this._closed && !this._scope?.closed) {
+              closePopupAction(popupProps);
+            }
           }
         });
       } else {
         Promise.resolve(item.run(cx)).finally(() => {
           this._busy = false;
-          closePopupAction(props());
+          if (!this._closed && !this._scope?.closed) {
+            closePopupAction(popupProps);
+          }
         });
       }
       return;
     }
-    closePopupAction(props());
+    closePopupAction(popupProps);
     item.run(cx);
   }
 
   close() {
-    this._unbindTimer?.();
-    this._unbindTimer = null;
+    this._closed = true;
+    this._scope?.close();
+    this._scope = null;
     const p = props();
     if (p?.mode === "project" && !this._renameCancelled) {
       this.commitProjectRename(null, false);
@@ -136,6 +148,7 @@ export default class KeepContextMenu extends View {
     const hasLiveTerm = tabPanes.some((x) => x.terminal && termMap.get(x.terminal)?.state !== "finished");
     const isUnloaded = !hasLiveTerm && (Boolean(meta?.unloaded) || tabPanes.some((x) => x.mod === "keep-dormant" || x.mod === "t3-dormant"));
     const isUnread = Boolean(meta?.unread);
+    const autoResumes = Boolean(isUnloaded && getMachineSettings(spaceMachine(tabId)).autoResumeOnUnsettle);
 
     return {
       title: meta?.title || t("common.thread"),
@@ -147,6 +160,7 @@ export default class KeepContextMenu extends View {
           shortLabel: isPinned ? t("common.unpin") : t("common.pin"),
           icon: isPinned ? "pin-off" : "pin",
           shortcut: shortcut("keep-sidebar.toggle_pin"),
+          directAsync: !isPinned && autoResumes,
           run: () => (isPinned ? unpinThread(tabId) : pinThread(tabId)),
         },
         {
@@ -155,12 +169,11 @@ export default class KeepContextMenu extends View {
           shortLabel: isSnoozed ? t("common.wake") : t("common.snooze"),
           icon: isSnoozed ? "bell" : "alarm-clock",
           shortcut: shortcut("keep-sidebar.open_snooze"),
+          directAsync: isSnoozed && autoResumes,
           run: () => {
-            if (isSnoozed) wakeThread(tabId);
-            else {
-              const id = openOverlay({ mod: "keep-snooze", kind: "popup", width: UI.popupSnoozeW, props: { tabId, triggerId: "cm-snooze" } });
-              markPopupOpened("cm-snooze", id);
-            }
+            if (isSnoozed) return wakeThread(tabId);
+            const id = openOverlay({ mod: "keep-snooze", kind: "popup", width: UI.popupSnoozeW, props: { tabId, triggerId: "cm-snooze" } });
+            markPopupOpened("cm-snooze", id);
           },
         },
         {
@@ -169,6 +182,7 @@ export default class KeepContextMenu extends View {
           shortLabel: isSettled ? t("common.unsettle") : t("common.settle"),
           icon: isSettled ? "rotate-ccw" : "moon",
           shortcut: shortcut("keep-sidebar.toggle_settle"),
+          directAsync: isSettled && autoResumes,
           run: () => (isSettled ? unsettleThread(tabId) : settleThread(tabId, "manual")),
         },
         {
@@ -176,7 +190,7 @@ export default class KeepContextMenu extends View {
           label: isUnloaded ? t("ctx.memResume") : t("ctx.memUnload"),
           shortLabel: isUnloaded ? t("common.resume") : t("common.unload"),
           icon: isUnloaded ? "play" : "cpu",
-          directAsync: !isUnloaded,
+          directAsync: true,
           run: () => (isUnloaded ? resumeThread(tabId) : unloadThread(tabId)),
         },
         { sep: true },
@@ -230,6 +244,7 @@ export default class KeepContextMenu extends View {
           id: "archive",
           label: isArchived ? t("ctx.restoreArchive") : t("ctx.archiveThread"),
           icon: isArchived ? "archive-restore" : "archive",
+          directAsync: isArchived && autoResumes,
           run: () => (isArchived ? unarchiveThread(tabId) : archiveThread(tabId)),
         },
         {
@@ -269,11 +284,12 @@ export default class KeepContextMenu extends View {
         .gap(6)
         .child(
           h_flex()
+            .flex_1()
             .gap(6)
             .items_center()
             .min_w(0)
-            .child(svg(I(item.icon)).w(14).h(14).text_color(item.danger ? c.error : sel ? c.fg : c.muted))
-            .child(div().text_size(UI.fsControl).font_medium().text_color(item.danger ? c.error : sel ? c.fg : c.muted).truncate().child(item.label))
+            .child(svg(I(item.icon)).w(14).h(14).flex_none().text_color(item.danger ? c.error : sel ? c.fg : c.muted))
+            .child(flexTruncateText(item.label, { size: UI.fsControl, weight: "medium", color: item.danger ? c.error : sel ? c.fg : c.muted }))
         )
         .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut))),
     });
@@ -346,18 +362,19 @@ export default class KeepContextMenu extends View {
       },
       focusHandle: this.handle,
       onKeyDown: (ev, c2) => {
-        if (ev.key === "escape" || ev.key === "Escape") {
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) {
           this._renameCancelled = true;
           return closePopupAction(p);
         }
-        if (this.renameInput?.is_focused?.()) return;
-        if (ev.key === "down" || ev.key === "ArrowDown") {
+        if (anyInputFocused([this.renameInput], c2)) return;
+        if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
           this.at = (this.at + 1) % actionable.length;
           c2.notify();
-        } else if (ev.key === "up" || ev.key === "ArrowUp") {
+        } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified) {
           this.at = (this.at - 1 + actionable.length) % actionable.length;
           c2.notify();
-        } else if (ev.key === "enter" || ev.key === "Enter") {
+        } else if (nk.key === "enter" && nk.unmodified) {
           this.invokeItem(actionable[this.at], c2);
         }
       },
@@ -379,9 +396,9 @@ export default class KeepContextMenu extends View {
                 .gap(6)
                 .items_center()
                 .child(renderProjectIcon(curName, { size: 14, c, color: curColor, faviconPath: curFav }))
-                .child(div().text_size(UI.fsControl).font_semibold().text_color(c.fg).truncate().child(curName))
+                .child(flexTruncateText(curName, { size: UI.fsControl, weight: "semibold", color: c.fg }))
                 .when(Boolean(p.machine), (el) =>
-                  el.child(div().text_size(UI.fsMeta).text_color(c.accent).flex_none().child(`@${p.machine}`))
+                  el.child(div().text_size(UI.fsMeta).text_color(c.accentText).flex_none().child(`@${p.machine}`))
                 )
             )
             .child(zedKbd(c, t("ctx.projectMenuTag")))
@@ -512,14 +529,15 @@ export default class KeepContextMenu extends View {
       onDismiss: () => closePopupAction(props()),
       focusHandle: this.handle,
       onKeyDown: (ev, cx) => {
-        if (ev.key === "escape" || ev.key === "Escape") return closePopupAction(props());
-        if (ev.key === "down") {
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) return closePopupAction(props());
+        if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
           this.at = (this.at + 1) % actionable.length;
           cx.notify();
-        } else if (ev.key === "up") {
+        } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified) {
           this.at = (this.at - 1 + actionable.length) % actionable.length;
           cx.notify();
-        } else if (ev.key === "enter") {
+        } else if (nk.key === "enter" && nk.unmodified) {
           const item = actionable[this.at];
           this.invokeItem(item, cx);
         }
@@ -568,11 +586,12 @@ export default class KeepContextMenu extends View {
                             })
                             .child(
                               h_flex()
+                                .flex_1()
                                 .gap(5)
                                 .items_center()
                                 .min_w(0)
-                                .child(svg(I(it.icon)).w(14).h(14).text_color(sel ? c.fg : c.muted))
-                                .child(div().text_size(UI.fsControl).font_medium().text_color(sel ? c.fg : c.muted).truncate().child(it.shortLabel))
+                                .child(svg(I(it.icon)).w(14).h(14).flex_none().text_color(sel ? c.fg : c.muted))
+                                .child(flexTruncateText(it.shortLabel, { size: UI.fsControl, weight: "medium", color: sel ? c.fg : c.muted }))
                             )
                             .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut)));
                         })
@@ -614,7 +633,7 @@ export default class KeepContextMenu extends View {
             .items_center()
             .justify_between()
             .gap(6)
-            .child(div().text_size(UI.fsMeta).text_color(c.dim).truncate().child(title))
+            .child(flexTruncateText(title, { size: UI.fsMeta, color: c.dim }))
             .child(zedKbd(c, isPinned ? t("ctx.pinnedTag") : t("ctx.menuTag")))
         ),
     });

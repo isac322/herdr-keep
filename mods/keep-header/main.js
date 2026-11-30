@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, agents, focused, run, layout, terminals, settings as hostSettings, nextCommand, window as hostWindow } from "herdr";
+import { spaces, panes, agents, focused, run, layout, terminals, settings as hostSettings, nextCommand, window as hostWindow, checking } from "herdr";
 import {
   C,
   I,
@@ -32,26 +32,54 @@ import {
   zedBtn,
   zedPill,
   t,
-  bindModTimerContext,
+  createViewScope,
+  flexTruncateText,
+  loadSettingsFromDisk,
+  refreshLocalHostLabel,
+  setSyncTimerProviderFromCx,
+  startDaemonSync,
+  stopDaemonSync,
+  checkPendingDaemonReconnect,
+  flushDaemonRpcOutbox,
+  syncToastTimer,
+  syncHostChrome,
+  reconcileDormantPanes,
+  markTabSeen,
+  getDaemonStatus,
+  getDaemonPeers,
 } from "./keep_core.js";
 
 export default class KeepHeader extends View {
   close() {
-    this._unbindTimer?.();
-    this._unbindTimer = null;
+    stopDaemonSync({ disconnect: true });
+    this._scope?.close();
+    this._scope = null;
   }
 
   init(_props, cx) {
-    this._unbindTimer = bindModTimerContext(cx);
+    this._scope = createViewScope(this, cx);
     this._titlePress = null;
     this._snoozePress = null;
     this._morePress = null;
+    this._lastSyncSig = "";
     this.headerBucket = "md";
 
-    cx.spawn(async (cCmd) => {
-      while (true) {
+    if (!checking()) {
+      setSyncTimerProviderFromCx(cx);
+      this._scope.spawn(async (c2, isClosed) => {
+        await loadSettingsFromDisk();
+        if (isClosed()) return;
+        await refreshLocalHostLabel();
+        if (isClosed()) return;
+        startDaemonSync(c2);
+        c2.notify();
+      });
+    }
+
+    this._scope.spawn(async (cCmd, isClosed) => {
+      while (!isClosed()) {
         const cmd = await nextCommand().catch(() => null);
-        if (!cmd) break;
+        if (!cmd || isClosed()) break;
         if (cmd === "toggle_sidebar") {
           toggleLeftSidebar(cCmd);
           cCmd.notify();
@@ -104,7 +132,7 @@ export default class KeepHeader extends View {
       .child(zedIconBtn(c, { id: "hdr-win-close", icon: "x", tip: t("header.closeWindow"), size: 28, iconSize: 14, onClick: () => run("window.close") }));
   }
 
-  render(_cx) {
+  render(cx) {
     const c = C();
     const s = getSettings();
     const st = getState();
@@ -117,9 +145,42 @@ export default class KeepHeader extends View {
     const w = hostWindow();
     const allSpaces = spaces();
     const allPanes = panes();
-    const termMap = new Map(terminals().map((t) => [t.address, t]));
-    const agentMap = new Map(agents().map((a) => [a.address, a]));
+    const allTerms = terminals();
+    const allAgents = agents();
+    const termMap = new Map(allTerms.map((t) => [t.address, t]));
+    const agentMap = new Map(allAgents.map((a) => [a.address, a]));
     const f = focused();
+
+    if (!checking()) {
+      checkPendingDaemonReconnect();
+      flushDaemonRpcOutbox(cx);
+      syncToastTimer(cx);
+      const dStatus = getDaemonStatus();
+      const dPeers = getDaemonPeers();
+      const syncSig = [
+        f?.tab || "",
+        dStatus.status || "",
+        dStatus.errorCode || "",
+        dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(","),
+        allSpaces.map((x) => `${x.id}:${x.name}:${(x.tabs || []).map((tb) => `${tb.id}:${tb.settled ? 1 : 0}:${tb.active ? 1 : 0}`).join(",")}`).join(";"),
+        allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}`).join(";"),
+        allTerms.map((t) => `${t.address}:${t.state || ""}`).join(";"),
+        Object.entries(st.threads || {}).map(([id, m]) => `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}`).join(";"),
+      ].join("||");
+      if (syncSig !== this._lastSyncSig) {
+        this._lastSyncSig = syncSig;
+        syncHostChrome(st, f, allSpaces);
+        const curTabForSeen = f?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
+        this._scope?.spawn(async (c2, isClosed) => {
+          if (isClosed()) return;
+          reconcileDormantPanes();
+          if (curTabForSeen && getState().threads?.[curTabForSeen]?.unread) {
+            markTabSeen(curTabForSeen);
+          }
+          c2?.notify?.();
+        });
+      }
+    }
 
     const sp = allSpaces.find((x) => x.id === f?.space) || allSpaces.find((x) => x.active) || null;
     const tab = sp?.tabs?.find((t) => t.id === f?.tab) || sp?.tabs?.find((t) => t.active) || null;
@@ -160,7 +221,7 @@ export default class KeepHeader extends View {
             .when(sideHidden, (el) =>
               el.child(
                 zedIconBtn(c, {
-                  id: "hdr-open-side",
+                  id: "hdr-show-sidebar",
                   icon: "sidebar",
                   tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
                   quiet,
@@ -251,14 +312,12 @@ export default class KeepHeader extends View {
               .child(renderProjectIcon(proj.name, { isScratch: Boolean(proj.isScratch), size: 17, c, color: proj.color, faviconPath: proj.faviconPath }))
               .when(!compactXs, (el) => el.child(renderAgentIcon(info.agent, 17, { c })))
               .child(
-                div()
-                  .min_w(0)
-                  .max_w(compactXs ? 104 : compactSm ? 132 : 180)
-                  .text_size(UI.fsBody)
-                  .text_color(c.muted)
-                  .hover((sh) => sh.text_color(c.fg))
-                  .truncate()
-                  .child(proj.isScratch ? t("common.noProject") : (proj.name || sp.name || t("common.project")))
+                flexTruncateText(proj.isScratch ? t("common.noProject") : (proj.name || sp.name || t("common.project")), {
+                  size: UI.fsBody,
+                  color: c.muted,
+                  flex: false,
+                  maxW: compactXs ? 104 : compactSm ? 132 : 180,
+                })
               )
           )
           .child(div().text_size(UI.fsBody).text_color(c.dim).child("/"))
@@ -269,6 +328,7 @@ export default class KeepHeader extends View {
               .gap(6)
               .items_center()
               .min_w(0)
+              .overflow_hidden()
               .px(8)
               .cursor_pointer()
               .hover((sh) => sh.bg(c.hover))
@@ -292,8 +352,8 @@ export default class KeepHeader extends View {
                   this._titlePress = null;
                 }
               })
-              .child(div().text_size(UI.fsBody).font_semibold().text_color(c.fg).truncate().child(info.title))
-              .child(svg(I("chevron-down")).w(13).h(13).text_color(c.dim))
+              .child(flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false }))
+              .child(svg(I("chevron-down")).w(13).h(13).flex_none().text_color(c.dim))
           )
           .when(Boolean(info.branch) && !compactXs, (el) =>
             el.child(
@@ -305,7 +365,7 @@ export default class KeepHeader extends View {
                 .items_center()
                 .gap(5)
                 .child(svg(I("git-branch")).w(13).h(13).text_color(c.dim))
-                .child(div().text_size(UI.fsSub).text_color(c.muted).max_w(compactSm ? 96 : 156).truncate().child(info.branch))
+                .child(flexTruncateText(info.branch, { size: UI.fsSub, color: c.muted, flex: false, maxW: compactSm ? 96 : 156 }))
             )
           )
           .when(Boolean(info.pr && !info.pr.none), (el) =>
@@ -411,8 +471,10 @@ export default class KeepHeader extends View {
               icon: "terminal",
               tip: t("header.splitDown"),
               quiet,
+              disabled: info.isUnloaded,
               onClick: () => {
-                const lead = tabPanes[0]?.pane;
+                if (info.isUnloaded) return;
+                const lead = tabPanes.find((p) => p.terminal)?.pane || tabPanes[0]?.pane;
                 if (lead) run("pane.split", { direction: "down", pane: lead });
                 else run("pane.split", { direction: "down" });
               },

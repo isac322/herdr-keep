@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { layout } from "herdr";
-import { C, I, UI, t, getState, openRightPanel, closeRightPanel, isPanelOpen, getPanelAnim, findLayoutNode, zedIconBtn } from "./keep_core.js";
+import { C, I, UI, t, flexTruncateText, getState, openRightPanel, closeRightPanel, isPanelOpen, getPanelAnim, findLayoutNode, zedIconBtn } from "./keep_core.js";
 
 const TABS = [
   { id: "diff", labelKey: "panelHead.changes", icon: "file-diff" },
@@ -57,7 +57,7 @@ export default class KeepPanelHead extends View {
                 })
                 .on_click((_e, cx) => openRightPanel(tItem.id, cx))
                 .child(svg(I(tItem.icon)).w(15).h(15).flex_none().text_color(on ? c.fg : c.muted))
-                .child(div().text_size(UI.fsControl).font_medium().text_color(on ? c.fg : c.muted).truncate().child(t(tItem.labelKey)));
+                .child(flexTruncateText(t(tItem.labelKey), { size: UI.fsControl, weight: "medium", color: on ? c.fg : c.muted, flex: false }));
             })
           )
           .child(

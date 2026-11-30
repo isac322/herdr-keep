@@ -1,17 +1,19 @@
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal};
+use crate::domain::path::{canonical_existing_path_for_compare, normalize_folder};
+use crate::domain::thread::{apply_event, ShelfState, ThreadEvent, TransitionCtx};
+use crate::domain::DomainError;
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
 use crate::protocol::EventBus;
-use crate::store::{now_ms, Store};
+use crate::store::{now_ms, MutationPolicy, Store};
+use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
-    normalize_folder, normalize_pane_status, reconcile_local_once, unload_local_thread,
-    ReconcileState,
+    normalize_pane_status, reconcile_local_once, unload_local_thread, ReconcileState,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::process::Stdio;
+use std::path::Path;
 use std::sync::Arc;
-use tokio::process::Command;
 use tokio::sync::{watch, Notify};
 use tokio::time::Duration;
 use tracing::Instrument;
@@ -23,13 +25,35 @@ pub struct DeadlineEvalCtx {
     pub git_cache: BTreeMap<String, GitInfoRecord>,
 }
 
-const GIT_READONLY_FLAGS: [&str; 5] = [
-    "--no-optional-locks",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "diff.autoRefreshIndex=false",
-];
+pub(crate) fn resolve_thread_cwd(
+    meta: &ThreadRecord,
+    tab_panes: &[&CorePane],
+    space_folder: &str,
+) -> String {
+    meta.snapshot
+        .as_ref()
+        .map(|s| s.cwd.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            tab_panes
+                .iter()
+                .find(|p| !p.cwd.is_empty())
+                .map(|p| p.cwd.clone())
+        })
+        .unwrap_or_else(|| space_folder.to_string())
+}
+
+pub(crate) fn resolve_thread_workspace_root(
+    thread_cwd: &str,
+    gi: Option<&GitInfoRecord>,
+) -> String {
+    if let Some(g) = gi {
+        if g.is_git && !g.root.trim().is_empty() {
+            return g.root.clone();
+        }
+    }
+    thread_cwd.to_string()
+}
 
 fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> bool {
     let t = pane.terminal.as_ref().and_then(|a| terminals.get(a));
@@ -139,31 +163,65 @@ fn any_cleanup_rule_active(settings: &Map<String, Value>) -> bool {
     false
 }
 
+fn prune_single_prunable_worktree_admin(main_repo: &str, top_path: &str) -> bool {
+    if Path::new(top_path).exists() {
+        return false;
+    }
+    let worktrees_admin = Path::new(main_repo).join(".git").join("worktrees");
+    let Ok(entries) = std::fs::read_dir(&worktrees_admin) else {
+        return false;
+    };
+    let target_norm = normalize_folder(top_path);
+    let target_cmp = canonical_existing_path_for_compare(top_path);
+    for ent in entries.flatten() {
+        let ent_path = ent.path();
+        if !ent_path.is_dir() {
+            continue;
+        }
+        let Ok(raw_gitdir) = std::fs::read_to_string(ent_path.join("gitdir")) else {
+            continue;
+        };
+        let wt_root = raw_gitdir
+            .trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .strip_suffix("/.git")
+            .unwrap_or("")
+            .to_string();
+        if wt_root.is_empty() {
+            continue;
+        }
+        let wt_norm = normalize_folder(&wt_root);
+        let wt_cmp = canonical_existing_path_for_compare(&wt_root);
+        if (wt_norm == target_norm || (!target_cmp.is_empty() && wt_cmp == target_cmp))
+            && std::fs::remove_dir_all(&ent_path).is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (bool, &'static str) {
     if folder.trim().is_empty() {
         return (false, "empty-path");
     }
-    let mut rev_cmd = Command::new("git");
-    rev_cmd
-        .args(GIT_READONLY_FLAGS)
-        .args([
+    let folder_path = Path::new(folder);
+    let Ok(rev_out) = run_git_async(
+        Some(folder_path),
+        &[
             "rev-parse",
             "--path-format=absolute",
             "--show-toplevel",
             "--git-common-dir",
-        ])
-        .current_dir(folder)
-        .stdin(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .kill_on_drop(true);
-    crate::platform::hide_window_async(&mut rev_cmd);
-    let rev_res = tokio::time::timeout(Duration::from_secs(5), rev_cmd.output()).await;
-    let Ok(Ok(rev_out)) = rev_res else {
+        ],
+        Duration::from_secs(5),
+    )
+    .await
+    else {
         return (false, "not-git");
     };
-    if !rev_out.status.success() {
-        return (false, "not-git");
-    }
+
     let rev_stdout = String::from_utf8_lossy(&rev_out.stdout);
     let rev_lines: Vec<&str> = rev_stdout
         .lines()
@@ -188,72 +246,71 @@ pub(crate) async fn maybe_remove_worktree(folder: &str, keep_when: &str) -> (boo
         return (false, "not-git");
     };
 
-    let mut st_cmd = Command::new("git");
-    st_cmd
-        .args(GIT_READONLY_FLAGS)
-        .args(["status", "--porcelain", "-uall"])
-        .current_dir(&top_path)
-        .stdin(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .kill_on_drop(true);
-    crate::platform::hide_window_async(&mut st_cmd);
-    if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_secs(5), st_cmd.output()).await {
-        if st.status.success() {
-            let lines: Vec<String> = String::from_utf8_lossy(&st.stdout)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(str::to_string)
-                .collect();
-            if keep_when == "any-local-files" || keep_when == "uncommitted-changes" {
-                if !lines.is_empty() {
-                    return (false, "dirty-kept");
-                }
-            } else if keep_when == "tracked-changes" && lines.iter().any(|l| !l.starts_with("?? "))
-            {
-                return (false, "tracked-dirty-kept");
-            }
+    if matches!(
+        keep_when,
+        "any-local-files" | "uncommitted-changes" | "tracked-changes"
+    ) {
+        let Ok(st) = run_git_async(
+            Some(Path::new(&top_path)),
+            &["status", "--porcelain", "-uall"],
+            Duration::from_secs(5),
+        )
+        .await
+        else {
+            // Fail-closed: if git status fails or times out, never delete a potentially dirty worktree.
+            return (false, "status-error");
+        };
+        let lines: Vec<String> = String::from_utf8_lossy(&st.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        if (keep_when == "any-local-files" || keep_when == "uncommitted-changes")
+            && !lines.is_empty()
+        {
+            return (false, "dirty-kept");
+        }
+        if keep_when == "tracked-changes" && lines.iter().any(|l| !l.starts_with("?? ")) {
+            return (false, "tracked-dirty-kept");
         }
     }
 
     #[cfg(not(windows))]
     {
-        let mut rm_cmd = Command::new("git");
-        rm_cmd
-            .args(["worktree", "remove", "--force", &top_path])
-            .current_dir(main_repo)
-            .stdin(Stdio::null())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .kill_on_drop(true);
-        crate::platform::hide_window_async(&mut rm_cmd);
-        if let Ok(Ok(rm_out)) = tokio::time::timeout(Duration::from_secs(10), rm_cmd.output()).await
+        if run_git_async(
+            Some(Path::new(main_repo)),
+            &["worktree", "remove", "--force", "--", &top_path],
+            Duration::from_secs(10),
+        )
+        .await
+        .is_ok()
         {
-            if rm_out.status.success() {
-                return (true, "removed");
-            }
+            return (true, "removed");
+        }
+        if prune_single_prunable_worktree_admin(main_repo, &top_path) {
+            return (true, "pruned");
         }
         (false, "git-error")
     }
     #[cfg(windows)]
     {
         for attempt in 0..5 {
-            let mut rm_cmd = Command::new("git");
-            rm_cmd
-                .args(["worktree", "remove", "--force", &top_path])
-                .current_dir(main_repo)
-                .stdin(Stdio::null())
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .kill_on_drop(true);
-            crate::platform::hide_window_async(&mut rm_cmd);
-            if let Ok(Ok(rm_out)) =
-                tokio::time::timeout(Duration::from_secs(10), rm_cmd.output()).await
+            if run_git_async(
+                Some(Path::new(main_repo)),
+                &["worktree", "remove", "--force", "--", &top_path],
+                Duration::from_secs(10),
+            )
+            .await
+            .is_ok()
             {
-                if rm_out.status.success() {
-                    return (true, "removed");
-                }
+                return (true, "removed");
             }
             if attempt < 4 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
+        }
+        if prune_single_prunable_worktree_admin(main_repo, &top_path) {
+            return (true, "pruned");
         }
         (false, "git-error")
     }
@@ -298,30 +355,25 @@ pub async fn run_storage_cleanup(
         }
         let norm_sp = normalize_folder(&sp.folder);
         for tab in &sp.tabs {
-            let Some(mut meta) = threads.get(&tab.id).cloned() else {
+            let Some(meta) = threads.get(&tab.id).cloned() else {
                 continue;
             };
-            let is_busy = snap
-                .panes
+            let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
+            let is_busy = tab_panes
                 .iter()
-                .filter(|p| p.tab == tab.id)
                 .any(|p| is_pane_busy(p, &snap.terminals));
             if is_busy || meta.pinned_at.is_some() {
                 kept += 1;
                 continue;
             }
 
-            let folder = meta
-                .snapshot
-                .as_ref()
-                .map(|s| s.cwd.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| sp.folder.clone());
+            let folder = resolve_thread_cwd(&meta, &tab_panes, &sp.folder);
             let norm_folder = normalize_folder(&folder);
             let gi = git_cache
                 .get(&format!("local::{}", norm_folder))
                 .or_else(|| git_cache.get(&format!("local::{}", folder)))
                 .or_else(|| git_cache.get(&format!("local::{}", norm_sp)));
+            let ws_root = resolve_thread_workspace_root(&folder, gi);
             let pr = gi.and_then(|g| {
                 g.branch.as_ref().and_then(|b| {
                     pr_cache
@@ -401,18 +453,34 @@ pub async fn run_storage_cleanup(
             }
 
             let Some(match_reason) = reason else { continue };
+            // `CleanupArchive` only archives settled threads. Skip before touching the
+            // worktree on disk so an active/snoozed thread matching `worktreeAfterDays`
+            // never loses its workspace while staying unarchived.
+            if action == "archive_thread" && !is_settled_or_archived {
+                kept += 1;
+                entries.push(json!({
+                    "tabId": tab.id,
+                    "title": meta.title,
+                    "outcome": "kept",
+                    "reason": "not-settled",
+                }));
+                continue;
+            }
+            let mut removed_worktree = false;
             if gi.map(|g| g.is_worktree).unwrap_or(false) {
-                let (rm_ok, wt_reason) = maybe_remove_worktree(&folder, keep_when).await;
+                let (rm_ok, wt_reason) = maybe_remove_worktree(&ws_root, keep_when).await;
                 if !rm_ok {
                     kept += 1;
                     entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "kept", "reason": wt_reason }));
                     continue;
                 }
+                removed_worktree = true;
             } else if action == "worktree_only" {
                 continue;
             }
 
             if action == "delete_thread" {
+                let _ = store.delete_thread_with_bus(core_id, &tab.id, true, Some(events));
                 let mut seen_terms = HashSet::new();
                 for p in snap.panes.iter().filter(|p| p.tab == tab.id) {
                     if let Some(ref addr) = p.terminal {
@@ -422,35 +490,64 @@ pub async fn run_storage_cleanup(
                         }
                     }
                 }
-                if let Ok(Some(ev)) = store.delete_thread(&tab.id) {
-                    let _ = events.send(DomainEvent::StatePatch {
-                        core_id: core_id.to_string(),
-                        machine: None,
-                        seq: ev.seq,
-                        kind: ev.kind,
-                        entity_id: ev.entity_id,
-                        payload: ev.payload,
-                    });
-                }
                 removed += 1;
                 entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "delete_thread", "reason": match_reason }));
             } else if action == "archive_thread" {
-                meta.archived_at = Some(now);
-                meta.settled = true;
-                meta.updated_at = now;
-                if let Ok(ev) = store.upsert_thread(&meta) {
-                    let _ = events.send(DomainEvent::StatePatch {
-                        core_id: core_id.to_string(),
-                        machine: None,
-                        seq: ev.seq,
-                        kind: ev.kind,
-                        entity_id: ev.entity_id,
-                        payload: ev.payload,
-                    });
+                if meta.archived_at.is_some() {
+                    if !removed_worktree {
+                        continue;
+                    }
+                    if !meta.unloaded {
+                        let _ =
+                            unload_local_thread(store, core_client, events, core_id, &tab.id, true)
+                                .await;
+                    }
+                    removed += 1;
+                    entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "worktree_removed", "reason": match_reason }));
+                } else {
+                    let ctx = TransitionCtx {
+                        now_ms: now,
+                        working_hysteresis_ms: 2000,
+                    };
+                    let mut archived_now = false;
+                    let _ = store.transition_thread(
+                        core_id,
+                        &tab.id,
+                        MutationPolicy::ExistingOnly,
+                        Some(events),
+                        |opt| {
+                            let st = opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
+                            let out = apply_event(&st, ThreadEvent::CleanupArchive, &ctx)?;
+                            archived_now =
+                                out.changed && matches!(out.next.shelf, ShelfState::Archived { .. });
+                            Ok((out.next, out.changed))
+                        },
+                    );
+                    if archived_now {
+                        let _ =
+                            unload_local_thread(store, core_client, events, core_id, &tab.id, true)
+                                .await;
+                        removed += 1;
+                        entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "archive_thread", "reason": match_reason }));
+                    } else if removed_worktree {
+                        if !meta.unloaded {
+                            let _ = unload_local_thread(
+                                store,
+                                core_client,
+                                events,
+                                core_id,
+                                &tab.id,
+                                true,
+                            )
+                            .await;
+                        }
+                        removed += 1;
+                        entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "worktree_removed", "reason": match_reason }));
+                    } else {
+                        kept += 1;
+                        entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "kept", "reason": "archive-skipped" }));
+                    }
                 }
-                let _ = unload_local_thread(store, core_client, events, core_id, &tab.id, true).await;
-                removed += 1;
-                entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "archive_thread", "reason": match_reason }));
             } else {
                 removed += 1;
                 entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "worktree_removed", "reason": match_reason }));
@@ -550,7 +647,7 @@ pub async fn evaluate_deadlines_with_ctx(
             }
             let norm_sp = normalize_folder(&sp.folder);
             for tab in &sp.tabs {
-                let Some(mut m) = threads.get(&tab.id).cloned() else {
+                let Some(m) = threads.get(&tab.id).cloned() else {
                     continue;
                 };
                 let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
@@ -567,18 +664,7 @@ pub async fn evaluate_deadlines_with_ctx(
                         push_dl(left_at + hysteresis_ms);
                     }
                 }
-                let cwd = m
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.cwd.clone())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        tab_panes
-                            .iter()
-                            .find(|p| !p.cwd.is_empty())
-                            .map(|p| p.cwd.clone())
-                    })
-                    .unwrap_or_else(|| sp.folder.clone());
+                let cwd = resolve_thread_cwd(&m, &tab_panes, &sp.folder);
                 let norm_cwd = normalize_folder(&cwd);
                 let gi = git_cache
                     .get(&format!("local::{}", norm_cwd))
@@ -591,25 +677,28 @@ pub async fn evaluate_deadlines_with_ctx(
                             .or_else(|| pr_cache.get(&format!("local::{}::{}", g.root, b)))
                     })
                 });
+                let tctx = TransitionCtx {
+                    now_ms: now,
+                    working_hysteresis_ms: hysteresis_ms,
+                };
 
                 // 1. Wake snoozed threads
                 if let Some(until) = m.snoozed_until {
                     if !m.woke_from_snooze {
                         if until <= now {
-                            m.snoozed_until = None;
-                            m.snoozed_at = None;
-                            m.woke_from_snooze = true;
-                            m.updated_at = now;
-                            if let Ok(ev) = store.upsert_thread(&m) {
+                            if let Ok((_, Some(_))) = store.transition_thread(
+                                core_id,
+                                &tab.id,
+                                MutationPolicy::ExistingOnly,
+                                Some(events),
+                                |opt| {
+                                    let st =
+                                        opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
+                                    let out = apply_event(&st, ThreadEvent::SnoozeExpired, &tctx)?;
+                                    Ok((out.next, out.changed))
+                                },
+                            ) {
                                 woken_count += 1;
-                                let _ = events.send(DomainEvent::StatePatch {
-                                    core_id: core_id.to_string(),
-                                    machine: None,
-                                    seq: ev.seq,
-                                    kind: ev.kind,
-                                    entity_id: ev.entity_id,
-                                    payload: ev.payload,
-                                });
                             }
                             continue;
                         } else {
@@ -630,29 +719,29 @@ pub async fn evaluate_deadlines_with_ctx(
                         if !pr_rec.none {
                             if let Some(st_str) = pr_rec.state.as_deref() {
                                 if st_str == "MERGED" || st_str == "CLOSED" {
-                                    m.settled = true;
-                                    m.settled_at = Some(now);
-                                    m.settled_reason = Some(
-                                        if st_str == "MERGED" {
-                                            "pr_merged"
-                                        } else {
-                                            "pr_closed"
-                                        }
-                                        .into(),
-                                    );
-                                    m.unread = false;
-                                    m.seen_turn = m.seen_turn.max(m.last_turn);
-                                    m.updated_at = now;
-                                    if let Ok(ev) = store.upsert_thread(&m) {
-                                        let _ = events.send(DomainEvent::StatePatch {
-                                            core_id: core_id.to_string(),
-                                            machine: None,
-                                            seq: ev.seq,
-                                            kind: ev.kind,
-                                            entity_id: ev.entity_id,
-                                            payload: ev.payload,
-                                        });
+                                    let reason = if st_str == "MERGED" {
+                                        "pr_merged"
+                                    } else {
+                                        "pr_closed"
                                     }
+                                    .to_string();
+                                    let _ = store.transition_thread(
+                                        core_id,
+                                        &tab.id,
+                                        MutationPolicy::ExistingOnly,
+                                        Some(events),
+                                        |opt| {
+                                            let st = opt.ok_or_else(|| {
+                                                DomainError::NotFound(tab.id.clone())
+                                            })?;
+                                            let out = apply_event(
+                                                &st,
+                                                ThreadEvent::AutoSettle { reason },
+                                                &tctx,
+                                            )?;
+                                            Ok((out.next, out.changed))
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -674,22 +763,24 @@ pub async fn evaluate_deadlines_with_ctx(
                                     .map(|p| !p.none && p.state.as_deref() == Some("OPEN"))
                                     .unwrap_or(false);
                             if !has_open_pr {
-                                m.settled = true;
-                                m.settled_at = Some(now);
-                                m.settled_reason = Some("inactive".into());
-                                m.unread = false;
-                                m.seen_turn = m.seen_turn.max(m.last_turn);
-                                m.updated_at = now;
-                                if let Ok(ev) = store.upsert_thread(&m) {
-                                    let _ = events.send(DomainEvent::StatePatch {
-                                        core_id: core_id.to_string(),
-                                        machine: None,
-                                        seq: ev.seq,
-                                        kind: ev.kind,
-                                        entity_id: ev.entity_id,
-                                        payload: ev.payload,
-                                    });
-                                }
+                                let _ = store.transition_thread(
+                                    core_id,
+                                    &tab.id,
+                                    MutationPolicy::ExistingOnly,
+                                    Some(events),
+                                    |opt| {
+                                        let st = opt
+                                            .ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
+                                        let out = apply_event(
+                                            &st,
+                                            ThreadEvent::AutoSettle {
+                                                reason: "inactive".into(),
+                                            },
+                                            &tctx,
+                                        )?;
+                                        Ok((out.next, out.changed))
+                                    },
+                                );
                             }
                         } else {
                             push_dl(due);
@@ -713,9 +804,18 @@ pub async fn evaluate_deadlines_with_ctx(
                     let base_ts = state_ts.max(m.last_activity_at);
                     let due = base_ts + grace_ms;
                     if due <= now {
-                        if unload_local_thread(store, core_client, events, core_id, &tab.id, false)
-                            .await
-                        {
+                        if matches!(
+                            unload_local_thread(
+                                store,
+                                core_client,
+                                events,
+                                core_id,
+                                &tab.id,
+                                false
+                            )
+                            .await,
+                            Ok(Some(_))
+                        ) {
                             unloaded_count += 1;
                         }
                     } else {
@@ -1075,33 +1175,16 @@ mod tests {
             space_id: "sp1".into(),
             title: id.into(),
             title_source: "manual".into(),
-            _last_seen_tab_name: String::new(),
-            jsonl_title: String::new(),
-            jsonl_title_checked_at: 0,
-            session_discovery_checked_at: 0,
             created_at: settled_at,
             updated_at: last_activity_at,
             last_activity_at,
             last_status: "idle".into(),
-            working_since: None,
-            working_left_at: None,
             settled: true,
             settled_at: Some(settled_at),
             settled_reason: Some("manual".into()),
             settled_while_working: true,
-            snoozed_until: None,
-            snoozed_at: None,
-            woke_from_snooze: false,
-            pinned_at: None,
-            archived_at: None,
-            seen_turn: 0,
-            last_turn: 0,
-            unread: false,
-            unloaded: false,
-            unloaded_at: None,
             dormant_pane_synced: true,
-            pending_close_panes: vec![],
-            snapshot: None,
+            ..Default::default()
         };
         let post_activity = now - 2_000;
         store
@@ -1240,46 +1323,27 @@ mod tests {
                 space_id: "sp1".into(),
                 title: id.into(),
                 title_source: "manual".into(),
-                _last_seen_tab_name: String::new(),
-                jsonl_title: String::new(),
-                jsonl_title_checked_at: 0,
-                session_discovery_checked_at: 0,
                 created_at: now - 3 * 86_400_000,
                 updated_at: now,
                 last_activity_at: now,
                 last_status: "idle".into(),
-                working_since: None,
-                working_left_at: None,
                 settled,
                 settled_at,
                 settled_reason: settled.then_some("manual".into()),
-                settled_while_working: false,
-                snoozed_until: None,
-                snoozed_at: None,
-                woke_from_snooze: false,
                 pinned_at,
-                archived_at: None,
-                seen_turn: 0,
-                last_turn: 0,
-                unread: false,
                 unloaded: true,
-                unloaded_at: settled_at,
+                unloaded_at: settled_at.or(pinned_at),
                 dormant_pane_synced: true,
-                pending_close_panes: vec![],
                 snapshot: Some(ThreadSnapshot {
                     tab_id: id.into(),
                     agent: "shell".into(),
-                    machine: None,
-                    session_id: String::new(),
-                    session_file: String::new(),
-                    session_file_exists: false,
                     cwd: cwd.to_string_lossy().into(),
                     branch: Some("t3/test".into()),
-                    is_scratch: false,
                     title: id.into(),
-                    preview_lines: vec![],
                     captured_at: now,
+                    ..Default::default()
                 }),
+                ..Default::default()
             }
         };
 
@@ -1289,13 +1353,7 @@ mod tests {
             .upsert_thread(&mk_rec("tb-unsettled", &wt_unsettled, false, None, None))
             .unwrap();
         store
-            .upsert_thread(&mk_rec(
-                "tb-pinned",
-                &wt_pinned,
-                true,
-                Some(two_days_ago),
-                Some(now),
-            ))
+            .upsert_thread(&mk_rec("tb-pinned", &wt_pinned, false, None, Some(now)))
             .unwrap();
         store
             .upsert_thread(&mk_rec(
@@ -1323,6 +1381,7 @@ mod tests {
                     is_worktree: true,
                     dirty: false,
                     ahead_count: 0,
+                    ahead_known: true,
                 })
                 .unwrap();
         }
@@ -1334,5 +1393,268 @@ mod tests {
         assert!(store.get_thread("tb-recent").unwrap().is_some());
         assert!(store.get_thread("tb-old").unwrap().is_none());
         assert!(store.list_deleted_tabs().unwrap().contains("tb-old"));
+    }
+
+    #[tokio::test]
+    async fn maybe_remove_worktree_targets_single_prunable_admin_without_sweeping_others() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        std::fs::write(repo.join("f.txt"), "hello\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "f.txt"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-gpg-sign",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+
+        let wt1 = dir.path().join("wt1");
+        let wt2 = dir.path().join("wt2");
+        for (p, br) in [(&wt1, "b1"), (&wt2, "b2")] {
+            let out = std::process::Command::new("git")
+                .args(["worktree", "add", "-b", br])
+                .arg(p)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        // Delete wt2 directory out-of-band (creating a prunable admin entry we MUST NOT sweep when cleaning wt1)
+        std::fs::remove_dir_all(&wt2).unwrap();
+        assert!(repo.join(".git/worktrees/wt2").is_dir());
+
+        let (ok, reason) =
+            maybe_remove_worktree(&wt1.to_string_lossy(), "uncommitted-changes").await;
+        assert!(ok, "reason={}", reason);
+        assert!(!wt1.exists());
+        assert!(
+            repo.join(".git/worktrees/wt2").is_dir(),
+            "unrelated prunable worktree admin entry must NOT be globally pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_skips_active_thread_when_action_is_archive_thread() {
+        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
+        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+
+        let dir = TempDir::new().unwrap();
+        let wt_active = dir.path().join(".keep-worktrees/repo/wt-active");
+        let sp_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&wt_active).unwrap();
+        std::fs::create_dir_all(sp_dir.join(".git")).unwrap();
+
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let events = EventBus::new(16);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let now = now_ms();
+        let old_ts = now - 5 * 86_400_000;
+
+        let mut patch = Map::new();
+        patch.insert(
+            "worktreeCleanup".into(),
+            json!({
+                "mode": "custom",
+                "worktreeAfterDays": 1,
+                "worktreeKeepWhen": "never"
+            }),
+        );
+        patch.insert("settledThreadCleanupAction".into(), json!("archive_thread"));
+        store.update_settings_patch(&patch).unwrap();
+
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "repo".into(),
+                    folder: sp_dir.to_string_lossy().into(),
+                    tabs: vec![CoreTab {
+                        id: "tb-active-old".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-active-old".into(),
+                space_id: "sp1".into(),
+                title: "Active Old".into(),
+                title_source: "manual".into(),
+                created_at: old_ts,
+                updated_at: old_ts,
+                last_activity_at: old_ts,
+                last_status: "idle".into(),
+                settled: false,
+                unloaded: true,
+                unloaded_at: Some(old_ts),
+                dormant_pane_synced: true,
+                snapshot: Some(ThreadSnapshot {
+                    tab_id: "tb-active-old".into(),
+                    agent: "shell".into(),
+                    cwd: wt_active.to_string_lossy().into(),
+                    title: "Active Old".into(),
+                    captured_at: old_ts,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_git_cache_if_changed(&GitInfoRecord {
+                cwd: wt_active.to_string_lossy().into(),
+                machine: None,
+                checked_at: now,
+                is_git: true,
+                root: wt_active.to_string_lossy().into(),
+                common_dir: Some(sp_dir.join(".git").to_string_lossy().into()),
+                branch: Some("t3/active".into()),
+                is_worktree: true,
+                dirty: false,
+                ahead_count: 0,
+                ahead_known: true,
+            })
+            .unwrap();
+
+        let summary = run_storage_cleanup(&store, &core_client, &events, "core-test", false).await;
+        assert_eq!(summary["lastRun"]["counts"]["removed"], json!(0));
+        assert_eq!(summary["lastRun"]["counts"]["kept"], json!(1));
+        assert!(
+            wt_active.exists(),
+            "active thread worktree must NOT be deleted when action=archive_thread skips archiving"
+        );
+        let ents = summary["lastRun"]["entries"].as_array().unwrap();
+        assert_eq!(ents[0]["outcome"], json!("kept"));
+        assert_eq!(ents[0]["reason"], json!("not-settled"));
+    }
+
+    #[tokio::test]
+    async fn run_storage_cleanup_does_not_rearchive_or_recount_already_archived_thread() {
+        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
+        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+
+        let dir = TempDir::new().unwrap();
+        let sp_dir = dir.path().join("repo");
+        std::fs::create_dir_all(sp_dir.join(".git")).unwrap();
+
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let events = EventBus::new(16);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let now = now_ms();
+        let old_ts = now - 5 * 86_400_000;
+
+        let mut patch = Map::new();
+        patch.insert(
+            "worktreeCleanup".into(),
+            json!({
+                "mode": "custom",
+                "worktreeSettledAfterDays": 1,
+                "worktreeKeepWhen": "never"
+            }),
+        );
+        patch.insert("settledThreadCleanupAction".into(), json!("archive_thread"));
+        store.update_settings_patch(&patch).unwrap();
+
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "repo".into(),
+                    folder: sp_dir.to_string_lossy().into(),
+                    tabs: vec![CoreTab {
+                        id: "tb-arch-nonwt".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-arch-nonwt".into(),
+                space_id: "sp1".into(),
+                title: "Archived Non-Worktree".into(),
+                title_source: "manual".into(),
+                created_at: old_ts,
+                updated_at: old_ts,
+                last_activity_at: old_ts,
+                last_status: "idle".into(),
+                settled: true,
+                settled_at: Some(old_ts),
+                settled_reason: Some("manual".into()),
+                archived_at: Some(old_ts),
+                unloaded: true,
+                unloaded_at: Some(old_ts),
+                dormant_pane_synced: true,
+                snapshot: Some(ThreadSnapshot {
+                    tab_id: "tb-arch-nonwt".into(),
+                    agent: "shell".into(),
+                    cwd: sp_dir.to_string_lossy().into(),
+                    title: "Archived Non-Worktree".into(),
+                    captured_at: old_ts,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_git_cache_if_changed(&GitInfoRecord {
+                cwd: sp_dir.to_string_lossy().into(),
+                machine: None,
+                checked_at: now,
+                is_git: true,
+                root: sp_dir.to_string_lossy().into(),
+                common_dir: Some(sp_dir.join(".git").to_string_lossy().into()),
+                branch: Some("main".into()),
+                is_worktree: false,
+                dirty: false,
+                ahead_count: 0,
+                ahead_known: true,
+            })
+            .unwrap();
+
+        let summary = run_storage_cleanup(&store, &core_client, &events, "core-test", false).await;
+        assert_eq!(summary["lastRun"]["counts"]["removed"], json!(0));
+        assert!(summary["lastRun"]["entries"].as_array().unwrap().is_empty());
     }
 }
