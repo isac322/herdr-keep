@@ -50,14 +50,23 @@ export default class KeepDormant extends View {
     const effMachine = metaSnap.machine ?? propSnap.machine ?? sp?.machine ?? null;
     const effCwd = metaSnap.cwd || propSnap.cwd || sp?.folder || "";
     const spGit = effCwd ? st.gitCache?.[`${effMachine || "local"}::${effCwd}`] || st.gitCache?.[effCwd] || null : null;
+    const isPlaceholderTitle = (v) => {
+      if (typeof v !== "string" || !v.trim()) return true;
+      const trimmed = v.trim();
+      return /^Thread(\s+\d+)?$/i.test(trimmed) || trimmed === "No project" || (sp?.name && trimmed === sp.name.trim());
+    };
+    const pickTitle = (...candidates) =>
+      candidates.find((v) => !isPlaceholderTitle(v)) ||
+      candidates.find((v) => typeof v === "string" && v.trim()) ||
+      t("common.thread");
     const snap = {
       ...propSnap,
       ...metaSnap,
       machine: effMachine,
       cwd: effCwd,
       branch: metaSnap.branch || propSnap.branch || sp?.branch || spGit?.branch || null,
-      title: metaSnap.title || meta?.title || propSnap.title || (tabObj?.named && tabObj?.name ? tabObj.name : sp?.name) || t("common.thread"),
-      agent: metaSnap.agent || propSnap.agent || "shell",
+      title: pickTitle(metaSnap.title, meta?.title, propSnap.title, tabObj?.named && tabObj?.name ? tabObj.name : sp?.name),
+      agent: (metaSnap.agent && metaSnap.agent !== "shell" ? metaSnap.agent : null) || (propSnap.agent && propSnap.agent !== "shell" ? propSnap.agent : null) || metaSnap.agent || propSnap.agent || "shell",
       sessionId: metaSnap.sessionId || propSnap.sessionId || "",
       sessionFile: metaSnap.sessionFile || propSnap.sessionFile || "",
       previewLines: Array.isArray(metaSnap.previewLines) && metaSnap.previewLines.length > 0

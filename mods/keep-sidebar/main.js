@@ -32,6 +32,7 @@ import {
   getDaemonStatus,
   getDaemonPeers,
   reconcileDormantPanes,
+  isTabPendingDeletion,
   markTabSeen,
   isSidebarHidden,
   getSideAnim,
@@ -588,6 +589,13 @@ export default class KeepSidebar extends View {
           .child(svg(I("check")).w(12).h(12).flex_none().text_color(c.done))
           .child(div().text_size(UI.fsSub).font_medium().text_color(c.done).child(age || t("badge.shortDone")));
       }
+    } else if (item.isUnloaded) {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("moon")).w(12).h(12).flex_none().text_color(c.dim))
+        .child(div().text_size(UI.fsSub).text_color(c.dim).truncate().child(t("badge.sleeping")));
     } else {
       rightSlot = div().h(20).flex().items_center().text_size(UI.fsSub).text_color(c.dim).child(age);
     }
@@ -652,7 +660,7 @@ export default class KeepSidebar extends View {
           .items_center()
           .justify_between()
           .gap(6)
-          .child(div().flex_1().min_w(0).text_size(UI.fsBody).font_medium().text_color(c.fg).truncate().child(item.title))
+          .child(div().flex_1().min_w(0).text_size(UI.fsBody).font_medium().text_color(item.isUnloaded ? c.muted : c.fg).truncate().child(item.title))
           .when(twoLine, (el) =>
             el.child(
               h_flex()
@@ -750,10 +758,9 @@ export default class KeepSidebar extends View {
         : leftEl;
     } else {
       const ageEl = div().text_size(UI.fsMeta).text_color(c.dim).child(age);
-      rightSlot =
-        mode === "settled" && item.isUnloaded
-          ? h_flex().gap(4).items_center().child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim)).child(ageEl)
-          : ageEl;
+      rightSlot = item.isUnloaded
+        ? h_flex().gap(4).items_center().child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim)).child(ageEl)
+        : ageEl;
     }
 
     const sub = [];
@@ -1001,6 +1008,7 @@ export default class KeepSidebar extends View {
         }
         const pEntry = projectsMap.get(proj.key);
         for (const tab of sp.tabs || []) {
+          if (isTabPendingDeletion(tab.id)) continue;
           const tabPanes = panesByTab.get(tab.id) || [];
           const item = classifyThread(tab, sp, st.threads[tab.id], s, st, tabPanes, termMap, now, agentMap, c);
           item.projectKey = proj.key;

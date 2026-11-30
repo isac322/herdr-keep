@@ -161,6 +161,13 @@ export class KeepClientError extends Error {
   }
 }
 
+function isClosedSocketError(err) {
+  if (!err) return false;
+  if (err.code === "disconnected") return true;
+  const msg = String(err.message || err || "");
+  return /websocket.*closed|connection.*closed|actor stopped/i.test(msg);
+}
+
 export class KeepClient {
   constructor(opts = {}) {
     this.session = opts.session || "default";
@@ -243,6 +250,23 @@ export class KeepClient {
       p.reject(new KeepClientError(code, message));
     }
     this._pending.clear();
+  }
+
+  _invalidateBrokenSocket(ws, err) {
+    if (!ws || this._ws !== ws) return;
+    this._gen++;
+    this._ws = null;
+    this._connectingGen = null;
+    const msg = err?.message || "Connection closed";
+    this._rejectAllPending("disconnected", msg);
+    this._setStatus({ status: "disconnected", errorCode: "disconnected", message: msg });
+    try {
+      const p = ws.close?.();
+      p?.catch?.(() => {});
+    } catch {}
+    if (this.autoReconnect && !this._closed) {
+      this._scheduleRetry(this._gen, this._backoffMs);
+    }
   }
 
   _enqueueWrite(ws, obj) {
@@ -391,6 +415,7 @@ export class KeepClient {
     try {
       while (!this._closed && gen === this._gen && this._ws === ws) {
         const raw = await ws.read();
+        if (raw === null || raw === undefined) break;
         const txt = decodeMessageText(raw).trim();
         if (!txt) continue;
         let msg;
@@ -521,12 +546,20 @@ export class KeepClient {
     );
   }
 
-  async request(method, params = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
+  async request(method, params = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS, _retried = false } = {}) {
     if (this._closed) {
       throw new KeepClientError("disconnected", "Client disconnected");
     }
     if (!this.isConnected()) {
-      await this.connect();
+      try {
+        await this.connect();
+      } catch (err) {
+        if (!_retried && !this._closed && isClosedSocketError(err)) {
+          await this.disconnect({ keepReconnectFalse: false });
+          return this.request(method, params, { timeoutMs, _retried: true });
+        }
+        throw err;
+      }
     }
     const ws = this._ws;
     if (!ws || !this.isConnected()) {
@@ -547,6 +580,11 @@ export class KeepClient {
         if (this._pending.has(id)) {
           cancelTimer();
           this._pending.delete(id);
+          if (!_retried && !this._closed && isClosedSocketError(err)) {
+            this._invalidateBrokenSocket(ws, err);
+            resolve(this.request(method, params, { timeoutMs, _retried: true }));
+            return;
+          }
           reject(err);
         }
       });

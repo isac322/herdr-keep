@@ -1853,6 +1853,9 @@ const _daemonHomePending = new Map();
 const _lastSeqByCore = new Map();
 const _dormantAckPending = new Map();
 const DORMANT_SPLIT_RETRY_MS = 5000;
+const _pendingDeletedTabs = new Set();
+const _tabCloseRequestedAt = new Map();
+const TAB_CLOSE_RETRY_MS = 5000;
 const _resumingTabs = new Set();
 const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
 const OUTBOX_MAX_ENTRIES = 200;
@@ -1959,6 +1962,7 @@ export function bindModTimerContext(cx) {
     const idx = _modTimerEntries.indexOf(entry);
     if (idx >= 0) _modTimerEntries.splice(idx, 1);
     syncDefaultTimerProvider();
+    releaseTransientRpcClient();
   };
 }
 
@@ -2183,6 +2187,9 @@ function wireTabIdForMachine(tabId, machine = null) {
 
 function ensureRpcClient() {
   if (typeof checking === "function" && checking()) return null;
+  if (_daemonClient && _daemonClient._closed && !_daemonSyncOwner) {
+    _daemonClient = null;
+  }
   if (!_daemonClient) {
     _daemonClient = new KeepClient({
       clientKind: "herdr-app",
@@ -2196,6 +2203,12 @@ function ensureRpcClient() {
     });
   }
   return _daemonClient;
+}
+
+export function releaseTransientRpcClient() {
+  if (!_daemonSyncOwner && _daemonClient && _modTimerEntries.length === 0) {
+    _daemonClient.disconnect({ keepReconnectFalse: false }).catch(() => {});
+  }
 }
 
 function sendDaemonRpc(fn) {
@@ -2252,6 +2265,119 @@ function mergeSyncedSettingsIntoShared(localSynced, remoteMachineSettings = null
   setShared("keep.settings", merged);
 }
 
+function syncPendingDeletedTabsForHost(mAlias, deletedTabsArr, liveKeys) {
+  const prefix = mAlias ? `${mAlias}/` : null;
+  const incoming = new Set();
+  for (const rawId of Array.isArray(deletedTabsArr) ? deletedTabsArr : []) {
+    if (!rawId) continue;
+    const tabKey = mAlias ? remoteScopedTabKey(mAlias, rawId) : rawId;
+    if (!liveKeys?.has(tabKey)) incoming.add(tabKey);
+  }
+  for (const existing of [..._pendingDeletedTabs]) {
+    const belongsToHost = prefix ? existing.startsWith(prefix) : !existing.includes("/");
+    if (belongsToHost && !incoming.has(existing)) {
+      _pendingDeletedTabs.delete(existing);
+    }
+  }
+  for (const tabKey of incoming) {
+    _pendingDeletedTabs.add(tabKey);
+  }
+}
+
+export function isTabPendingDeletion(tabId) {
+  return Boolean(tabId && _pendingDeletedTabs.has(tabId));
+}
+
+function closeDeletedTabsInHost(tabKeys) {
+  if (typeof checking === "function" && checking()) return;
+  if (!_daemonSyncOwner) return;
+  const targets = new Set((Array.isArray(tabKeys) ? tabKeys : []).filter(Boolean));
+  if (targets.size === 0) return;
+  const now = Date.now();
+  for (const sp of spaces()) {
+    const spTabs = sp?.tabs || [];
+    if (spTabs.length === 0) continue;
+    const matching = spTabs.filter((tb) => tb?.id && targets.has(tb.id));
+    if (matching.length === 0) continue;
+    if (matching.length >= spTabs.length) {
+      const lastReq = _tabCloseRequestedAt.get(`sp:${sp.id}`) || 0;
+      if (now - lastReq < TAB_CLOSE_RETRY_MS) continue;
+      _tabCloseRequestedAt.set(`sp:${sp.id}`, now);
+      run("space.close", { id: sp.id, confirmed: true });
+    } else {
+      for (const tb of matching) {
+        const lastReq = _tabCloseRequestedAt.get(tb.id) || 0;
+        if (now - lastReq < TAB_CLOSE_RETRY_MS) continue;
+        _tabCloseRequestedAt.set(tb.id, now);
+        run("tab.close", { id: tb.id, confirmed: true });
+      }
+    }
+  }
+}
+
+function isNonEmptySnapStr(v) {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+function isPlaceholderSnapTitle(title, spaceName = "") {
+  if (!isNonEmptySnapStr(title)) return true;
+  const trimmed = title.trim();
+  if (/^Thread(\s+\d+)?$/i.test(trimmed) || trimmed === "No project") return true;
+  if (isNonEmptySnapStr(spaceName) && trimmed === spaceName.trim()) return true;
+  return false;
+}
+
+function mergeDormantSnapshots(primary, fallback, fallbackTitle = "Thread", spaceName = "") {
+  const p = primary && typeof primary === "object" ? primary : {};
+  const f = fallback && typeof fallback === "object" ? fallback : {};
+  const agent =
+    (isNonEmptySnapStr(p.agent) && p.agent !== "shell" ? p.agent : null) ||
+    (isNonEmptySnapStr(f.agent) && f.agent !== "shell" ? f.agent : null) ||
+    (isNonEmptySnapStr(p.agent) ? p.agent : null) ||
+    (isNonEmptySnapStr(f.agent) ? f.agent : null) ||
+    "shell";
+  const pLines = Array.isArray(p.previewLines) ? p.previewLines : [];
+  const fLines = Array.isArray(f.previewLines) ? f.previewLines : [];
+  const pTitle = isNonEmptySnapStr(p.title) ? p.title : "";
+  const fTitle = isNonEmptySnapStr(f.title) ? f.title : "";
+  const pIsDowngradedShell =
+    (!isNonEmptySnapStr(p.agent) || p.agent === "shell") && !isNonEmptySnapStr(p.sessionId);
+  const fIsRichAgent =
+    (isNonEmptySnapStr(f.agent) && f.agent !== "shell") || isNonEmptySnapStr(f.sessionId);
+  const effectiveSpace = isNonEmptySnapStr(spaceName)
+    ? spaceName
+    : pIsDowngradedShell && fIsRichAgent && isNonEmptySnapStr(fallbackTitle)
+      ? fallbackTitle
+      : "";
+  const title =
+    (!isPlaceholderSnapTitle(pTitle, effectiveSpace) ? pTitle : "") ||
+    (!isPlaceholderSnapTitle(fTitle, effectiveSpace) ? fTitle : "") ||
+    pTitle ||
+    fTitle ||
+    (isNonEmptySnapStr(fallbackTitle) ? fallbackTitle : "Thread");
+  return {
+    ...f,
+    ...p,
+    agent,
+    machine: p.machine ?? f.machine ?? null,
+    sessionId: isNonEmptySnapStr(p.sessionId) ? p.sessionId : (isNonEmptySnapStr(f.sessionId) ? f.sessionId : ""),
+    sessionFile: isNonEmptySnapStr(p.sessionFile) ? p.sessionFile : (isNonEmptySnapStr(f.sessionFile) ? f.sessionFile : ""),
+    sessionFileExists: Boolean(
+      isNonEmptySnapStr(p.sessionFile)
+        ? p.sessionFileExists
+        : isNonEmptySnapStr(f.sessionFile)
+          ? f.sessionFileExists
+          : p.sessionFileExists || f.sessionFileExists
+    ),
+    cwd: isNonEmptySnapStr(p.cwd) ? p.cwd : (isNonEmptySnapStr(f.cwd) ? f.cwd : ""),
+    branch: isNonEmptySnapStr(p.branch) ? p.branch : (isNonEmptySnapStr(f.branch) ? f.branch : null),
+    isScratch: Boolean(p.isScratch ?? f.isScratch),
+    title,
+    capturedAt: p.capturedAt || f.capturedAt || Date.now(),
+    previewLines: (pLines.length > 0 ? pLines : fLines).slice(-8),
+  };
+}
+
 function applyServerFullSnapshot(snapRes) {
   if (!snapRes || typeof snapRes !== "object") return;
   if (Array.isArray(snapRes.peers)) {
@@ -2288,6 +2414,7 @@ function applyServerFullSnapshot(snapRes) {
       mergedProjects[pKey] = { ...pRec, key: pKey, machine: pm };
     }
 
+    const hostThreadKeys = new Set();
     for (const [rawId, tRec] of Object.entries(mSnap.threads || {})) {
       if (!tRec) continue;
       const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, tRec.id || rawId);
@@ -2295,7 +2422,9 @@ function applyServerFullSnapshot(snapRes) {
         ? { ...tRec.snapshot, machine: isLocal ? (tRec.snapshot.machine ?? null) : (tRec.snapshot.machine ?? mAlias) }
         : tRec.snapshot;
       mergedThreads[tabKey] = { ...tRec, id: tabKey, snapshot: snapObj };
+      hostThreadKeys.add(tabKey);
     }
+    syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostThreadKeys);
 
     for (const gRec of Object.values(mSnap.git_cache || {})) {
       if (!gRec?.cwd) continue;
@@ -2419,12 +2548,15 @@ function applySingleMachineSnapshot(coreId, mSnap) {
       const pKey = projectStorageKey(mAlias, pRec.folder);
       d.projects[pKey] = { ...pRec, key: pKey, machine: mAlias };
     }
+    const hostThreadKeys = new Set();
     for (const [rawId, tRec] of Object.entries(mSnap.threads || {})) {
       if (!tRec) continue;
       const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, tRec.id || rawId);
       const snapObj = tRec.snapshot ? { ...tRec.snapshot, machine: isLocal ? (tRec.snapshot.machine ?? null) : mAlias } : tRec.snapshot;
       d.threads[tabKey] = { ...tRec, id: tabKey, snapshot: snapObj };
+      hostThreadKeys.add(tabKey);
     }
+    syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostThreadKeys);
     for (const gRec of Object.values(mSnap.git_cache || {})) {
       if (!gRec?.cwd) continue;
       d.gitCache[locKey(mAlias, gRec.cwd)] = { ...gRec, machine: mAlias };
@@ -2498,6 +2630,7 @@ function applyStatePatchEvent(ev) {
         ? { ...payload.snapshot, machine: mAlias ?? payload.snapshot.machine ?? null }
         : payload.snapshot;
       d.threads[tabKey] = { ...payload, id: tabKey, snapshot: snapObj };
+      _pendingDeletedTabs.delete(tabKey);
       if (!payload.unloaded || payload.dormantPaneSynced) {
         _dormantAckPending.delete(tabKey);
       }
@@ -2505,6 +2638,7 @@ function applyStatePatchEvent(ev) {
       const tabKey = mAlias ? remoteScopedTabKey(mAlias, entityId) : entityId;
       delete d.threads[tabKey];
       _dormantAckPending.delete(tabKey);
+      if (tabKey) _pendingDeletedTabs.add(tabKey);
       if (d.ui.viewingSettledTab === tabKey) d.ui.viewingSettledTab = null;
     } else if (kind === "upsert_git_cache" && payload?.cwd) {
       d.gitCache[locKey(mAlias, payload.cwd)] = { ...payload, machine: mAlias };
@@ -2513,6 +2647,10 @@ function applyStatePatchEvent(ev) {
     }
     applyPendingOutboxOverlay(d.threads, d.projects);
   });
+  if (kind === "delete_thread" && _daemonSyncOwner) {
+    const tabKey = mAlias ? remoteScopedTabKey(mAlias, entityId) : entityId;
+    if (tabKey) closeDeletedTabsInHost([tabKey]);
+  }
 }
 
 async function syncSnapshotFromDaemon(cx = null) {
@@ -2611,9 +2749,19 @@ export function reconcileDormantPanes() {
     for (const tb of sp.tabs || []) liveTabs.add(tb.id);
   }
 
+  for (const delId of [..._pendingDeletedTabs]) {
+    if (!liveTabs.has(delId)) {
+      _pendingDeletedTabs.delete(delId);
+      _tabCloseRequestedAt.delete(delId);
+    }
+  }
+  if (_pendingDeletedTabs.size > 0) {
+    closeDeletedTabsInHost([..._pendingDeletedTabs]);
+  }
+
   const now = Date.now();
   for (const [tabId, meta] of Object.entries(st.threads || {})) {
-    if (!meta || !liveTabs.has(tabId)) continue;
+    if (!meta || !liveTabs.has(tabId) || _pendingDeletedTabs.has(tabId)) continue;
     if (_daemonSyncOwner) {
       const mKey = getTabMachine(tabId) || "local";
       if (!_syncedMachines.has(mKey)) continue;
@@ -2628,18 +2776,15 @@ export function reconcileDormantPanes() {
       const pendingAt = _dormantAckPending.get(tabId) || 0;
       const splitPending = pendingAt > 0 && now - pendingAt < DORMANT_SPLIT_RETRY_MS;
       if (dormantPanes.length === 0 && tabPanes.length > 0 && !splitPending) {
+        const spaceObj =
+          typeof spaces === "function"
+            ? spaces().find((sp) => (meta?.spaceId && sp.id === meta.spaceId) || sp.tabs?.some((tb) => tb.id === tabId))
+            : null;
         const legacySnap =
           legacyDormantPanes[0]?.props?.snapshot && typeof legacyDormantPanes[0].props.snapshot === "object"
             ? legacyDormantPanes[0].props.snapshot
             : null;
-        const snap = {
-          agent: "shell",
-          cwd: "",
-          title: meta.title || "Thread",
-          previewLines: [],
-          ...(legacySnap || {}),
-          ...(meta.snapshot && typeof meta.snapshot === "object" ? meta.snapshot : {}),
-        };
+        const snap = mergeDormantSnapshots(meta.snapshot, legacySnap, meta.title || "Thread", spaceObj?.name || "");
         const lightSnapshot = {
           agent: snap.agent,
           machine: snap.machine ?? getTabMachine(tabId),
@@ -2802,6 +2947,8 @@ export function stopDaemonSync({ disconnect = true } = {}) {
   _syncUnsubStatus = null;
   _syncUnsubEvent = null;
   _dormantAckPending.clear();
+  _pendingDeletedTabs.clear();
+  _tabCloseRequestedAt.clear();
   _syncedMachines.clear();
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;

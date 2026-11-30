@@ -813,6 +813,7 @@ pub async fn reconcile_local_once(
         let settings = store.get_settings_map().unwrap_or_default();
         let mut cur_threads = store.list_threads().unwrap_or_default();
         let mut cur_projects = store.list_projects().unwrap_or_default();
+        let deleted_tabs = store.list_deleted_tabs().unwrap_or_default();
         let git_cache = store.list_git_cache().unwrap_or_default();
         let mut local_spaces = 0_i64;
         let mut total_tabs = 0_i64;
@@ -914,8 +915,11 @@ pub async fn reconcile_local_once(
             }
 
             for tab in &sp.tabs {
-                total_tabs += 1;
                 active_tab_ids.insert(tab.id.clone());
+                if !cur_threads.contains_key(&tab.id) && deleted_tabs.contains(&tab.id) {
+                    continue;
+                }
+                total_tabs += 1;
                 let tab_panes = panes_by_tab
                     .get(&tab.id)
                     .map(|v| v.as_slice())
@@ -1010,7 +1014,17 @@ pub async fn reconcile_local_once(
 
                         let is_agy = best_agent.as_deref() == Some("agy")
                             || next.snapshot.as_ref().is_some_and(|s| s.agent == "agy");
-                        let fallback = if !cur_tab_name.is_empty() {
+                        let snap_title = if next.unloaded {
+                            next.snapshot
+                                .as_ref()
+                                .map(|s| s.title.trim())
+                                .filter(|s| !s.is_empty() && !is_auto_tab_placeholder(s, &sp.name))
+                        } else {
+                            None
+                        };
+                        let fallback = if let Some(st) = snap_title {
+                            st.to_string()
+                        } else if !cur_tab_name.is_empty() {
                             cur_tab_name.clone()
                         } else if !sp.name.is_empty() && sp.name != "No project" {
                             sp.name.clone()
@@ -1336,6 +1350,10 @@ pub async fn reconcile_local_once(
                     }
                 }
             }
+        }
+
+        if snap.connected && !deleted_tabs.is_empty() {
+            let _ = store.prune_deleted_tabs(&active_tab_ids);
         }
 
         // Prune in-memory reconciler maps
@@ -3104,5 +3122,125 @@ mod tests {
         let snap = unloaded.snapshot.expect("dormant snapshot");
         assert_eq!(snap.agent, "agy");
         assert_eq!(snap.session_id, "");
+    }
+
+    #[tokio::test]
+    async fn deleted_tab_tombstone_prevents_resurrection_and_dormant_preserves_snap_title() {
+        use crate::core_client::{CorePane, CoreSnapshot, CoreSpace, CoreTab};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let core_client = std::sync::Arc::new(CoreClient::new(std::path::PathBuf::from(
+            "/nonexistent/core.sock",
+        )));
+        let events = EventBus::new(32);
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+        let mut rstate = ReconcileState::default();
+        let now = now_ms();
+
+        let make_snap = |tabs: Vec<CoreTab>, panes: Vec<CorePane>| CoreSnapshot {
+            core_id: Some("core-test".into()),
+            connected: true,
+            spaces: vec![CoreSpace {
+                id: "sp1".into(),
+                name: "charts".into(),
+                folder: "/tmp/charts".into(),
+                tabs,
+                ..Default::default()
+            }],
+            panes,
+            ..Default::default()
+        };
+
+        let dormant_props = serde_json::json!({
+            "snapshot": {
+                "agent": "agy",
+                "sessionId": "5d751876-9e21-4653-9dc7-ab9a0e874703",
+                "cwd": "/tmp/charts-wt",
+                "title": "Codex WebSocket 503 Error Causes",
+                "capturedAt": now
+            }
+        });
+        let tab1 = CoreTab {
+            id: "tb-ghost".into(),
+            space_id: "sp1".into(),
+            index: 1,
+            name: "charts".into(),
+            named: true,
+            ..Default::default()
+        };
+        let pane1 = CorePane {
+            pane: "p-ghost".into(),
+            tab: "tb-ghost".into(),
+            mod_name: Some("keep-dormant".into()),
+            props: Some(dormant_props),
+            ..Default::default()
+        };
+
+        // Dormant tab with empty jsonl_title preserves snapshot.title over placeholder project name
+        core_client
+            .set_snapshot_for_test(make_snap(vec![tab1.clone()], vec![pane1.clone()]))
+            .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        let rec = store.get_thread("tb-ghost").unwrap().unwrap();
+        assert_eq!(rec.title, "Codex WebSocket 503 Error Causes");
+
+        // Deleting in store creates tombstone; even if tab stays open in herdr-core, reconciler does NOT resurrect it
+        store.delete_thread("tb-ghost").unwrap();
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        assert!(store.get_thread("tb-ghost").unwrap().is_none());
+        assert!(store.list_deleted_tabs().unwrap().contains("tb-ghost"));
+
+        // Once herdr-core actually drops the tab, tombstone is pruned
+        core_client
+            .set_snapshot_for_test(make_snap(vec![], vec![]))
+            .await;
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &mut rstate,
+        )
+        .await;
+        assert!(store.list_deleted_tabs().unwrap().is_empty());
     }
 }

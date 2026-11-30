@@ -2344,11 +2344,23 @@ core.clearToast();
     await flushAsync();
     assert.equal(npCompactView.browsing, true, "keep-new-project opens remote folder browser");
     assert.equal(npCompactView.browser.dirs.length, 1, "FolderBrowserController loads remote dirs without global setTimeout");
-    const npBrowserCard = findCardProps(npCompactView.render(npCompactCx), "keep-new-project-card");
+    const npBrowserTree = npCompactView.render(npCompactCx);
+    const npBrowserCard = findCardProps(npBrowserTree, "keep-new-project-card");
     assert.equal(npBrowserCard?.w, 600, "keep-new-project folder browser width === 600");
     assert.equal(npBrowserCard?.h, 440, "keep-new-project folder browser height === 440");
-    clickElement(npCompactView.render(npCompactCx), "fb-close");
+    const remBrowserTexts = collectText(npBrowserTree).join("\n");
+    assert.ok(remBrowserTexts.includes("🌐 gpu-box"), "Remote FolderBrowser header shows emoji + lowercase host name");
+    assert.ok(!remBrowserTexts.includes("Remote · @") && !remBrowserTexts.includes("원격 · @"), "Remote FolderBrowser omits duplicate footer host label");
+    clickElement(npBrowserTree, "fb-close");
     npCompactView.close?.();
+
+    const { view: npLocalBrowserView, cx: npLocalBrowserCx } = mountView("keep-new-project", { machine: null, openBrowser: true });
+    await flushAsync();
+    const locBrowserTexts = collectText(npLocalBrowserView.render(npLocalBrowserCx)).join("\n");
+    assert.ok(locBrowserTexts.includes("💻 Local") || locBrowserTexts.includes("💻 로컬"), "Local FolderBrowser header shows laptop emoji + Local/로컬");
+    assert.ok(!locBrowserTexts.includes("Local filesystem") && !locBrowserTexts.includes("로컬 파일 시스템"), "Local FolderBrowser omits duplicate footer host label");
+    clickElement(npLocalBrowserView.render(npLocalBrowserCx), "fb-close");
+    npLocalBrowserView.close?.();
 
     // 2. keep-new-thread compact card (520x412)
     const { view: ntCompactView, cx: ntCompactCx } = mountView("keep-new-thread", {});
@@ -2429,6 +2441,77 @@ core.clearToast();
     assert.ok(expTimer, "Expired toast schedules 0ms catch-up timer");
     expTimer.fn(toastTimerCx);
     assert.equal(core.getState().ui.toast, null, "Expired toast catch-up timer clears toast");
+
+    // Unsettled sleeping active card displays moon/sleeping status in inbox, and deleted tombstone tabs stay hidden
+    const prevSpacesUi = host.spaces;
+    const prevPanesUi = host.panes;
+    const prevTermsUi = host.terminals;
+    const prevAgentsUi = host.agents;
+    const prevActUi = core.getState().ui.viewingSettledTab;
+    try {
+      host.spaces = [{
+        id: "sp-sleep-ui",
+        name: "SleepProj",
+        folder: "/tmp/sleep-proj",
+        tabs: [
+          { id: "tb-inbox-sleep", index: 1, name: "Sleepy Active", named: true, active: false },
+          { id: "tb-deleted-ui", index: 2, name: "Deleted Ghost", named: true, active: false },
+        ],
+      }];
+      host.panes = [
+        { pane: "p-is", tab: "tb-inbox-sleep", mod: "keep-dormant", props: { snapshot: { agent: "claude", title: "Sleepy Active", cwd: "/tmp/sleep-proj" } } },
+        { pane: "p-du", tab: "tb-deleted-ui", mod: "keep-dormant" },
+      ];
+      host.terminals = [];
+      host.agents = [];
+      core.startDaemonSync();
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 25));
+      host._activeWsPush?.({
+        type: "event",
+        event: "state.snapshot",
+        core_id: "local-1",
+        data: {
+          snapshot: {
+            head_seq: 10,
+            projects: {},
+            threads: {
+              "tb-inbox-sleep": {
+                id: "tb-inbox-sleep",
+                spaceId: "sp-sleep-ui",
+                title: "Sleepy Active",
+                settled: false,
+                unloaded: true,
+                dormantPaneSynced: true,
+                lastStatus: "idle",
+              },
+            },
+            deleted_tabs: ["tb-deleted-ui"],
+            settings: {},
+          },
+        },
+      });
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 25));
+      sbToastView._modelCache = null;
+      const sbSleepTree = sbToastView.render(sbToastCx);
+      const inboxRow = findById(sbSleepTree, "th-item-tb-inbox-sleep")?.node;
+      assert.ok(inboxRow, "Active inbox renders unsettled unloaded row");
+      const inboxRowTexts = collectText(inboxRow).join(" ");
+      assert.ok(inboxRowTexts.includes("Sleeping") || inboxRowTexts.includes("절전 중"), `Expected sleeping label on unsettled sleeping inbox card, got: ${inboxRowTexts}`);
+      assert.equal(findById(sbSleepTree, "th-item-tb-deleted-ui")?.node ?? null, null, "Deleted tombstone tab is hidden from keep-sidebar");
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      host.spaces = prevSpacesUi;
+      host.panes = prevPanesUi;
+      host.terminals = prevTermsUi;
+      host.agents = prevAgentsUi;
+      core.mutateState((d) => {
+        delete d.threads["tb-inbox-sleep"];
+        d.ui.viewingSettledTab = prevActUi;
+      });
+    }
+
     sbToastView.close?.();
   } finally {
     core.stopDaemonSync({ disconnect: true });

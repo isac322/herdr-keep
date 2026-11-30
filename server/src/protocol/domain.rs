@@ -312,6 +312,8 @@ pub struct MachineStateSnapshot {
     pub pr_cache: BTreeMap<String, PrInfoRecord>,
     pub machines: Vec<Value>,
     pub cleanup: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_tabs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
