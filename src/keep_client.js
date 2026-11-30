@@ -91,6 +91,7 @@ export class KeepClient {
       serverVersion: null,
       localCoreId: null,
       session: this.session,
+      managedByApp: false,
     };
   }
 
@@ -204,7 +205,7 @@ export class KeepClient {
       } catch {}
     }
     if (keepReconnectFalse) {
-      this._setStatus({ status: "disconnected", errorCode: null, message: null });
+      this._setStatus({ status: "disconnected", errorCode: null, message: null, managedByApp: false });
     }
   }
 
@@ -311,6 +312,7 @@ export class KeepClient {
               serverSchemaRange: sRange,
               serverVersion: msg.server_version || null,
               negotiatedSchema: null,
+              managedByApp: Boolean(msg.managed_by_app),
             });
             this._resolveConnectWaiters(err);
             try { await ws.close(); } catch {}
@@ -327,6 +329,7 @@ export class KeepClient {
             serverVersion: msg.server_version || null,
             localCoreId: msg.local_core_id || null,
             session: msg.session || this.session,
+            managedByApp: Boolean(msg.managed_by_app),
           });
           this._resolveConnectWaiters(null);
           continue;

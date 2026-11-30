@@ -52,11 +52,11 @@ const cfManifest = manifest.mods.find((m) => m.name === "keep-confirm")?.manifes
 assert.deepEqual(cfManifest, { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }, "keep-confirm manifest keeps modal: true with frameless 1x1 overlay");
 
 const snzManifest = manifest.mods.find((m) => m.name === "keep-snooze")?.manifest?.overlay;
-assert.deepEqual(snzManifest, { kind: "popup", frame: "none", width: 360 }, "keep-snooze manifest uses frameless shadow-gutter popup");
+assert.deepEqual(snzManifest, { kind: "popup", width: 264 }, "keep-snooze manifest uses compact native popup");
 const pfManifest = manifest.mods.find((m) => m.name === "keep-project-filter")?.manifest?.overlay;
-assert.deepEqual(pfManifest, { kind: "popup", frame: "none", width: 332 }, "keep-project-filter manifest uses frameless shadow-gutter popup");
+assert.deepEqual(pfManifest, { kind: "popup", width: 244 }, "keep-project-filter manifest uses compact native popup");
 const cmManifest = manifest.mods.find((m) => m.name === "keep-context-menu")?.manifest?.overlay;
-assert.deepEqual(cmManifest, { kind: "popup", frame: "none", width: 344 }, "keep-context-menu manifest uses frameless shadow-gutter popup");
+assert.deepEqual(cmManifest, { kind: "popup", width: 244 }, "keep-context-menu manifest uses compact native popup");
 
 const darkThemeJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", "keep.json"), "utf8"));
 assert.equal(darkThemeJson.colors?.chrome, "#0e1016", "Dark theme Monotone Step Bleed chrome #0e1016");
@@ -1266,8 +1266,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   tb1Row._meta.handlers.mousedown_right({ position: { x: 120, y: 140 }, bounds: { x: 0, y: 120, width: 230, height: 74 } }, cx);
   assert.equal(host.overlays.length, preCmOv + 1, "Right-click opens sidebar context menu");
   assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
-  assert.equal(host.overlays.at(-1).spec.frame, "none", "Sidebar context menu uses frame: 'none' for shadow gutter");
-  assert.equal(host.overlays.at(-1).spec.width, 308 + core.UI.popupPad * 2, "Sidebar context menu includes shadow gutter width");
+  assert.equal(host.overlays.at(-1).spec.frame, undefined, "Sidebar context menu uses compact native popup frame");
+  assert.equal(host.overlays.at(-1).spec.width, core.UI.popupMenuW, "Sidebar context menu uses compact width");
   core.markPopupClosed("ctx-tb1", host.overlays.at(-1).id, "action");
 
   // Hidden fast-path
@@ -1524,8 +1524,8 @@ core.clearToast();
   }));
   const { view: pfBigView, cx: pfBigCx } = mountView("keep-project-filter", { triggerId: "sb-filter-proj", projects: manyProjects });
   const pfBigProps = findById(pfBigView.render(pfBigCx), "pf-list").node?._meta?.props || {};
-  assert.equal(pfBigProps.h, 380, "Large project filter list (>380px) caps height at 380");
-  assert.ok("overflow_y_scrollbar" in pfBigProps, "Large project filter list (>380px) enables overflow_y_scrollbar");
+  assert.equal(pfBigProps.h, 340, "Large project filter list (>340px) caps height at 340");
+  assert.ok("overflow_y_scrollbar" in pfBigProps, "Large project filter list (>340px) enables overflow_y_scrollbar");
   pressKey(pfTree, null, "down");
   pressKey(pfTree, null, "up");
   clickElement(pfTree, "pf-all");
@@ -2077,7 +2077,10 @@ core.clearToast();
   {
     const prevDaemonStatus = host.shared.get("keep.daemonStatus");
     const prevDaemonPeers = host.shared.get("keep.daemonPeers");
+    const prevLocalHostLabel = host.shared.get("keep.localHostLabel");
     const prevMachines = host.machines;
+    const prevFocusedBn = host.focused;
+    host.shared.set("keep.localHostLabel", "test-air");
     const { view: dBnView, cx: dBnCx } = mountView("keep-banner");
     host.shared.set("keep.daemonStatus", {
       status: "incompatible",
@@ -2087,6 +2090,7 @@ core.clearToast();
     });
     const incompTree = dBnView.render(dBnCx);
     assert.ok(collectIds(incompTree).includes("banner-daemon-reconnect"), "keep-banner renders reconnect button on incompatible schema");
+    assert.ok(collectText(incompTree).join(" ").includes("Local (test-air)"), "keep-banner names local host on incompatible schema");
 
     host.shared.set("keep.daemonStatus", {
       status: "disconnected",
@@ -2096,6 +2100,43 @@ core.clearToast();
     });
     const offlineTree = dBnView.render(dBnCx);
     assert.ok(collectIds(offlineTree).includes("banner-daemon-reconnect"), "keep-banner renders reconnect button when daemon is offline");
+    assert.ok(collectText(offlineTree).join(" ").includes("Local (test-air)"), "keep-banner names local host when local daemon is offline");
+
+    // Settings (machines tab) must reflect local disconnected state cleanly (never hardcoded Online)
+    const { view: setOffView, cx: setOffCx } = mountView("keep-settings", { tab: "machines" });
+    const setOffText = collectText(setOffView.render(setOffCx)).join(" ");
+    assert.ok(setOffText.includes("This computer (test-air)"), "keep-settings shows local hostname on local machine row");
+    assert.ok(
+      setOffText.includes(core.t("settings.machineStateOffline")) && !setOffText.includes(core.t("settings.online")),
+      "keep-settings shows offline pill instead of hardcoded Online when daemon is disconnected"
+    );
+    setOffView.close?.();
+
+    // Remote peer unreachable/reconnecting triggers banner only when focused on a tab of that machine, and flags settings + sidebar
+    host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
+    host.spaces.push({
+      id: "sp-rem-mbp",
+      index: 9,
+      name: "rem-proj",
+      folder: "/repo/rem",
+      machine: "mbp",
+      tabs: [{ id: "mbp/tb-rem1", index: 1, name: "Rem", named: true, active: false, settled: false }],
+    });
+    host.machines = [{ name: null, status: "connected" }, { name: "mbp", state: "connected", target: "ssh://mbp" }];
+    host.focused = { space: "sp-rem-mbp", tab: "mbp/tb-rem1", pane: "p-rem" };
+    host.shared.set("keep.daemonPeers", [
+      { core_id: "c-mbp", name: "mbp", target: "mbp", via: false, state: "unreachable", error_code: "ssh_failed", message: "timed out", protocol_mismatch: false },
+    ]);
+    assert.equal(core.syncHostChrome().bannerNeeded, true, "syncHostChrome unhides banner when focused remote tab peer is unreachable");
+    const remDiscText = collectText(dBnView.render(dBnCx)).join(" ");
+    assert.ok(remDiscText.includes("Remote machine mbp") && remDiscText.includes("ssh_failed"), "keep-banner names disconnected remote machine on active remote tab");
+    const { view: setRemView, cx: setRemCx } = mountView("keep-settings", { tab: "machines" });
+    const setRemText = collectText(setRemView.render(setRemCx)).join(" ");
+    assert.ok(setRemText.includes(core.t("settings.machineStateUnreachable")), "keep-settings shows unreachable pill when remote peer is unreachable");
+    assert.ok(setRemText.includes("timed out"), "keep-settings shows remote peer unreachable hint");
+    setRemView.close?.();
+    host.focused = prevFocusedBn;
+    host.spaces = host.spaces.filter((sp) => sp.id !== "sp-rem-mbp");
 
     host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
     host.shared.set("keep.daemonPeers", [
@@ -2142,17 +2183,23 @@ core.clearToast();
       });
       return found;
     };
-    const badgeWithMiss = findById(sbMissView.render(sbMissCx), "sb-footer-machines");
+    const sbMissTree = sbMissView.render(sbMissCx);
+    const badgeWithMiss = findById(sbMissTree, "sb-footer-machines");
     assert.ok(
       badgeWithMiss?._meta?.children?.some((ch) => "rounded_full" in (ch?._meta?.props || {})),
       "keep-sidebar sb-footer-machines shows attention dot when remote peer is not_installed"
     );
+    const sbMissTip = collectTooltips(sbMissTree).get("sb-footer-machines") || "";
+    assert.ok(sbMissTip.includes("vps1") && sbMissTip.includes("vps2"), "sb-footer-machines tooltip names affected remote machines");
 
     if (prevDaemonStatus === undefined) host.shared.delete("keep.daemonStatus");
     else host.shared.set("keep.daemonStatus", prevDaemonStatus);
     if (prevDaemonPeers === undefined) host.shared.delete("keep.daemonPeers");
     else host.shared.set("keep.daemonPeers", prevDaemonPeers);
+    if (prevLocalHostLabel === undefined) host.shared.delete("keep.localHostLabel");
+    else host.shared.set("keep.localHostLabel", prevLocalHostLabel);
     host.machines = prevMachines;
+    host.focused = prevFocusedBn;
 
     const badgeClean = findById(sbMissView.render(sbMissCx), "sb-footer-machines");
     assert.ok(
@@ -2420,30 +2467,45 @@ core.clearToast();
   assert.ok(!bpIds.some((id) => id.startsWith("sb-pos-")), "By-Project sidebar renders rows in sequential flow without sb-pos-* absolute nodes");
   core.updateSettings({ boringSidebarEnabled: Boolean(prevBoring) });
 
-  const assertUnclippedShadows = (tree, label) => {
+  const assertUnclippedShadows = (tree, label, expectedElevation = "dialog") => {
     let shadow2xlCount = 0;
+    let shadowMdCount = 0;
     walkTree(tree, (n) => {
       const p = n._meta?.props || {};
-      const hasShadow = "shadow_2xl" in p || "shadow_xl" in p || "shadow_lg" in p;
+      const hasShadow =
+        "shadow_2xl" in p || "shadow_xl" in p || "shadow_lg" in p || "shadow_md" in p || "shadow_sm" in p;
       if ("shadow_2xl" in p) shadow2xlCount++;
+      if ("shadow_md" in p) shadowMdCount++;
       assert.ok(!(hasShadow && "overflow_hidden" in p), `${label}: shadow_* must never share a div with overflow_hidden`);
     });
-    assert.ok(shadow2xlCount >= 1, `${label}: expected multi-layer shadow_2xl wrapper`);
+    if (expectedElevation === "popup") {
+      assert.equal(shadow2xlCount, 0, `${label}: compact native popup should not render oversized 3-tier shadow_2xl`);
+      assert.equal(shadowMdCount, 0, `${label}: compact native popup relies on herdr-app native frame shadow`);
+      let rootId = null;
+      walkTree(tree, (n) => {
+        if (!rootId && typeof n._meta?.id === "string") {
+          rootId = n._meta.id;
+        }
+      });
+      assert.equal(rootId, `${label}-popup`, `${label}: expected native popup root id`);
+    } else {
+      assert.ok(shadow2xlCount >= 1, `${label}: expected multi-layer shadow_2xl wrapper`);
+    }
   };
 
-  for (const [mod, p] of [
-    ["keep-new-thread", { agent: "claude" }],
-    ["keep-new-project", {}],
-    ["keep-settings", { tab: "agents" }],
-    ["keep-prs", {}],
-    ["keep-confirm", { title: "Delete", message: "Sure?" }],
-    ["keep-dormant", { tabId: "tb3" }],
-    ["keep-snooze", { tabId: "tb1" }],
-    ["keep-project-filter", { projects: core.getAllProjects() }],
-    ["keep-context-menu", { tabId: "tb1", spaceId: "sp1" }],
+  for (const [mod, p, elev] of [
+    ["keep-new-thread", { agent: "claude" }, "dialog"],
+    ["keep-new-project", {}, "dialog"],
+    ["keep-settings", { tab: "agents" }, "dialog"],
+    ["keep-prs", {}, "dialog"],
+    ["keep-confirm", { title: "Delete", message: "Sure?" }, "dialog"],
+    ["keep-dormant", { tabId: "tb3" }, "dialog"],
+    ["keep-snooze", { tabId: "tb1" }, "popup"],
+    ["keep-project-filter", { projects: core.getAllProjects() }, "popup"],
+    ["keep-context-menu", { tabId: "tb1", spaceId: "sp1" }, "popup"],
   ]) {
     const { view: v, cx: c2 } = mountView(mod, p);
-    assertUnclippedShadows(v.render(c2), mod);
+    assertUnclippedShadows(v.render(c2), mod, elev);
   }
 }
 
@@ -2479,9 +2541,21 @@ core.clearToast();
       },
     };
   });
+  // Header renders state track & divider; Dormant Option C renders hint + flush footer actions
+  {
+    const { view: hView, cx: hCx } = mountView("keep-header");
+    const hIds = collectIds(hView.render(hCx));
+    assert.ok(hIds.includes("hdr-state-track"), "keep-header wraps state controls inside hdr-state-track");
+    assert.ok(hIds.includes("hdr-state-divider"), "keep-header separates state controls from tool buttons via hdr-state-divider");
+  }
+
   host.runs.length = 0;
   const { view: dmView, cx: dmCx } = mountView("keep-dormant", { tabId: "tb3" });
   const dmTree = dmView.render(dmCx);
+  const dmIds = collectIds(dmTree);
+  const dmTxt = collectText(dmTree).join(" ");
+  assert.ok(dmIds.includes("dormant-delete") && dmIds.includes("dormant-resume-primary") && dmIds.includes("dormant-resume-keep"), "keep-dormant settled footer renders all 3 flush actions");
+  assert.ok(dmTxt.includes(core.t("dormant.footerHintSettled")), "keep-dormant Option C left footer displays shortcut hint");
   clickElement(dmTree, "dormant-resume-primary");
   await flushAsync();
   assert.equal(Boolean(core.getState().threads["tb3"]?.settled), false, "dormant-resume-primary clears settled");

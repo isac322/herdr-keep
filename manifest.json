@@ -1,6 +1,6 @@
 {
   "name": "herdr-keep",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Persistent workspace keep-alive daemon (herdr-keepd), SQLite WAL state store, schema-versioned single-WebSocket SDK (KeepClient), themes, and event-driven workspace mods for Herdr.",
   "minHerdrVersion": "0.1.17",
   "clientSchemaVersion": 1,
@@ -23,11 +23,11 @@
     { "name": "keep-diff", "manifest": { "place": "none" } },
     { "name": "keep-files", "manifest": { "place": "none" } },
     { "name": "keep-details", "manifest": { "place": "none" } },
-    { "name": "keep-snooze", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 360 } } },
-    { "name": "keep-project-filter", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 332 } } },
+    { "name": "keep-snooze", "manifest": { "place": "none", "overlay": { "kind": "popup", "width": 264 } } },
+    { "name": "keep-project-filter", "manifest": { "place": "none", "overlay": { "kind": "popup", "width": 244 } } },
     { "name": "keep-new-thread", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } } },
     { "name": "keep-new-project", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } }, "folderBrowser": true },
-    { "name": "keep-context-menu", "manifest": { "place": "none", "overlay": { "kind": "popup", "frame": "none", "width": 344 } } },
+    { "name": "keep-context-menu", "manifest": { "place": "none", "overlay": { "kind": "popup", "width": 244 } } },
     { "name": "keep-settings", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } }, "folderBrowser": true },
     { "name": "keep-prs", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } } },
     { "name": "keep-confirm", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "modal": true, "width": 1, "height": 1 } } }

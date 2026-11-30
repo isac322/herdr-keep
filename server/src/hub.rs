@@ -26,7 +26,7 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -165,6 +165,10 @@ pub struct Hub {
     last_cleanup: RwLock<Value>,
     next_fwd_id: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
+    managed_by_app: AtomicBool,
+    active_app_clients: AtomicUsize,
+    saw_app_client: AtomicBool,
+    app_client_notify: Arc<Notify>,
 }
 
 impl Hub {
@@ -214,6 +218,10 @@ impl Hub {
             last_cleanup: RwLock::new(json!({ "running": false, "lastRun": null })),
             next_fwd_id: AtomicU64::new(1),
             shutdown_tx,
+            managed_by_app: AtomicBool::new(false),
+            active_app_clients: AtomicUsize::new(0),
+            saw_app_client: AtomicBool::new(false),
+            app_client_notify: Arc::new(Notify::new()),
         });
 
         core_client.spawn_listeners(shutdown_rx.clone());
@@ -287,6 +295,48 @@ impl Hub {
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+
+    pub fn set_managed_by_app(&self, managed: bool) {
+        self.managed_by_app.store(managed, Ordering::Release);
+    }
+
+    pub fn is_managed_by_app(&self) -> bool {
+        self.managed_by_app.load(Ordering::Acquire)
+    }
+
+    pub fn on_app_client_connected(&self) {
+        self.active_app_clients.fetch_add(1, Ordering::AcqRel);
+        self.saw_app_client.store(true, Ordering::Release);
+        self.app_client_notify.notify_waiters();
+    }
+
+    pub fn on_app_client_disconnected(&self) {
+        let mut cur = self.active_app_clients.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.active_app_clients.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        self.app_client_notify.notify_waiters();
+    }
+
+    pub fn active_app_client_count(&self) -> usize {
+        self.active_app_clients.load(Ordering::Acquire)
+    }
+
+    pub fn saw_app_client(&self) -> bool {
+        self.saw_app_client.load(Ordering::Acquire)
+    }
+
+    pub fn app_client_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.app_client_notify)
     }
 
     pub async fn resolve_target_core(&self, target: &TargetSpec) -> Result<Option<String>, RpcErr> {
@@ -2875,6 +2925,10 @@ mod tests {
             last_cleanup: RwLock::new(json!({ "running": false })),
             next_fwd_id: AtomicU64::new(1),
             shutdown_tx,
+            managed_by_app: AtomicBool::new(false),
+            active_app_clients: AtomicUsize::new(0),
+            saw_app_client: AtomicBool::new(false),
+            app_client_notify: Arc::new(Notify::new()),
         });
         let codec = codec_for(1).expect("codec v1");
         let res = hub

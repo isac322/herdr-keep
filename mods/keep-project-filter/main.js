@@ -16,7 +16,6 @@ import {
   markPopupClosed,
   closePopupAction,
   zedRailRow,
-  zedColHead,
   zedIconBtn,
   zedPopupFrame,
   captureAnchorBounds,
@@ -67,13 +66,13 @@ export default class KeepProjectFilter extends View {
       closePopupAction(props());
     };
 
-    const pfContentH = entries.length * 36 + 8;
-    const pfMaxH = 380;
+    const pfContentH = entries.length * 28 + 6;
+    const pfMaxH = 340;
     const pfNeedsScroll = pfContentH > pfMaxH;
 
     return zedPopupFrame(c, {
       id: "keep-project-filter-popup",
-      width: 296,
+      width: UI.popupFilterW,
       onDismiss: () => closePopupAction(props()),
       focusHandle: this.handle,
       onKeyDown: (ev, c2) => {
@@ -91,19 +90,31 @@ export default class KeepProjectFilter extends View {
       child: v_flex()
         .w_full()
         .bg(c.popover)
-        .child(zedColHead(c, t("filter.title"), `${projects.length}`))
+        .child(
+          h_flex()
+            .flex_none()
+            .w_full()
+            .h(26)
+            .px(9)
+            .bg(c.chrome)
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).truncate().child(String(t("filter.title") || "").toUpperCase()))
+            .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(`${projects.length}`))
+        )
         .child(
           v_flex()
             .id("pf-list")
             .w_full()
             .when(pfNeedsScroll, (el) => el.h(pfMaxH).overflow_hidden().overflow_y_scrollbar())
-            .py(4)
+            .py(3)
             .gap(0)
             .child(
               zedRailRow(c, {
                 id: "pf-all",
-                h: 36,
-                px: 12,
+                h: 28,
+                px: 9,
                 railColor: !active ? c.selRail : "#00000000",
                 bg: !active ? c.selected : this.at === 0 ? c.hover : "#00000000",
                 hoverBg: !active ? c.selected : c.hover,
@@ -113,7 +124,7 @@ export default class KeepProjectFilter extends View {
                   .items_center()
                   .justify_between()
                   .child(div().text_size(UI.fsControl).font_medium().text_color(!active ? c.fg : c.muted).child(t("filter.allProjects")))
-                  .when(!active, (el) => el.child(svg(I("check")).w(14).h(14).text_color(c.done))),
+                  .when(!active, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.done))),
               })
             )
             .children(
@@ -130,7 +141,7 @@ export default class KeepProjectFilter extends View {
                     pressState: { bounds, suppressOpen: false },
                     bounds,
                     mod: "keep-context-menu",
-                    width: 308,
+                    width: UI.popupMenuW,
                     align: "right",
                     props: {
                       mode: "project",
@@ -146,8 +157,8 @@ export default class KeepProjectFilter extends View {
                 };
                 return zedRailRow(c, {
                   id: `pf-${p.key}`,
-                  h: 36,
-                  px: 12,
+                  h: 28,
+                  px: 9,
                   railColor: isSel ? c.selRail : "#00000000",
                   bg: isSel ? c.selected : isKey ? c.hover : i % 2 === 1 ? c.rowAlt : "#00000000",
                   hoverBg: isSel ? c.selected : c.hover,
@@ -157,30 +168,30 @@ export default class KeepProjectFilter extends View {
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(8)
+                    .gap(6)
                     .child(
                       h_flex()
                         .flex_1()
-                        .gap(8)
+                        .gap(6)
                         .items_center()
                         .min_w(0)
-                        .child(renderProjectIcon(dispName, { isScratch: isScratchProj, size: 16, c, color: p.color, faviconPath: p.faviconPath }))
+                        .child(renderProjectIcon(dispName, { isScratch: isScratchProj, size: 14, c, color: p.color, faviconPath: p.faviconPath }))
                         .child(div().text_size(UI.fsControl).font_medium().text_color(isSel ? c.fg : c.muted).truncate().child(p.machine ? `${dispName} @${p.machine}` : dispName))
                     )
                     .child(
                       h_flex()
                         .flex_none()
                         .items_center()
-                        .gap(4)
-                        .when(isSel, (el) => el.child(svg(I("check")).w(14).h(14).text_color(c.done)))
+                        .gap(3)
+                        .when(isSel, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.done)))
                         .when(!isScratchProj, (el) =>
                           el.child(
                             zedIconBtn(c, {
                               id: menuTriggerId,
                               icon: "more-vertical",
                               tip: t("sidebar.projectMenuTip"),
-                              size: 26,
-                              iconSize: 14,
+                              size: 22,
+                              iconSize: 13,
                               quiet: true,
                               onMouseDown: (ev) => {
                                 this._menuBounds = captureAnchorBounds(ev);

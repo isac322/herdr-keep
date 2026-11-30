@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, spaces, focused, nextCommand } from "herdr";
-import { C, I, UI, t, agentMeta, renderAgentIcon, getState, getSettings, formatRelativeAge, unsettleThread, resumeThread, deleteThread, copyToClipboard, lookupThreadMeta, normalizeTabId, zedBtn, zedPill, zedColHead, zedDlgFoot, zedFloatCard } from "./keep_core.js";
+import { C, I, UI, hostCodeFont, t, agentMeta, renderAgentIcon, getState, getSettings, formatRelativeAge, unsettleThread, resumeThread, deleteThread, copyToClipboard, lookupThreadMeta, normalizeTabId, zedBtn, zedPill, zedColHead, zedDlgFoot, zedFloatCard } from "./keep_core.js";
 
 export default class KeepDormant extends View {
   init(_props, cx) {
@@ -127,7 +127,17 @@ export default class KeepDormant extends View {
                     .py(12)
                     .bg(c.codeBg)
                     .gap(4)
-                    .children(lines.map((line) => div().text_size(13).text_color(c.muted).truncate().child(line)))
+                    .children((() => {
+                      const cf = hostCodeFont();
+                      return lines.map((line) =>
+                        div()
+                          .when(Boolean(cf.family), (el2) => el2.font_family(cf.family))
+                          .text_size(Math.min(cf.size, UI.fsBody))
+                          .text_color(c.muted)
+                          .truncate()
+                          .child(line)
+                      );
+                    })())
                 )
             )
             // Borderless zebra workspace & session metadata rows
@@ -199,19 +209,53 @@ export default class KeepDormant extends View {
                     )
                 )
             )
-            // Flush footer
+            // Flush footer (Option C: left = keyboard hint, right = edge-flush actions)
             .child(
               zedDlgFoot(c, {
-                leftEl: h_flex()
-                  .gap(8)
-                  .items_center()
+                leftEl: div()
+                  .text_size(UI.fsMeta)
+                  .text_color(c.dim)
+                  .truncate()
+                  .child(settled ? t("dormant.footerHintSettled") : t("dormant.footerHint")),
+                rightEl: h_flex()
+                  .h_full()
+                  .items_stretch()
+                  .gap(0)
+                  .child(
+                    zedBtn(c, {
+                      id: "dormant-delete",
+                      label: t("common.delete"),
+                      icon: "trash",
+                      variant: "dangerGhost",
+                      flush: true,
+                      minW: 88,
+                      onClick: () => {
+                        if (tabId) deleteThread(tabId);
+                      },
+                    })
+                  )
+                  .when(settled, (el) =>
+                    el.child(
+                      zedBtn(c, {
+                        id: "dormant-resume-keep",
+                        label: t("dormant.resumeHere"),
+                        variant: "default",
+                        flush: true,
+                        minW: 96,
+                        onClick: () => {
+                          if (tabId) resumeThread(tabId, snap);
+                        },
+                      })
+                    )
+                  )
                   .child(
                     zedBtn(c, {
                       id: "dormant-resume-primary",
                       label: settled ? t("dormant.unsettleAndResume") : t("dormant.resumeSession"),
                       icon: "play",
                       variant: "primary",
-                      minW: 140,
+                      flush: true,
+                      minW: 124,
                       onClick: () => {
                         if (!tabId) return;
                         if (settled) {
@@ -222,31 +266,7 @@ export default class KeepDormant extends View {
                         }
                       },
                     })
-                  )
-                  .when(settled, (el) =>
-                    el.child(
-                      zedBtn(c, {
-                        id: "dormant-resume-keep",
-                        label: t("dormant.resumeHere"),
-                        variant: "default",
-                        minW: 108,
-                        onClick: () => {
-                          if (tabId) resumeThread(tabId, snap);
-                        },
-                      })
-                    )
                   ),
-                rightEl: zedBtn(c, {
-                  id: "dormant-delete",
-                  label: t("common.delete"),
-                  icon: "trash",
-                  variant: "dangerGhost",
-                  flush: true,
-                  minW: 92,
-                  onClick: () => {
-                    if (tabId) deleteThread(tabId);
-                  },
-                }),
               })
             ),
         })

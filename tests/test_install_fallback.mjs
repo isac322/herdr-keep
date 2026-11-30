@@ -135,11 +135,20 @@ function setTreeWritable(rootDir, writable) {
 
 const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-install-fb-")));
 let server;
+let sharedIsoRoot;
 
 try {
   const goodPkg = buildTarGzWithBinary(tmpRoot, "good", DAEMON_BIN);
   const badPkg = buildTarGzWithBinary(tmpRoot, "corrupt", Buffer.from("#!/bin/sh\necho bad >&2\nexit 2\n"));
   const noCargoPath = buildPathWithoutCargo(tmpRoot);
+  const shortTmpBase = fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
+  sharedIsoRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(shortTmpBase, "hkfb-")));
+  const baseTestEnv = {
+    ...process.env,
+    PATH: noCargoPath,
+    HERDR_KEEPD_STATE_DIR: path.join(sharedIsoRoot, "state"),
+    HERDR_CORE_SOCK: path.join(sharedIsoRoot, "core.sock"),
+  };
 
   let mode = "ok";
   server = http.createServer((req, res) => {
@@ -181,7 +190,7 @@ try {
     await execFileAsync(
       PYTHON,
       [installScript, "--app-home", appHome, "--release-base-url", baseUrl, "--no-check", "--no-keys", "--no-programs"],
-      { cwd: REPO_ROOT, env: { ...process.env, PATH: noCargoPath } }
+      { cwd: REPO_ROOT, env: baseTestEnv }
     );
     const ledger = readLedger(appHome);
     assert.equal(ledger.daemonSource, "github-release", "Tier 1 records daemonSource=github-release");
@@ -200,7 +209,7 @@ try {
     await execFileAsync(
       PYTHON,
       [installScript, "--app-home", appHome, "--daemon-only", "--release-base-url", baseUrl],
-      { cwd: REPO_ROOT, env: { ...process.env, PATH: noCargoPath } }
+      { cwd: REPO_ROOT, env: baseTestEnv }
     );
     const ledger = readLedger(appHome);
     assert.equal(ledger.daemonSource, "script-fallback", "Bad checksum without cargo falls back to script-fallback");
@@ -255,7 +264,7 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
     await execFileAsync(
       PYTHON,
       [path.join(fakeRepo, "scripts", "install.py"), "--app-home", appHome, "--daemon-only", "--release-base-url", baseUrl],
-      { cwd: fakeRepo, env: { ...process.env, PATH: `${fakeCargoDir}${path.delimiter}${noCargoPath}` } }
+      { cwd: fakeRepo, env: { ...baseTestEnv, PATH: `${fakeCargoDir}${path.delimiter}${noCargoPath}` } }
     );
     const ledger = readLedger(appHome);
     assert.equal(ledger.daemonSource, "cargo-local", "Tier 1 failure with cargo present falls back to cargo-local");
@@ -272,7 +281,7 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
     await execFileAsync(
       PYTHON,
       [installScript, "--app-home", appHome, "--daemon-only", "--release-base-url", baseUrl],
-      { cwd: REPO_ROOT, env: { ...process.env, PATH: noCargoPath } }
+      { cwd: REPO_ROOT, env: baseTestEnv }
     );
     const ledger = readLedger(appHome);
     assert.equal(ledger.daemonSource, "script-fallback", "Incompatible/corrupt binary rejected by smoke check falls back to script-fallback");
@@ -298,7 +307,7 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
       await execFileAsync(
         PYTHON,
         [roInstallScript, "--app-home", appHome, "--prebuilt-bin", DAEMON_BIN, "--no-check", "--no-keys", "--no-programs"],
-        { cwd: roRepo, env: { ...process.env, PATH: noCargoPath } }
+        { cwd: roRepo, env: baseTestEnv }
       );
       for (const rel of [
         path.join("bin", "herdr-hook-json.sh"),
@@ -322,7 +331,7 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
       await execFileAsync(
         PYTHON,
         [roInstallScript, "--app-home", daemonOnlyHome, "--daemon-only", "--prebuilt-bin", DAEMON_BIN, "--no-check"],
-        { cwd: roRepo, env: { ...process.env, PATH: noCargoPath } }
+        { cwd: roRepo, env: baseTestEnv }
       );
       assert.equal(
         fs.existsSync(path.join(daemonOnlyHome, "bin", "herdr-hook-json.sh")),
@@ -333,7 +342,7 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
 
     await execFileAsync(PYTHON, [roUninstallScript, "--app-home", appHome], {
       cwd: roRepo,
-      env: { ...process.env, PATH: noCargoPath },
+      env: baseTestEnv,
     });
     console.log("PASS Install-5: Read-only source tree reinstall and uninstall succeed idempotently");
   }
@@ -397,4 +406,7 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
   if (server) server.close();
   setTreeWritable(tmpRoot, true);
   fs.rmSync(tmpRoot, { recursive: true, force: true });
+  if (sharedIsoRoot) {
+    fs.rmSync(sharedIsoRoot, { recursive: true, force: true });
+  }
 }

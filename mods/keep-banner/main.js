@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { focused, spaces, layout } from "herdr";
-import { C, I, UI, t, getState, getSettings, findLayoutNode, formatTimeLeft, formatTimeClock, formatRelativeAge, wakeThread, unsettleThread, dismissWoke, resumeThread, getDaemonStatus, getDaemonPeers, reconnectDaemon, refreshDaemonPeers, openSettingsDialog, CLIENT_SCHEMA_VERSION, zedBtn } from "./keep_core.js";
+import { C, I, UI, t, getState, getSettings, findLayoutNode, formatTimeLeft, formatTimeClock, formatRelativeAge, wakeThread, unsettleThread, dismissWoke, resumeThread, getDaemonStatus, getDaemonPeers, formatLocalMachineScope, reconnectDaemon, refreshDaemonPeers, openSettingsDialog, CLIENT_SCHEMA_VERSION, zedBtn } from "./keep_core.js";
 
 export default class KeepBanner extends View {
   render(_cx) {
@@ -14,8 +14,25 @@ export default class KeepBanner extends View {
     const st = getState();
     const dStatus = getDaemonStatus();
     const dPeers = getDaemonPeers();
+    const localHost = formatLocalMachineScope();
+    const allSpaces = spaces();
+    const f = focused();
+    const tabId = f?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((tb) => tb.active)?.id || null;
+    const activeSpace = tabId ? allSpaces.find((sp) => sp.tabs?.some((tb) => tb.id === tabId)) : null;
+    const activeMeta = tabId ? st.threads[tabId] : null;
+    const activeMachine = activeSpace?.machine ?? activeMeta?.snapshot?.machine ?? null;
     const mismatchPeer = dPeers.find((p) => p?.protocol_mismatch);
     const notInstalledPeers = dPeers.filter((p) => p?.state === "not_installed" || p?.error_code === "not_installed");
+    const activeDisconnectedPeer = activeMachine
+      ? dPeers.find(
+          (p) =>
+            p?.name === activeMachine &&
+            !p?.protocol_mismatch &&
+            p?.state !== "not_installed" &&
+            p?.error_code !== "not_installed" &&
+            (p?.state === "unreachable" || p?.state === "reconnecting" || p?.state === "offline")
+        )
+      : null;
 
     let bg = c.chrome;
     let iconName = "moon";
@@ -32,18 +49,19 @@ export default class KeepBanner extends View {
       textColor = c.error || c.blocked;
       const rng = dStatus.serverSchemaRange || { min: "?", max: "?" };
       const vars = {
+        host: localHost,
         min: rng.min,
         max: rng.max,
         client: dStatus.clientSchema || CLIENT_SCHEMA_VERSION,
       };
-      msg = dStatus.errorCode === "client_too_old" ? t("daemon.clientTooOld", vars) : t("daemon.serverTooOld", vars);
+      msg = dStatus.errorCode === "client_too_old" ? t("daemon.clientTooOldOn", vars) : t("daemon.serverTooOldOn", vars);
       primaryBtn = zedBtn(c, { id: "banner-daemon-reconnect", label: t("daemon.reconnect"), variant: "default", size: "sm", minW: 84, onClick: () => reconnectDaemon() });
     } else if (dStatus.status === "disconnected" && (dStatus.errorCode === "daemon_offline" || dStatus.errorCode === "connect_failed")) {
       bg = c.blockedSurface;
       iconName = "plug-zap";
       iconColor = c.blocked;
       textColor = c.blocked;
-      msg = t("daemon.offline");
+      msg = t("daemon.offlineOn", { host: localHost });
       primaryBtn = zedBtn(c, { id: "banner-daemon-reconnect", label: t("daemon.reconnect"), variant: "warn", size: "sm", minW: 84, onClick: () => reconnectDaemon() });
     } else if (mismatchPeer) {
       bg = c.blockedSurface;
@@ -87,10 +105,35 @@ export default class KeepBanner extends View {
         minW: 84,
         onClick: () => openSettingsDialog({ tab: "machines" }),
       });
+    } else if (activeDisconnectedPeer) {
+      bg = c.blockedSurface;
+      iconName = "plug-zap";
+      iconColor = c.blocked;
+      textColor = c.blocked;
+      msg = t("daemon.peerDisconnected", {
+        name: activeDisconnectedPeer.name || activeMachine,
+        state: activeDisconnectedPeer.error_code || activeDisconnectedPeer.state || "offline",
+      });
+      secondaryBtn = zedBtn(c, {
+        id: "banner-refresh-peers",
+        label: t("common.refresh"),
+        variant: "default",
+        size: "sm",
+        minW: 72,
+        onClick: (_e, cx) => {
+          refreshDaemonPeers().then(() => cx?.notify?.()).catch(() => {});
+        },
+      });
+      primaryBtn = zedBtn(c, {
+        id: "banner-open-machines",
+        label: t("daemon.openMachines"),
+        variant: "warn",
+        size: "sm",
+        minW: 84,
+        onClick: () => openSettingsDialog({ tab: "machines" }),
+      });
     } else {
-      const f = focused();
-      const tabId = f?.tab || spaces().flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id;
-      const meta = tabId ? st.threads[tabId] : null;
+      const meta = activeMeta;
       const now = Date.now();
       if (!meta) return div();
 

@@ -278,7 +278,7 @@ export default class KeepHeader extends View {
                     triggerId: "hdr-title",
                     pressState: this._titlePress,
                     mod: "keep-context-menu",
-                    width: 308,
+                    width: UI.popupMenuW,
                     align: "left",
                     props: { tabId: tab.id, spaceId: sp.id },
                   });
@@ -331,60 +331,73 @@ export default class KeepHeader extends View {
           .flex_none()
           .gap(3)
           .items_center()
-          .when(Boolean(primaryBtn), (el) => el.child(div().mr(4).child(primaryBtn)))
           .child(
-            zedIconBtn(c, {
-              id: "hdr-pin",
-              icon: info.pinned ? "pin-off" : "pin",
-              tip: tipWithKey(info.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"), "keep-sidebar.toggle_pin"),
-              active: info.pinned,
-              activeColor: c.fg,
-              quiet,
-              onClick: () => (info.pinned ? unpinThread(tab.id) : pinThread(tab.id)),
-            })
+            h_flex()
+              .id("hdr-state-track")
+              .flex_none()
+              .items_center()
+              .gap(3)
+              .px(3)
+              .py(2)
+              .rounded(6)
+              .bg(c.raised)
+              .border_1()
+              .border_color(c.border)
+              .when(Boolean(primaryBtn), (el) => el.child(div().mr(2).child(primaryBtn)))
+              .child(
+                zedIconBtn(c, {
+                  id: "hdr-pin",
+                  icon: info.pinned ? "pin-off" : "pin",
+                  tip: tipWithKey(info.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"), "keep-sidebar.toggle_pin"),
+                  active: info.pinned,
+                  activeColor: c.fg,
+                  quiet,
+                  onClick: () => (info.pinned ? unpinThread(tab.id) : pinThread(tab.id)),
+                })
+              )
+              .child(
+                zedIconBtn(c, {
+                  id: "hdr-snooze",
+                  icon: "alarm-clock",
+                  tip: tipWithKey(info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"), "keep-sidebar.open_snooze"),
+                  active: info.snoozedActive,
+                  activeColor: c.blocked,
+                  quiet,
+                  onMouseDown: (ev) => {
+                    this._snoozePress = capturePopupTriggerPress("hdr-snooze", ev);
+                  },
+                  onClick: () => {
+                    if (info.snoozedActive) {
+                      wakeThread(tab.id);
+                    } else {
+                      toggleAnchoredPopup({
+                        triggerId: "hdr-snooze",
+                        pressState: this._snoozePress,
+                        mod: "keep-snooze",
+                        width: UI.popupSnoozeW,
+                        align: "right",
+                        props: { tabId: tab.id, title: info.title },
+                      });
+                      this._snoozePress = null;
+                    }
+                  },
+                })
+              )
+              .when(!primaryBtn || info.snoozedActive, (el) =>
+                el.child(
+                  zedIconBtn(c, {
+                    id: "hdr-settle",
+                    icon: info.settled ? "rotate-ccw" : "circle-check",
+                    tip: tipWithKey(info.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"), "keep-sidebar.toggle_settle"),
+                    active: info.settled,
+                    activeColor: c.done,
+                    quiet,
+                    onClick: () => (info.settled ? unsettleThread(tab.id) : settleThread(tab.id, "manual")),
+                  })
+                )
+              )
           )
-          .child(
-            zedIconBtn(c, {
-              id: "hdr-snooze",
-              icon: "alarm-clock",
-              tip: tipWithKey(info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"), "keep-sidebar.open_snooze"),
-              active: info.snoozedActive,
-              activeColor: c.blocked,
-              quiet,
-              onMouseDown: (ev) => {
-                this._snoozePress = capturePopupTriggerPress("hdr-snooze", ev);
-              },
-              onClick: () => {
-                if (info.snoozedActive) {
-                  wakeThread(tab.id);
-                } else {
-                  toggleAnchoredPopup({
-                    triggerId: "hdr-snooze",
-                    pressState: this._snoozePress,
-                    mod: "keep-snooze",
-                    width: 324,
-                    align: "right",
-                    props: { tabId: tab.id, title: info.title },
-                  });
-                  this._snoozePress = null;
-                }
-              },
-            })
-          )
-          .when(!primaryBtn || info.snoozedActive, (el) =>
-            el.child(
-              zedIconBtn(c, {
-                id: "hdr-settle",
-                icon: info.settled ? "rotate-ccw" : "circle-check",
-                tip: tipWithKey(info.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"), "keep-sidebar.toggle_settle"),
-                active: info.settled,
-                activeColor: c.done,
-                quiet,
-                onClick: () => (info.settled ? unsettleThread(tab.id) : settleThread(tab.id, "manual")),
-              })
-            )
-          )
-          .child(div().w(6))
+          .child(div().id("hdr-state-divider").flex_none().w(1).h(18).mx(5).bg(c.border))
           .child(
             zedIconBtn(c, {
               id: "hdr-split-term",
@@ -424,7 +437,7 @@ export default class KeepHeader extends View {
                   triggerId: "hdr-more",
                   pressState: this._morePress,
                   mod: "keep-context-menu",
-                  width: 308,
+                  width: UI.popupMenuW,
                   align: "right",
                   props: { tabId: tab.id, spaceId: sp.id },
                 });

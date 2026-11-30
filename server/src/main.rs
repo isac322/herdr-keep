@@ -41,6 +41,14 @@ enum Commands {
         /// Spawn detached in background and exit once ws.json / daemon.sock are ready
         #[arg(long)]
         daemon: bool,
+        /// Auto-exit once all herdr-app WebSocket clients disconnect (or parent app PID exits)
+        #[arg(long)]
+        managed_by_app: bool,
+        /// Seconds after the last herdr-app disconnect before managed daemon exits (default: 5)
+        #[arg(long)]
+        idle_exit_secs: Option<u64>,
+        #[arg(long, hide = true)]
+        watch_pid: Option<u32>,
     },
     /// Speak versioned NDJSON protocol over stdin/stdout (used by ssh <target> herdr-keepd connect)
     Connect {
@@ -93,12 +101,169 @@ enum Commands {
     Session { agent: String, cwd: Option<String> },
 }
 
-fn spawn_detached_daemon(paths: &DaemonPaths) -> Result<(), String> {
+#[derive(Clone, Default)]
+struct ServeLifecycleOpts {
+    managed_by_app: bool,
+    idle_exit_secs: Option<u64>,
+    watch_pid: Option<u32>,
+}
+
+fn resolve_app_watch_pid(opts: &ServeLifecycleOpts) -> Option<u32> {
+    if let Some(pid) = opts.watch_pid {
+        return (pid > 1).then_some(pid);
+    }
+    #[cfg(unix)]
+    if opts.managed_by_app {
+        let ppid = std::os::unix::process::parent_id();
+        return (ppid > 1).then_some(ppid);
+    }
+    None
+}
+
+fn spawn_app_lifecycle_watchdog(hub: std::sync::Arc<Hub>, opts: ServeLifecycleOpts) {
+    if !opts.managed_by_app {
+        return;
+    }
+    let idle_secs = opts.idle_exit_secs.unwrap_or(5).max(1);
+    let startup_grace_secs = if opts.idle_exit_secs.is_some_and(|s| s < 5) {
+        idle_secs.saturating_mul(4).max(5)
+    } else {
+        idle_secs.saturating_mul(3).max(30)
+    };
+    let notify = hub.app_client_notify();
+    let mut shutdown_rx = hub.subscribe_shutdown();
+
+    tokio::spawn(async move {
+        // Phase 1: allow initial WebSocket connection before enforcing idle exit.
+        let startup_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(startup_grace_secs);
+        loop {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            if hub.saw_app_client() {
+                break;
+            }
+            let notified = notify.notified();
+            if hub.saw_app_client() {
+                break;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep_until(startup_deadline) => {
+                    if !hub.saw_app_client() {
+                        tracing::info!("managed-by-app startup grace elapsed with no herdr-app client; shutting down");
+                        hub.shutdown();
+                        return;
+                    }
+                }
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: validate watched parent PID once an app client is active (ignores transient wrappers).
+        let watch_pid = opts
+            .watch_pid
+            .filter(|&p| p > 1 && platform::is_process_alive(p));
+
+        let mut zero_since: Option<tokio::time::Instant> = None;
+        loop {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            if let Some(wp) = watch_pid {
+                if !platform::is_process_alive(wp) {
+                    tracing::info!(
+                        pid = wp,
+                        "watched herdr-app PID exited; shutting down managed daemon"
+                    );
+                    hub.shutdown();
+                    return;
+                }
+            }
+
+            if hub.active_app_client_count() == 0 {
+                let deadline = *zero_since.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + Duration::from_secs(idle_secs)
+                });
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::info!(
+                        idle_secs,
+                        "all herdr-app clients disconnected; shutting down managed daemon"
+                    );
+                    hub.shutdown();
+                    return;
+                }
+                let notified = notify.notified();
+                if hub.active_app_client_count() > 0 {
+                    zero_since = None;
+                    continue;
+                }
+                let poll_step = tokio::time::Instant::now() + Duration::from_secs(1);
+                let next_wake = if watch_pid.is_some() {
+                    deadline.min(poll_step)
+                } else {
+                    deadline
+                };
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(next_wake) => {}
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                zero_since = None;
+                let notified = notify.notified();
+                if hub.active_app_client_count() == 0 {
+                    continue;
+                }
+                if watch_pid.is_some() {
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        _ = notified => {}
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_detached_daemon(paths: &DaemonPaths, opts: &ServeLifecycleOpts) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.arg("serve").arg("--session").arg(&paths.session);
     if let Some(p) = paths.bind_port {
         cmd.arg("--port").arg(p.to_string());
+    }
+    if opts.managed_by_app {
+        cmd.arg("--managed-by-app");
+        if let Some(secs) = opts.idle_exit_secs {
+            cmd.arg("--idle-exit-secs").arg(secs.to_string());
+        }
+        if let Some(wp) = resolve_app_watch_pid(opts) {
+            cmd.arg("--watch-pid").arg(wp.to_string());
+        }
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -109,7 +274,11 @@ fn spawn_detached_daemon(paths: &DaemonPaths) -> Result<(), String> {
     Ok(())
 }
 
-async fn ensure_daemon_running(paths: &DaemonPaths, allow_autostart: bool) -> Result<(), String> {
+async fn ensure_daemon_running(
+    paths: &DaemonPaths,
+    allow_autostart: bool,
+    opts: &ServeLifecycleOpts,
+) -> Result<(), String> {
     if platform::connect_local(&paths.daemon_sock_path)
         .await
         .is_ok()
@@ -122,7 +291,7 @@ async fn ensure_daemon_running(paths: &DaemonPaths, allow_autostart: bool) -> Re
             paths.daemon_sock_path.display()
         ));
     }
-    spawn_detached_daemon(paths)?;
+    spawn_detached_daemon(paths, opts)?;
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if platform::connect_local(&paths.daemon_sock_path)
@@ -200,7 +369,7 @@ async fn acquire_daemon_lock(paths: &DaemonPaths) -> Result<Option<fs::File>, St
     }
 }
 
-async fn run_serve(paths: DaemonPaths) -> i32 {
+async fn run_serve(paths: DaemonPaths, opts: ServeLifecycleOpts) -> i32 {
     let _lock_file = match acquire_daemon_lock(&paths).await {
         Ok(Some(f)) => f,
         Ok(None) => return 0,
@@ -216,6 +385,7 @@ async fn run_serve(paths: DaemonPaths) -> i32 {
             return 1;
         }
     };
+    hub.set_managed_by_app(opts.managed_by_app);
     let port = match ws_server::start_servers(hub.clone()).await {
         Ok(p) => p,
         Err(e) => {
@@ -223,6 +393,7 @@ async fn run_serve(paths: DaemonPaths) -> i32 {
             return 1;
         }
     };
+    spawn_app_lifecycle_watchdog(hub.clone(), opts);
     tracing::info!(
         "herdr-keepd {} listening on ws://127.0.0.1:{}/ws and {}",
         SERVER_RELEASE_VERSION,
@@ -267,7 +438,9 @@ async fn run_serve(paths: DaemonPaths) -> i32 {
 }
 
 async fn run_connect(paths: DaemonPaths, no_autostart: bool) -> i32 {
-    if let Err(e) = ensure_daemon_running(&paths, !no_autostart).await {
+    if let Err(e) =
+        ensure_daemon_running(&paths, !no_autostart, &ServeLifecycleOpts::default()).await
+    {
         eprintln!("{}", e);
         return 1;
     }
@@ -342,12 +515,18 @@ async fn run_status(paths: DaemonPaths, as_json: bool) -> i32 {
                 .and_then(|s| s.trim().parse::<u32>().ok())
         });
 
+    let managed_by_app = ws_val
+        .as_ref()
+        .and_then(|v| v.get("managed_by_app").and_then(|x| x.as_bool()))
+        .unwrap_or(false);
+
     let payload = json!({
         "running": sock_ok,
         "session": paths.session,
         "version": SERVER_RELEASE_VERSION,
         "schema_range": { "min": range.min, "max": range.max },
         "pid": pid,
+        "managed_by_app": managed_by_app,
         "state_dir": paths.state_dir,
         "socket": paths.daemon_sock_path,
         "ws": ws_val,
@@ -412,8 +591,16 @@ async fn main() {
             session,
             port,
             daemon,
+            managed_by_app,
+            idle_exit_secs,
+            watch_pid,
         } => {
             let paths = DaemonPaths::resolve(session.as_deref(), port);
+            let opts = ServeLifecycleOpts {
+                managed_by_app,
+                idle_exit_secs,
+                watch_pid,
+            };
             if daemon {
                 let no_daemon_paths = DaemonPaths {
                     bind_port: port,
@@ -425,7 +612,7 @@ async fn main() {
                 {
                     0
                 } else {
-                    match ensure_daemon_running(&no_daemon_paths, true).await {
+                    match ensure_daemon_running(&no_daemon_paths, true, &opts).await {
                         Ok(()) => 0,
                         Err(e) => {
                             eprintln!("{}", e);
@@ -434,7 +621,7 @@ async fn main() {
                     }
                 }
             } else {
-                run_serve(paths).await
+                run_serve(paths, opts).await
             }
         }
         Commands::Connect {
