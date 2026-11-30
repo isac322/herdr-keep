@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, spaces, focused, nextCommand } from "herdr";
-import { C, I, UI, hostCodeFont, t, bindModTimerContext, agentMeta, renderAgentIcon, getState, getSettings, formatRelativeAge, unsettleThread, resumeThread, deleteThread, copyToClipboard, lookupThreadMeta, normalizeTabId, zedBtn, zedPill, zedColHead, zedDlgFoot, zedFloatCard } from "./keep_core.js";
+import { C, I, UI, hostCodeFont, t, bindModTimerContext, agentMeta, renderAgentIcon, getState, getSettings, formatRelativeAge, unsettleThread, resumeThread, deleteThread, copyToClipboard, lookupThreadMeta, normalizeTabId, zedBtn, zedPill } from "./keep_core.js";
 
 export default class KeepDormant extends View {
   init(_props, cx) {
@@ -79,209 +79,296 @@ export default class KeepDormant extends View {
     const settled = Boolean(meta?.settled ?? tabObj?.settled);
     const snoozed = meta?.snoozedUntil != null && meta.snoozedUntil > Date.now() && !meta?.wokeFromSnooze;
     const unloadedAge = meta?.unloadedAt ? formatRelativeAge(meta.unloadedAt, s.timestampFormat) : snap.capturedAt ? formatRelativeAge(snap.capturedAt, s.timestampFormat) : t("common.justNow");
-    const lines = snap.previewLines.slice(-8);
+    const lines = snap.previewLines.slice(-14);
     const statusLabel = settled ? t("dormant.statusSettled") : snoozed ? t("dormant.statusSnoozed") : t("dormant.statusSleeping");
+    const stripDetail = settled ? t("dormant.stripSettled") : snoozed ? t("dormant.stripSnoozed") : t("dormant.stripSuspended");
+    const displayTitle = snap.title || meta?.title || t("common.thread");
+    const cf = hostCodeFont();
+    const withMonoFont = (el) => el.when(Boolean(cf.family), (e2) => e2.font_family(cf.family));
+    const triggerResume = (keepSettled = false) => {
+      if (!tabId) return;
+      if (settled && !keepSettled) {
+        unsettleThread(tabId, { skipAutoResume: true });
+      }
+      resumeThread(tabId, snap);
+    };
+    const renderSpecRow = (label, valueEl) =>
+      h_flex()
+        .w_full()
+        .items_center()
+        .gap(12)
+        .child(div().w(72).flex_none().text_size(UI.fsSub).text_color(c.dim).child(label))
+        .child(div().flex_1().min_w(0).child(valueEl));
 
     return v_flex()
+      .id("keep-dormant-pane")
       .size_full()
-      .bg(c.background)
-      .items_center()
-      .justify_center()
-      .p(24)
+      .bg(c.codeBg)
       .track_focus(this.handle)
       .on_key_down((ev, _cx) => {
         if ((ev.key === "enter" || ev.key === "r") && tabId) {
-          if (settled) {
-            unsettleThread(tabId, { skipAutoResume: true });
-            resumeThread(tabId, snap);
-          } else {
-            resumeThread(tabId, snap);
-          }
+          triggerResume(false);
         }
       })
+      // 1) Top full-width 40px status strip
       .child(
-        zedFloatCard(c, {
-          id: "keep-dormant-card",
-          width: 600,
-          maxW: "95%",
-          radius: 8,
-          bg: c.popover,
-          stopProp: false,
-          child: v_flex()
-            .w_full()
-            // Header band (Variation C stepped chrome)
-            .child(
-              h_flex()
-                .h(46)
-                .px(16)
-                .bg(c.chrome)
-                .items_center()
-                .justify_between()
-                .gap(10)
-                .child(
-                  h_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(10)
-                    .items_center()
-                    .child(renderAgentIcon(am, 18, { c }))
-                    .child(div().text_size(UI.fsTitle).font_semibold().text_color(c.fg).truncate().child(snap.title || meta?.title || t("common.thread")))
+        h_flex()
+          .id("dormant-status-strip")
+          .flex_none()
+          .w_full()
+          .h(40)
+          .px(16)
+          .bg(c.chrome)
+          .border_b(1)
+          .border_color(c.borderSubtle)
+          .items_center()
+          .justify_between()
+          .gap(10)
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .items_center()
+              .gap(8)
+              .child(svg(I("moon")).w(14).h(14).flex_none().text_color(snoozed ? c.blocked : c.dim))
+              .child(div().flex_none().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(statusLabel))
+              .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.dim).truncate().child(`· ${stripDetail} · ${unloadedAge}`))
+          )
+          .child(
+            h_flex()
+              .flex_none()
+              .items_center()
+              .gap(6)
+              .child(
+                zedBtn(c, {
+                  id: "dormant-delete",
+                  label: t("common.delete"),
+                  icon: "trash",
+                  variant: "dangerGhost",
+                  size: "sm",
+                  onClick: () => {
+                    if (tabId) deleteThread(tabId);
+                  },
+                })
+              )
+              .when(settled, (el) =>
+                el.child(
+                  zedBtn(c, {
+                    id: "dormant-resume-keep",
+                    label: t("dormant.resumeHere"),
+                    variant: "default",
+                    size: "sm",
+                    onClick: () => triggerResume(true),
+                  })
                 )
-                .child(zedPill(c, { label: statusLabel, tone: snoozed ? "blocked" : "neutral" }))
-            )
-            // Snapshot band
-            .when(lines.length > 0, (el) =>
-              el
-                .child(zedColHead(c, t("dormant.lastSnapshot"), `${am.name} · ${unloadedAge}`))
+              )
+              .child(
+                zedBtn(c, {
+                  id: "dormant-resume-primary",
+                  label: settled ? t("dormant.unsettleAndResume") : t("dormant.resumeSession"),
+                  icon: "play",
+                  variant: "primary",
+                  size: "sm",
+                  onClick: () => triggerResume(false),
+                })
+              )
+          )
+      )
+      // 2) Full-bleed terminal viewport canvas
+      .child(
+        v_flex()
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .bg(c.codeBg)
+          .px(24)
+          .py(20)
+          .overflow_hidden()
+          .when(lines.length > 0, (el) =>
+            el
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(8)
+                  .mb(10)
+                  .child(renderAgentIcon(am, 14, { c }))
+                  .child(div().flex_none().text_size(UI.fsSub).font_medium().text_color(c.dim).child(`${t("dormant.lastSnapshot")} · ${am.name} · ${unloadedAge}`))
+                  .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.dim).truncate().child(`· ${displayTitle}`))
+              )
+              .child(
+                v_flex()
+                  .w_full()
+                  .gap(3)
+                  .children(
+                    lines.map((line) =>
+                      withMonoFont(div())
+                        .text_size(Math.min(cf.size, UI.fsBody))
+                        .text_color(c.muted)
+                        .truncate()
+                        .child(line)
+                    )
+                  )
+              )
+              .child(
+                h_flex()
+                  .mt(16)
+                  .pt(12)
+                  .border_t(1)
+                  .border_color(c.borderSubtle)
+                  .items_center()
+                  .justify_between()
+                  .gap(10)
+                  .child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .items_center()
+                      .gap(8)
+                      .child(withMonoFont(div()).flex_none().text_size(UI.fsControl).font_bold().text_color(c.accent).child("›"))
+                      .child(
+                        div()
+                          .flex_1()
+                          .min_w(0)
+                          .text_size(UI.fsSub)
+                          .text_color(c.dim)
+                          .truncate()
+                          .child(settled ? t("dormant.promptHintSettled") : t("dormant.promptHint"))
+                      )
+                  )
+                  .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(settled ? t("dormant.footerHintSettled") : t("dormant.footerHint")))
+              )
+          )
+          .when(lines.length === 0, (el) =>
+            el.child(
+              v_flex()
+                .w_full()
+                .max_w(540)
+                .gap(16)
                 .child(
                   v_flex()
-                    .px(16)
+                    .gap(5)
+                    .child(
+                      h_flex()
+                        .items_center()
+                        .gap(6)
+                        .child(svg(I("moon")).w(13).h(13).flex_none().text_color(c.dim))
+                        .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.dim).child(t("dormant.emptyKicker")))
+                    )
+                    .child(div().text_size(UI.fsTitle + 2).font_semibold().text_color(c.fg).truncate().child(displayTitle))
+                    .child(div().text_size(UI.fsBody).text_color(c.muted).child(t("dormant.emptyDesc")))
+                )
+                .child(
+                  v_flex()
+                    .w_full()
                     .py(12)
-                    .bg(c.codeBg)
-                    .gap(4)
-                    .children((() => {
-                      const cf = hostCodeFont();
-                      return lines.map((line) =>
-                        div()
-                          .when(Boolean(cf.family), (el2) => el2.font_family(cf.family))
-                          .text_size(Math.min(cf.size, UI.fsBody))
-                          .text_color(c.muted)
-                          .truncate()
-                          .child(line)
-                      );
-                    })())
-                )
-            )
-            // Borderless zebra workspace & session metadata rows
-            .child(
-              v_flex()
-                .bg(c.popover)
-                .child(
-                  h_flex()
-                    .px(16)
-                    .py(11)
-                    .items_center()
-                    .justify_between()
-                    .gap(10)
+                    .border_t(1)
+                    .border_b(1)
+                    .border_color(c.borderSubtle)
+                    .gap(8)
                     .child(
-                      h_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .gap(8)
-                        .items_center()
-                        .when(Boolean(snap.machine), (e2) => e2.child(zedPill(c, { label: `@${snap.machine}`, tone: "accent" })))
-                        .child(svg(I("folder")).w(15).h(15).text_color(c.dim))
-                        .child(div().text_size(UI.fsControl).text_color(c.muted).truncate().child(snap.cwd || "—"))
+                      renderSpecRow(
+                        t("dormant.specHost"),
+                        snap.machine
+                          ? h_flex().child(zedPill(c, { label: `@${snap.machine}`, tone: "accent" }))
+                          : div().text_size(UI.fsControl).text_color(c.fg).child(t("dormant.localHost"))
+                      )
                     )
-                    .when(Boolean(snap.branch), (e2) => e2.child(zedPill(c, { label: snap.branch, icon: "git-branch" })))
-                )
-                .child(
-                  h_flex()
-                    .px(16)
-                    .py(11)
-                    .bg(c.rowAlt)
-                    .items_center()
-                    .justify_between()
-                    .gap(10)
                     .child(
-                      h_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .gap(8)
-                        .items_center()
-                        .child(svg(I("cpu")).w(15).h(15).text_color(c.dim))
-                        .child(
-                          div()
-                            .text_size(UI.fsControl)
-                            .text_color(snap.sessionId || snap.sessionFile ? c.fg : c.dim)
-                            .truncate()
-                            .child(
-                              snap.sessionId
-                                ? `${snap.sessionId}`
-                                : snap.sessionFile
-                                  ? `${snap.sessionFile}`
-                                  : t("dormant.fallbackResume")
-                            )
-                        )
+                      renderSpecRow(
+                        t("dormant.specPath"),
+                        withMonoFont(div()).text_size(UI.fsControl).text_color(c.fg).truncate().child(snap.cwd || "—")
+                      )
                     )
-                    .when(Boolean(snap.sessionId), (e2) =>
+                    .when(Boolean(snap.branch), (e2) =>
                       e2.child(
-                        zedBtn(c, {
-                          id: "dormant-copy-sid",
-                          label: this.copied ? t("common.copied") : t("dormant.copyId"),
-                          size: "xs",
-                          minW: 78,
-                          onClick: (_e, cx) => {
-                            copyToClipboard(snap.sessionId, cx);
-                            this.copied = true;
-                            cx.notify();
-                          },
-                        })
+                        renderSpecRow(
+                          t("dormant.specBranch"),
+                          h_flex()
+                            .items_center()
+                            .gap(6)
+                            .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.dim))
+                            .child(div().text_size(UI.fsControl).text_color(c.fg).truncate().child(snap.branch))
+                        )
+                      )
+                    )
+                    .child(
+                      renderSpecRow(
+                        t("dormant.specResume"),
+                        h_flex()
+                          .flex_1()
+                          .min_w(0)
+                          .items_center()
+                          .gap(6)
+                          .child(renderAgentIcon(am, 14, { c }))
+                          .child(
+                            withMonoFont(div())
+                              .flex_1()
+                              .min_w(0)
+                              .text_size(UI.fsControl)
+                              .text_color(snap.sessionId || snap.sessionFile ? c.fg : c.dim)
+                              .truncate()
+                              .child(snap.sessionId ? `${am.name} · ${snap.sessionId}` : snap.sessionFile ? `${am.name} · ${snap.sessionFile}` : `${t("dormant.fallbackResume")} (${am.name})`)
+                          )
                       )
                     )
                 )
+                .child(div().text_size(UI.fsMeta).text_color(c.dim).child(settled ? t("dormant.footerHintSettled") : t("dormant.footerHint")))
             )
-            // Flush footer (Option C: left = keyboard hint, right = edge-flush actions)
-            .child(
-              zedDlgFoot(c, {
-                leftEl: div()
+          )
+      )
+      // 3) Bottom full-width 28px terminal statusline
+      .child(
+        h_flex()
+          .id("dormant-statusline")
+          .flex_none()
+          .w_full()
+          .h(28)
+          .px(14)
+          .bg(c.chrome)
+          .border_t(1)
+          .border_color(c.borderSubtle)
+          .items_center()
+          .justify_between()
+          .gap(10)
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .items_center()
+              .gap(8)
+              .when(Boolean(snap.machine), (e2) => e2.child(zedPill(c, { label: `@${snap.machine}`, tone: "accent" })))
+              .child(svg(I("folder")).w(13).h(13).flex_none().text_color(c.dim))
+              .child(withMonoFont(div()).flex_1().min_w(0).text_size(UI.fsMeta).text_color(c.muted).truncate().child(snap.cwd || "—"))
+              .when(Boolean(snap.branch), (e2) => e2.child(zedPill(c, { label: snap.branch, icon: "git-branch" })))
+          )
+          .child(
+            h_flex()
+              .flex_none()
+              .items_center()
+              .gap(8)
+              .child(
+                div()
+                  .flex_none()
                   .text_size(UI.fsMeta)
                   .text_color(c.dim)
-                  .truncate()
-                  .child(settled ? t("dormant.footerHintSettled") : t("dormant.footerHint")),
-                rightEl: h_flex()
-                  .h_full()
-                  .items_stretch()
-                  .gap(0)
-                  .child(
-                    zedBtn(c, {
-                      id: "dormant-delete",
-                      label: t("common.delete"),
-                      icon: "trash",
-                      variant: "dangerGhost",
-                      flush: true,
-                      minW: 88,
-                      onClick: () => {
-                        if (tabId) deleteThread(tabId);
-                      },
-                    })
-                  )
-                  .when(settled, (el) =>
-                    el.child(
-                      zedBtn(c, {
-                        id: "dormant-resume-keep",
-                        label: t("dormant.resumeHere"),
-                        variant: "default",
-                        flush: true,
-                        minW: 96,
-                        onClick: () => {
-                          if (tabId) resumeThread(tabId, snap);
-                        },
-                      })
-                    )
-                  )
-                  .child(
-                    zedBtn(c, {
-                      id: "dormant-resume-primary",
-                      label: settled ? t("dormant.unsettleAndResume") : t("dormant.resumeSession"),
-                      icon: "play",
-                      variant: "primary",
-                      flush: true,
-                      minW: 124,
-                      onClick: () => {
-                        if (!tabId) return;
-                        if (settled) {
-                          unsettleThread(tabId, { skipAutoResume: true });
-                          resumeThread(tabId, snap);
-                        } else {
-                          resumeThread(tabId, snap);
-                        }
-                      },
-                    })
-                  ),
-              })
-            ),
-        })
+                  .child(snap.sessionId ? `${am.name} · ${snap.sessionId.slice(0, 8)}…` : snap.sessionFile ? am.name : t("dormant.fallbackResume"))
+              )
+              .when(Boolean(snap.sessionId), (e2) =>
+                e2.child(
+                  zedBtn(c, {
+                    id: "dormant-copy-sid",
+                    label: this.copied ? t("common.copied") : t("dormant.copyId"),
+                    size: "xs",
+                    minW: 66,
+                    onClick: (_e, cx) => {
+                      copyToClipboard(snap.sessionId, cx);
+                      this.copied = true;
+                      cx.notify();
+                    },
+                  })
+                )
+              )
+          )
       );
   }
 }

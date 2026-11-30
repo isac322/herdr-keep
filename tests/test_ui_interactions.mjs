@@ -2348,18 +2348,25 @@ core.clearToast();
     const npBrowserCard = findCardProps(npBrowserTree, "keep-new-project-card");
     assert.equal(npBrowserCard?.w, 600, "keep-new-project folder browser width === 600");
     assert.equal(npBrowserCard?.h, 440, "keep-new-project folder browser height === 440");
+    const remHostHeader = findById(npBrowserTree, "fb-host-header")?.node;
+    assert.ok(remHostHeader, "Remote FolderBrowser renders fb-host-header bar");
+    const remHeaderTexts = collectText(remHostHeader).join(" ");
+    assert.ok(remHeaderTexts.includes("🌐 gpu-box"), `Remote FolderBrowser header shows emoji + lowercase host name, got: ${remHeaderTexts}`);
+    const remHostTextNode = remHostHeader?._meta?.children?.[0]?._meta?.children?.[1];
+    assert.ok(remHostTextNode && "flex_1" in remHostTextNode._meta.props && "min_w" in remHostTextNode._meta.props, "FolderBrowser host label uses flex_1 + min_w(0) so GPUI never collapses it to 0px");
     const remBrowserTexts = collectText(npBrowserTree).join("\n");
-    assert.ok(remBrowserTexts.includes("🌐 gpu-box"), "Remote FolderBrowser header shows emoji + lowercase host name");
     assert.ok(!remBrowserTexts.includes("Remote · @") && !remBrowserTexts.includes("원격 · @"), "Remote FolderBrowser omits duplicate footer host label");
     clickElement(npBrowserTree, "fb-close");
     npCompactView.close?.();
 
     const { view: npLocalBrowserView, cx: npLocalBrowserCx } = mountView("keep-new-project", { machine: null, openBrowser: true });
     await flushAsync();
-    const locBrowserTexts = collectText(npLocalBrowserView.render(npLocalBrowserCx)).join("\n");
-    assert.ok(locBrowserTexts.includes("💻 Local") || locBrowserTexts.includes("💻 로컬"), "Local FolderBrowser header shows laptop emoji + Local/로컬");
+    const locBrowserTree = npLocalBrowserView.render(npLocalBrowserCx);
+    const locHeaderTexts = collectText(findById(locBrowserTree, "fb-host-header")?.node).join(" ");
+    assert.ok(locHeaderTexts.includes("💻 Local") || locHeaderTexts.includes("💻 로컬"), `Local FolderBrowser header shows laptop emoji + Local/로컬, got: ${locHeaderTexts}`);
+    const locBrowserTexts = collectText(locBrowserTree).join("\n");
     assert.ok(!locBrowserTexts.includes("Local filesystem") && !locBrowserTexts.includes("로컬 파일 시스템"), "Local FolderBrowser omits duplicate footer host label");
-    clickElement(npLocalBrowserView.render(npLocalBrowserCx), "fb-close");
+    clickElement(locBrowserTree, "fb-close");
     npLocalBrowserView.close?.();
 
     // 2. keep-new-thread compact card (520x412)
@@ -2725,7 +2732,6 @@ core.clearToast();
     ["keep-settings", { tab: "agents" }, "dialog"],
     ["keep-prs", {}, "dialog"],
     ["keep-confirm", { title: "Delete", message: "Sure?" }, "dialog"],
-    ["keep-dormant", { tabId: "tb3" }, "dialog"],
     ["keep-snooze", { tabId: "tb1" }, "popup"],
     ["keep-project-filter", { projects: core.getAllProjects() }, "popup"],
     ["keep-context-menu", { tabId: "tb1", spaceId: "sp1" }, "popup"],
@@ -2780,13 +2786,100 @@ core.clearToast();
   const dmTree = dmView.render(dmCx);
   const dmIds = collectIds(dmTree);
   const dmTxt = collectText(dmTree).join(" ");
-  assert.ok(dmIds.includes("dormant-delete") && dmIds.includes("dormant-resume-primary") && dmIds.includes("dormant-resume-keep"), "keep-dormant settled footer renders all 3 flush actions");
-  assert.ok(dmTxt.includes(core.t("dormant.footerHintSettled")), "keep-dormant Option C left footer displays shortcut hint");
+  assert.ok(dmIds.includes("keep-dormant-pane") && !dmIds.includes("keep-dormant-card"), "keep-dormant renders full-pane layout without floating dialog card");
+  assert.ok(dmIds.includes("dormant-status-strip") && dmIds.includes("dormant-statusline"), "keep-dormant renders top status strip and bottom terminal statusline");
+  let dormantShadow2xl = 0;
+  walkTree(dmTree, (n) => {
+    if ("shadow_2xl" in (n._meta?.props || {})) dormantShadow2xl++;
+  });
+  assert.equal(dormantShadow2xl, 0, "keep-dormant Proposal A renders zero dialog shadow layers");
+  assert.ok(dmIds.includes("dormant-delete") && dmIds.includes("dormant-resume-primary") && dmIds.includes("dormant-resume-keep"), "keep-dormant settled status strip renders all 3 actions");
+  assert.ok(dmTxt.includes(core.t("dormant.footerHintSettled")), "keep-dormant renders shortcut resume hint");
   clickElement(dmTree, "dormant-resume-primary");
   await flushAsync();
   assert.equal(Boolean(core.getState().threads["tb3"]?.settled), false, "dormant-resume-primary clears settled");
   const splitCalls = host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new");
   assert.equal(splitCalls.length, 1, "dormant-resume-primary unsettles with skipAutoResume and resumes once");
+
+  // Unsettled awake threads keep lastActivityAt sort order even when clicked or updatedAt changes
+  {
+    const baseNow = Date.now();
+    const prevSpacesOrd = host.spaces;
+    const prevPanesOrd = host.panes;
+    const prevTermsOrd = host.terminals;
+    try {
+      host.spaces = [
+        {
+          id: "sp-ord",
+          index: 1,
+          name: "OrderProj",
+          folder: "/tmp/alpha",
+          active: true,
+          tabs: [
+            { id: "tb-newer-act", index: 1, name: "Newer Act", named: true, active: true, settled: false },
+            { id: "tb-older-act", index: 2, name: "Older Act", named: true, active: false, settled: false },
+          ],
+        },
+      ];
+      host.panes = [
+        { pane: "p-ord-1", tab: "tb-newer-act", terminal: "t-ord-1", cwd: "/tmp/alpha", status: "idle" },
+        { pane: "p-ord-2", tab: "tb-older-act", terminal: "t-ord-2", cwd: "/tmp/alpha", status: "idle" },
+      ];
+      host.terminals = [
+        { address: "t-ord-1", status: "idle", state: "running", turn: 2 },
+        { address: "t-ord-2", status: "idle", state: "running", turn: 1 },
+      ];
+      core.mutateState((d) => {
+        d.threads["tb-newer-act"] = {
+          id: "tb-newer-act",
+          spaceId: "sp-ord",
+          title: "Newer Act",
+          lastStatus: "idle",
+          lastTurn: 2,
+          seenTurn: 2,
+          unread: false,
+          lastActivityAt: baseNow - 60_000,
+          updatedAt: baseNow - 60_000,
+          createdAt: baseNow - 120_000,
+        };
+        d.threads["tb-older-act"] = {
+          id: "tb-older-act",
+          spaceId: "sp-ord",
+          title: "Older Act",
+          lastStatus: "idle",
+          lastTurn: 1,
+          seenTurn: 1,
+          unread: false,
+          lastActivityAt: baseNow - 3_600_000,
+          updatedAt: baseNow, // newer updatedAt must NOT override lastActivityAt sort order
+          createdAt: baseNow - 180_000,
+        };
+      });
+      core.updateSettings({ uxGroupAttention: false, sidebarProjectGroupingMode: "flat", sidebarThreadSortOrder: "updated_at" });
+      const { view: sbOrdView, cx: sbOrdCx } = mountView("keep-sidebar");
+      sbOrdView._modelCache = null;
+      const ordTree1 = sbOrdView.render(sbOrdCx);
+      const topNew1 = findById(ordTree1, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
+      const topOld1 = findById(ordTree1, "sb-pos-tb-older-act")?.node?._meta?.props?.top;
+      assert.ok(typeof topNew1 === "number" && typeof topOld1 === "number" && topNew1 < topOld1, "Sidebar sorts unsettled awake threads by lastActivityAt desc");
+      clickElement(ordTree1, "th-item-tb-older-act");
+      await flushAsync();
+      sbOrdView._modelCache = null;
+      const ordTree2 = sbOrdView.render(sbOrdCx);
+      const topNew2 = findById(ordTree2, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
+      const topOld2 = findById(ordTree2, "sb-pos-tb-older-act")?.node?._meta?.props?.top;
+      assert.ok(topNew2 < topOld2, "Clicking an unsettled already-seen thread must NOT reorder sidebar rows");
+      sbOrdView.close?.();
+    } finally {
+      host.spaces = prevSpacesOrd;
+      host.panes = prevPanesOrd;
+      host.terminals = prevTermsOrd;
+      core.mutateState((d) => {
+        delete d.threads["tb-newer-act"];
+        delete d.threads["tb-older-act"];
+      });
+    }
+  }
 
   // Settled + finished terminal pane renders as sleeping in keep-sidebar & keep-context-menu
   seedWorkspace();

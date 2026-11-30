@@ -28,6 +28,7 @@ import {
   bindModTimerContext,
   checkPendingDaemonReconnect,
   flushDaemonRpcOutbox,
+  pumpDaemonRpcBroker,
   syncHostChrome,
   getDaemonStatus,
   getDaemonPeers,
@@ -893,6 +894,7 @@ export default class KeepSidebar extends View {
     if (!checking()) {
       checkPendingDaemonReconnect();
       flushDaemonRpcOutbox(cx);
+      pumpDaemonRpcBroker(cx);
       this.syncToastTimer(st.ui?.toast || null, now, cx);
     }
     const dStatus = getDaemonStatus();
@@ -906,7 +908,7 @@ export default class KeepSidebar extends View {
       allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}:${p.status || ""}:${p.cwd || ""}:${p.title || ""}`).join(";"),
       allTerms.map((t) => `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.turn || 0}:${t.state}`).join(";"),
       allAgents.map((a) => `${a.address}:${a.status}:${a.title || ""}`).join(";"),
-      Object.entries(st.threads || {}).map(([id, m]) => `${id}:${m.lastStatus || ""}:${m.titleSource || ""}:${m.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}`).join(";"),
+      Object.entries(st.threads || {}).map(([id, m]) => `${id}:${m.lastStatus || ""}:${m.titleSource || ""}:${m.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}`).join(";"),
       Object.entries(st.projects || {}).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}`).join(","),
       st.ui?.toast?.id || "",
     ].join("||");
@@ -1018,7 +1020,7 @@ export default class KeepSidebar extends View {
           items.push(item);
           if (!item.archived && pEntry) {
             pEntry.totalThreads += 1;
-            pEntry.updatedAt = Math.max(pEntry.updatedAt || 0, item.updatedAt);
+            pEntry.updatedAt = Math.max(pEntry.updatedAt || 0, item.lastActivityAt || item.updatedAt);
             pEntry.createdAt = Math.min(pEntry.createdAt || Infinity, item.createdAt);
           }
         }
@@ -1028,7 +1030,7 @@ export default class KeepSidebar extends View {
       const openPrCount = Object.values(st.prCache || {}).filter((p) => p && !p.none && p.state === "OPEN").length;
 
       const visible = items.filter((i) => !i.archived && (!projFilter || i.projectKey === projFilter));
-      const sortBy = s.sidebarThreadSortOrder === "created_at" ? "createdAt" : "updatedAt";
+      const sortBy = s.sidebarThreadSortOrder === "created_at" ? "createdAt" : "lastActivityAt";
 
       const attnSet = new Set();
       const attnRows = s.uxGroupAttention
