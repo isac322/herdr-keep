@@ -1,0 +1,51 @@
+# herdr-keep Agent Guide
+
+Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-WebSocket SDK (`KeepClient`), themes, and 18 GPUI/QuickJS workspace mods (`keep-*`) for Herdr (`0.1.17+`).
+
+Read [RECIPE.md](RECIPE.md) for layout assembly and installer behavior, and [docs/PROTOCOL.md](docs/PROTOCOL.md) for wire schema versioning (`CLIENT_SCHEMA_VERSION = 1`), Frame-1 negotiation, and v1->v2 protocol rules—do not restate them here.
+
+## Repository Map
+
+- `server/` — Standalone Rust daemon (`herdr-keepd`): SQLite WAL state (`store.rs`), domain state machine (`server/src/domain/`), Per-tab lock registry (`tab_locks.rs`), Herdr Core client (`core_client.rs`), Hub/RPC (`hub.rs`), background workers (`server/src/workers/{reconciler,scheduler,git_pr,fs_api,sessions}.rs`).
+- `src/` — Shared QuickJS runtime SDK (`keep_client.js`, `keep_core.js`, `keep_i18n.js`, `keep_schema_version.js`, `keep_folder_browser.js`, `keep_ui.js`, `icons/`).
+- `mods/keep-*` — 18 Herdr layout and popup mods. **Never copy `mods/keep-*` manually**; shared SDK modules, `mod.json`, and icons live outside `mods/` and are assembled atomically by `scripts/install.py`.
+- `protocol/` — Schema manifests (`schema_version.json`, `v1.schema.json`).
+- `layouts/`, `themes/`, `config/` — `layouts/keep.json`, dark/light themes, keybinds (`keys.{macos,linux,windows}.json`), agent program hooks.
+- `scripts/` & `tests/` — Installer/uninstaller, Rust/Node/Python verification suites.
+
+## Scoped Rules & Project Skills (Read Before Editing)
+
+- Editing Rust daemon code (`server/**`) -> read [.agents/rules/daemon-state-and-cas.md](.agents/rules/daemon-state-and-cas.md).
+- Editing mods, shared SDK, layouts, or themes (`mods/**`, `src/**`, `layouts/**`, `themes/**`) -> read [.agents/rules/gpui-quickjs-mods.md](.agents/rules/gpui-quickjs-mods.md).
+- Running isolated Docker real-GUI QA -> use `.agents/skills/herdr-keep-real-gui-qa/SKILL.md`.
+- Cutting a release -> use `.agents/skills/herdr-keep-release/SKILL.md`.
+
+## Locked Product Behavior Contracts
+
+These UX and behavioral decisions are explicitly settled for `herdr-keep`:
+
+- **Active list sort stability**: Do not promote `unread` or `completed` rows to urgency-1 in the sidebar; clicking an unread thread must not cause list-order jumps. Only `pending_approval`, `awaiting_input`, `woke`, `failed`, and `plan_ready` elevate above the active sort order.
+- **Shortcuts & inline rename**: Keep `"alt-,"` (alongside `"alt-shift-,"`) in `config/keys.linux.json` and `config/keys.windows.json` so X11/Shift layouts do not leak `<` into Settings. Inline thread rename triggers via `F2` / `alt-shift-r` / context menu; keep the header thread-switcher popup on its separate chevron button.
+- **Storage cleanup safety**: Expose per-project `projectCleanupOverrides` (`Inherit` / `Off` / `Custom`) in Settings UI, but keep `worktreeKeepWhen: "never"` excluded from 1-click UI pickers (render a warning badge only if set externally via CLI/RPC).
+- **Single-pane bare shell exit**: Keep `herdr-app` default behavior (closing the tab when a single bare shell exits, letting daemon orphan cleanup prune the DB row after 5s); reserve `failed` badges for non-zero exits in multi-pane/agent contexts.
+- **Non-invasive installer defaults**: Default `scripts/install.py` and Nix Home Manager activation preserve the user's current layout (upgrading `layouts/.state/keep.json` constraints only). Switch to `keep` only when `--activate` is explicitly passed.
+- **Single dormant action bar**: When the active tab hosts `keep-dormant`, `keep-banner` suppresses duplicate `settled`/`snoozed` bars while keeping `woke` and system/peer alerts (`disconnected`, `incompatible`, `unauthorized`, `peer_problem`) visible.
+
+## Verification & Parity Gate
+
+All code changes must pass syntax/lint checks, full unit/integration tests, zero-leak UI assertions, and 6-file version parity (`herdr-keep-release` documents version bumps and tag releases):
+
+```bash
+cargo fmt --manifest-path server/Cargo.toml -- --check
+cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
+for f in src/*.js mods/*/main.js tests/*.mjs; do node --check "$f"; done
+python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py
+for f in bin/*.sh; do sh -n "$f"; done
+cargo test --manifest-path server/Cargo.toml --locked
+cargo build --manifest-path server/Cargo.toml --locked
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_keep_core.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_ui_interactions.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_e2e_daemon.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_install_fallback.mjs
+python3 -m unittest tests/test_install_py.py
+```

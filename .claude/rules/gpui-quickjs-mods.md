@@ -1,0 +1,1 @@
+../../.agents/rules/gpui-quickjs-mods.md
