@@ -94,6 +94,8 @@ const stats = {
   focusReleased: 0,
   watchCreated: 0,
   watchCanceled: 0,
+  scrollCreated: 0,
+  scrollReleased: 0,
 };
 
 class MockElement {
@@ -147,6 +149,10 @@ class MockElement {
             m.handlers.size_change = args[0];
           } else if (prop === "track_focus") {
             m.props.focusHandle = args[0];
+          } else if (prop === "transition") {
+            if (!Array.isArray(m.props.transitions)) m.props.transitions = [];
+            m.props.transitions.push(args);
+            m.props.transition = args;
           } else {
             m.props[prop] = args.length <= 1 ? args[0] : args;
           }
@@ -240,6 +246,35 @@ class MockEditorState {
       this.released = true;
       stats.editorReleased++;
     }
+  }
+}
+
+class MockScrollHandle {
+  constructor() {
+    stats.scrollCreated++;
+    this.released = false;
+  }
+  static new() {
+    if (inRender) throw new Error("ScrollHandle.new() cannot be called during render");
+    return new MockScrollHandle();
+  }
+  offset() {
+    return { x: 0, y: 0 };
+  }
+  content_size() {
+    return { width: 0, height: 0 };
+  }
+  viewport_size() {
+    return { width: 0, height: 0 };
+  }
+  scroll_to_item() {}
+  release() {
+    if (inRender) throw new Error("ScrollHandle.release() cannot be called during render");
+    if (!this.released) {
+      this.released = true;
+      stats.scrollReleased++;
+    }
+    return true;
   }
 }
 
@@ -387,6 +422,7 @@ const gpuiBaseMock = {
   Input: { new: (s) => new MockElement("Input", { state: s }) },
   EditorState: MockEditorState,
   Editor: { new: (s) => new MockElement("Editor", { state: s }) },
+  ScrollHandle: MockScrollHandle,
   Scrollbar: { vertical: (id) => new MockElement("Scrollbar", { id }) },
   v_virtual_list: (id, count, rowH, keyFn, renderRange) => {
     const el = new MockElement("v_virtual_list", { id, count, rowH });
@@ -4672,6 +4708,136 @@ core.clearToast();
   }
 }
 
+// --- (17) Header hug-text shrink + Settings scroll stability & animated reveals ---
+{
+  seedWorkspace();
+  core.updateSettings({ ...core.DEFAULT_SETTINGS });
+
+  // Header: hdr-thread-title-btn hugs short title (flex_initial + flex: false wrap) and hdr-project-crumb keeps flex_none
+  const { view: hdrWView, cx: hdrWCx } = mountView("keep-header");
+  const hdrWTree = hdrWView.render(hdrWCx);
+  const titleBtn = findById(hdrWTree, "hdr-thread-title-btn").node;
+  assert.ok(titleBtn, "hdr-thread-title-btn exists");
+  assert.equal("flex_initial" in titleBtn._meta.props, true, "hdr-thread-title-btn uses flex_initial so short title hugs text");
+  assert.equal("flex_1" in titleBtn._meta.props, false, "hdr-thread-title-btn must NOT use flex_1");
+  const titleWrap = titleBtn._meta.children[0];
+  assert.ok(titleWrap && !("flex_1" in titleWrap._meta.props), "hdr-thread-title-btn inner text wrap must NOT use flex_1");
+  const projCrumb = findById(hdrWTree, "hdr-project-crumb").node;
+  assert.ok(projCrumb && "flex_none" in projCrumb._meta.props, "hdr-project-crumb uses flex_none in md so long titles never collapse it");
+  const projTextWrap = projCrumb._meta.children.find((ch) => ch?._meta?.props?.max_w != null);
+  assert.ok(projTextWrap && !("flex_1" in projTextWrap._meta.props), "hdr-project-crumb inner text wrap sets flex:false");
+  assert.ok(collectText(hdrWTree).includes("feat/ui"), "Branch pill renders in md width");
+
+  // Narrow sm width (< 680): hdr-project-crumb becomes flex_initial and branch pill is omitted so thread title stays readable
+  const hdrRootNode = findById(hdrWTree, "keep-header-root").node;
+  hdrRootNode._meta.handlers.size_change({ width: 600, height: 42 }, hdrWCx);
+  assert.equal(hdrWView.headerBucket, "sm", "width=600 switches headerBucket='sm'");
+  const hdrSmTree = hdrWView.render(hdrWCx);
+  const projCrumbSm = findById(hdrSmTree, "hdr-project-crumb").node;
+  assert.equal("flex_initial" in projCrumbSm._meta.props, true, "hdr-project-crumb uses flex_initial in sm width");
+  assert.equal("flex_none" in projCrumbSm._meta.props, false, "hdr-project-crumb omits flex_none in sm width");
+  assert.equal(collectText(hdrSmTree).includes("feat/ui"), false, "Branch pill is omitted in sm width to preserve thread title");
+  hdrRootNode._meta.handlers.size_change({ width: 800, height: 42 }, hdrWCx);
+  hdrWView.close?.();
+
+  // Settings: stable ScrollHandle & IDs across mutations + animatedReveal transitions + per-row reset slot opacity
+  const { view: stAView, cx: stACx } = mountView("keep-settings", { tab: "general" });
+  try {
+    await flushAsync();
+    const genTree1 = stAView.render(stACx);
+    const navScrollNode = findById(genTree1, "set-nav-scroll").node;
+    assert.ok(navScrollNode && navScrollNode._meta.props.track_scroll === stAView.navScroll, "set-nav-scroll attaches ScrollHandle");
+    assert.ok(stAView.navScroll instanceof MockScrollHandle);
+
+    const genScrollNode1 = findById(genTree1, "set-body-scroll-general").node;
+    const genHandle = stAView.tabScrolls.general;
+    assert.ok(genScrollNode1 && genScrollNode1._meta.props.track_scroll === genHandle, "set-body-scroll-general attaches dedicated ScrollHandle");
+    assert.equal("overflow_y_scrollbar" in genScrollNode1._meta.props, true);
+
+    const resetSlotOff = findById(genTree1, "set-ux-attn-reset-slot").node;
+    assert.equal(resetSlotOff?._meta?.props?.opacity, 0, "Unmodified row reset-slot renders opacity 0");
+    assert.equal(
+      resetSlotOff?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
+      true,
+      "Row reset-slot carries opacity transition"
+    );
+    assert.equal(collectIds(genTree1).includes("set-ux-attn-reset"), false, "Unmodified row mounts no clickable *-reset id");
+
+    const sumRev1 = findById(genTree1, "set-summary-reveal").node;
+    assert.equal(sumRev1?._meta?.props?.h, 0, "Closed set-summary-reveal collapses to h=0");
+    assert.equal(sumRev1?._meta?.props?.opacity, 0, "Closed set-summary-reveal fades to opacity=0");
+    assert.equal(sumRev1?._meta?.props?.transitions?.some((tr) => tr[0] === "height"), true);
+    assert.equal(sumRev1?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"), true);
+
+    const sumInner = findById(genTree1, "set-summary-reveal-inner").node;
+    sumInner._meta.handlers.size_change({ width: 560, height: 38 }, stACx);
+    assert.equal(stAView._revealH["set-summary-reveal"], 38, "on_size_change caches measured reveal height");
+
+    clickElement(genTree1, "set-ux-attn");
+    clickElement(genTree1, "set-cunpin");
+    const genTree2 = stAView.render(stACx);
+    assert.equal(
+      findById(genTree2, "set-body-scroll-general").node?._meta?.props?.track_scroll,
+      genHandle,
+      "Toggling General settings keeps same set-body-scroll-general ScrollHandle (no jump)"
+    );
+    const resetSlotOn = findById(genTree2, "set-ux-attn-reset-slot").node;
+    assert.equal(resetSlotOn?._meta?.props?.opacity, 1, "Modified row reset-slot animates to opacity 1");
+    assert.equal(collectIds(genTree2).includes("set-ux-attn-reset"), true, "Modified row renders clickable set-ux-attn-reset");
+    const sumRev2 = findById(genTree2, "set-summary-reveal").node;
+    assert.equal(sumRev2?._meta?.props?.h, 38, "Open set-summary-reveal animates to measured h=38");
+    assert.equal(sumRev2?._meta?.props?.opacity, 1, "Open set-summary-reveal animates to opacity=1");
+
+    // Storage tab: per-tab ScrollHandle, wc.mode custom<->off animation, per-project custom<->inherit animation
+    clickElement(genTree2, "set-nav-storage");
+    const stTree1 = stAView.render(stACx);
+    const stHandle = stAView.tabScrolls.storage;
+    assert.ok(stHandle && stHandle !== genHandle, "Storage tab uses its own dedicated ScrollHandle");
+    assert.equal(findById(stTree1, "set-body-scroll-storage").node?._meta?.props?.track_scroll, stHandle);
+
+    const wcInner = findById(stTree1, "set-wc-custom-reveal-inner").node;
+    wcInner._meta.handlers.size_change({ width: 560, height: 340 }, stACx);
+    const stTree2 = stAView.render(stACx);
+    const wcOpen = findById(stTree2, "set-wc-custom-reveal").node;
+    assert.equal(wcOpen?._meta?.props?.h, 340);
+    assert.equal(wcOpen?._meta?.props?.opacity, 1);
+
+    // Measure & toggle first per-project cleanup override while open->inherit->custom
+    const pcRevId = collectIds(stTree2).find((id) => id.startsWith("set-pc-reveal-") && !id.endsWith("-inner"));
+    assert.ok(pcRevId, "Storage tab mounts per-project animatedReveal");
+    findById(stTree2, `${pcRevId}-inner`).node._meta.handlers.size_change({ width: 560, height: 270 }, stACx);
+    const stTree3 = stAView.render(stACx);
+    assert.equal(findById(stTree3, pcRevId).node?._meta?.props?.h, 0, "Inherited project override starts collapsed (h=0)");
+    clickElement(stTree3, "pcmode-0-custom");
+    const stTree4 = stAView.render(stACx);
+    assert.equal(findById(stTree4, pcRevId).node?._meta?.props?.h, 270, "Switching project override to custom reveals to measured height");
+    assert.equal(findById(stTree4, pcRevId).node?._meta?.props?.opacity, 1);
+    assert.equal(findById(stTree4, "set-body-scroll-storage").node?._meta?.props?.track_scroll, stHandle, "Toggling project override keeps Storage ScrollHandle");
+
+    clickElement(stTree4, "wcmode-off");
+    const stTree5 = stAView.render(stACx);
+    const wcClosed = findById(stTree5, "set-wc-custom-reveal").node;
+    assert.equal(wcClosed?._meta?.props?.h, 0, "Switching wc.mode to off collapses set-wc-custom-reveal to h=0");
+    assert.equal(wcClosed?._meta?.props?.opacity, 0);
+    assert.equal(findById(stTree5, "set-body-scroll-storage").node?._meta?.props?.track_scroll, stHandle, "Toggling wc.mode keeps Storage ScrollHandle");
+
+    // Threads tab: set-snz-quick-reveal animation
+    clickElement(stTree5, "set-nav-threads");
+    const thTree1 = stAView.render(stACx);
+    assert.equal(findById(thTree1, "set-body-scroll-threads").node?._meta?.props?.track_scroll, stAView.tabScrolls.threads);
+    const snzQuickInner = findById(thTree1, "set-snz-quick-reveal-inner").node;
+    snzQuickInner._meta.handlers.size_change({ width: 560, height: 44 }, stACx);
+    const snzQuick = findById(stAView.render(stACx), "set-snz-quick-reveal").node;
+    assert.equal(snzQuick?._meta?.props?.h, 44);
+    assert.equal(snzQuick?._meta?.props?.opacity, 1);
+
+    console.log("PASS (17): keep-header title shrink & keep-settings ScrollHandle + animatedReveal transitions");
+  } finally {
+    stAView.close?.();
+    core.updateSettings({ ...core.DEFAULT_SETTINGS });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 4. Close ALL Mounted Views & Assert ZERO Leaked Handles
 // ---------------------------------------------------------------------------
@@ -4765,7 +4931,8 @@ assert.equal(stats.inputReleased, stats.inputCreated, `Leaked InputState handles
 assert.equal(stats.editorReleased, stats.editorCreated, `Leaked EditorState handles: created=${stats.editorCreated} released=${stats.editorReleased}`);
 assert.equal(stats.focusReleased, stats.focusCreated, `Leaked FocusHandle handles: created=${stats.focusCreated} released=${stats.focusReleased}`);
 assert.equal(stats.watchCanceled, stats.watchCreated, `Leaked watchFolder handles: created=${stats.watchCreated} canceled=${stats.watchCanceled}`);
+assert.equal(stats.scrollReleased, stats.scrollCreated, `Leaked ScrollHandle handles: created=${stats.scrollCreated} released=${stats.scrollReleased}`);
 
 console.log(
-  `PASS UI-All-18-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled})`
+  `PASS UI-All-18-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled}, scrolls=${stats.scrollReleased})`
 );

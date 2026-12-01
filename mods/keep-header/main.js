@@ -439,12 +439,13 @@ export default class KeepHeader extends View {
           .child(
             h_flex()
               .id("hdr-project-crumb")
-              .min_w(0)
+              .when(!compactSm, (el) => el.flex_none())
+              .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 30 : 64))
               .overflow_hidden()
               .h(32)
-              .gap(7)
+              .gap(compactXs ? 4 : 7)
               .items_center()
-              .px(8)
+              .px(compactXs ? 4 : 8)
               .cursor_pointer()
               .hover((sh) => sh.bg(c.hover))
               .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("header.newThreadInTip", { name: proj.name || sp.name || t("common.project") }))
@@ -462,7 +463,8 @@ export default class KeepHeader extends View {
                 flexTruncateText(proj.isScratch ? t("common.noProject") : (proj.name || sp.name || t("common.project")), {
                   size: UI.fsBody,
                   color: c.muted,
-                  maxW: compactXs ? 104 : compactSm ? 132 : 180,
+                  flex: false,
+                  maxW: compactXs ? 64 : compactSm ? 112 : 172,
                 })
               )
           )
@@ -516,7 +518,7 @@ export default class KeepHeader extends View {
               .child(
                 h_flex()
                   .id("hdr-thread-title-btn")
-                  .flex_1()
+                  .flex_initial()
                   .min_w(0)
                   .overflow_hidden()
                   .h(32)
@@ -531,7 +533,7 @@ export default class KeepHeader extends View {
                       this.startRename(tab.id, c2);
                     }
                   })
-                  .child(flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg }))
+                  .child(flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false }))
               )
               .child(
                 zedIconBtn(c, {
@@ -558,7 +560,7 @@ export default class KeepHeader extends View {
                 })
               )
           )
-          .when(Boolean(info.branch) && !compactXs, (el) =>
+          .when(Boolean(info.branch) && !compactSm, (el) =>
             el.child(
               h_flex()
                 .flex_none()

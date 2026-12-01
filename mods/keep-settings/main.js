@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, closeOverlay, knownAgents, pickFolder, run, hc, updates, checking } from "herdr";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { props, closeOverlay, knownAgents, pickFolder, run, hc, updates, checking, settings as hostSettings } from "herdr";
 import { FolderBrowserController } from "./keep_folder_browser.js";
 import {
   C,
@@ -117,6 +117,9 @@ export default class KeepSettings extends View {
     this.browsingLoc = null;
     this.browser = new FolderBrowserController({ scope: this._scope });
     this.handle = cx.focus_handle();
+    this._revealH = {};
+    this.navScroll = ScrollHandle.new();
+    this.tabScrolls = Object.fromEntries(NAV_ITEMS.map((item) => [item.id, ScrollHandle.new()]));
     this.browser.pathInput.on("submit", (_e, c2) => {
       const target = this.browser.pathInput.value().trim() || "~";
       this._scope?.spawn(async (c3) => this.browser.navigate(target, c3));
@@ -199,6 +202,7 @@ export default class KeepSettings extends View {
   }
 
   close() {
+    this._closed = true;
     this._scope?.close();
     this._scope = null;
     this.projectsDirInput?.release();
@@ -206,6 +210,49 @@ export default class KeepSettings extends View {
     this.scratchDirInput?.release();
     this.browser?.release();
     this.handle?.release();
+    this.navScroll?.release?.();
+    this.navScroll = null;
+    for (const h of Object.values(this.tabScrolls || {})) {
+      h?.release?.();
+    }
+    this.tabScrolls = {};
+  }
+
+  /**
+   * Auto-measures natural inner height via on_size_change and natively transitions height & opacity.
+   */
+  animatedReveal(id, open, contentEl, { duration = 200, opacityDuration = 160 } = {}) {
+    const isOpen = Boolean(open);
+    const measured = Number(this._revealH?.[id] || 0);
+    const inner = v_flex()
+      .id(`${id}-inner`)
+      .w_full()
+      .flex_none()
+      .on_size_change((sz, c2) => {
+        if (this._closed || !sz) return;
+        const zoom = Number(hostSettings?.()?.zoom) || 1;
+        const nextH = Math.ceil(sz.height / zoom);
+        const prevH = Number(this._revealH?.[id] || 0);
+        if (nextH > 0 && Math.abs(nextH - prevH) >= 1) {
+          this._revealH[id] = nextH;
+          c2?.notify?.();
+        }
+      })
+      .child(contentEl);
+
+    let outer = div()
+      .id(id)
+      .w_full()
+      .flex_none()
+      .overflow_hidden()
+      .opacity(isOpen ? 1 : 0)
+      .transition("height", { duration, easing: "ease-out" })
+      .transition("opacity", { duration: opacityDuration, easing: "ease-out" })
+      .child(inner);
+
+    if (!isOpen) outer = outer.h(0);
+    else if (measured > 0) outer = outer.h(measured);
+    return outer;
   }
 
   setLocationSetting(key, inputRef, val, cx = null) {
@@ -305,7 +352,9 @@ export default class KeepSettings extends View {
     const railColor = modified || showReset ? c.selRail : "#00000000";
 
     return div()
+      .id(`${idPrefix}-row`)
       .opacity(highlightNeeds && dimOff ? 0.68 : 1)
+      .transition("opacity", { duration: 150, easing: "ease-out" })
       .child(
         zedRailRow(c, {
           minH: 44,
@@ -334,23 +383,26 @@ export default class KeepSettings extends View {
                 .items_center()
                 .child(
                   div()
+                    .id(`${idPrefix}-reset-slot`)
                     .w(26)
                     .h(26)
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(showReset, (el) =>
-                      el.child(
-                        zedIconBtn(c, {
-                          id: `${idPrefix}-reset`,
-                          icon: "rotate-ccw",
-                          tip: t("common.resetToDefault"),
-                          size: 26,
-                          iconSize: 13,
-                          onClick: resetAction,
-                        })
-                      )
+                    .opacity(showReset ? 1 : 0)
+                    .transition("opacity", { duration: 150, easing: "ease-out" })
+                    .child(
+                      showReset
+                        ? zedIconBtn(c, {
+                            id: `${idPrefix}-reset`,
+                            icon: "rotate-ccw",
+                            tip: t("common.resetToDefault"),
+                            size: 26,
+                            iconSize: 13,
+                            onClick: resetAction,
+                          })
+                        : svg(I("rotate-ccw")).w(13).h(13).text_color(c.muted)
                     )
                 )
                 .child(control)
@@ -816,9 +868,12 @@ export default class KeepSettings extends View {
             .child(zedIconBtn(c, { id: `snz-del-${idx}`, icon: "x", tip: t("snooze.removePreset"), size: 24, iconSize: 13, onClick: () => removePreset(idx) }));
         })
       )
-      .when(presets.length < 8, (el) =>
-        el.child(
+      .child(
+        this.animatedReveal(
+          "set-snz-quick-reveal",
+          presets.length < 8,
           h_flex()
+            .w_full()
             .px(12)
             .py(8)
             .flex_wrap()
@@ -832,7 +887,8 @@ export default class KeepSettings extends View {
               [t("snooze.quickTomorrow09"), { kind: "at", day: "tomorrow", time: "09:00" }],
             ].map(([lbl, preset], i) =>
               zedBtn(c, { id: `snz-add-${i}`, label: lbl, size: "xs", onClick: () => addQuickPreset(preset) })
-            ))
+            )),
+          { duration: 180, opacityDuration: 150 }
         )
       );
   }
@@ -976,176 +1032,183 @@ export default class KeepSettings extends View {
           }
         )
       )
-      .when(wc.mode === "custom", (el) =>
-        el
-          .child(
-            this.row(
-              c,
-              "wc-del",
-              t("settings.wcDelTitle"),
-              t("settings.wcDelDesc"),
-              zedSwitch(c, "wc-del", wc.worktreeOnDelete, () => updateWc({ worktreeOnDelete: !wc.worktreeOnDelete })),
-              {
-                modified: wc.worktreeOnDelete !== baseWc.worktreeOnDelete,
-                dimOff: !wc.worktreeOnDelete,
-                highlightNeeds: hl,
-                resetAction: wc.worktreeOnDelete !== baseWc.worktreeOnDelete ? () => updateWc({ worktreeOnDelete: baseWc.worktreeOnDelete }) : null,
-              }
+      .child(
+        this.animatedReveal(
+          "set-wc-custom-reveal",
+          wc.mode === "custom",
+          v_flex()
+            .w_full()
+            .gap(0)
+            .child(
+              this.row(
+                c,
+                "wc-del",
+                t("settings.wcDelTitle"),
+                t("settings.wcDelDesc"),
+                zedSwitch(c, "wc-del", wc.worktreeOnDelete, () => updateWc({ worktreeOnDelete: !wc.worktreeOnDelete })),
+                {
+                  modified: wc.worktreeOnDelete !== baseWc.worktreeOnDelete,
+                  dimOff: !wc.worktreeOnDelete,
+                  highlightNeeds: hl,
+                  resetAction: wc.worktreeOnDelete !== baseWc.worktreeOnDelete ? () => updateWc({ worktreeOnDelete: baseWc.worktreeOnDelete }) : null,
+                }
+              )
             )
-          )
-          .child(
-            this.row(
-              c,
-              "wc-mrg",
-              t("settings.wcMrgTitle"),
-              t("settings.wcMrgDesc"),
-              zedSwitch(c, "wc-mrg", wc.worktreeOnMerge, () => updateWc({ worktreeOnMerge: !wc.worktreeOnMerge })),
-              {
-                modified: wc.worktreeOnMerge !== baseWc.worktreeOnMerge,
-                dimOff: !wc.worktreeOnMerge,
-                highlightNeeds: hl,
-                resetAction: wc.worktreeOnMerge !== baseWc.worktreeOnMerge ? () => updateWc({ worktreeOnMerge: baseWc.worktreeOnMerge }) : null,
-              }
+            .child(
+              this.row(
+                c,
+                "wc-mrg",
+                t("settings.wcMrgTitle"),
+                t("settings.wcMrgDesc"),
+                zedSwitch(c, "wc-mrg", wc.worktreeOnMerge, () => updateWc({ worktreeOnMerge: !wc.worktreeOnMerge })),
+                {
+                  modified: wc.worktreeOnMerge !== baseWc.worktreeOnMerge,
+                  dimOff: !wc.worktreeOnMerge,
+                  highlightNeeds: hl,
+                  resetAction: wc.worktreeOnMerge !== baseWc.worktreeOnMerge ? () => updateWc({ worktreeOnMerge: baseWc.worktreeOnMerge }) : null,
+                }
+              )
             )
-          )
-          .child(
-            this.row(
-              c,
-              "wc-stld",
-              t("settings.wcStldTitle"),
-              t("settings.wcStldDesc"),
-              zedStepper(
+            .child(
+              this.row(
                 c,
                 "wc-stld",
-                wc.worktreeSettledAfterDays == null ? t("common.off") : wc.worktreeSettledAfterDays === 0 ? t("time.zeroDaysNow") : t("time.daysCount", { n: wc.worktreeSettledAfterDays }),
-                () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, -1) }),
-                () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, 1) }),
-                76
-              ),
-              {
-                modified: wc.worktreeSettledAfterDays !== baseWc.worktreeSettledAfterDays,
-                highlightNeeds: hl,
-                resetAction:
-                  wc.worktreeSettledAfterDays !== baseWc.worktreeSettledAfterDays
-                    ? () => updateWc({ worktreeSettledAfterDays: baseWc.worktreeSettledAfterDays })
-                    : null,
-              }
+                t("settings.wcStldTitle"),
+                t("settings.wcStldDesc"),
+                zedStepper(
+                  c,
+                  "wc-stld",
+                  wc.worktreeSettledAfterDays == null ? t("common.off") : wc.worktreeSettledAfterDays === 0 ? t("time.zeroDaysNow") : t("time.daysCount", { n: wc.worktreeSettledAfterDays }),
+                  () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, -1) }),
+                  () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, 1) }),
+                  76
+                ),
+                {
+                  modified: wc.worktreeSettledAfterDays !== baseWc.worktreeSettledAfterDays,
+                  highlightNeeds: hl,
+                  resetAction:
+                    wc.worktreeSettledAfterDays !== baseWc.worktreeSettledAfterDays
+                      ? () => updateWc({ worktreeSettledAfterDays: baseWc.worktreeSettledAfterDays })
+                      : null,
+                }
+              )
             )
-          )
-          .child(
-            this.row(
-              c,
-              "wc-inact",
-              t("settings.wcInactTitle"),
-              t("settings.wcInactDesc"),
-              zedStepper(
+            .child(
+              this.row(
                 c,
                 "wc-inact",
-                wc.worktreeAfterDays == null ? t("common.off") : t("time.daysCount", { n: wc.worktreeAfterDays }),
-                () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, wc.worktreeAfterDays, -1) }),
-                () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, wc.worktreeAfterDays, 1) }),
-                76
-              ),
-              {
-                modified: wc.worktreeAfterDays !== baseWc.worktreeAfterDays,
-                highlightNeeds: hl,
-                resetAction:
-                  wc.worktreeAfterDays !== baseWc.worktreeAfterDays
-                    ? () => updateWc({ worktreeAfterDays: baseWc.worktreeAfterDays })
-                    : null,
-              }
-            )
-          )
-          .child(
-            this.row(
-              c,
-              "wc-unch",
-              t("settings.wcUnchTitle"),
-              t("settings.wcUnchDesc"),
-              zedSwitch(c, "wc-unch", wc.worktreeUnchanged, () => updateWc({ worktreeUnchanged: !wc.worktreeUnchanged })),
-              {
-                modified: wc.worktreeUnchanged !== baseWc.worktreeUnchanged,
-                dimOff: !wc.worktreeUnchanged,
-                highlightNeeds: hl,
-                resetAction:
-                  wc.worktreeUnchanged !== baseWc.worktreeUnchanged
-                    ? () => updateWc({ worktreeUnchanged: baseWc.worktreeUnchanged })
-                    : null,
-              }
-            )
-          )
-          .child(
-            wc.worktreeKeepWhen === "never"
-              ? this.row(
+                t("settings.wcInactTitle"),
+                t("settings.wcInactDesc"),
+                zedStepper(
                   c,
-                  "wc-keep",
-                  t("settings.wcKeepTitle"),
-                  t("settings.wcKeepNeverReadOnly"),
-                  zedBtn(c, {
-                    id: "wc-keep-safe-reset",
-                    label: t("settings.wcKeepUncomm"),
-                    size: "xs",
-                    onClick: () => updateWc({ worktreeKeepWhen: "uncommitted-changes" }),
-                  }),
-                  {
-                    modified: true,
-                    highlightNeeds: hl,
-                    resetAction: () => updateWc({ worktreeKeepWhen: baseWc.worktreeKeepWhen }),
-                  }
-                )
-              : this.row(
-                  c,
-                  "wc-keep",
-                  t("settings.wcKeepTitle"),
-                  t("settings.wcKeepDesc"),
-                  zedSeg(
-                    c,
-                    "wckeep",
-                    [
-                      { value: "any-local-files", label: t("settings.wcKeepAny") },
-                      { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
-                      { value: "tracked-changes", label: t("settings.wcKeepTracked") },
-                    ],
-                    wc.worktreeKeepWhen,
-                    (v) => updateWc({ worktreeKeepWhen: v })
-                  ),
-                  {
-                    modified: wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen,
-                    highlightNeeds: hl,
-                    resetAction:
-                      wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen
-                        ? () => updateWc({ worktreeKeepWhen: baseWc.worktreeKeepWhen })
-                        : null,
-                  }
-                )
-          )
-          .child(
-            this.row(
-              c,
-              "wc-act",
-              t("settings.wcActTitle"),
-              t("settings.wcActDesc"),
-              zedSeg(
+                  "wc-inact",
+                  wc.worktreeAfterDays == null ? t("common.off") : t("time.daysCount", { n: wc.worktreeAfterDays }),
+                  () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, wc.worktreeAfterDays, -1) }),
+                  () => updateWc({ worktreeAfterDays: stepList(afterDayOpts, wc.worktreeAfterDays, 1) }),
+                  76
+                ),
+                {
+                  modified: wc.worktreeAfterDays !== baseWc.worktreeAfterDays,
+                  highlightNeeds: hl,
+                  resetAction:
+                    wc.worktreeAfterDays !== baseWc.worktreeAfterDays
+                      ? () => updateWc({ worktreeAfterDays: baseWc.worktreeAfterDays })
+                      : null,
+                }
+              )
+            )
+            .child(
+              this.row(
                 c,
-                "wcact",
-                [
-                  { value: "delete_thread", label: t("settings.wcActDel") },
-                  { value: "archive_thread", label: t("settings.wcActArch") },
-                  { value: "worktree_only", label: t("settings.wcActWtOnly") },
-                ],
-                ms.settledThreadCleanupAction || "delete_thread",
-                (v) => updateMachineSettings(this.targetMachine, { settledThreadCleanupAction: v })
-              ),
-              {
-                modified: (ms.settledThreadCleanupAction || "delete_thread") !== baseAction || (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s)),
-                highlightNeeds: hl,
-                resetAction:
-                  (ms.settledThreadCleanupAction || "delete_thread") !== baseAction || (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s))
-                    ? () => resetMachineSettings(this.targetMachine, "settledThreadCleanupAction")
-                    : null,
-              }
+                "wc-unch",
+                t("settings.wcUnchTitle"),
+                t("settings.wcUnchDesc"),
+                zedSwitch(c, "wc-unch", wc.worktreeUnchanged, () => updateWc({ worktreeUnchanged: !wc.worktreeUnchanged })),
+                {
+                  modified: wc.worktreeUnchanged !== baseWc.worktreeUnchanged,
+                  dimOff: !wc.worktreeUnchanged,
+                  highlightNeeds: hl,
+                  resetAction:
+                    wc.worktreeUnchanged !== baseWc.worktreeUnchanged
+                      ? () => updateWc({ worktreeUnchanged: baseWc.worktreeUnchanged })
+                      : null,
+                }
+              )
             )
-          )
+            .child(
+              wc.worktreeKeepWhen === "never"
+                ? this.row(
+                    c,
+                    "wc-keep",
+                    t("settings.wcKeepTitle"),
+                    t("settings.wcKeepNeverReadOnly"),
+                    zedBtn(c, {
+                      id: "wc-keep-safe-reset",
+                      label: t("settings.wcKeepUncomm"),
+                      size: "xs",
+                      onClick: () => updateWc({ worktreeKeepWhen: "uncommitted-changes" }),
+                    }),
+                    {
+                      modified: true,
+                      highlightNeeds: hl,
+                      resetAction: () => updateWc({ worktreeKeepWhen: baseWc.worktreeKeepWhen }),
+                    }
+                  )
+                : this.row(
+                    c,
+                    "wc-keep",
+                    t("settings.wcKeepTitle"),
+                    t("settings.wcKeepDesc"),
+                    zedSeg(
+                      c,
+                      "wckeep",
+                      [
+                        { value: "any-local-files", label: t("settings.wcKeepAny") },
+                        { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                        { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+                      ],
+                      wc.worktreeKeepWhen,
+                      (v) => updateWc({ worktreeKeepWhen: v })
+                    ),
+                    {
+                      modified: wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen,
+                      highlightNeeds: hl,
+                      resetAction:
+                        wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen
+                          ? () => updateWc({ worktreeKeepWhen: baseWc.worktreeKeepWhen })
+                          : null,
+                    }
+                  )
+            )
+            .child(
+              this.row(
+                c,
+                "wc-act",
+                t("settings.wcActTitle"),
+                t("settings.wcActDesc"),
+                zedSeg(
+                  c,
+                  "wcact",
+                  [
+                    { value: "delete_thread", label: t("settings.wcActDel") },
+                    { value: "archive_thread", label: t("settings.wcActArch") },
+                    { value: "worktree_only", label: t("settings.wcActWtOnly") },
+                  ],
+                  ms.settledThreadCleanupAction || "delete_thread",
+                  (v) => updateMachineSettings(this.targetMachine, { settledThreadCleanupAction: v })
+                ),
+                {
+                  modified: (ms.settledThreadCleanupAction || "delete_thread") !== baseAction || (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s)),
+                  highlightNeeds: hl,
+                  resetAction:
+                    (ms.settledThreadCleanupAction || "delete_thread") !== baseAction || (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s))
+                      ? () => resetMachineSettings(this.targetMachine, "settledThreadCleanupAction")
+                      : null,
+                }
+              )
+            ),
+          { duration: 220, opacityDuration: 170 }
+        )
       )
       .child((() => {
         const mkTarget = normalizeMachineKey(this.targetMachine);
@@ -1221,107 +1284,114 @@ export default class KeepSettings extends View {
                     }
                   )
                 )
-                .when(ovMode === "custom", (el) =>
-                  el
-                    .child(
-                      this.row(
-                        c,
-                        `pc-del-${idx}`,
-                        t("settings.wcDelTitle"),
-                        t("settings.wcDelDesc"),
-                        zedSwitch(c, `pc-del-${idx}`, effRule.worktreeOnDelete, () => patchPc({ worktreeOnDelete: !effRule.worktreeOnDelete })),
-                        { dimOff: !effRule.worktreeOnDelete }
+                .child(
+                  this.animatedReveal(
+                    `set-pc-reveal-${proj.ovKey}`,
+                    ovMode === "custom",
+                    v_flex()
+                      .w_full()
+                      .gap(0)
+                      .child(
+                        this.row(
+                          c,
+                          `pc-del-${idx}`,
+                          t("settings.wcDelTitle"),
+                          t("settings.wcDelDesc"),
+                          zedSwitch(c, `pc-del-${idx}`, effRule.worktreeOnDelete, () => patchPc({ worktreeOnDelete: !effRule.worktreeOnDelete })),
+                          { dimOff: !effRule.worktreeOnDelete }
+                        )
                       )
-                    )
-                    .child(
-                      this.row(
-                        c,
-                        `pc-mrg-${idx}`,
-                        t("settings.wcMrgTitle"),
-                        t("settings.wcMrgDesc"),
-                        zedSwitch(c, `pc-mrg-${idx}`, effRule.worktreeOnMerge, () => patchPc({ worktreeOnMerge: !effRule.worktreeOnMerge })),
-                        { dimOff: !effRule.worktreeOnMerge }
+                      .child(
+                        this.row(
+                          c,
+                          `pc-mrg-${idx}`,
+                          t("settings.wcMrgTitle"),
+                          t("settings.wcMrgDesc"),
+                          zedSwitch(c, `pc-mrg-${idx}`, effRule.worktreeOnMerge, () => patchPc({ worktreeOnMerge: !effRule.worktreeOnMerge })),
+                          { dimOff: !effRule.worktreeOnMerge }
+                        )
                       )
-                    )
-                    .child(
-                      this.row(
-                        c,
-                        `pc-stld-${idx}`,
-                        t("settings.wcStldTitle"),
-                        t("settings.wcStldDesc"),
-                        zedStepper(
+                      .child(
+                        this.row(
                           c,
                           `pc-stld-${idx}`,
-                          effRule.worktreeSettledAfterDays == null
-                            ? t("common.off")
-                            : effRule.worktreeSettledAfterDays === 0
-                              ? t("time.zeroDaysNow")
-                              : t("time.daysCount", { n: effRule.worktreeSettledAfterDays }),
-                          () => patchPc({ worktreeSettledAfterDays: stepList(settledDayOpts, effRule.worktreeSettledAfterDays, -1) }),
-                          () => patchPc({ worktreeSettledAfterDays: stepList(settledDayOpts, effRule.worktreeSettledAfterDays, 1) }),
-                          76
+                          t("settings.wcStldTitle"),
+                          t("settings.wcStldDesc"),
+                          zedStepper(
+                            c,
+                            `pc-stld-${idx}`,
+                            effRule.worktreeSettledAfterDays == null
+                              ? t("common.off")
+                              : effRule.worktreeSettledAfterDays === 0
+                                ? t("time.zeroDaysNow")
+                                : t("time.daysCount", { n: effRule.worktreeSettledAfterDays }),
+                            () => patchPc({ worktreeSettledAfterDays: stepList(settledDayOpts, effRule.worktreeSettledAfterDays, -1) }),
+                            () => patchPc({ worktreeSettledAfterDays: stepList(settledDayOpts, effRule.worktreeSettledAfterDays, 1) }),
+                            76
+                          )
                         )
                       )
-                    )
-                    .child(
-                      this.row(
-                        c,
-                        `pc-inact-${idx}`,
-                        t("settings.wcInactTitle"),
-                        t("settings.wcInactDesc"),
-                        zedStepper(
+                      .child(
+                        this.row(
                           c,
                           `pc-inact-${idx}`,
-                          effRule.worktreeAfterDays == null ? t("common.off") : t("time.daysCount", { n: effRule.worktreeAfterDays }),
-                          () => patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, -1) }),
-                          () => patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, 1) }),
-                          76
+                          t("settings.wcInactTitle"),
+                          t("settings.wcInactDesc"),
+                          zedStepper(
+                            c,
+                            `pc-inact-${idx}`,
+                            effRule.worktreeAfterDays == null ? t("common.off") : t("time.daysCount", { n: effRule.worktreeAfterDays }),
+                            () => patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, -1) }),
+                            () => patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, 1) }),
+                            76
+                          )
                         )
                       )
-                    )
-                    .child(
-                      this.row(
-                        c,
-                        `pc-unch-${idx}`,
-                        t("settings.wcUnchTitle"),
-                        t("settings.wcUnchDesc"),
-                        zedSwitch(c, `pc-unch-${idx}`, effRule.worktreeUnchanged, () => patchPc({ worktreeUnchanged: !effRule.worktreeUnchanged })),
-                        { dimOff: !effRule.worktreeUnchanged }
+                      .child(
+                        this.row(
+                          c,
+                          `pc-unch-${idx}`,
+                          t("settings.wcUnchTitle"),
+                          t("settings.wcUnchDesc"),
+                          zedSwitch(c, `pc-unch-${idx}`, effRule.worktreeUnchanged, () => patchPc({ worktreeUnchanged: !effRule.worktreeUnchanged })),
+                          { dimOff: !effRule.worktreeUnchanged }
+                        )
                       )
-                    )
-                    .child(
-                      effRule.worktreeKeepWhen === "never"
-                        ? this.row(
-                            c,
-                            `pc-keep-${idx}`,
-                            t("settings.wcKeepTitle"),
-                            t("settings.wcKeepNeverReadOnly"),
-                            zedBtn(c, {
-                              id: `pc-keep-safe-${idx}`,
-                              label: t("settings.wcKeepUncomm"),
-                              size: "xs",
-                              onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
-                            }),
-                            { modified: true, highlightNeeds: hl }
-                          )
-                        : this.row(
-                            c,
-                            `pc-keep-${idx}`,
-                            t("settings.wcKeepTitle"),
-                            t("settings.wcKeepDesc"),
-                            zedSeg(
+                      .child(
+                        effRule.worktreeKeepWhen === "never"
+                          ? this.row(
                               c,
-                              `pckeep-${idx}`,
-                              [
-                                { value: "any-local-files", label: t("settings.wcKeepAny") },
-                                { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
-                                { value: "tracked-changes", label: t("settings.wcKeepTracked") },
-                              ],
-                              effRule.worktreeKeepWhen,
-                              (v) => patchPc({ worktreeKeepWhen: v })
+                              `pc-keep-${idx}`,
+                              t("settings.wcKeepTitle"),
+                              t("settings.wcKeepNeverReadOnly"),
+                              zedBtn(c, {
+                                id: `pc-keep-safe-${idx}`,
+                                label: t("settings.wcKeepUncomm"),
+                                size: "xs",
+                                onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
+                              }),
+                              { modified: true, highlightNeeds: hl }
                             )
-                          )
-                    )
+                          : this.row(
+                              c,
+                              `pc-keep-${idx}`,
+                              t("settings.wcKeepTitle"),
+                              t("settings.wcKeepDesc"),
+                              zedSeg(
+                                c,
+                                `pckeep-${idx}`,
+                                [
+                                  { value: "any-local-files", label: t("settings.wcKeepAny") },
+                                  { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                                  { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+                                ],
+                                effRule.worktreeKeepWhen,
+                                (v) => patchPc({ worktreeKeepWhen: v })
+                              )
+                            )
+                      ),
+                    { duration: 220, opacityDuration: 170 }
+                  )
                 );
             })
           );
@@ -1373,32 +1443,41 @@ export default class KeepSettings extends View {
             })
           )
       )
-      .when(Boolean(lastRun?.entries?.length), (el) =>
-        el
-          .child(zedColHead(c, t("settings.secLastCleanup")))
-          .children(
-            lastRun.entries.slice(0, 8).map((en, idx) => {
-              const outLabel =
-                en.outcome === "kept"
-                  ? t("settings.outcomeKept")
-                  : en.outcome === "archived" || en.outcome === "archive_thread"
-                    ? t("settings.outcomeArchived")
-                    : en.outcome === "deleted" || en.outcome === "delete_thread"
-                      ? t("settings.outcomeDeleted")
-                      : en.outcome === "worktree_removed"
-                        ? t("settings.outcomeWtRemoved")
-                        : en.outcome;
-              return h_flex()
-                .px(16)
-                .py(7)
-                .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                .justify_between()
-                .gap(10)
-                .text_size(UI.fsSub)
-                .child(flexTruncateText(en.title || en.tabId, { size: UI.fsSub, color: c.fg }))
-                .child(div().text_color(c.muted).flex_none().child(`${outLabel} (${en.reason})`));
-            })
-          )
+      .child(
+        this.animatedReveal(
+          "set-cleanup-last-reveal",
+          Boolean(lastRun?.entries?.length),
+          lastRun?.entries?.length
+            ? v_flex()
+                .w_full()
+                .gap(0)
+                .child(zedColHead(c, t("settings.secLastCleanup")))
+                .children(
+                  lastRun.entries.slice(0, 8).map((en, idx) => {
+                    const outLabel =
+                      en.outcome === "kept"
+                        ? t("settings.outcomeKept")
+                        : en.outcome === "archived" || en.outcome === "archive_thread"
+                          ? t("settings.outcomeArchived")
+                          : en.outcome === "deleted" || en.outcome === "delete_thread"
+                            ? t("settings.outcomeDeleted")
+                            : en.outcome === "worktree_removed"
+                              ? t("settings.outcomeWtRemoved")
+                              : en.outcome;
+                    return h_flex()
+                      .px(16)
+                      .py(7)
+                      .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                      .justify_between()
+                      .gap(10)
+                      .text_size(UI.fsSub)
+                      .child(flexTruncateText(en.title || en.tabId, { size: UI.fsSub, color: c.fg }))
+                      .child(div().text_color(c.muted).flex_none().child(`${outLabel} (${en.reason})`));
+                  })
+                )
+            : div(),
+          { duration: 200, opacityDuration: 160 }
+        )
       );
   }
 
@@ -1865,9 +1944,12 @@ export default class KeepSettings extends View {
                   )
               )
             )
-            .when(askRm && !busy, (el) =>
-              el.child(
+            .child(
+              this.animatedReveal(
+                `set-m-rm-confirm-${m.name}`,
+                askRm && !busy,
                 h_flex()
+                  .w_full()
                   .justify_between()
                   .items_center()
                   .pt(2)
@@ -1906,13 +1988,19 @@ export default class KeepSettings extends View {
                           },
                         })
                       )
-                  )
+                  ),
+                { duration: 180, opacityDuration: 150 }
               )
             );
         })
       )
-      .when(Boolean(this.machineNotice), (el) =>
-        el.child(div().px(12).py(6).text_size(UI.fsMeta).text_color(c.done).child(this.machineNotice))
+      .child(
+        this.animatedReveal(
+          "set-m-notice-reveal",
+          Boolean(this.machineNotice),
+          div().px(12).py(6).text_size(UI.fsMeta).text_color(c.done).child(this.machineNotice || ""),
+          { duration: 180, opacityDuration: 150 }
+        )
       )
       .child(
         h_flex()
@@ -2177,9 +2265,11 @@ export default class KeepSettings extends View {
                 .justify_between()
                 .child(
                   v_flex()
+                    .id("set-nav-scroll")
                     .flex_1()
                     .min_h(0)
                     .overflow_y_scrollbar()
+                    .when(Boolean(this.navScroll), (el) => el.track_scroll(this.navScroll))
                     .py(8)
                     .gap(0)
                     .child(div().px(14).pt(4).pb(6).text_size(UI.fsMeta).font_semibold().text_color(c.dim).child(t("settings.groupLocal")))
@@ -2218,29 +2308,37 @@ export default class KeepSettings extends View {
             )
             // Right Scrollable Flush Settings Pane
             .child(
-              v_flex()
-                .flex_1()
-                .h_full()
-                .min_h(0)
-                .min_w(0)
-                .bg(c.popover)
-                .overflow_y_scrollbar()
-                .p(0)
-                .when(showSummary, (el) =>
-                  el.child(
-                    h_flex()
-                      .flex_none()
-                      .w_full()
-                      .px(16)
-                      .py(10)
-                      .gap(8)
-                      .items_center()
-                      .bg(c.indigoSoft)
-                      .child(svg(I("sparkles")).w(15).h(15).flex_none().text_color(c.indigo))
-                      .child(flexTruncateText(t(tabSummaryKeys[this.tab] || "settings.summaryGeneral"), { size: UI.fsSub, color: c.fg }))
+              (() => {
+                const bodyScroll = this.tabScrolls?.[this.tab] || this.tabScrolls?.agents;
+                let pane = v_flex()
+                  .id(`set-body-scroll-${this.tab}`)
+                  .flex_1()
+                  .h_full()
+                  .min_h(0)
+                  .min_w(0)
+                  .bg(c.popover)
+                  .overflow_y_scrollbar()
+                  .p(0);
+                if (bodyScroll) pane = pane.track_scroll(bodyScroll);
+                return pane
+                  .child(
+                    this.animatedReveal(
+                      "set-summary-reveal",
+                      showSummary,
+                      h_flex()
+                        .w_full()
+                        .px(16)
+                        .py(10)
+                        .gap(8)
+                        .items_center()
+                        .bg(c.indigoSoft)
+                        .child(svg(I("sparkles")).w(15).h(15).flex_none().text_color(c.indigo))
+                        .child(flexTruncateText(t(tabSummaryKeys[this.tab] || "settings.summaryGeneral"), { size: UI.fsSub, color: c.fg })),
+                      { duration: 180, opacityDuration: 150 }
+                    )
                   )
-                )
-                .child(body)
+                  .child(body);
+              })()
             )
         ),
     });
