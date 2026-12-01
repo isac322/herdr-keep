@@ -16,8 +16,9 @@ const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"
 const layoutJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
 const programsJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
 
-assert.equal(manifest.mods.length, 17, "Expected exactly 17 mods");
+assert.equal(manifest.mods.length, 18, "Expected exactly 18 mods");
 assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
+assert.equal(layoutJson.toast, "keep-toast", "layouts/keep.json routes toasts through keep-toast");
 
 const modalMods = manifest.mods.filter((m) => m.manifest?.overlay?.modal === true).map((m) => m.name);
 assert.deepEqual(modalMods, ["keep-confirm"], "ONLY keep-confirm may have overlay.modal: true");
@@ -79,7 +80,7 @@ assert.equal(programsJson.programs?.omo?.tile, undefined, "OmO program entry use
 assert.equal(programsJson.programs?.omo?.icon, "mods/keep-sidebar/icons/omo-native.svg");
 assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
 
-console.log("PASS UI-Struct: manifest (17 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, no keep-home), 5 harness assets");
+console.log("PASS UI-Struct: manifest (18 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, no keep-home), 5 harness assets");
 
 // ---------------------------------------------------------------------------
 // 2. Recording GPUI + Herdr Harness
@@ -136,6 +137,10 @@ class MockElement {
             m.handlers.hover = args[0];
           } else if (prop === "on_key_down") {
             m.handlers.keydown = args[0];
+          } else if (prop === "on_action") {
+            m.handlers[`action_${args[0]}`] = args[1];
+          } else if (prop === "key_context") {
+            m.props.keyContext = args[0];
           } else if (prop === "on_item_click") {
             m.handlers.item_click = args[0];
           } else if (prop === "on_size_change") {
@@ -156,13 +161,15 @@ class MockElement {
 let inRender = false;
 let activeFocusedInput = null;
 
+const mockInputCx = { notify() {}, stop_propagation() {} };
+
 class MockInputState {
   constructor(opts = {}) {
     stats.inputCreated++;
     this._val = opts.value ?? "";
     this.placeholder = opts.placeholder ?? "";
     this._listeners = {};
-    this.focused = false;
+    this._focused = false;
     this.released = false;
   }
   static new(opts) {
@@ -177,29 +184,43 @@ class MockInputState {
   }
   on(ev, fn) {
     if (inRender) throw new Error("InputState.on() cannot be called during render");
-    this._listeners[ev] = fn;
+    if (!Array.isArray(this._listeners[ev])) this._listeners[ev] = [];
+    this._listeners[ev].push(fn);
+    return true;
   }
   focus() {
     if (activeFocusedInput && activeFocusedInput !== this) {
-      activeFocusedInput.focused = false;
+      const prev = activeFocusedInput;
+      prev._focused = false;
+      activeFocusedInput = null;
+      prev.emit("blur", {}, mockInputCx);
     }
-    this.focused = true;
+    this._focused = true;
     activeFocusedInput = this;
+    this.emit("focus", {}, mockInputCx);
   }
-  is_focused() {
-    return this.focused;
+  blur() {
+    this._focused = false;
+    if (activeFocusedInput === this) activeFocusedInput = null;
+    this.emit("blur", {}, mockInputCx);
   }
   release() {
     if (inRender) throw new Error("InputState.release() cannot be called during render");
     if (!this.released) {
       this.released = true;
-      this.focused = false;
+      this._focused = false;
       if (activeFocusedInput === this) activeFocusedInput = null;
       stats.inputReleased++;
     }
   }
   emit(ev, payload = {}, cx = null) {
-    return this._listeners[ev]?.(payload, cx);
+    const fns = this._listeners[ev];
+    if (!Array.isArray(fns)) return undefined;
+    let last;
+    for (const fn of fns) {
+      last = fn(payload, cx);
+    }
+    return last;
   }
 }
 
@@ -240,10 +261,10 @@ const host = {
     { section: "layout:keep", action: "mod.open:keep-new-thread", keys: "cmd-shift-n" },
     { section: "layout:keep", action: "mod.open:keep-new-project", keys: "cmd-shift-o" },
     { section: "layout:keep", action: "mod.open:keep-settings", keys: "cmd-shift-," },
-    { section: "layout:keep", action: "keep-sidebar.toggle_panel", keys: "cmd-shift-b" },
-    { section: "layout:keep", action: "keep-sidebar.toggle_settle", keys: "cmd-shift-s" },
-    { section: "layout:keep", action: "keep-sidebar.open_snooze", keys: "cmd-alt-z" },
-    { section: "layout:keep", action: "keep-sidebar.toggle_pin", keys: "cmd-alt-p" },
+    { section: "layout:keep", action: "keep-header.toggle_panel", keys: "cmd-shift-b" },
+    { section: "layout:keep", action: "keep-header.toggle_settle", keys: "cmd-shift-s" },
+    { section: "layout:keep", action: "keep-header.open_snooze", keys: "cmd-alt-z" },
+    { section: "layout:keep", action: "keep-header.toggle_pin", keys: "cmd-alt-p" },
     { section: "global", action: "app.settings", keys: "cmd-," },
     { section: "global", action: "app.help", keys: "f1" },
   ],
@@ -273,6 +294,7 @@ const host = {
   pickFolderResult: "/Users/tester/picked-repo",
   clipboard: [],
   openedUrls: [],
+  boundKeys: [],
   asyncTasks: [],
 };
 
@@ -344,6 +366,9 @@ const makeCx = () => {
       }),
     write_to_clipboard: (v) => host.clipboard.push(v),
     open_url: (u) => host.openedUrls.push(u),
+    bind_keys: (list) => {
+      if (Array.isArray(list)) host.boundKeys.push(...list);
+    },
   };
   return cx;
 };
@@ -850,7 +875,7 @@ function seedWorkspace() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Instantiate, Render & Click Every Interactive Element Across All 17 Mods
+// 3. Instantiate, Render & Click Every Interactive Element Across All 18 Mods
 // ---------------------------------------------------------------------------
 const activeViews = [];
 function mountView(name, propsObj = {}) {
@@ -957,14 +982,21 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.ok(tips.get("hdr-settle")?.includes("⇧⌘S"));
   assert.ok(tips.get("hdr-diff")?.includes("⇧⌘B"));
 
-  // Popup toggles on header buttons: hdr-more, hdr-snooze, hdr-thread-title-btn
+  // Popup toggles on header buttons: hdr-more, hdr-snooze, hdr-thread-menu-btn (triggerId: hdr-title)
   assertPopupToggleBothOrders(getTree, "hdr-more", "keep-context-menu");
   assertPopupToggleBothOrders(getTree, "hdr-snooze", "keep-snooze");
-  assertPopupToggleBothOrders(getTree, "hdr-thread-title-btn", "keep-context-menu", { internalTriggerId: "hdr-title" });
+  assertPopupToggleBothOrders(getTree, "hdr-thread-menu-btn", "keep-context-menu", { internalTriggerId: "hdr-title" });
 
-  // Double-click title triggers tab.rename
+  // Double-click title opens inline rename InputState & commits title into keep.state
   clickElement(getTree(), "hdr-thread-title-btn", { clickCount: 2 });
-  assert.ok(host.runs.some((r) => r.cmd === "tab.rename"));
+  const renIds = collectIds(getTree());
+  assert.ok(renIds.includes("hdr-rename-ok") && renIds.includes("hdr-rename-cancel"), "Double-clicking hdr-thread-title-btn opens inline rename controls");
+  assert.ok(view._renameInput, "Double-clicking hdr-thread-title-btn creates _renameInput");
+  view._renameInput.set_value("Renamed Active Thread");
+  view._renameInput.emit("submit", {}, cx);
+  assert.equal(core.getState().threads.tb1?.title, "Renamed Active Thread", "Submitting inline rename updates thread title");
+  assert.equal(core.getState().threads.tb1?.titleSource, "manual");
+  assert.equal(view._renameInput, null, "Submitting inline rename releases InputState immediately");
 
   // Breadcrumb opens compact centered keep-new-thread non-modal dialog
   const preOv = host.overlays.length;
@@ -1118,19 +1150,24 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   clickElement(getTree(), `pg-menu-${alphaKey}`);
   assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
   assert.equal(host.overlays.at(-1).spec.props?.mode, "project", "pg-menu opens project context menu");
-  clickElement(getTree(), `pg-hdr-${alphaKey}`); // collapse group
+  clickElement(getTree(), `pg-hdr-${alphaKey}`); // collapse group without triggering pg-menu
   clickElement(getTree(), "sb-footer-mode");
   assert.equal(core.getSettings().boringSidebarEnabled, false, "sb-footer-mode toggles back to Inbox");
 
-  // Search typing + Escape clear + submit open first match
+  // Search typing + Escape chain: (1) closes open popup if any -> (2) clears search -> (3) focuses terminal pane
   view.search.set_value("Active");
   view.search.emit("change", {}, cx);
   let sTree = getTree();
   assert.ok(collectIds(sTree).includes("sb-search-clear"));
   view.search.emit("submit", {}, cx);
   assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb1"));
-  pressKey(sTree, "sb-search-wrap", "escape");
+  pressKey(sTree, "sb-search-wrap", "escape"); // closes open pg-menu popup first
+  assert.equal(Boolean(host.shared.get("keep.activePopup")?.open), false, "First Escape dismisses open popup before clearing search");
+  pressKey(getTree(), "sb-search-wrap", "escape");
   assert.equal(view.searchQuery, "", "Escape clears sidebar search");
+  host.runs.length = 0;
+  pressKey(getTree(), "sb-search-wrap", "escape");
+  assert.ok(host.runs.some((r) => r.cmd === "pane.focus" && r.args?.pane === "p1"), "Escape in empty sidebar focuses active terminal pane");
 
   // Project filter uses compact filter icon badge only (NO sb-filter-strip bar) & footer buttons + dialog assertions
   core.setUi({ projectFilter: alphaKey });
@@ -1142,7 +1179,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.equal(host.overlays.length, preNtOv + 1, "sb-new-thread opens centered keep-new-thread dialog");
   assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
   assert.equal(host.overlays.at(-1).spec.modal, undefined, "sb-new-thread opens non-modal dialog");
-  for (const id of ["sb-add-proj", "sb-toast-undo", "sb-toast-x", "sb-footer-settings", "sb-footer-machines", "sb-footer-prs", "sb-footer-keys"]) {
+  core.showToast("Settled toast", { type: "restore_thread_meta", tabId: "tb1", prev: { settled: false } });
+  clickElement(getTree(), "sb-toast-undo");
+  core.showToast("Simple toast");
+  for (const id of ["sb-add-proj", "sb-toast-x", "sb-footer-settings", "sb-footer-machines", "sb-footer-prs", "sb-footer-keys"]) {
     clickElement(getTree(), id);
   }
   const dlgOverlays = host.overlays.filter((o) => ["keep-new-thread", "keep-new-project", "keep-settings", "keep-prs"].includes(o.spec.mod));
@@ -1294,19 +1334,63 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   resetLayout({ sideHidden: false });
 }
 
-// --- (5) keep-banner: snoozed / settled / woke states & buttons + hidden fast-path ---
+// --- (5) keep-banner: single-bar dormant suppression, snoozed/settled/woke fallback & system alerts ---
 {
   const { view, cx } = mountView("keep-banner");
-  host.focused = { space: "sp1", tab: "tb3", pane: "p3" }; // settled & unloaded
-  const tree = view.render(cx);
-  clickElement(tree, "banner-resume-keep");
-  clickElement(tree, "banner-primary-act");
-  host.focused = { space: "sp1", tab: "tb4", pane: "p4" }; // snoozed
-  clickElement(view.render(cx), "banner-primary-act");
-  resetLayout({ bannerHidden: true });
-  assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner hidden fast-path");
-  host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
-  resetLayout({ bannerHidden: false });
+  const savedPanes5 = [...host.panes];
+  const savedDaemonSt5 = host.shared.get("keep.daemonStatus");
+  try {
+    // 5a) settled + unloaded with keep-dormant mounted suppresses keep-banner (single top bar only)
+    host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
+    assert.equal(core.computeBannerModel().visible, false, "keep-banner suppressed when keep-dormant renders settled thread");
+    assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner renders empty div when keep-dormant is active on settled tab");
+
+    // 5b) system/daemon alert STILL shows over dormant pane
+    host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
+    assert.ok(collectIds(view.render(cx)).includes("banner-daemon-reconnect"), "System disconnected alert stays visible over keep-dormant");
+    host.shared.set("keep.daemonStatus", savedDaemonSt5);
+
+    // 5c) transient fallback when unloaded=true before keep-dormant mounts still shows banner-resume-keep & banner-primary-act
+    host.panes = host.panes.map((p) => (p.tab === "tb3" ? { pane: "p3", tab: "tb3", cwd: "/tmp/alpha" } : p));
+    const tree = view.render(cx);
+    clickElement(tree, "banner-resume-keep");
+    clickElement(tree, "banner-primary-act");
+    host.panes = [...savedPanes5];
+
+    // 5d) live snoozed thread shows keep-banner; dormant snoozed thread suppresses keep-banner & renders countdown + Wake & Resume in keep-dormant
+    host.focused = { space: "sp1", tab: "tb4", pane: "p4" };
+    clickElement(view.render(cx), "banner-primary-act");
+
+    // Reset tb4 snooze for dormant snooze check (clear outbox wake patch first)
+    host.shared.set("keep.rpcOutbox", []);
+    core.mutateState((d) => {
+      if (d.threads.tb4) {
+        d.threads.tb4.snoozedUntil = Date.now() + 3600000;
+        d.threads.tb4.wokeFromSnooze = false;
+        d.threads.tb4.settled = false;
+      }
+    });
+    host.panes = host.panes.map((p) => (p.tab === "tb4" ? { pane: "p4", tab: "tb4", mod: "keep-dormant", cwd: "/tmp/alpha" } : p));
+    assert.equal(core.computeBannerModel().visible, false, "keep-banner suppressed on dormant snoozed thread");
+    assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner hides while keep-dormant handles snoozed state");
+    const { view: dmSnzView, cx: dmSnzCx } = mountView("keep-dormant", { overlay: "self-keep-dormant-snoozed", tabId: "tb4", snapshot: { agent: "codex", title: "Snoozed Thread", cwd: "/tmp/alpha" } });
+    const dmSnzTree = dmSnzView.render(dmSnzCx);
+    const dmSnzIds = collectIds(dmSnzTree);
+    const dmSnzTxt = collectText(dmSnzTree).join(" ");
+    assert.ok(dmSnzIds.includes("dormant-resume-keep"), "Dormant snoozed bar renders Resume here secondary button");
+    assert.ok(collectText(findById(dmSnzTree, "dormant-resume-primary").node).join(" ").includes(core.t("dormant.wakeAndResume")), "Dormant snoozed primary button shows Wake & Resume");
+    assert.ok(dmSnzTxt.includes(core.t("dormant.statusSnoozed")), "Dormant snoozed bar renders Snoozed status label");
+    assert.ok(dmSnzTxt.includes(core.t("dormant.footerHintSnoozed")), "Dormant snoozed footer shows wake & resume shortcut hint");
+    dmSnzView.close?.();
+  } finally {
+    host.panes = savedPanes5;
+    host.shared.set("keep.daemonStatus", savedDaemonSt5);
+    host.shared.set("keep.rpcOutbox", []);
+    resetLayout({ bannerHidden: true });
+    assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner hidden fast-path");
+    host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+    resetLayout({ bannerHidden: false });
+  }
 }
 
 // --- (6) keep-details: section collapsibles & inline row actions (#09 Option A) ---
@@ -1496,7 +1580,24 @@ core.clearToast();
   core.updateSettings({ uxGroupAttention: false });
   assert.equal(host.shared.get("keep.activePopup")?.reason, "action");
 
-  // cm-mem-* awaits unloadThread before closing popup
+  // cm-mem-* awaits unloadThread before closing popup when daemon is connected
+  const prevWsCm = host.wsMockActive;
+  const prevHandlerCm = host.rpcHandler;
+  const cmUnloadRpc = [];
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    cmUnloadRpc.push({ method, params });
+    if (method === "state.snapshot") {
+      return { local_core_id: "local-1", machines: { "local-1": { head_seq: 1, projects: {}, threads: { tb1: { id: "tb1", spaceId: "sp1", unloaded: false, settled: false } }, settings: {} } }, peers: [] };
+    }
+    if (method === "thread.unload") {
+      return { unloaded: true, thread: { id: "tb1", spaceId: "sp1", unloaded: true, settled: false } };
+    }
+    return { ok: true };
+  };
+  core.startDaemonSync();
+  await flushAsync();
+  await new Promise((r) => setTimeout(r, 30));
   const { view: cmMemView, cx: cmMemCx, props: cmMemProps } = mountView("keep-context-menu", { overlay: "ov-cm-mem-async", tabId: "tb1", spaceId: "sp1", triggerId: "hdr-more" });
   const cmMemTree = cmMemView.render(cmMemCx);
   const cmMemId = collectIds(cmMemTree).find((id) => id.startsWith("cm-mem-"));
@@ -1504,16 +1605,14 @@ core.clearToast();
   clickElement(cmMemTree, cmMemId);
   assert.equal(host.closedOverlays.includes(cmMemProps.overlay), false, "cm-mem-* awaits unloadThread before closing overlay");
   await flushAsync();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(cmUnloadRpc.some((c) => c.method === "thread.unload" && c.params?.tab_id === "tb1"), "cm-mem-* dispatches thread.unload RPC");
   assert.ok(host.closedOverlays.includes(cmMemProps.overlay), "cm-mem-* closes overlay after unloadThread resolves");
-  core.mutateState((d) => {
-    if (d.threads.tb1) {
-      d.threads.tb1.unloaded = false;
-      d.threads.tb1.unloadedAt = null;
-      d.threads.tb1.settled = false;
-      d.threads.tb1.settledAt = null;
-    }
-  });
-  host.spaces[0].tabs[0].settled = false;
+  cmMemView.close?.();
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = prevWsCm;
+  host.rpcHandler = prevHandlerCm;
+  seedWorkspace();
 
   pressKey(cmGridTree, null, "escape");
 
@@ -2629,7 +2728,11 @@ core.clearToast();
   ]);
   assert.ok(textStr(bnM).includes("원격 머신 vps1에 herdr-keepd가 설치되어 있지 않습니다"), "keep-banner renders Korean not_installed peer alert");
   host.shared.delete("keep.daemonPeers");
+  assert.equal(textStr(bnM), "", "keep-banner hides settled duplicate over keep-dormant pane");
+  const prevPanesKo = host.panes;
+  host.panes = host.panes.map((p) => (p.tab === "tb3" ? { pane: "p3", tab: "tb3", cwd: "/tmp/alpha" } : p));
   assert.ok(textStr(bnM).includes("정리됨"), "keep-banner renders Korean settled thread banner when connected");
+  host.panes = prevPanesKo;
   host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
 
   const snKo = textStr(snM);
@@ -2784,28 +2887,56 @@ core.clearToast();
 }
 
 {
-  host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: null });
-  core.mutateState((d) => {
-    d.threads["tb3"] = {
-      ...(d.threads["tb3"] || { id: "tb3" }),
-      settled: true,
-      settledAt: Date.now() - 5000,
-      lastSnapshot: {
-        tabId: "tb3",
-        title: "Settled Tab",
-        cwd: "/tmp/alpha",
-        agent: "claude",
-        sessionId: "sess-tb3",
-      },
-    };
-  });
   // Header renders state track & divider; Dormant Option C renders hint + flush footer actions
   {
     const { view: hView, cx: hCx } = mountView("keep-header");
     const hIds = collectIds(hView.render(hCx));
     assert.ok(hIds.includes("hdr-state-track"), "keep-header wraps state controls inside hdr-state-track");
     assert.ok(hIds.includes("hdr-state-divider"), "keep-header separates state controls from tool buttons via hdr-state-divider");
+    hView.close?.();
   }
+
+  // Server-owned compound Unsettle & Resume in keep-dormant when daemon is connected
+  const prevWsDm = host.wsMockActive;
+  const prevHandlerDm = host.rpcHandler;
+  const dmResumeRpc = [];
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    dmResumeRpc.push({ method, params });
+    if (method === "state.snapshot") {
+      return {
+        local_core_id: "local-1",
+        machines: {
+          "local-1": {
+            head_seq: 1,
+            projects: {},
+            threads: {
+              tb3: {
+                id: "tb3",
+                spaceId: "sp1",
+                settled: true,
+                unloaded: true,
+                settledAt: Date.now() - 5000,
+                snapshot: { tabId: "tb3", title: "Settled Tab", cwd: "/tmp/alpha", agent: "claude", sessionId: "sess-tb3" },
+              },
+            },
+            settings: {},
+          },
+        },
+        peers: [],
+      };
+    }
+    if (method === "thread.resume") {
+      return {
+        resumed: true,
+        thread: { id: "tb3", spaceId: "sp1", settled: false, unloaded: false },
+      };
+    }
+    return { ok: true };
+  };
+  core.startDaemonSync();
+  await flushAsync();
+  await new Promise((r) => setTimeout(r, 30));
 
   host.runs.length = 0;
   const { view: dmView, cx: dmCx } = mountView("keep-dormant", { tabId: "tb3" });
@@ -2823,11 +2954,18 @@ core.clearToast();
   assert.ok(dmTxt.includes(core.t("dormant.footerHintSettled")), "keep-dormant renders shortcut resume hint");
   clickElement(dmTree, "dormant-resume-primary");
   await flushAsync();
-  assert.equal(Boolean(core.getState().threads["tb3"]?.settled), false, "dormant-resume-primary clears settled");
-  const splitCalls = host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new");
-  assert.equal(splitCalls.length, 1, "dormant-resume-primary unsettles with skipAutoResume and resumes once");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    dmResumeRpc.some((c) => c.method === "thread.resume" && c.params?.tab_id === "tb3" && c.params?.unsettle === true),
+    "dormant-resume-primary dispatches single compound thread.resume { unsettle: true }"
+  );
+  assert.equal(host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new").length, 0, "compound dormant resume delegates terminal creation to daemon doc.set");
+  dmView.close?.();
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = prevWsDm;
+  host.rpcHandler = prevHandlerDm;
 
-  // Unsettled awake threads keep lastActivityAt sort order even when clicked or updatedAt changes
+  // #1A (F-25): Unsettled awake threads keep lastActivityAt sort order even when unread=true or completed, while pending_approval stays pinned above
   {
     const baseNow = Date.now();
     const prevSpacesOrd = host.spaces;
@@ -2895,6 +3033,35 @@ core.clearToast();
       const topNew2 = findById(ordTree2, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
       const topOld2 = findById(ordTree2, "sb-pos-tb-older-act")?.node?._meta?.props?.top;
       assert.ok(topNew2 < topOld2, "Clicking an unsettled already-seen thread must NOT reorder sidebar rows");
+
+      // Mark older thread unread=true + completed: must NOT jump above newer idle thread (#1A)
+      core.mutateState((d) => {
+        d.threads["tb-older-act"].unread = true;
+        d.threads["tb-older-act"].lastStatus = "completed";
+      });
+      sbOrdView._modelCache = null;
+      const ordTreeUnread = sbOrdView.render(sbOrdCx);
+      const topNewUnread = findById(ordTreeUnread, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
+      const topOldUnread = findById(ordTreeUnread, "sb-pos-tb-older-act")?.node?._meta?.props?.top;
+      assert.ok(topNewUnread < topOldUnread, "#1A (F-25): unread/completed must NOT jump older thread above newer active thread in Inbox");
+
+      // By Project mode must apply the exact same urgency + lastActivityAt sort
+      core.updateSettings({ sidebarProjectGroupingMode: "by_project" });
+      sbOrdView._modelCache = null;
+      const ordTreeProj = sbOrdView.render(sbOrdCx);
+      const topNewProj = findById(ordTreeProj, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
+      const topOldProj = findById(ordTreeProj, "sb-pos-tb-older-act")?.node?._meta?.props?.top;
+      assert.ok(topNewProj < topOldProj, "#1A (F-25): By Project keeps lastActivityAt order without promoting unread/completed");
+
+      // pending_approval (herdr terminal status 'blocked') DOES pin older urgent thread above newer idle in By Project
+      host.panes[1].status = "blocked";
+      host.terminals[1].status = "blocked";
+      sbOrdView._modelCache = null;
+      const ordTreeUrg = sbOrdView.render(sbOrdCx);
+      const topNewUrg = findById(ordTreeUrg, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
+      const topOldUrg = findById(ordTreeUrg, "sb-pos-tb-older-act")?.node?._meta?.props?.top;
+      assert.ok(topOldUrg < topNewUrg, "#1A (F-25): pending_approval stays promoted in By Project");
+      core.updateSettings({ sidebarProjectGroupingMode: "flat" });
       sbOrdView.close?.();
     } finally {
       host.spaces = prevSpacesOrd;
@@ -3174,10 +3341,10 @@ core.clearToast();
         peers: [],
       };
     }
-    if (method === "thread.resume") {
+    if (method === "thread.pin") {
       sigPinResume?.();
       await new Promise((res) => { releasePinResume = res; });
-      return { argv: ["claude", "--resume", "s-pin"], secondary_commands: [] };
+      return { ok: true, resumed: true, thread: { id: "tb3", spaceId: "sp1", title: "Settled Thread", settled: false, unloaded: false, pinnedAt: Date.now() } };
     }
     return {};
   };
@@ -3208,12 +3375,1388 @@ core.clearToast();
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Pillars 4–7 & Decisions #1A–#5A Verification (F-10..F-36)
+// ---------------------------------------------------------------------------
+{
+  seedWorkspace();
+
+  // F-10: Settled banner displays live status suffix
+  core.mutateState((d) => {
+    d.threads.tb1.settled = true;
+    d.threads.tb1.settledAt = Date.now() - 120_000;
+  });
+  host.panes[0].status = "blocked";
+  host.terminals[0].status = "blocked";
+  if (host.agents[0]) host.agents[0].status = "blocked";
+  const { view: bnView, cx: bnCx } = mountView("keep-banner");
+  const bnTxt = collectText(bnView.render(bnCx)).join(" ");
+  assert.ok(bnTxt.includes("Pending Approval"), `F-10: Settled banner renders live status suffix (got: ${bnTxt})`);
+  bnView.close?.();
+  core.mutateState((d) => { d.threads.tb1.settled = false; });
+  host.panes[0].status = "idle";
+  host.terminals[0].status = "idle";
+  if (host.agents[0]) host.agents[0].status = "idle";
+
+  // F-19 (#3A), F-21, F-22: per-project cleanup overrides, read-only "never", set-delete-now disabled, & @peer baseline isolation
+  const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "storage" });
+  core.updateSettings({
+    unloadGraceSeconds: 33,
+    worktreeCleanup: { mode: "off", worktreeOnDelete: false, worktreeOnMerge: false, worktreeSettledAfterDays: null, worktreeAfterDays: null, worktreeUnchanged: false, worktreeKeepWhen: "never" },
+  });
+  const setOffTree = setView.render(setCx);
+  assert.equal(findById(setOffTree, "set-delete-now")?.node?._meta?.handlers?.click, undefined, "F-21: set-delete-now disabled (no click handler) when global=off and no overrides active");
+  core.updateSettings({
+    worktreeCleanup: { mode: "custom", worktreeOnDelete: false, worktreeOnMerge: false, worktreeSettledAfterDays: 7, worktreeAfterDays: null, worktreeUnchanged: false, worktreeKeepWhen: "never" },
+  });
+  const setStTree = setView.render(setCx);
+  const setStIds = collectIds(setStTree);
+  const setStTxt = collectText(setStTree).join(" ");
+  assert.ok(setStIds.includes("wc-keep-safe-reset"), "#3A (F-19): worktreeKeepWhen='never' renders safe reset button instead of casual segmented option");
+  assert.ok(setStTxt.includes(core.t("settings.pcSection")), "#3A (F-19): Settings -> Storage renders per-project cleanup overrides section");
+
+  // @peer settings baseline compares against DEFAULT_SETTINGS (10), never local (33)
+  setView.targetMachine = "gpu-box";
+  setView.tab = "memory";
+  const setRemMemTree = setView.render(setCx);
+  assert.ok(collectIds(setRemMemTree).includes("mem-unload"), "F-22: settings switched to memory tab for @peer");
+  assert.equal(findById(setRemMemTree, "reset-mem-grace")?.node ?? null, null, "F-22: unmodified @peer does NOT mark mem-grace modified when only local changed");
+  setView.close?.();
+  core.updateSettings({ ...core.DEFAULT_SETTINGS });
+
+  // F-26: Archived count excludes pending deletion tombstones across isolates (sidebar & settings)
+  const prevWsArch = host.wsMockActive;
+  const prevHandlerArch = host.rpcHandler;
+  host.spaces[0].tabs.push({ id: "tb-arch-del", index: 9, name: "Deleted Arch", named: true, archived: true, active: false, settled: true });
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "state.snapshot") {
+      return {
+        local_core_id: "local-1",
+        machines: {
+          "local-1": {
+            head_seq: 99,
+            projects: {},
+            threads: {
+              "tb-arch-keep": { id: "tb-arch-keep", spaceId: "sp-x", title: "Kept Arch", archivedAt: Date.now() - 1000 },
+            },
+            deleted_tabs: ["tb-arch-del"],
+            settings: {},
+          },
+        },
+        peers: [],
+      };
+    }
+    return {};
+  };
+  core.startDaemonSync(makeCx());
+  for (let i = 0; i < 20 && !core.getState().threads["tb-arch-keep"]; i++) {
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(Boolean(host.shared.get("keep.pendingDeletedTabs")?.["tb-arch-del"]), true, "F-26: deleted_tabs mirrored into shared keep.pendingDeletedTabs across isolates");
+  core.mutateState((d) => {
+    d.threads["tb-arch-del"] = { id: "tb-arch-del", spaceId: "sp-x", title: "Deleted Arch", archivedAt: Date.now() - 1000 };
+  });
+  const { view: setArchView, cx: setArchCx } = mountView("keep-settings", { tab: "archived" });
+  const setArchTree = setArchView.render(setArchCx);
+  const setArchIds = collectIds(setArchTree);
+  const setArchTxt = collectText(setArchTree).join(" ");
+  assert.ok(setArchIds.includes("arch-rest-tb-arch-keep") && !setArchIds.includes("arch-rest-tb-arch-del"), "F-26: keep-settings archived hides pending deletion tombstone");
+  assert.ok(setArchTxt.includes("Kept Arch") && !setArchTxt.includes("Deleted Arch"), "F-26: keep-settings archived renders only Kept Arch");
+  const { view: sbArchView, cx: sbArchCx } = mountView("keep-sidebar");
+  sbArchView._modelCache = null;
+  const sbArchTree = sbArchView.render(sbArchCx);
+  const sbArchTip = collectText(findById(sbArchTree, "sb-footer-arch")?.node || {}).join(" ");
+  assert.equal(sbArchTip.trim(), "1", `F-26: keep-sidebar archived badge excludes pending deletion tombstone (got: ${sbArchTip})`);
+  sbArchView.close?.();
+  setArchView.close?.();
+  core.mutateState((d) => {
+    delete d.threads["tb-arch-keep"];
+    delete d.threads["tb-arch-del"];
+  });
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = prevWsArch;
+  host.rpcHandler = prevHandlerArch;
+  seedWorkspace();
+
+  // F-29: keep-diff shows loading state and never drops refresh while loading
+  let resolveDiff;
+  host.rpcHandler = async (method) => {
+    if (method === "git.diff") {
+      return await new Promise((r) => { resolveDiff = r; });
+    }
+    return {};
+  };
+  host.wsMockActive = true;
+  const { view: dfView, cx: dfCx } = mountView("keep-diff");
+  dfView.refresh(dfCx);
+  const dfLoadingTxt = collectText(dfView.render(dfCx)).join(" ");
+  assert.ok(dfLoadingTxt.includes(core.t("diff.loading")), "F-29: keep-diff shows diff.loading while initial RPC is in flight");
+  clickElement(dfView.render(dfCx), "diff-refresh"); // must re-issue without dropping!
+  resolveDiff?.({ isGit: true, branch: "main", stat: "1 file changed", diff: "+a", files: ["a.js"], truncated: false });
+  await flushAsync();
+  dfView.close?.();
+  host.wsMockActive = false;
+  host.rpcHandler = async () => ({});
+
+  // F-30 & F-31 & F-36: keep-panel-head compact mode + keys.linux/windows/macos.json + np-open-tab + context menu inline rename
+  resetLayout({ panelHidden: false });
+  const { view: phView, cx: phCx } = mountView("keep-panel-head");
+  const phRoot = phView.render(phCx);
+  assert.equal(typeof phRoot?._meta?.handlers?.size_change, "function", "F-30: keep-panel-head wires on_size_change");
+  phRoot._meta.handlers.size_change({ width: 220, height: 42 }, phCx);
+  assert.equal(phView.compact, true, "F-30: panel width < 270 enables compact tab icons");
+  phView.close?.();
+  resetLayout();
+
+  const keysLinux = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.linux.json"), "utf8"));
+  const keysMac = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.macos.json"), "utf8"));
+  assert.equal(keysLinux["layout:keep"]["alt-,"], "mod.open:keep-settings", "#2A (F-31): Linux binds alt-, to keep-settings");
+  assert.equal(keysLinux["layout:keep"]["f2"], "keep-header.rename_thread", "#2A (F-34): Linux binds F2 to keep-header.rename_thread");
+  assert.equal(keysMac["layout:keep"]["cmd-shift-r"], "keep-header.rename_thread", "#2A (F-34): macOS binds cmd-shift-r to keep-header.rename_thread");
+
+  // F-33: keep-new-thread populates branch quick-picks when worktree mode is active
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "fs.stat") return { path: "/tmp/alpha", expanded: "/tmp/alpha", canonical: "/tmp/alpha", exists: true, isDir: true, home: "/Users/tester" };
+    if (method === "git.refresh") return { git: [{ cwd: "/tmp/alpha", isGit: true, branch: "main", root: "/tmp/alpha" }] };
+    if (method === "fs.branches") return { ok: true, isGit: true, current: "main", defaultBranch: "main", branches: [{ name: "main", kind: "local", isCurrent: true }, { name: "upstream/feature", kind: "remote", remote: "upstream" }] };
+    return {};
+  };
+  core.registerProject({ name: "alpha", folder: "/tmp/alpha", machine: null });
+  core.mutateState((d) => {
+    d.gitCache = { ...(d.gitCache || {}), "local::/tmp/alpha": { cwd: "/tmp/alpha", isGit: true, branch: "main", checkedAt: Date.now() } };
+  });
+  const { view: ntView, cx: ntCx } = mountView("keep-new-thread", { projectSpaceId: "sp1", folder: "/tmp/alpha" });
+  ntView.isScratch = false;
+  ntView.folder = "/tmp/alpha";
+  ntView.isGit = true;
+  await ntView.checkFolderGit();
+  await flushAsync();
+  clickElement(ntView.render(ntCx), "nt-mode-worktree");
+  const ntTree = ntView.render(ntCx);
+  assert.ok(collectIds(ntTree).includes("nt-branch-opt-1"), `F-33: keep-new-thread renders branch quick-pick options (got branches=${JSON.stringify(ntView.branches)}, isScratch=${ntView.isScratch}, isGit=${ntView.isGit})`);
+  clickElement(ntTree, "nt-branch-opt-1");
+  assert.equal(ntView.branchInput.value(), "upstream/feature", "F-33: clicking remote branch pick populates branchInput");
+  ntView.close?.();
+  host.wsMockActive = false;
+  host.rpcHandler = async () => ({});
+
+  // F-34: keep-context-menu inline rename for both active and inactive threads (releases FocusHandle/InputState cleanly)
+  const { view: cmRenView, cx: cmRenCx } = mountView("keep-context-menu", { overlay: "ov-cm-ren", tabId: "tb3", spaceId: "sp1", triggerId: "hdr-more" });
+  const cmRenTree1 = cmRenView.render(cmRenCx);
+  const cmRenBtnId = collectIds(cmRenTree1).find((id) => id.startsWith("cm-rename-"));
+  assert.ok(cmRenBtnId, "F-34: keep-context-menu includes rename button for inactive tab tb3");
+  clickElement(cmRenTree1, cmRenBtnId);
+  assert.equal(host.closedOverlays.includes("ov-cm-ren"), false, "F-34: keepOpen inline rename keeps context menu open");
+  assert.ok(collectIds(cmRenView.render(cmRenCx)).includes("cm-thread-rename-ok"), "F-34: keep-context-menu shows inline cm-thread-rename-ok control");
+  assert.ok(cmRenView.renameInput, "F-34: startThreadRename creates renameInput");
+  cmRenView.renameInput.set_value("Inactive Renamed Title");
+  cmRenView.renameInput.emit("submit", {}, cmRenCx);
+  assert.equal(core.getState().threads.tb3?.title, "Inactive Renamed Title", "F-34: context menu inline rename updates inactive thread title");
+  cmRenView.close?.();
+
+  // F-36: keep-new-project unchecked 14x14 open-after-add square
+  const { view: npChkView, cx: npChkCx } = mountView("keep-new-project");
+  const npChkNode = findById(npChkView.render(npChkCx), "np-open-tab")?.node;
+  assert.ok(npChkNode, "F-36: keep-new-project renders np-open-tab toggle");
+  npChkView.close?.();
+
+  // F-33 + Outbox Wakeup + Hidden-Sidebar Global Commands (Re-QA Round 2 Fixes)
+  {
+    core.setUi({ searchQuery: "codex" });
+    host.runs.length = 0;
+    core.closePopupAction({ triggerId: "sb-filter-proj", overlay: "ov-f33-a" }, "escape");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"),
+      "F-33: Escape from sidebar popup restores focus to keep-sidebar.focus_search when searchQuery is non-empty"
+    );
+    host.runs.length = 0;
+    core.closePopupAction({ triggerId: "hdr-more", overlay: "ov-f33-b" }, "escape");
+    assert.equal(
+      host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"),
+      false,
+      "F-33: Escape from header popup does not hijack sidebar search"
+    );
+    core.setUi({ searchQuery: "" });
+
+    // Non-owner isolate enqueueDaemonMutation wakes keep-header.flush_outbox when connected
+    core.stopDaemonSync({ disconnect: false });
+    host.shared.set("keep.daemonStatus", { status: "connected" });
+    host.runs.length = 0;
+    core.settleThread("tb1", "manual");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "keep-header.flush_outbox"),
+      "Non-owner enqueueDaemonMutation triggers keep-header.flush_outbox wakeup"
+    );
+
+    // keep-header handles toggle_panel / toggle_settle / toggle_pin / open_snooze even when sidebar is hidden
+    resetLayout({ sideHidden: true, panelHidden: true });
+    const { view: khCmdView, cx: khCmdCx } = mountView("keep-header");
+    host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+    host.runs.length = 0;
+    host.commandQueue.push("toggle_panel", "toggle_pin", "toggle_settle", "open_snooze");
+    await flushAsync();
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "panel"),
+      "keep-header handles toggle_panel while sidebar is hidden"
+    );
+    khCmdView.render(khCmdCx);
+    khCmdView.close?.();
+    resetLayout();
+
+    // Round 3 Fixes: keep-toast doc-write suppression vs genuine toast + F-33 keep_popup_escape action
+    host.shared.set("keep.lastDocWrite", null);
+    core.markKeepDocWrite({ machine: null, version: 12 });
+    const { view: ktSupView, cx: ktSupCx } = mountView("keep-toast", {
+      overlay: "ov-toast-sup",
+      title: "Layout changed elsewhere",
+      body: "The other screen's layout is shown.",
+    });
+    assert.ok(host.closedOverlays.includes("ov-toast-sup"), "keep-toast immediately closes Keep-authored 'Layout changed elsewhere' toast");
+    assert.equal(collectIds(ktSupView.render(ktSupCx)).includes("keep-toast"), false, "suppressed keep-toast renders empty");
+    ktSupView.close?.();
+
+    const { view: ktNormView, cx: ktNormCx } = mountView("keep-toast", {
+      overlay: "ov-toast-norm",
+      title: "Updated to 0.1.18",
+      body: "What changed",
+    });
+    const ktNormTree = ktNormView.render(ktNormCx);
+    assert.ok(collectText(ktNormTree).join(" ").includes("Updated to 0.1.18"), "keep-toast renders non-suppressed toast title");
+    clickElement(ktNormTree, "keep-toast");
+    assert.ok(host.closedOverlays.includes("ov-toast-norm"), "clicking keep-toast closes overlay");
+    ktNormView.close?.();
+
+    const { view: ktLoginView, cx: ktLoginCx } = mountView("keep-toast", {
+      overlay: "ov-toast-login",
+      title: "Login",
+      body: "gpu-box needs login; run hc machine login gpu-box",
+    });
+    const ktLoginTree = ktLoginView.render(ktLoginCx);
+    clickElement(ktLoginTree, "toast-login-copy");
+    assert.ok(host.clipboard.includes("hc machine login gpu-box"), "keep-toast login copy button copies hc machine login cmd");
+    ktLoginView.close?.();
+
+    host.shared.set("keep.lastDocWrite", null);
+    const { view: ktGenView, cx: ktGenCx } = mountView("keep-toast", {
+      overlay: "ov-toast-gen",
+      title: "Layout changed elsewhere",
+      body: "The other screen's layout is shown.",
+    });
+    assert.equal(collectIds(ktGenView.render(ktGenCx)).includes("keep-toast"), false, "keep-toast waits quietly during 180ms grace check");
+    await new Promise((r) => setTimeout(r, 230));
+    await flushAsync();
+    assert.equal(host.closedOverlays.includes("ov-toast-gen"), false, "genuine 'Layout changed elsewhere' toast is NOT suppressed after grace");
+    assert.ok(collectIds(ktGenView.render(ktGenCx)).includes("keep-toast"), "genuine 'Layout changed elsewhere' toast renders after grace");
+    ktGenView.close?.();
+
+    // F-33 keep_popup_escape action across keep-project-filter, keep-snooze, keep-context-menu
+    core.setUi({ searchQuery: "codex" });
+    host.boundKeys.length = 0;
+    host.runs.length = 0;
+    const { view: pfEscView, cx: pfEscCx } = mountView("keep-project-filter", {
+      overlay: "ov-pf-esc",
+      triggerId: "sb-filter-proj",
+    });
+    assert.ok(
+      host.boundKeys.some((k) => k.keystroke === "escape" && k.action === "keep_popup_escape" && k.context === "KeepPopup"),
+      "F-33: popup binds escape -> keep_popup_escape in KeepPopup context"
+    );
+    const pfEscTree = pfEscView.render(pfEscCx);
+    assert.equal(pfEscTree._meta?.props?.keyContext, "KeepPopup");
+    pfEscTree._meta.handlers.action_keep_popup_escape({}, pfEscCx);
+    assert.ok(host.closedOverlays.includes("ov-pf-esc"), "F-33: keep_popup_escape closes keep-project-filter");
+    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"), "F-33: keep_popup_escape on project-filter restores search focus");
+    pfEscView.close?.();
+
+    host.runs.length = 0;
+    const { view: snzEscView, cx: snzEscCx } = mountView("keep-snooze", {
+      overlay: "ov-snz-esc",
+      triggerId: "sb-snooze-btn",
+      tabId: "tb1",
+    });
+    snzEscView.render(snzEscCx)._meta.handlers.action_keep_popup_escape({}, snzEscCx);
+    assert.ok(host.closedOverlays.includes("ov-snz-esc"), "F-33: keep_popup_escape closes keep-snooze");
+    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"), "F-33: keep_popup_escape on keep-snooze restores search focus");
+    snzEscView.close?.();
+
+    host.runs.length = 0;
+    const { view: cmProjEscView, cx: cmProjEscCx } = mountView("keep-context-menu", {
+      overlay: "ov-cm-proj-esc",
+      triggerId: "sb-proj-menu",
+      mode: "project",
+      projectKey: "local::/tmp/alpha",
+      projectName: "alpha",
+      folder: "/tmp/alpha",
+    });
+    cmProjEscView.render(cmProjEscCx)._meta.handlers.action_keep_popup_escape({}, cmProjEscCx);
+    assert.ok(host.closedOverlays.includes("ov-cm-proj-esc"), "F-33: keep_popup_escape closes project context menu");
+    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"), "F-33: keep_popup_escape on project menu restores search focus");
+    cmProjEscView.close?.();
+
+    core.setUi({ searchQuery: "beta" });
+    host.runs.length = 0;
+    const { view: cmThreadEscView, cx: cmThreadEscCx } = mountView("keep-context-menu", {
+      overlay: "ov-cm-thread-esc",
+      triggerId: "row-cm-tb1",
+      tabId: "tb1",
+      spaceId: "sp1",
+    });
+    const cmRenIdEsc = collectIds(cmThreadEscView.render(cmThreadEscCx)).find((id) => id.startsWith("cm-rename-"));
+    clickElement(cmThreadEscView.render(cmThreadEscCx), cmRenIdEsc);
+    assert.ok(cmThreadEscView._threadRenameActive && cmThreadEscView.renameInput, "inline rename active before Escape #1");
+    assert.equal(typeof cmThreadEscView.renameInput.is_focused, "undefined", "MockInputState matches gpui-kit.d.ts without is_focused()");
+    cmThreadEscView.render(cmThreadEscCx)._meta.handlers.keydown({ key: "down", modifiers: {} }, cmThreadEscCx);
+    assert.equal(cmThreadEscView.at, 0, "ArrowDown while inline rename InputState focused does not move menu cursor");
+    cmThreadEscView.render(cmThreadEscCx)._meta.handlers.action_keep_popup_escape({}, cmThreadEscCx);
+    assert.equal(cmThreadEscView._threadRenameActive, false, "Escape during inline rename cancels rename cleanly");
+    assert.equal(host.closedOverlays.includes("ov-cm-thread-esc"), false, "Escape cancelling inline rename keeps context menu open");
+    cmThreadEscView.render(cmThreadEscCx)._meta.handlers.action_keep_popup_escape({}, cmThreadEscCx);
+    assert.ok(host.closedOverlays.includes("ov-cm-thread-esc"), "F-33: second Escape closes thread context menu");
+    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"), "F-33: closing thread context menu restores search focus");
+    cmThreadEscView.close?.();
+    core.setUi({ searchQuery: "" });
+
+    // Round 4 Fix 2: project context menu renameInput blocks arrow nav when focused & unblocks on blur()
+    host.runs.length = 0;
+    const { view: cmProjNavView, cx: cmProjNavCx } = mountView("keep-context-menu", {
+      overlay: "ov-cm-proj-nav",
+      triggerId: "sb-proj-nav",
+      mode: "project",
+      projectKey: "local::/tmp/alpha",
+      projectName: "alpha",
+      folder: "/tmp/alpha",
+    });
+    cmProjNavView.renameInput.focus();
+    const cmProjNavTree = cmProjNavView.render(cmProjNavCx);
+    cmProjNavTree._meta.handlers.keydown({ key: "down", modifiers: {} }, cmProjNavCx);
+    assert.equal(cmProjNavView.at, 0, "ArrowDown ignored while project renameInput has focus");
+    cmProjNavView.renameInput.blur();
+    cmProjNavTree._meta.handlers.keydown({ key: "down", modifiers: {} }, cmProjNavCx);
+    assert.equal(cmProjNavView.at, 1, "ArrowDown navigates project menu once renameInput blurs");
+    cmProjNavView.close?.();
+
+    // Round 4 Fix 1: Peer & Local 2-Space Focus Retention across Unload (Explicit + Auto Ordering 2A/2B + Delete/User Cancel)
+    const savedSpaces = host.spaces;
+    const savedPanes = host.panes;
+    const savedTerms = host.terminals;
+    const savedFocused = host.focused;
+    const savedWsActive = host.wsMockActive;
+    const savedRpcHandler = host.rpcHandler;
+    const savedOutbox = host.shared.get("keep.rpcOutbox");
+    try {
+      host.shared.set("keep.rpcOutbox", []);
+      const peerSpace = {
+        id: "qa-peer/sp-rem",
+        name: "beta-app",
+        folder: "/home/qa/work/beta-app",
+        machine: "qa-peer",
+        tabs: [{ id: "qa-peer/tb-r", index: 1, name: "1", settled: false }],
+      };
+      const localAlphaUnread = {
+        id: "sp-alpha-unr",
+        name: "alpha",
+        folder: "/tmp/alpha",
+        machine: null,
+        tabs: [{ id: "tb-alpha-unr", index: 1, name: "1", settled: false }],
+      };
+      const livePeerPane = { pane: "qa-peer/p-r", tab: "qa-peer/tb-r", terminal: "qa-peer/t1" };
+      const dormantPeerPane = { pane: "qa-peer/p-r", tab: "qa-peer/tb-r", terminal: null, mod: "keep-dormant" };
+      const liveAlphaPane = { pane: "p-alpha-unr", tab: "tb-alpha-unr", terminal: "t-alpha-unr" };
+      const livePeerTerm = { address: "qa-peer/t1", status: "done", state: "live" };
+      const liveAlphaTerm = { address: "t-alpha-unr", status: "done", state: "live" };
+
+      core.mutateState((d) => {
+        d.threads["tb-alpha-unr"] = {
+          id: "tb-alpha-unr",
+          spaceId: "sp-alpha-unr",
+          title: "Alpha Unread",
+          lastStatus: "completed",
+          lastTurn: 1,
+          seenTurn: 0,
+          unread: true,
+          unloaded: false,
+        };
+        d.threads["qa-peer/tb-r"] = {
+          id: "qa-peer/tb-r",
+          spaceId: "qa-peer/sp-rem",
+          title: "Beta Peer",
+          lastStatus: "completed",
+          lastTurn: 1,
+          seenTurn: 1,
+          unread: false,
+          unloaded: false,
+          snapshot: { agent: "codex", machine: "qa-peer", cwd: "/home/qa/work/beta-app", sessionId: "sid-peer-1" },
+        };
+      });
+
+      // 1A. Explicit unloadThread retains peer focus & keep-header suppresses markTabSeen during bounce to alpha
+      let curPeerUnloaded = false;
+      const peerSnap = { agent: "codex", machine: "qa-peer", cwd: "/home/qa/work/beta-app", sessionId: "sid-peer-1" };
+      const buildSnapRes = () => ({
+        local_core_id: "local-1",
+        machines: {
+          "local-1": {
+            head_seq: 10,
+            projects: {},
+            threads: {
+              "tb-alpha-unr": {
+                id: "tb-alpha-unr",
+                spaceId: "sp-alpha-unr",
+                title: "Alpha Unread",
+                lastStatus: "completed",
+                lastTurn: 1,
+                seenTurn: 0,
+                unread: true,
+                unloaded: false,
+              },
+            },
+            deleted_tabs: [],
+            settings: {},
+          },
+          "peer-1": {
+            machine: "qa-peer",
+            head_seq: 5,
+            projects: {},
+            threads: {
+              "tb-r": {
+                id: "tb-r",
+                spaceId: "sp-rem",
+                title: "Beta Peer",
+                lastStatus: "completed",
+                lastTurn: 1,
+                seenTurn: 1,
+                unread: false,
+                unloaded: curPeerUnloaded,
+                fromSnap: true,
+                snapshot: peerSnap,
+              },
+            },
+            deleted_tabs: [],
+            settings: {},
+          },
+        },
+        peers: [{ core_id: "peer-1", name: "qa-peer", state: "connected" }],
+      });
+
+      host.spaces = [localAlphaUnread, peerSpace];
+      host.panes = [liveAlphaPane, livePeerPane];
+      host.terminals = [liveAlphaTerm, livePeerTerm];
+      host.focused = { space: "qa-peer/sp-rem", tab: "qa-peer/tb-r", pane: "qa-peer/p-r" };
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      host.shared.set("keep.daemonStatus", { status: "disconnected" });
+      host.wsMockActive = true;
+      host.rpcHandler = async (method) => {
+        if (method === "state.snapshot") return buildSnapRes();
+        if (method === "peers.list") return { peers: [{ core_id: "peer-1", name: "qa-peer", state: "connected" }] };
+        if (method === "thread.unload") {
+          curPeerUnloaded = true;
+          return { unloaded: true, thread: { ...core.getState().threads["qa-peer/tb-r"], unloaded: true } };
+        }
+        if (method === "thread.delete") return { deleted: true };
+        return {};
+      };
+      core.stopDaemonSync({ disconnect: true });
+      const { view: khRetView, cx: khRetCx } = mountView("keep-header");
+      for (let i = 0; i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap); i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(core.isDaemonConnected(), true, "KeepHeader daemon sync connected cleanly");
+      khRetView.render(khRetCx);
+
+      const unloadRes = await core.unloadThread("qa-peer/tb-r", true);
+      assert.equal(unloadRes, true, "explicit unloadThread succeeds cleanly");
+      assert.equal(host.shared.get("keep.focusRetain")?.tabId, "qa-peer/tb-r", "explicit unload arms cross-isolate focusRetain");
+
+      // Simulate herdr-app terminal_ended bounce to local unread alpha BEFORE mirror_sync pulls keep-dormant
+      host.spaces = [localAlphaUnread];
+      host.panes = [liveAlphaPane];
+      host.terminals = [liveAlphaTerm];
+      host.focused = { space: "sp-alpha-unr", tab: "tb-alpha-unr", pane: "p-alpha-unr" };
+      host.runs.length = 0;
+      khRetView.render(khRetCx);
+      await flushAsync();
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "keep-header preserves alpha unread during transient unload bounce");
+
+      // Simulate mirror_sync restoring qa-peer/tb-r with keep-dormant -> keep-header syncHostChrome restores focus
+      host.spaces = [localAlphaUnread, peerSpace];
+      host.panes = [liveAlphaPane, dormantPeerPane];
+      khRetView.render(khRetCx);
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        "keep-header syncHostChrome restores tab.select to qa-peer/tb-r once keep-dormant appears"
+      );
+      host.focused = { space: "qa-peer/sp-rem", tab: "qa-peer/tb-r", pane: "qa-peer/p-r" };
+      khRetView.render(khRetCx);
+      assert.equal(host.shared.get("keep.focusRetain"), null, "focusRetain clears once keep-dormant is focused");
+
+      // 1B-1. Auto-unload Ordering 2A: state.patch arrives BEFORE terminal_ended bounce
+      curPeerUnloaded = false;
+      core.mutateState((d) => {
+        d.threads["qa-peer/tb-r"] = { ...d.threads["qa-peer/tb-r"], unloaded: false };
+      });
+      host.spaces = [localAlphaUnread, peerSpace];
+      host.panes = [liveAlphaPane, livePeerPane];
+      host.terminals = [liveAlphaTerm, livePeerTerm];
+      host.focused = { space: "qa-peer/sp-rem", tab: "qa-peer/tb-r", pane: "qa-peer/p-r" };
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      khRetView.render(khRetCx);
+      host._activeWsPush?.({
+        type: "event",
+        event: "state.patch",
+        core_id: "peer-1",
+        seq: 6,
+        data: {
+          machine: "qa-peer",
+          kind: "upsert_thread",
+          entity_id: "tb-r",
+          payload: { ...core.getState().threads["qa-peer/tb-r"], id: "tb-r", unloaded: true },
+        },
+      });
+      await flushAsync();
+      assert.equal(host.shared.get("keep.focusRetain")?.tabId, "qa-peer/tb-r", "Ordering 2A: state.patch arms focusRetain while tab focused");
+      host.spaces = [localAlphaUnread];
+      host.panes = [liveAlphaPane];
+      host.focused = { space: "sp-alpha-unr", tab: "tb-alpha-unr", pane: "p-alpha-unr" };
+      khRetView.render(khRetCx);
+      await flushAsync();
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "Ordering 2A preserves alpha unread during bounce");
+      host.spaces = [localAlphaUnread, peerSpace];
+      host.panes = [liveAlphaPane, dormantPeerPane];
+      host.runs.length = 0;
+      khRetView.render(khRetCx);
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        "Ordering 2A restores qa-peer/tb-r once keep-dormant appears"
+      );
+      host.focused = { space: "qa-peer/sp-rem", tab: "qa-peer/tb-r", pane: "qa-peer/p-r" };
+      khRetView.render(khRetCx);
+
+      // 1B-2. Auto-unload Ordering 2B: bounce to alpha arrives BEFORE state.patch (unloaded: true)
+      curPeerUnloaded = false;
+      core.mutateState((d) => {
+        d.threads["qa-peer/tb-r"] = { ...d.threads["qa-peer/tb-r"], unloaded: false };
+      });
+      host.spaces = [localAlphaUnread, peerSpace];
+      host.panes = [liveAlphaPane, livePeerPane];
+      host.terminals = [liveAlphaTerm, livePeerTerm];
+      host.focused = { space: "qa-peer/sp-rem", tab: "qa-peer/tb-r", pane: "qa-peer/p-r" };
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      khRetView.render(khRetCx);
+
+      // Step 1: terminal_ended kills peer pane & jumps focus to alpha FIRST
+      host.spaces = [localAlphaUnread];
+      host.panes = [liveAlphaPane];
+      host.terminals = [liveAlphaTerm];
+      host.focused = { space: "sp-alpha-unr", tab: "tb-alpha-unr", pane: "p-alpha-unr" };
+      khRetView.render(khRetCx);
+      assert.equal(host.shared.get("keep.focusTrack")?.prevTabVanished, true, "Ordering 2B tracks vanished prevTab");
+
+      // Step 2: mirror_sync restores keep-dormant, then state.patch (unloaded: true) arrives via daemon event bus
+      host.spaces = [localAlphaUnread, peerSpace];
+      host.panes = [liveAlphaPane, dormantPeerPane];
+      host.runs.length = 0;
+      host._activeWsPush?.({
+        type: "event",
+        event: "state.patch",
+        core_id: "peer-1",
+        seq: 7,
+        data: {
+          machine: "qa-peer",
+          kind: "upsert_thread",
+          entity_id: "tb-r",
+          payload: { ...core.getState().threads["qa-peer/tb-r"], id: "tb-r", unloaded: true },
+        },
+      });
+      await flushAsync();
+      khRetView.render(khRetCx);
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        "Ordering 2B: state.patch after bounce arms focusRetain and restores qa-peer/tb-r"
+      );
+      khRetView.close?.();
+
+      // 1B-3. Retry Timer Recovery: KeepHeader retries tab.select after 100ms when 1st attempt is dropped/overwritten
+      host.spaces = [localAlphaUnread, peerSpace];
+      host.panes = [liveAlphaPane, dormantPeerPane];
+      host.terminals = [liveAlphaTerm];
+      host.focused = { space: "sp-alpha-unr", tab: "tb-alpha-unr", pane: "p-alpha-unr" };
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      const { view: khRetryView, cx: khRetryCx } = mountView("keep-header");
+      for (let i = 0; i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap); i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      core.armFocusRetain("qa-peer/tb-r", "unload");
+      host.runs.length = 0;
+      khRetryView.render(khRetryCx);
+      assert.equal(
+        host.runs.filter((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r").length,
+        1,
+        "Retry Timer Recovery: initial render fires attempt 1 tab.select"
+      );
+      assert.ok(khRetryView._cancelFocusRetainTimer, "Retry Timer Recovery: KeepHeader schedules 100ms retry timer");
+      await new Promise((r) => setTimeout(r, 130));
+      await flushAsync();
+      khRetryView.render(khRetryCx);
+      assert.equal(
+        host.runs.filter((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r").length,
+        2,
+        "Retry Timer Recovery: attempt 2 tab.select fires after 100ms retry timer"
+      );
+      host.focused = { space: "qa-peer/sp-rem", tab: "qa-peer/tb-r", pane: "qa-peer/p-r" };
+      khRetryView.render(khRetryCx);
+      assert.equal(host.shared.get("keep.focusRetain"), null, "Retry Timer Recovery: clears focusRetain once focused");
+      assert.equal(khRetryView._cancelFocusRetainTimer, null, "Retry Timer Recovery: clears retry timer once focused");
+      khRetryView.close?.();
+
+      // 1B-4. Same-Frame CAS Bounce (prevTabHasDormant): single-step jump to alpha while dormant peer pane already present
+      curPeerUnloaded = false;
+      core.mutateState((d) => {
+        d.threads["qa-peer/tb-r"] = { ...d.threads["qa-peer/tb-r"], unloaded: false };
+      });
+      host.spaces = [localAlphaUnread, peerSpace];
+      host.panes = [liveAlphaPane, livePeerPane];
+      host.terminals = [liveAlphaTerm, livePeerTerm];
+      host.focused = { space: "qa-peer/sp-rem", tab: "qa-peer/tb-r", pane: "qa-peer/p-r" };
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      core.stopDaemonSync({ disconnect: true });
+      const { view: khCasView, cx: khCasCx } = mountView("keep-header");
+      for (let i = 0; i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap); i++) {
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      khCasView.render(khCasCx);
+
+      // Single frame jump: alpha focused WHILE peer space already shows keep-dormant pane
+      host.spaces = [localAlphaUnread, peerSpace];
+      host.panes = [liveAlphaPane, dormantPeerPane];
+      host.terminals = [liveAlphaTerm];
+      host.focused = { space: "sp-alpha-unr", tab: "tb-alpha-unr", pane: "p-alpha-unr" };
+      khCasView.render(khCasCx);
+      assert.equal(
+        host.shared.get("keep.focusTrack")?.prevTabVanished,
+        true,
+        "Same-Frame CAS Bounce: prevTabVanished detected via prevTabHasDormant"
+      );
+      host.runs.length = 0;
+      host._activeWsPush?.({
+        type: "event",
+        event: "state.patch",
+        core_id: "peer-1",
+        seq: 8,
+        data: {
+          machine: "qa-peer",
+          kind: "upsert_thread",
+          entity_id: "tb-r",
+          payload: { ...core.getState().threads["qa-peer/tb-r"], id: "tb-r", unloaded: true },
+        },
+      });
+      await flushAsync();
+      khCasView.render(khCasCx);
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        "Same-Frame CAS Bounce: restores qa-peer/tb-r cleanly"
+      );
+      khCasView.close?.();
+
+      // 1C. Explicit user selectThread cancels focusRetain immediately
+      core.armFocusRetain("qa-peer/tb-r", "unload");
+      core.selectThread("tb-alpha-unr");
+      assert.equal(host.shared.get("keep.focusRetain"), null, "user selectThread cancels active focusRetain");
+
+      // 1D. deleteThread cancels focusRetain immediately
+      core.armFocusRetain("qa-peer/tb-r", "unload");
+      host.rpcHandler = async () => ({ deleted: true });
+      await core.deleteThread("qa-peer/tb-r", true);
+      assert.equal(host.shared.get("keep.focusRetain"), null, "deleteThread cancels active focusRetain");
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = savedWsActive;
+      host.rpcHandler = savedRpcHandler;
+      host.spaces = savedSpaces;
+      host.panes = savedPanes;
+      host.terminals = savedTerms;
+      host.focused = savedFocused;
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      host.shared.set("keep.rpcOutbox", savedOutbox ?? []);
+      core.mutateState((d) => {
+        delete d.threads["qa-peer/tb-r"];
+        delete d.threads["tb-alpha-unr"];
+      });
+    }
+  }
+
+  // 1B-4 .. 1B-7: Round 6 cross-tunnel focus retention, alpha.unread preservation, vanish hold, manual switch, snapshot transition
+  {
+    const savedWsActive = host.wsMockActive;
+    const savedRpcHandler = host.rpcHandler;
+    const savedSpaces = host.spaces;
+    const savedPanes = host.panes;
+    const savedTerms = host.terminals;
+    const savedFocused = host.focused;
+    const savedOutbox = host.shared.get("keep.rpcOutbox");
+    const savedLayout = host.layout;
+
+    const makeRemoteSnap = ({ peerUnloaded = false, alphaUnread = true } = {}) => ({
+      local_core_id: "local-1",
+      machines: {
+        "local-1": {
+          machine: null,
+          projects: {},
+          threads: {
+            "tb-alpha-unr": {
+              id: "tb-alpha-unr",
+              spaceId: "sp-alpha",
+              title: "Alpha Unread",
+              unread: alphaUnread,
+              lastTurn: 1,
+              seenTurn: alphaUnread ? 0 : 1,
+              unloaded: false,
+            },
+          },
+          settings: {},
+        },
+        "peer-qa": {
+          machine: "qa-peer",
+          projects: {},
+          threads: {
+            "tb-r": {
+              id: "tb-r",
+              spaceId: "sp-peer",
+              title: "Remote Peer",
+              unloaded: peerUnloaded,
+              settled: false,
+              snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" },
+            },
+          },
+          settings: {},
+        },
+      },
+      peers: [{ core_id: "peer-qa", name: "qa-peer", state: "connected" }],
+    });
+
+    const seedDualFocusSpaces = ({ peerDormant = false, peerPresent = true } = {}) => {
+      host.spaces = [
+        { id: "sp-alpha", name: "Alpha", active: false, tabs: [{ id: "tb-alpha-unr", active: false, title: "Alpha Unread" }] },
+        {
+          id: "sp-peer",
+          name: "qa-peer",
+          machine: "qa-peer",
+          active: true,
+          tabs: peerPresent ? [{ id: "qa-peer/tb-r", active: true, title: "Remote Peer" }] : [],
+        },
+      ];
+      host.panes = [
+        { pane: "p-a", tab: "tb-alpha-unr", terminal: "term-a" },
+        ...(peerPresent
+          ? [peerDormant ? { pane: "p-dorm-r", tab: "qa-peer/tb-r", mod: "keep-dormant" } : { pane: "p-r", tab: "qa-peer/tb-r", terminal: "term-r" }]
+          : []),
+      ];
+      host.terminals = [
+        { address: "term-a", state: "running" },
+        ...(peerPresent && !peerDormant ? [{ address: "term-r", state: "running" }] : []),
+      ];
+    };
+
+    let markSeenCalls1b = [];
+    let mockPeerUnloaded1b = false;
+    let mockAlphaUnread1b = true;
+    const rpcFor1b = async (method, params) => {
+      if (method === "state.snapshot") {
+        return makeRemoteSnap({ peerUnloaded: mockPeerUnloaded1b, alphaUnread: mockAlphaUnread1b });
+      }
+      if (method === "thread.mark_seen") {
+        markSeenCalls1b.push(params);
+        if (params?.tab_id === "tb-alpha-unr") {
+          mockAlphaUnread1b = false;
+          host.pushWsEvent({
+            type: "event",
+            event: "state.patch",
+            core_id: "local-1",
+            data: {
+              core_id: "local-1",
+              machine: null,
+              kind: "upsert_thread",
+              entity_id: "tb-alpha-unr",
+              payload: {
+                id: "tb-alpha-unr",
+                spaceId: "sp-alpha",
+                title: "Alpha Unread",
+                unread: false,
+                lastTurn: 1,
+                seenTurn: params.seen_turn || 1,
+                unloaded: false,
+              },
+            },
+          });
+        }
+      }
+      return {};
+    };
+
+    try {
+      // 1B-4: Remote unload focus bounce preserves sibling alpha.unread === true and restores qa-peer/tb-r
+      core.stopDaemonSync({ disconnect: true });
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      seedDualFocusSpaces({ peerDormant: false });
+      host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-r" };
+      host.wsMockActive = true;
+      markSeenCalls1b = [];
+      mockPeerUnloaded1b = false;
+      mockAlphaUnread1b = true;
+      host.rpcHandler = rpcFor1b;
+
+      const { view: kh4, cx: cx4 } = mountView("keep-header", { overlay: "self-kh-1b4" });
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(core.isDaemonConnected(), true, "1B-4: daemon connected");
+      kh4.render(cx4);
+      await flushAsync();
+      assert.equal(host.shared.get("keep.focusTrack")?.currentTab, "qa-peer/tb-r");
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true);
+
+      host.runs.length = 0;
+      seedDualFocusSpaces({ peerDormant: true });
+      host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+      host.pushWsEvent({
+        type: "event",
+        event: "state.patch",
+        core_id: "peer-qa",
+        data: {
+          core_id: "peer-qa",
+          machine: "qa-peer",
+          kind: "upsert_thread",
+          entity_id: "tb-r",
+          payload: { id: "tb-r", spaceId: "sp-peer", title: "Remote Peer", unloaded: true, settled: false, snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" } },
+        },
+      });
+      await flushAsync();
+      kh4.render(cx4);
+      await flushAsync();
+      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), "1B-4: focus restored to qa-peer/tb-r");
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-4: alpha.unread stays true across focus bounce");
+      kh4.close?.();
+
+      // 1B-5: Cycle 2 race — bounce + state.patch(unloaded: true) arrive BEFORE KeepHeader.render()
+      core.stopDaemonSync({ disconnect: true });
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      seedDualFocusSpaces({ peerDormant: false });
+      host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-r" };
+      const { view: kh5, cx: cx5 } = mountView("keep-header", { overlay: "self-kh-1b5" });
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(core.isDaemonConnected(), true, "1B-5: daemon connected");
+      kh5.render(cx5);
+      await flushAsync();
+
+      host.runs.length = 0;
+      seedDualFocusSpaces({ peerDormant: true });
+      host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+      // Emit state.patch BEFORE render runs: shouldRetainFocusForTransition must trackObservedFocus first!
+      host.pushWsEvent({
+        type: "event",
+        event: "state.patch",
+        core_id: "peer-qa",
+        data: {
+          core_id: "peer-qa",
+          machine: "qa-peer",
+          kind: "upsert_thread",
+          entity_id: "tb-r",
+          payload: { id: "tb-r", spaceId: "sp-peer", title: "Remote Peer", unloaded: true, settled: false, snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" } },
+        },
+      });
+      await flushAsync();
+      assert.equal(host.shared.get("keep.focusRetain")?.tabId, "qa-peer/tb-r", "1B-5: applyStatePatchEvent arms focusRetain even when bounce happened before render");
+      kh5.render(cx5);
+      await flushAsync();
+      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), "1B-5: Cycle 2 race restores qa-peer/tb-r");
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-5: Cycle 2 race preserves alpha.unread");
+      kh5.close?.();
+
+      // 1B-6A: Pre-state.patch bounce with keep-dormant visible -> auto-arm & preserve alpha.unread
+      core.stopDaemonSync({ disconnect: true });
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      seedDualFocusSpaces({ peerDormant: false });
+      host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-r" };
+      const { view: kh6a, cx: cx6a } = mountView("keep-header", { overlay: "self-kh-1b6a" });
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 20));
+      kh6a.render(cx6a);
+      await flushAsync();
+
+      host.runs.length = 0;
+      seedDualFocusSpaces({ peerDormant: true });
+      host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+      // NOTE: threads["qa-peer/tb-r"].unloaded is STILL false (state.patch hasn't arrived yet)
+      kh6a.render(cx6a);
+      await flushAsync();
+      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), "1B-6A: pre-patch keep-dormant bounce auto-arms and restores focus");
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-6A: pre-patch bounce protects alpha.unread");
+      kh6a.close?.();
+
+      // 1B-6B: Temporary vanish hold + 100ms retry timer preserved across identical syncSig + notify() fires
+      core.stopDaemonSync({ disconnect: true });
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      seedDualFocusSpaces({ peerDormant: false });
+      host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-r" };
+      const vanishTimers = [];
+      let notifyCount6b = 0;
+      const cx6b = Object.assign(makeCx(), {
+        notify() {
+          notifyCount6b++;
+        },
+        timer: {
+          after(ms, fn) {
+            vanishTimers.push({ ms, fn });
+          },
+        },
+      });
+      const kh6b = new modClasses["keep-header"]();
+      host.props = { overlay: "self-kh-1b6b" };
+      kh6b.init?.(host.props, cx6b);
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 20));
+      kh6b.render(cx6b);
+      await flushAsync();
+
+      host.runs.length = 0;
+      vanishTimers.length = 0;
+      seedDualFocusSpaces({ peerPresent: false }); // briefly absent from spaces before keep-dormant appears
+      host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+      kh6b.render(cx6b);
+      await flushAsync();
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-6B: vanish hold suppresses markTabSeen on alpha");
+      assert.equal(kh6b._focusHoldActive, true, "1B-6B: _focusHoldActive set during vanish hold");
+      assert.ok(kh6b._cancelFocusRetainTimer && vanishTimers.length === 1 && vanishTimers[0].ms === 100, "1B-6B: 100ms retry timer scheduled");
+      // Second render with identical syncSig must NOT cancel the hold timer
+      kh6b.render(cx6b);
+      await flushAsync();
+      assert.ok(kh6b._cancelFocusRetainTimer, "1B-6B: identical syncSig preserves _cancelFocusRetainTimer while _focusHoldActive");
+      const prevNotify6b = notifyCount6b;
+      vanishTimers.pop().fn();
+      assert.equal(kh6b._cancelFocusRetainTimer, null, "1B-6B: firing 100ms timer clears handle");
+      assert.equal(kh6b._lastSyncSig, "", "1B-6B: firing 100ms timer clears _lastSyncSig for re-check");
+      assert.ok(notifyCount6b > prevNotify6b, "1B-6B: firing 100ms timer invokes notify()");
+      kh6b.close?.();
+
+      // 1B-6C: Manual switch away from dormant tab -> 0 snap-back, alpha.unread clears
+      core.stopDaemonSync({ disconnect: true });
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      markSeenCalls1b = [];
+      mockPeerUnloaded1b = true;
+      mockAlphaUnread1b = true;
+      host.rpcHandler = rpcFor1b;
+      seedDualFocusSpaces({ peerDormant: true });
+      host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-dorm-r" };
+      const { view: kh6c, cx: cx6c } = mountView("keep-header", { overlay: "self-kh-1b6c" });
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 25));
+      kh6c.render(cx6c);
+      await flushAsync();
+
+      // Part 1: Sidebar click immediately after tab became dormant (tests USER_SELECT_GRACE_MS)
+      host.runs.length = 0;
+      core.selectThread("tb-alpha-unr");
+      host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+      kh6c.render(cx6c);
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), false, "1B-6C Part 1: manual selectThread never snaps back to dormant peer");
+      assert.ok(markSeenCalls1b.some((c) => c.tab_id === "tb-alpha-unr"), "1B-6C Part 1: manual switch sent mark_seen RPC");
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, false, "1B-6C Part 1: manual switch clears alpha.unread");
+
+      // Part 2: Native pane switch without lastUserSelect once already settled on dormant tab
+      mockAlphaUnread1b = true;
+      markSeenCalls1b = [];
+      core.mutateState((d) => {
+        if (d.threads["tb-alpha-unr"]) {
+          d.threads["tb-alpha-unr"].unread = true;
+          d.threads["tb-alpha-unr"].seenTurn = 0;
+        }
+      });
+      host.shared.set("keep.lastUserSelect", null);
+      host.shared.set("keep.focusRetain", null);
+      host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-dorm-r" };
+      kh6c.render(cx6c);
+      await flushAsync();
+      // Age currentTabDormantSince past FOCUS_VANISH_HOLD_MS
+      const trk = host.shared.get("keep.focusTrack");
+      host.shared.set("keep.focusTrack", { ...trk, currentTabDormantSince: 0 });
+      host.runs.length = 0;
+      host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+      kh6c.render(cx6c);
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), false, "1B-6C Part 2: native switch from dormant tab does not snap back");
+      assert.ok(markSeenCalls1b.some((c) => c.tab_id === "tb-alpha-unr"), "1B-6C Part 2: native switch sent mark_seen RPC");
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, false, "1B-6C Part 2: native switch clears alpha.unread");
+      kh6c.close?.();
+
+      // 1B-7: state.snapshot transition unloaded false -> true retains focus & protects alpha.unread
+      core.stopDaemonSync({ disconnect: true });
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      markSeenCalls1b = [];
+      mockPeerUnloaded1b = false;
+      mockAlphaUnread1b = true;
+      host.rpcHandler = rpcFor1b;
+      seedDualFocusSpaces({ peerDormant: false });
+      host.focused = { space: "sp-peer", tab: "qa-peer/tb-r", pane: "p-r" };
+      const { view: kh7, cx: cx7 } = mountView("keep-header", { overlay: "self-kh-1b7" });
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 25));
+      kh7.render(cx7);
+      await flushAsync();
+
+      host.runs.length = 0;
+      seedDualFocusSpaces({ peerDormant: true });
+      host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
+      host.pushWsEvent({
+        type: "event",
+        event: "state.snapshot",
+        core_id: "peer-qa",
+        data: {
+          core_id: "peer-qa",
+          snapshot: makeRemoteSnap({ peerUnloaded: true, alphaUnread: true }).machines["peer-qa"],
+        },
+      });
+      await flushAsync();
+      assert.equal(host.shared.get("keep.focusRetain")?.tabId, "qa-peer/tb-r", "1B-7: applySingleMachineSnapshot arms focusRetain on state.snapshot unload");
+      kh7.render(cx7);
+      await flushAsync();
+      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), "1B-7: state.snapshot unload restores focus to qa-peer/tb-r");
+      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-7: state.snapshot unload preserves alpha.unread");
+      assert.equal(markSeenCalls1b.length, 0, "1B-7: zero mark_seen RPCs on snapshot unload bounce");
+      kh7.close?.();
+
+      console.log("PASS 1B-4..1B-7: alpha.unread protection, Cycle 2 race, pre-patch/vanish hold, manual switch, state.snapshot unload focus retention");
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      host.wsMockActive = savedWsActive;
+      host.rpcHandler = savedRpcHandler;
+      host.spaces = savedSpaces;
+      host.panes = savedPanes;
+      host.terminals = savedTerms;
+      host.focused = savedFocused;
+      host.layout = savedLayout;
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      host.shared.set("keep.rpcOutbox", savedOutbox ?? []);
+      core.mutateState((d) => {
+        delete d.threads["qa-peer/tb-r"];
+        delete d.threads["tb-alpha-unr"];
+      });
+    }
+  }
+
+  // 1E: Lifecycle RPC delegation to keep-header + rawDomainState shouldResume + error rollback + stranded transient recovery
+  {
+    const savedWsActive = host.wsMockActive;
+    const savedRpcHandler = host.rpcHandler;
+    const savedSpaces = host.spaces;
+    const savedPanes = host.panes;
+    const savedTerms = host.terminals;
+    const savedFocused = host.focused;
+    const savedLayout = host.layout;
+    const savedOutbox = host.shared.get("keep.rpcOutbox");
+
+    const seed1eThreads = () => ({
+      "tb-1e-dorm": { id: "tb-1e-dorm", spaceId: "sp-1e", title: "Dormant", settled: false, unloaded: true, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" } },
+      "tb-1e-stl": { id: "tb-1e-stl", spaceId: "sp-1e", title: "Settled Unloaded", settled: true, unloaded: true, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Settled Unloaded" } },
+      "tb-1e-live": { id: "tb-1e-live", spaceId: "sp-1e", title: "Live Idle", settled: false, unloaded: false },
+      "tb-1e-del": { id: "tb-1e-del", spaceId: "sp-1e", title: "To Delete", settled: false, unloaded: true },
+      "tb-1e-err": { id: "tb-1e-err", spaceId: "sp-1e", title: "Error Rollback", settled: true, unloaded: true, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Error Rollback" } },
+    });
+
+    const reset1eWorkspace = () => {
+      host.spaces = [
+        {
+          id: "sp-1e",
+          name: "Alpha",
+          active: true,
+          folder: "/tmp/alpha",
+          tabs: [
+            { id: "tb-1e-dorm", active: true, title: "Dormant" },
+            { id: "tb-1e-stl", active: false, title: "Settled Unloaded" },
+            { id: "tb-1e-live", active: false, title: "Live Idle" },
+            { id: "tb-1e-del", active: false, title: "To Delete" },
+            { id: "tb-1e-err", active: false, title: "Error Rollback" },
+          ],
+        },
+      ];
+      host.panes = [
+        { pane: "p-1e-dorm", tab: "tb-1e-dorm", mod: "keep-dormant" },
+        { pane: "p-1e-stl", tab: "tb-1e-stl", mod: "keep-dormant" },
+        { pane: "p-1e-live", tab: "tb-1e-live", terminal: "term-1e-live" },
+        { pane: "p-1e-del", tab: "tb-1e-del", mod: "keep-dormant" },
+        { pane: "p-1e-err", tab: "tb-1e-err", mod: "keep-dormant" },
+      ];
+      host.terminals = [{ address: "term-1e-live", state: "idle" }];
+      host.focused = { space: "sp-1e", tab: "tb-1e-dorm", pane: "p-1e-dorm" };
+      resetLayout();
+      host.layout.children = [{ id: "header", hidden: false }, ...(host.layout.children || [])];
+    };
+
+    try {
+      // 1E-a: Non-owner transient calls queue to keep.rpcActions with zero direct RPC calls
+      core.stopDaemonSync({ disconnect: true });
+      await core.releaseTransientRpcClient().catch(() => {});
+      reset1eWorkspace();
+      host.wsMockActive = true;
+      const directRpcs = [];
+      host.rpcHandler = async (method, params) => {
+        directRpcs.push({ method, params });
+        return {};
+      };
+      core.mutateState((d) => {
+        d.threads = { ...d.threads, ...seed1eThreads() };
+        d.settings = { ...core.getSettings(), autoResumeOnUnsettle: true };
+      });
+      host.shared.set("keep.daemonStatus", { status: "connected" });
+      host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+      host.shared.set("keep.rpcActions", []);
+      host.shared.set("keep.rpcOutbox", []);
+      host.runs.length = 0;
+
+      const r1 = await core.resumeThread("tb-1e-dorm", null, { unsettle: true });
+      const u1 = core.unsettleThread("tb-1e-stl");
+      const un1 = await core.unloadThread("tb-1e-live", true);
+      const del1 = await core.deleteThread("tb-1e-del", true);
+      assert.equal(r1, true);
+      assert.equal(u1, true);
+      assert.equal(un1, true);
+      assert.equal(del1, true);
+      assert.equal(directRpcs.length, 0, "1E-a: transient caller executes ZERO direct daemon RPCs when keep-header owns daemon sync");
+      assert.ok(host.runs.filter((r) => r.cmd === "keep-header.flush_actions").length >= 4, "1E-a: wakes keep-header.flush_actions");
+      // Projection makes tb-1e-stl look unloaded=false in getState(), while raw state preserves unloaded=true
+      assert.equal(core.getState().threads["tb-1e-stl"]?.unloaded, false);
+      assert.equal(host.shared.get("keep.state")?.threads["tb-1e-stl"]?.unloaded, true, "1E-a: rawDomainState retains unloaded=true despite resumingByTab projection");
+
+      const queuedActions = [...(host.shared.get("keep.rpcActions") || [])];
+      assert.equal(queuedActions.length, 4, "1E-a: all 4 lifecycle actions queued in keep.rpcActions");
+      assert.equal("_delegatedFromUi" in (queuedActions.find((a) => a.kind === "resume")?.opts || {}), false, "1E-a: queued resume opts exclude _delegatedFromUi");
+
+      // 1E-b: Owner KeepHeader flushes delegated actions, strips _delegatedFromUi, honors rawDomainState, and rolls back errors
+      const ownerRpcs = [];
+      let failErrSettle = false;
+      host.rpcHandler = async (method, params) => {
+        ownerRpcs.push({ method, params });
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                projects: {},
+                threads: seed1eThreads(),
+                settings: { autoResumeOnUnsettle: true },
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.resume") {
+          return { resumed: true, thread: { ...seed1eThreads()["tb-1e-dorm"], unloaded: false } };
+        }
+        if (method === "thread.settle") {
+          if (failErrSettle || params?.tab_id === "tb-1e-err") {
+            const err = new Error("Busy");
+            err.code = "thread_busy";
+            throw err;
+          }
+          if (params?.tab_id === "tb-1e-stl") {
+            return { ok: true, resumed: true, thread: { ...seed1eThreads()["tb-1e-stl"], settled: false, unloaded: false } };
+          }
+          return {};
+        }
+        if (method === "thread.unload") {
+          return { unloaded: true, thread: { ...seed1eThreads()["tb-1e-live"], unloaded: true } };
+        }
+        if (method === "thread.delete") {
+          return { ok: true, deleted: true };
+        }
+        return {};
+      };
+
+      const { view: kh1e, cx: cx1e } = mountView("keep-header", { overlay: "self-kh-1e" });
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 25));
+      // Restore delegated queue + optimistic states as written by transient context, then flush via KeepHeader.render()
+      core.mutateState((d) => {
+        if (d.threads["tb-1e-stl"]) d.threads["tb-1e-stl"].settled = false;
+      });
+      core.mutateUi((u) => {
+        u.resumingByTab = { ...(u.resumingByTab || {}), "tb-1e-stl": { dormantPane: "p-1e-stl", startedAt: Date.now() }, "tb-1e-dorm": { dormantPane: "p-1e-dorm", startedAt: Date.now() } };
+        u.unloadingByTab = { ...(u.unloadingByTab || {}), "tb-1e-live": { startedAt: Date.now() } };
+      });
+      host.shared.set("keep.rpcActions", queuedActions);
+      kh1e.render(cx1e);
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const resumeCall = ownerRpcs.find((c) => c.method === "thread.resume");
+      assert.ok(resumeCall, "1E-b: KeepHeader executed delegated thread.resume");
+      assert.equal("_delegatedFromUi" in (resumeCall.params || {}), false, "1E-b: _delegatedFromUi stripped from wire thread.resume params");
+      assert.equal(resumeCall.params?.unsettle, true, "1E-b: real opts preserved");
+      const stlCall = ownerRpcs.find((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-1e-stl");
+      assert.ok(stlCall && stlCall.params?.resume_if_unloaded === true, "1E-b: KeepHeader read rawDomainState so compound unsettle kept resume_if_unloaded=true");
+      assert.ok(ownerRpcs.some((c) => c.method === "thread.unload" && c.params?.tab_id === "tb-1e-live"), "1E-b: KeepHeader executed delegated thread.unload");
+      assert.ok(ownerRpcs.some((c) => c.method === "thread.delete" && c.params?.tab_id === "tb-1e-del"), "1E-b: KeepHeader executed delegated thread.delete");
+      assert.equal(host.shared.get("keep.rpcActions").length, 0, "1E-b: queue drained");
+
+      // Command wakeup path (keep-header.flush_actions) + RPC failure rollback
+      failErrSettle = true;
+      core.mutateState((d) => {
+        if (d.threads["tb-1e-err"]) d.threads["tb-1e-err"].settled = false;
+      });
+      core.mutateUi((u) => {
+        u.resumingByTab = { ...(u.resumingByTab || {}), "tb-1e-err": { dormantPane: "p-1e-err", startedAt: Date.now() } };
+      });
+      host.shared.set("keep.rpcActions", [{ kind: "compound_shelf", action: "unsettle", dedupeKey: "shelf:unsettle:tb-1e-err", tabId: "tb-1e-err", createdAt: Date.now(), id: "act-err" }]);
+      await core.flushDaemonRpcActions(cx1e);
+      await flushAsync();
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(Boolean(core.getState().ui?.resumingByTab?.["tb-1e-err"]), false, "1E-b: error clears resumingByTab");
+      assert.equal(host.shared.get("keep.state")?.threads?.["tb-1e-err"]?.settled, true, "1E-b: owner error triggers syncSnapshotFromDaemon rolling back settled:true");
+      kh1e.close?.();
+
+      console.log("PASS 1E-ab: lifecycle RPC delegation to keep-header, rawDomainState projection check, error rollback");
+    } finally {
+      core.stopDaemonSync({ disconnect: true });
+      await core.releaseTransientRpcClient().catch(() => {});
+      host.wsMockActive = savedWsActive;
+      host.rpcHandler = savedRpcHandler;
+      host.spaces = savedSpaces;
+      host.panes = savedPanes;
+      host.terminals = savedTerms;
+      host.focused = savedFocused;
+      host.layout = savedLayout;
+      host.shared.set("keep.focusRetain", null);
+      host.shared.set("keep.focusTrack", null);
+      host.shared.set("keep.lastUserSelect", null);
+      host.shared.set("keep.headerOwnerAlive", null);
+      host.shared.set("keep.rpcActions", []);
+      host.shared.set("keep.rpcOutbox", savedOutbox ?? []);
+      core.mutateState((d) => {
+        delete d.threads["tb-1e-dorm"];
+        delete d.threads["tb-1e-stl"];
+        delete d.threads["tb-1e-live"];
+        delete d.threads["tb-1e-del"];
+        delete d.threads["tb-1e-err"];
+      });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 4. Close ALL Mounted Views & Assert ZERO Leaked Handles
 // ---------------------------------------------------------------------------
 for (const { view, props: p } of activeViews) {
   host.props = p;
   view.close?.();
 }
+
+// 1E-c: After all Section 3 views close (timer pool empty), test stranded transient ViewScope close + remount recovery
+{
+  const savedWsActive = host.wsMockActive;
+  const savedRpcHandler = host.rpcHandler;
+  const savedSpaces = host.spaces;
+  const savedPanes = host.panes;
+  const savedTerms = host.terminals;
+  const savedFocused = host.focused;
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    await core.releaseTransientRpcClient().catch(() => {});
+    host.spaces = [{ id: "sp-1e", name: "Alpha", active: true, folder: "/tmp/alpha", tabs: [{ id: "tb-1e-dorm", active: true, title: "Dormant" }] }];
+    host.panes = [{ pane: "p-1e-dorm", tab: "tb-1e-dorm", mod: "keep-dormant" }];
+    host.terminals = [];
+    host.focused = { space: "sp-1e", tab: "tb-1e-dorm", pane: "p-1e-dorm" };
+    core.mutateState((d) => {
+      d.threads["tb-1e-dorm"] = { id: "tb-1e-dorm", spaceId: "sp-1e", title: "Dormant", settled: false, unloaded: true, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" } };
+    });
+    host.shared.set("keep.headerOwnerAlive", null);
+    host.shared.set("keep.daemonStatus", { status: "connected" });
+    core.mutateUi((u) => {
+      if (u.resumingByTab) delete u.resumingByTab["tb-1e-dorm"];
+    });
+    host.wsMockActive = true;
+    let resolveStalledResume;
+    let stalledMode = true;
+    host.rpcHandler = (method) => {
+      if (method === "thread.resume") {
+        const dormThread = { id: "tb-1e-dorm", spaceId: "sp-1e", title: "Dormant", settled: false, unloaded: false, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" } };
+        if (stalledMode) {
+          return new Promise((res) => {
+            resolveStalledResume = () => res({ resumed: true, thread: dormThread });
+          });
+        }
+        return Promise.resolve({ resumed: true, thread: dormThread });
+      }
+      return Promise.resolve({});
+    };
+    const transientCx1 = makeCx();
+    const scope1 = uiMod.createViewScope({ _closed: false }, transientCx1);
+    const pendingP = core.resumeThread("tb-1e-dorm", null, null);
+    await flushAsync();
+    assert.equal(await core.resumeThread("tb-1e-dorm", null, null), false, "1E-c: duplicate resume blocked while in-flight");
+    // Simulate pane closing mid-RPC then a fresh dormant view mounting in the same QuickJS isolate
+    scope1.close();
+    stalledMode = false;
+    core.mutateUi((u) => {
+      if (u.resumingByTab) delete u.resumingByTab["tb-1e-dorm"];
+    });
+    const transientCx2 = makeCx();
+    const scope2 = uiMod.createViewScope({ _closed: false }, transientCx2);
+    const retryOk = await core.resumeThread("tb-1e-dorm", null, null);
+    assert.equal(retryOk, true, "1E-c: remounting transient ViewScope resets stranded _resumingTabs so resume works again");
+    resolveStalledResume?.();
+    await pendingP.catch(() => {});
+    scope2.close();
+    console.log("PASS 1E-c: stranded transient ViewScope remount resets _resumingTabs");
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    await core.releaseTransientRpcClient().catch(() => {});
+    host.wsMockActive = savedWsActive;
+    host.rpcHandler = savedRpcHandler;
+    host.spaces = savedSpaces;
+    host.panes = savedPanes;
+    host.terminals = savedTerms;
+    host.focused = savedFocused;
+    host.shared.set("keep.focusRetain", null);
+    host.shared.set("keep.focusTrack", null);
+    host.shared.set("keep.lastUserSelect", null);
+    host.shared.set("keep.headerOwnerAlive", null);
+    host.shared.set("keep.rpcActions", []);
+    core.mutateState((d) => {
+      delete d.threads["tb-1e-dorm"];
+    });
+  }
+}
+
 core.stopDaemonSync({ disconnect: true });
 core.clearToast();
 host.wsMockActive = false;
@@ -3224,5 +4767,5 @@ assert.equal(stats.focusReleased, stats.focusCreated, `Leaked FocusHandle handle
 assert.equal(stats.watchCanceled, stats.watchCreated, `Leaked watchFolder handles: created=${stats.watchCreated} canceled=${stats.watchCanceled}`);
 
 console.log(
-  `PASS UI-All-17-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled})`
+  `PASS UI-All-18-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled})`
 );

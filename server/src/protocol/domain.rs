@@ -120,6 +120,23 @@ pub struct SecondaryPaneSnapshot {
     pub title: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PaneLayoutNode {
+    Split {
+        #[serde(rename = "type")]
+        split_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Value>,
+        children: Vec<PaneLayoutNode>,
+    },
+    Leaf {
+        slot_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Value>,
+    },
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSnapshot {
@@ -147,6 +164,8 @@ pub struct ThreadSnapshot {
     pub captured_at: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secondary_panes: Vec<SecondaryPaneSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_layout: Option<PaneLayoutNode>,
 }
 
 fn is_zero_i64(n: &i64) -> bool {
@@ -228,6 +247,14 @@ pub struct ThreadRecord {
     pub status_progress: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_known_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_session_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub revision: i64,
 }
@@ -272,6 +299,10 @@ impl Default for ThreadRecord {
             status_msg: None,
             status_progress: None,
             last_known_agent: None,
+            live_agent: None,
+            live_session_id: None,
+            live_session_file: None,
+            agent_started_at_ms: None,
             revision: 0,
         }
     }
@@ -392,7 +423,7 @@ pub struct PeerStatusInfo {
     pub head_seq: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MachineStateSnapshot {
     pub core_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -434,7 +465,7 @@ pub enum SyncSinceOutcome {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum DomainRequest {
     ProtocolDescribe,
     StateSnapshot {
@@ -448,21 +479,29 @@ pub enum DomainRequest {
         target: TargetSpec,
         tab_id: String,
         pinned: bool,
+        #[serde(default)]
+        resume_if_unloaded: Option<bool>,
     },
     ThreadSettle {
         target: TargetSpec,
         tab_id: String,
         settled: bool,
         reason: Option<String>,
+        #[serde(default)]
+        resume_if_unloaded: Option<bool>,
     },
     ThreadSnooze {
         target: TargetSpec,
         tab_id: String,
         until_ms: i64,
+        #[serde(default)]
+        resume_if_unloaded: Option<bool>,
     },
     ThreadWake {
         target: TargetSpec,
         tab_id: String,
+        #[serde(default)]
+        resume_if_unloaded: Option<bool>,
     },
     ThreadDismissWoke {
         target: TargetSpec,
@@ -487,6 +526,8 @@ pub enum DomainRequest {
         target: TargetSpec,
         tab_id: String,
         archived: bool,
+        #[serde(default)]
+        resume_if_unloaded: Option<bool>,
     },
     ThreadDelete {
         target: TargetSpec,
@@ -504,6 +545,14 @@ pub enum DomainRequest {
     ThreadResume {
         target: TargetSpec,
         tab_id: String,
+        #[serde(default)]
+        unsettle: bool,
+        #[serde(default)]
+        unarchive: bool,
+        #[serde(default)]
+        wake: bool,
+        #[serde(default)]
+        pin: bool,
         fallback_snapshot: Option<Value>,
     },
     ProjectUpsert {
@@ -579,6 +628,10 @@ pub enum DomainRequest {
         path: String,
         max_bytes: Option<usize>,
     },
+    FsBranches {
+        target: TargetSpec,
+        folder: String,
+    },
     EnvProbeAgents {
         target: TargetSpec,
     },
@@ -641,6 +694,7 @@ impl DomainRequest {
             | Self::FsClone { target, .. }
             | Self::FsDiff { target, .. }
             | Self::FsRead { target, .. }
+            | Self::FsBranches { target, .. }
             | Self::EnvProbeAgents { target }
             | Self::WorkspacePrepareThread { target, .. }
             | Self::GitRefresh { target, .. }
@@ -681,6 +735,7 @@ impl DomainRequest {
             Self::FsClone { .. } => "fs.clone",
             Self::FsDiff { .. } => "fs.diff",
             Self::FsRead { .. } => "fs.read",
+            Self::FsBranches { .. } => "fs.branches",
             Self::EnvProbeAgents { .. } => "env.probe_agents",
             Self::WorkspacePrepareThread { .. } => "workspace.prepare_thread",
             Self::GitRefresh { .. } => "git.refresh",
@@ -736,6 +791,7 @@ impl DomainRequest {
             | Self::FsClone { .. }
             | Self::FsDiff { .. }
             | Self::FsRead { .. }
+            | Self::FsBranches { .. }
             | Self::EnvProbeAgents { .. }
             | Self::WorkspacePrepareThread { .. }
             | Self::GitRefresh { .. }
@@ -770,6 +826,7 @@ impl DomainRequest {
             | Self::FsClone { target, .. }
             | Self::FsDiff { target, .. }
             | Self::FsRead { target, .. }
+            | Self::FsBranches { target, .. }
             | Self::EnvProbeAgents { target }
             | Self::WorkspacePrepareThread { target, .. }
             | Self::GitRefresh { target, .. }
@@ -781,7 +838,7 @@ impl DomainRequest {
             Self::ThreadPin { target, tab_id, .. }
             | Self::ThreadSettle { target, tab_id, .. }
             | Self::ThreadSnooze { target, tab_id, .. }
-            | Self::ThreadWake { target, tab_id }
+            | Self::ThreadWake { target, tab_id, .. }
             | Self::ThreadDismissWoke { target, tab_id }
             | Self::ThreadMarkUnread { target, tab_id, .. }
             | Self::ThreadMarkSeen { target, tab_id, .. }
@@ -797,6 +854,7 @@ impl DomainRequest {
                 target,
                 tab_id,
                 fallback_snapshot,
+                ..
             } => {
                 *target = TargetSpec::default();
                 strip_tab(tab_id);
@@ -877,6 +935,19 @@ pub enum DomainEvent {
     },
     #[serde(rename = "cleanup.status")]
     CleanupStatus { core_id: String, cleanup: Value },
+    #[serde(rename = "machines.updated")]
+    MachinesUpdated {
+        core_id: String,
+        machines: Vec<Value>,
+    },
+    #[serde(rename = "doc.synced")]
+    DocSynced {
+        core_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u64>,
+    },
     #[serde(rename = "core.disconnected")]
     CoreDisconnected { core_id: String, reason: String },
     #[serde(rename = "sync.reset_required")]
@@ -891,6 +962,8 @@ impl DomainEvent {
             Self::PeerStatusChanged(_) => "peer.status",
             Self::GitPrUpdated { .. } => "git_pr.updated",
             Self::CleanupStatus { .. } => "cleanup.status",
+            Self::MachinesUpdated { .. } => "machines.updated",
+            Self::DocSynced { .. } => "doc.synced",
             Self::CoreDisconnected { .. } => "core.disconnected",
             Self::SyncResetRequired { .. } => "sync.reset_required",
         }
@@ -902,6 +975,8 @@ impl DomainEvent {
             | Self::StateSnapshot { core_id, .. }
             | Self::GitPrUpdated { core_id, .. }
             | Self::CleanupStatus { core_id, .. }
+            | Self::MachinesUpdated { core_id, .. }
+            | Self::DocSynced { core_id, .. }
             | Self::CoreDisconnected { core_id, .. }
             | Self::SyncResetRequired { core_id, .. } => core_id,
             Self::PeerStatusChanged(p) => &p.core_id,

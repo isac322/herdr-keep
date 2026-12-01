@@ -259,6 +259,76 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(un_custom.returncode, 0, un_custom.stderr)
         self.assertEqual(json.loads((gemini_dir / "hooks.json").read_text(encoding="utf-8")), {"other": 1})
 
+    def test_validate_or_clean_layout_state_handles_real_herdr_file_wrapper(self):
+        # First install cleanly to materialize layouts/keep.json
+        proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        layout_doc = json.loads((REPO_ROOT / "layouts" / "keep.json").read_text(encoding="utf-8"))
+        state_file = self.app_home / "layouts" / ".state" / "keep.json"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1) Valid real herdr-app schema {"nodes": ..., "file": <keep.json>} MUST be preserved
+        valid_payload = {"nodes": {"banner": {"hidden": False}}, "file": layout_doc}
+        state_file.write_text(json.dumps(valid_payload), encoding="utf-8")
+        proc_keep = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc_keep.returncode, 0, proc_keep.stderr)
+        self.assertTrue(state_file.is_file(), "Valid herdr-app .state/keep.json must be preserved")
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8")), valid_payload)
+
+        # 2) Stale constraints (sidebar.min=252, panel.min=300) inside "file" wrapper MUST be cleared
+        stale_doc = json.loads(json.dumps(layout_doc))
+        def bump_mins(node):
+            if isinstance(node, dict):
+                if node.get("id") == "sidebar":
+                    node["min"] = 252
+                elif node.get("id") == "panel":
+                    node["min"] = 300
+                for ch in node.get("children") or []:
+                    bump_mins(ch)
+        bump_mins(stale_doc)
+        state_file.write_text(json.dumps({"nodes": {"banner": {"hidden": False}}, "file": stale_doc}), encoding="utf-8")
+        proc_stale = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc_stale.returncode, 0, proc_stale.stderr)
+        self.assertFalse(state_file.is_file(), "Stale constraints inside 'file' wrapper must be cleared")
+        self.assertIn("stale layout constraints", proc_stale.stdout)
+
+        # 3) Missing/drifted root "toast" field inside "file" wrapper MUST be cleared
+        no_toast_doc = json.loads(json.dumps(layout_doc))
+        no_toast_doc.pop("toast", None)
+        state_file.write_text(json.dumps({"nodes": {"banner": {"hidden": False}}, "file": no_toast_doc}), encoding="utf-8")
+        proc_toast = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc_toast.returncode, 0, proc_toast.stderr)
+        self.assertFalse(state_file.is_file(), "Stale layout state missing root toast must be cleared")
+        self.assertIn("toast mod changed", proc_toast.stdout)
+
+        # 4) Missing required nodes or corrupt JSON MUST be cleared
+        state_file.write_text(json.dumps({"nodes": {}, "file": {"id": "root", "children": []}}), encoding="utf-8")
+        proc_missing = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc_missing.returncode, 0, proc_missing.stderr)
+        self.assertFalse(state_file.is_file())
+        self.assertIn("missing required nodes", proc_missing.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

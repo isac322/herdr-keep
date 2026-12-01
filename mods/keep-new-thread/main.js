@@ -13,6 +13,7 @@ import {
   getAllProjects,
   createNewThread,
   refreshGitInfo,
+  listMachineBranches,
   refreshMachinesList,
   probeMachineAgents,
   getMachineOptions,
@@ -26,6 +27,9 @@ import {
   zedDialogFrame,
   createViewScope,
   normalizeKey,
+  trackInputFocus,
+  setInputFocusTracked,
+  isInputFocused,
   anyInputFocused,
   flexTruncateText,
   t,
@@ -38,6 +42,9 @@ export default class KeepNewThread extends View {
     this._scope = createViewScope(this, cx);
     this._submitting = false;
     this._seedGen = 0;
+    this._branchGen = 0;
+    this.branches = [];
+    this.branchesLoading = false;
     this.error = null;
     this.query = "";
     this.showAgents = false;
@@ -68,24 +75,30 @@ export default class KeepNewThread extends View {
       curSpace,
     });
 
-    this.searchInput = InputState.new({ placeholder: t("newThread.searchPlaceholder") });
+    this.searchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.searchPlaceholder") }));
     this.searchInput.on("change", (_e, c2) => {
       this.query = this.searchInput.value();
       this.error = null;
       this.ensureValidSelection(c2);
       c2.notify();
     });
-    this.searchInput.on("submit", (_e, c2) => this.submit(c2));
+    this.searchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
-    this.branchInput = InputState.new({ placeholder: t("newThread.branchPlaceholder") });
-    this.branchInput.on("submit", (_e, c2) => this.submit(c2));
+    this.branchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.branchPlaceholder") }));
+    this.branchInput.on("change", (_e, c2) => {
+      this.error = null;
+      c2?.notify?.();
+    });
+    this.branchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
     this.handle = cx.focus_handle();
+    setInputFocusTracked(this.searchInput, true);
     this.searchInput.focus();
 
     if (!checking()) {
       this._scope.after(40, () => {
-        if (!this._closed && !this.branchInput?.is_focused?.()) {
+        if (!this._closed && !isInputFocused(this.branchInput)) {
+          setInputFocusTracked(this.searchInput, true);
           this.searchInput?.focus();
         }
       });
@@ -109,6 +122,8 @@ export default class KeepNewThread extends View {
     this.machine = machine !== undefined ? (machine || null) : (isScr ? null : (proj.machine ?? curSpace?.machine ?? null));
     this.folder = isScr ? "" : (folder || proj.folder || curSpace?.folder || (this.machine ? "~" : home()));
     this.worktreeMode = "local";
+    this.branches = [];
+    this.branchesLoading = false;
 
     const st = getState();
     const cachedGit = !isScr && this.folder
@@ -173,17 +188,32 @@ export default class KeepNewThread extends View {
   async checkFolderGit() {
     if (this.isScratch) {
       this.isGit = false;
+      this.branches = [];
+      this.branchesLoading = false;
       return;
     }
     const raw = (this.folder || "").trim();
     if (!raw) {
       this.isGit = false;
+      this.branches = [];
+      this.branchesLoading = false;
       return;
     }
     const expanded = await expandMachinePath(raw, this.machine).catch(() => raw);
     const gi = await refreshGitInfo(expanded, this.machine).catch(() => null);
     this.isGit = Boolean(gi?.isGit);
-    if (!this.isGit) this.worktreeMode = "local";
+    if (!this.isGit) {
+      this.worktreeMode = "local";
+      this.branches = [];
+      this.branchesLoading = false;
+      return;
+    }
+    const bGen = ++this._branchGen;
+    this.branchesLoading = true;
+    const brRes = await listMachineBranches(expanded, this.machine).catch(() => null);
+    if (this._closed || bGen !== this._branchGen) return;
+    this.branchesLoading = false;
+    this.branches = Array.isArray(brRes?.branches) ? brRes.branches : [];
   }
 
   getTargetItems() {
@@ -224,6 +254,8 @@ export default class KeepNewThread extends View {
       this.folder = "";
       this.isGit = false;
       this.worktreeMode = "local";
+      this.branches = [];
+      this.branchesLoading = false;
     } else {
       this.applyTarget(item, { forceScratch: false });
     }
@@ -239,6 +271,8 @@ export default class KeepNewThread extends View {
     this.folder = "";
     this.isGit = false;
     this.worktreeMode = "local";
+    this.branches = [];
+    this.branchesLoading = false;
     cx.notify();
     this.refreshAsync(cx);
   }
@@ -248,6 +282,15 @@ export default class KeepNewThread extends View {
     const cur = idx === -1 ? 0 : idx;
     const next = (cur + dir + AGENT_CHOICES.length) % AGENT_CHOICES.length;
     this.agent = AGENT_CHOICES[next];
+  }
+
+  triggerSubmit(cx = null) {
+    if (this._submitting || this._closed) return;
+    if (this._scope) {
+      this._scope.spawn((c2) => this.submit(c2));
+    } else {
+      this.submit(cx);
+    }
   }
 
   async submit(cx = null) {
@@ -297,6 +340,16 @@ export default class KeepNewThread extends View {
     const isScratch = Boolean(this.isScratch || selectedItem?.isScratch);
     const worktreeAllowed = Boolean(!noMatches && !isScratch && this.isGit);
     const activeWorktreeMode = worktreeAllowed ? this.worktreeMode : "local";
+    const branchQ = this.branchInput.value().trim().toLowerCase();
+    const branchPicks =
+      !noMatches && worktreeAllowed && activeWorktreeMode === "worktree" && Array.isArray(this.branches)
+        ? this.branches
+            .filter((b) => {
+              const name = String(b?.name || "").trim();
+              return name && (!branchQ || name.toLowerCase().includes(branchQ));
+            })
+            .slice(0, 5)
+        : [];
     const worktreeDisabledReason = isScratch
       ? t("newThread.scratchHint")
       : t("newThread.modeLocal");
@@ -348,7 +401,7 @@ export default class KeepNewThread extends View {
           c2.notify();
         } else if (nk.key === "enter" && nk.unmodified) {
           c2?.stop_propagation?.();
-          this.submit(c2);
+          this.triggerSubmit(c2);
         }
       },
       child: div()
@@ -463,7 +516,7 @@ export default class KeepNewThread extends View {
                       })
                       .on_click((ev, c2) => {
                         this.selectItem(item, c2);
-                        if (ev?.click_count >= 2) this.submit(c2);
+                        if (ev?.click_count >= 2) this.triggerSubmit(c2);
                       })
                       .child(
                         h_flex()
@@ -547,6 +600,48 @@ export default class KeepNewThread extends View {
                 .w_full()
                 .p(0)
                 .gap(0)
+                .when(branchPicks.length > 0, (el) =>
+                  el.child(
+                    h_flex()
+                      .id("nt-branch-picks")
+                      .flex_none()
+                      .w_full()
+                      .h(26)
+                      .px(10)
+                      .gap(4)
+                      .bg(c.chrome)
+                      .items_center()
+                      .overflow_hidden()
+                      .children(
+                        branchPicks.map((b, bIdx) => {
+                          const bName = String(b?.name || "").trim();
+                          const activePick = this.branchInput.value().trim() === bName;
+                          const isRemote = b?.kind === "remote" || Boolean(b?.remote);
+                          return h_flex()
+                            .id(`nt-branch-opt-${bIdx}`)
+                            .flex_none()
+                            .h(18)
+                            .px(6)
+                            .gap(3)
+                            .items_center()
+                            .bg(activePick ? c.selected : c.raised)
+                            .cursor_pointer()
+                            .hover((sh) => {
+                              if (!activePick) sh.bg(c.hover);
+                            })
+                            .on_click((_e, c2) => {
+                              this.branchInput.set_value(bName);
+                              setInputFocusTracked(this.branchInput, true);
+                              setInputFocusTracked(this.searchInput, false);
+                              this.branchInput.focus();
+                              this.error = null;
+                              c2?.notify?.();
+                            })
+                            .child(div().text_size(UI.fsMeta).text_color(activePick ? c.fg : isRemote ? c.accentText : c.muted).child(bName));
+                        })
+                      )
+                  )
+                )
                 // Band 1: Fixed 32px context strip (branch input / scratch machines / path preview)
                 .child(
                   h_flex()
@@ -657,7 +752,7 @@ export default class KeepNewThread extends View {
                       .bg(c.errorSurface)
                       .items_center()
                       .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
-                      .child(flexTruncateText(this.error, { size: UI.fsSub, color: c.error }))
+                      .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.error).child(this.error))
                   )
                 )
                 // Band 2: Fixed 36px flush action bar with locked horizontal slot widths
@@ -735,8 +830,15 @@ export default class KeepNewThread extends View {
                                   })
                                   .on_click((_e, c2) => {
                                     this.worktreeMode = opt.value;
-                                    if (opt.value === "worktree") this.branchInput.focus();
-                                    else this.searchInput.focus();
+                                    if (opt.value === "worktree") {
+                                      setInputFocusTracked(this.branchInput, true);
+                                      setInputFocusTracked(this.searchInput, false);
+                                      this.branchInput.focus();
+                                    } else {
+                                      setInputFocusTracked(this.searchInput, true);
+                                      setInputFocusTracked(this.branchInput, false);
+                                      this.searchInput.focus();
+                                    }
                                     c2.notify();
                                   })
                               )
@@ -762,7 +864,7 @@ export default class KeepNewThread extends View {
                         flush: true,
                         minW: 100,
                         disabled: noMatches || this._submitting,
-                        onClick: (_e, c2) => this.submit(c2),
+                        onClick: (_e, c2) => this.triggerSubmit(c2),
                       })
                     )
                 )

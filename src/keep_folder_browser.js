@@ -21,10 +21,12 @@ const PAGE_LIMIT = 100;
  * Shared GPUI remote/local folder browser controller with time-budgeted dynamic pagination and filter.
  */
 export class FolderBrowserController {
-  constructor() {
+  constructor({ scope = null } = {}) {
+    this._scope = scope;
     this._closed = false;
     this.machine = null;
     this.cwd = "~";
+    this.cwdValid = true;
     this.prevCwd = null;
     this.isGit = false;
     this.dirs = [];
@@ -51,13 +53,23 @@ export class FolderBrowserController {
         this._cancelFilterTimer();
         this._cancelFilterTimer = null;
       }
-      this._cancelFilterTimer = scheduleSafeTimer(120, () => {
+      c2?.notify?.();
+      const runFilterNav = () => {
         this._cancelFilterTimer = null;
-        if (!this._closed && this.filterGen === fg) {
-          c2?.spawn?.(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
-          if (!c2?.spawn) this.navigate(this.cwd, c2, { resetFilter: false });
+        if (this._closed || this.filterGen !== fg) return;
+        if (this._scope && typeof this._scope.spawn === "function") {
+          this._scope.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
+        } else if (c2 && typeof c2.spawn === "function") {
+          c2.spawn(async (c3) => this.navigate(this.cwd, c3, { resetFilter: false }));
+        } else {
+          this.navigate(this.cwd, c2, { resetFilter: false });
         }
-      });
+      };
+      if (this._scope && typeof this._scope.after === "function") {
+        this._cancelFilterTimer = this._scope.after(120, runFilterNav, c2);
+      } else {
+        this._cancelFilterTimer = scheduleSafeTimer(120, runFilterNav);
+      }
     });
   }
 
@@ -83,7 +95,14 @@ export class FolderBrowserController {
     this._settingFilter = true;
     this.filterInput.set_value("");
     this._settingFilter = false;
-    cx.spawn(async (c2) => this.navigate(this.cwd, c2, { resetFilter: false }));
+    cx?.notify?.();
+    if (this._scope && typeof this._scope.spawn === "function") {
+      this._scope.spawn(async (c2) => this.navigate(this.cwd, c2, { resetFilter: false }));
+    } else if (cx && typeof cx.spawn === "function") {
+      cx.spawn(async (c2) => this.navigate(this.cwd, c2, { resetFilter: false }));
+    } else {
+      this.navigate(this.cwd, cx, { resetFilter: false });
+    }
   }
 
   open(machine, initialPath, cx) {
@@ -107,10 +126,14 @@ export class FolderBrowserController {
     this._settingFilter = false;
     const start = initialPath && String(initialPath).trim() ? String(initialPath).trim() : "~";
     this.cwd = start;
+    this.cwdValid = true;
     this.pathInput.set_value(start);
-    cx.spawn(async (c2) => {
-      await this.navigate(start, c2, { resetFilter: false, fallbackToHome: start !== "~" });
-    });
+    const openNav = (c2) => this.navigate(start, c2, { resetFilter: false, fallbackToHome: start !== "~" });
+    if (this._scope && typeof this._scope.spawn === "function") {
+      this._scope.spawn(async (c2) => openNav(c2));
+    } else {
+      cx.spawn(async (c2) => openNav(c2));
+    }
   }
 
   async navigate(targetPath, cx, { resetFilter = true, fallbackToHome = false } = {}) {
@@ -145,6 +168,7 @@ export class FolderBrowserController {
           this.prevCwd = prev;
         }
         this.cwd = resolvedCwd;
+        this.cwdValid = Boolean(res.ok !== false && !res.error && resolvedCwd.trim());
         this.isGit = Boolean(res.isGit);
         this.dirs = res.dirs || [];
         this.total = Number.isFinite(res.total) ? res.total : this.dirs.length;
@@ -530,7 +554,7 @@ export class FolderBrowserController {
             .gap(0)
             .items_center()
             .child(zedBtn(c, { id: "fb-cancel", label: t("common.cancel"), flush: true, minW: 72, onClick: (_e, c2) => onCancel?.(c2) }))
-            .child(zedBtn(c, { id: "fb-select", label: t("browser.selectFolder"), variant: "primary", flush: true, minW: 96, onClick: (_e, c2) => onSelect?.(this.cwd, c2) })),
+            .child(zedBtn(c, { id: "fb-select", label: t("browser.selectFolder"), variant: "primary", flush: true, minW: 96, disabled: !this.cwdValid || Boolean(this.error) || this.loading, onClick: (_e, c2) => onSelect?.(this.cwd, c2) })),
         })
       );
   }

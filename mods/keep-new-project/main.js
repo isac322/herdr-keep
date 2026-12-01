@@ -52,10 +52,12 @@ export default class KeepNewProject extends View {
     this.error = null;
     this.cloneBase = "";
 
-    this.browser = new FolderBrowserController();
+    this.browser = new FolderBrowserController({ scope: this._scope });
     this.browser.pathInput.on("submit", (_e, c2) => {
       const target = this.browser.pathInput.value().trim() || "~";
-      c2.spawn(async (c3) => this.browser.navigate(target, c3));
+      const runNav = (c3) => this.browser.navigate(target, c3);
+      if (this._scope?.spawn) this._scope.spawn(runNav);
+      else c2.spawn(runNav);
     });
 
     this.queryInput = InputState.new({ placeholder: t("newProject.searchPlaceholder") });
@@ -65,7 +67,7 @@ export default class KeepNewProject extends View {
       this.error = null;
       c2.notify();
     });
-    this.queryInput.on("submit", (_e, c2) => this.submit(c2));
+    this.queryInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
     this.handle = cx.focus_handle();
     if (this.browsing) {
@@ -250,6 +252,15 @@ export default class KeepNewProject extends View {
       }));
   }
 
+  triggerSubmit(cx = null) {
+    if (this._submitting) return;
+    if (this._scope?.spawn) {
+      this._scope.spawn((c2) => this.submit(c2));
+    } else {
+      this.submit(cx);
+    }
+  }
+
   async submit(cx = null) {
     if (this._submitting) return;
     const items = this.getItems();
@@ -369,7 +380,7 @@ export default class KeepNewProject extends View {
           c2.notify();
         } else if (nk.key === "enter" && nk.unmodified) {
           c2?.stop_propagation?.();
-          this.submit(c2);
+          this.triggerSubmit(c2);
         }
       },
       child: v_flex()
@@ -397,7 +408,7 @@ export default class KeepNewProject extends View {
               .children(
                 machineOpts.map((m) => {
                   const on = (this.machine ?? null) === m.name;
-                  const isOnline = m.state === "connected" || m.layout === "ready";
+                  const isOnline = (m.state === "connected" || m.layout === "ready") && (!m.daemonState || m.daemonState === "connected");
                   const icon = m.name ? "server" : "monitor";
                   return h_flex()
                     .id(`np-m-${m.name || "local"}`)
@@ -538,7 +549,7 @@ export default class KeepNewProject extends View {
                   this.error = null;
                   this.queryInput.focus();
                   c2.notify();
-                  if (ev?.click_count >= 2) this.submit(c2);
+                  if (ev?.click_count >= 2) this.triggerSubmit(c2);
                 })
                 .child(
                   h_flex()
@@ -639,7 +650,19 @@ export default class KeepNewProject extends View {
                 this.queryInput.focus();
                 c2.notify();
               })
-              .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(12).h(12).text_color(c.accentText)))
+              .child(
+                div()
+                  .w(14)
+                  .h(14)
+                  .rounded(3)
+                  .border_1()
+                  .border_color(this.openTabNow ? c.accent : c.border)
+                  .bg(this.openTabNow ? c.accent : "#00000000")
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(10).h(10).text_color(c.solidFg || c.fg)))
+              )
               .child(div().text_size(UI.fsControl).font_medium().text_color(this.openTabNow ? c.fg : c.muted).child(t("newProject.openAfterAdd")))
           )
           .child(
@@ -651,7 +674,7 @@ export default class KeepNewProject extends View {
               flush: true,
               minW: 96,
               disabled: noMatches || this._submitting,
-              onClick: (_e, c2) => this.submit(c2),
+              onClick: (_e, c2) => this.triggerSubmit(c2),
             })
           )
       ),

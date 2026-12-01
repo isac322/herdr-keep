@@ -14,6 +14,7 @@ const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
 
 let _defaultTimerProvider = null;
+let _liveTimerResolver = null;
 
 /**
  * Registers the active mod runtime timer provider ({ sleep, after }) for environments without global setTimeout.
@@ -23,49 +24,160 @@ export function setDefaultTimerProvider(provider) {
 }
 
 /**
- * Schedules a cancellable one-shot timer without assuming global setTimeout/clearTimeout exist.
+ * Registers a callback returning active fallback timer providers from mounted mod scopes.
  */
-export function scheduleSafeTimer(delayMs, fn, provider = null) {
-  const ms = Math.max(0, Number(delayMs) || 0);
-  let cancelled = false;
-  const p = provider || _defaultTimerProvider;
-  // Prefer cx.timer.after (bound to live View lifetime) over async spawn sleep.
-  if (p && typeof p.after === "function") {
+export function registerLiveTimerResolver(fn) {
+  _liveTimerResolver = typeof fn === "function" ? fn : null;
+}
+
+function isProviderDisposed(p) {
+  return Boolean(p && typeof p.isDisposed === "function" && p.isDisposed());
+}
+
+function collectLiveProviders(preferred = null) {
+  const out = [];
+  const add = (p) => {
+    if (!p || isProviderDisposed(p)) return;
+    if (typeof p.after !== "function" && typeof p.sleep !== "function") return;
+    if (!out.includes(p)) out.push(p);
+  };
+  add(preferred);
+  add(_defaultTimerProvider);
+  if (_liveTimerResolver) {
     try {
-      p.after(ms, () => {
-        if (!cancelled) fn();
-      });
-      return () => {
-        cancelled = true;
-      };
-    } catch {}
-  }
-  if (p && typeof p.sleep === "function") {
-    try {
-      Promise.resolve(p.sleep(ms))
-        .then(() => {
-          if (!cancelled) fn();
-        })
-        .catch(() => {});
-      return () => {
-        cancelled = true;
-      };
-    } catch {}
-  }
-  if (typeof globalThis !== "undefined" && typeof globalThis.setTimeout === "function") {
-    const id = globalThis.setTimeout(() => {
-      if (!cancelled) fn();
-    }, ms);
-    return () => {
-      cancelled = true;
-      if (typeof globalThis.clearTimeout === "function") {
-        globalThis.clearTimeout(id);
+      const extras = _liveTimerResolver();
+      if (Array.isArray(extras)) {
+        for (const p of extras) add(p);
+      } else {
+        add(extras);
       }
-    };
+    } catch {}
   }
+  return out;
+}
+
+export function hasLiveTimerProvider(provider = null) {
+  if (collectLiveProviders(provider).length > 0) return true;
+  return typeof globalThis !== "undefined" && typeof globalThis.setTimeout === "function";
+}
+
+/**
+ * Schedules a cancellable one-shot timer without assuming global setTimeout/clearTimeout exist.
+ * On p.sleep rejection (e.g. pane reload), falls back across remaining live providers without 0ms spin.
+ */
+export function scheduleSafeTimer(delayMs, fn, optsOrProvider = null) {
+  const ms = Math.max(0, Number(delayMs) || 0);
+  const isOpts = Boolean(
+    optsOrProvider &&
+      typeof optsOrProvider === "object" &&
+      ("provider" in optsOrProvider || "onCancel" in optsOrProvider)
+  );
+  const initialProvider = isOpts ? optsOrProvider.provider || null : optsOrProvider;
+  const onCancel = isOpts && typeof optsOrProvider.onCancel === "function" ? optsOrProvider.onCancel : null;
+
+  let cancelled = false;
+  let activeCancel = null;
+  const exhausted = new Set();
+
+  const scheduleAttempt = (waitMs, preferred) => {
+    if (cancelled) return true;
+    const delay = Math.max(0, Number(waitMs) || 0);
+    const candidates = collectLiveProviders(preferred).filter((p) => !exhausted.has(p));
+
+    for (const p of candidates) {
+      if (typeof p.after === "function") {
+        try {
+          let localCancelled = false;
+          p.after(delay, () => {
+            if (!cancelled && !localCancelled) fn();
+          });
+          activeCancel = () => {
+            localCancelled = true;
+          };
+          return true;
+        } catch {
+          exhausted.add(p);
+          continue;
+        }
+      }
+      if (typeof p.sleep === "function") {
+        try {
+          let localCancelled = false;
+          const startedAt = Date.now();
+          Promise.resolve(p.sleep(delay)).then(
+            () => {
+              if (!cancelled && !localCancelled) fn();
+            },
+            () => {
+              if (cancelled || localCancelled) return;
+              exhausted.add(p);
+              const elapsed = Math.max(0, Date.now() - startedAt);
+              const remaining = Math.max(0, delay - elapsed);
+              if (!scheduleAttempt(remaining, null)) {
+                cancelled = true;
+                try {
+                  onCancel?.();
+                } catch {}
+              }
+            }
+          );
+          activeCancel = () => {
+            localCancelled = true;
+          };
+          return true;
+        } catch {
+          exhausted.add(p);
+        }
+      }
+    }
+
+    if (typeof globalThis !== "undefined" && typeof globalThis.setTimeout === "function") {
+      const id = globalThis.setTimeout(() => {
+        if (!cancelled) fn();
+      }, delay);
+      activeCancel = () => {
+        if (typeof globalThis.clearTimeout === "function") {
+          globalThis.clearTimeout(id);
+        }
+      };
+      return true;
+    }
+
+    return false;
+  };
+
+  if (!scheduleAttempt(ms, initialProvider)) {
+    try {
+      onCancel?.();
+    } catch {}
+  }
+
   return () => {
     cancelled = true;
+    try {
+      activeCancel?.();
+    } catch {}
   };
+}
+
+export async function closeSocketWithTimeout(ws, timeoutMs = 500, provider = null) {
+  if (!ws || typeof ws.close !== "function") return;
+  try {
+    const p = ws.close();
+    if (!p || typeof p.then !== "function") return;
+    if (!hasLiveTimerProvider(provider)) {
+      await Promise.race([p.catch(() => {}), Promise.resolve()]);
+      return;
+    }
+    let cancelTimer = null;
+    await Promise.race([
+      p.catch(() => {}),
+      new Promise((resolve) => {
+        cancelTimer = scheduleSafeTimer(timeoutMs, resolve, { provider, onCancel: resolve });
+      }),
+    ]);
+    cancelTimer?.();
+  } catch {}
 }
 
 export function defaultWsJsonPath(session = "default") {
@@ -287,6 +399,7 @@ export class KeepClient {
 
   waitForIdle(timeoutMs = 1500) {
     if (!this.isBusy()) return Promise.resolve(true);
+    if (!hasLiveTimerProvider(this.timerProvider)) return Promise.resolve(false);
     return new Promise((resolve) => {
       let done = false;
       let cancelTimer = null;
@@ -299,7 +412,10 @@ export class KeepClient {
         resolve(ok);
       };
       this._pendingWaiters.push(finish);
-      cancelTimer = scheduleSafeTimer(timeoutMs, () => finish(false), this.timerProvider);
+      cancelTimer = scheduleSafeTimer(timeoutMs, () => finish(false), {
+        provider: this.timerProvider,
+        onCancel: () => finish(false),
+      });
     });
   }
 
@@ -323,6 +439,7 @@ export class KeepClient {
     if (!ws || this._ws !== ws) return;
     this._gen++;
     this._ws = null;
+    this._writeChain = Promise.resolve();
     const msg = err?.message || "Connection closed";
     this._rejectAllPending("disconnected", msg);
     this._resolveConnectWaiters(new KeepClientError("disconnected", msg));
@@ -332,20 +449,36 @@ export class KeepClient {
       message: msg,
       lastFailure: { status: "disconnected", errorCode: "disconnected", message: msg },
     });
-    try {
-      const p = ws.close?.();
-      p?.catch?.(() => {});
-    } catch {}
+    closeSocketWithTimeout(ws, 500, this.timerProvider).catch(() => {});
     if (this.autoReconnect && !this._closed) {
       this._scheduleRetry(this._gen, this._backoffMs);
     }
   }
 
-  _enqueueWrite(ws, obj) {
+  _enqueueWrite(ws, obj, writeTimeoutMs = 8000) {
     const line = typeof obj === "string" ? obj : JSON.stringify(obj);
     const next = this._writeChain.catch(() => {}).then(async () => {
       if (this._ws !== ws) throw new KeepClientError("disconnected", "WebSocket replaced");
-      await ws.write(line);
+      const writePromise = Promise.resolve(ws.write(line));
+      if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
+        await writePromise;
+        return;
+      }
+      let cancelTimer = null;
+      try {
+        await Promise.race([
+          writePromise,
+          new Promise((_, reject) => {
+            cancelTimer = scheduleSafeTimer(
+              writeTimeoutMs,
+              () => reject(new KeepClientError("disconnected", "WebSocket write timed out")),
+              this.timerProvider
+            );
+          }),
+        ]);
+      } finally {
+        cancelTimer?.();
+      }
     });
     this._writeChain = next;
     return next;
@@ -418,6 +551,7 @@ export class KeepClient {
     this._authFailureKey = null;
     const ws = this._ws;
     this._ws = null;
+    this._writeChain = Promise.resolve();
     this._rejectAllPending("disconnected", "Client disconnected");
     this._resolveConnectWaiters(new KeepClientError("disconnected", "Client disconnected"));
     if (keepReconnectFalse) {
@@ -432,12 +566,7 @@ export class KeepClient {
       this._setStatus({ status: "disconnected", managedByApp: false });
     }
     if (ws) {
-      try {
-        const p = ws.close?.();
-        if (p && typeof p.then === "function") {
-          Promise.race([p.catch(() => {}), new Promise((r) => scheduleSafeTimer(500, r, this.timerProvider))]);
-        }
-      } catch {}
+      await closeSocketWithTimeout(ws, 500, this.timerProvider);
     }
   }
 
@@ -487,7 +616,7 @@ export class KeepClient {
     }
 
     if (this._closed || gen !== this._gen) {
-      try { await ws.close(); } catch {}
+      await closeSocketWithTimeout(ws, 500, this.timerProvider);
       return;
     }
 
@@ -511,7 +640,7 @@ export class KeepClient {
       });
     } catch (e) {
       this._ws = null;
-      try { await ws.close(); } catch {}
+      await closeSocketWithTimeout(ws, 500, this.timerProvider);
       if (this._closed || gen !== this._gen) return;
       const msg = e?.message || "Send failed";
       const failure = { status: "disconnected", errorCode: "handshake_failed", message: msg };
@@ -558,7 +687,7 @@ export class KeepClient {
               managedByApp: Boolean(msg.managed_by_app),
             });
             this._resolveConnectWaiters(err);
-            try { await ws.close(); } catch {}
+            await closeSocketWithTimeout(ws, 500, this.timerProvider);
             break;
           }
 
@@ -596,7 +725,7 @@ export class KeepClient {
               freshCfg = await this.readWsConfig();
             } catch {}
             if (this._closed || gen !== this._gen) {
-              try { await ws.close(); } catch {}
+              await closeSocketWithTimeout(ws, 500, this.timerProvider);
               break;
             }
             const freshKey = endpointKeyFromCfg(freshCfg);
@@ -608,7 +737,7 @@ export class KeepClient {
               negotiatedSchema: null,
             });
             this._resolveConnectWaiters(err);
-            try { await ws.close(); } catch {}
+            await closeSocketWithTimeout(ws, 500, this.timerProvider);
             if (freshKey && freshKey !== endpointKey) {
               // Token/port updated on disk since read — retry quickly.
               otherTerminalError = true;
@@ -629,7 +758,7 @@ export class KeepClient {
             negotiatedSchema: null,
           });
           this._resolveConnectWaiters(err);
-          try { await ws.close(); } catch {}
+          await closeSocketWithTimeout(ws, 500, this.timerProvider);
           break;
         }
 
@@ -733,7 +862,20 @@ export class KeepClient {
     );
   }
 
-  async request(method, params = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS, _retried = false } = {}) {
+  async ping(timeoutMs = 2500) {
+    return await this.request("protocol.describe", {}, { timeoutMs, _retried: true });
+  }
+
+  _rpcTimeout(targetOrParams = null, baseMs = DEFAULT_RPC_TIMEOUT_MS) {
+    const t = targetOrParams && typeof targetOrParams === "object"
+      ? (targetOrParams.machine || targetOrParams.targetCore || targetOrParams.target_core || null)
+      : (typeof targetOrParams === "string" && targetOrParams !== "local" ? targetOrParams : null);
+    return t ? Math.max(baseMs, 120000) : baseMs;
+  }
+
+  async request(method, params = {}, opts = {}) {
+    const _retried = Boolean(opts?._retried);
+    const timeoutMs = opts?.timeoutMs ?? this._rpcTimeout(params, DEFAULT_RPC_TIMEOUT_MS);
     if (this._closed) {
       throw new KeepClientError("disconnected", "Client disconnected");
     }
@@ -758,26 +900,45 @@ export class KeepClient {
         throw new KeepClientError(this.statusInfo.errorCode || "disconnected", this.statusInfo.message || "Not connected");
       }
       const id = `r-${this._nextId++}`;
+      const writeTimeoutMs = Math.min(Math.max(timeoutMs, 1000), 8000);
       return await new Promise((resolve, reject) => {
         const cancelTimer = scheduleSafeTimer(
           timeoutMs,
           () => {
             this._pending.delete(id);
             this._notifyPendingWaiters();
+            if (method !== "protocol.describe" && this._ws === ws && !this._closed) {
+              this.ping(2500).catch((pingErr) => {
+                if (this._ws === ws && (isClosedSocketError(pingErr) || pingErr?.code === "timeout")) {
+                  this._invalidateBrokenSocket(ws, pingErr);
+                }
+              });
+            }
             reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
           },
-          this.timerProvider
+          {
+            provider: this.timerProvider,
+            onCancel: () => {
+              if (this._pending.has(id)) {
+                this._pending.delete(id);
+                this._notifyPendingWaiters();
+                reject(new KeepClientError("disconnected", `Request ${method} cancelled on teardown`));
+              }
+            },
+          }
         );
         this._pending.set(id, { resolve, reject, cancelTimer });
-        this._enqueueWrite(ws, { type: "req", id, method, params }).catch((err) => {
+        this._enqueueWrite(ws, { type: "req", id, method, params }, writeTimeoutMs).catch((err) => {
           if (this._pending.has(id)) {
             cancelTimer();
             this._pending.delete(id);
             this._notifyPendingWaiters();
-            if (!_retried && !this._closed && isClosedSocketError(err)) {
+            if (isClosedSocketError(err)) {
               this._invalidateBrokenSocket(ws, err);
-              resolve(this.request(method, params, { timeoutMs, _retried: true }));
-              return;
+              if (!_retried && !this._closed) {
+                resolve(this.request(method, params, { timeoutMs, _retried: true }));
+                return;
+              }
             }
             reject(err);
           }
@@ -797,139 +958,166 @@ export class KeepClient {
 
   getSnapshot(target = null) {
     const params = target === "local" ? { machine: "local" } : toTargetParams(target);
-    return this.request("state.snapshot", params);
+    return this.request("state.snapshot", params, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   syncSince(target = null, afterSeq = 0) {
-    return this.request("sync.since", { ...toTargetParams(target), after_seq: afterSeq });
+    return this.request("sync.since", { ...toTargetParams(target), after_seq: afterSeq }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
-  pinThread(tabId, pinned = true, target = null) {
-    return this.request("thread.pin", { ...toTargetParams(target), tab_id: tabId, pinned });
+  pinThread(tabId, pinned = true, target = null, opts = null) {
+    const extra = {};
+    if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
+    const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
+    return this.request("thread.pin", { ...toTargetParams(target), tab_id: tabId, pinned, ...extra }, { timeoutMs: this._rpcTimeout(target, base) });
   }
 
-  settleThread(tabId, settled = true, reason = "manual", target = null) {
-    return this.request("thread.settle", { ...toTargetParams(target), tab_id: tabId, settled, reason });
+  settleThread(tabId, settled = true, reason = "manual", target = null, opts = null) {
+    const extra = {};
+    if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
+    const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
+    return this.request("thread.settle", { ...toTargetParams(target), tab_id: tabId, settled, reason, ...extra }, { timeoutMs: this._rpcTimeout(target, base) });
   }
 
-  snoozeThread(tabId, untilMs, target = null) {
-    return this.request("thread.snooze", { ...toTargetParams(target), tab_id: tabId, until_ms: untilMs });
+  snoozeThread(tabId, untilMs, target = null, opts = null) {
+    const extra = {};
+    if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
+    return this.request("thread.snooze", { ...toTargetParams(target), tab_id: tabId, until_ms: untilMs, ...extra }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
-  wakeThread(tabId, target = null) {
-    return this.request("thread.wake", { ...toTargetParams(target), tab_id: tabId });
+  wakeThread(tabId, target = null, opts = null) {
+    const extra = {};
+    if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
+    const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
+    return this.request("thread.wake", { ...toTargetParams(target), tab_id: tabId, ...extra }, { timeoutMs: this._rpcTimeout(target, base) });
   }
 
   dismissWoke(tabId, target = null) {
-    return this.request("thread.dismiss_woke", { ...toTargetParams(target), tab_id: tabId });
+    return this.request("thread.dismiss_woke", { ...toTargetParams(target), tab_id: tabId }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   markUnread(tabId, unread = true, target = null) {
-    return this.request("thread.mark_unread", { ...toTargetParams(target), tab_id: tabId, unread });
+    return this.request("thread.mark_unread", { ...toTargetParams(target), tab_id: tabId, unread }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   markSeen(tabId, seenTurn = 0, target = null) {
-    return this.request("thread.mark_seen", { ...toTargetParams(target), tab_id: tabId, seen_turn: seenTurn });
+    return this.request("thread.mark_seen", { ...toTargetParams(target), tab_id: tabId, seen_turn: seenTurn }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   renameThread(tabId, title = null, target = null) {
-    return this.request("thread.rename", { ...toTargetParams(target), tab_id: tabId, title });
+    return this.request("thread.rename", { ...toTargetParams(target), tab_id: tabId, title }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
-  archiveThread(tabId, archived = true, target = null) {
-    return this.request("thread.archive", { ...toTargetParams(target), tab_id: tabId, archived });
+  archiveThread(tabId, archived = true, target = null, opts = null) {
+    const extra = {};
+    if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
+    const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
+    return this.request("thread.archive", { ...toTargetParams(target), tab_id: tabId, archived, ...extra }, { timeoutMs: this._rpcTimeout(target, base) });
   }
 
   deleteThread(tabId, target = null) {
-    return this.request("thread.delete", { ...toTargetParams(target), tab_id: tabId });
+    return this.request("thread.delete", { ...toTargetParams(target), tab_id: tabId }, { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
   unloadThread(tabId, force = false, target = null) {
-    return this.request("thread.unload", { ...toTargetParams(target), tab_id: tabId, force });
+    return this.request("thread.unload", { ...toTargetParams(target), tab_id: tabId, force }, { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
   ackDormantPane(tabId, target = null) {
-    return this.request("thread.ack_dormant_pane", { ...toTargetParams(target), tab_id: tabId });
+    return this.request("thread.ack_dormant_pane", { ...toTargetParams(target), tab_id: tabId }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
-  resumeThread(tabId, fallbackSnapshot = null, target = null) {
-    return this.request("thread.resume", { ...toTargetParams(target), tab_id: tabId, fallback_snapshot: fallbackSnapshot });
+  resumeThread(tabId, fallbackSnapshot = null, target = null, opts = null) {
+    const extra = {};
+    if (opts && typeof opts.unsettle === "boolean") extra.unsettle = opts.unsettle;
+    if (opts && typeof opts.unarchive === "boolean") extra.unarchive = opts.unarchive;
+    if (opts && typeof opts.wake === "boolean") extra.wake = opts.wake;
+    if (opts && typeof opts.pin === "boolean") extra.pin = opts.pin;
+    return this.request(
+      "thread.resume",
+      { ...toTargetParams(target), tab_id: tabId, fallback_snapshot: fallbackSnapshot, ...extra },
+      { timeoutMs: this._rpcTimeout(target, 45000) }
+    );
   }
 
   upsertProject(proj, target = null) {
-    return this.request("project.upsert", { ...toTargetParams(target), ...proj });
+    return this.request("project.upsert", { ...toTargetParams(target), ...proj }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   renameProject(key, name, target = null) {
-    return this.request("project.rename", { ...toTargetParams(target), key, name });
+    return this.request("project.rename", { ...toTargetParams(target), key, name }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   setProjectColor(key, color = null, target = null) {
-    return this.request("project.set_color", { ...toTargetParams(target), key, color });
+    return this.request("project.set_color", { ...toTargetParams(target), key, color }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   reorderProjects(order, target = null) {
-    return this.request("project.reorder", { ...toTargetParams(target), order });
+    return this.request("project.reorder", { ...toTargetParams(target), order }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   removeProject(key, target = null) {
-    return this.request("project.remove", { ...toTargetParams(target), key });
+    return this.request("project.remove", { ...toTargetParams(target), key }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   updateMachineSettings(patch, target = null) {
-    return this.request("settings.update", { ...toTargetParams(target), patch });
+    return this.request("settings.update", { ...toTargetParams(target), patch }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   resetMachineSettings(key = null, target = null) {
-    return this.request("settings.reset_machine", { ...toTargetParams(target), key });
+    return this.request("settings.reset_machine", { ...toTargetParams(target), key }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   fsDirs({ path = "~", showHidden = false, offset = 0, limit = 100, query = "", target = null } = {}) {
-    return this.request("fs.dirs", { ...toTargetParams(target), path, show_hidden: showHidden, offset, limit, query });
+    return this.request("fs.dirs", { ...toTargetParams(target), path, show_hidden: showHidden, offset, limit, query }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   fsFiles({ path = "~", offset = 0, limit = 120, query = "", target = null } = {}) {
-    return this.request("fs.files", { ...toTargetParams(target), path, offset, limit, query });
+    return this.request("fs.files", { ...toTargetParams(target), path, offset, limit, query }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   fsRepos({ limit = 40, rootSpecs = [], target = null } = {}) {
-    return this.request("fs.repos", { ...toTargetParams(target), limit, root_specs: rootSpecs });
+    return this.request("fs.repos", { ...toTargetParams(target), limit, root_specs: rootSpecs }, { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
   fsStat(path, target = null) {
-    return this.request("fs.stat", { ...toTargetParams(target), path });
+    return this.request("fs.stat", { ...toTargetParams(target), path }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
   fsClone(url, destFolder, target = null) {
-    return this.request("fs.clone", { ...toTargetParams(target), url, dest_folder: destFolder }, { timeoutMs: 120000 });
+    return this.request("fs.clone", { ...toTargetParams(target), url, dest_folder: destFolder }, { timeoutMs: this._rpcTimeout(target, 120000) });
   }
 
   fsDiff(cwd, target = null) {
-    return this.request("fs.diff", { ...toTargetParams(target), cwd });
+    return this.request("fs.diff", { ...toTargetParams(target), cwd }, { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
   fsRead(path, maxBytes = 524288, target = null) {
-    return this.request("fs.read", { ...toTargetParams(target), path, max_bytes: maxBytes });
+    return this.request("fs.read", { ...toTargetParams(target), path, max_bytes: maxBytes }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  }
+
+  fsBranches(folder, target = null) {
+    return this.request("fs.branches", { ...toTargetParams(target), folder }, { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
   probeAgents(target = null) {
-    return this.request("env.probe_agents", toTargetParams(target));
+    return this.request("env.probe_agents", toTargetParams(target), { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
   prepareThread(params, target = null) {
-    return this.request("workspace.prepare_thread", { ...toTargetParams(target), ...params });
+    return this.request("workspace.prepare_thread", { ...toTargetParams(target), ...params }, { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
   refreshGit(folders = [], force = false, target = null) {
-    return this.request("git.refresh", { ...toTargetParams(target), folders, force });
+    return this.request("git.refresh", { ...toTargetParams(target), folders, force }, { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
   prList(folders = [], target = null) {
-    return this.request("pr.list", { ...toTargetParams(target), folders });
+    return this.request("pr.list", { ...toTargetParams(target), folders }, { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
   runCleanup(force = false, target = null) {
-    return this.request("cleanup.run", { ...toTargetParams(target), force });
+    return this.request("cleanup.run", { ...toTargetParams(target), force }, { timeoutMs: this._rpcTimeout(target, 60000) });
   }
 
   refreshPeers() {

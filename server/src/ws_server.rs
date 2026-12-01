@@ -147,6 +147,8 @@ fn domain_event_kind(ev: &DomainEvent) -> &'static str {
         DomainEvent::PeerStatusChanged(_) => "peer_status",
         DomainEvent::GitPrUpdated { .. } => "git_pr_updated",
         DomainEvent::CleanupStatus { .. } => "cleanup_status",
+        DomainEvent::MachinesUpdated { .. } => "machines_updated",
+        DomainEvent::DocSynced { .. } => "doc_synced",
         DomainEvent::CoreDisconnected { .. } => "core_disconnected",
         DomainEvent::SyncResetRequired { .. } => "sync_reset_required",
     }
@@ -168,14 +170,6 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
     let local_cid = hub.local_core_id().await;
     let range = server_schema_range();
 
-    let mut local_listener = LocalListener::bind(&hub.paths.daemon_sock_path).map_err(|e| {
-        format!(
-            "Failed to bind {}: {}",
-            hub.paths.daemon_sock_path.display(),
-            e
-        )
-    })?;
-
     let ws_meta = json!({
         "host": "127.0.0.1",
         "port": actual_port,
@@ -188,6 +182,8 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
         "managed_by_app": hub.is_managed_by_app(),
         "schema_range": { "min": range.min, "max": range.max },
     });
+    // Write ws.json + pid BEFORE binding daemon.sock so any client observing daemon.sock
+    // ready can immediately read ws.json without an ENOENT race.
     write_atomic_private(
         &hub.paths.ws_json_path,
         format!(
@@ -201,6 +197,19 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
         &hub.paths.pid_path,
         format!("{}\n", std::process::id()).as_bytes(),
     );
+
+    let mut local_listener = match LocalListener::bind(&hub.paths.daemon_sock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_file(&hub.paths.ws_json_path);
+            let _ = std::fs::remove_file(&hub.paths.pid_path);
+            return Err(format!(
+                "Failed to bind {}: {}",
+                hub.paths.daemon_sock_path.display(),
+                e
+            ));
+        }
+    };
 
     let hub_ws = Arc::clone(&hub);
     let expected_token = token.clone();
@@ -1224,6 +1233,14 @@ mod tests {
     async fn conn_request_dispatcher_serializes_same_scope_fifo() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let hub = build_ws_test_hub(tmp.path()).await;
+        hub.store
+            .upsert_thread(&crate::protocol::domain::ThreadRecord {
+                id: "tb-fifo".into(),
+                space_id: "sp1".into(),
+                title: "Initial".into(),
+                ..Default::default()
+            })
+            .unwrap();
         let codec = codec_for(1).expect("codec v1");
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), codec, out_tx);
@@ -1269,5 +1286,22 @@ mod tests {
         assert!(!ct_eq(b"secret-123", b"secret-124"));
         assert!(!ct_eq(b"secret-123", b"secret-12"));
         assert!(ct_eq(b"", b""));
+    }
+
+    #[tokio::test]
+    async fn start_servers_writes_ws_json_before_local_socket_ready() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let port = start_servers(Arc::clone(&hub))
+            .await
+            .expect("start_servers");
+        assert!(hub.paths.ws_json_path.is_file());
+        let raw = std::fs::read_to_string(&hub.paths.ws_json_path).expect("read ws.json");
+        let meta: Value = serde_json::from_str(&raw).expect("parse ws.json");
+        assert_eq!(meta["port"].as_u64(), Some(port as u64));
+        assert!(crate::platform::connect_local(&hub.paths.daemon_sock_path)
+            .await
+            .is_ok());
+        hub.shutdown();
     }
 }

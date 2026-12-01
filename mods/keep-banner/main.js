@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, spaces, layout } from "herdr";
+import { focused, spaces, panes, terminals, agents, layout } from "herdr";
 import {
   C,
   I,
@@ -13,6 +13,7 @@ import {
   mutateUi,
   findLayoutNode,
   computeBannerModel,
+  pickHighestStatus,
   formatTimeLeft,
   formatTimeClock,
   formatRelativeAge,
@@ -48,7 +49,7 @@ export default class KeepBanner extends View {
     const st = getState();
     const allSpaces = spaces();
     const f = focused();
-    const model = computeBannerModel(st, f, allSpaces);
+    const model = computeBannerModel(st, f, allSpaces, panes());
     if (!model.visible) return div();
 
     const localHost = formatLocalMachineScope();
@@ -171,7 +172,18 @@ export default class KeepBanner extends View {
         iconName = "moon";
         iconColor = c.muted;
         const settledAgo = meta.settledAt ? formatRelativeAge(meta.settledAt, fmt, now) : "";
-        const suffix = meta.unloaded ? t("banner.settledSuffixUnloaded") : t("banner.settledSuffixIdle");
+        let suffix = t("banner.settledSuffixIdle");
+        if (meta.unloaded) {
+          suffix = t("banner.settledSuffixUnloaded");
+        } else {
+          const tabPanes = panes().filter((p) => p.tab === tabId);
+          const termMap = new Map(terminals().map((tm) => [tm.address, tm]));
+          const agentMap = new Map(agents().map((a) => [a.address, a]));
+          const { status: liveStatus } = pickHighestStatus(tabPanes, termMap, agentMap, null);
+          if (liveStatus === "working") suffix = t("banner.settledSuffixWorking");
+          else if (liveStatus === "pending_approval") suffix = t("banner.settledSuffixApproval");
+          else if (liveStatus === "awaiting_input") suffix = t("banner.settledSuffixInput");
+        }
         msg = t("banner.settled", { age: settledAgo, suffix });
         primaryBtn = zedBtn(c, { id: "banner-primary-act", label: t("common.unsettle"), variant: "primary", size: "sm", minW: 78, onClick: () => unsettleThread(tabId) });
         if (meta.unloaded) {
