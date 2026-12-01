@@ -1,9 +1,10 @@
+use crate::domain::settings::normalize_stored_setting_entry;
 use crate::domain::thread::ThreadState;
 use crate::domain::DomainError;
 use crate::protocol::domain::{
-    DomainEvent, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PendingClosePane,
-    PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot, SyncSinceOutcome, ThreadRecord,
-    ThreadSnapshot,
+    DomainEvent, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PaneLayoutNode,
+    PendingClosePane, PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot, SyncSinceOutcome,
+    ThreadRecord, ThreadSnapshot,
 };
 use crate::protocol::EventBus;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -179,9 +180,14 @@ fn parse_json_vec_or_empty<T: serde::de::DeserializeOwned>(s: &str) -> Vec<T> {
 pub struct Store {
     conn: Mutex<Connection>,
     cache: RwLock<StoreReadCache>,
+    startup_reclaim_terminals: Mutex<Vec<String>>,
 }
 
 impl Store {
+    pub fn take_startup_reclaim_terminals(&self) -> Vec<String> {
+        std::mem::take(&mut *self.startup_reclaim_terminals.lock().unwrap())
+    }
+
     fn lock_timed(&self) -> (std::sync::MutexGuard<'_, Connection>, i64) {
         let t0 = Instant::now();
         let guard = self.conn.lock().unwrap();
@@ -206,6 +212,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
+            startup_reclaim_terminals: Mutex::new(Vec::new()),
         };
         store.init_schema()?;
         {
@@ -225,6 +232,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
+            startup_reclaim_terminals: Mutex::new(Vec::new()),
         };
         store.init_schema()?;
         {
@@ -292,8 +300,35 @@ impl Store {
         Ok(false)
     }
 
+    fn collect_pending_close_terminal_ids(
+        conn: &Connection,
+        reclaim_tids: &mut Vec<String>,
+    ) -> Result<(), StoreError> {
+        if !Self::table_has_column(conn, "threads", "pending_close_panes_json")? {
+            return Ok(());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT pending_close_panes_json FROM threads
+             WHERE pending_close_panes_json IS NOT NULL
+               AND pending_close_panes_json != ''
+               AND pending_close_panes_json != '[]'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for raw_res in rows {
+            let raw = raw_res?;
+            let panes: Vec<PendingClosePane> = parse_json_vec_or_empty(&raw);
+            for p in panes {
+                let tid = p.terminal.as_deref().unwrap_or("").trim();
+                if !tid.is_empty() && !reclaim_tids.iter().any(|x| x == tid) {
+                    reclaim_tids.push(tid.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<(), StoreError> {
-        const THREADS_V1_DDL: &str = "
+        const THREADS_V2_DDL: &str = "
             CREATE TABLE IF NOT EXISTS {TABLE} (
                 tab_id                        TEXT PRIMARY KEY,
                 space_id                      TEXT NOT NULL DEFAULT '',
@@ -333,6 +368,10 @@ impl Store {
                 status_progress               INTEGER,
                 last_known_agent              TEXT,
                 revision                      INTEGER NOT NULL DEFAULT 0,
+                live_agent                    TEXT,
+                live_session_id               TEXT,
+                live_session_file             TEXT,
+                agent_started_at_ms           INTEGER,
                 CHECK (
                     (shelf_state = 'active'   AND pinned_at IS NULL AND settled = 0 AND snoozed_until IS NULL AND archived_at IS NULL) OR
                     (shelf_state = 'pinned'   AND pinned_at IS NOT NULL AND settled = 0 AND snoozed_until IS NULL AND archived_at IS NULL AND woke_from_snooze = 0) OR
@@ -354,7 +393,7 @@ impl Store {
             .is_some();
 
         if !threads_exists {
-            let create_threads = THREADS_V1_DDL.replace("{TABLE}", "threads");
+            let create_threads = THREADS_V2_DDL.replace("{TABLE}", "threads");
             conn.execute_batch(&format!(
                 "CREATE TABLE IF NOT EXISTS meta (
                     key   TEXT PRIMARY KEY,
@@ -391,7 +430,8 @@ impl Store {
                     title                TEXT NOT NULL DEFAULT '',
                     preview_lines_json   TEXT NOT NULL DEFAULT '[]',
                     captured_at          INTEGER NOT NULL,
-                    secondary_panes_json TEXT NOT NULL DEFAULT '[]'
+                    secondary_panes_json TEXT NOT NULL DEFAULT '[]',
+                    pane_layout_json     TEXT
                  );
 
                  CREATE TABLE IF NOT EXISTS machine_settings (
@@ -450,18 +490,22 @@ impl Store {
                  );"
             ))?;
             conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
+                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')",
                 [],
             )?;
-            conn.execute_batch("PRAGMA user_version = 1;")?;
+            conn.execute_batch("PRAGMA user_version = 2;")?;
             return Ok(());
         }
+
+        let mut reclaim_tids: Vec<String> = Vec::new();
+        Self::collect_pending_close_terminal_ids(&conn, &mut reclaim_tids)?;
 
         if user_version < 1 {
             let has_secondary =
                 Self::table_has_column(&conn, "thread_snapshots", "secondary_panes_json")?;
             let has_ahead_known = Self::table_has_column(&conn, "git_cache", "ahead_known")?;
             let has_v1_cols = Self::table_has_column(&conn, "threads", "shelf_state")?;
+            let has_live_cols = Self::table_has_column(&conn, "threads", "live_agent")?;
 
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(
@@ -485,13 +529,23 @@ impl Store {
             // ThreadState::from_record, rebuild `threads` with CHECK constraints (`foreign_keys = OFF`
             // guarantees zero CASCADE wipes on `thread_snapshots`).
             let legacy_rows: Vec<ThreadRecord> = {
-                let select_sql = if has_v1_cols {
+                let select_sql = if has_v1_cols && has_live_cols {
                     "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
                             session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
                             working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                             snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                             seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                            shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
+                            shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                            live_agent, live_session_id, live_session_file, agent_started_at_ms
+                     FROM threads"
+                } else if has_v1_cols {
+                    "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
+                            session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
+                            working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
+                            snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
+                            seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
+                            shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                            NULL, NULL, NULL, NULL
                      FROM threads"
                 } else {
                     "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
@@ -499,7 +553,8 @@ impl Store {
                             working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                             snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                             seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                            NULL, NULL, NULL, NULL, NULL, NULL, 0
+                            NULL, NULL, NULL, NULL, NULL, NULL, 0,
+                            NULL, NULL, NULL, NULL
                      FROM threads"
                 };
                 let mut stmt = tx.prepare(select_sql)?;
@@ -511,7 +566,7 @@ impl Store {
                 list
             };
 
-            let create_new = THREADS_V1_DDL.replace("{TABLE}", "threads_new");
+            let create_new = THREADS_V2_DDL.replace("{TABLE}", "threads_new");
             tx.execute_batch("DROP TABLE IF EXISTS threads_new;")?;
             tx.execute_batch(&create_new)?;
             for rec in &legacy_rows {
@@ -532,8 +587,99 @@ impl Store {
                  );",
             )?;
         }
+
+        if user_version < 2 {
+            let has_secondary =
+                Self::table_has_column(&conn, "thread_snapshots", "secondary_panes_json")?;
+            let has_pane_layout =
+                Self::table_has_column(&conn, "thread_snapshots", "pane_layout_json")?;
+            let has_ahead_known = Self::table_has_column(&conn, "git_cache", "ahead_known")?;
+            let has_live_agent = Self::table_has_column(&conn, "threads", "live_agent")?;
+            let has_live_sid = Self::table_has_column(&conn, "threads", "live_session_id")?;
+            let has_live_sfile = Self::table_has_column(&conn, "threads", "live_session_file")?;
+            let has_started_at = Self::table_has_column(&conn, "threads", "agent_started_at_ms")?;
+
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !has_secondary {
+                tx.execute_batch(
+                    "ALTER TABLE thread_snapshots ADD COLUMN secondary_panes_json TEXT NOT NULL DEFAULT '[]';",
+                )?;
+            }
+            if !has_pane_layout {
+                tx.execute_batch("ALTER TABLE thread_snapshots ADD COLUMN pane_layout_json TEXT;")?;
+            }
+            if !has_ahead_known {
+                tx.execute_batch(
+                    "ALTER TABLE git_cache ADD COLUMN ahead_known INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !has_live_agent {
+                tx.execute_batch("ALTER TABLE threads ADD COLUMN live_agent TEXT;")?;
+            }
+            if !has_live_sid {
+                tx.execute_batch("ALTER TABLE threads ADD COLUMN live_session_id TEXT;")?;
+            }
+            if !has_live_sfile {
+                tx.execute_batch("ALTER TABLE threads ADD COLUMN live_session_file TEXT;")?;
+            }
+            if !has_started_at {
+                tx.execute_batch("ALTER TABLE threads ADD COLUMN agent_started_at_ms INTEGER;")?;
+            }
+
+            tx.execute_batch(
+                "UPDATE threads
+                 SET dormant_pane_synced = 1,
+                     pending_close_panes_json = '[]'
+                 WHERE unloaded = 1
+                    OR dormant_pane_synced = 0
+                    OR pending_close_panes_json != '[]';",
+            )?;
+
+            let settings_rows: Vec<(String, String)> = {
+                let mut sstmt = tx.prepare("SELECT key, value_json FROM machine_settings")?;
+                let rows = sstmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                out
+            };
+            for (k, vj) in settings_rows {
+                let parsed = serde_json::from_str::<Value>(&vj).ok();
+                let normalized = parsed
+                    .as_ref()
+                    .and_then(|v| normalize_stored_setting_entry(&k, v.clone()));
+                match (parsed, normalized) {
+                    (Some(orig), Some(norm)) => {
+                        if orig != norm {
+                            let norm_json = serde_json::to_string(&norm)?;
+                            tx.execute(
+                                "UPDATE machine_settings SET value_json = ?2 WHERE key = ?1",
+                                params![k, norm_json],
+                            )?;
+                        }
+                    }
+                    _ => {
+                        tx.execute("DELETE FROM machine_settings WHERE key = ?1", params![k])?;
+                    }
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', '2')
+                 ON CONFLICT(key) DO UPDATE SET value = '2'",
+                [],
+            )?;
+            tx.execute_batch("PRAGMA user_version = 2;")?;
+            tx.commit()?;
+        }
+
+        if !reclaim_tids.is_empty() {
+            *self.startup_reclaim_terminals.lock().unwrap() = reclaim_tids;
+        }
         conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')",
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')",
             [],
         )?;
         Ok(())
@@ -746,6 +892,11 @@ impl Store {
         let preview_lines: Vec<String> = parse_json_vec_or_empty(&pjson);
         let sp_json: String = r.get(11)?;
         let secondary_panes: Vec<SecondaryPaneSnapshot> = parse_json_vec_or_empty(&sp_json);
+        let pl_json: Option<String> = r.get(12)?;
+        let pane_layout: Option<PaneLayoutNode> = pl_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str(s).ok());
         Ok(ThreadSnapshot {
             tab_id: r.get(0)?,
             agent: r.get(1)?,
@@ -760,6 +911,7 @@ impl Store {
             preview_lines,
             captured_at: r.get(10)?,
             secondary_panes,
+            pane_layout,
         })
     }
 
@@ -807,13 +959,17 @@ impl Store {
             status_msg: r.get(33)?,
             status_progress,
             last_known_agent: r.get(35)?,
+            live_agent: r.get(37)?,
+            live_session_id: r.get(38)?,
+            live_session_file: r.get(39)?,
+            agent_started_at_ms: r.get(40)?,
             revision: r.get(36)?,
         })
     }
 
     fn list_threads_conn(conn: &Connection) -> Result<BTreeMap<String, ThreadRecord>, StoreError> {
         let mut snap_stmt = conn.prepare_cached(
-            "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json
+            "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json
              FROM thread_snapshots",
         )?;
         let mut snap_map: BTreeMap<String, ThreadSnapshot> = BTreeMap::new();
@@ -829,7 +985,8 @@ impl Store {
                     working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms
              FROM threads",
         )?;
         let mut out = BTreeMap::new();
@@ -852,7 +1009,8 @@ impl Store {
                     working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms
              FROM threads WHERE tab_id = ?1",
         )?;
         let mut rec = stmt
@@ -860,7 +1018,7 @@ impl Store {
             .optional()?;
         if let Some(ref mut thread) = rec {
             let mut snap_stmt = tx.prepare_cached(
-                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json
+                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json
                  FROM thread_snapshots WHERE tab_id = ?1",
             )?;
             thread.snapshot = snap_stmt
@@ -885,7 +1043,8 @@ impl Store {
                     working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms
              FROM threads WHERE tab_id = ?1",
         )?;
         let mut rec = stmt
@@ -893,7 +1052,7 @@ impl Store {
             .optional()?;
         if let Some(ref mut thread) = rec {
             let mut snap_stmt = conn.prepare_cached(
-                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json
+                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json
                  FROM thread_snapshots WHERE tab_id = ?1",
             )?;
             thread.snapshot = snap_stmt
@@ -934,7 +1093,9 @@ impl Store {
         for row in rows {
             let (k, vj) = row?;
             if let Ok(v) = serde_json::from_str::<Value>(&vj) {
-                map.insert(k, v);
+                if let Some(norm) = normalize_stored_setting_entry(&k, v) {
+                    map.insert(k, norm);
+                }
             }
         }
         Ok(map)
@@ -1593,12 +1754,14 @@ impl Store {
                     working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
                     ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                    ?31, ?32, ?33, ?34, ?35, ?36, ?37
+                    ?31, ?32, ?33, ?34, ?35, ?36, ?37,
+                    ?38, ?39, ?40, ?41
                  )
                  ON CONFLICT(tab_id) DO UPDATE SET
                     space_id = excluded.space_id,
@@ -1635,7 +1798,11 @@ impl Store {
                     status_msg = excluded.status_msg,
                     status_progress = excluded.status_progress,
                     last_known_agent = excluded.last_known_agent,
-                    revision = excluded.revision",
+                    revision = excluded.revision,
+                    live_agent = excluded.live_agent,
+                    live_session_id = excluded.live_session_id,
+                    live_session_file = excluded.live_session_file,
+                    agent_started_at_ms = excluded.agent_started_at_ms",
             )?;
             &mut *cached_stmt
         } else {
@@ -1646,12 +1813,14 @@ impl Store {
                     working_since, working_left_at, settled, settled_at, settled_reason, settled_while_working,
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
-                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision
+                    shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
                     ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                    ?31, ?32, ?33, ?34, ?35, ?36, ?37
+                    ?31, ?32, ?33, ?34, ?35, ?36, ?37,
+                    ?38, ?39, ?40, ?41
                  )"
             );
             ad_hoc_stmt = tx.prepare(&sql_owned)?;
@@ -1695,6 +1864,10 @@ impl Store {
             rec.status_progress.map(i64::from),
             rec.last_known_agent,
             rec.revision,
+            rec.live_agent,
+            rec.live_session_id,
+            rec.live_session_file,
+            rec.agent_started_at_ms,
         ])?;
         Ok(())
     }
@@ -1706,10 +1879,15 @@ impl Store {
     ) -> Result<(), StoreError> {
         let lines_json = serde_json::to_string(&snap.preview_lines)?;
         let secondary_json = serde_json::to_string(&snap.secondary_panes)?;
+        let pane_layout_json = snap
+            .pane_layout
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let mut sstmt = tx.prepare_cached(
             "INSERT INTO thread_snapshots(
-                tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(tab_id) DO UPDATE SET
                 agent = excluded.agent,
                 session_id = excluded.session_id,
@@ -1721,7 +1899,8 @@ impl Store {
                 title = excluded.title,
                 preview_lines_json = excluded.preview_lines_json,
                 captured_at = excluded.captured_at,
-                secondary_panes_json = excluded.secondary_panes_json",
+                secondary_panes_json = excluded.secondary_panes_json,
+                pane_layout_json = excluded.pane_layout_json",
         )?;
         sstmt.execute(params![
             tab_id,
@@ -1736,6 +1915,7 @@ impl Store {
             lines_json,
             snap.captured_at,
             secondary_json,
+            pane_layout_json,
         ])?;
         Ok(())
     }
@@ -1923,8 +2103,10 @@ impl Store {
                  ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
             )?;
             for (k, v) in patch {
-                let vj = serde_json::to_string(v)?;
-                stmt.execute(params![k, vj, ts])?;
+                if let Some(norm) = normalize_stored_setting_entry(k, v.clone()) {
+                    let vj = serde_json::to_string(&norm)?;
+                    stmt.execute(params![k, vj, ts])?;
+                }
             }
         }
         let explicit = Self::get_explicit_settings_map_conn(&tx)?;
@@ -3143,5 +3325,163 @@ mod tests {
             .expect("thread_snapshots must NOT be CASCADE wiped during migration");
         assert_eq!(snap.session_id, "sid-legacy");
         assert_eq!(snap.preview_lines, vec!["hi".to_string()]);
+    }
+
+    #[test]
+    fn v1_to_v2_migration_reclaims_pending_tids_normalizes_settings_and_persists_layout() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA user_version = 1;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '1');
+                 CREATE TABLE projects (
+                    key TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL,
+                    custom_name INTEGER NOT NULL DEFAULT 0, color TEXT,
+                    custom_color INTEGER NOT NULL DEFAULT 0, favicon_path TEXT NOT NULL DEFAULT '',
+                    favicon_checked_at INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER
+                 );
+                 CREATE TABLE threads (
+                    tab_id TEXT PRIMARY KEY, space_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'auto',
+                    last_seen_tab_name TEXT NOT NULL DEFAULT '', jsonl_title TEXT NOT NULL DEFAULT '',
+                    jsonl_title_checked_at INTEGER NOT NULL DEFAULT 0,
+                    session_discovery_checked_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL,
+                    last_status TEXT NOT NULL DEFAULT 'idle', working_since INTEGER, working_left_at INTEGER,
+                    settled INTEGER NOT NULL DEFAULT 0, settled_at INTEGER, settled_reason TEXT,
+                    settled_while_working INTEGER NOT NULL DEFAULT 0, snoozed_until INTEGER, snoozed_at INTEGER,
+                    woke_from_snooze INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, archived_at INTEGER,
+                    seen_turn INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0,
+                    unread INTEGER NOT NULL DEFAULT 0, unloaded INTEGER NOT NULL DEFAULT 0,
+                    unloaded_at INTEGER, dormant_pane_synced INTEGER NOT NULL DEFAULT 1,
+                    pending_close_panes_json TEXT NOT NULL DEFAULT '[]',
+                    shelf_state TEXT NOT NULL DEFAULT 'active', settled_active_anchor TEXT,
+                    status_kind TEXT, status_msg TEXT, status_progress INTEGER,
+                    last_known_agent TEXT, revision INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE thread_snapshots (
+                    tab_id TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE,
+                    agent TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+                    session_file TEXT NOT NULL DEFAULT '', session_file_exists INTEGER NOT NULL DEFAULT 0,
+                    cwd TEXT NOT NULL DEFAULT '', branch TEXT, is_scratch INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL DEFAULT '', preview_lines_json TEXT NOT NULL DEFAULT '[]',
+                    captured_at INTEGER NOT NULL, secondary_panes_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE TABLE machine_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE git_cache (
+                    cwd TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 0,
+                    root TEXT NOT NULL DEFAULT '', common_dir TEXT, branch TEXT,
+                    is_worktree INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0,
+                    ahead_count INTEGER NOT NULL DEFAULT 0, ahead_known INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE pr_cache (
+                    root TEXT NOT NULL, branch TEXT NOT NULL, checked_at INTEGER NOT NULL,
+                    none INTEGER NOT NULL DEFAULT 1, number INTEGER, title TEXT, url TEXT, state TEXT,
+                    is_draft INTEGER, head_ref_name TEXT, base_ref_name TEXT, additions INTEGER, deletions INTEGER,
+                    PRIMARY KEY (root, branch)
+                 );
+                 CREATE TABLE event_log (
+                    seq INTEGER PRIMARY KEY, kind TEXT NOT NULL,
+                    entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE deleted_tabs (tab_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_projects (key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+
+                 INSERT INTO threads(
+                    tab_id, space_id, title, created_at, updated_at, last_activity_at,
+                    settled, settled_at, unloaded, unloaded_at, dormant_pane_synced,
+                    pending_close_panes_json, shelf_state
+                 ) VALUES (
+                    'tb-unloading', 'sp1', 'Unloading legacy', 100, 200, 200,
+                    1, 150, 1, 190, 0,
+                    '[{\"pane\":\"p1\",\"terminal\":\"t-old-1\"},{\"pane\":\"p2\",\"terminal\":\"t-old-2\"}]',
+                    'settled'
+                 );
+                 INSERT INTO thread_snapshots(
+                    tab_id, agent, session_id, cwd, title, preview_lines_json, captured_at
+                 ) VALUES (
+                    'tb-unloading', 'claude', 'sid-v1', '/repo/v1', 'Unloading legacy', '[\"line\"]', 190
+                 );
+                 INSERT INTO machine_settings(key, value_json, updated_at) VALUES
+                    ('worktreeCleanup', '{\"mode\":\"bogus\",\"worktreeKeepWhen\":\"typo\",\"worktreeOnDelete\":true}', 100),
+                    ('unknownLegacyKey', '\"drop_me\"', 100),
+                    ('prPollSeconds', '1', 100);",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        assert_eq!(
+            store.get_meta("schema_version").unwrap().as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            store.take_startup_reclaim_terminals(),
+            vec!["t-old-1".to_string(), "t-old-2".to_string()]
+        );
+        assert!(store.take_startup_reclaim_terminals().is_empty());
+
+        let t = store.get_thread("tb-unloading").unwrap().unwrap();
+        assert!(t.unloaded);
+        assert!(t.dormant_pane_synced);
+        assert!(t.pending_close_panes.is_empty());
+        assert_eq!(t.snapshot.unwrap().session_id, "sid-v1");
+
+        let explicit = store.get_explicit_settings_map().unwrap();
+        assert!(!explicit.contains_key("unknownLegacyKey"));
+        assert_eq!(explicit["prPollSeconds"], json!(5));
+        assert_eq!(explicit["worktreeCleanup"]["mode"], json!("off"));
+        assert_eq!(
+            explicit["worktreeCleanup"]["worktreeKeepWhen"],
+            json!("uncommitted-changes")
+        );
+
+        // Verify pane_layout + live claim roundtrip persistence.
+        let layout = PaneLayoutNode::Split {
+            split_type: "vertical".into(),
+            size: Some(json!(50)),
+            children: vec![
+                PaneLayoutNode::Leaf {
+                    slot_index: 0,
+                    size: None,
+                },
+                PaneLayoutNode::Leaf {
+                    slot_index: 1,
+                    size: None,
+                },
+            ],
+        };
+        let mut live_rec = ThreadRecord {
+            id: "tb-layout".into(),
+            space_id: "sp1".into(),
+            title: "Multi-pane".into(),
+            live_agent: Some("codex".into()),
+            live_session_id: Some("sid-live".into()),
+            live_session_file: Some("/tmp/live.jsonl".into()),
+            agent_started_at_ms: Some(123_456),
+            snapshot: Some(ThreadSnapshot {
+                tab_id: "tb-layout".into(),
+                agent: "codex".into(),
+                cwd: "/repo/mp".into(),
+                pane_layout: Some(layout.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store.upsert_thread(&live_rec).unwrap();
+        live_rec = store.get_thread("tb-layout").unwrap().unwrap();
+        assert_eq!(live_rec.live_agent.as_deref(), Some("codex"));
+        assert_eq!(live_rec.live_session_id.as_deref(), Some("sid-live"));
+        assert_eq!(
+            live_rec.live_session_file.as_deref(),
+            Some("/tmp/live.jsonl")
+        );
+        assert_eq!(live_rec.agent_started_at_ms, Some(123_456));
+        assert_eq!(live_rec.snapshot.unwrap().pane_layout, Some(layout));
     }
 }

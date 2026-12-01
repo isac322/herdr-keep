@@ -1,4 +1,6 @@
 use crate::platform::{connect_local, split_client, LocalClientReadHalf, LocalClientWriteHalf};
+#[cfg(test)]
+use crate::platform::{split_server, LocalListener};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -17,11 +19,14 @@ pub struct CoreTerminal {
     pub status_msg: Option<String>,
     pub status_progress: Option<u8>,
     pub reported: bool,
+    pub has_live_agent_status: bool,
     pub term_state: String,
     pub exit_code: Option<i32>,
     pub turn: i64,
     pub title: String,
     pub program: String,
+    pub program_is_shell: Option<bool>,
+    pub program_is_agent: Option<bool>,
     pub foreground_pid: Option<u32>,
     pub app: String,
     pub cwd: String,
@@ -32,7 +37,8 @@ pub struct CoreTerminal {
     pub records: Vec<Value>,
     pub keep: Option<bool>,
     pub labels: BTreeMap<String, String>,
-    pub argv: Vec<String>,
+    pub fg_argv: Vec<String>,
+    pub spawn_argv: Vec<String>,
     pub changed_at: Option<i64>,
     pub working_since: Option<i64>,
     pub created_ms: Option<i64>,
@@ -49,6 +55,8 @@ pub struct CorePane {
     pub props: Option<Value>,
     pub cwd: String,
     pub program: String,
+    pub program_is_shell: Option<bool>,
+    pub program_is_agent: Option<bool>,
     pub app: String,
     pub title: String,
     pub status: String,
@@ -63,7 +71,6 @@ pub struct CoreTab {
     pub space_id: String,
     pub index: usize,
     pub name: String,
-    pub named: bool,
     pub active: bool,
     pub settled: bool,
     pub settled_at: Option<i64>,
@@ -88,6 +95,8 @@ pub struct CoreSnapshot {
     pub core_id: Option<String>,
     pub core_name: Option<String>,
     pub connected: bool,
+    pub doc_loaded: bool,
+    pub doc_version: Option<u64>,
     pub terminals: BTreeMap<String, CoreTerminal>,
     pub spaces: Vec<CoreSpace>,
     pub panes: Vec<CorePane>,
@@ -99,16 +108,61 @@ pub struct CoreSnapshot {
 pub enum CoreUpdate {
     Synced,
     Disconnected { reason: String },
-    MachinesChanged,
+    MachinesChanged(Vec<Value>),
     TerminalChanged { address: String },
     DocChanged,
+    DocWriteStarting,
+    DocWriteCompleted { version: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocSetError {
+    Conflict(String),
+    Other(String),
+}
+
+impl std::fmt::Display for DocSetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+pub struct TerminalRunOpts {
+    pub argv: Option<Vec<String>>,
+    pub line: Option<String>,
+    pub cwd: Option<String>,
+    pub keep: bool,
+    pub rm: bool,
+    pub no_parent: bool,
+    pub outlive_parent: bool,
+    pub wait: Option<bool>,
+    pub labels: BTreeMap<String, String>,
+    pub name: Option<String>,
 }
 
 pub struct CoreClient {
     sock_path: PathBuf,
     snapshot: RwLock<CoreSnapshot>,
     rpc_conn: Mutex<Option<RpcConn>>,
+    doc_write_lock: Mutex<()>,
     updates: broadcast::Sender<CoreUpdate>,
+}
+
+enum RpcCallError {
+    Transport(String),
+    Protocol(String),
+}
+
+impl RpcCallError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Transport(s) | Self::Protocol(s) => s,
+        }
+    }
 }
 
 struct RpcConn {
@@ -130,12 +184,15 @@ impl RpcConn {
             next_id: 1,
             hello_res: Value::Null,
         };
-        let hello_res = conn.call("hello", json!({})).await?;
+        let hello_res = conn
+            .call("hello", json!({}))
+            .await
+            .map_err(RpcCallError::into_message)?;
         conn.hello_res = hello_res;
         Ok(conn)
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcCallError> {
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({
@@ -144,13 +201,17 @@ impl RpcConn {
             "method": method,
             "params": params,
         });
-        let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        let mut line =
+            serde_json::to_string(&payload).map_err(|e| RpcCallError::Protocol(e.to_string()))?;
         line.push('\n');
         self.writer
             .write_all(line.as_bytes())
             .await
-            .map_err(|e| e.to_string())?;
-        self.writer.flush().await.map_err(|e| e.to_string())?;
+            .map_err(|e| RpcCallError::Transport(e.to_string()))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|e| RpcCallError::Transport(e.to_string()))?;
 
         loop {
             let mut buf = String::new();
@@ -158,9 +219,9 @@ impl RpcConn {
                 .reader
                 .read_line(&mut buf)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| RpcCallError::Transport(e.to_string()))?;
             if n == 0 {
-                return Err("EOF from herdr-core".to_string());
+                return Err(RpcCallError::Transport("EOF from herdr-core".to_string()));
             }
             let parsed: Value = match serde_json::from_str(buf.trim()) {
                 Ok(v) => v,
@@ -168,7 +229,7 @@ impl RpcConn {
             };
             if parsed.get("id").and_then(|v| v.as_u64()) == Some(id) {
                 if let Some(err) = parsed.get("error") {
-                    return Err(err.to_string());
+                    return Err(RpcCallError::Protocol(err.to_string()));
                 }
                 return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -183,6 +244,7 @@ impl CoreClient {
             sock_path,
             snapshot: RwLock::new(CoreSnapshot::default()),
             rpc_conn: Mutex::new(None),
+            doc_write_lock: Mutex::new(()),
             updates,
         })
     }
@@ -209,15 +271,19 @@ impl CoreClient {
             }
             let res = match guard.as_mut() {
                 Some(c) => c.call(method, params.clone()).await,
-                None => Err("no rpc conn".to_string()),
+                None => Err(RpcCallError::Transport("no rpc conn".to_string())),
             };
             match res {
                 Ok(val) => Ok(val),
-                Err(_) => {
-                    // Single transparent reconnect attempt
+                Err(RpcCallError::Protocol(msg)) => Err(msg),
+                Err(RpcCallError::Transport(_)) => {
+                    // Single transparent reconnect attempt on transport failure only.
                     *guard = None;
                     let mut fresh = RpcConn::connect(&self.sock_path).await?;
-                    let val = fresh.call(method, params).await?;
+                    let val = fresh
+                        .call(method, params)
+                        .await
+                        .map_err(RpcCallError::into_message)?;
                     *guard = Some(fresh);
                     Ok(val)
                 }
@@ -272,25 +338,44 @@ impl CoreClient {
                 }
             }
 
-            let doc_res = self
-                .call_rpc("doc.get", json!({ "name": "herdr-app" }))
-                .await
-                .ok();
-            let (spaces, panes) = doc_res
-                .as_ref()
-                .and_then(|v| v.get("value"))
-                .map(parse_herdr_app_doc)
-                .unwrap_or_default();
+            let doc_res = self.doc_get_raw("herdr-app").await;
 
+            let mut machines_changed: Option<Vec<Value>> = None;
             {
                 let mut snap = self.snapshot.write().await;
+                let core_changed = core_id
+                    .as_deref()
+                    .is_some_and(|cid| snap.core_id.as_deref() != Some(cid));
+                if core_changed {
+                    snap.doc_loaded = false;
+                    snap.doc_version = None;
+                }
                 snap.core_id = core_id.or(snap.core_id.take());
                 snap.core_name = core_name.or(snap.core_name.take());
                 snap.connected = true;
                 snap.terminals = term_map;
-                snap.spaces = spaces;
-                snap.panes = panes;
-                snap.machines = machines;
+                match doc_res {
+                    Ok(Some((val, ver))) => {
+                        let _ = apply_doc_value_to_snapshot(&mut snap, &val, Some(ver), true);
+                    }
+                    Ok(None) => {
+                        snap.spaces.clear();
+                        snap.panes.clear();
+                        snap.doc_loaded = true;
+                        snap.doc_version = Some(snap.doc_version.unwrap_or(0));
+                    }
+                    Err(_) => {
+                        snap.doc_loaded = false;
+                        snap.doc_version = None;
+                    }
+                }
+                if snap.machines != machines {
+                    snap.machines = machines.clone();
+                    machines_changed = Some(machines);
+                }
+            }
+            if let Some(m) = machines_changed {
+                let _ = self.updates.send(CoreUpdate::MachinesChanged(m));
             }
             let _ = self.updates.send(CoreUpdate::Synced);
             Ok(())
@@ -329,10 +414,221 @@ impl CoreClient {
                 ch
             };
             tracing::Span::current().record("changed", changed);
+            if changed {
+                let _ = self.updates.send(CoreUpdate::MachinesChanged(list.clone()));
+            }
             Ok((list, changed))
         }
         .instrument(span)
         .await
+    }
+
+    pub async fn doc_get_raw(&self, name: &str) -> Result<Option<(Value, u64)>, String> {
+        match self.call_rpc("doc.get", json!({ "name": name })).await {
+            Ok(res) => {
+                let Some(val) = res.get("value").filter(|v| !v.is_null()).cloned() else {
+                    return Ok(None);
+                };
+                let ver = res.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+                Ok(Some((val, ver)))
+            }
+            Err(err) => {
+                let low = err.to_ascii_lowercase();
+                if low.contains("not found")
+                    || low.contains("not_found")
+                    || low.contains("does not exist")
+                    || low.contains("unknown doc")
+                    || low.contains("no such doc")
+                    || low.contains("missing")
+                {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    pub async fn doc_set(
+        &self,
+        name: &str,
+        value: Value,
+        version: u64,
+    ) -> Result<u64, DocSetError> {
+        match self
+            .call_rpc(
+                "doc.set",
+                json!({
+                    "name": name,
+                    "value": value,
+                    "version": version,
+                }),
+            )
+            .await
+        {
+            Ok(res) => Ok(res
+                .get("version")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| version.saturating_add(1))),
+            Err(err) => {
+                let low = err.to_ascii_lowercase();
+                if low.contains("conflict")
+                    || low.contains("version")
+                    || low.contains("stale")
+                    || low.contains("mismatch")
+                    || low.contains("already modified")
+                {
+                    Err(DocSetError::Conflict(err))
+                } else {
+                    Err(DocSetError::Other(err))
+                }
+            }
+        }
+    }
+
+    pub async fn update_herdr_app_doc<F, R>(&self, mut mutator: F) -> Result<R, String>
+    where
+        F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
+    {
+        let _guard = self.doc_write_lock.lock().await;
+        for attempt in 0..8usize {
+            let (existed, mut val, version) = match self.doc_get_raw("herdr-app").await? {
+                Some((v, ver)) => (true, v, ver),
+                None => (false, json!({ "spaces": [] }), 0),
+            };
+            let (res, changed) = mutator(existed, &mut val)?;
+            if !changed {
+                if existed {
+                    let applied = {
+                        let mut snap = self.snapshot.write().await;
+                        apply_doc_value_to_snapshot(&mut snap, &val, Some(version), false)
+                    };
+                    if applied {
+                        let _ = self.updates.send(CoreUpdate::DocChanged);
+                    }
+                }
+                return Ok(res);
+            }
+            let _ = self.updates.send(CoreUpdate::DocWriteStarting);
+            tokio::task::yield_now().await;
+            match self.doc_set("herdr-app", val.clone(), version).await {
+                Ok(new_ver) => {
+                    {
+                        let mut snap = self.snapshot.write().await;
+                        let _ = apply_doc_value_to_snapshot(&mut snap, &val, Some(new_ver), true);
+                    }
+                    let _ = self.updates.send(CoreUpdate::DocChanged);
+                    let _ = self
+                        .updates
+                        .send(CoreUpdate::DocWriteCompleted { version: new_ver });
+                    return Ok(res);
+                }
+                Err(DocSetError::Conflict(_)) if attempt < 7 => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("herdr-app doc.set exhausted CAS retries".to_string())
+    }
+
+    pub async fn terminal_run(&self, opts: TerminalRunOpts) -> Result<String, String> {
+        let mut params = serde_json::Map::new();
+        if let Some(ref argv) = opts.argv {
+            if !argv.is_empty() {
+                params.insert("argv".into(), json!(argv));
+            }
+        }
+        if let Some(ref line) = opts.line {
+            if !line.trim().is_empty() {
+                params.insert("line".into(), json!(line));
+            }
+        }
+        if let Some(ref cwd) = opts.cwd {
+            if !cwd.trim().is_empty() {
+                params.insert("cwd".into(), json!(cwd));
+            }
+        }
+        params.insert("keep".into(), json!(opts.keep));
+        params.insert("rm".into(), json!(opts.rm));
+        if opts.no_parent {
+            params.insert("no_parent".into(), json!(true));
+        }
+        if opts.outlive_parent {
+            params.insert("outlive_parent".into(), json!(true));
+        }
+        if let Some(w) = opts.wait {
+            params.insert("wait".into(), json!(w));
+        }
+        if !opts.labels.is_empty() {
+            params.insert("labels".into(), json!(opts.labels));
+        }
+        if let Some(ref name) = opts.name {
+            if !name.trim().is_empty() {
+                params.insert("name".into(), json!(name));
+            }
+        }
+
+        let res = self.call_rpc("terminal.run", Value::Object(params)).await?;
+        let address = res
+            .get("terminal")
+            .and_then(|v| v.as_str())
+            .or_else(|| res.pointer("/record/address").and_then(|v| v.as_str()))
+            .or_else(|| res.get("address").and_then(|v| v.as_str()))
+            .or_else(|| res.get("id").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        if address.is_empty() {
+            return Err("terminal.run returned no terminal address".to_string());
+        }
+
+        let parsed = res
+            .get("record")
+            .and_then(parse_terminal)
+            .or_else(|| parse_terminal(&res))
+            .unwrap_or_else(|| {
+                let fallback_prog = opts
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        opts.labels
+                            .get("keep.agent")
+                            .map(String::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        opts.argv
+                            .as_ref()
+                            .and_then(|a| a.first())
+                            .and_then(|s| s.rsplit(['/', '\\']).next())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("shell")
+                    .to_string();
+                let prog_is_shell = is_shell_program(&fallback_prog);
+                CoreTerminal {
+                    address: address.clone(),
+                    status: "idle".to_string(),
+                    term_state: "live".to_string(),
+                    cwd: opts.cwd.unwrap_or_default(),
+                    keep: Some(opts.keep),
+                    labels: opts.labels.clone(),
+                    spawn_argv: opts.argv.unwrap_or_default(),
+                    program_is_shell: Some(prog_is_shell),
+                    agent: fallback_prog.clone(),
+                    program: fallback_prog,
+                    ..Default::default()
+                }
+            });
+        {
+            let mut snap = self.snapshot.write().await;
+            snap.terminals.insert(address.clone(), parsed);
+        }
+        let _ = self.updates.send(CoreUpdate::TerminalChanged {
+            address: address.clone(),
+        });
+        Ok(address)
     }
 
     pub async fn list_machines(&self) -> Result<Vec<Value>, String> {
@@ -367,12 +663,23 @@ impl CoreClient {
         let _ = self
             .call_rpc("terminal.kill", json!({ "terminal": terminal }))
             .await?;
-        let mut snap = self.snapshot.write().await;
-        if let Some(entry) = snap.terminals.get_mut(terminal) {
-            entry.term_state = "finished".to_string();
-            entry.status = "idle".to_string();
-            entry.working_since = None;
+        {
+            let mut snap = self.snapshot.write().await;
+            if let Some(entry) = snap.terminals.get_mut(terminal) {
+                entry.term_state = "finished".to_string();
+                entry.status = "idle".to_string();
+                entry.working_since = None;
+                entry.reported = false;
+                entry.has_live_agent_status = false;
+                if terminal_program_is_shell(entry) {
+                    entry.app.clear();
+                    entry.agent = entry.program.clone();
+                }
+            }
         }
+        let _ = self.updates.send(CoreUpdate::TerminalChanged {
+            address: terminal.to_string(),
+        });
         Ok(())
     }
 
@@ -380,23 +687,40 @@ impl CoreClient {
         let _ = self
             .call_rpc("terminal.rm", json!({ "terminal": terminal }))
             .await?;
-        let mut snap = self.snapshot.write().await;
-        snap.terminals.remove(terminal);
+        {
+            let mut snap = self.snapshot.write().await;
+            snap.terminals.remove(terminal);
+        }
+        let _ = self.updates.send(CoreUpdate::TerminalChanged {
+            address: terminal.to_string(),
+        });
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub async fn label_terminal(
         &self,
         terminal: &str,
         labels: BTreeMap<String, String>,
     ) -> Result<(), String> {
+        let label_map: serde_json::Map<String, Value> = labels
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
         let _ = self
             .call_rpc(
                 "terminal.label",
-                json!({ "terminal": terminal, "labels": labels }),
+                json!({ "terminal": terminal, "labels": label_map }),
             )
             .await?;
+        {
+            let mut snap = self.snapshot.write().await;
+            if let Some(entry) = snap.terminals.get_mut(terminal) {
+                merge_labels(&mut entry.labels, &label_map, false);
+            }
+        }
+        let _ = self.updates.send(CoreUpdate::TerminalChanged {
+            address: terminal.to_string(),
+        });
         Ok(())
     }
 
@@ -416,6 +740,8 @@ impl CoreClient {
                         {
                             let mut s = client1.snapshot.write().await;
                             s.connected = false;
+                            s.doc_loaded = false;
+                            s.doc_version = None;
                         }
                         let _ = client1.updates.send(CoreUpdate::Disconnected { reason });
                         tokio::select! {
@@ -440,6 +766,11 @@ impl CoreClient {
                 match run_doc_subscription(&client2, &mut stop2, &mut backoff_ms).await {
                     Ok(()) => break,
                     Err(_) => {
+                        {
+                            let mut s = client2.snapshot.write().await;
+                            s.doc_loaded = false;
+                            s.doc_version = None;
+                        }
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                             _ = stop2.changed() => { break; }
@@ -468,7 +799,10 @@ async fn run_terminal_subscription(
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let sub_res = conn.call("events.subscribe", json!({})).await?;
+    let sub_res = conn
+        .call("events.subscribe", json!({}))
+        .await
+        .map_err(RpcCallError::into_message)?;
     let mut parsed_terminals: Option<BTreeMap<String, CoreTerminal>> = None;
     if let Some(arr) = sub_res.get("terminals").and_then(|v| v.as_array()) {
         let mut term_map = BTreeMap::new();
@@ -508,10 +842,15 @@ async fn run_terminal_subscription(
         })
         .collect::<Vec<_>>();
 
+    let mut machines_changed: Option<Vec<Value>> = None;
     {
         let mut snap = client.snapshot.write().await;
-        if core_id.is_some() {
-            snap.core_id = core_id;
+        if let Some(ref cid) = core_id {
+            if snap.core_id.as_deref() != Some(cid.as_str()) {
+                snap.doc_loaded = false;
+                snap.doc_version = None;
+            }
+            snap.core_id = Some(cid.clone());
         }
         if core_name.is_some() {
             snap.core_name = core_name;
@@ -520,9 +859,15 @@ async fn run_terminal_subscription(
         if let Some(term_map) = parsed_terminals {
             snap.terminals = term_map;
         }
-        snap.machines = machines;
+        if snap.machines != machines {
+            snap.machines = machines.clone();
+            machines_changed = Some(machines);
+        }
     }
     *backoff_ms = 500;
+    if let Some(m) = machines_changed {
+        let _ = client.updates.send(CoreUpdate::MachinesChanged(m));
+    }
     let _ = client.updates.send(CoreUpdate::Synced);
 
     let mut machine_poll = tokio::time::interval(Duration::from_secs(10));
@@ -537,9 +882,7 @@ async fn run_terminal_subscription(
                 }
             }
             _ = machine_poll.tick() => {
-                if let Ok((_, true)) = client.refresh_machines().await {
-                    let _ = client.updates.send(CoreUpdate::MachinesChanged);
-                }
+                let _ = client.refresh_machines().await;
             }
             read_res = conn.reader.read_line(&mut line) => {
                 let n = read_res.map_err(|e| e.to_string())?;
@@ -576,6 +919,56 @@ async fn run_terminal_subscription(
             }
         }
     }
+}
+
+pub fn parse_program_value(v: Option<&Value>) -> (String, Option<bool>, Option<bool>) {
+    let Some(raw) = v else {
+        return (String::new(), None, None);
+    };
+    if let Some(s) = raw.as_str() {
+        let t = s.trim();
+        if t.is_empty() {
+            return (String::new(), None, None);
+        }
+        return (t.to_string(), Some(is_shell_program(t)), None);
+    }
+    if let Some(obj) = raw.as_object() {
+        let shell_flag = obj.get("shell").and_then(|x| x.as_bool());
+        let agent_flag = obj.get("agent").and_then(|x| x.as_bool());
+        let key = obj
+            .get("key")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name = obj
+            .get("name")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prog = key.or(name).map(str::to_string).unwrap_or_else(|| {
+            if shell_flag == Some(true) {
+                "shell".to_string()
+            } else {
+                String::new()
+            }
+        });
+        let is_sh = shell_flag.or_else(|| (!prog.is_empty()).then(|| is_shell_program(&prog)));
+        return (prog, is_sh, agent_flag);
+    }
+    (String::new(), None, None)
+}
+
+pub fn terminal_program_is_shell(term: &CoreTerminal) -> bool {
+    if term.program_is_shell == Some(true) {
+        return true;
+    }
+    if term.program_is_agent == Some(true) {
+        return false;
+    }
+    if term.program_is_shell == Some(false) {
+        return !term.program.is_empty() && is_shell_program(&term.program);
+    }
+    is_shell_program(&term.program)
 }
 
 pub fn is_shell_program(raw: &str) -> bool {
@@ -672,11 +1065,15 @@ fn apply_status_value(
             entry.status_msg = None;
             entry.status_progress = None;
             let trimmed = s.trim();
-            entry.reported = !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("idle");
+            let active = !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("idle");
+            entry.reported = active;
+            entry.has_live_agent_status = active;
             entry.status = normalize_core_status(s, "");
         }
         Value::Object(m) => {
-            entry.reported = !m.is_empty();
+            let active = !m.is_empty();
+            entry.reported = active;
+            entry.has_live_agent_status = active;
             let raw_state = m.get("state").and_then(|x| x.as_str()).unwrap_or("idle");
             let kind = m.get("kind").and_then(|x| x.as_str()).unwrap_or("");
             entry.status_kind = kind.to_string();
@@ -716,10 +1113,15 @@ fn apply_status_value(
             entry.agent_status.clear();
             entry.agent_title.clear();
             entry.reported = false;
+            entry.has_live_agent_status = false;
             entry.app.clear();
             entry.agent = entry.program.clone();
         }
         _ => {}
+    }
+    if !entry.has_live_agent_status && terminal_program_is_shell(entry) {
+        entry.app.clear();
+        entry.agent = entry.program.clone();
     }
     if entry.status == "working" {
         if prev_status != "working" || entry.working_since.is_none() {
@@ -833,6 +1235,7 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                     entry.status_msg = None;
                     entry.status_progress = None;
                     entry.reported = false;
+                    entry.has_live_agent_status = false;
                     entry.foreground_pid = None;
                     entry.status = if exit_code.is_some_and(|c| c != 0) {
                         "failed".to_string()
@@ -840,6 +1243,10 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                         "idle".to_string()
                     };
                     entry.working_since = None;
+                    if terminal_program_is_shell(entry) {
+                        entry.app.clear();
+                        entry.agent = entry.program.clone();
+                    }
                 } else if kind == "turn" {
                     if let Some(st) = payload.get("state").and_then(|v| v.as_str()) {
                         let prev_status = entry.status.clone();
@@ -860,6 +1267,7 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                             .and_then(|n| u8::try_from(n.min(100)).ok());
                         let norm = normalize_core_status(st, &entry.status_kind);
                         entry.status = norm;
+                        entry.has_live_agent_status = entry.status != "idle";
                         if entry.status == "working" {
                             if prev_status != "working" || entry.working_since.is_none() {
                                 entry.working_since =
@@ -871,8 +1279,14 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                     }
                 }
 
+                let payload_status_is_null = matches!(payload.get("status"), Some(Value::Null));
                 if let Some(rep) = payload.get("reported").and_then(|v| v.as_bool()) {
-                    entry.reported = rep;
+                    if !(rep && payload_status_is_null) {
+                        entry.reported = rep;
+                        if !rep && entry.status == "idle" {
+                            entry.has_live_agent_status = false;
+                        }
+                    }
                 }
                 if let Some(rec_v) = payload.get("records") {
                     entry.records = parse_records(Some(rec_v));
@@ -898,12 +1312,17 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                         .and_then(|v| v.as_u64())
                         .and_then(|n| u32::try_from(n).ok())
                         .filter(|&n| n > 0);
-                    if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
-                        entry.program = name.to_string();
-                        if !name.is_empty()
-                            && (entry.agent.is_empty() || is_shell_program(&entry.agent))
-                        {
-                            entry.agent = name.to_string();
+                    let (fg_prog, fg_sh, fg_ag) =
+                        parse_program_value(payload.get("program").or_else(|| payload.get("name")));
+                    if !fg_prog.is_empty() {
+                        entry.program = fg_prog;
+                        entry.program_is_shell = fg_sh;
+                        entry.program_is_agent = fg_ag;
+                        if fg_sh == Some(true) && !entry.has_live_agent_status {
+                            entry.app.clear();
+                            entry.agent = entry.program.clone();
+                        } else if entry.agent.is_empty() || is_shell_program(&entry.agent) {
+                            entry.agent = entry.program.clone();
                         }
                     }
                     if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str()) {
@@ -912,14 +1331,25 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                         }
                     }
                     if let Some(arr) = payload.get("argv").and_then(|v| v.as_array()) {
-                        entry.argv = arr
+                        entry.fg_argv = arr
                             .iter()
                             .filter_map(|x| x.as_str().map(str::to_string))
                             .collect();
                     }
+                } else if payload.get("program").is_some() {
+                    let (prog, p_sh, p_ag) = parse_program_value(payload.get("program"));
+                    if !prog.is_empty() {
+                        entry.program = prog;
+                        entry.program_is_shell = p_sh;
+                        entry.program_is_agent = p_ag;
+                    }
                 }
                 if let Some(labels) = payload.get("labels").and_then(|v| v.as_object()) {
                     merge_labels(&mut entry.labels, labels, kind == "labels");
+                }
+                if !entry.has_live_agent_status && terminal_program_is_shell(entry) {
+                    entry.app.clear();
+                    entry.agent = entry.program.clone();
                 }
                 drop(snap);
                 let _ = client.updates.send(CoreUpdate::TerminalChanged {
@@ -975,27 +1405,62 @@ async fn apply_terminal_event(client: &Arc<CoreClient>, params: &Value) {
             return;
         }
         if kind == "machine" || kind.starts_with("machine.") {
-            if let Ok((_, true)) = client.refresh_machines().await {
-                let _ = client.updates.send(CoreUpdate::MachinesChanged);
-            }
+            let _ = client.refresh_machines().await;
         }
     }
     .instrument(span)
     .await
 }
 
+fn apply_doc_value_to_snapshot(
+    snap: &mut CoreSnapshot,
+    doc_val: &Value,
+    new_version: Option<u64>,
+    force_equal_version: bool,
+) -> bool {
+    if let Some(nv) = new_version {
+        if snap.doc_loaded {
+            if let Some(cv) = snap.doc_version {
+                if nv < cv || (nv == cv && !force_equal_version) {
+                    return false;
+                }
+            }
+        }
+    }
+    let (spaces, panes) = parse_herdr_app_doc(doc_val);
+    snap.spaces = spaces;
+    snap.panes = panes;
+    snap.doc_loaded = true;
+    if let Some(nv) = new_version {
+        snap.doc_version = Some(snap.doc_version.map_or(nv, |cv| cv.max(nv)));
+    }
+    true
+}
+
 async fn refresh_herdr_app_doc(client: &Arc<CoreClient>) {
-    if let Ok(fresh) = client
-        .call_rpc("doc.get", json!({ "name": "herdr-app" }))
-        .await
-    {
-        if let Some(val) = fresh.get("value") {
-            let (spaces, panes) = parse_herdr_app_doc(val);
+    match client.doc_get_raw("herdr-app").await {
+        Ok(Some((val, ver))) => {
+            let applied = {
+                let mut snap = client.snapshot.write().await;
+                apply_doc_value_to_snapshot(&mut snap, &val, Some(ver), true)
+            };
+            if applied {
+                let _ = client.updates.send(CoreUpdate::DocChanged);
+            }
+        }
+        Ok(None) => {
             let mut snap = client.snapshot.write().await;
-            snap.spaces = spaces;
-            snap.panes = panes;
+            snap.spaces.clear();
+            snap.panes.clear();
+            snap.doc_loaded = true;
+            snap.doc_version = Some(snap.doc_version.unwrap_or(0));
             drop(snap);
             let _ = client.updates.send(CoreUpdate::DocChanged);
+        }
+        Err(_) => {
+            let mut snap = client.snapshot.write().await;
+            snap.doc_loaded = false;
+            snap.doc_version = None;
         }
     }
 }
@@ -1006,22 +1471,47 @@ async fn run_doc_subscription(
     backoff_ms: &mut u64,
 ) -> Result<(), String> {
     let mut conn = RpcConn::connect(&client.sock_path).await?;
-    let doc_res = conn
-        .call("doc.get", json!({ "name": "herdr-app" }))
-        .await
-        .ok();
-    if let Some(val) = doc_res.as_ref().and_then(|v| v.get("value")) {
-        let (spaces, panes) = parse_herdr_app_doc(val);
-        let mut snap = client.snapshot.write().await;
-        snap.spaces = spaces;
-        snap.panes = panes;
-        drop(snap);
-        let _ = client.updates.send(CoreUpdate::DocChanged);
+    match conn.call("doc.get", json!({ "name": "herdr-app" })).await {
+        Ok(doc_res) => {
+            if let Some(val) = doc_res.get("value").filter(|v| !v.is_null()) {
+                let ver = doc_res.get("version").and_then(|v| v.as_u64()).or(Some(1));
+                let applied = {
+                    let mut snap = client.snapshot.write().await;
+                    apply_doc_value_to_snapshot(&mut snap, val, ver, true)
+                };
+                if applied {
+                    let _ = client.updates.send(CoreUpdate::DocChanged);
+                }
+            } else {
+                let mut snap = client.snapshot.write().await;
+                snap.spaces.clear();
+                snap.panes.clear();
+                snap.doc_loaded = true;
+                snap.doc_version = Some(snap.doc_version.unwrap_or(0));
+            }
+        }
+        Err(err) => {
+            let low = err.into_message().to_ascii_lowercase();
+            let mut snap = client.snapshot.write().await;
+            if low.contains("not found")
+                || low.contains("not_found")
+                || low.contains("does not exist")
+            {
+                snap.spaces.clear();
+                snap.panes.clear();
+                snap.doc_loaded = true;
+                snap.doc_version = Some(snap.doc_version.unwrap_or(0));
+            } else {
+                snap.doc_loaded = false;
+                snap.doc_version = None;
+            }
+        }
     }
 
     let _ = conn
         .call("events.subscribe", json!({ "docs": ["herdr-app"] }))
-        .await?;
+        .await
+        .map_err(RpcCallError::into_message)?;
     *backoff_ms = 500;
     let mut line = String::new();
 
@@ -1061,13 +1551,19 @@ async fn run_doc_subscription(
                             .get("value")
                             .or_else(|| params.pointer("/doc/value"))
                             .or_else(|| params.pointer("/data/value"));
-                        if let Some(val) = doc_val {
-                            let (spaces, panes) = parse_herdr_app_doc(val);
-                            let mut snap = client.snapshot.write().await;
-                            snap.spaces = spaces;
-                            snap.panes = panes;
-                            drop(snap);
-                            let _ = client.updates.send(CoreUpdate::DocChanged);
+                        let doc_ver = params
+                            .get("version")
+                            .or_else(|| params.pointer("/doc/version"))
+                            .or_else(|| params.pointer("/data/version"))
+                            .and_then(|v| v.as_u64());
+                        if let (Some(val), Some(ver)) = (doc_val, doc_ver) {
+                            let applied = {
+                                let mut snap = client.snapshot.write().await;
+                                apply_doc_value_to_snapshot(&mut snap, val, Some(ver), false)
+                            };
+                            if applied {
+                                let _ = client.updates.send(CoreUpdate::DocChanged);
+                            }
                         } else {
                             let ev_kind = params
                                 .get("type")
@@ -1078,7 +1574,9 @@ async fn run_doc_subscription(
                                 .pointer("/data/name")
                                 .or_else(|| params.get("name"))
                                 .and_then(|v| v.as_str());
-                            if ev_kind == "doc" && doc_name.is_none_or(|n| n == "herdr-app") {
+                            if doc_val.is_some()
+                                || (ev_kind == "doc" && doc_name.is_none_or(|n| n == "herdr-app"))
+                            {
                                 refresh_herdr_app_doc(client).await;
                             }
                         }
@@ -1109,23 +1607,19 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
             .unwrap_or_default()
     };
     let fg_argv = read_argv(v.pointer("/foreground/argv"));
-    let argv = if !fg_argv.is_empty() {
-        fg_argv
-    } else {
-        read_argv(v.get("argv"))
-    };
+    let spawn_argv = read_argv(v.get("argv"));
 
-    let program = v
-        .get("program")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            v.pointer("/foreground/name")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("")
-        .to_string();
+    let (mut program, mut program_is_shell, mut program_is_agent) =
+        parse_program_value(v.get("program"));
+    if program.is_empty() {
+        let (fp, fsh, fag) = parse_program_value(
+            v.pointer("/foreground/program")
+                .or_else(|| v.pointer("/foreground/name")),
+        );
+        program = fp;
+        program_is_shell = fsh;
+        program_is_agent = fag;
+    }
     let app = v
         .get("app")
         .and_then(|x| x.as_str())
@@ -1146,6 +1640,7 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| (!program.is_empty()).then_some(program.as_str()))
         .or_else(|| {
             v.pointer("/foreground/name")
                 .and_then(|x| x.as_str())
@@ -1208,6 +1703,7 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
             .and_then(|x| x.as_u64())
             .and_then(|n| u8::try_from(n.min(100)).ok()),
         reported: explicit_reported.unwrap_or(false),
+        has_live_agent_status: false,
         term_state,
         exit_code,
         turn: v.get("turn").and_then(|x| x.as_i64()).unwrap_or(0),
@@ -1217,6 +1713,8 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
             .unwrap_or("")
             .to_string(),
         program,
+        program_is_shell,
+        program_is_agent,
         foreground_pid,
         app,
         cwd,
@@ -1235,7 +1733,8 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         records: parse_records(v.get("records")),
         keep: v.get("keep").and_then(|x| x.as_bool()),
         labels,
-        argv,
+        fg_argv,
+        spawn_argv,
         changed_at: v.get("changed_at").and_then(|x| x.as_i64()),
         working_since: v.get("working_since").and_then(|x| x.as_i64()),
         created_ms: v.get("created_ms").and_then(|x| x.as_i64()),
@@ -1244,11 +1743,28 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         .get("status_ms")
         .or_else(|| v.get("working_since"))
         .and_then(|x| x.as_i64());
+    let status_is_null = matches!(v.get("status"), Some(Value::Null));
     if let Some(st_val) = v.get("status") {
         apply_status_value(&mut term, st_val, status_ms, false);
     }
     if let Some(rep) = explicit_reported {
-        term.reported = rep;
+        if !(rep && status_is_null) {
+            term.reported = rep;
+            if !rep && term.status == "idle" {
+                term.has_live_agent_status = false;
+            }
+        }
+    }
+    if term.term_state == "finished" {
+        term.has_live_agent_status = false;
+        term.reported = false;
+        if terminal_program_is_shell(&term) {
+            term.app.clear();
+            term.agent = term.program.clone();
+        }
+    } else if !term.has_live_agent_status && terminal_program_is_shell(&term) {
+        term.app.clear();
+        term.agent = term.program.clone();
     }
     Some(term)
 }
@@ -1313,7 +1829,6 @@ pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let named = tb.get("named").and_then(|v| v.as_bool()).unwrap_or(false);
                 let active = tb
                     .get("active")
                     .and_then(|v| v.as_bool())
@@ -1332,7 +1847,6 @@ pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
                     space_id: sp_id.clone(),
                     index: idx + 1,
                     name: tname,
-                    named,
                     active,
                     settled,
                     settled_at,
@@ -1418,6 +1932,8 @@ fn collect_panes(
             .unwrap_or("")
             .to_string()
     };
+    let (program, program_is_shell, program_is_agent) =
+        parse_program_value(leaf_field(obj, content, "program"));
     out.push(CorePane {
         pane: pane_id,
         tab: tab_id.to_string(),
@@ -1426,7 +1942,9 @@ fn collect_panes(
         mod_name,
         props,
         cwd,
-        program: get_s("program"),
+        program,
+        program_is_shell,
+        program_is_agent,
         app: get_s("app"),
         title: get_s("title"),
         status: get_s("status"),
@@ -1437,6 +1955,235 @@ fn collect_panes(
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     });
+}
+
+#[cfg(test)]
+pub(crate) mod test_mock {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    pub(crate) struct MockCoreState {
+        pub doc: Value,
+        pub doc_version: u64,
+        pub terminals: BTreeMap<String, Value>,
+        pub machines: Vec<Value>,
+        pub calls: Vec<(String, Value)>,
+        pub next_term_seq: u64,
+        pub fail_on_run_call: Option<usize>,
+        pub force_next_doc_set_conflict: bool,
+        run_call_count: usize,
+    }
+
+    pub(crate) struct MockCore {
+        pub state: Arc<StdMutex<MockCoreState>>,
+        pub sock_path: PathBuf,
+    }
+
+    impl MockCore {
+        pub fn start(
+            dir: &Path,
+            initial_doc: Value,
+            terminals: Vec<Value>,
+        ) -> (Arc<Self>, Arc<CoreClient>) {
+            let sock_path = dir.join("mock-core.sock");
+            let mut listener = LocalListener::bind(&sock_path).expect("bind mock core listener");
+            let mut tmap = BTreeMap::new();
+            for t in terminals {
+                if let Some(addr) = t
+                    .get("address")
+                    .or_else(|| t.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    tmap.insert(addr.to_string(), t);
+                }
+            }
+            let state = Arc::new(StdMutex::new(MockCoreState {
+                doc: initial_doc,
+                doc_version: 1,
+                terminals: tmap,
+                machines: Vec::new(),
+                calls: Vec::new(),
+                next_term_seq: 1,
+                fail_on_run_call: None,
+                force_next_doc_set_conflict: false,
+                run_call_count: 0,
+            }));
+            let st_loop = Arc::clone(&state);
+            tokio::spawn(async move {
+                while let Ok(stream) = listener.accept().await {
+                    let st = Arc::clone(&st_loop);
+                    tokio::spawn(async move {
+                        let (r, mut w) = split_server(stream);
+                        let mut br = BufReader::new(r);
+                        let mut line = String::new();
+                        while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                line.clear();
+                                continue;
+                            };
+                            line.clear();
+                            let id = req.get("id").cloned().unwrap_or(json!(1));
+                            let method = req
+                                .get("method")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let params = req.get("params").cloned().unwrap_or(json!({}));
+
+                            let resp = {
+                                let mut guard = st.lock().unwrap();
+                                guard.calls.push((method.clone(), params.clone()));
+                                match method.as_str() {
+                                    "hello" => Ok(
+                                        json!({ "core": { "id": "core-test", "name": "qa-mock" } }),
+                                    ),
+                                    "machine.list" => Ok(json!({ "machines": guard.machines })),
+                                    "terminal.list" => Ok(json!({
+                                        "terminals": guard.terminals.values().cloned().collect::<Vec<_>>()
+                                    })),
+                                    "events.subscribe" => Ok(json!({
+                                        "seq": 1,
+                                        "terminals": guard.terminals.values().cloned().collect::<Vec<_>>()
+                                    })),
+                                    "doc.get" => {
+                                        if guard.doc.is_null() {
+                                            Err(
+                                                json!({ "code": -32004, "message": "doc not found" }),
+                                            )
+                                        } else {
+                                            Ok(
+                                                json!({ "value": guard.doc, "version": guard.doc_version }),
+                                            )
+                                        }
+                                    }
+                                    "doc.set" => {
+                                        let req_ver = params
+                                            .get("version")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0);
+                                        if guard.force_next_doc_set_conflict
+                                            || (!guard.doc.is_null()
+                                                && req_ver != guard.doc_version)
+                                        {
+                                            guard.force_next_doc_set_conflict = false;
+                                            Err(
+                                                json!({ "code": -32001, "message": "version conflict" }),
+                                            )
+                                        } else {
+                                            guard.doc =
+                                                params.get("value").cloned().unwrap_or(json!({}));
+                                            guard.doc_version += 1;
+                                            Ok(json!({ "version": guard.doc_version }))
+                                        }
+                                    }
+                                    "terminal.run" => {
+                                        guard.run_call_count += 1;
+                                        if guard.fail_on_run_call == Some(guard.run_call_count) {
+                                            Err(
+                                                json!({ "code": -32002, "message": "mock terminal.run failed" }),
+                                            )
+                                        } else {
+                                            let seq = guard.next_term_seq;
+                                            guard.next_term_seq += 1;
+                                            let addr = format!("t-spawn-{}", seq);
+                                            let cwd = params
+                                                .get("cwd")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("/tmp")
+                                                .to_string();
+                                            let labels = params
+                                                .get("labels")
+                                                .cloned()
+                                                .unwrap_or_else(|| json!({}));
+                                            let rec = json!({
+                                                "address": addr,
+                                                "cwd": cwd,
+                                                "state": "live",
+                                                "status": "idle",
+                                                "program": { "key": "shell", "shell": true, "agent": false },
+                                                "labels": labels,
+                                                "keep": params.get("keep").cloned().unwrap_or(json!(true)),
+                                            });
+                                            guard.terminals.insert(addr.clone(), rec.clone());
+                                            Ok(json!({ "terminal": addr, "record": rec }))
+                                        }
+                                    }
+                                    "terminal.get" => {
+                                        let addr = params
+                                            .get("terminal")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        Ok(guard.terminals.get(addr).cloned().unwrap_or_else(
+                                            || json!({ "address": addr, "labels": {} }),
+                                        ))
+                                    }
+                                    "terminal.read" => Ok(json!({ "text": "line 1\nline 2\n" })),
+                                    "terminal.kill" => {
+                                        let addr = params
+                                            .get("terminal")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        if let Some(t) = guard.terminals.get_mut(addr) {
+                                            t["state"] = json!("finished");
+                                            t["status"] = json!("idle");
+                                        }
+                                        Ok(json!({ "ok": true }))
+                                    }
+                                    "terminal.rm" => {
+                                        let addr = params
+                                            .get("terminal")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        guard.terminals.remove(addr);
+                                        Ok(json!({ "ok": true }))
+                                    }
+                                    "terminal.label" => {
+                                        let addr = params
+                                            .get("terminal")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        if let Some(t) = guard.terminals.get_mut(addr) {
+                                            if !t.get("labels").is_some_and(|v| v.is_object()) {
+                                                t["labels"] = json!({});
+                                            }
+                                            if let (Some(dst), Some(src)) = (
+                                                t.get_mut("labels").and_then(|v| v.as_object_mut()),
+                                                params.get("labels").and_then(|v| v.as_object()),
+                                            ) {
+                                                for (k, v) in src {
+                                                    if v.as_str() == Some("") || v.is_null() {
+                                                        dst.remove(k);
+                                                    } else {
+                                                        dst.insert(k.clone(), v.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(json!({ "ok": true }))
+                                    }
+                                    _ => Ok(json!({ "ok": true })),
+                                }
+                            };
+                            let frame = match resp {
+                                Ok(result) => {
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                                }
+                                Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
+                            };
+                            if w.write_all(format!("{}\n", frame).as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            let client = CoreClient::new(sock_path.clone());
+            (Arc::new(Self { state, sock_path }), client)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1730,9 +2477,152 @@ mod tests {
         let snap = client.snapshot().await;
         let cleared = snap.terminals.get("t-clear").unwrap();
         assert!(!cleared.reported);
+        assert!(!cleared.has_live_agent_status);
         assert_eq!(cleared.status, "idle");
         assert_eq!(cleared.status_kind, "");
         assert_eq!(cleared.app, "");
         assert_eq!(cleared.agent, "-zsh");
+    }
+
+    #[tokio::test]
+    async fn structured_program_objects_fg_argv_and_finished_semantics() {
+        // Object program for shell clears app/agent and ignores explicit reported=true when status=null
+        let shell_term = parse_terminal(&json!({
+            "address": "t-obj-sh",
+            "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+            "argv": ["/bin/zsh", "-c", "codex"],
+            "foreground": { "pid": 9001, "name": "zsh", "argv": ["-zsh"], "cwd": "/repo" },
+            "app": "codex",
+            "agent": "codex",
+            "reported": true,
+            "status": null,
+        }))
+        .expect("parse structured shell terminal");
+        assert!(terminal_program_is_shell(&shell_term));
+        assert!(!shell_term.reported);
+        assert!(!shell_term.has_live_agent_status);
+        assert_eq!(shell_term.fg_argv, vec!["-zsh"]);
+        assert_eq!(shell_term.spawn_argv, vec!["/bin/zsh", "-c", "codex"]);
+        assert_eq!(shell_term.app, "");
+        assert_eq!(shell_term.agent, "shell");
+
+        // Collect panes also parses object program
+        let (_spaces, panes) = parse_herdr_app_doc(&json!({
+            "spaces": [{
+                "id": "sp1",
+                "name": "repo",
+                "folder": "/repo",
+                "tabs": [{
+                    "id": "tb1",
+                    "name": "1",
+                    "root": {
+                        "id": "p1",
+                        "terminal": "t-direct-codex",
+                        "program": { "key": "codex", "name": "Codex", "shell": false, "agent": true }
+                    }
+                }]
+            }]
+        }));
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].program, "codex");
+        assert_eq!(panes[0].program_is_shell, Some(false));
+        assert_eq!(panes[0].program_is_agent, Some(true));
+
+        // Crashed directly-spawned non-shell agent preserves agent identity on finished event
+        let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+        let direct = parse_terminal(&json!({
+            "address": "t-direct-codex",
+            "program": { "key": "codex", "name": "Codex", "shell": false, "agent": true },
+            "status": { "app": "codex", "state": "working" },
+        }))
+        .unwrap();
+        assert!(direct.has_live_agent_status);
+        {
+            let mut snap = client.snapshot.write().await;
+            snap.terminals.insert("t-direct-codex".into(), direct);
+        }
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "finished",
+                    "terminal": "t-direct-codex",
+                    "data": { "exit_code": 1 }
+                })
+            )
+            .await
+        );
+        let snap = client.snapshot().await;
+        let crashed = snap.terminals.get("t-direct-codex").unwrap();
+        assert_eq!(crashed.term_state, "finished");
+        assert_eq!(crashed.status, "failed");
+        assert!(!crashed.has_live_agent_status);
+        assert_eq!(crashed.agent, "codex");
+    }
+
+    #[tokio::test]
+    async fn doc_cas_updates_snapshot_synchronously_and_enforces_monotonic_version() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mock, client) = test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": "/repo",
+                    "tabs": [{ "id": "tb1", "name": "Tab 1", "root": { "id": "p1", "terminal": "t1" } }]
+                }]
+            }),
+            vec![],
+        );
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.doc_version = 5;
+        }
+        client.refresh_all().await.unwrap();
+        let snap0 = client.snapshot().await;
+        assert!(snap0.doc_loaded);
+        assert_eq!(snap0.doc_version, Some(5));
+        assert_eq!(snap0.panes.len(), 1);
+
+        // Stale lower version must be rejected cleanly
+        {
+            let mut snap = client.snapshot.write().await;
+            assert!(!apply_doc_value_to_snapshot(
+                &mut snap,
+                &json!({"spaces": []}),
+                Some(3),
+                false
+            ));
+            assert_eq!(snap.doc_version, Some(5));
+            assert_eq!(snap.panes.len(), 1);
+        }
+
+        // CAS retry after forced conflict still succeeds without reconnecting
+        {
+            mock.state.lock().unwrap().force_next_doc_set_conflict = true;
+        }
+        let tid = client
+            .terminal_run(TerminalRunOpts {
+                cwd: Some("/repo".into()),
+                keep: true,
+                rm: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(tid, "t-spawn-1");
+        assert!(client.snapshot().await.terminals.contains_key("t-spawn-1"));
+
+        client
+            .update_herdr_app_doc(|_, val| {
+                val["spaces"][0]["tabs"][0]["settled"] = json!(true);
+                Ok(((), true))
+            })
+            .await
+            .unwrap();
+        let snap1 = client.snapshot().await;
+        assert_eq!(snap1.doc_version, Some(6));
+        assert!(snap1.spaces[0].tabs[0].settled);
     }
 }

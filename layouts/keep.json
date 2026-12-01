@@ -3,6 +3,7 @@
   "type": "row",
   "titlebar": "none",
   "traffic_lights": [12, 17],
+  "toast": "keep-toast",
   "theme": {
     "dark": "keep",
     "light": "keep-light"
@@ -20,7 +21,7 @@
       "size": {
         "px": 312
       },
-      "min": 252,
+      "min": 220,
       "max": 480,
       "background": "chrome",
       "resizable": false,
@@ -122,7 +123,7 @@
               "size": {
                 "px": 436
               },
-              "min": 300,
+              "min": 200,
               "max": 840,
               "background": "chrome",
               "resizable": false,

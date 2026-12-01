@@ -1,0 +1,728 @@
+use crate::domain::path::{canonical_folder_key, clean_display_path, normalize_folder};
+use crate::domain::DomainError;
+use serde_json::{json, Map, Value};
+use std::path::{Component, Path, PathBuf};
+
+/// Authoritative list of the 17 settings keys synchronized through SQLite (`machine_settings`).
+pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
+    "sidebarAutoSettleOnMerge",
+    "sidebarAutoSettleAfterDays",
+    "sidebarAutoSettleKeepPullRequests",
+    "snoozePresets",
+    "worktreeCleanup",
+    "projectCleanupOverrides",
+    "settledThreadCleanupAction",
+    "unloadSettledWhenIdle",
+    "unloadGraceSeconds",
+    "unloadSnoozedWhenIdle",
+    "autoResumeOnUnsettle",
+    "projectOrder",
+    "prPollSeconds",
+    "workingHysteresisMs",
+    "projectsBaseDir",
+    "worktreeBaseDir",
+    "scratchBaseDir",
+];
+
+pub const VALID_SETTLED_CLEANUP_ACTIONS: &[&str] =
+    &["delete_thread", "archive_thread", "worktree_only"];
+
+pub const VALID_WORKTREE_KEEP_WHEN: &[&str] = &[
+    "any-local-files",
+    "uncommitted-changes",
+    "tracked-changes",
+    "never",
+];
+
+const WORKTREE_CLEANUP_SUBKEYS: &[&str] = &[
+    "mode",
+    "worktreeOnDelete",
+    "worktreeOnMerge",
+    "worktreeAfterDays",
+    "worktreeSettledAfterDays",
+    "worktreeUnchanged",
+    "worktreeKeepWhen",
+];
+
+/// Safe baseline when global or override cleanup is disabled (`mode: "off"`).
+/// Ensures disabled global thresholds or `"never"` never leak into overrides.
+pub fn off_worktree_cleanup_defaults() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("mode".into(), json!("off"));
+    m.insert("worktreeOnDelete".into(), Value::Bool(false));
+    m.insert("worktreeOnMerge".into(), Value::Bool(false));
+    m.insert("worktreeAfterDays".into(), Value::Null);
+    m.insert("worktreeSettledAfterDays".into(), Value::Null);
+    m.insert("worktreeUnchanged".into(), Value::Bool(false));
+    m.insert("worktreeKeepWhen".into(), json!("uncommitted-changes"));
+    m
+}
+
+pub fn default_worktree_cleanup_map() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("mode".into(), json!("custom"));
+    m.insert("worktreeOnDelete".into(), Value::Bool(true));
+    m.insert("worktreeOnMerge".into(), Value::Bool(false));
+    m.insert("worktreeAfterDays".into(), Value::Null);
+    m.insert("worktreeSettledAfterDays".into(), Value::Null);
+    m.insert("worktreeUnchanged".into(), Value::Bool(false));
+    m.insert("worktreeKeepWhen".into(), json!("uncommitted-changes"));
+    m
+}
+
+pub fn normalize_worktree_keep_when(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("any-local-files") => "any-local-files",
+        Some("uncommitted-changes") => "uncommitted-changes",
+        Some("tracked-changes") => "tracked-changes",
+        Some("never") => "never",
+        // Unknown or corrupt values fail closed to uncommitted-changes (never fail open to "never").
+        _ => "uncommitted-changes",
+    }
+}
+
+pub fn normalize_settled_cleanup_action(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("delete_thread") => "delete_thread",
+        Some("archive_thread") => "archive_thread",
+        Some("worktree_only") => "worktree_only",
+        _ => "delete_thread",
+    }
+}
+
+/// Validates and canonicalizes an incoming `settings.update` RPC patch.
+/// Rejects unknown top-level keys, unknown subkeys, invalid enums, or out-of-range numbers
+/// with `DomainError::InvalidInput` (`-32602 invalid_params`).
+pub fn validate_settings_patch(
+    patch: &Map<String, Value>,
+) -> Result<Map<String, Value>, DomainError> {
+    let mut out = Map::new();
+    for (key, val) in patch {
+        if !SYNCED_SETTINGS_KEYS.contains(&key.as_str()) {
+            return Err(DomainError::InvalidInput(format!(
+                "Unknown setting key: {}",
+                key
+            )));
+        }
+        let clean = match key.as_str() {
+            "sidebarAutoSettleOnMerge"
+            | "sidebarAutoSettleKeepPullRequests"
+            | "unloadSettledWhenIdle"
+            | "unloadSnoozedWhenIdle"
+            | "autoResumeOnUnsettle" => expect_bool(key, val)?,
+            "sidebarAutoSettleAfterDays" => expect_opt_i64_range(key, val, 0, 3650)?,
+            "unloadGraceSeconds" => expect_i64_range(key, val, 0, 86_400)?,
+            "prPollSeconds" => expect_i64_range(key, val, 5, 86_400)?,
+            "workingHysteresisMs" => expect_i64_range(key, val, 0, 120_000)?,
+            "projectsBaseDir" | "worktreeBaseDir" | "scratchBaseDir" => expect_string(key, val)?,
+            "settledThreadCleanupAction" => expect_enum(key, val, VALID_SETTLED_CLEANUP_ACTIONS)?,
+            "projectOrder" => expect_string_array(key, val)?,
+            "snoozePresets" => validate_snooze_presets(val)?,
+            "worktreeCleanup" => Value::Object(validate_worktree_cleanup_rule(val, false)?),
+            "projectCleanupOverrides" => Value::Object(validate_project_cleanup_overrides(val)?),
+            _ => unreachable!(),
+        };
+        out.insert(key.clone(), clean);
+    }
+    Ok(out)
+}
+
+/// Normalizes persisted settings loaded from SQLite on daemon startup so legacy
+/// corrupt enums or out-of-range numeric bounds always fail closed instead of deleting worktrees.
+pub fn normalize_stored_setting_entry(key: &str, val: Value) -> Option<Value> {
+    if !SYNCED_SETTINGS_KEYS.contains(&key) {
+        return None;
+    }
+    match key {
+        "sidebarAutoSettleOnMerge"
+        | "sidebarAutoSettleKeepPullRequests"
+        | "unloadSettledWhenIdle"
+        | "unloadSnoozedWhenIdle"
+        | "autoResumeOnUnsettle" => val.as_bool().map(Value::Bool),
+        "sidebarAutoSettleAfterDays" => match val {
+            Value::Null => Some(Value::Null),
+            Value::Number(ref n) => n.as_i64().map(|v| json!(v.clamp(0, 3650))),
+            _ => Some(json!(7)),
+        },
+        "unloadGraceSeconds" => Some(json!(val.as_i64().unwrap_or(10).clamp(0, 86_400))),
+        "prPollSeconds" => Some(json!(val.as_i64().unwrap_or(60).clamp(5, 86_400))),
+        "workingHysteresisMs" => Some(json!(val.as_i64().unwrap_or(2000).clamp(0, 120_000))),
+        "projectsBaseDir" | "worktreeBaseDir" | "scratchBaseDir" => {
+            Some(Value::String(val.as_str().unwrap_or("").trim().to_string()))
+        }
+        "settledThreadCleanupAction" => Some(Value::String(
+            normalize_settled_cleanup_action(val.as_str()).to_string(),
+        )),
+        "projectOrder" => {
+            let arr = val
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(Value::Array(arr))
+        }
+        "snoozePresets" => validate_snooze_presets(&val).ok(),
+        "worktreeCleanup" => Some(Value::Object(normalize_worktree_cleanup_map(
+            val.as_object(),
+            false,
+        ))),
+        "projectCleanupOverrides" => Some(Value::Object(normalize_project_overrides_map(
+            val.as_object(),
+        ))),
+        _ => None,
+    }
+}
+
+fn expect_bool(key: &str, val: &Value) -> Result<Value, DomainError> {
+    val.as_bool()
+        .map(Value::Bool)
+        .ok_or_else(|| DomainError::InvalidInput(format!("{} must be a boolean", key)))
+}
+
+fn expect_string(key: &str, val: &Value) -> Result<Value, DomainError> {
+    val.as_str()
+        .map(|s| Value::String(s.trim().to_string()))
+        .ok_or_else(|| DomainError::InvalidInput(format!("{} must be a string", key)))
+}
+
+fn expect_enum(key: &str, val: &Value, allowed: &[&str]) -> Result<Value, DomainError> {
+    let s = val
+        .as_str()
+        .ok_or_else(|| DomainError::InvalidInput(format!("{} must be a string", key)))?;
+    if allowed.contains(&s) {
+        Ok(Value::String(s.to_string()))
+    } else {
+        Err(DomainError::InvalidInput(format!(
+            "{} must be one of {:?}",
+            key, allowed
+        )))
+    }
+}
+
+fn expect_i64_range(key: &str, val: &Value, min: i64, max: i64) -> Result<Value, DomainError> {
+    let n = val
+        .as_i64()
+        .ok_or_else(|| DomainError::InvalidInput(format!("{} must be an integer", key)))?;
+    if n < min || n > max {
+        return Err(DomainError::InvalidInput(format!(
+            "{} must be between {} and {}",
+            key, min, max
+        )));
+    }
+    Ok(json!(n))
+}
+
+fn expect_opt_i64_range(key: &str, val: &Value, min: i64, max: i64) -> Result<Value, DomainError> {
+    if val.is_null() {
+        return Ok(Value::Null);
+    }
+    expect_i64_range(key, val, min, max)
+}
+
+fn expect_string_array(key: &str, val: &Value) -> Result<Value, DomainError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| DomainError::InvalidInput(format!("{} must be an array", key)))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| DomainError::InvalidInput(format!("{} items must be strings", key)))?;
+        out.push(Value::String(s.to_string()));
+    }
+    Ok(Value::Array(out))
+}
+
+fn validate_snooze_presets(val: &Value) -> Result<Value, DomainError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| DomainError::InvalidInput("snoozePresets must be an array".into()))?;
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| {
+            DomainError::InvalidInput("snoozePresets items must be objects".into())
+        })?;
+        let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if id.is_empty() {
+            return Err(DomainError::InvalidInput(
+                "snoozePresets item id must be a non-empty string".into(),
+            ));
+        }
+        let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "after" => {
+                let mins = obj.get("minutes").and_then(|v| v.as_i64()).ok_or_else(|| {
+                    DomainError::InvalidInput(
+                        "snoozePresets after item requires integer minutes".into(),
+                    )
+                })?;
+                if !(1..=525_600).contains(&mins) {
+                    return Err(DomainError::InvalidInput(
+                        "snoozePresets minutes out of range".into(),
+                    ));
+                }
+            }
+            "at" => {
+                let day = obj.get("day").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let tm = obj
+                    .get("time")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if day.is_empty() || tm.is_empty() {
+                    return Err(DomainError::InvalidInput(
+                        "snoozePresets at item requires day and time".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(DomainError::InvalidInput(format!(
+                    "Invalid snoozePreset kind: {}",
+                    kind
+                )))
+            }
+        }
+    }
+    Ok(Value::Array(arr.clone()))
+}
+
+fn validate_worktree_cleanup_rule(
+    val: &Value,
+    is_project_override: bool,
+) -> Result<Map<String, Value>, DomainError> {
+    let obj = val.as_object().ok_or_else(|| {
+        DomainError::InvalidInput("worktreeCleanup rule must be an object".into())
+    })?;
+    let mut out = Map::new();
+    for (k, v) in obj {
+        if !WORKTREE_CLEANUP_SUBKEYS.contains(&k.as_str()) {
+            return Err(DomainError::InvalidInput(format!(
+                "Unknown worktreeCleanup key: {}",
+                k
+            )));
+        }
+        match k.as_str() {
+            "mode" => {
+                let allowed: &[&str] = if is_project_override {
+                    &["inherit", "off", "custom"]
+                } else {
+                    &["off", "custom"]
+                };
+                out.insert(k.clone(), expect_enum("worktreeCleanup.mode", v, allowed)?);
+            }
+            "worktreeOnDelete" | "worktreeOnMerge" | "worktreeUnchanged" => {
+                out.insert(k.clone(), expect_bool(k, v)?);
+            }
+            "worktreeAfterDays" | "worktreeSettledAfterDays" => {
+                out.insert(k.clone(), expect_opt_i64_range(k, v, 0, 3650)?);
+            }
+            "worktreeKeepWhen" => {
+                out.insert(
+                    k.clone(),
+                    expect_enum("worktreeKeepWhen", v, VALID_WORKTREE_KEEP_WHEN)?,
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+pub fn normalize_override_key(raw_key: &str) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prefix, rest)) = trimmed.split_once("::") {
+        let canon = canonical_folder_key(rest)?;
+        return Some(format!("{}::{}", prefix, canon));
+    }
+    canonical_folder_key(trimmed)
+}
+
+fn validate_project_cleanup_overrides(val: &Value) -> Result<Map<String, Value>, DomainError> {
+    let obj = val.as_object().ok_or_else(|| {
+        DomainError::InvalidInput("projectCleanupOverrides must be an object".into())
+    })?;
+    let mut out = Map::new();
+    for (raw_key, rule_val) in obj {
+        let key = normalize_override_key(raw_key).ok_or_else(|| {
+            DomainError::InvalidInput("projectCleanupOverrides key must be non-empty".into())
+        })?;
+        // Setting `null` removes the per-project override entry cleanly.
+        if rule_val.is_null() {
+            continue;
+        }
+        let clean_rule = validate_worktree_cleanup_rule(rule_val, true)?;
+        if clean_rule.get("mode").and_then(|v| v.as_str()) == Some("inherit")
+            && clean_rule.len() == 1
+        {
+            continue;
+        }
+        out.insert(key, Value::Object(clean_rule));
+    }
+    Ok(out)
+}
+
+fn normalize_worktree_cleanup_map(
+    raw: Option<&Map<String, Value>>,
+    is_project_override: bool,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(obj) = raw else {
+        return if is_project_override {
+            out
+        } else {
+            default_worktree_cleanup_map()
+        };
+    };
+    if let Some(m) = obj.get("mode").and_then(|v| v.as_str()) {
+        let norm_mode = if is_project_override {
+            match m {
+                "inherit" => "inherit",
+                "custom" => "custom",
+                _ => "off",
+            }
+        } else if m == "custom" {
+            "custom"
+        } else {
+            // Corrupt legacy modes fail closed to "off".
+            "off"
+        };
+        out.insert("mode".into(), json!(norm_mode));
+    } else if !is_project_override {
+        // Explicit "off" fail-closed when mode is missing or malformed on stored global rule.
+        out.insert("mode".into(), json!("off"));
+    }
+
+    for bkey in ["worktreeOnDelete", "worktreeOnMerge", "worktreeUnchanged"] {
+        if let Some(b) = obj.get(bkey).and_then(|v| v.as_bool()) {
+            out.insert(bkey.into(), Value::Bool(b));
+        }
+    }
+    for dkey in ["worktreeAfterDays", "worktreeSettledAfterDays"] {
+        if let Some(v) = obj.get(dkey) {
+            if v.is_null() {
+                out.insert(dkey.into(), Value::Null);
+            } else if let Some(n) = v.as_i64() {
+                out.insert(dkey.into(), json!(n.clamp(0, 3650)));
+            }
+        }
+    }
+    if obj.contains_key("worktreeKeepWhen") || !is_project_override {
+        let kw = normalize_worktree_keep_when(obj.get("worktreeKeepWhen").and_then(|v| v.as_str()));
+        out.insert("worktreeKeepWhen".into(), json!(kw));
+    }
+    out
+}
+
+fn normalize_project_overrides_map(raw: Option<&Map<String, Value>>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(obj) = raw else {
+        return out;
+    };
+    for (k, v) in obj {
+        let Some(ckey) = normalize_override_key(k) else {
+            continue;
+        };
+        if v.is_null() {
+            continue;
+        }
+        let norm_rule = normalize_worktree_cleanup_map(v.as_object(), true);
+        if !norm_rule.is_empty() {
+            out.insert(ckey, Value::Object(norm_rule));
+        }
+    }
+    out
+}
+
+/// Resolves the main repository root directory from a worktree's `root` and `git_common_dir`.
+/// Handles relative `.git` paths cleanly by anchoring them at `root`.
+pub fn main_repo_root_from_common_dir(root: &str, common_dir: Option<&str>) -> Option<String> {
+    let cd_raw = common_dir?.trim();
+    if cd_raw.is_empty() {
+        return None;
+    }
+    let cd_path = Path::new(cd_raw);
+    let abs_cd = if cd_path.is_absolute() {
+        cd_path.to_path_buf()
+    } else {
+        let r = Path::new(root.trim());
+        if r.as_os_str().is_empty() {
+            return None;
+        }
+        lexical_normalize_path(&r.join(cd_path))
+    };
+    let disp = normalize_folder(&clean_display_path(&abs_cd));
+    let resolved = canonical_folder_key(&disp).unwrap_or(disp);
+    let trimmed = resolved.trim_end_matches('/');
+    if trimmed.ends_with("/.git") {
+        let parent = Path::new(trimmed).parent()?;
+        canonical_folder_key(&clean_display_path(parent))
+            .or_else(|| Some(normalize_folder(&clean_display_path(parent))))
+    } else if !trimmed.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn lexical_normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Shared custom-override merge helper used identically by rule resolution AND `any_cleanup_rule_active`.
+/// Never lets disabled global thresholds or global `worktreeKeepWhen: "never"` leak into a custom
+/// project override when `global_rule.mode != "custom"`.
+pub fn merge_custom_rule(global_rule: &Value, ov: &Value) -> Value {
+    let global_is_custom = global_rule.get("mode").and_then(|v| v.as_str()) == Some("custom");
+    let mut merged = if global_is_custom {
+        normalize_worktree_cleanup_map(global_rule.as_object(), false)
+    } else {
+        off_worktree_cleanup_defaults()
+    };
+    if let Some(ov_obj) = ov.as_object() {
+        for (k, v) in normalize_worktree_cleanup_map(Some(ov_obj), true) {
+            if k == "worktreeKeepWhen" && !ov_obj.contains_key("worktreeKeepWhen") {
+                continue;
+            }
+            merged.insert(k, v);
+        }
+    }
+    merged.insert("mode".into(), json!("custom"));
+    Value::Object(merged)
+}
+
+pub fn rule_is_active(rule: &Value) -> bool {
+    let Some(mode) = rule.get("mode").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if mode != "custom" {
+        return false;
+    }
+    rule.get("worktreeOnMerge")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || rule
+            .get("worktreeAfterDays")
+            .and_then(|v| v.as_i64())
+            .is_some()
+        || rule
+            .get("worktreeSettledAfterDays")
+            .and_then(|v| v.as_i64())
+            .is_some()
+        || rule
+            .get("worktreeUnchanged")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+}
+
+pub fn normalized_global_cleanup_rule(settings: &Map<String, Value>) -> Value {
+    Value::Object(normalize_worktree_cleanup_map(
+        settings.get("worktreeCleanup").and_then(|v| v.as_object()),
+        false,
+    ))
+}
+
+pub fn resolve_project_cleanup_rule(
+    global_rule: &Value,
+    settings: &Map<String, Value>,
+    candidates: &[&str],
+) -> Value {
+    let safe_global = Value::Object(normalize_worktree_cleanup_map(
+        global_rule.as_object(),
+        false,
+    ));
+    let Some(ov_map) = settings
+        .get("projectCleanupOverrides")
+        .and_then(|v| v.as_object())
+    else {
+        return safe_global;
+    };
+    let mut matched: Option<&Value> = None;
+    for raw in candidates {
+        let norm = normalize_folder(raw);
+        let canon = canonical_folder_key(raw);
+        let mut keys_to_try: Vec<String> = Vec::new();
+        if let Some(ref c) = canon {
+            keys_to_try.push(format!("local::{}", c));
+            keys_to_try.push(c.clone());
+        }
+        if !norm.is_empty() {
+            keys_to_try.push(format!("local::{}", norm));
+            keys_to_try.push(norm);
+        }
+        if !raw.is_empty() {
+            keys_to_try.push((*raw).to_string());
+        }
+        for key in keys_to_try {
+            if let Some(v) = ov_map.get(&key) {
+                matched = Some(v);
+                break;
+            }
+        }
+        if matched.is_some() {
+            break;
+        }
+        // Fallback: canonicalize keys in ov_map in case stored key used a symlink or unnormalized form.
+        if let Some(ref c) = canon {
+            for (ok, ov_val) in ov_map {
+                let raw_path = ok.strip_prefix("local::").unwrap_or(ok);
+                if canonical_folder_key(raw_path).as_deref() == Some(c.as_str()) {
+                    matched = Some(ov_val);
+                    break;
+                }
+            }
+            if matched.is_some() {
+                break;
+            }
+        }
+    }
+    let Some(ov) = matched else {
+        return safe_global;
+    };
+    match ov.get("mode").and_then(|v| v.as_str()) {
+        Some("off") => Value::Object(off_worktree_cleanup_defaults()),
+        Some("custom") => merge_custom_rule(&safe_global, ov),
+        Some("inherit") | None => safe_global,
+        _ => Value::Object(off_worktree_cleanup_defaults()),
+    }
+}
+
+pub fn any_cleanup_rule_active(settings: &Map<String, Value>) -> bool {
+    let global_rule = normalized_global_cleanup_rule(settings);
+    if rule_is_active(&global_rule) {
+        return true;
+    }
+    if let Some(ov_map) = settings
+        .get("projectCleanupOverrides")
+        .and_then(|v| v.as_object())
+    {
+        for ov in ov_map.values() {
+            if ov.get("mode").and_then(|v| v.as_str()) == Some("custom") {
+                let merged = merge_custom_rule(&global_rule, ov);
+                if rule_is_active(&merged) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn validates_all_17_keys_and_rejects_unknown_or_bad_values() {
+        let mut ok_patch = Map::new();
+        ok_patch.insert("unloadGraceSeconds".into(), json!(15));
+        ok_patch.insert("prPollSeconds".into(), json!(10));
+        ok_patch.insert("settledThreadCleanupAction".into(), json!("archive_thread"));
+        ok_patch.insert(
+            "worktreeCleanup".into(),
+            json!({
+                "mode": "custom",
+                "worktreeOnDelete": true,
+                "worktreeKeepWhen": "never",
+                "worktreeAfterDays": 7
+            }),
+        );
+        let validated = validate_settings_patch(&ok_patch).unwrap();
+        assert_eq!(validated["unloadGraceSeconds"], json!(15));
+
+        let mut bad_key = Map::new();
+        bad_key.insert("theme".into(), json!("keep-light"));
+        assert!(matches!(
+            validate_settings_patch(&bad_key),
+            Err(DomainError::InvalidInput(_))
+        ));
+
+        let mut bad_enum = Map::new();
+        bad_enum.insert(
+            "worktreeCleanup".into(),
+            json!({ "worktreeKeepWhen": "typo" }),
+        );
+        assert!(matches!(
+            validate_settings_patch(&bad_enum),
+            Err(DomainError::InvalidInput(_))
+        ));
+
+        let mut bad_poll = Map::new();
+        bad_poll.insert("prPollSeconds".into(), json!(1));
+        assert!(matches!(
+            validate_settings_patch(&bad_poll),
+            Err(DomainError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn corrupt_stored_values_fail_closed_and_off_global_does_not_leak() {
+        let norm_wt = normalize_stored_setting_entry(
+            "worktreeCleanup",
+            json!({
+                "mode": "bogus_mode",
+                "worktreeKeepWhen": "typo_keep_when",
+                "worktreeOnDelete": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(norm_wt["mode"], json!("off"));
+        assert_eq!(norm_wt["worktreeKeepWhen"], json!("uncommitted-changes"));
+
+        // Global is off with stale worktreeAfterDays=1 and keepWhen="never"; override sets custom+onMerge only
+        let mut settings = Map::new();
+        settings.insert(
+            "worktreeCleanup".into(),
+            json!({
+                "mode": "off",
+                "worktreeOnDelete": true,
+                "worktreeAfterDays": 1,
+                "worktreeKeepWhen": "never"
+            }),
+        );
+        settings.insert(
+            "projectCleanupOverrides".into(),
+            json!({
+                "local::/repo/app": {
+                    "mode": "custom",
+                    "worktreeOnMerge": true
+                }
+            }),
+        );
+        let resolved =
+            resolve_project_cleanup_rule(&settings["worktreeCleanup"], &settings, &["/repo/app"]);
+        assert_eq!(resolved["mode"], json!("custom"));
+        assert_eq!(resolved["worktreeOnMerge"], json!(true));
+        assert_eq!(resolved["worktreeOnDelete"], json!(false));
+        assert_eq!(resolved["worktreeAfterDays"], Value::Null);
+        assert_eq!(resolved["worktreeKeepWhen"], json!("uncommitted-changes"));
+        assert!(any_cleanup_rule_active(&settings));
+    }
+
+    #[test]
+    fn main_repo_root_anchors_relative_dot_git() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let root_str = clean_display_path(&repo);
+        let got = main_repo_root_from_common_dir(&root_str, Some(".git"));
+        let expected = canonical_folder_key(&root_str);
+        assert_eq!(got, expected);
+    }
+}

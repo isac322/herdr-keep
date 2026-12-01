@@ -54,6 +54,19 @@ function startMockCore(sockPath, state = {}) {
   const sockets = new Set();
   const subscribed = new Set();
   let nextSeq = 1;
+  let docVersion = Number(state.docVersion) || 1;
+  let docValue = state.docValue || { spaces, panes, layout: {} };
+  let nextTermSeq = 1;
+
+  const emit = (method, params = {}) => {
+    const seq = ++nextSeq;
+    const payload = `${JSON.stringify({ jsonrpc: "2.0", method, params: { seq, ...params } })}\n`;
+    for (const s of subscribed) {
+      try {
+        s.write(payload);
+      } catch {}
+    }
+  };
 
   const server = net.createServer((sock) => {
     sockets.add(sock);
@@ -79,6 +92,7 @@ function startMockCore(sockPath, state = {}) {
         const id = msg.id ?? null;
         rpcCalls.push({ method: msg.method, params: msg.params || {} });
         let result = { ok: true };
+        let error = null;
         if (msg.method === "hello") {
           result = { core: { id: state.coreId || "core-e2e-local", name: "e2e-host", version: "0.1.22" } };
         } else if (msg.method === "machine.list") {
@@ -94,7 +108,29 @@ function startMockCore(sockPath, state = {}) {
             })),
           };
         } else if (msg.method === "doc.get") {
-          result = { version: 1, value: { spaces, panes, layout: {} } };
+          result = { version: docVersion, value: docValue };
+        } else if (msg.method === "doc.set") {
+          const reqVer = msg.params?.version;
+          if (reqVer != null && reqVer !== docVersion) {
+            error = { code: -32001, message: "version conflict" };
+          } else {
+            docValue = msg.params?.value || docValue;
+            docVersion += 1;
+            result = { version: docVersion };
+            emit("event", { type: "doc", name: msg.params?.name || "herdr-app", version: docVersion, value: docValue });
+          }
+        } else if (msg.method === "terminal.run") {
+          const addr = `t-spawn-${nextTermSeq++}`;
+          const rec = {
+            address: addr,
+            cwd: msg.params?.cwd || state.cwd || "/tmp",
+            labels: msg.params?.labels || {},
+            state: "live",
+            status: "idle",
+            turn: 0,
+          };
+          terminals.push(rec);
+          result = { terminal: addr, record: rec };
         } else if (msg.method === "events.subscribe") {
           subscribed.add(sock);
           result = {
@@ -133,7 +169,9 @@ function startMockCore(sockPath, state = {}) {
           result = { ok: true };
         }
         if (id !== null && id !== undefined) {
-          sock.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+          sock.write(
+            `${JSON.stringify(error ? { jsonrpc: "2.0", id, error } : { jsonrpc: "2.0", id, result })}\n`
+          );
         }
       }
     });
@@ -144,15 +182,12 @@ function startMockCore(sockPath, state = {}) {
     server.listen(sockPath, () => {
       resolve({
         rpcCalls,
-        emit: (method, params = {}) => {
-          const seq = ++nextSeq;
-          const payload = `${JSON.stringify({ jsonrpc: "2.0", method, params: { seq, ...params } })}\n`;
-          for (const s of subscribed) {
-            try {
-              s.write(payload);
-            } catch {}
-          }
+        getDoc: () => ({ version: docVersion, value: docValue }),
+        setMachines: (nextMachines) => {
+          machines.length = 0;
+          machines.push(...nextMachines);
         },
+        emit,
         close: () =>
           new Promise((res) => {
             for (const s of sockets) s.destroy();
@@ -384,6 +419,7 @@ try {
         name: "wt-clean-delete",
         folder: wtCleanDir,
         tabs: [
+          { id: "tb-sync-1", name: "Sync 1", root: { type: "pane", id: "p-sync-1", cwd: workRepo } },
           { id: "tb-wt-off", name: "WT Off", root: { type: "pane", id: "p-wt-off", cwd: wtCleanDir } },
           { id: "tb-wt-on", name: "WT On", root: { type: "pane", id: "p-wt-on", cwd: wtCleanDir } },
         ],
@@ -533,7 +569,13 @@ try {
   const prepScratch = await clientA.prepareThread({ folder: "", is_scratch: true, agent: "codex", name: "quick test" });
   assert.equal(prepScratch.ok, true);
   assert.deepEqual(prepScratch.argv, ["codex", "--no-daemon"]);
-  console.log("PASS E2E-6: valid handshake + protocol.describe + fs/diff/probe/prepare RPCs");
+  // F-07: Mutating non-existent tab rejects fail-closed instead of hallucinating phantom row
+  await assert.rejects(
+    () => clientA.pinThread("tb-missing-404", true),
+    (err) => err?.code === "not_found" || String(err?.message || "").toLowerCase().includes("not found"),
+    "F-07: pinThread on non-existent tab rejects with not_found"
+  );
+  console.log("PASS E2E-6: valid handshake + protocol.describe + fs/diff/probe/prepare + F-07 NotFound RPCs");
 
   // 7. Two-client real-time WebSocket state.patch broadcast
   const receivedEvents = [];
@@ -580,15 +622,21 @@ try {
   assert.ok(localSnap.threads["tb-sync-1"]?.pinnedAt != null, "Pinned thread persisted across restart");
   assert.ok(Object.values(localSnap.projects).some((p) => p.name === "Sync Repo"), "Project persisted across restart");
 
-  // 8b. Sparse settings_overrides + reset_machine + thread.delete worktreeOnDelete & mode=off
+  // 8b. Sparse settings_overrides + strict 17-key allowlist + reset_machine + thread.delete worktreeOnDelete & mode=off
   const patchEventsC = [];
   clientC.onEvent((ev) => {
     if (ev?.event === "state.patch") patchEventsC.push(ev);
   });
-  await clientC.updateMachineSettings({ unloadGraceSeconds: 77, theme: "keep-light" });
+  await assert.rejects(
+    () => clientC.updateMachineSettings({ theme: "keep-light" }),
+    (err) => err?.code === "invalid_params" || String(err?.message || "").includes("Unknown setting key"),
+    "Unknown settings key 'theme' rejected with -32602 invalid_params"
+  );
+  await clientC.updateMachineSettings({ unloadGraceSeconds: 77, prPollSeconds: 120 });
   const snapWithOverrides = await clientC.getSnapshot(null);
   const ovSnap = snapWithOverrides.machines[snapWithOverrides.local_core_id];
   assert.equal(ovSnap.settings.unloadGraceSeconds, 77);
+  assert.equal(ovSnap.settings.prPollSeconds, 120);
   assert.equal(ovSnap.settings_overrides?.unloadGraceSeconds, 77, "settings_overrides tracks explicitly customized keys");
   assert.equal(ovSnap.settings_overrides?.worktreeBaseDir, undefined, "settings_overrides stays sparse (omits defaults)");
   assert.ok(
@@ -599,15 +647,15 @@ try {
   await clientC.resetMachineSettings();
   const snapAfterReset = await clientC.getSnapshot(null);
   const resetSnap = snapAfterReset.machines[snapAfterReset.local_core_id];
-  assert.equal(resetSnap.settings.theme, "keep-light", "reset_machine keeps global theme preference");
   assert.equal(resetSnap.settings_overrides?.unloadGraceSeconds, undefined, "reset_machine clears machine-scoped override");
+  assert.equal(resetSnap.settings.unloadGraceSeconds, 10, "reset_machine restores default unloadGraceSeconds=10");
 
-  await clientC.updateMachineSettings({ worktreeCleanup: { mode: "off", worktreeOnDelete: true, rules: [] } });
+  await clientC.updateMachineSettings({ worktreeCleanup: { mode: "off", worktreeOnDelete: true } });
   await clientC.pinThread("tb-wt-off", true);
   await clientC.deleteThread("tb-wt-off");
   assert.equal(fs.existsSync(wtCleanDir), true, "mode=off preserves linked git worktree even with worktreeOnDelete=true");
 
-  await clientC.updateMachineSettings({ worktreeCleanup: { mode: "custom", worktreeOnDelete: true, rules: [] } });
+  await clientC.updateMachineSettings({ worktreeCleanup: { mode: "custom", worktreeOnDelete: true } });
   await clientC.pinThread("tb-wt-on", true);
   const delOnRes = await clientC.deleteThread("tb-wt-on");
   assert.equal(fs.existsSync(wtCleanDir), false, `worktreeOnDelete=true with mode=custom removes clean linked worktree (delOnRes=${JSON.stringify(delOnRes)})`);
@@ -752,7 +800,7 @@ try {
     fs.mkdirSync(d, { recursive: true });
   }
 
-  const setupRemoteHost = async (dir, coreId) => {
+  const setupRemoteHost = async (dir, coreId, extraSpaces = []) => {
     const rHome = path.join(dir, "home");
     const rBinDir = path.join(rHome, ".local", "bin");
     const rState = path.join(dir, "state");
@@ -786,7 +834,7 @@ try {
       HERDR_CORE_SOCK: rSock,
       HERDR_APP_HOME: rApp,
     };
-    const rMock = await startMockCore(rSock, { coreId });
+    const rMock = await startMockCore(rSock, { coreId, spaces: extraSpaces });
     await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: rEnv });
     await waitForFile(path.join(rState, "ws.json"));
     return { rEnv, rMock, viaScript };
@@ -800,7 +848,9 @@ try {
   let hubClient2 = null;
 
   try {
-    remA = await setupRemoteHost(remARoot, "core-remote-a");
+    remA = await setupRemoteHost(remARoot, "core-remote-a", [
+      { id: "sp-ra", name: "rem-a", folder: projA, tabs: [{ id: "tb-ra-1", name: "Remote A Thread", root: { id: "p-ra-1", type: "block", content: {} } }] },
+    ]);
     remB = await setupRemoteHost(remBRoot, "core-remote-b");
 
     const missHome = path.join(missRoot, "empty-home");
@@ -1078,20 +1128,26 @@ try {
       const unlRes = await cUnl.unloadThread("tb-sleep", true);
       assert.equal(unlRes.unloaded, true, "unloadThread returns unloaded=true");
       assert.equal(unlRes.thread?.unloaded, true);
-      assert.equal(unlRes.thread?.dormantPaneSynced, false);
-      assert.equal(unlRes.thread?.pendingClosePanes?.length, 1);
+      assert.equal(unlRes.thread?.dormantPaneSynced, true, "Server-owned doc.set CAS sets dormantPaneSynced=true atomically");
+      assert.equal((unlRes.thread?.pendingClosePanes || []).length, 0, "Server-owned unload leaves zero pendingClosePanes");
+
+      const docAfterUnl = unlCore.getDoc();
+      const unlTabRoot = docAfterUnl.value?.spaces?.[0]?.tabs?.[0]?.root;
+      const unlDormantMod = unlTabRoot?.content?.mod || unlTabRoot?.children?.[0]?.content?.mod;
+      assert.equal(unlDormantMod, "keep-dormant", "unload swaps keep-dormant into core doc via doc.set CAS");
 
       const killsAfterUnload = unlCore.rpcCalls.filter((c) => c.method === "terminal.kill" && c.params?.terminal === "t-sleep-1");
       const rmsAfterUnload = unlCore.rpcCalls.filter((c) => c.method === "terminal.rm" && c.params?.terminal === "t-sleep-1");
-      assert.ok(killsAfterUnload.length >= 1, "Phase 1 unload calls terminal.kill before GUI swap");
-      assert.equal(rmsAfterUnload.length, 0, "Phase 1 unload defers terminal.rm until ack_dormant_pane");
+      assert.ok(killsAfterUnload.length >= 1, "unload calls terminal.kill");
+      assert.ok(rmsAfterUnload.length >= 1, "server-owned unload calls terminal.rm after doc.set CAS");
 
-      const ackRes = await cUnl.ackDormantPane("tb-sleep");
-      assert.equal(ackRes.thread?.dormantPaneSynced, true);
-      assert.equal((ackRes.thread?.pendingClosePanes || []).length, 0);
-      const rmsAfterAck = unlCore.rpcCalls.filter((c) => c.method === "terminal.rm" && c.params?.terminal === "t-sleep-1");
-      assert.equal(rmsAfterAck.length, 1, "Phase 2 ack_dormant_pane invokes terminal.rm for closed terminal");
-      console.log("PASS E2E-14: Two-phase unload kills terminal first and removes it after ack_dormant_pane");
+      // Compound resume ({ unsettle: true }) spawns via terminal.run & swaps terminal pane back in doc
+      const resBack = await cUnl.resumeThread("tb-sleep", null, null, { unsettle: true });
+      assert.equal(resBack.resumed, true, "compound thread.resume unsettle succeeds");
+      assert.equal(resBack.thread?.settled, false);
+      assert.equal(resBack.thread?.unloaded, false);
+      assert.ok(unlCore.rpcCalls.some((c) => c.method === "terminal.run"), "compound resume calls terminal.run");
+      console.log("PASS E2E-14: Server-owned atomic doc.set CAS unload + compound thread.resume verified");
     } finally {
       try { await cUnl?.disconnect(); } catch {}
       try { await execFileAsync(DAEMON_BIN, ["stop"], { env: unlEnv, timeout: 20000 }); } catch {}
@@ -1267,7 +1323,20 @@ try {
       const persisted = snapAfterRestart.machines[snapAfterRestart.local_core_id]?.threads?.["tb-qjs-settle"];
       assert.equal(persisted?.settled, true, "settled=true persists across daemon restart");
       assert.equal(persisted?.unloaded, true, "unloaded=true persists across daemon restart without popping back up");
-      console.log("PASS E2E-16: QuickJS no-timer KeepClient settles thread, scheduler sleeps after grace, & state persists across restart");
+      // F-16: machines.changed emits machines.updated event over WS
+      const qjsEvents = [];
+      cQjs.onEvent((ev) => qjsEvents.push(ev));
+      qjsCore.setMachines([{ id: "core-peer-new", name: "peer-new", state: "connected", target: "ssh peer-new" }]);
+      qjsCore.emit("event", { type: "machine.changed" });
+      const mDl = Date.now() + 2000;
+      while (Date.now() < mDl && !qjsEvents.some((e) => e.event === "machines.updated")) {
+        await sleep(25);
+      }
+      assert.ok(qjsEvents.some((e) => e.event === "machines.updated"), "F-16: machines.changed triggers machines.updated WS broadcast");
+      // F-37: ws.json exists and is valid non-empty JSON immediately when daemon serve --daemon returns
+      assert.equal(fs.existsSync(qjsWsPath), true, "F-37: ws.json guaranteed ready before serve --daemon exits");
+      assert.ok(JSON.parse(fs.readFileSync(qjsWsPath, "utf8")).token, "F-37: ws.json valid non-empty JSON");
+      console.log("PASS E2E-16: QuickJS no-timer KeepClient settles thread, scheduler sleeps after grace, F-16 machines.updated, F-37 readiness & restart persistence");
     } finally {
       try { await cQjs?.disconnect(); } catch {}
       try { await execFileAsync(DAEMON_BIN, ["stop"], { env: qjsEnv, timeout: 20000 }); } catch {}

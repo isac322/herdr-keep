@@ -76,10 +76,6 @@ export default class KeepDiff extends View {
   }
 
   async refresh(cx = null) {
-    if (this._loader.loading) {
-      this.refreshQueued = true;
-      return;
-    }
     const { cwd: dir, on } = this.activeLoc();
     if (!dir) {
       this._loader.cancel();
@@ -116,10 +112,6 @@ export default class KeepDiff extends View {
       this.stopWatch();
     }
     if (!this._closed) cx?.notify();
-    if (this.refreshQueued) {
-      this.refreshQueued = false;
-      await this.refresh(cx);
-    }
   }
 
   sectionHead(c, key, label, countText) {
@@ -179,7 +171,7 @@ export default class KeepDiff extends View {
     if ((!this.wasVisible || triggerKey !== this.lastTriggerKey) && !checking()) {
       this.wasVisible = true;
       this.lastTriggerKey = triggerKey;
-      cx.spawn(async (c2) => {
+      this._scope?.spawn(async (c2) => {
         await this.refresh(c2);
       });
     }
@@ -195,12 +187,14 @@ export default class KeepDiff extends View {
 
     return div()
       .size_full()
+      .min_w(0)
       .bg(c.chrome)
       .overflow_hidden()
       .child(
         v_flex()
           .id("panel-diff-anim")
           .size_full()
+          .min_w(0)
           .min_h(0)
           .relative()
           .left(panelOut ? 18 : 0)
@@ -211,6 +205,7 @@ export default class KeepDiff extends View {
           .child(
             h_flex()
               .flex_none()
+              .min_w(0)
               .h(40)
               .px(14)
               .bg(c.chrome)
@@ -225,7 +220,7 @@ export default class KeepDiff extends View {
                   tip: t("diff.refreshTip"),
                   size: 30,
                   iconSize: 15,
-                  onClick: (_e, c2) => {
+                  onClick: () => {
                     this._scope?.spawn((c3) => this.refresh(c3));
                   },
                 })
@@ -235,6 +230,7 @@ export default class KeepDiff extends View {
             el.child(
               h_flex()
                 .w_full()
+                .min_w(0)
                 .px(14)
                 .py(8)
                 .gap(8)
@@ -256,6 +252,7 @@ export default class KeepDiff extends View {
             el.child(
               div()
                 .w_full()
+                .min_w(0)
                 .px(14)
                 .py(6)
                 .bg(c.blockedSurface)
@@ -264,8 +261,11 @@ export default class KeepDiff extends View {
                 .child(t("diff.truncatedNotice"))
             )
           )
-          .when(!this.error && this.statusLines.length === 0 && this.lines.length === 0, (el) =>
-            el.child(div().px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.clean")))
+          .when(this.loading && !this.error && this.statusLines.length === 0 && this.lines.length === 0, (el) =>
+            el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.loading")))
+          )
+          .when(!this.loading && !this.error && this.statusLines.length === 0 && this.lines.length === 0, (el) =>
+            el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.clean")))
           )
           .when(this.statusLines.length > 0, (el) =>
             el

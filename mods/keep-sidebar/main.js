@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, terminals, agents, focused, machines, layout, settings as hostSettings, window as hostWindow, home, checking, run, openOverlay, closeOverlay, nextCommand, setShared } from "herdr";
+import { spaces, panes, terminals, agents, focused, machines, layout, settings as hostSettings, window as hostWindow, home, checking, run, openOverlay, closeOverlay, nextCommand, shared, setShared } from "herdr";
 import {
   C,
   I,
@@ -24,6 +24,8 @@ import {
   removeProject,
   createViewScope,
   normalizeKey,
+  trackInputFocus,
+  isInputFocused,
   flexTruncateText,
   getDaemonStatus,
   getDaemonPeers,
@@ -79,9 +81,10 @@ function isSectionCollapsed(st, key) {
 export default class KeepSidebar extends View {
   createSearchInput() {
     this._searchLocale = getActiveLocale();
-    this.search = InputState.new({ placeholder: t("sidebar.searchPlaceholder") });
+    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }));
     this.search.on("change", (_e, c2) => {
       this.searchQuery = this.search.value();
+      setUi({ searchQuery: this.searchQuery });
       c2.notify();
     });
     this.search.on("submit", () => {
@@ -97,12 +100,16 @@ export default class KeepSidebar extends View {
     if (loc === this._searchLocale) return;
     const old = this.search;
     const prevVal = old?.value?.() ?? this.searchQuery ?? "";
-    const wasFocused = old?.is_focused?.() ?? false;
+    const wasFocused = isInputFocused(old);
     let next = null;
     try {
-      next = InputState.new({ placeholder: t("sidebar.searchPlaceholder"), value: prevVal });
+      next = trackInputFocus(
+        InputState.new({ placeholder: t("sidebar.searchPlaceholder"), value: prevVal }),
+        { initialFocused: wasFocused }
+      );
       next.on("change", (_e, c2) => {
         this.searchQuery = next.value();
+        setUi({ searchQuery: this.searchQuery });
         c2.notify();
       });
       next.on("submit", () => {
@@ -133,6 +140,7 @@ export default class KeepSidebar extends View {
     this._lastSearchFirstMatch = null;
     this.viewH = 0;
     this.viewW = 0;
+    this.handle = cx.focus_handle();
 
     this.createSearchInput();
 
@@ -205,14 +213,30 @@ export default class KeepSidebar extends View {
         } else if (cmd === "open_prs") {
           openPrsDialog({});
         } else if (cmd === "open_context_menu" && tabId) {
-          closeActivePopup("switch");
-          openOverlay({ mod: "keep-context-menu", kind: "popup", width: UI.popupMenuW, props: { tabId, spaceId: f?.space } });
+          toggleAnchoredPopup({ triggerId: `cmd-cm-${tabId}`, mod: "keep-context-menu", width: UI.popupMenuW, props: { tabId, spaceId: f?.space } });
         } else if (cmd === "open_diff") {
           openRightPanel("diff", cCmd);
         } else if (cmd === "open_files") {
           openRightPanel("files", cCmd);
         } else if (cmd === "open_details") {
           openRightPanel("details", cCmd);
+        } else if (cmd === "focus_search") {
+          this.search?.focus?.();
+          cCmd.notify();
+          this._scope?.after?.(
+            35,
+            () => {
+              if (
+                !this._closed &&
+                !shared("keep.activePopup")?.open &&
+                String(this.searchQuery || "").trim().length > 0 &&
+                !isInputFocused(this.search)
+              ) {
+                this.search?.focus?.();
+              }
+            },
+            cCmd
+          );
         }
       }
     });
@@ -225,6 +249,8 @@ export default class KeepSidebar extends View {
     this._scope?.close();
     this._scope = null;
     this.search?.release();
+    this.handle?.release?.();
+    this.handle = null;
   }
 
   syncWorkingTimer(workingItems, now, cx) {
@@ -395,6 +421,8 @@ export default class KeepSidebar extends View {
       : svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim);
 
     const snoozeTriggerId = `ra-snz-${item.tabId}`;
+    const activePopupCard = shared("keep.activePopup");
+    const isSnoozeOpen = Boolean(activePopupCard?.open && activePopupCard.triggerId === snoozeTriggerId);
     let rightSlot = null;
     if (isHov) {
       rightSlot = h_flex()
@@ -418,7 +446,7 @@ export default class KeepSidebar extends View {
           zedIconBtn(c, {
             id: snoozeTriggerId,
             icon: "alarm-clock",
-            tip: t("sidebar.snoozeThread"),
+            tip: isSnoozeOpen ? null : t("sidebar.snoozeThread"),
             bg: c.raised,
             size: 24,
             iconSize: 13,
@@ -563,14 +591,16 @@ export default class KeepSidebar extends View {
       },
       onClick: () => selectThread(item.tabId),
       onRightClick: (ev) => {
-        closeActivePopup("switch");
-        openOverlay({
+        toggleAnchoredPopup({
+          triggerId: `row-cm-${item.tabId}`,
+          pressState: {
+            bounds: ev?.position
+              ? { x: Math.max(0, Math.round(ev.position.x)), y: Math.max(0, Math.round(ev.position.y)), width: 0, height: 0 }
+              : null,
+            suppressOpen: false,
+          },
           mod: "keep-context-menu",
-          kind: "popup",
           width: UI.popupMenuW,
-          at: ev?.position
-            ? { x: Math.max(0, Math.round(ev.position.x)), y: Math.max(0, Math.round(ev.position.y)) }
-            : "pointer",
           props: { tabId: item.tabId, spaceId: item.spaceId },
         });
       },
@@ -736,14 +766,16 @@ export default class KeepSidebar extends View {
           },
           onClick: () => selectThread(item.tabId),
           onRightClick: (ev) => {
-            closeActivePopup("switch");
-            openOverlay({
+            toggleAnchoredPopup({
+              triggerId: `row-cm-${item.tabId}`,
+              pressState: {
+                bounds: ev?.position
+                  ? { x: Math.max(0, Math.round(ev.position.x)), y: Math.max(0, Math.round(ev.position.y)), width: 0, height: 0 }
+                  : null,
+                suppressOpen: false,
+              },
               mod: "keep-context-menu",
-              kind: "popup",
               width: UI.popupMenuW,
-              at: ev?.position
-                ? { x: Math.max(0, Math.round(ev.position.x)), y: Math.max(0, Math.round(ev.position.y)) }
-                : "pointer",
               props: { tabId: item.tabId, spaceId: item.spaceId },
             });
           },
@@ -844,8 +876,13 @@ export default class KeepSidebar extends View {
 
     const dStatus = getDaemonStatus();
     const dPeers = getDaemonPeers();
+    const activePopup = shared("keep.activePopup");
+    const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
     const daemonSig = `${dStatus.status || ""}:${dStatus.errorCode || ""}:${dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(",")}`;
-    const machinesSig = allMachines.map((m) => `${m.name || "local"}:${m.layout}`).join("|");
+    const machinesSig = [
+      allMachines.map((m) => `${m.name || "local"}:${m.layout}`).join("|"),
+      (st.machines || []).map((m) => `${m.name || ""}:${m.state || ""}:${m.target || ""}`).join("|"),
+    ].join("||");
     const liveSig = [
       curFocused?.tab || "",
       daemonSig,
@@ -956,7 +993,11 @@ export default class KeepSidebar extends View {
         }
       }
 
-      const archivedCount = items.filter((i) => i.archived).length;
+      const archivedIds = new Set(items.filter((i) => i.archived && !isTabPendingDeletion(i.tabId)).map((i) => i.tabId));
+      for (const m of Object.values(st.threads || {})) {
+        if (m?.archivedAt != null && m.id && !isTabPendingDeletion(m.id)) archivedIds.add(m.id);
+      }
+      const archivedCount = archivedIds.size;
       const openPrCount = Object.values(st.prCache || {}).filter((p) => p && !p.none && p.state === "OPEN").length;
 
       const visible = items.filter((i) => !i.archived && (!projFilter || i.projectKey === projFilter));
@@ -981,7 +1022,6 @@ export default class KeepSidebar extends View {
         if (item.wokeFromSnooze) return 4;
         if (item.liveStatus === "failed") return 3;
         if (item.liveStatus === "plan_ready") return 2;
-        if (item.unread || item.liveStatus === "completed") return 1;
         return 0;
       };
       const workingRows = visible.filter((i) => i.shelf === "working" && !attnSet.has(i.tabId)).sort((a, b) => b[sortBy] - a[sortBy]);
@@ -1010,7 +1050,9 @@ export default class KeepSidebar extends View {
       const filteredProjects = Array.from(projectsMap.values()).filter((p) => !projFilter || p.key === projFilter);
       const projectGroups = filteredProjects.map((p) => ({
         ...p,
-        rows: [...pinnedRows, ...activeRows, ...workingRows].filter((r) => r.projectKey === p.key),
+        rows: [...pinnedRows, ...activeRows, ...workingRows]
+          .filter((r) => r.projectKey === p.key)
+          .sort((a, b) => activeUrgency(b) - activeUrgency(a) || b[sortBy] - a[sortBy]),
         attnCount: attnRows.filter((r) => r.projectKey === p.key).length,
       }));
       projectGroups.sort((a, b) => (s.sidebarProjectSortOrder === "created_at" ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt));
@@ -1152,47 +1194,55 @@ export default class KeepSidebar extends View {
           const pSecKey = `proj:${pg.key}`;
           const col = secCollapsed(pSecKey);
           const pgMenuId = `pg-menu-${pg.key}`;
+          const projMenuProps = {
+            mode: "project",
+            projectKey: pg.persistedKey || pg.key,
+            allowRename: Boolean(pg.persistedKey),
+            projectName: pg.name,
+            folder: pg.folder || "",
+            machine: pg.machine ?? null,
+            spaceId: pg.spaceIds?.[0] || null,
+            color: pg.color || null,
+            faviconPath: pg.faviconPath || "",
+          };
           const openProjMenuFromHdr = (ev) => {
             if (pg.isScratch) return;
             const press = capturePopupTriggerPress(pgMenuId, ev);
             toggleAnchoredPopup({
               triggerId: pgMenuId,
               pressState: press,
-              bounds: captureAnchorBounds(ev),
               mod: "keep-context-menu",
               width: UI.popupMenuW,
               align: "right",
-              props: {
-                mode: "project",
-                projectKey: pg.persistedKey || pg.key,
-                projectName: pg.name,
-                folder: pg.folder || "",
-                machine: pg.machine ?? null,
-                spaceId: pg.spaceIds?.[0] || null,
-                color: pg.color || null,
-                faviconPath: pg.faviconPath || "",
-              },
+              props: projMenuProps,
             });
           };
           const groupChildren = [
             h_flex()
-              .id(`pg-hdr-${pg.key}`)
               .w_full()
               .h(36)
               .px(12)
               .bg(c.chrome)
               .items_center()
               .justify_between()
-              .cursor_pointer()
+              .gap(4)
               .hover((sh) => sh.bg(c.hover))
-              .on_click(() => this.toggleSection(pSecKey))
-              .when(!pg.isScratch, (el) => el.on_mouse_down("right", (ev, _cx) => openProjMenuFromHdr(ev)))
+              .when(!pg.isScratch, (el) =>
+                el.on_mouse_down("right", (ev, c2) => {
+                  c2?.stop_propagation?.();
+                  openProjMenuFromHdr(ev);
+                })
+              )
               .child(
                 h_flex()
+                  .id(`pg-hdr-${pg.key}`)
                   .flex_1()
+                  .h_full()
                   .gap(7)
                   .items_center()
                   .min_w(0)
+                  .cursor_pointer()
+                  .on_click(() => this.toggleSection(pSecKey))
                   .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).flex_none().text_color(c.dim))
                   .child(renderProjectIcon(pg.name, { isScratch: Boolean(pg.isScratch), size: 17, c, color: pg.color, faviconPath: pg.faviconPath }))
                   .child(flexTruncateText(pg.name, { size: UI.fsControl, weight: "medium", color: c.fg }))
@@ -1221,31 +1271,21 @@ export default class KeepSidebar extends View {
                       zedIconBtn(c, {
                         id: pgMenuId,
                         icon: "more-vertical",
-                        tip: t("sidebar.projectMenuTip"),
+                        tip: activePopupTrigger === pgMenuId ? null : t("sidebar.projectMenuTip"),
                         size: 26,
                         iconSize: 14,
                         quiet: true,
                         onMouseDown: (ev) => {
                           this._projMenuPress = capturePopupTriggerPress(pgMenuId, ev);
                         },
-                        onClick: (ev) => {
+                        onClick: () => {
                           toggleAnchoredPopup({
                             triggerId: pgMenuId,
                             pressState: this._projMenuPress,
-                            bounds: captureAnchorBounds(ev),
                             mod: "keep-context-menu",
                             width: UI.popupMenuW,
                             align: "right",
-                            props: {
-                              mode: "project",
-                              projectKey: pg.persistedKey || pg.key,
-                              projectName: pg.name,
-                              folder: pg.folder || "",
-                              machine: pg.machine ?? null,
-                              spaceId: pg.spaceIds?.[0] || null,
-                              color: pg.color || null,
-                              faviconPath: pg.faviconPath || "",
-                            },
+                            props: projMenuProps,
                           });
                           this._projMenuPress = null;
                         },
@@ -1502,16 +1542,47 @@ export default class KeepSidebar extends View {
     }
     const botBoxH = botPadTop + headersTotalH + bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0);
 
+    const focusActiveTerminal = () => {
+      const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
+      const tp = curTabId
+        ? allPanes.find((p) => p.tab === curTabId && p.terminal)?.pane || allPanes.find((p) => p.tab === curTabId)?.pane
+        : null;
+      if (tp) run("pane.focus", { pane: tp });
+    };
+
     return div()
       .id("keep-sidebar-root")
       .size_full()
+      .track_focus(this.handle)
       .bg(c.chrome)
       .overflow_hidden()
+      .on_key_down((ev, c2) => {
+        const nk = normalizeKey(ev);
+        if (nk.key === "escape" && nk.unmodified) {
+          c2?.stop_propagation?.();
+          if (closeActivePopup("escape")) {
+            if (q.length > 0) this.search?.focus?.();
+            c2?.notify?.();
+            return;
+          }
+          if (q.length > 0) {
+            this.searchQuery = "";
+            this.search.set_value("");
+            if (st.ui.searchQuery) setUi({ searchQuery: "" });
+            c2?.notify?.();
+            return;
+          }
+          focusActiveTerminal();
+        }
+      })
       .on_size_change((sz, c2) => {
         if (!sz || sz.height <= 0) return;
         const zoom = Number(hostSettings?.()?.zoom) || 1;
         const nextH = Math.round(sz.height / zoom);
         const nextW = sz.width > 0 ? Math.round(sz.width / zoom) : (this.viewW || 0);
+        if (nextW > 0 && nextW !== Number(shared("keep.sideW") || 0)) {
+          setShared("keep.sideW", nextW);
+        }
         if (Math.abs(nextH - (this.viewH || 0)) >= 8 || Math.abs(nextW - (this.viewW || 0)) >= 8) {
           this.viewH = nextH;
           this.viewW = nextW;
@@ -1552,12 +1623,21 @@ export default class KeepSidebar extends View {
                   .items_center()
                   .on_key_down((ev, c2) => {
                     const nk = normalizeKey(ev);
-                    if (nk.key === "escape" && nk.unmodified && q.length > 0) {
+                    if (nk.key === "escape" && nk.unmodified) {
                       c2.stop_propagation();
-                      this.searchQuery = "";
-                      this.search.set_value("");
-                      if (st.ui.searchQuery) setUi({ searchQuery: "" });
-                      c2.notify();
+                      if (closeActivePopup("escape")) {
+                        if (q.length > 0) this.search?.focus?.();
+                        c2.notify();
+                        return;
+                      }
+                      if (q.length > 0) {
+                        this.searchQuery = "";
+                        this.search.set_value("");
+                        if (st.ui.searchQuery) setUi({ searchQuery: "" });
+                        c2.notify();
+                      } else {
+                        focusActiveTerminal();
+                      }
                     }
                   })
                   .child(svg(I("search")).w(15).h(15).flex_none().text_color(c.muted))
@@ -1578,6 +1658,7 @@ export default class KeepSidebar extends View {
                           this.searchQuery = "";
                           this.search.set_value("");
                           if (st.ui.searchQuery) setUi({ searchQuery: "" });
+                          focusActiveTerminal();
                           c2?.notify();
                         })
                         .child(svg(I("x")).w(13).h(13).text_color(c.muted))
@@ -1597,7 +1678,9 @@ export default class KeepSidebar extends View {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .tooltip(projFilter ? t("sidebar.filterByProjectActive", { name: filterName }) : t("sidebar.filterByProject"))
+                    .when(activePopupTrigger !== "sb-filter-proj", (e2) =>
+                      e2.tooltip(projFilter ? t("sidebar.filterByProjectActive", { name: filterName }) : t("sidebar.filterByProject"))
+                    )
                     .hover((sh) => sh.bg(c.hover))
                     .on_mouse_down("left", (ev, cx) => {
                       cx.stop_propagation();
@@ -1774,14 +1857,12 @@ export default class KeepSidebar extends View {
                     for (const p of dPeers) {
                       const pName = p?.name || p?.target;
                       if (!pName || seenNames.has(pName)) continue;
+                      seenNames.add(pName);
                       if (p?.protocol_mismatch) {
-                        seenNames.add(pName);
                         issues.push(`${pName}: ${p.error_code || "incompatible"}`);
                       } else if (p?.state === "not_installed" || p?.error_code === "not_installed") {
-                        seenNames.add(pName);
                         issues.push(`${pName}: ${t("settings.machineStateNotInstalled")}`);
                       } else if (p?.state === "unreachable" || p?.state === "reconnecting" || p?.state === "offline") {
-                        seenNames.add(pName);
                         issues.push(
                           `${pName}: ${
                             p.state === "reconnecting"
