@@ -1,0 +1,1 @@
+../../.agents/rules/daemon-state-and-cas.md
