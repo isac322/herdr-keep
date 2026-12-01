@@ -1,13 +1,16 @@
-use crate::config::{home_dir, DaemonPaths};
+use crate::config::DaemonPaths;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
-use crate::domain::path::{clean_display_path, expand_tilde_nonempty};
 use crate::domain::project::{
     apply_project_rename, apply_project_set_color, apply_project_upsert,
     canonical_project_identity, ProjectUpsertSpec,
 };
+use crate::domain::settings::{
+    main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
+    validate_settings_patch,
+};
 use crate::domain::thread::{
-    apply_event, sanitize_preview_lines, ThreadEffect, ThreadEvent, ThreadState, TransitionCtx,
-    DORMANT_PREVIEW_LINE_CAP,
+    apply_event, sanitize_preview_lines, validate_compound_resume_flags, ShelfState, ThreadEffect,
+    ThreadEvent, ThreadState, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
 };
 use crate::domain::DomainError;
 use crate::protocol::domain::{
@@ -19,22 +22,26 @@ use crate::protocol::{
     codec_for, negotiate_peer, server_schema_range, EventBus, RpcResult, WireCodec,
 };
 use crate::store::{now_ms, CachedSyncOutcome, MutationPolicy, Store, StoreMutationError};
+use crate::tab_locks::TabLockRegistry;
 use crate::workers::fs_api::{
     clone_repo, detect_project_favicon, discover_repos_with_warnings, git_diff_for_dir_async,
-    list_dirs, list_files, prepare_thread_workspace, probe_agents, read_file_text, stat_path,
+    list_branches, list_dirs, list_files, prepare_thread_workspace, probe_agents, read_file_text,
+    stat_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
-    build_resume_command, evaluate_tab_live, is_home_folder, is_scratch_folder, normalize_folder,
-    unload_local_thread, TabLiveSummary,
+    delete_local_thread_locked, evaluate_tab_live, is_home_folder, is_scratch_folder,
+    normalize_folder, restore_closed_tab_dormant_locked, resume_local_thread_locked,
+    sync_tab_name_in_doc_value, sync_tab_settled_in_doc_value, unload_local_thread_locked,
+    CompoundResumeSpec, DeleteThreadError, ResumeError, TabLiveSummary,
 };
 use crate::workers::scheduler::{
-    maybe_remove_worktree, resolve_project_cleanup_rule, run_storage_cleanup, spawn_background_loop,
+    maybe_remove_worktree, run_storage_cleanup, spawn_background_loop,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -49,6 +56,7 @@ const MACHINE_SCOPED_KEYS: &[&str] = &[
     "worktreeBaseDir",
     "scratchBaseDir",
     "worktreeCleanup",
+    "projectCleanupOverrides",
     "settledThreadCleanupAction",
     "unloadSettledWhenIdle",
     "unloadGraceSeconds",
@@ -105,6 +113,7 @@ struct SyncDeltaResp<'a> {
     core_id: &'a str,
     head_seq: i64,
     events: &'a [EventLogEntry],
+    machines: &'a [Value],
 }
 
 #[derive(Serialize)]
@@ -167,6 +176,7 @@ pub struct Hub {
     pub core_client: Arc<CoreClient>,
     pub git_pr: Arc<GitPrWorker>,
     pub events: EventBus,
+    pub tab_locks: Arc<TabLockRegistry>,
     local_core_id: RwLock<String>,
     cid_holder: Arc<std::sync::RwLock<String>>,
     scheduler_notify: Arc<Notify>,
@@ -203,6 +213,7 @@ impl Hub {
 
         let events = EventBus::new(512);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let tab_locks = Arc::new(TabLockRegistry::new());
 
         let cid_holder = Arc::new(std::sync::RwLock::new(initial_cid.clone()));
         let cid_holder_git = Arc::clone(&cid_holder);
@@ -220,6 +231,7 @@ impl Hub {
             core_client: Arc::clone(&core_client),
             git_pr: Arc::clone(&git_pr),
             events: events.clone(),
+            tab_locks: Arc::clone(&tab_locks),
             local_core_id: RwLock::new(initial_cid.clone()),
             cid_holder: Arc::clone(&cid_holder),
             scheduler_notify: Arc::clone(&scheduler_notify),
@@ -250,11 +262,12 @@ impl Hub {
                 cid_holder_bg.read().unwrap().clone()
             }),
             paths.app_home.clone(),
+            tab_locks,
             Arc::clone(&scheduler_notify),
             shutdown_rx.clone(),
         );
 
-        // Watch CoreUpdates for core_id changes and machine list changes -> SSH peer management
+        // Watch CoreUpdates for core_id changes and machine list changes -> SSH peer management & client push
         let hub_peer_mgr = Arc::clone(&hub_bg_cid);
         let mut peer_stop = shutdown_rx;
         tokio::spawn(async move {
@@ -270,7 +283,6 @@ impl Hub {
                     ev = rx.recv() => {
                         match ev {
                             Ok(CoreUpdate::Synced)
-                            | Ok(CoreUpdate::MachinesChanged)
                             | Err(broadcast::error::RecvError::Lagged(_)) => {
                                 let cs = hub_peer_mgr.core_client.snapshot().await;
                                 if let Some(cid) = cs.core_id {
@@ -280,12 +292,41 @@ impl Hub {
                                     }
                                 }
                                 hub_peer_mgr.reconcile_peers().await;
+                                let cid = hub_peer_mgr.local_core_id().await;
+                                let _ = hub_peer_mgr.events.send(DomainEvent::MachinesUpdated {
+                                    core_id: cid,
+                                    machines: cs.machines,
+                                });
+                            }
+                            Ok(CoreUpdate::MachinesChanged(machines)) => {
+                                hub_peer_mgr.reconcile_peers().await;
+                                let cid = hub_peer_mgr.local_core_id().await;
+                                let _ = hub_peer_mgr.events.send(DomainEvent::MachinesUpdated {
+                                    core_id: cid,
+                                    machines,
+                                });
                             }
                             Ok(CoreUpdate::Disconnected { reason }) => {
                                 let cid = hub_peer_mgr.local_core_id().await;
                                 let _ = hub_peer_mgr.events.send(DomainEvent::CoreDisconnected {
                                     core_id: cid,
                                     reason,
+                                });
+                            }
+                            Ok(CoreUpdate::DocWriteStarting) => {
+                                let cid = hub_peer_mgr.local_core_id().await;
+                                let _ = hub_peer_mgr.events.send(DomainEvent::DocSynced {
+                                    core_id: cid,
+                                    machine: None,
+                                    version: None,
+                                });
+                            }
+                            Ok(CoreUpdate::DocWriteCompleted { version }) => {
+                                let cid = hub_peer_mgr.local_core_id().await;
+                                let _ = hub_peer_mgr.events.send(DomainEvent::DocSynced {
+                                    core_id: cid,
+                                    machine: None,
+                                    version: Some(version),
                                 });
                             }
                             _ => {}
@@ -604,15 +645,19 @@ impl Hub {
                         .sync_since_cached(after_seq)
                         .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
                     {
-                        CachedSyncOutcome::Delta { head_seq, events } => Ok(encode_direct_result(
-                            codec,
-                            &SyncDeltaResp {
-                                mode: "delta",
-                                core_id: &core_id,
-                                head_seq,
-                                events: &events,
-                            },
-                        )),
+                        CachedSyncOutcome::Delta { head_seq, events } => {
+                            let cs = self.core_client.snapshot().await;
+                            Ok(encode_direct_result(
+                                codec,
+                                &SyncDeltaResp {
+                                    mode: "delta",
+                                    core_id: &core_id,
+                                    head_seq,
+                                    events: &events,
+                                    machines: &cs.machines,
+                                },
+                            ))
+                        }
                         CachedSyncOutcome::FullSnapshotRequired { tables } => {
                             let cs = self.core_client.snapshot().await;
                             let cleanup = self.last_cleanup.read().await.clone();
@@ -653,6 +698,94 @@ impl Hub {
         .await
     }
 
+    async fn lookup_tab_in_core_doc(&self, tab_id: &str) -> Option<(String, String)> {
+        let cs = self.core_client.snapshot().await;
+        for sp in &cs.spaces {
+            if sp.machine.is_some() {
+                continue;
+            }
+            if let Some(t) = sp.tabs.iter().find(|t| t.id == tab_id) {
+                return Some((sp.id.clone(), t.name.clone()));
+            }
+        }
+        if cs.connected {
+            if let Ok(Some((val, _))) = self.core_client.doc_get_raw("herdr-app").await {
+                if let Some(spaces) = val.get("spaces").and_then(|v| v.as_array()) {
+                    for sp in spaces {
+                        if sp.get("machine").is_some_and(|v| !v.is_null()) {
+                            continue;
+                        }
+                        let sp_id = sp
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(tabs) = sp.get("tabs").and_then(|v| v.as_array()) {
+                            for tb in tabs {
+                                if tb.get("id").and_then(|v| v.as_str()) == Some(tab_id) {
+                                    let tname = tb
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    return Some((sp_id, tname));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Rejects tombstoned threads (`thread_deleted`) and, when a thread is not yet in SQLite,
+    /// checks whether it exists in `herdr-core`'s live `docs.json` (`F-07`).
+    async fn verify_tab_exists_for_upsert(
+        &self,
+        tab_id: &str,
+    ) -> Result<Option<(String, String)>, RpcErr> {
+        if self
+            .store
+            .list_deleted_tabs()
+            .unwrap_or_default()
+            .contains(tab_id)
+        {
+            return Err(RpcErr::new("thread_deleted", "Thread was deleted"));
+        }
+        if let Ok(Some(ex)) = self.store.get_thread(tab_id) {
+            return Ok(Some((ex.space_id, ex.title)));
+        }
+        Ok(self.lookup_tab_in_core_doc(tab_id).await)
+    }
+
+    async fn require_tab_exists_for_upsert(
+        &self,
+        tab_id: &str,
+    ) -> Result<(String, String), RpcErr> {
+        self.verify_tab_exists_for_upsert(tab_id)
+            .await?
+            .ok_or_else(|| RpcErr::new("not_found", format!("Thread not found: {}", tab_id)))
+    }
+
+    async fn sync_settled_doc(&self, tab_id: &str, rec: &ThreadRecord) {
+        if !self.core_client.snapshot().await.connected {
+            return;
+        }
+        let settled = rec.settled;
+        let settled_at = rec.settled_at;
+        let tid_owned = tab_id.to_string();
+        let _ = self
+            .core_client
+            .update_herdr_app_doc(|existed, val| {
+                Ok((
+                    (),
+                    existed && sync_tab_settled_in_doc_value(val, &tid_owned, settled, settled_at),
+                ))
+            })
+            .await;
+    }
+
     async fn execute_local_json(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
@@ -677,8 +810,62 @@ impl Hub {
             DomainRequest::StateSnapshot { .. } | DomainRequest::SyncSince { .. } => {
                 unreachable!("handled in execute_local")
             }
-            DomainRequest::ThreadPin { tab_id, pinned, .. } => {
+            DomainRequest::ThreadPin {
+                tab_id,
+                pinned,
+                resume_if_unloaded,
+                ..
+            } => {
+                validate_compound_resume_flags(Some(pinned), None, false, None, resume_if_unloaded)
+                    .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
+                if pinned && resume_if_unloaded == Some(true) {
+                    if self.store.get_thread(&tab_id).ok().flatten().is_none() {
+                        let tctx = self.transition_ctx_from_store(&[]);
+                        let _ = self.store.transition_thread(
+                            &core_id,
+                            &tab_id,
+                            MutationPolicy::UpsertIfNotDeleted,
+                            Some(&self.events),
+                            |opt| {
+                                let st = opt.unwrap_or_else(|| {
+                                    init_thread_from_doc(
+                                        &tab_id,
+                                        &doc_space_id,
+                                        &doc_title,
+                                        tctx.now_ms,
+                                    )
+                                });
+                                Ok((st, true))
+                            },
+                        );
+                    }
+                    let out = resume_local_thread_locked(
+                        &_tab_guard,
+                        &self.store,
+                        &self.core_client,
+                        &self.events,
+                        &core_id,
+                        &self.paths.app_home,
+                        &tab_id,
+                        CompoundResumeSpec {
+                            pin: true,
+                            resume_if_unloaded,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(map_resume_err)?;
+                    let seq = out
+                        .seq
+                        .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                    self.scheduler_notify.notify_one();
+                    return Ok(json!({ "seq": seq, "thread": out.thread, "resumed": out.resumed }));
+                }
+
                 let tctx = self.transition_ctx_from_store(&[]);
+                let mut settled_changed = false;
                 let (rec, ev_opt) = self
                     .store
                     .transition_thread(
@@ -688,13 +875,27 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let prev_settled = opt
+                                .as_ref()
+                                .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
+                            let st = opt.unwrap_or_else(|| {
+                                init_thread_from_doc(
+                                    &tab_id,
+                                    &doc_space_id,
+                                    &doc_title,
+                                    tctx.now_ms,
+                                )
+                            });
                             let out = apply_event(&st, ThreadEvent::Pin { pinned }, &tctx)?;
+                            settled_changed = prev_settled
+                                != matches!(out.next.shelf, ShelfState::Settled { .. });
                             Ok((out.next, out.changed || is_new))
                         },
                     )
                     .map_err(map_mutation_err)?;
+                if settled_changed {
+                    self.sync_settled_doc(&tab_id, &rec).await;
+                }
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
@@ -705,8 +906,69 @@ impl Hub {
                 tab_id,
                 settled,
                 reason,
+                resume_if_unloaded,
                 ..
             } => {
+                validate_compound_resume_flags(
+                    None,
+                    Some(settled),
+                    false,
+                    None,
+                    resume_if_unloaded,
+                )
+                .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
+
+                if !settled && resume_if_unloaded == Some(true) {
+                    if self.store.get_thread(&tab_id).ok().flatten().is_none() {
+                        let tctx = self.transition_ctx_from_store(&[]);
+                        let _ = self.store.transition_thread(
+                            &core_id,
+                            &tab_id,
+                            MutationPolicy::UpsertIfNotDeleted,
+                            Some(&self.events),
+                            |opt| {
+                                let st = opt.unwrap_or_else(|| {
+                                    init_thread_from_doc(
+                                        &tab_id,
+                                        &doc_space_id,
+                                        &doc_title,
+                                        tctx.now_ms,
+                                    )
+                                });
+                                Ok((st, true))
+                            },
+                        );
+                    }
+                    let out = resume_local_thread_locked(
+                        &_tab_guard,
+                        &self.store,
+                        &self.core_client,
+                        &self.events,
+                        &core_id,
+                        &self.paths.app_home,
+                        &tab_id,
+                        CompoundResumeSpec {
+                            unsettle: true,
+                            resume_if_unloaded,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(map_resume_err)?;
+                    let seq = out
+                        .seq
+                        .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                    self.scheduler_notify.notify_one();
+                    return Ok(json!({
+                        "seq": seq,
+                        "thread": out.thread,
+                        "resumed": out.resumed,
+                        "autoResume": false
+                    }));
+                }
+
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let (live_activity, live_turn) = if settled {
                     let cs = self.core_client.snapshot().await;
@@ -715,6 +977,7 @@ impl Hub {
                 } else {
                     (None, None)
                 };
+                let mut settled_changed = false;
                 let (rec, ev_opt) = self
                     .store
                     .transition_thread(
@@ -724,8 +987,17 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let prev_settled = opt
+                                .as_ref()
+                                .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
+                            let st = opt.unwrap_or_else(|| {
+                                init_thread_from_doc(
+                                    &tab_id,
+                                    &doc_space_id,
+                                    &doc_title,
+                                    tctx.now_ms,
+                                )
+                            });
                             let out = apply_event(
                                 &st,
                                 ThreadEvent::Settle {
@@ -736,10 +1008,16 @@ impl Hub {
                                 },
                                 &tctx,
                             )?;
+                            settled_changed = is_new
+                                || prev_settled
+                                    != matches!(out.next.shelf, ShelfState::Settled { .. });
                             Ok((out.next, out.changed || is_new))
                         },
                     )
                     .map_err(map_mutation_err)?;
+                if settled_changed {
+                    self.sync_settled_doc(&tab_id, &rec).await;
+                }
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
@@ -753,14 +1031,22 @@ impl Hub {
                 Ok(json!({ "seq": seq, "thread": rec, "autoResume": auto_resume }))
             }
             DomainRequest::ThreadSnooze {
-                tab_id, until_ms, ..
+                tab_id,
+                until_ms,
+                resume_if_unloaded,
+                ..
             } => {
+                validate_compound_resume_flags(None, None, true, None, resume_if_unloaded)
+                    .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let unload_snoozed = settings
                     .get("unloadSnoozedWhenIdle")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let mut should_unload = false;
+                let mut settled_changed = false;
                 let (rec, ev_opt) = self
                     .store
                     .transition_thread(
@@ -770,8 +1056,17 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let prev_settled = opt
+                                .as_ref()
+                                .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
+                            let st = opt.unwrap_or_else(|| {
+                                init_thread_from_doc(
+                                    &tab_id,
+                                    &doc_space_id,
+                                    &doc_title,
+                                    tctx.now_ms,
+                                )
+                            });
                             let out = apply_event(
                                 &st,
                                 ThreadEvent::Snooze {
@@ -784,16 +1079,22 @@ impl Hub {
                                 .effects
                                 .iter()
                                 .any(|ef| matches!(ef, ThreadEffect::AutoUnload { .. }));
+                            settled_changed = prev_settled
+                                != matches!(out.next.shelf, ShelfState::Settled { .. });
                             Ok((out.next, out.changed || is_new))
                         },
                     )
                     .map_err(map_mutation_err)?;
+                if settled_changed {
+                    self.sync_settled_doc(&tab_id, &rec).await;
+                }
                 let mut latest = rec;
                 let mut seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 if should_unload {
-                    if let Ok(Some(unload_ev)) = unload_local_thread(
+                    if let Ok(Some(unload_ev)) = unload_local_thread_locked(
+                        &_tab_guard,
                         &self.store,
                         &self.core_client,
                         &self.events,
@@ -812,8 +1113,66 @@ impl Hub {
                 self.scheduler_notify.notify_one();
                 Ok(json!({ "seq": seq, "thread": latest }))
             }
-            DomainRequest::ThreadWake { tab_id, .. } => {
+            DomainRequest::ThreadWake {
+                tab_id,
+                resume_if_unloaded,
+                ..
+            } => {
+                validate_compound_resume_flags(None, None, false, None, resume_if_unloaded)
+                    .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
+                if resume_if_unloaded == Some(true) {
+                    if self.store.get_thread(&tab_id).ok().flatten().is_none() {
+                        let tctx = self.transition_ctx_from_store(&[]);
+                        let _ = self.store.transition_thread(
+                            &core_id,
+                            &tab_id,
+                            MutationPolicy::UpsertIfNotDeleted,
+                            Some(&self.events),
+                            |opt| {
+                                let st = opt.unwrap_or_else(|| {
+                                    init_thread_from_doc(
+                                        &tab_id,
+                                        &doc_space_id,
+                                        &doc_title,
+                                        tctx.now_ms,
+                                    )
+                                });
+                                Ok((st, true))
+                            },
+                        );
+                    }
+                    let out = resume_local_thread_locked(
+                        &_tab_guard,
+                        &self.store,
+                        &self.core_client,
+                        &self.events,
+                        &core_id,
+                        &self.paths.app_home,
+                        &tab_id,
+                        CompoundResumeSpec {
+                            wake: true,
+                            resume_if_unloaded,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(map_resume_err)?;
+                    let seq = out
+                        .seq
+                        .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                    self.scheduler_notify.notify_one();
+                    return Ok(json!({
+                        "seq": seq,
+                        "thread": out.thread,
+                        "resumed": out.resumed,
+                        "autoResume": false
+                    }));
+                }
+
                 let (tctx, settings) = self.transition_ctx_and_settings();
+                let mut settled_changed = false;
                 let (rec, ev_opt) = self
                     .store
                     .transition_thread(
@@ -823,13 +1182,27 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let prev_settled = opt
+                                .as_ref()
+                                .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
+                            let st = opt.unwrap_or_else(|| {
+                                init_thread_from_doc(
+                                    &tab_id,
+                                    &doc_space_id,
+                                    &doc_title,
+                                    tctx.now_ms,
+                                )
+                            });
                             let out = apply_event(&st, ThreadEvent::Wake, &tctx)?;
+                            settled_changed = prev_settled
+                                != matches!(out.next.shelf, ShelfState::Settled { .. });
                             Ok((out.next, out.changed || is_new))
                         },
                     )
                     .map_err(map_mutation_err)?;
+                if settled_changed {
+                    self.sync_settled_doc(&tab_id, &rec).await;
+                }
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
@@ -842,6 +1215,13 @@ impl Hub {
                 Ok(json!({ "seq": seq, "thread": rec, "autoResume": auto_resume }))
             }
             DomainRequest::ThreadDismissWoke { tab_id, .. } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let Some((doc_space_id, doc_title)) =
+                    self.verify_tab_exists_for_upsert(&tab_id).await?
+                else {
+                    let seq = self.store.head_seq().unwrap_or(0);
+                    return Ok(json!({ "seq": seq, "thread": Value::Null }));
+                };
                 let tctx = self.transition_ctx_from_store(&[]);
                 let (rec, ev_opt) = self
                     .store
@@ -851,8 +1231,14 @@ impl Hub {
                         MutationPolicy::UpsertIfNotDeleted,
                         Some(&self.events),
                         |opt| {
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let st = opt.unwrap_or_else(|| {
+                                init_thread_from_doc(
+                                    &tab_id,
+                                    &doc_space_id,
+                                    &doc_title,
+                                    tctx.now_ms,
+                                )
+                            });
                             let out = apply_event(&st, ThreadEvent::DismissWoke, &tctx)?;
                             Ok((out.next, out.changed))
                         },
@@ -864,6 +1250,8 @@ impl Hub {
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
                 let tctx = self.transition_ctx_from_store(&[]);
                 let (rec, ev_opt) = self
                     .store
@@ -874,8 +1262,14 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let st = opt.unwrap_or_else(|| {
+                                init_thread_from_doc(
+                                    &tab_id,
+                                    &doc_space_id,
+                                    &doc_title,
+                                    tctx.now_ms,
+                                )
+                            });
                             let out = apply_event(&st, ThreadEvent::MarkUnread { unread }, &tctx)?;
                             Ok((out.next, out.changed || is_new))
                         },
@@ -889,6 +1283,21 @@ impl Hub {
             DomainRequest::ThreadMarkSeen {
                 tab_id, seen_turn, ..
             } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let meta_opt = self.verify_tab_exists_for_upsert(&tab_id).await?;
+                let (doc_space_id, doc_title) = match meta_opt {
+                    Some(m) => m,
+                    None if seen_turn == 0 => {
+                        let seq = self.store.head_seq().unwrap_or(0);
+                        return Ok(json!({ "seq": seq, "thread": Value::Null }));
+                    }
+                    None => {
+                        return Err(RpcErr::new(
+                            "not_found",
+                            format!("Thread not found: {}", tab_id),
+                        ));
+                    }
+                };
                 let tctx = self.transition_ctx_from_store(&[]);
                 let (rec, ev_opt) = self
                     .store
@@ -898,8 +1307,14 @@ impl Hub {
                         MutationPolicy::UpsertIfNotDeleted,
                         Some(&self.events),
                         |opt| {
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let st = opt.unwrap_or_else(|| {
+                                init_thread_from_doc(
+                                    &tab_id,
+                                    &doc_space_id,
+                                    &doc_title,
+                                    tctx.now_ms,
+                                )
+                            });
                             let out = apply_event(&st, ThreadEvent::MarkSeen { seen_turn }, &tctx)?;
                             Ok((out.next, out.changed))
                         },
@@ -911,6 +1326,32 @@ impl Hub {
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadRename { tab_id, title, .. } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
+                let clean_opt = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let doc_name_str = clean_opt.clone().unwrap_or_default();
+                let mut synced_doc = false;
+                if self.core_client.snapshot().await.connected {
+                    let tid_s = tab_id.clone();
+                    let name_s = doc_name_str.clone();
+                    if self
+                        .core_client
+                        .update_herdr_app_doc(|existed, val| {
+                            Ok((
+                                (),
+                                existed && sync_tab_name_in_doc_value(val, &tid_s, &name_s),
+                            ))
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        synced_doc = true;
+                    }
+                }
                 let tctx = self.transition_ctx_from_store(&[]);
                 let (rec, ev_opt) = self
                     .store
@@ -921,12 +1362,19 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
+                            let st = opt.unwrap_or_else(|| {
+                                init_thread_from_doc(
+                                    &tab_id,
+                                    &doc_space_id,
+                                    &doc_title,
+                                    tctx.now_ms,
+                                )
+                            });
                             let out = apply_event(
                                 &st,
                                 ThreadEvent::Rename {
-                                    title: title.clone(),
+                                    title: clean_opt.clone(),
+                                    synced_tab_name: synced_doc.then(|| doc_name_str.clone()),
                                 },
                                 &tctx,
                             )?;
@@ -940,8 +1388,97 @@ impl Hub {
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadArchive {
-                tab_id, archived, ..
+                tab_id,
+                archived,
+                resume_if_unloaded,
+                ..
             } => {
+                validate_compound_resume_flags(
+                    None,
+                    None,
+                    false,
+                    Some(archived),
+                    resume_if_unloaded,
+                )
+                .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
+
+                if !archived {
+                    if resume_if_unloaded == Some(true) {
+                        if self.store.get_thread(&tab_id).ok().flatten().is_none() {
+                            let tctx = self.transition_ctx_from_store(&[]);
+                            let _ = self.store.transition_thread(
+                                &core_id,
+                                &tab_id,
+                                MutationPolicy::UpsertIfNotDeleted,
+                                Some(&self.events),
+                                |opt| {
+                                    let st = opt.unwrap_or_else(|| {
+                                        init_thread_from_doc(
+                                            &tab_id,
+                                            &doc_space_id,
+                                            &doc_title,
+                                            tctx.now_ms,
+                                        )
+                                    });
+                                    Ok((st, true))
+                                },
+                            );
+                        }
+                        let out = resume_local_thread_locked(
+                            &_tab_guard,
+                            &self.store,
+                            &self.core_client,
+                            &self.events,
+                            &core_id,
+                            &self.paths.app_home,
+                            &tab_id,
+                            CompoundResumeSpec {
+                                unarchive: true,
+                                resume_if_unloaded: Some(true),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .map_err(map_resume_err)?;
+                        let seq = out
+                            .seq
+                            .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                        self.scheduler_notify.notify_one();
+                        return Ok(json!({
+                            "seq": seq,
+                            "thread": out.thread,
+                            "resumed": out.resumed,
+                            "autoResume": false
+                        }));
+                    }
+
+                    // Closed archived tab unarchived with autoResumeOnUnsettle == false (F-06):
+                    // restore tab+space with keep-dormant atomically if absent from live docs.json.
+                    let cs = self.core_client.snapshot().await;
+                    let tab_in_doc = self.lookup_tab_in_core_doc(&tab_id).await.is_some();
+                    if !tab_in_doc && cs.connected {
+                        let (rec, seq_opt) = restore_closed_tab_dormant_locked(
+                            &_tab_guard,
+                            &self.store,
+                            &self.core_client,
+                            &self.events,
+                            &core_id,
+                            &tab_id,
+                        )
+                        .await
+                        .map_err(map_resume_err)?;
+                        let seq = seq_opt.unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                        self.scheduler_notify.notify_one();
+                        return Ok(json!({
+                            "seq": seq,
+                            "thread": rec,
+                            "autoResume": false
+                        }));
+                    }
+                }
+
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let live_activity = if archived {
                     let cs = self.core_client.snapshot().await;
@@ -960,40 +1497,55 @@ impl Hub {
                 };
                 let mut should_unload = false;
                 let mut was_unloaded = false;
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
-                        &tab_id,
-                        MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
-                        |opt| {
-                            let is_new = opt.is_none();
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
-                            was_unloaded = st.dormant.is_unloaded();
-                            let out = apply_event(
-                                &st,
-                                ThreadEvent::Archive {
-                                    archived,
-                                    live_activity: live_activity.clone(),
-                                },
-                                &tctx,
-                            )?;
-                            should_unload = out
-                                .effects
-                                .iter()
-                                .any(|ef| matches!(ef, ThreadEffect::AutoUnload { force: true }));
-                            Ok((out.next, out.changed || is_new))
-                        },
-                    )
-                    .map_err(map_mutation_err)?;
+                let mut settled_changed = false;
+                let (rec, ev_opt) =
+                    self.store
+                        .transition_thread(
+                            &core_id,
+                            &tab_id,
+                            MutationPolicy::UpsertIfNotDeleted,
+                            Some(&self.events),
+                            |opt| {
+                                let is_new = opt.is_none();
+                                let prev_settled = opt
+                                    .as_ref()
+                                    .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
+                                let st = opt.unwrap_or_else(|| {
+                                    init_thread_from_doc(
+                                        &tab_id,
+                                        &doc_space_id,
+                                        &doc_title,
+                                        tctx.now_ms,
+                                    )
+                                });
+                                was_unloaded = st.dormant.is_unloaded();
+                                let out = apply_event(
+                                    &st,
+                                    ThreadEvent::Archive {
+                                        archived,
+                                        live_activity: live_activity.clone(),
+                                    },
+                                    &tctx,
+                                )?;
+                                should_unload = out.effects.iter().any(|ef| {
+                                    matches!(ef, ThreadEffect::AutoUnload { force: true })
+                                });
+                                settled_changed = prev_settled
+                                    != matches!(out.next.shelf, ShelfState::Settled { .. });
+                                Ok((out.next, out.changed || is_new))
+                            },
+                        )
+                        .map_err(map_mutation_err)?;
+                if settled_changed {
+                    self.sync_settled_doc(&tab_id, &rec).await;
+                }
                 let mut latest = rec;
                 let mut seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 if should_unload {
-                    if let Ok(Some(unload_ev)) = unload_local_thread(
+                    if let Ok(Some(unload_ev)) = unload_local_thread_locked(
+                        &_tab_guard,
                         &self.store,
                         &self.core_client,
                         &self.events,
@@ -1019,7 +1571,7 @@ impl Hub {
                 Ok(json!({ "seq": seq, "thread": latest, "autoResume": auto_resume }))
             }
             DomainRequest::ThreadDelete { tab_id, .. } => {
-                // Gather workspace/pane metadata BEFORE deleting row+snapshot from SQLite.
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 let existing_meta = self.store.get_thread(&tab_id).ok().flatten();
                 let cs = self.core_client.snapshot().await;
                 let settings = self.store.get_settings_map().unwrap_or_default();
@@ -1035,48 +1587,70 @@ impl Hub {
                         .find(|p| p.tab == tab_id && !p.cwd.is_empty())
                         .map(|p| p.cwd.clone());
                 }
-                if folder.is_none() {
-                    folder = cs
-                        .spaces
-                        .iter()
-                        .find(|sp| sp.tabs.iter().any(|t| t.id == tab_id))
-                        .map(|sp| sp.folder.clone());
+                let sp_folder = cs
+                    .spaces
+                    .iter()
+                    .find(|sp| sp.tabs.iter().any(|t| t.id == tab_id))
+                    .map(|sp| sp.folder.clone())
+                    .unwrap_or_default();
+                if folder.is_none() && !sp_folder.is_empty() {
+                    folder = Some(sp_folder.clone());
                 }
 
-                // Atomically persist tombstone and broadcast delete_thread BEFORE killing terminals
-                // or removing worktrees so the background reconciler can never resurrect this tab.
-                let ev = self
-                    .store
-                    .delete_thread_with_bus(&core_id, &tab_id, true, Some(&self.events))
-                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                let mut seen_terms = BTreeSet::new();
-                for p in cs.panes.iter().filter(|p| p.tab == tab_id) {
-                    if let Some(ref tid) = p.terminal {
-                        if seen_terms.insert(tid.clone()) {
-                            let _ = self.core_client.kill_terminal(tid).await;
-                            let _ = self.core_client.rm_terminal(tid).await;
-                        }
-                    }
-                }
+                let gi = folder.as_deref().and_then(|cwd_p| {
+                    let norm_p = normalize_folder(cwd_p);
+                    self.store
+                        .get_git_cache(cwd_p)
+                        .ok()
+                        .flatten()
+                        .or_else(|| self.store.get_git_cache(&norm_p).ok().flatten())
+                        .or_else(|| {
+                            (!sp_folder.is_empty())
+                                .then(|| self.store.get_git_cache(&sp_folder).ok().flatten())
+                                .flatten()
+                        })
+                });
+
+                let outcome = delete_local_thread_locked(
+                    &_tab_guard,
+                    &self.store,
+                    &self.core_client,
+                    &self.events,
+                    &core_id,
+                    &tab_id,
+                    true,
+                )
+                .await
+                .map_err(map_delete_err)?;
+
                 let mut wt_reason: &'static str = "no-folder";
                 if let Some(ref cwd_path) = folder {
-                    let wc_rule = settings
-                        .get("worktreeCleanup")
-                        .cloned()
-                        .unwrap_or(json!({}));
-                    let sp_folder = cs
-                        .spaces
-                        .iter()
-                        .find(|sp| sp.tabs.iter().any(|t| t.id == tab_id))
-                        .map(|sp| sp.folder.clone())
-                        .unwrap_or_default();
-                    let eff_rule =
-                        resolve_project_cleanup_rule(&wc_rule, &settings, &[cwd_path, &sp_folder]);
+                    let wc_rule = normalized_global_cleanup_rule(&settings);
+                    let main_root = gi.as_ref().and_then(|g| {
+                        main_repo_root_from_common_dir(&g.root, g.common_dir.as_deref())
+                    });
+                    let eff_rule = match (gi.as_ref(), main_root.as_deref()) {
+                        (Some(g), Some(mr)) => resolve_project_cleanup_rule(
+                            &wc_rule,
+                            &settings,
+                            &[cwd_path, &g.root, mr, &sp_folder],
+                        ),
+                        (Some(g), None) => resolve_project_cleanup_rule(
+                            &wc_rule,
+                            &settings,
+                            &[cwd_path, &g.root, &sp_folder],
+                        ),
+                        (None, _) => resolve_project_cleanup_rule(
+                            &wc_rule,
+                            &settings,
+                            &[cwd_path, &sp_folder],
+                        ),
+                    };
                     let mode_on = eff_rule
                         .get("mode")
                         .and_then(|v| v.as_str())
                         .unwrap_or("off")
-                        != "off";
+                        == "custom";
                     if mode_on
                         && eff_rule
                             .get("worktreeOnDelete")
@@ -1086,7 +1660,6 @@ impl Hub {
                         let keep_when = eff_rule
                             .get("worktreeKeepWhen")
                             .and_then(|v| v.as_str())
-                            .or_else(|| wc_rule.get("worktreeKeepWhen").and_then(|v| v.as_str()))
                             .unwrap_or("uncommitted-changes");
                         let (_, reason) = maybe_remove_worktree(cwd_path, keep_when).await;
                         wt_reason = reason;
@@ -1095,14 +1668,25 @@ impl Hub {
                     }
                 }
                 self.scheduler_notify.notify_one();
-                if let Some(ev) = ev {
-                    Ok(json!({ "seq": ev.seq, "deleted": true, "worktree_cleanup": wt_reason }))
+                if let Some(seq) = outcome.seq {
+                    Ok(json!({
+                        "seq": seq,
+                        "deleted": outcome.deleted,
+                        "killed_terminals": outcome.killed_terminals,
+                        "worktree_cleanup": wt_reason,
+                    }))
                 } else {
-                    Ok(json!({ "deleted": false, "worktree_cleanup": wt_reason }))
+                    Ok(json!({
+                        "deleted": outcome.deleted,
+                        "killed_terminals": outcome.killed_terminals,
+                        "worktree_cleanup": wt_reason,
+                    }))
                 }
             }
             DomainRequest::ThreadUnload { tab_id, force, .. } => {
-                let unloaded_ev = unload_local_thread(
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let unloaded_ev = unload_local_thread_locked(
+                    &_tab_guard,
                     &self.store,
                     &self.core_client,
                     &self.events,
@@ -1119,219 +1703,65 @@ impl Hub {
                 }))
             }
             DomainRequest::ThreadAckDormantPane { tab_id, .. } => {
-                let tctx = self.transition_ctx_from_store(&[]);
-                let existing_pending = self
-                    .store
-                    .get_thread(&tab_id)
-                    .ok()
-                    .flatten()
-                    .map(|m| m.pending_close_panes)
-                    .unwrap_or_default();
-                let cs = self.core_client.snapshot().await;
-                let mut terms_to_rm: BTreeSet<String> = existing_pending
-                    .iter()
-                    .filter_map(|p| p.terminal.clone())
-                    .collect();
-                for p in cs.panes.iter().filter(|p| p.tab == tab_id) {
-                    if let Some(ref tid) = p.terminal {
-                        if cs
-                            .terminals
-                            .get(tid)
-                            .is_some_and(|t| t.term_state == "finished")
-                        {
-                            terms_to_rm.insert(tid.clone());
-                        }
-                    }
-                }
-                for tid in terms_to_rm {
-                    let _ = self.core_client.rm_terminal(&tid).await;
-                }
-                let (rec, ev_opt) = self
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let (rec_opt, _) = self
                     .store
                     .transition_thread(
                         &core_id,
                         &tab_id,
-                        MutationPolicy::UpsertIfNotDeleted,
+                        MutationPolicy::ExistingOnly,
                         Some(&self.events),
                         |opt| {
-                            let is_new = opt.is_none();
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
-                            let out = apply_event(&st, ThreadEvent::AckDormantPane, &tctx)?;
-                            Ok((out.next, out.changed || is_new))
+                            let st = opt.ok_or_else(|| DomainError::NotFound(tab_id.clone()))?;
+                            Ok((st, false))
                         },
                     )
-                    .map_err(map_mutation_err)?;
-                let seq = ev_opt
-                    .map(|e| e.seq)
-                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                Ok(json!({ "seq": seq, "thread": rec }))
+                    .map_or_else(
+                        |_| (self.store.get_thread(&tab_id).ok().flatten(), None),
+                        |(r, e)| (Some(r), e),
+                    );
+                let seq = self.store.head_seq().unwrap_or(0);
+                Ok(json!({ "seq": seq, "thread": rec_opt }))
             }
             DomainRequest::ThreadResume {
                 tab_id,
+                unsettle,
+                unarchive,
+                wake,
+                pin,
                 fallback_snapshot,
                 ..
             } => {
-                let existing_pre = self.store.get_thread(&tab_id).ok().flatten();
-                if let Some(ref m) = existing_pre {
-                    if !m.pending_close_panes.is_empty() {
-                        let cs = self.core_client.snapshot().await;
-                        for pcp in &m.pending_close_panes {
-                            if let Some(ref tid) = pcp.terminal {
-                                let should_rm = cs
-                                    .terminals
-                                    .get(tid)
-                                    .map(|t| t.term_state == "finished")
-                                    .unwrap_or(true);
-                                if should_rm {
-                                    let _ = self.core_client.rm_terminal(tid).await;
-                                }
-                            }
-                        }
-                    }
-                }
-                let mut fb_snap =
-                    fallback_snapshot.and_then(|v| parse_fallback_snapshot(&tab_id, v));
-                let existing_snap = existing_pre.and_then(|m| m.snapshot);
-                let (fb_sf, ex_sf, sec_files): (Option<String>, Option<String>, Vec<String>) = (
-                    fb_snap
-                        .as_ref()
-                        .filter(|s| !s.session_file.trim().is_empty() && !s.session_file_exists)
-                        .map(|s| s.session_file.clone()),
-                    existing_snap
-                        .as_ref()
-                        .filter(|s| !s.session_file.trim().is_empty() && !s.session_file_exists)
-                        .map(|s| s.session_file.clone()),
-                    existing_snap
-                        .as_ref()
-                        .map(|s| {
-                            s.secondary_panes
-                                .iter()
-                                .map(|p| {
-                                    if !p.session_file.trim().is_empty() && !p.session_file_exists {
-                                        p.session_file.clone()
-                                    } else {
-                                        String::new()
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                );
-                let (fb_exists, ex_exists, sec_exists) = if fb_sf.is_some()
-                    || ex_sf.is_some()
-                    || sec_files.iter().any(|s| !s.is_empty())
-                {
-                    tokio::task::spawn_blocking(move || {
-                        let chk =
-                            |raw: &str| expand_tilde_nonempty(raw).is_some_and(|p| p.is_file());
-                        (
-                            fb_sf.as_deref().is_some_and(chk),
-                            ex_sf.as_deref().is_some_and(chk),
-                            sec_files
-                                .iter()
-                                .map(|s| !s.is_empty() && chk(s))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .await
-                    .unwrap_or_default()
-                } else {
-                    (false, false, Vec::new())
-                };
-                if fb_exists {
-                    if let Some(ref mut fb) = fb_snap {
-                        fb.session_file_exists = true;
-                    }
-                }
-                let tctx = self.transition_ctx_from_store(&[]);
-                let home_cwd = clean_display_path(&home_dir());
-                let (rec, ev_opt) = self
-                    .store
-                    .transition_thread(
-                        &core_id,
-                        &tab_id,
-                        MutationPolicy::UpsertIfNotDeleted,
-                        Some(&self.events),
-                        |opt| {
-                            let is_new = opt.is_none();
-                            let st = opt
-                                .unwrap_or_else(|| ThreadState::new_default(&tab_id, tctx.now_ms));
-                            let mut out = apply_event(
-                                &st,
-                                ThreadEvent::Resume {
-                                    fallback_snapshot: fb_snap.clone(),
-                                    home_cwd: home_cwd.clone(),
-                                    extra_panes: Vec::new(),
-                                },
-                                &tctx,
-                            )?;
-                            if let Some(ref mut sn) = out.next.snapshot {
-                                if ex_exists {
-                                    sn.session_file_exists = true;
-                                }
-                                for (idx, sp_pane) in sn.secondary_panes.iter_mut().enumerate() {
-                                    if sec_exists.get(idx).copied().unwrap_or(false) {
-                                        sp_pane.session_file_exists = true;
-                                    }
-                                }
-                            }
-                            let changed = out.changed || is_new || ex_exists;
-                            Ok((out.next, changed))
-                        },
-                    )
-                    .map_err(map_mutation_err)?;
-                let seq = ev_opt
-                    .map(|e| e.seq)
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                let fb_snap = fallback_snapshot.and_then(|v| parse_fallback_snapshot(&tab_id, v));
+                let out = resume_local_thread_locked(
+                    &_tab_guard,
+                    &self.store,
+                    &self.core_client,
+                    &self.events,
+                    &core_id,
+                    &self.paths.app_home,
+                    &tab_id,
+                    CompoundResumeSpec {
+                        unsettle,
+                        unarchive,
+                        wake,
+                        pin,
+                        snooze_expired: false,
+                        resume_if_unloaded: Some(true),
+                        fallback_snapshot: fb_snap,
+                    },
+                )
+                .await
+                .map_err(map_resume_err)?;
+                let seq = out
+                    .seq
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                let snap = rec.snapshot.clone().unwrap_or_else(|| ThreadSnapshot {
-                    tab_id: tab_id.clone(),
-                    agent: "shell".into(),
-                    cwd: home_cwd,
-                    title: rec.title.clone(),
-                    captured_at: tctx.now_ms,
-                    ..Default::default()
-                });
-                let argv = build_resume_command(&snap, &self.paths.app_home);
-                let secondary_commands: Vec<Value> = snap
-                    .secondary_panes
-                    .iter()
-                    .map(|sp_pane| {
-                        let sec_snap = ThreadSnapshot {
-                            tab_id: tab_id.clone(),
-                            agent: sp_pane.agent.clone(),
-                            machine: None,
-                            session_id: sp_pane.session_id.clone(),
-                            session_file: sp_pane.session_file.clone(),
-                            session_file_exists: sp_pane.session_file_exists,
-                            cwd: if sp_pane.cwd.trim().is_empty() {
-                                snap.cwd.clone()
-                            } else {
-                                sp_pane.cwd.clone()
-                            },
-                            branch: sp_pane.branch.clone().or_else(|| snap.branch.clone()),
-                            is_scratch: snap.is_scratch,
-                            title: sp_pane.title.clone(),
-                            preview_lines: Vec::new(),
-                            captured_at: snap.captured_at,
-                            secondary_panes: Vec::new(),
-                        };
-                        let sec_argv = build_resume_command(&sec_snap, &self.paths.app_home);
-                        json!({
-                            "agent": sec_snap.agent,
-                            "cwd": sec_snap.cwd,
-                            "title": sec_snap.title,
-                            "argv": sec_argv,
-                        })
-                    })
-                    .collect();
+                self.scheduler_notify.notify_one();
                 Ok(json!({
+                    "resumed": out.resumed,
                     "seq": seq,
-                    "argv": argv,
-                    "cwd": snap.cwd,
-                    "snapshot": snap,
-                    "thread": rec,
-                    "secondary_commands": secondary_commands,
+                    "thread": out.thread,
                 }))
             }
             DomainRequest::ProjectUpsert {
@@ -1518,9 +1948,11 @@ impl Hub {
                 }
             }
             DomainRequest::SettingsUpdate { patch, .. } => {
+                let validated = validate_settings_patch(&patch)
+                    .map_err(|e| RpcErr::new("invalid_params", e.to_string()))?;
                 let ev = self
                     .store
-                    .update_settings_patch_with_bus(&core_id, &patch, Some(&self.events))
+                    .update_settings_patch_with_bus(&core_id, &validated, Some(&self.events))
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 self.scheduler_notify.notify_one();
                 let mut clean_settings = ev.payload.clone();
@@ -1644,6 +2076,12 @@ impl Hub {
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 Ok(res)
             }
+            DomainRequest::FsBranches { folder, .. } => {
+                let res = tokio::task::spawn_blocking(move || list_branches(&folder))
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(res)
+            }
             DomainRequest::EnvProbeAgents { .. } => {
                 let res = tokio::task::spawn_blocking(probe_agents)
                     .await
@@ -1686,7 +2124,7 @@ impl Hub {
                     .ok()
                     .and_then(|m| m.get("prPollSeconds").and_then(|v| v.as_i64()))
                     .unwrap_or(60)
-                    .clamp(10, 3600);
+                    .clamp(5, 3600);
                 let res = self
                     .git_pr
                     .refresh_folders_detailed(
@@ -1711,6 +2149,7 @@ impl Hub {
                     &self.core_client,
                     &self.events,
                     &core_id,
+                    &self.tab_locks,
                     force,
                 )
                 .await;
@@ -1889,6 +2328,35 @@ impl Hub {
     }
 }
 
+fn init_thread_from_doc(tab_id: &str, space_id: &str, tab_title: &str, now_ms: i64) -> ThreadState {
+    let mut st = ThreadState::new_default(tab_id, now_ms);
+    if !space_id.trim().is_empty() {
+        st.space_id = space_id.trim().to_string();
+    }
+    let trimmed = tab_title.trim();
+    if !trimmed.is_empty() && !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        st.title = trimmed.to_string();
+    }
+    st
+}
+
+fn map_resume_err(e: ResumeError) -> RpcErr {
+    match e {
+        ResumeError::InvalidInput(msg) => RpcErr::new("invalid_params", msg),
+        ResumeError::NotFound(msg) => RpcErr::new("not_found", msg),
+        ResumeError::Deleted => RpcErr::new("thread_deleted", "Thread was deleted"),
+        ResumeError::CoreDisconnected(msg) => RpcErr::new("core_disconnected", msg),
+        ResumeError::Internal(msg) => RpcErr::new("internal_error", msg),
+    }
+}
+
+fn map_delete_err(e: DeleteThreadError) -> RpcErr {
+    match e {
+        DeleteThreadError::CoreDisconnected(msg) => RpcErr::new("core_disconnected", msg),
+        DeleteThreadError::Internal(msg) => RpcErr::new("internal_error", msg),
+    }
+}
+
 fn map_mutation_err(e: StoreMutationError) -> RpcErr {
     match e {
         StoreMutationError::Store(se) => RpcErr::new("internal_error", se.to_string()),
@@ -1953,6 +2421,10 @@ fn parse_fallback_snapshot(tab_id: &str, val: Value) -> Option<ThreadSnapshot> {
         .or_else(|| obj.get("secondary_panes"))
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let pane_layout = obj
+        .get("paneLayout")
+        .or_else(|| obj.get("pane_layout"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
     Some(ThreadSnapshot {
         tab_id: {
             let t = get_s("tabId", "tab_id");
@@ -1991,7 +2463,32 @@ fn parse_fallback_snapshot(tab_id: &str, val: Value) -> Option<ThreadSnapshot> {
             .and_then(|v| v.as_i64())
             .unwrap_or(0),
         secondary_panes,
+        pane_layout,
     })
+}
+
+fn alias_project_keys_in_settings_obj(obj: &mut Map<String, Value>, alias: &str) {
+    let prefix = format!("{}::", alias);
+    if let Some(Value::Array(arr)) = obj.get_mut("projectOrder") {
+        for item in arr.iter_mut() {
+            if let Some(s) = item.as_str().map(str::to_string) {
+                if let Some(rest) = s.strip_prefix("local::") {
+                    *item = Value::String(format!("{}{}", prefix, rest));
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(ov)) = obj.get_mut("projectCleanupOverrides") {
+        let old = std::mem::take(ov);
+        for (k, v) in old {
+            let nk = if let Some(rest) = k.strip_prefix("local::") {
+                format!("{}{}", prefix, rest)
+            } else {
+                k
+            };
+            ov.insert(nk, v);
+        }
+    }
 }
 
 fn stamp_forwarded_response(res: &mut Value, alias: &str) {
@@ -2004,6 +2501,22 @@ fn stamp_forwarded_response(res: &mut Value, alias: &str) {
             *snap_val = serde_json::to_value(snap).unwrap_or_else(|_| snap_val.clone());
         } else if let Some(snap_obj) = snap_val.as_object_mut() {
             snap_obj.insert("machine".into(), Value::String(alias.to_string()));
+            if let Some(s_obj) = snap_obj.get_mut("settings").and_then(|v| v.as_object_mut()) {
+                alias_project_keys_in_settings_obj(s_obj, alias);
+            }
+            for ov_key in ["settings_overrides", "settingsOverrides"] {
+                if let Some(ov_obj) = snap_obj.get_mut(ov_key).and_then(|v| v.as_object_mut()) {
+                    alias_project_keys_in_settings_obj(ov_obj, alias);
+                }
+            }
+        }
+    }
+    if let Some(settings_obj) = obj.get_mut("settings").and_then(|v| v.as_object_mut()) {
+        alias_project_keys_in_settings_obj(settings_obj, alias);
+    }
+    for ov_key in ["settings_overrides", "settingsOverrides"] {
+        if let Some(ov_obj) = obj.get_mut(ov_key).and_then(|v| v.as_object_mut()) {
+            alias_project_keys_in_settings_obj(ov_obj, alias);
         }
     }
     if let Some(snap_obj) = obj
@@ -2028,6 +2541,10 @@ fn stamp_forwarded_response(res: &mut Value, alias: &str) {
 
 fn stamp_machine_alias(snap: &mut MachineStateSnapshot, alias: &str) {
     snap.machine = Some(alias.to_string());
+    if let Some(settings_obj) = snap.settings.as_object_mut() {
+        alias_project_keys_in_settings_obj(settings_obj, alias);
+    }
+    alias_project_keys_in_settings_obj(&mut snap.settings_overrides, alias);
     for proj in snap.projects.values_mut() {
         proj.machine = Some(alias.to_string());
     }
@@ -2048,6 +2565,15 @@ fn stamp_patch_payload_machine(kind: &str, payload: &mut Value, alias: &str) {
     if let Some(obj) = payload.as_object_mut() {
         if kind == "upsert_project" || kind == "upsert_git_cache" || kind == "upsert_pr_cache" {
             obj.insert("machine".into(), Value::String(alias.to_string()));
+        }
+        if kind == "update_settings" {
+            alias_project_keys_in_settings_obj(obj, alias);
+            if let Some(ov_obj) = obj
+                .get_mut("__settingsOverrides")
+                .and_then(|v| v.as_object_mut())
+            {
+                alias_project_keys_in_settings_obj(ov_obj, alias);
+            }
         }
         if let Some(snap_obj) = obj.get_mut("snapshot").and_then(|s| s.as_object_mut()) {
             snap_obj.insert("machine".into(), Value::String(alias.to_string()));
@@ -2137,9 +2663,11 @@ fn apply_remote_patch_to_snapshot(
         "update_settings" if payload.is_object() => {
             if let Some(obj) = payload.as_object() {
                 let mut clean = obj.clone();
-                if let Some(Value::Object(ov)) = clean.remove("__settingsOverrides") {
+                if let Some(Value::Object(mut ov)) = clean.remove("__settingsOverrides") {
+                    alias_project_keys_in_settings_obj(&mut ov, alias);
                     snap.settings_overrides = ov;
                 }
+                alias_project_keys_in_settings_obj(&mut clean, alias);
                 snap.settings = Value::Object(clean);
             }
         }
@@ -2850,6 +3378,16 @@ async fn run_ssh_peer_loop(
                                     emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, entity_id, payload).await;
                                 }
                             }
+                        } else if ev_name == "doc.synced" {
+                            let ver = v
+                                .get("data")
+                                .and_then(|d| d.get("version"))
+                                .and_then(|x| x.as_u64());
+                            let _ = hub.events.send(DomainEvent::DocSynced {
+                                core_id: core_id.clone(),
+                                machine: Some(local_alias.clone()),
+                                version: ver,
+                            });
                         } else if ev_name == "sync.reset_required" {
                             synced_initial = false;
                             buffered_patches.clear();
@@ -2944,6 +3482,7 @@ impl Hub {
             core_client,
             git_pr,
             events,
+            tab_locks: Arc::new(TabLockRegistry::new()),
             local_core_id: RwLock::new("core-local".into()),
             cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
             scheduler_notify: Arc::new(Notify::new()),
@@ -3335,6 +3874,7 @@ mod tests {
             core_client,
             git_pr,
             events,
+            tab_locks: Arc::new(TabLockRegistry::new()),
             local_core_id: RwLock::new("core-local".into()),
             cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
             scheduler_notify: Arc::new(Notify::new()),
@@ -3361,6 +3901,7 @@ mod tests {
                     tab_id: "tb-blk".into(),
                     settled: true,
                     reason: Some("manual".into()),
+                    resume_if_unloaded: None,
                 },
             )
             .await
@@ -3437,6 +3978,7 @@ mod tests {
             core_client,
             git_pr,
             events,
+            tab_locks: Arc::new(TabLockRegistry::new()),
             local_core_id: RwLock::new("core-local".into()),
             cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
             scheduler_notify: Arc::new(Notify::new()),
@@ -3622,53 +4164,36 @@ mod tests {
 
     #[tokio::test]
     async fn test_thread_archive_rejects_busy_and_resume_unarchives_dormant() {
-        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab, CoreTerminal};
-
         let store = Arc::new(Store::open_in_memory().expect("mem store"));
         let events = EventBus::new(64);
-        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
-        let mut terms = BTreeMap::new();
-        terms.insert(
-            "t-busy".into(),
-            CoreTerminal {
-                address: "t-busy".into(),
-                status: "working".into(),
-                term_state: "live".into(),
-                turn: 1,
-                agent: "claude".into(),
-                ..Default::default()
-            },
-        );
-        core_client
-            .set_snapshot_for_test(CoreSnapshot {
-                core_id: Some("core-local".into()),
-                connected: true,
-                terminals: terms,
-                spaces: vec![CoreSpace {
-                    id: "sp1".into(),
-                    name: "repo".into(),
-                    folder: "/tmp/repo".into(),
-                    tabs: vec![CoreTab {
-                        id: "tb-arch".into(),
-                        space_id: "sp1".into(),
-                        index: 1,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }],
-                panes: vec![CorePane {
-                    pane: "p1".into(),
-                    tab: "tb-arch".into(),
-                    space: "sp1".into(),
-                    terminal: Some("t-busy".into()),
-                    status: "working".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-            .await;
-
         let tmp = tempfile::tempdir().expect("tempdir");
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": tmp.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-arch",
+                        "name": "arch",
+                        "index": 1,
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t-busy" } }
+                    }]
+                }],
+                "focused_tab": "tb-arch"
+            }),
+            vec![json!({
+                "address": "t-busy",
+                "status": "working",
+                "term_state": "live",
+                "turn": 1,
+                "agent": "claude",
+                "cwd": tmp.path().to_string_lossy()
+            })],
+        );
+        core_client.refresh_all().await.expect("refresh mock core");
+
         let hub = make_test_hub(
             Arc::clone(&store),
             Arc::clone(&core_client),
@@ -3685,54 +4210,30 @@ mod tests {
                     target: TargetSpec::default(),
                     tab_id: "tb-arch".into(),
                     archived: true,
+                    resume_if_unloaded: None,
                 },
             )
             .await
             .expect_err("busy thread archive must fail");
         assert_eq!(err.code, "thread_busy");
 
-        // Switch live status to completed, clear panes -> archive dormant thread cleanly -> resume unarchives
-        let mut terms2 = BTreeMap::new();
-        terms2.insert(
-            "t-busy".into(),
-            CoreTerminal {
-                address: "t-busy".into(),
-                status: "completed".into(),
-                term_state: "live".into(),
-                turn: 1,
-                agent: "claude".into(),
-                ..Default::default()
-            },
-        );
-        core_client
-            .set_snapshot_for_test(CoreSnapshot {
-                core_id: Some("core-local".into()),
-                connected: true,
-                terminals: terms2,
-                spaces: vec![CoreSpace {
-                    id: "sp1".into(),
-                    name: "repo".into(),
-                    folder: "/tmp/repo".into(),
-                    tabs: vec![CoreTab {
-                        id: "tb-arch".into(),
-                        space_id: "sp1".into(),
-                        index: 1,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }],
-                panes: vec![CorePane {
-                    pane: "p1".into(),
-                    tab: "tb-arch".into(),
-                    space: "sp1".into(),
-                    terminal: Some("t-busy".into()),
-                    status: "completed".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-            .await;
-        // Mark archived (AutoUnload won't kill without live socket, so also seed secondary pane + dormant directly via store transition or check archived state)
+        // Switch live status to completed -> archive unloads cleanly -> compound resume unarchives & spawns
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.insert(
+                "t-busy".into(),
+                json!({
+                    "address": "t-busy",
+                    "status": "completed",
+                    "term_state": "live",
+                    "turn": 1,
+                    "agent": "claude",
+                    "cwd": tmp.path().to_string_lossy()
+                }),
+            );
+        }
+        core_client.refresh_all().await.expect("refresh completed");
+
         let _ = hub
             .execute_local_json(
                 codec.as_ref(),
@@ -3741,6 +4242,7 @@ mod tests {
                     target: TargetSpec::default(),
                     tab_id: "tb-arch".into(),
                     archived: true,
+                    resume_if_unloaded: None,
                 },
             )
             .await
@@ -3759,10 +4261,14 @@ mod tests {
                 DomainRequest::ThreadResume {
                     target: TargetSpec::default(),
                     tab_id: "tb-arch".into(),
+                    unsettle: false,
+                    unarchive: true,
+                    wake: false,
+                    pin: false,
                     fallback_snapshot: Some(json!({
                         "agent": "codex",
-                        "cwd": "/tmp/repo",
-                        "secondaryPanes": [{ "agent": "shell", "cwd": "/tmp/repo" }]
+                        "cwd": tmp.path().to_string_lossy(),
+                        "secondaryPanes": [{ "agent": "shell", "cwd": tmp.path().to_string_lossy() }]
                     })),
                 },
             )
@@ -3770,7 +4276,13 @@ mod tests {
             .expect("resume unarchives");
         assert!(resumed["thread"]["archivedAt"].is_null());
         assert_eq!(resumed["thread"]["unloaded"], json!(false));
-        assert_eq!(resumed["secondary_commands"].as_array().unwrap().len(), 1);
+        let st = mock.state.lock().unwrap();
+        let run_count = st.calls.iter().filter(|(m, _)| m == "terminal.run").count();
+        assert!(
+            run_count >= 2,
+            "expected lead + secondary terminal.run calls, got {}",
+            run_count
+        );
     }
 
     #[test]
@@ -3844,5 +4356,556 @@ mod tests {
         );
         assert!(local_res.get("snapshot").is_some());
         assert!(local_res.get("machines").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_f07_hub_materializes_doc_tab_rejects_missing_and_tombstones() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-f07",
+                    "name": "repo",
+                    "folder": tmp.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-doc",
+                        "name": "Doc Thread",
+                        "index": 1,
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } }
+                    }]
+                }],
+                "focused_tab": "tb-doc"
+            }),
+            vec![json!({
+                "address": "t1",
+                "status": null,
+                "term_state": "live",
+                "cwd": tmp.path().to_string_lossy()
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+        let hub = make_test_hub(
+            Arc::clone(&store),
+            Arc::clone(&core_client),
+            events,
+            tmp.path(),
+        );
+        let codec = codec_for(1).expect("codec v1");
+
+        let err_missing = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadPin {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-absent".into(),
+                    pinned: true,
+                    resume_if_unloaded: None,
+                },
+            )
+            .await
+            .expect_err("absent tab must return not_found");
+        assert_eq!(err_missing.code, "not_found");
+        assert!(store.get_thread("tb-absent").unwrap().is_none());
+
+        let pinned = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadPin {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-doc".into(),
+                    pinned: true,
+                    resume_if_unloaded: None,
+                },
+            )
+            .await
+            .expect("doc tab materializes on pin");
+        assert!(pinned["thread"]["pinnedAt"].as_i64().is_some());
+        assert_eq!(pinned["thread"]["spaceId"], json!("sp-f07"));
+
+        let del = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadDelete {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-doc".into(),
+                },
+            )
+            .await
+            .expect("delete ok");
+        assert_eq!(del["deleted"], json!(true));
+
+        let err_tomb = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadPin {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-doc".into(),
+                    pinned: false,
+                    resume_if_unloaded: None,
+                },
+            )
+            .await
+            .expect_err("tombstoned tab must reject");
+        assert_eq!(err_tomb.code, "thread_deleted");
+    }
+
+    #[tokio::test]
+    async fn test_compound_resume_flags_and_validation_errors() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": tmp.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-cmp",
+                        "name": "Compound",
+                        "index": 1,
+                        "settled": true,
+                        "settled_at": 1000,
+                        "root": {
+                            "id": "p1",
+                            "type": "block",
+                            "content": {
+                                "mod": "keep-dormant",
+                                "props": { "tabId": "tb-cmp" }
+                            }
+                        }
+                    }]
+                }],
+                "focused_tab": "tb-cmp"
+            }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let rec = ThreadRecord {
+            id: "tb-cmp".into(),
+            space_id: "sp1".into(),
+            title: "Compound".into(),
+            title_source: "manual".into(),
+            settled: true,
+            settled_at: Some(1000),
+            snoozed_until: Some(now_ms() + 60_000),
+            archived_at: Some(1000),
+            unloaded: true,
+            dormant_pane_synced: true,
+            updated_at: 1000,
+            snapshot: Some(ThreadSnapshot {
+                agent: "codex".into(),
+                cwd: tmp.path().to_string_lossy().to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store.upsert_thread(&rec).unwrap();
+
+        let hub = make_test_hub(
+            Arc::clone(&store),
+            Arc::clone(&core_client),
+            events,
+            tmp.path(),
+        );
+        let codec = codec_for(1).expect("codec v1");
+
+        let bad_settle = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadSettle {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-cmp".into(),
+                    settled: true,
+                    reason: None,
+                    resume_if_unloaded: Some(true),
+                },
+            )
+            .await
+            .expect_err("settle=true + resume_if_unloaded=true must fail");
+        assert_eq!(bad_settle.code, "invalid_params");
+
+        let bad_arch = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadArchive {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-cmp".into(),
+                    archived: true,
+                    resume_if_unloaded: Some(true),
+                },
+            )
+            .await
+            .expect_err("archive=true + resume_if_unloaded=true must fail");
+        assert_eq!(bad_arch.code, "invalid_params");
+
+        let res = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadResume {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-cmp".into(),
+                    unsettle: true,
+                    unarchive: true,
+                    wake: true,
+                    pin: true,
+                    fallback_snapshot: Some(json!({
+                        "agent": "codex",
+                        "cwd": tmp.path().to_string_lossy(),
+                        "secondaryPanes": [{ "agent": "shell", "cwd": tmp.path().to_string_lossy() }]
+                    })),
+                },
+            )
+            .await
+            .expect("compound resume succeeds");
+        assert_eq!(res["resumed"], json!(true));
+        assert_eq!(res["thread"]["settled"], json!(false));
+        assert!(res["thread"]["pinnedAt"].as_i64().is_some());
+        assert_eq!(res["thread"]["unloaded"], json!(false));
+        assert!(res["thread"]["snoozeUntil"].is_null());
+        assert!(res["thread"]["archivedAt"].is_null());
+
+        let st = mock.state.lock().unwrap();
+        assert_eq!(st.doc["spaces"][0]["tabs"][0]["settled"], json!(false));
+        assert!(st.calls.iter().filter(|(m, _)| m == "terminal.run").count() >= 2);
+    }
+
+    #[tokio::test]
+    async fn test_thread_delete_refuses_unarchived_when_core_disconnected_but_allows_archived() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec = codec_for(1).expect("codec v1");
+
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-active".into(),
+                space_id: "sp1".into(),
+                title: "Active".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-arch-offline".into(),
+                space_id: "sp1".into(),
+                title: "Archived".into(),
+                archived_at: Some(1234),
+                unloaded: true,
+                dormant_pane_synced: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let err = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadDelete {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-active".into(),
+                },
+            )
+            .await
+            .expect_err("unarchived delete while core disconnected must refuse");
+        assert_eq!(err.code, "core_disconnected");
+        assert!(store.get_thread("tb-active").unwrap().is_some());
+
+        let ok = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadDelete {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-arch-offline".into(),
+                },
+            )
+            .await
+            .expect("archived delete offline succeeds");
+        assert_eq!(ok["deleted"], json!(true));
+        assert!(store
+            .list_deleted_tabs()
+            .unwrap()
+            .contains("tb-arch-offline"));
+    }
+
+    #[tokio::test]
+    async fn test_settings_update_rejects_unknown_keys_and_invalid_enums() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec = codec_for(1).expect("codec v1");
+
+        let mut bad_unknown = Map::new();
+        bad_unknown.insert("theme".into(), json!("dark"));
+        let e1 = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::SettingsUpdate {
+                    target: TargetSpec::default(),
+                    patch: bad_unknown,
+                },
+            )
+            .await
+            .expect_err("unknown setting key rejected");
+        assert_eq!(e1.code, "invalid_params");
+
+        let mut bad_enum = Map::new();
+        bad_enum.insert(
+            "worktreeCleanup".into(),
+            json!({ "worktreeKeepWhen": "bad-enum" }),
+        );
+        let e2 = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::SettingsUpdate {
+                    target: TargetSpec::default(),
+                    patch: bad_enum,
+                },
+            )
+            .await
+            .expect_err("invalid worktreeKeepWhen rejected");
+        assert_eq!(e2.code, "invalid_params");
+
+        let mut bad_poll = Map::new();
+        bad_poll.insert("prPollSeconds".into(), json!(1));
+        let e3 = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::SettingsUpdate {
+                    target: TargetSpec::default(),
+                    patch: bad_poll,
+                },
+            )
+            .await
+            .expect_err("prPollSeconds < 5 rejected");
+        assert_eq!(e3.code, "invalid_params");
+
+        let mut ok_patch = Map::new();
+        ok_patch.insert("prPollSeconds".into(), json!(12));
+        ok_patch.insert(
+            "worktreeCleanup".into(),
+            json!({ "mode": "custom", "worktreeKeepWhen": "tracked-changes" }),
+        );
+        let ok = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::SettingsUpdate {
+                    target: TargetSpec::default(),
+                    patch: ok_patch,
+                },
+            )
+            .await
+            .expect("valid settings update succeeds");
+        assert_eq!(ok["settings"]["prPollSeconds"], json!(12));
+    }
+
+    #[test]
+    fn test_peer_alias_translation_for_project_cleanup_overrides() {
+        let mut snap = MachineStateSnapshot {
+            machine: Some("mbp".into()),
+            core_id: "core-mbp".into(),
+            ..Default::default()
+        };
+        let payload = json!({
+            "projectCleanupOverrides": {
+                "local::/Users/me/repo": { "mode": "custom" }
+            },
+            "__settingsOverrides": {
+                "projectCleanupOverrides": {
+                    "local::/Users/me/repo": { "mode": "off" }
+                }
+            }
+        });
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            5,
+            "update_settings",
+            "settings",
+            &payload,
+            "mbp",
+        );
+        assert!(snap.settings["projectCleanupOverrides"]["mbp::/Users/me/repo"].is_object());
+        assert!(snap.settings["projectCleanupOverrides"]["local::/Users/me/repo"].is_null());
+        assert!(
+            snap.settings_overrides["projectCleanupOverrides"]["mbp::/Users/me/repo"].is_object()
+        );
+
+        let mut forwarded = json!({
+            "snapshot": {
+                "machine": "local",
+                "settings": {
+                    "projectCleanupOverrides": {
+                        "local::/Users/me/repo": { "mode": "custom" }
+                    }
+                },
+                "settingsOverrides": {
+                    "projectCleanupOverrides": {
+                        "local::/Users/me/repo": { "mode": "off" }
+                    }
+                }
+            }
+        });
+        stamp_forwarded_response(&mut forwarded, "mbp");
+        assert!(forwarded["snapshot"]["settings"]["projectCleanupOverrides"]
+            ["mbp::/Users/me/repo"]
+            .is_object());
+        assert!(
+            forwarded["snapshot"]["settingsOverrides"]["projectCleanupOverrides"]
+                ["mbp::/Users/me/repo"]
+                .is_object()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fs_branches_lists_local_and_remote_refs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bare = tmp.path().join("origin.git");
+        let work = tmp.path().join("work");
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let mut full_args = vec!["-c", "commit.gpgsign=false"];
+            full_args.extend_from_slice(args);
+            let out = std::process::Command::new("git")
+                .args(&full_args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(
+            tmp.path(),
+            &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
+        );
+        std::fs::write(work.join("README.md"), "hi\n").unwrap();
+        run_git(&work, &["add", "README.md"]);
+        run_git(&work, &["commit", "-m", "init"]);
+        run_git(&work, &["push", "-u", "origin", "main"]);
+        run_git(&work, &["checkout", "-b", "feat/remote"]);
+        run_git(&work, &["push", "-u", "origin", "feat/remote"]);
+        run_git(&work, &["checkout", "-b", "feat/local", "main"]);
+        run_git(&work, &["branch", "-D", "feat/remote"]);
+
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(16);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let hub = make_test_hub(store, core_client, events, tmp.path());
+        let codec = codec_for(1).expect("codec v1");
+
+        let res = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::FsBranches {
+                    target: TargetSpec::default(),
+                    folder: work.to_string_lossy().to_string(),
+                },
+            )
+            .await
+            .expect("fs.branches ok");
+        let list: Vec<String> = res["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .collect();
+        assert!(
+            list.iter().any(|b| b == "main"),
+            "missing main in {:?}",
+            list
+        );
+        assert!(
+            list.iter().any(|b| b == "feat/local"),
+            "missing feat/local in {:?}",
+            list
+        );
+        assert!(
+            list.iter().any(|b| b == "origin/feat/remote"),
+            "missing origin/feat/remote in {:?}",
+            list
+        );
+    }
+
+    #[tokio::test]
+    async fn test_core_machines_changed_emits_machines_updated_event() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mock, _client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({ "spaces": [] }),
+            vec![],
+        );
+        let mut paths = DaemonPaths::resolve(Some("test-machines"), Some(0));
+        paths.app_home = tmp.path().to_path_buf();
+        paths.state_dir = tmp.path().join("state");
+        paths.db_path = paths.state_dir.join("state.db");
+        paths.daemon_sock_path = tmp.path().join("daemon.sock");
+        paths.daemon_lock_path = tmp.path().join("daemon.lock");
+        paths.ws_json_path = tmp.path().join("ws.json");
+        paths.pid_path = tmp.path().join("daemon.pid");
+        paths.core_sock_path = mock.sock_path.clone();
+
+        let hub = Hub::start(paths).await.expect("hub start");
+        for _ in 0..40 {
+            if hub.core_client.snapshot().await.connected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(hub.core_client.snapshot().await.connected);
+
+        let mut rx = hub.events.subscribe();
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.machines = vec![json!({ "name": "mbp", "layout": "ready" })];
+        }
+        let (_list, changed) = hub.core_client.refresh_machines().await.unwrap();
+        assert!(changed);
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(env) = rx.recv().await {
+                    if let DomainEvent::MachinesUpdated { ref machines, .. } = env.event {
+                        if machines.len() == 1 && machines[0]["name"] == json!("mbp") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("MachinesUpdated event received within 2s");
+        assert!(got);
+
+        let _ = hub.shutdown_tx.send(true);
     }
 }

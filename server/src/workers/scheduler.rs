@@ -1,18 +1,25 @@
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal};
 use crate::domain::path::{canonical_existing_path_for_compare, normalize_folder};
+pub(crate) use crate::domain::settings::{
+    any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
+    resolve_project_cleanup_rule, rule_is_active,
+};
 use crate::domain::thread::{apply_event, ShelfState, ThreadEvent, TransitionCtx};
 use crate::domain::DomainError;
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, MutationPolicy, Store};
+use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
-    normalize_pane_status, reconcile_local_once, unload_local_thread, ReconcileState,
+    delete_local_thread_locked, normalize_pane_status, reconcile_local_once,
+    resume_local_thread_locked, sync_tab_settled_in_doc_value, unload_local_thread_locked,
+    CompoundResumeSpec, ReconcileState,
 };
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{watch, Notify};
 use tokio::time::Duration;
@@ -62,105 +69,6 @@ fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> 
         s.as_str(),
         "working" | "pending_approval" | "awaiting_input"
     )
-}
-
-pub(crate) fn rule_is_active(rule: &Value) -> bool {
-    let mode = rule.get("mode").and_then(|v| v.as_str()).unwrap_or("off");
-    if mode == "off" {
-        return false;
-    }
-    rule.get("worktreeOnMerge")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || rule
-            .get("worktreeAfterDays")
-            .and_then(|v| v.as_i64())
-            .is_some()
-        || rule
-            .get("worktreeSettledAfterDays")
-            .and_then(|v| v.as_i64())
-            .is_some()
-        || rule
-            .get("worktreeUnchanged")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-}
-
-pub(crate) fn resolve_project_cleanup_rule(
-    global_rule: &Value,
-    settings: &Map<String, Value>,
-    candidates: &[&str],
-) -> Value {
-    let Some(ov_map) = settings
-        .get("projectCleanupOverrides")
-        .and_then(|v| v.as_object())
-    else {
-        return global_rule.clone();
-    };
-    let mut matched: Option<&Value> = None;
-    for raw in candidates {
-        let norm = normalize_folder(raw);
-        if norm.is_empty() {
-            continue;
-        }
-        let prefixed = format!("local::{}", norm);
-        if let Some(v) = ov_map
-            .get(&prefixed)
-            .or_else(|| ov_map.get(&norm))
-            .or_else(|| ov_map.get(*raw))
-        {
-            matched = Some(v);
-            break;
-        }
-    }
-    let Some(ov) = matched else {
-        return global_rule.clone();
-    };
-    let ov_mode = ov.get("mode").and_then(|v| v.as_str()).unwrap_or("inherit");
-    if ov_mode == "off" {
-        return json!({ "mode": "off" });
-    }
-    if ov_mode == "custom" {
-        let mut merged = global_rule.as_object().cloned().unwrap_or_default();
-        if let Some(ov_obj) = ov.as_object() {
-            for (k, v) in ov_obj {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        merged.insert("mode".into(), json!("custom"));
-        return Value::Object(merged);
-    }
-    global_rule.clone()
-}
-
-fn any_cleanup_rule_active(settings: &Map<String, Value>) -> bool {
-    let global_rule = settings
-        .get("worktreeCleanup")
-        .cloned()
-        .unwrap_or(json!({}));
-    if rule_is_active(&global_rule) {
-        return true;
-    }
-    if let Some(ov_map) = settings
-        .get("projectCleanupOverrides")
-        .and_then(|v| v.as_object())
-    {
-        for ov in ov_map.values() {
-            if ov.get("mode").and_then(|v| v.as_str()) == Some("custom") {
-                let mut merged = global_rule.as_object().cloned().unwrap_or_default();
-                if let Some(ov_obj) = ov.as_object() {
-                    for (k, v) in ov_obj {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                }
-                merged.insert("mode".into(), json!("custom"));
-                if rule_is_active(&Value::Object(merged)) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn prune_single_prunable_worktree_admin(main_repo: &str, top_path: &str) -> bool {
@@ -321,13 +229,15 @@ pub async fn run_storage_cleanup(
     core_client: &CoreClient,
     events: &EventBus,
     core_id: &str,
+    tab_locks: &TabLockRegistry,
     force: bool,
 ) -> Value {
     let span = tracing::info_span!("worker.scheduler.cleanup", force = force);
     async move {
     let settings = store.get_settings_map().unwrap_or_default();
-    let global_rule = settings.get("worktreeCleanup").cloned().unwrap_or(json!({}));
-    if !force && !any_cleanup_rule_active(&settings) {
+    let global_rule = normalized_global_cleanup_rule(&settings);
+    // F-21: `force: true` only bypasses the 15-minute scheduler interval — never `mode: "off"`.
+    if !any_cleanup_rule_active(&settings) {
         return json!({
             "running": false,
             "lastRun": { "finishedAt": now_ms(), "counts": { "removed": 0, "kept": 0, "failed": 0 }, "entries": [] }
@@ -374,6 +284,9 @@ pub async fn run_storage_cleanup(
                 .or_else(|| git_cache.get(&format!("local::{}", folder)))
                 .or_else(|| git_cache.get(&format!("local::{}", norm_sp)));
             let ws_root = resolve_thread_workspace_root(&folder, gi);
+            let main_root = gi.and_then(|g| {
+                main_repo_root_from_common_dir(&g.root, g.common_dir.as_deref())
+            });
             let pr = gi.and_then(|g| {
                 g.branch.as_ref().and_then(|b| {
                     pr_cache
@@ -382,18 +295,27 @@ pub async fn run_storage_cleanup(
                 })
             });
 
-            let eff_rule = if let Some(g) = gi {
-                resolve_project_cleanup_rule(&global_rule, &settings, &[&folder, &g.root, &sp.folder])
-            } else {
-                resolve_project_cleanup_rule(&global_rule, &settings, &[&folder, &sp.folder])
+            let eff_rule = match (gi, main_root.as_deref()) {
+                (Some(g), Some(mr)) => resolve_project_cleanup_rule(
+                    &global_rule,
+                    &settings,
+                    &[&folder, &g.root, mr, &sp.folder],
+                ),
+                (Some(g), None) => resolve_project_cleanup_rule(
+                    &global_rule,
+                    &settings,
+                    &[&folder, &g.root, &sp.folder],
+                ),
+                (None, _) => {
+                    resolve_project_cleanup_rule(&global_rule, &settings, &[&folder, &sp.folder])
+                }
             };
-            if !force && !rule_is_active(&eff_rule) {
+            if !rule_is_active(&eff_rule) {
                 continue;
             }
             let keep_when = eff_rule
                 .get("worktreeKeepWhen")
                 .and_then(|v| v.as_str())
-                .or_else(|| global_rule.get("worktreeKeepWhen").and_then(|v| v.as_str()))
                 .unwrap_or("uncommitted-changes");
 
             let inactive_days = (now - meta.last_activity_at.max(meta.updated_at)) as f64 / 86_400_000.0;
@@ -446,21 +368,31 @@ pub async fn run_storage_cleanup(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 && gi
-                    .map(|g| g.is_worktree && g.ahead_count == 0)
+                    .map(|g| g.is_worktree && g.ahead_known && g.ahead_count == 0 && !g.dirty)
                     .unwrap_or(false)
             {
                 reason = Some("unchanged");
             }
 
             let Some(match_reason) = reason else { continue };
+            let tab_guard = tab_locks.lock(&tab.id).await;
+            let Some(cur_meta) = store.get_thread(&tab.id).ok().flatten() else {
+                continue;
+            };
+            if cur_meta.pinned_at.is_some() {
+                kept += 1;
+                continue;
+            }
+            let cur_settled_or_archived = cur_meta.settled || cur_meta.archived_at.is_some();
+
             // `CleanupArchive` only archives settled threads. Skip before touching the
             // worktree on disk so an active/snoozed thread matching `worktreeAfterDays`
             // never loses its workspace while staying unarchived.
-            if action == "archive_thread" && !is_settled_or_archived {
+            if action == "archive_thread" && !cur_settled_or_archived {
                 kept += 1;
                 entries.push(json!({
                     "tabId": tab.id,
-                    "title": meta.title,
+                    "title": cur_meta.title,
                     "outcome": "kept",
                     "reason": "not-settled",
                 }));
@@ -471,7 +403,7 @@ pub async fn run_storage_cleanup(
                 let (rm_ok, wt_reason) = maybe_remove_worktree(&ws_root, keep_when).await;
                 if !rm_ok {
                     kept += 1;
-                    entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "kept", "reason": wt_reason }));
+                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "kept", "reason": wt_reason }));
                     continue;
                 }
                 removed_worktree = true;
@@ -480,30 +412,40 @@ pub async fn run_storage_cleanup(
             }
 
             if action == "delete_thread" {
-                let _ = store.delete_thread_with_bus(core_id, &tab.id, true, Some(events));
-                let mut seen_terms = HashSet::new();
-                for p in snap.panes.iter().filter(|p| p.tab == tab.id) {
-                    if let Some(ref addr) = p.terminal {
-                        if seen_terms.insert(addr.clone()) {
-                            let _ = core_client.kill_terminal(addr).await;
-                            let _ = core_client.rm_terminal(addr).await;
-                        }
-                    }
+                if delete_local_thread_locked(
+                    &tab_guard,
+                    store,
+                    core_client,
+                    events,
+                    core_id,
+                    &tab.id,
+                    true,
+                )
+                .await
+                .is_ok()
+                {
+                    removed += 1;
+                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "delete_thread", "reason": match_reason }));
                 }
-                removed += 1;
-                entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "delete_thread", "reason": match_reason }));
             } else if action == "archive_thread" {
-                if meta.archived_at.is_some() {
+                if cur_meta.archived_at.is_some() {
                     if !removed_worktree {
                         continue;
                     }
-                    if !meta.unloaded {
-                        let _ =
-                            unload_local_thread(store, core_client, events, core_id, &tab.id, true)
-                                .await;
+                    if !cur_meta.unloaded {
+                        let _ = unload_local_thread_locked(
+                            &tab_guard,
+                            store,
+                            core_client,
+                            events,
+                            core_id,
+                            &tab.id,
+                            true,
+                        )
+                        .await;
                     }
                     removed += 1;
-                    entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "worktree_removed", "reason": match_reason }));
+                    entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "worktree_removed", "reason": match_reason }));
                 } else {
                     let ctx = TransitionCtx {
                         now_ms: now,
@@ -524,14 +466,22 @@ pub async fn run_storage_cleanup(
                         },
                     );
                     if archived_now {
-                        let _ =
-                            unload_local_thread(store, core_client, events, core_id, &tab.id, true)
-                                .await;
+                        let _ = unload_local_thread_locked(
+                            &tab_guard,
+                            store,
+                            core_client,
+                            events,
+                            core_id,
+                            &tab.id,
+                            true,
+                        )
+                        .await;
                         removed += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "archive_thread", "reason": match_reason }));
+                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "archive_thread", "reason": match_reason }));
                     } else if removed_worktree {
-                        if !meta.unloaded {
-                            let _ = unload_local_thread(
+                        if !cur_meta.unloaded {
+                            let _ = unload_local_thread_locked(
+                                &tab_guard,
                                 store,
                                 core_client,
                                 events,
@@ -542,15 +492,15 @@ pub async fn run_storage_cleanup(
                             .await;
                         }
                         removed += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "worktree_removed", "reason": match_reason }));
+                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "worktree_removed", "reason": match_reason }));
                     } else {
                         kept += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "kept", "reason": "archive-skipped" }));
+                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "kept", "reason": "archive-skipped" }));
                     }
                 }
             } else {
                 removed += 1;
-                entries.push(json!({ "tabId": tab.id, "title": meta.title, "outcome": "worktree_removed", "reason": match_reason }));
+                entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "worktree_removed", "reason": match_reason }));
             }
         }
     }
@@ -578,6 +528,8 @@ pub async fn evaluate_deadlines_with_ctx(
     core_client: &CoreClient,
     events: &EventBus,
     core_id: &str,
+    app_home: &Path,
+    tab_locks: &TabLockRegistry,
     shared_ctx: Option<DeadlineEvalCtx>,
 ) -> Option<i64> {
     let span = tracing::info_span!(
@@ -615,6 +567,10 @@ pub async fn evaluate_deadlines_with_ctx(
             .get("unloadSnoozedWhenIdle")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let auto_resume_on_unsettle = settings
+            .get("autoResumeOnUnsettle")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let auto_settle_on_merge = settings
             .get("sidebarAutoSettleOnMerge")
             .and_then(|v| v.as_bool())
@@ -682,130 +638,205 @@ pub async fn evaluate_deadlines_with_ctx(
                     working_hysteresis_ms: hysteresis_ms,
                 };
 
-                // 1. Wake snoozed threads
+                let wake_due = m
+                    .snoozed_until
+                    .filter(|&u| !m.woke_from_snooze && u <= now)
+                    .is_some();
                 if let Some(until) = m.snoozed_until {
-                    if !m.woke_from_snooze {
-                        if until <= now {
-                            if let Ok((_, Some(_))) = store.transition_thread(
-                                core_id,
-                                &tab.id,
-                                MutationPolicy::ExistingOnly,
-                                Some(events),
-                                |opt| {
-                                    let st =
-                                        opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
-                                    let out = apply_event(&st, ThreadEvent::SnoozeExpired, &tctx)?;
-                                    Ok((out.next, out.changed))
-                                },
-                            ) {
-                                woken_count += 1;
-                            }
-                            continue;
-                        } else {
-                            push_dl(until);
-                        }
+                    if !m.woke_from_snooze && until > now {
+                        push_dl(until);
                     }
                 }
-
-                // 2. Auto-settle on merged/closed PR
-                if auto_settle_on_merge
+                let pr_settle_reason = if auto_settle_on_merge
                     && !m.settled
                     && m.pinned_at.is_none()
                     && m.archived_at.is_none()
                     && !is_busy
                     && !is_snoozed
                 {
-                    if let Some(pr_rec) = pr {
-                        if !pr_rec.none {
-                            if let Some(st_str) = pr_rec.state.as_deref() {
-                                if st_str == "MERGED" || st_str == "CLOSED" {
-                                    let reason = if st_str == "MERGED" {
-                                        "pr_merged"
-                                    } else {
-                                        "pr_closed"
-                                    }
-                                    .to_string();
-                                    let _ = store.transition_thread(
-                                        core_id,
-                                        &tab.id,
-                                        MutationPolicy::ExistingOnly,
-                                        Some(events),
-                                        |opt| {
-                                            let st = opt.ok_or_else(|| {
-                                                DomainError::NotFound(tab.id.clone())
-                                            })?;
-                                            let out = apply_event(
-                                                &st,
-                                                ThreadEvent::AutoSettle { reason },
-                                                &tctx,
-                                            )?;
-                                            Ok((out.next, out.changed))
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Auto-settle after N inactive days
-                if let Some(days) = auto_settle_days {
-                    if !m.settled
-                        && m.pinned_at.is_none()
-                        && m.archived_at.is_none()
-                        && !is_busy
-                        && !is_snoozed
-                    {
+                    pr.filter(|p| !p.none)
+                        .and_then(|p| p.state.as_deref())
+                        .and_then(|st_str| match st_str {
+                            "MERGED" => Some("pr_merged"),
+                            "CLOSED" => Some("pr_closed"),
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
+                let mut days_settle_due = false;
+                if pr_settle_reason.is_none()
+                    && !m.settled
+                    && m.pinned_at.is_none()
+                    && m.archived_at.is_none()
+                    && !is_busy
+                    && !is_snoozed
+                {
+                    if let Some(days) = auto_settle_days {
                         let due = m.last_activity_at + days * 86_400_000;
                         if due <= now {
                             let has_open_pr = keep_prs
                                 && pr
                                     .map(|p| !p.none && p.state.as_deref() == Some("OPEN"))
                                     .unwrap_or(false);
-                            if !has_open_pr {
-                                let _ = store.transition_thread(
-                                    core_id,
-                                    &tab.id,
-                                    MutationPolicy::ExistingOnly,
-                                    Some(events),
-                                    |opt| {
-                                        let st = opt
-                                            .ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
-                                        let out = apply_event(
-                                            &st,
-                                            ThreadEvent::AutoSettle {
-                                                reason: "inactive".into(),
-                                            },
-                                            &tctx,
-                                        )?;
-                                        Ok((out.next, out.changed))
-                                    },
-                                );
-                            }
+                            days_settle_due = !has_open_pr;
                         } else {
                             push_dl(due);
                         }
                     }
                 }
-
-                // 4. Headless idle unload
                 let has_term_pane = tab_panes.iter().any(|p| p.terminal.is_some());
-                let unload_eligible = !m.unloaded
+                let unload_eligible_pre = !m.unloaded
                     && !is_busy
                     && (has_live_term || has_term_pane)
                     && ((m.settled && unload_settled)
                         || (m.snoozed_until.is_some() && !m.woke_from_snooze && unload_snoozed));
-                if unload_eligible {
+                let unload_due = if unload_eligible_pre {
                     let state_ts = if m.settled {
                         m.settled_at.unwrap_or(m.updated_at)
                     } else {
                         m.snoozed_at.unwrap_or(m.updated_at)
                     };
-                    let base_ts = state_ts.max(m.last_activity_at);
+                    let due = state_ts.max(m.last_activity_at) + grace_ms;
+                    if due <= now {
+                        true
+                    } else {
+                        push_dl(due);
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if !wake_due && pr_settle_reason.is_none() && !days_settle_due && !unload_due {
+                    continue;
+                }
+
+                // Serialize steps 1-4 per tab cleanly under one TabLockGuard.
+                let tab_guard = tab_locks.lock(&tab.id).await;
+                let Some(mut cur_m) = store.get_thread(&tab.id).ok().flatten() else {
+                    continue;
+                };
+
+                // 1. Wake snoozed threads (+ atomic CompoundResume on F-05 if unloaded & autoResumeOnUnsettle).
+                if let Some(until) = cur_m.snoozed_until {
+                    if !cur_m.woke_from_snooze && until <= now {
+                        if cur_m.unloaded && auto_resume_on_unsettle {
+                            if resume_local_thread_locked(
+                                &tab_guard,
+                                store,
+                                core_client,
+                                events,
+                                core_id,
+                                app_home,
+                                &tab.id,
+                                CompoundResumeSpec {
+                                    snooze_expired: true,
+                                    resume_if_unloaded: Some(true),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                woken_count += 1;
+                                continue;
+                            }
+                        } else if let Ok((_, Some(_))) = store.transition_thread(
+                            core_id,
+                            &tab.id,
+                            MutationPolicy::ExistingOnly,
+                            Some(events),
+                            |opt| {
+                                let st =
+                                    opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
+                                let out = apply_event(&st, ThreadEvent::SnoozeExpired, &tctx)?;
+                                Ok((out.next, out.changed))
+                            },
+                        ) {
+                            let tid_s = tab.id.clone();
+                            if snap.connected {
+                                let _ = core_client
+                                    .update_herdr_app_doc(|existed, val| {
+                                        Ok((
+                                            (),
+                                            existed
+                                                && sync_tab_settled_in_doc_value(
+                                                    val, &tid_s, false, None,
+                                                ),
+                                        ))
+                                    })
+                                    .await;
+                            }
+                            woken_count += 1;
+                            continue;
+                        }
+                    }
+                }
+
+                // 2 & 3. Auto-settle (PR merged/closed or inactive days) + sync `tab.settled` in docs.json.
+                let settle_reason = pr_settle_reason
+                    .map(str::to_string)
+                    .or_else(|| days_settle_due.then(|| "inactive".to_string()));
+                if let Some(reason) = settle_reason {
+                    if !cur_m.settled
+                        && cur_m.pinned_at.is_none()
+                        && cur_m.archived_at.is_none()
+                        && !(cur_m.snoozed_until.is_some() && !cur_m.woke_from_snooze)
+                    {
+                        if let Ok((updated_rec, Some(_))) = store.transition_thread(
+                            core_id,
+                            &tab.id,
+                            MutationPolicy::ExistingOnly,
+                            Some(events),
+                            |opt| {
+                                let st =
+                                    opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
+                                let out =
+                                    apply_event(&st, ThreadEvent::AutoSettle { reason }, &tctx)?;
+                                Ok((out.next, out.changed))
+                            },
+                        ) {
+                            cur_m = updated_rec;
+                            if snap.connected {
+                                let tid_s = tab.id.clone();
+                                let sa = cur_m.settled_at;
+                                let _ = core_client
+                                    .update_herdr_app_doc(|existed, val| {
+                                        Ok((
+                                            (),
+                                            existed
+                                                && sync_tab_settled_in_doc_value(
+                                                    val, &tid_s, true, sa,
+                                                ),
+                                        ))
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+
+                // 4. Headless idle unload
+                let unload_eligible_now = !cur_m.unloaded
+                    && !is_busy
+                    && (has_live_term || has_term_pane)
+                    && ((cur_m.settled && unload_settled)
+                        || (cur_m.snoozed_until.is_some()
+                            && !cur_m.woke_from_snooze
+                            && unload_snoozed));
+                if unload_eligible_now {
+                    let state_ts = if cur_m.settled {
+                        cur_m.settled_at.unwrap_or(cur_m.updated_at)
+                    } else {
+                        cur_m.snoozed_at.unwrap_or(cur_m.updated_at)
+                    };
+                    let base_ts = state_ts.max(cur_m.last_activity_at);
                     let due = base_ts + grace_ms;
                     if due <= now {
                         if matches!(
-                            unload_local_thread(
+                            unload_local_thread_locked(
+                                &tab_guard,
                                 store,
                                 core_client,
                                 events,
@@ -840,7 +871,8 @@ pub fn spawn_background_loop(
     git_pr: Arc<GitPrWorker>,
     events: EventBus,
     core_id_fn: Arc<dyn Fn() -> String + Send + Sync>,
-    app_home: std::path::PathBuf,
+    app_home: PathBuf,
+    tab_locks: Arc<TabLockRegistry>,
     wake_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -863,7 +895,7 @@ pub fn spawn_background_loop(
                 trigger = trigger,
                 force_git = force_git
             );
-            let next_dl = async {
+            let (shell_due, missing_due, live_claim_due, next_dl) = async {
                 let outcome = reconcile_local_once(
                     &store,
                     &core_client,
@@ -872,11 +904,24 @@ pub fn spawn_background_loop(
                     &cid,
                     &app_home,
                     force_git,
+                    &tab_locks,
                     &mut rec_state,
                 )
                 .await;
-                evaluate_deadlines_with_ctx(&store, &core_client, &events, &cid, outcome.shared_ctx)
-                    .await
+                let s_due = outcome.shell_cleanup_due_at;
+                let m_due = outcome.missing_prune_due_at;
+                let lc_due = outcome.live_claim_due_at;
+                let dl = evaluate_deadlines_with_ctx(
+                    &store,
+                    &core_client,
+                    &events,
+                    &cid,
+                    &app_home,
+                    &tab_locks,
+                    outcome.shared_ctx,
+                )
+                .await;
+                (s_due, m_due, lc_due, dl)
             }
             .instrument(cycle_span)
             .await;
@@ -885,7 +930,8 @@ pub fn spawn_background_loop(
             let cleanup_active = any_cleanup_rule_active(&settings);
             let now = now_ms();
             if cleanup_active && now - last_cleanup_ms >= 900_000 {
-                let _ = run_storage_cleanup(&store, &core_client, &events, &cid, false).await;
+                let _ = run_storage_cleanup(&store, &core_client, &events, &cid, &tab_locks, false)
+                    .await;
                 last_cleanup_ms = now_ms();
             }
 
@@ -893,7 +939,7 @@ pub fn spawn_background_loop(
                 .get("prPollSeconds")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(60)
-                .clamp(10, 3600)
+                .clamp(5, 3600)
                 * 1000;
             let has_local_git = store
                 .list_git_cache()
@@ -911,7 +957,16 @@ pub fn spawn_background_loop(
             };
 
             let mut wake_at: Option<i64> = next_dl;
-            for cand in [pr_due_at, cleanup_due_at].into_iter().flatten() {
+            for cand in [
+                pr_due_at,
+                cleanup_due_at,
+                shell_due,
+                missing_due,
+                live_claim_due,
+            ]
+            .into_iter()
+            .flatten()
+            {
                 wake_at = Some(wake_at.map(|cur| cur.min(cand)).unwrap_or(cand));
             }
             let now_after = now_ms();
@@ -1048,127 +1103,41 @@ mod tests {
 
     #[tokio::test]
     async fn evaluate_deadlines_respects_busy_settled_and_finished_terminal_unload() {
-        use crate::core_client::{CorePane, CoreSnapshot, CoreSpace, CoreTab, CoreTerminal};
         use crate::protocol::domain::ThreadRecord;
 
+        let dir = TempDir::new().unwrap();
         let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
         let mut patch = Map::new();
         patch.insert("unloadSettledWhenIdle".into(), Value::Bool(true));
         patch.insert("unloadGraceSeconds".into(), json!(10));
         store.update_settings_patch(&patch).expect("settings");
 
-        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "demo",
+                    "folder": "/tmp/demo",
+                    "tabs": [
+                        { "id": "tb-busy", "name": "busy", "settled": true, "root": { "id": "p-busy", "type": "block", "content": { "terminal": "t-busy" } } },
+                        { "id": "tb-post", "name": "post", "settled": true, "root": { "id": "p-post", "type": "block", "content": { "terminal": "t-post" } } },
+                        { "id": "tb-fin", "name": "fin", "settled": true, "root": { "id": "p-fin", "type": "block", "content": { "terminal": "t-fin" } } },
+                        { "id": "tb-blocked", "name": "blk", "settled": true, "root": { "id": "p-blocked", "type": "block", "content": { "terminal": "t-blocked" } } }
+                    ]
+                }]
+            }),
+            vec![
+                json!({ "address": "t-busy", "status": "working", "term_state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-post", "status": "completed", "term_state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-fin", "status": null, "term_state": "finished", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-blocked", "status": "blocked", "term_state": "live", "cwd": "/tmp/demo" }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
         let events = EventBus::new(32);
+        let tab_locks = TabLockRegistry::new();
         let now = now_ms();
-
-        let mut terminals = BTreeMap::new();
-        terminals.insert(
-            "t-busy".into(),
-            CoreTerminal {
-                address: "t-busy".into(),
-                status: "working".into(),
-                term_state: "live".into(),
-                ..Default::default()
-            },
-        );
-        terminals.insert(
-            "t-post".into(),
-            CoreTerminal {
-                address: "t-post".into(),
-                status: "completed".into(),
-                term_state: "live".into(),
-                ..Default::default()
-            },
-        );
-        terminals.insert(
-            "t-fin".into(),
-            CoreTerminal {
-                address: "t-fin".into(),
-                status: "idle".into(),
-                term_state: "finished".into(),
-                ..Default::default()
-            },
-        );
-        terminals.insert(
-            "t-blocked".into(),
-            CoreTerminal {
-                address: "t-blocked".into(),
-                status: "blocked".into(),
-                term_state: "live".into(),
-                ..Default::default()
-            },
-        );
-
-        core_client
-            .set_snapshot_for_test(CoreSnapshot {
-                core_id: Some("core-test".into()),
-                connected: true,
-                terminals,
-                spaces: vec![CoreSpace {
-                    id: "sp1".into(),
-                    name: "demo".into(),
-                    folder: "/tmp/demo".into(),
-                    tabs: vec![
-                        CoreTab {
-                            id: "tb-busy".into(),
-                            space_id: "sp1".into(),
-                            index: 1,
-                            ..Default::default()
-                        },
-                        CoreTab {
-                            id: "tb-post".into(),
-                            space_id: "sp1".into(),
-                            index: 2,
-                            ..Default::default()
-                        },
-                        CoreTab {
-                            id: "tb-fin".into(),
-                            space_id: "sp1".into(),
-                            index: 3,
-                            ..Default::default()
-                        },
-                        CoreTab {
-                            id: "tb-blocked".into(),
-                            space_id: "sp1".into(),
-                            index: 4,
-                            ..Default::default()
-                        },
-                    ],
-                    ..Default::default()
-                }],
-                panes: vec![
-                    CorePane {
-                        pane: "p-busy".into(),
-                        tab: "tb-busy".into(),
-                        space: "sp1".into(),
-                        terminal: Some("t-busy".into()),
-                        ..Default::default()
-                    },
-                    CorePane {
-                        pane: "p-post".into(),
-                        tab: "tb-post".into(),
-                        space: "sp1".into(),
-                        terminal: Some("t-post".into()),
-                        ..Default::default()
-                    },
-                    CorePane {
-                        pane: "p-fin".into(),
-                        tab: "tb-fin".into(),
-                        space: "sp1".into(),
-                        terminal: Some("t-fin".into()),
-                        ..Default::default()
-                    },
-                    CorePane {
-                        pane: "p-blocked".into(),
-                        tab: "tb-blocked".into(),
-                        space: "sp1".into(),
-                        terminal: Some("t-blocked".into()),
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            })
-            .await;
 
         let mk_settled = |id: &str, settled_at: i64, last_activity_at: i64| ThreadRecord {
             id: id.into(),
@@ -1200,8 +1169,16 @@ mod tests {
             .upsert_thread(&mk_settled("tb-blocked", now - 60_000, now - 60_000))
             .unwrap();
 
-        let next_dl =
-            evaluate_deadlines_with_ctx(&store, &core_client, &events, "core-test", None).await;
+        let next_dl = evaluate_deadlines_with_ctx(
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            dir.path(),
+            &tab_locks,
+            None,
+        )
+        .await;
 
         assert!(
             !store.get_thread("tb-busy").unwrap().unwrap().unloaded,
@@ -1219,6 +1196,11 @@ mod tests {
             store.get_thread("tb-fin").unwrap().unwrap().unloaded,
             "idle settled thread with finished terminal pane unloads past grace"
         );
+        assert_eq!(
+            mock.state.lock().unwrap().doc["spaces"][0]["tabs"][2]["root"]["children"][0]
+                ["content"]["mod"],
+            "keep-dormant"
+        );
         assert!(
             next_dl.is_some_and(|dl| dl >= post_activity + 10_000),
             "next_deadline respects post_activity + grace_ms (got {:?})",
@@ -1228,13 +1210,12 @@ mod tests {
 
     #[tokio::test]
     async fn run_storage_cleanup_protects_unsettled_pinned_and_grace_period_worktrees() {
-        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
         use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
 
         let dir = TempDir::new().unwrap();
         let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
         let events = EventBus::new(32);
+        let tab_locks = TabLockRegistry::new();
         let now = now_ms();
 
         let mut patch = Map::new();
@@ -1259,8 +1240,10 @@ mod tests {
         let wt_old = dir.path().join("wt-old");
         std::fs::create_dir_all(&sp_dir).unwrap();
         let git_in_sp = |args: &[&str]| {
+            let mut full_args = vec!["-c", "commit.gpgsign=false"];
+            full_args.extend_from_slice(args);
             let out = std::process::Command::new("git")
-                .args(args)
+                .args(&full_args)
                 .current_dir(&sp_dir)
                 .output()
                 .unwrap();
@@ -1287,31 +1270,24 @@ mod tests {
             git_in_sp(&["worktree", "add", "-b", &br, &wt_str]);
         }
 
-        let mk_wt_tab = |id: &str, idx: usize| CoreTab {
-            id: id.into(),
-            space_id: "sp1".into(),
-            index: idx,
-            ..Default::default()
-        };
-        core_client
-            .set_snapshot_for_test(CoreSnapshot {
-                core_id: Some("core-test".into()),
-                connected: true,
-                spaces: vec![CoreSpace {
-                    id: "sp1".into(),
-                    name: "repo".into(),
-                    folder: sp_dir.to_string_lossy().into(),
-                    tabs: vec![
-                        mk_wt_tab("tb-unsettled", 1),
-                        mk_wt_tab("tb-pinned", 2),
-                        mk_wt_tab("tb-recent", 3),
-                        mk_wt_tab("tb-old", 4),
-                    ],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-            .await;
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": sp_dir.to_string_lossy(),
+                    "tabs": [
+                        { "id": "tb-unsettled", "name": "1", "root": { "id": "p1", "type": "block", "content": { "mod": "keep-dormant", "props": { "tabId": "tb-unsettled" } } } },
+                        { "id": "tb-pinned", "name": "2", "root": { "id": "p2", "type": "block", "content": { "mod": "keep-dormant", "props": { "tabId": "tb-pinned" } } } },
+                        { "id": "tb-recent", "name": "3", "root": { "id": "p3", "type": "block", "content": { "mod": "keep-dormant", "props": { "tabId": "tb-recent" } } } },
+                        { "id": "tb-old", "name": "4", "root": { "id": "p4", "type": "block", "content": { "mod": "keep-dormant", "props": { "tabId": "tb-old" } } } }
+                    ]
+                }]
+            }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
 
         let mk_rec = |id: &str,
                       cwd: &std::path::Path,
@@ -1386,13 +1362,29 @@ mod tests {
                 .unwrap();
         }
 
-        let summary = run_storage_cleanup(&store, &core_client, &events, "core-test", false).await;
+        let summary = run_storage_cleanup(
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            &tab_locks,
+            false,
+        )
+        .await;
         assert_eq!(summary["lastRun"]["counts"]["removed"], json!(1));
         assert!(store.get_thread("tb-unsettled").unwrap().is_some());
         assert!(store.get_thread("tb-pinned").unwrap().is_some());
         assert!(store.get_thread("tb-recent").unwrap().is_some());
         assert!(store.get_thread("tb-old").unwrap().is_none());
         assert!(store.list_deleted_tabs().unwrap().contains("tb-old"));
+        assert_eq!(
+            mock.state.lock().unwrap().doc["spaces"][0]["tabs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3,
+            "tb-old must also be removed atomically from docs.json"
+        );
     }
 
     #[tokio::test]
@@ -1550,7 +1542,16 @@ mod tests {
             })
             .unwrap();
 
-        let summary = run_storage_cleanup(&store, &core_client, &events, "core-test", false).await;
+        let tab_locks = TabLockRegistry::new();
+        let summary = run_storage_cleanup(
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            &tab_locks,
+            false,
+        )
+        .await;
         assert_eq!(summary["lastRun"]["counts"]["removed"], json!(0));
         assert_eq!(summary["lastRun"]["counts"]["kept"], json!(1));
         assert!(
@@ -1574,6 +1575,7 @@ mod tests {
         let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
         let events = EventBus::new(16);
         let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let tab_locks = TabLockRegistry::new();
         let now = now_ms();
         let old_ts = now - 5 * 86_400_000;
 
@@ -1653,8 +1655,277 @@ mod tests {
             })
             .unwrap();
 
-        let summary = run_storage_cleanup(&store, &core_client, &events, "core-test", false).await;
+        let summary = run_storage_cleanup(
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            &tab_locks,
+            false,
+        )
+        .await;
         assert_eq!(summary["lastRun"]["counts"]["removed"], json!(0));
         assert!(summary["lastRun"]["entries"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn f05_snooze_expired_unloaded_thread_auto_resumes_and_preserves_woke_from_snooze() {
+        use crate::protocol::domain::{ThreadRecord, ThreadSnapshot};
+
+        let dir = TempDir::new().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let events = EventBus::new(32);
+        let tab_locks = TabLockRegistry::new();
+        let mut patch = Map::new();
+        patch.insert("autoResumeOnUnsettle".into(), json!(true));
+        store.update_settings_patch(&patch).unwrap();
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": repo_dir.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-snz",
+                        "name": "Snoozed",
+                        "settled": false,
+                        "root": {
+                            "id": "p-snz",
+                            "type": "block",
+                            "content": {
+                                "mod": "keep-dormant",
+                                "props": {
+                                    "tabId": "tb-snz",
+                                    "snapshot": { "agent": "shell", "cwd": repo_dir.to_string_lossy() }
+                                }
+                            }
+                        }
+                    }]
+                }]
+            }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let now = now_ms();
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-snz".into(),
+                space_id: "sp1".into(),
+                title: "Snoozed".into(),
+                created_at: now - 10_000,
+                updated_at: now - 5_000,
+                last_activity_at: now - 5_000,
+                snoozed_at: Some(now - 5_000),
+                snoozed_until: Some(now - 500),
+                woke_from_snooze: false,
+                unloaded: true,
+                unloaded_at: Some(now - 4_000),
+                dormant_pane_synced: true,
+                snapshot: Some(ThreadSnapshot {
+                    tab_id: "tb-snz".into(),
+                    agent: "shell".into(),
+                    cwd: repo_dir.to_string_lossy().into(),
+                    title: "Snoozed".into(),
+                    captured_at: now - 4_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        evaluate_deadlines_with_ctx(
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            dir.path(),
+            &tab_locks,
+            None,
+        )
+        .await;
+
+        let rec = store.get_thread("tb-snz").unwrap().unwrap();
+        assert!(!rec.unloaded);
+        assert!(rec.woke_from_snooze);
+        assert!(rec.snoozed_until.is_none());
+        let st = mock.state.lock().unwrap();
+        assert!(
+            st.doc["spaces"][0]["tabs"][0]["root"]["children"][0]["content"]["terminal"]
+                .is_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn f20_f21_unchanged_safety_force_respects_mode_off_and_override_isolation() {
+        use crate::core_client::{CoreSnapshot, CoreSpace, CoreTab};
+        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let events = EventBus::new(32);
+        let tab_locks = TabLockRegistry::new();
+        let now = now_ms();
+        let old = now - 5 * 86_400_000;
+
+        let sp_dir = dir.path().join("repo");
+        let wt_dirty_main = dir.path().join("wt-override-dirty");
+        std::fs::create_dir_all(&sp_dir).unwrap();
+        let git_in_sp = |args: &[&str]| {
+            let mut full_args = vec!["-c", "commit.gpgsign=false"];
+            full_args.extend_from_slice(args);
+            let out = std::process::Command::new("git")
+                .args(&full_args)
+                .current_dir(&sp_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", args);
+        };
+        git_in_sp(&["init", "-q"]);
+        git_in_sp(&["config", "user.email", "t@e.c"]);
+        git_in_sp(&["config", "user.name", "T"]);
+        std::fs::write(sp_dir.join("a.txt"), "1\n").unwrap();
+        git_in_sp(&["add", "."]);
+        git_in_sp(&["commit", "-q", "-m", "init"]);
+        git_in_sp(&[
+            "worktree",
+            "add",
+            "-b",
+            "br-ov",
+            wt_dirty_main.to_str().unwrap(),
+        ]);
+        std::fs::write(wt_dirty_main.join("dirty.txt"), "unsaved\n").unwrap();
+
+        // F-21: Global mode is "off" even with stale thresholds + "never": force=true MUST NOT delete!
+        let mut p1 = Map::new();
+        p1.insert(
+            "worktreeCleanup".into(),
+            json!({
+                "mode": "off",
+                "worktreeSettledAfterDays": 0,
+                "worktreeKeepWhen": "never"
+            }),
+        );
+        store.update_settings_patch(&p1).unwrap();
+
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                spaces: vec![CoreSpace {
+                    id: "sp1".into(),
+                    name: "repo".into(),
+                    folder: sp_dir.to_string_lossy().into(),
+                    tabs: vec![
+                        CoreTab {
+                            id: "tb-unknown".into(),
+                            space_id: "sp1".into(),
+                            index: 1,
+                            ..Default::default()
+                        },
+                        CoreTab {
+                            id: "tb-ahead".into(),
+                            space_id: "sp1".into(),
+                            index: 2,
+                            ..Default::default()
+                        },
+                        CoreTab {
+                            id: "tb-dirty".into(),
+                            space_id: "sp1".into(),
+                            index: 3,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+
+        for (idx, (tid, ahead_known, ahead_count, dirty)) in [
+            ("tb-unknown", false, 0, false),
+            ("tb-ahead", true, 2, false),
+            ("tb-dirty", true, 0, true),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let cwd_p = if idx == 2 {
+                wt_dirty_main.clone()
+            } else {
+                dir.path().join(format!("wt-{}", idx))
+            };
+            std::fs::create_dir_all(&cwd_p).unwrap();
+            store
+                .upsert_thread(&ThreadRecord {
+                    id: (*tid).into(),
+                    space_id: "sp1".into(),
+                    title: (*tid).into(),
+                    created_at: old,
+                    updated_at: old,
+                    last_activity_at: old,
+                    settled: true,
+                    settled_at: Some(old),
+                    unloaded: true,
+                    unloaded_at: Some(old),
+                    snapshot: Some(ThreadSnapshot {
+                        tab_id: (*tid).into(),
+                        agent: "shell".into(),
+                        cwd: cwd_p.to_string_lossy().into(),
+                        captured_at: old,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .upsert_git_cache_if_changed(&GitInfoRecord {
+                    cwd: cwd_p.to_string_lossy().into(),
+                    machine: None,
+                    checked_at: now,
+                    is_git: true,
+                    root: cwd_p.to_string_lossy().into(),
+                    common_dir: Some(sp_dir.join(".git").to_string_lossy().into()),
+                    branch: Some("br-ov".into()),
+                    is_worktree: true,
+                    dirty: *dirty,
+                    ahead_count: *ahead_count,
+                    ahead_known: *ahead_known,
+                })
+                .unwrap();
+        }
+
+        let off_sum =
+            run_storage_cleanup(&store, &core_client, &events, "core-test", &tab_locks, true).await;
+        assert_eq!(off_sum["lastRun"]["counts"]["removed"], json!(0));
+        assert!(store.get_thread("tb-dirty").unwrap().is_some());
+
+        // F-21 override isolation + F-20 unchanged checks: custom project override without worktreeKeepWhen
+        // MUST default to "uncommitted-changes" (not global "never"!), AND F-20 skips unknown/ahead/dirty.
+        let mut p2 = Map::new();
+        p2.insert(
+            "projectCleanupOverrides".into(),
+            json!({
+                sp_dir.to_string_lossy().to_string(): {
+                    "mode": "custom",
+                    "worktreeSettledAfterDays": 0,
+                    "worktreeUnchanged": true
+                }
+            }),
+        );
+        store.update_settings_patch(&p2).unwrap();
+
+        let ov_sum =
+            run_storage_cleanup(&store, &core_client, &events, "core-test", &tab_locks, true).await;
+        assert_eq!(ov_sum["lastRun"]["counts"]["removed"], json!(0));
+        assert!(wt_dirty_main.exists());
+        assert!(store.get_thread("tb-unknown").unwrap().is_some());
+        assert!(store.get_thread("tb-ahead").unwrap().is_some());
+        assert!(store.get_thread("tb-dirty").unwrap().is_some());
     }
 }

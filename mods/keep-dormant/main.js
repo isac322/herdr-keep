@@ -15,6 +15,8 @@ import {
   getState,
   getSettings,
   formatRelativeAge,
+  formatTimeLeft,
+  formatTimeClock,
   unsettleThread,
   resumeThread,
   deleteThread,
@@ -50,7 +52,28 @@ export default class KeepDormant extends View {
 
   resolveTabId() {
     const p = props();
-    if (p?.tabId) return p.tabId;
+    if (p?.tabId) {
+      const norm = normalizeTabId(p.tabId);
+      const all = spaces();
+      const exact = all.flatMap((sp) => sp.tabs || []).find((tb) => tb.id === p.tabId);
+      if (exact) return exact.id;
+      const hintMachine = p?.snapshot?.machine ?? null;
+      if (hintMachine) {
+        const byMachine = all
+          .filter((sp) => (sp.machine ?? null) === hintMachine)
+          .flatMap((sp) => sp.tabs || [])
+          .find((tb) => normalizeTabId(tb.id) === norm);
+        if (byMachine) return byMachine.id;
+      }
+      const focusedSpaceId = focused()?.space || null;
+      const inFocused = focusedSpaceId
+        ? all.find((sp) => sp.id === focusedSpaceId)?.tabs?.find((tb) => normalizeTabId(tb.id) === norm)
+        : null;
+      if (inFocused) return inFocused.id;
+      const anyMatched = all.flatMap((sp) => sp.tabs || []).find((tb) => normalizeTabId(tb.id) === norm);
+      if (anyMatched) return anyMatched.id;
+      return p.tabId;
+    }
     const f = focused();
     if (f?.tab) return f.tab;
     return spaces().flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
@@ -69,13 +92,16 @@ export default class KeepDormant extends View {
     const tabObj = sp?.tabs?.find((tb) => tb.id === tabId || normalizeTabId(tb.id) === normId) || null;
     const propSnap = p.snapshot && typeof p.snapshot === "object" ? p.snapshot : {};
     const metaSnap = meta?.snapshot && typeof meta.snapshot === "object" ? meta.snapshot : {};
-    const effMachine = metaSnap.machine ?? propSnap.machine ?? sp?.machine ?? null;
+    const effMachine = sp ? (sp.machine ?? null) : (metaSnap.machine ?? propSnap.machine ?? null);
     const effCwd = metaSnap.cwd || propSnap.cwd || sp?.folder || "";
     const spGit = effCwd ? st.gitCache?.[`${effMachine || "local"}::${effCwd}`] || st.gitCache?.[effCwd] || null : null;
     const isPlaceholderTitle = (v) => {
       if (typeof v !== "string" || !v.trim()) return true;
       const trimmed = v.trim();
-      return /^Thread(\s+\d+)?$/i.test(trimmed) || trimmed === "No project" || (sp?.name && trimmed === sp.name.trim());
+      if (/^\d+$/.test(trimmed) || /^(?:tab\s+\d+|Thread(?:\s+\d+)?|New thread|keep-dormant|No project)$/i.test(trimmed)) return true;
+      if (/^[\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*/.test(trimmed)) return true;
+      if (sp?.name && trimmed === sp.name.trim()) return true;
+      return false;
     };
     const pickTitle = (...candidates) =>
       candidates.find((v) => !isPlaceholderTitle(v)) ||
@@ -87,7 +113,7 @@ export default class KeepDormant extends View {
       machine: effMachine,
       cwd: effCwd,
       branch: metaSnap.branch || propSnap.branch || sp?.branch || spGit?.branch || null,
-      title: pickTitle(metaSnap.title, meta?.title, propSnap.title, tabObj?.named && tabObj?.name ? tabObj.name : sp?.name),
+      title: pickTitle(metaSnap.title, meta?.title, propSnap.title, tabObj?.name, sp?.name),
       agent: (metaSnap.agent && metaSnap.agent !== "shell" ? metaSnap.agent : null) || (propSnap.agent && propSnap.agent !== "shell" ? propSnap.agent : null) || metaSnap.agent || propSnap.agent || "shell",
       sessionId: metaSnap.sessionId || propSnap.sessionId || "",
       sessionFile: metaSnap.sessionFile || propSnap.sessionFile || "",
@@ -98,22 +124,28 @@ export default class KeepDormant extends View {
           : [],
     };
     const am = agentMeta(snap.agent);
+    const now = Date.now();
     const settled = Boolean(meta?.settled ?? tabObj?.settled);
-    const snoozed = meta?.snoozedUntil != null && meta.snoozedUntil > Date.now() && !meta?.wokeFromSnooze;
+    const snoozed = meta?.snoozedUntil != null && meta.snoozedUntil > now && !meta?.wokeFromSnooze;
     const isResuming = Boolean(meta?.resuming || st.ui?.resumingByTab?.[tabId] || (normId && st.ui?.resumingByTab?.[normId]));
-    const unloadedAge = meta?.unloadedAt ? formatRelativeAge(meta.unloadedAt, s.timestampFormat) : snap.capturedAt ? formatRelativeAge(snap.capturedAt, s.timestampFormat) : t("common.justNow");
+    const unloadedAge = meta?.unloadedAt ? formatRelativeAge(meta.unloadedAt, s.timestampFormat, now) : snap.capturedAt ? formatRelativeAge(snap.capturedAt, s.timestampFormat, now) : t("common.justNow");
     const lines = snap.previewLines.slice(-14);
+    const snoozedDetail =
+      snoozed && meta?.snoozedUntil > now
+        ? t("dormant.stripSnoozedUntil", {
+            left: formatTimeLeft(meta.snoozedUntil - now),
+            until: formatTimeClock(meta.snoozedUntil, s.timestampFormat),
+          })
+        : t("dormant.stripSnoozed");
     const statusLabel = settled ? t("dormant.statusSettled") : snoozed ? t("dormant.statusSnoozed") : t("dormant.statusSleeping");
-    const stripDetail = settled ? t("dormant.stripSettled") : snoozed ? t("dormant.stripSnoozed") : t("dormant.stripSuspended");
+    const stripDetail = settled ? t("dormant.stripSettled") : snoozed ? snoozedDetail : t("dormant.stripSuspended");
     const displayTitle = snap.title || meta?.title || t("common.thread");
     const cf = hostCodeFont();
     const withMonoFont = (el) => el.when(Boolean(cf.family), (e2) => e2.font_family(cf.family));
-    const triggerResume = (keepSettled = false) => {
+    const triggerResume = (keepShelf = false) => {
       if (!tabId || isResuming) return;
-      if (settled && !keepSettled) {
-        unsettleThread(tabId, { skipAutoResume: true });
-      }
-      resumeThread(tabId, snap);
+      const opts = !keepShelf ? (settled ? { unsettle: true } : snoozed ? { wake: true } : null) : null;
+      resumeThread(tabId, snap, opts);
     };
     const renderSpecRow = (label, valueEl) =>
       h_flex()
@@ -126,6 +158,8 @@ export default class KeepDormant extends View {
     return v_flex()
       .id("keep-dormant-pane")
       .size_full()
+      .min_w(0)
+      .overflow_hidden()
       .bg(c.codeBg)
       .track_focus(this.handle)
       .on_key_down((ev, _cx) => {
@@ -140,14 +174,17 @@ export default class KeepDormant extends View {
           .id("dormant-status-strip")
           .flex_none()
           .w_full()
-          .h(40)
-          .px(16)
+          .min_w(0)
+          .min_h(40)
+          .px(12)
+          .py(4)
           .bg(c.chrome)
           .border_b(1)
           .border_color(c.borderSubtle)
           .items_center()
           .justify_between()
-          .gap(10)
+          .flex_wrap()
+          .gap(8)
           .child(
             h_flex()
               .flex_1()
@@ -155,13 +192,14 @@ export default class KeepDormant extends View {
               .overflow_hidden()
               .items_center()
               .gap(8)
-              .child(svg(I("moon")).w(14).h(14).flex_none().text_color(snoozed ? c.blocked : c.dim))
+              .child(svg(I(snoozed ? "alarm-clock" : "moon")).w(14).h(14).flex_none().text_color(snoozed ? c.blocked : c.dim))
               .child(div().flex_none().text_size(UI.fsControl).font_semibold().text_color(c.fg).child(statusLabel))
               .child(flexTruncateText(`· ${stripDetail} · ${unloadedAge}`, { size: UI.fsSub, color: c.dim }))
           )
           .child(
             h_flex()
               .flex_none()
+              .flex_wrap()
               .items_center()
               .gap(6)
               .child(
@@ -177,7 +215,7 @@ export default class KeepDormant extends View {
                   },
                 })
               )
-              .when(settled, (el) =>
+              .when(settled || snoozed, (el) =>
                 el.child(
                   zedBtn(c, {
                     id: "dormant-resume-keep",
@@ -192,9 +230,15 @@ export default class KeepDormant extends View {
               .child(
                 zedBtn(c, {
                   id: "dormant-resume-primary",
-                  label: isResuming ? t("common.loading") : settled ? t("dormant.unsettleAndResume") : t("dormant.resumeSession"),
+                  label: isResuming
+                    ? t("common.loading")
+                    : settled
+                      ? t("dormant.unsettleAndResume")
+                      : snoozed
+                        ? t("dormant.wakeAndResume")
+                        : t("dormant.resumeSession"),
                   icon: "play",
-                  variant: "primary",
+                  variant: snoozed ? "warn" : "primary",
                   size: "sm",
                   disabled: isResuming,
                   onClick: () => triggerResume(false),
@@ -260,9 +304,20 @@ export default class KeepDormant extends View {
                       .items_center()
                       .gap(8)
                       .child(withMonoFont(div()).flex_none().text_size(UI.fsControl).font_bold().text_color(c.accentText).child("›"))
-                      .child(flexTruncateText(settled ? t("dormant.promptHintSettled") : t("dormant.promptHint"), { size: UI.fsSub, color: c.dim }))
+                      .child(
+                        flexTruncateText(
+                          settled ? t("dormant.promptHintSettled") : snoozed ? t("dormant.promptHintSnoozed") : t("dormant.promptHint"),
+                          { size: UI.fsSub, color: c.dim }
+                        )
+                      )
                   )
-                  .child(div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(settled ? t("dormant.footerHintSettled") : t("dormant.footerHint")))
+                  .child(
+                    div()
+                      .flex_none()
+                      .text_size(UI.fsMeta)
+                      .text_color(c.dim)
+                      .child(settled ? t("dormant.footerHintSettled") : snoozed ? t("dormant.footerHintSnoozed") : t("dormant.footerHint"))
+                  )
               )
           )
           .when(lines.length === 0, (el) =>
@@ -351,7 +406,12 @@ export default class KeepDormant extends View {
                       )
                     )
                 )
-                .child(div().text_size(UI.fsMeta).text_color(c.dim).child(settled ? t("dormant.footerHintSettled") : t("dormant.footerHint")))
+                .child(
+                  div()
+                    .text_size(UI.fsMeta)
+                    .text_color(c.dim)
+                    .child(settled ? t("dormant.footerHintSettled") : snoozed ? t("dormant.footerHintSnoozed") : t("dormant.footerHint"))
+                )
             )
           )
       )

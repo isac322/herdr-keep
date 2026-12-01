@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
-import { h_flex } from "gpui-base";
-import { spaces, panes, agents, focused, run, layout, terminals, settings as hostSettings, nextCommand, window as hostWindow, checking } from "herdr";
+import { h_flex, InputState, Input } from "gpui-base";
+import { spaces, panes, agents, focused, run, layout, terminals, settings as hostSettings, nextCommand, window as hostWindow, checking, shared, setShared } from "herdr";
 import {
   C,
   I,
@@ -21,6 +21,7 @@ import {
   settleThread,
   unsettleThread,
   wakeThread,
+  renameThread,
   titlebarLeftPadding,
   buildShortcutMap,
   openExternalUrl,
@@ -34,6 +35,7 @@ import {
   t,
   createViewScope,
   flexTruncateText,
+  normalizeKey,
   loadSettingsFromDisk,
   refreshLocalHostLabel,
   setSyncTimerProviderFromCx,
@@ -41,9 +43,10 @@ import {
   stopDaemonSync,
   checkPendingDaemonReconnect,
   flushDaemonRpcOutbox,
+  flushDaemonRpcActions,
   syncToastTimer,
   syncHostChrome,
-  reconcileDormantPanes,
+  sweepUiFlightHints,
   markTabSeen,
   getDaemonStatus,
   getDaemonPeers,
@@ -51,41 +54,128 @@ import {
 
 export default class KeepHeader extends View {
   close() {
+    this._closed = true;
+    this._focusHoldActive = false;
+    this._asyncCx = null;
+    this._cancelFocusRetainTimer?.();
+    this._cancelFocusRetainTimer = null;
     stopDaemonSync({ disconnect: true });
+    this._renameInput?.release?.();
+    this._renameInput = null;
+    this._renameTabId = null;
     this._scope?.close();
     this._scope = null;
   }
 
   init(_props, cx) {
+    this._closed = false;
+    this._focusHoldActive = false;
+    this._asyncCx = null;
+    this._cancelFocusRetainTimer = null;
     this._scope = createViewScope(this, cx);
     this._titlePress = null;
     this._snoozePress = null;
     this._morePress = null;
     this._lastSyncSig = "";
+    this._lastCollapseAt = 0;
+    this._renameTabId = null;
+    this._renameInput = null;
     this.headerBucket = "md";
 
     if (!checking()) {
       setSyncTimerProviderFromCx(cx);
       this._scope.spawn(async (c2, isClosed) => {
+        this._asyncCx = c2;
         await loadSettingsFromDisk();
-        if (isClosed()) return;
-        await refreshLocalHostLabel();
         if (isClosed()) return;
         startDaemonSync(c2);
         c2.notify();
+        await refreshLocalHostLabel();
+        if (!isClosed()) c2.notify();
       });
     }
 
     this._scope.spawn(async (cCmd, isClosed) => {
+      if (!this._asyncCx) this._asyncCx = cCmd;
       while (!isClosed()) {
         const cmd = await nextCommand().catch(() => null);
         if (!cmd || isClosed()) break;
         if (cmd === "toggle_sidebar") {
           toggleLeftSidebar(cCmd);
           cCmd.notify();
+        } else if (cmd === "toggle_panel") {
+          toggleRightPanel(getState().ui.rightPanelTab || "diff", cCmd);
+        } else if (cmd === "flush_outbox") {
+          flushDaemonRpcOutbox(cCmd).catch(() => {});
+        } else if (cmd === "flush_actions") {
+          flushDaemonRpcActions(cCmd).catch(() => {});
+        } else if (cmd === "reconnect_daemon") {
+          checkPendingDaemonReconnect();
+          cCmd.notify();
+        } else {
+          const curTab = focused()?.tab || spaces().flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
+          if (!curTab) continue;
+          if (cmd === "rename_thread") {
+            this.startRename(curTab, cCmd);
+          } else if (cmd === "toggle_settle") {
+            const meta = getState().threads[curTab];
+            if (meta?.settled) unsettleThread(curTab);
+            else settleThread(curTab, "shortcut");
+            cCmd.notify();
+          } else if (cmd === "open_snooze") {
+            const meta = getState().threads[curTab];
+            toggleAnchoredPopup({ triggerId: `cmd-snz-${curTab}`, mod: "keep-snooze", width: UI.popupSnoozeW, props: { tabId: curTab, title: meta?.title || "" } });
+            cCmd.notify();
+          } else if (cmd === "toggle_pin") {
+            const meta = getState().threads[curTab];
+            if (meta?.pinnedAt != null) unpinThread(curTab);
+            else pinThread(curTab);
+            cCmd.notify();
+          }
         }
       }
     });
+  }
+
+  startRename(tabId, cx = null) {
+    if (!tabId) return;
+    const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId)) || null;
+    const tab = sp?.tabs?.find((tb) => tb.id === tabId) || null;
+    const st = getState();
+    const curTitle = st.threads?.[tabId]?.title || (tab?.name && tab.name !== String(tab?.index) ? tab.name : "") || "";
+    closeActivePopup("action");
+    if (!this._renameInput) {
+      this._renameInput = InputState.new({ placeholder: t("header.renamePlaceholder") });
+      this._renameInput.on("submit", (_e, c2) => this.commitRename(c2));
+    }
+    this._renameTabId = tabId;
+    this._renameInput.set_value(curTitle);
+    this._renameInput.focus();
+    cx?.notify?.();
+  }
+
+  commitRename(cx = null) {
+    const tabId = this._renameTabId;
+    if (!tabId || !this._renameInput) return;
+    const val = String(this._renameInput.value() || "").trim();
+    this._renameTabId = null;
+    this._renameInput?.release?.();
+    this._renameInput = null;
+    renameThread(tabId, val);
+    const tp = panes().find((p) => p.tab === tabId && p.terminal)?.pane || panes().find((p) => p.tab === tabId)?.pane;
+    if (tp) run("pane.focus", { pane: tp });
+    cx?.notify?.();
+  }
+
+  cancelRename(cx = null) {
+    if (!this._renameTabId && !this._renameInput) return;
+    const tabId = this._renameTabId;
+    this._renameTabId = null;
+    this._renameInput?.release?.();
+    this._renameInput = null;
+    const tp = tabId ? panes().find((p) => p.tab === tabId && p.terminal)?.pane || panes().find((p) => p.tab === tabId)?.pane : null;
+    if (tp) run("pane.focus", { pane: tp });
+    cx?.notify?.();
   }
 
   winControls(c, w) {
@@ -154,11 +244,16 @@ export default class KeepHeader extends View {
     if (!checking()) {
       checkPendingDaemonReconnect();
       flushDaemonRpcOutbox(cx);
+      flushDaemonRpcActions(cx);
       syncToastTimer(cx);
       const dStatus = getDaemonStatus();
       const dPeers = getDaemonPeers();
+      const fRetain = shared("keep.focusRetain");
+      const fTrack = shared("keep.focusTrack");
       const syncSig = [
         f?.tab || "",
+        fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
+        fTrack ? `${fTrack.currentTab || ""}:${fTrack.prevTab || ""}:${fTrack.prevTabVanished ? 1 : 0}:${fTrack.prevTabTransitionKind || ""}:${fTrack.changedAt || 0}` : "",
         dStatus.status || "",
         dStatus.errorCode || "",
         dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(","),
@@ -169,34 +264,84 @@ export default class KeepHeader extends View {
       ].join("||");
       if (syncSig !== this._lastSyncSig) {
         this._lastSyncSig = syncSig;
-        syncHostChrome(st, f, allSpaces);
+        const chromeRes = syncHostChrome(st, f, allSpaces, allPanes, allTerms);
+        this._focusHoldActive = Boolean(chromeRes?.focusActive);
+        if (chromeRes?.focusActive) {
+          if (!this._cancelFocusRetainTimer && this._scope?.after) {
+            this._cancelFocusRetainTimer = this._scope.after(
+              100,
+              () => {
+                this._cancelFocusRetainTimer = null;
+                if (!this._closed) {
+                  this._lastSyncSig = "";
+                  this._scope?.notify?.(this._asyncCx || cx);
+                }
+              },
+              this._asyncCx || cx
+            );
+          }
+        } else if (this._cancelFocusRetainTimer) {
+          this._cancelFocusRetainTimer();
+          this._cancelFocusRetainTimer = null;
+        }
         const curTabForSeen = f?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
         this._scope?.spawn(async (c2, isClosed) => {
           if (isClosed()) return;
-          reconcileDormantPanes();
-          if (curTabForSeen && getState().threads?.[curTabForSeen]?.unread) {
+          sweepUiFlightHints();
+          if (!chromeRes?.suppressMarkSeen && curTabForSeen && getState().threads?.[curTabForSeen]?.unread) {
             markTabSeen(curTabForSeen);
           }
           c2?.notify?.();
         });
+      } else if (!fRetain?.tabId && !this._focusHoldActive && this._cancelFocusRetainTimer) {
+        this._cancelFocusRetainTimer();
+        this._cancelFocusRetainTimer = null;
       }
     }
 
     const sp = allSpaces.find((x) => x.id === f?.space) || allSpaces.find((x) => x.active) || null;
     const tab = sp?.tabs?.find((t) => t.id === f?.tab) || sp?.tabs?.find((t) => t.active) || null;
 
+    if (this._renameTabId && (!tab || tab.id !== this._renameTabId)) {
+      this._renameTabId = null;
+      this._renameInput?.release?.();
+      this._renameInput = null;
+    }
+
     const lTree = layout();
     const sideHidden = Boolean(findLayoutNode(lTree?.root || lTree, "sidebar")?.hidden);
     const panelOpen = isPanelOpen("panel");
     const panelTab = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || st.ui.rightPanelTab || "diff";
     const padL = sideHidden ? titlebarLeftPadding() : 12;
+    const activePopup = shared("keep.activePopup");
+    const activePopupTrigger = activePopup?.open ? activePopup.triggerId : null;
     const onHdrSize = (sz, c2) => {
       if (!sz || sz.width <= 0) return;
       const zoom = Number(hostSettings?.()?.zoom) || 1;
       const wLog = sz.width / zoom;
+      const roundedW = Math.round(wLog);
+      if (roundedW > 0 && roundedW !== Number(shared("keep.hdrW") || 0)) {
+        setShared("keep.hdrW", roundedW);
+      }
       const nextB = wLog < 540 ? "xs" : wLog < 680 ? "sm" : "md";
-      if (nextB !== this.headerBucket) {
-        this.headerBucket = nextB;
+      let changed = nextB !== this.headerBucket;
+      if (changed) this.headerBucket = nextB;
+
+      const curSideW = Number(shared("keep.sideW")) || 0;
+      const layoutSidePx = Number(findLayoutNode(lTree?.root || lTree, "sidebar")?.px) || 0;
+      const totalW = sideHidden ? wLog : wLog + (curSideW > 0 ? curSideW : layoutSidePx || 312);
+      const ready = wLog > 0 && (sideHidden || curSideW > 0);
+      const now = Date.now();
+      if (!checking() && ready && now - (this._lastCollapseAt || 0) >= 200) {
+        if (!sideHidden && panelOpen && totalW < 960) {
+          this._lastCollapseAt = now;
+          run("layout.hide", { id: "panel" });
+        } else if (panelOpen && wLog <= 560) {
+          this._lastCollapseAt = now;
+          run("layout.resize", { id: "panel", px: Math.max(200, Math.round(wLog * 0.4)) });
+        }
+      }
+      if (changed) {
         c2?.notify?.();
       }
     };
@@ -258,6 +403,8 @@ export default class KeepHeader extends View {
       }
     }
 
+    const isRenamingCur = this._renameTabId === tab.id && Boolean(this._renameInput);
+
     return h_flex()
       .id("keep-header-root")
       .size_full()
@@ -292,8 +439,8 @@ export default class KeepHeader extends View {
           .child(
             h_flex()
               .id("hdr-project-crumb")
-              .flex_none()
               .min_w(0)
+              .overflow_hidden()
               .h(32)
               .gap(7)
               .items_center()
@@ -315,45 +462,101 @@ export default class KeepHeader extends View {
                 flexTruncateText(proj.isScratch ? t("common.noProject") : (proj.name || sp.name || t("common.project")), {
                   size: UI.fsBody,
                   color: c.muted,
-                  flex: false,
                   maxW: compactXs ? 104 : compactSm ? 132 : 180,
                 })
               )
           )
-          .child(div().text_size(UI.fsBody).text_color(c.dim).child("/"))
-          .child(
-            h_flex()
-              .id("hdr-thread-title-btn")
-              .h(32)
-              .gap(6)
-              .items_center()
-              .min_w(0)
-              .overflow_hidden()
-              .px(8)
-              .cursor_pointer()
-              .hover((sh) => sh.bg(c.hover))
-              .on_mouse_down("left", (ev, cx) => {
-                cx.stop_propagation();
-                this._titlePress = capturePopupTriggerPress("hdr-title", ev);
-              })
-              .on_click((ev) => {
-                if (ev.click_count >= 2) {
-                  closeActivePopup("action");
-                  run("tab.rename", { id: tab.id });
-                } else {
-                  toggleAnchoredPopup({
-                    triggerId: "hdr-title",
-                    pressState: this._titlePress,
-                    mod: "keep-context-menu",
-                    width: UI.popupMenuW,
-                    align: "left",
-                    props: { tabId: tab.id, spaceId: sp.id },
-                  });
-                  this._titlePress = null;
-                }
-              })
-              .child(flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false }))
-              .child(svg(I("chevron-down")).w(13).h(13).flex_none().text_color(c.dim))
+          .child(div().flex_none().text_size(UI.fsBody).text_color(c.dim).child("/"))
+          .when(isRenamingCur, (el) =>
+            el.child(
+              h_flex()
+                .id("hdr-rename-wrap")
+                .flex_1()
+                .min_w(80)
+                .max_w(260)
+                .h(28)
+                .px(6)
+                .gap(4)
+                .bg(c.raised)
+                .border_1()
+                .border_color(c.accent)
+                .items_center()
+                .on_key_down((ev, c2) => {
+                  const nk = normalizeKey(ev);
+                  if (nk.key === "escape" && nk.unmodified) {
+                    c2?.stop_propagation?.();
+                    this.cancelRename(c2);
+                  }
+                })
+                .child(Input.new(this._renameInput).flex_1().min_w(0).text_size(UI.fsBody).text_color(c.fg))
+                .child(
+                  zedIconBtn(c, {
+                    id: "hdr-rename-ok",
+                    icon: "check",
+                    tip: t("common.confirm"),
+                    size: 22,
+                    iconSize: 13,
+                    onClick: (_e, c2) => this.commitRename(c2),
+                  })
+                )
+                .child(
+                  zedIconBtn(c, {
+                    id: "hdr-rename-cancel",
+                    icon: "x",
+                    tip: t("common.cancel"),
+                    size: 22,
+                    iconSize: 13,
+                    onClick: (_e, c2) => this.cancelRename(c2),
+                  })
+                )
+            )
+          )
+          .when(!isRenamingCur, (el) =>
+            el
+              .child(
+                h_flex()
+                  .id("hdr-thread-title-btn")
+                  .flex_1()
+                  .min_w(0)
+                  .overflow_hidden()
+                  .h(32)
+                  .px(6)
+                  .items_center()
+                  .cursor_pointer()
+                  .hover((sh) => sh.bg(c.hover))
+                  .tooltip(tipWithKey(t("header.renameThread"), "keep-header.rename_thread"))
+                  .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                  .on_click((ev, c2) => {
+                    if (ev?.click_count >= 2) {
+                      this.startRename(tab.id, c2);
+                    }
+                  })
+                  .child(flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg }))
+              )
+              .child(
+                zedIconBtn(c, {
+                  id: "hdr-thread-menu-btn",
+                  icon: "chevron-down",
+                  tip: activePopupTrigger === "hdr-title" ? "" : t("header.threadMenuTip"),
+                  size: 24,
+                  iconSize: 13,
+                  quiet,
+                  onMouseDown: (ev) => {
+                    this._titlePress = capturePopupTriggerPress("hdr-title", ev);
+                  },
+                  onClick: () => {
+                    toggleAnchoredPopup({
+                      triggerId: "hdr-title",
+                      pressState: this._titlePress,
+                      mod: "keep-context-menu",
+                      width: UI.popupMenuW,
+                      align: "left",
+                      props: { tabId: tab.id, spaceId: sp.id },
+                    });
+                    this._titlePress = null;
+                  },
+                })
+              )
           )
           .when(Boolean(info.branch) && !compactXs, (el) =>
             el.child(
@@ -415,7 +618,7 @@ export default class KeepHeader extends View {
                 zedIconBtn(c, {
                   id: "hdr-pin",
                   icon: info.pinned ? "pin-off" : "pin",
-                  tip: tipWithKey(info.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"), "keep-sidebar.toggle_pin"),
+                  tip: tipWithKey(info.pinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"), "keep-header.toggle_pin"),
                   active: info.pinned,
                   activeColor: c.fg,
                   quiet,
@@ -426,7 +629,7 @@ export default class KeepHeader extends View {
                 zedIconBtn(c, {
                   id: "hdr-snooze",
                   icon: "alarm-clock",
-                  tip: tipWithKey(info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"), "keep-sidebar.open_snooze"),
+                  tip: activePopupTrigger === "hdr-snooze" ? "" : tipWithKey(info.snoozedActive ? t("sidebar.wakeSnoozedThread") : t("sidebar.snoozeThread"), "keep-header.open_snooze"),
                   active: info.snoozedActive,
                   activeColor: c.blocked,
                   quiet,
@@ -455,7 +658,7 @@ export default class KeepHeader extends View {
                   zedIconBtn(c, {
                     id: "hdr-settle",
                     icon: info.settled ? "rotate-ccw" : "circle-check",
-                    tip: tipWithKey(info.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"), "keep-sidebar.toggle_settle"),
+                    tip: tipWithKey(info.settled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"), "keep-header.toggle_settle"),
                     active: info.settled,
                     activeColor: c.done,
                     quiet,
@@ -465,38 +668,53 @@ export default class KeepHeader extends View {
               )
           )
           .child(div().id("hdr-state-divider").flex_none().w(1).h(18).mx(5).bg(c.border))
-          .child(
-            zedIconBtn(c, {
-              id: "hdr-split-term",
-              icon: "terminal",
-              tip: t("header.splitDown"),
-              quiet,
-              disabled: info.isUnloaded,
-              onClick: () => {
-                if (info.isUnloaded) return;
-                const lead = tabPanes.find((p) => p.terminal)?.pane || tabPanes[0]?.pane;
-                if (lead) run("pane.split", { direction: "down", pane: lead });
-                else run("pane.split", { direction: "down" });
-              },
-            })
+          .when(!compactXs, (el) =>
+            el
+              .child(
+                zedIconBtn(c, {
+                  id: "hdr-split-term",
+                  icon: "terminal",
+                  tip: t("header.splitDown"),
+                  quiet,
+                  disabled: info.isUnloaded,
+                  onClick: () => {
+                    if (info.isUnloaded) return;
+                    const lead = tabPanes.find((p) => p.terminal)?.pane || tabPanes[0]?.pane;
+                    if (lead) run("pane.split", { direction: "down", pane: lead });
+                    else run("pane.split", { direction: "down" });
+                  },
+                })
+              )
+              .child(
+                zedIconBtn(c, {
+                  id: "hdr-diff",
+                  icon: "file-diff",
+                  tip: tipWithKey(t("header.toggleChanges"), "keep-header.toggle_panel"),
+                  active: panelOpen && panelTab === "diff",
+                  quiet,
+                  onClick: (_e, cx) => toggleRightPanel("diff", cx),
+                })
+              )
+              .child(zedIconBtn(c, { id: "hdr-files", icon: "files", tip: t("header.toggleFiles"), active: panelOpen && panelTab === "files", quiet, onClick: (_e, cx) => toggleRightPanel("files", cx) }))
+              .child(zedIconBtn(c, { id: "hdr-details", icon: "info", tip: t("header.toggleDetails"), active: panelOpen && panelTab === "details", quiet, onClick: (_e, cx) => toggleRightPanel("details", cx) }))
           )
-          .child(
-            zedIconBtn(c, {
-              id: "hdr-diff",
-              icon: "file-diff",
-              tip: tipWithKey(t("header.toggleChanges"), "keep-sidebar.toggle_panel"),
-              active: panelOpen && panelTab === "diff",
-              quiet,
-              onClick: (_e, cx) => toggleRightPanel("diff", cx),
-            })
+          .when(compactXs, (el) =>
+            el.child(
+              zedIconBtn(c, {
+                id: "hdr-diff",
+                icon: "file-diff",
+                tip: tipWithKey(t("header.toggleChanges"), "keep-header.toggle_panel"),
+                active: panelOpen && panelTab === "diff",
+                quiet,
+                onClick: (_e, cx) => toggleRightPanel("diff", cx),
+              })
+            )
           )
-          .child(zedIconBtn(c, { id: "hdr-files", icon: "files", tip: t("header.toggleFiles"), active: panelOpen && panelTab === "files", quiet, onClick: (_e, cx) => toggleRightPanel("files", cx) }))
-          .child(zedIconBtn(c, { id: "hdr-details", icon: "info", tip: t("header.toggleDetails"), active: panelOpen && panelTab === "details", quiet, onClick: (_e, cx) => toggleRightPanel("details", cx) }))
           .child(
             zedIconBtn(c, {
               id: "hdr-more",
               icon: "more-horizontal",
-              tip: t("header.threadActions"),
+              tip: activePopupTrigger === "hdr-more" ? "" : compactXs ? t("header.moreActionsTip") : t("header.threadActions"),
               quiet,
               onMouseDown: (ev) => {
                 this._morePress = capturePopupTriggerPress("hdr-more", ev);

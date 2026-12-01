@@ -32,10 +32,20 @@ export default class KeepConfirm extends View {
       }
       return;
     }
+    if ((act.type === "removeProject" || act.type === "remove_project") && act.projectKey) {
+      this._submitting = true;
+      cx?.notify?.();
+      try {
+        await removeProject(act.projectKey, { closeSpaces: Boolean(act.closeSpaces) });
+      } finally {
+        this._submitting = false;
+        closeOverlay(p.overlay);
+      }
+      return;
+    }
     closeOverlay(p.overlay);
     if (act.type === "unpin" && act.tabId) unpinThread(act.tabId, true);
     else if (act.type === "archive" && act.tabId) archiveThread(act.tabId, true);
-    else if (act.type === "remove_project" && act.projectKey) removeProject(act.projectKey, { closeSpaces: Boolean(act.closeSpaces) });
   }
 
   render(_cx) {

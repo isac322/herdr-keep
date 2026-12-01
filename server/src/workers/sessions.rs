@@ -15,6 +15,7 @@ pub use crate::domain::path::{canonical_path, clean_display_path, expand_tilde_n
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionDiscoveryFilter {
     pub min_modified_ms: Option<i64>,
+    pub started_at_ms: Option<i64>,
     pub exclude_session_ids: BTreeSet<String>,
     pub exclude_session_files: BTreeSet<String>,
     pub foreground_pid: Option<u32>,
@@ -230,7 +231,10 @@ fn is_generic_title_token(low: &str) -> bool {
     ) {
         return true;
     }
-    if let Some(rest) = low.strip_prefix("thread ") {
+    if let Some(rest) = low
+        .strip_prefix("thread ")
+        .or_else(|| low.strip_prefix("tab "))
+    {
         if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
             return true;
         }
@@ -917,13 +921,15 @@ pub fn discover_session_filtered(
         let mut candidates: Vec<(u128, PathBuf)> = Vec::new();
         walk_codex_jsonl(&home.join(".codex/sessions"), 3, &mut candidates);
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let target_started = filter.and_then(|f| f.started_at_ms);
         let mut inspected = 0usize;
-        for (_, f) in candidates {
+        let mut best: Option<(i64, u128, String, String)> = None;
+        for (mtime_ns, f) in candidates {
             if !passes_filter("", &f, filter) {
                 continue;
             }
             inspected += 1;
-            if inspected > 24 {
+            if inspected > 48 {
                 break;
             }
             let line = read_first_line(&f);
@@ -936,12 +942,45 @@ pub fn discover_session_filtered(
                         && canonical_path(Path::new(cwd_val)) == target_cwd
                         && passes_filter(id_val, &f, filter)
                     {
-                        sid = id_val.to_string();
-                        sfile = clean_display_path(&f);
-                        break;
+                        let disp = clean_display_path(&f);
+                        if let Some(started) = target_started {
+                            let line_ts = payload
+                                .get("timestamp")
+                                .or_else(|| obj.get("timestamp"))
+                                .and_then(|v| v.as_str())
+                                .and_then(parse_iso_timestamp_ms)
+                                .or_else(|| file_mtime_ms(&f));
+                            if let Some(ts) = line_ts {
+                                // Ignore sessions whose start timestamp predates launch by > 30s.
+                                if ts + 30_000 < started {
+                                    continue;
+                                }
+                                let delta = (ts - started).abs();
+                                let replace = match &best {
+                                    None => true,
+                                    Some((b_delta, b_mtime, _, _)) => {
+                                        delta < *b_delta
+                                            || (delta == *b_delta && mtime_ns > *b_mtime)
+                                    }
+                                };
+                                if replace {
+                                    best = Some((delta, mtime_ns, id_val.to_string(), disp));
+                                }
+                            } else if best.is_none() {
+                                best = Some((i64::MAX, mtime_ns, id_val.to_string(), disp));
+                            }
+                        } else {
+                            sid = id_val.to_string();
+                            sfile = disp;
+                            break;
+                        }
                     }
                 }
             }
+        }
+        if let Some((_, _, best_sid, best_file)) = best {
+            sid = best_sid;
+            sfile = best_file;
         }
     } else if agent == "omp" || agent == "omo" {
         let clean = clean_display_path(&target_cwd);
@@ -1759,5 +1798,85 @@ mod tests {
 
         let title = read_session_jsonl_title("claude", &file.to_string_lossy());
         assert_eq!(title, "Recovered Korean 한글 Title");
+    }
+
+    #[test]
+    fn codex_session_discovery_matches_nearest_started_at_timestamp() {
+        let _lock = TEST_HOME_LOCK.blocking_lock();
+        let home_dir = tempfile::tempdir().unwrap();
+        let _home_guard = TestHomeGuard::set(home_dir.path());
+        let repo_dir = tempfile::tempdir().unwrap();
+        let canon_repo = clean_display_path(&canonical_path(repo_dir.path()));
+
+        let sess_dir = home_dir.path().join(".codex/sessions/2026/12/01");
+        fs::create_dir_all(&sess_dir).unwrap();
+
+        let f_earlier = sess_dir.join("rollout-earlier.jsonl");
+        let f_later = sess_dir.join("rollout-later.jsonl");
+        let f_stale = sess_dir.join("rollout-stale.jsonl");
+
+        fs::write(
+            &f_stale,
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {
+                    "id": "codex-stale",
+                    "cwd": canon_repo,
+                    "timestamp": "2026-12-01T00:00:00Z"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &f_earlier,
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {
+                    "id": "codex-earlier",
+                    "cwd": canon_repo,
+                    "timestamp": "2026-12-01T10:00:05Z"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &f_later,
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {
+                    "id": "codex-later",
+                    "cwd": canon_repo,
+                    "timestamp": "2026-12-01T10:01:00Z"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Tab started at 10:00:06Z must pick codex-earlier even though codex-later has newer mtime!
+        let filter_early = SessionDiscoveryFilter {
+            started_at_ms: Some(parse_iso_timestamp_ms("2026-12-01T10:00:06Z").unwrap()),
+            ..Default::default()
+        };
+        let hit_early = discover_session_filtered(
+            "codex",
+            &repo_dir.path().to_string_lossy(),
+            Some(&filter_early),
+        );
+        assert_eq!(hit_early.session_id, "codex-earlier");
+
+        // Tab started at 10:00:59Z must pick codex-later.
+        let filter_late = SessionDiscoveryFilter {
+            started_at_ms: Some(parse_iso_timestamp_ms("2026-12-01T10:00:59Z").unwrap()),
+            ..Default::default()
+        };
+        let hit_late = discover_session_filtered(
+            "codex",
+            &repo_dir.path().to_string_lossy(),
+            Some(&filter_late),
+        );
+        assert_eq!(hit_late.session_id, "codex-later");
     }
 }

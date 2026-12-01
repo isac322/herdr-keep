@@ -10,7 +10,7 @@ import {
   checking,
 } from "herdr";
 import { normalizeLocale, translate } from "./keep_i18n.js";
-import { scheduleSafeTimer, setDefaultTimerProvider } from "./keep_client.js";
+import { scheduleSafeTimer, setDefaultTimerProvider, registerLiveTimerResolver } from "./keep_client.js";
 
 export function I(name) {
   const s = String(name || "");
@@ -95,12 +95,34 @@ export function t(key, vars = null) {
 let _syncTimerProvider = null;
 const _modTimerEntries = [];
 const _timerDisposeHooks = new Set();
+const _timerMountHooks = new Set();
+
+registerLiveTimerResolver(() => {
+  const live = [];
+  if (_syncTimerProvider && (typeof _syncTimerProvider.after === "function" || typeof _syncTimerProvider.sleep === "function")) {
+    live.push(_syncTimerProvider);
+  }
+  for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
+    const e = _modTimerEntries[i];
+    if (e && !e.disposed && e.provider) {
+      live.push(e.provider);
+    }
+  }
+  return live;
+});
 
 export function registerTimerDisposeHook(fn) {
   if (typeof fn === "function") {
     _timerDisposeHooks.add(fn);
   }
   return () => _timerDisposeHooks.delete(fn);
+}
+
+export function registerTimerMountHook(fn) {
+  if (typeof fn === "function") {
+    _timerMountHooks.add(fn);
+  }
+  return () => _timerMountHooks.delete(fn);
 }
 
 export function makeTimerProviderFromCx(cx) {
@@ -179,10 +201,30 @@ export function bindModTimerContext(cx) {
   }
   const entry = {
     disposed: false,
-    provider: makeTimerProviderFromCx(cx),
+    provider: null,
   };
+  const baseProv = makeTimerProviderFromCx(cx);
+  if (baseProv) {
+    entry.provider = {
+      sleep: baseProv.sleep
+        ? (ms) => (entry.disposed ? Promise.reject(new Error("View timer disposed")) : baseProv.sleep(ms))
+        : null,
+      after: baseProv.after
+        ? (ms, cb) => (entry.disposed ? null : baseProv.after(ms, cb))
+        : null,
+      isDisposed: () => entry.disposed,
+    };
+  }
+  const wasEmpty = !hasActiveModTimerEntries();
   _modTimerEntries.push(entry);
   syncDefaultTimerProvider();
+  if (wasEmpty) {
+    for (const hook of _timerMountHooks) {
+      try {
+        hook();
+      } catch {}
+    }
+  }
 
   if (typeof cx.spawn === "function" && !entry.provider?.sleep) {
     try {
@@ -193,11 +235,12 @@ export function bindModTimerContext(cx) {
           entry.provider = {
             sleep: asyncProv.sleep
               ? (ms) => {
-                  if (entry.disposed) return new Promise(() => {});
+                  if (entry.disposed) return Promise.reject(new Error("View timer disposed"));
                   return asyncProv.sleep(ms);
                 }
               : null,
             after: asyncProv.after || entry.provider?.after || null,
+            isDisposed: () => entry.disposed,
           };
           syncDefaultTimerProvider();
         }
@@ -459,14 +502,57 @@ export function normalizeKey(ev) {
   return { key, control, alt, shift, platform, hasModifier, unmodified: !hasModifier };
 }
 
+const _inputFocusState = new WeakMap();
+
+/**
+ * Tracks live InputState focus via gpui-base focus/blur events since
+ * gpui-kit InputState exposes no is_focused()/focused() method.
+ */
+export function trackInputFocus(input, { initialFocused = false, onFocus = null, onBlur = null } = {}) {
+  if (!input || typeof input !== "object") return input;
+  if (!_inputFocusState.has(input)) {
+    _inputFocusState.set(input, Boolean(initialFocused));
+    if (typeof input.on === "function") {
+      try {
+        input.on("focus", (ev, cx) => {
+          _inputFocusState.set(input, true);
+          onFocus?.(ev, cx);
+        });
+      } catch {}
+      try {
+        input.on("blur", (ev, cx) => {
+          _inputFocusState.set(input, false);
+          onBlur?.(ev, cx);
+        });
+      } catch {}
+    }
+  } else if (initialFocused) {
+    _inputFocusState.set(input, true);
+  }
+  return input;
+}
+
+export function setInputFocusTracked(input, focused) {
+  if (!input || typeof input !== "object") return false;
+  const val = Boolean(focused);
+  _inputFocusState.set(input, val);
+  return val;
+}
+
+export function isInputFocused(input, cx = null) {
+  if (!input || typeof input !== "object") return false;
+  if (_inputFocusState.has(input)) return Boolean(_inputFocusState.get(input));
+  try {
+    if (typeof input.is_focused === "function" && input.is_focused(cx)) return true;
+    if (typeof input.focused === "function" && input.focused(cx)) return true;
+  } catch {}
+  return false;
+}
+
 export function anyInputFocused(inputs, cx = null) {
   if (!Array.isArray(inputs)) return false;
   for (const inp of inputs) {
-    if (!inp) continue;
-    try {
-      if (typeof inp.is_focused === "function" && inp.is_focused(cx)) return true;
-      if (typeof inp.focused === "function" && inp.focused(cx)) return true;
-    } catch {}
+    if (isInputFocused(inp, cx)) return true;
   }
   return false;
 }
@@ -852,7 +938,10 @@ export function zedRailRow(
     row = row.on_click(onClick).on_mouse_down("left", (_e, cx) => cx.stop_propagation());
   }
   if (onRightClick && id) {
-    row = row.on_mouse_down("right", onRightClick);
+    row = row.on_mouse_down("right", (e, c2) => {
+      c2?.stop_propagation?.();
+      onRightClick(e, c2);
+    });
   }
 
   if (railW > 0) row = row.child(div().w(railW).flex_none().self_stretch().bg(railColor));
@@ -1035,10 +1124,19 @@ export function zedDialogFrame(c, { id = "dlg-frame", width = 560, height = null
     .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 8, bg: c.popover, stopProp: true, child }));
 }
 
-export function zedPopupFrame(c, { id = "popup-frame", width = null, focusHandle = null, onKeyDown = null, child }) {
+export function bindPopupEscapeKey(cx) {
+  try {
+    cx?.bind_keys?.([{ keystroke: "escape", action: "keep_popup_escape", context: "KeepPopup" }]);
+  } catch {}
+}
+
+export function zedPopupFrame(c, { id = "popup-frame", width = null, focusHandle = null, onKeyDown = null, onEscape = null, child }) {
   let el = div().id(id).bg(c.popover);
   el = width != null ? el.w(width) : el.w_full();
   return el
+    .when(Boolean(onEscape), (x) =>
+      x.key_context("KeepPopup").on_action("keep_popup_escape", (_ev, c2) => onEscape(c2))
+    )
     .when(Boolean(focusHandle), (x) => x.track_focus(focusHandle))
     .when(Boolean(onKeyDown), (x) => x.on_key_down(onKeyDown))
     .child(child);

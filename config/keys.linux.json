@@ -3,10 +3,13 @@
     "alt-shift-b": "keep-header.toggle_sidebar",
     "alt-shift-n": "mod.open:keep-new-thread",
     "alt-shift-o": "mod.open:keep-new-project",
+    "alt-,": "mod.open:keep-settings",
     "alt-shift-,": "mod.open:keep-settings",
-    "alt-shift-i": "keep-sidebar.toggle_panel",
-    "alt-shift-s": "keep-sidebar.toggle_settle",
-    "alt-shift-z": "keep-sidebar.open_snooze",
-    "alt-shift-p": "keep-sidebar.toggle_pin"
+    "f2": "keep-header.rename_thread",
+    "alt-shift-r": "keep-header.rename_thread",
+    "alt-shift-i": "keep-header.toggle_panel",
+    "alt-shift-s": "keep-header.toggle_settle",
+    "alt-shift-z": "keep-header.open_snooze",
+    "alt-shift-p": "keep-header.toggle_pin"
   }
 }

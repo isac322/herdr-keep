@@ -5,6 +5,7 @@ mod hub;
 mod platform;
 mod protocol;
 mod store;
+mod tab_locks;
 mod telemetry;
 mod workers;
 mod ws_server;
@@ -109,6 +110,54 @@ struct ServeLifecycleOpts {
     watch_pid: Option<u32>,
 }
 
+#[cfg(unix)]
+fn is_transient_wrapper_comm(comm: &str) -> bool {
+    let base = comm
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "ash"
+            | "mksh"
+            | "ksh"
+            | "env"
+            | "timeout"
+            | "herdr-keepd"
+    )
+}
+
+#[cfg(unix)]
+fn parent_comm_name(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = fs::read_to_string(format!("/proc/{}/comm", pid)) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
 fn resolve_app_watch_pid(opts: &ServeLifecycleOpts) -> Option<u32> {
     if let Some(pid) = opts.watch_pid {
         return (pid > 1).then_some(pid);
@@ -116,7 +165,16 @@ fn resolve_app_watch_pid(opts: &ServeLifecycleOpts) -> Option<u32> {
     #[cfg(unix)]
     if opts.managed_by_app {
         let ppid = std::os::unix::process::parent_id();
-        return (ppid > 1).then_some(ppid);
+        if ppid <= 1 {
+            return None;
+        }
+        if parent_comm_name(ppid)
+            .as_deref()
+            .is_some_and(is_transient_wrapper_comm)
+        {
+            return None;
+        }
+        return Some(ppid);
     }
     None
 }
@@ -125,7 +183,7 @@ fn spawn_app_lifecycle_watchdog(hub: std::sync::Arc<Hub>, opts: ServeLifecycleOp
     if !opts.managed_by_app {
         return;
     }
-    let idle_secs = opts.idle_exit_secs.unwrap_or(5).max(1);
+    let idle_secs = opts.idle_exit_secs.unwrap_or(30).max(1);
     let startup_grace_secs = if opts.idle_exit_secs.is_some_and(|s| s < 5) {
         idle_secs.saturating_mul(4).max(5)
     } else {
@@ -275,15 +333,19 @@ fn spawn_detached_daemon(paths: &DaemonPaths, opts: &ServeLifecycleOpts) -> Resu
     Ok(())
 }
 
+async fn daemon_is_ready(paths: &DaemonPaths) -> bool {
+    platform::connect_local(&paths.daemon_sock_path)
+        .await
+        .is_ok()
+        && paths.ws_json_path.is_file()
+}
+
 async fn ensure_daemon_running(
     paths: &DaemonPaths,
     allow_autostart: bool,
     opts: &ServeLifecycleOpts,
 ) -> Result<(), String> {
-    if platform::connect_local(&paths.daemon_sock_path)
-        .await
-        .is_ok()
-    {
+    if daemon_is_ready(paths).await {
         return Ok(());
     }
     if !allow_autostart {
@@ -295,15 +357,12 @@ async fn ensure_daemon_running(
     spawn_detached_daemon(paths, opts)?;
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if platform::connect_local(&paths.daemon_sock_path)
-            .await
-            .is_ok()
-        {
+        if daemon_is_ready(paths).await {
             return Ok(());
         }
     }
     Err(format!(
-        "Timed out waiting for herdr-keepd socket at {}",
+        "Timed out waiting for herdr-keepd socket and ws.json at {}",
         paths.daemon_sock_path.display()
     ))
 }
@@ -431,8 +490,8 @@ async fn run_serve(paths: DaemonPaths, opts: ServeLifecycleOpts) -> i32 {
     }
 
     hub.shutdown();
-    let _ = fs::remove_file(&paths.ws_json_path);
     platform::cleanup_local_endpoint(&paths.daemon_sock_path);
+    let _ = fs::remove_file(&paths.ws_json_path);
     let _ = fs::remove_file(&paths.pid_path);
     drop(_lock_file);
     0
@@ -670,18 +729,11 @@ fn main() {
                         bind_port: port,
                         ..paths.clone()
                     };
-                    if platform::connect_local(&paths.daemon_sock_path)
-                        .await
-                        .is_ok()
-                    {
-                        0
-                    } else {
-                        match ensure_daemon_running(&no_daemon_paths, true, &opts).await {
-                            Ok(()) => 0,
-                            Err(e) => {
-                                eprintln!("{}", e);
-                                1
-                            }
+                    match ensure_daemon_running(&no_daemon_paths, true, &opts).await {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            1
                         }
                     }
                 } else {
@@ -714,4 +766,40 @@ fn main() {
         code
     });
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_wrapper_comms_are_filtered_out() {
+        assert!(is_transient_wrapper_comm("sh"));
+        assert!(is_transient_wrapper_comm("/bin/zsh"));
+        assert!(is_transient_wrapper_comm("-bash"));
+        assert!(is_transient_wrapper_comm("herdr-keepd"));
+        assert!(!is_transient_wrapper_comm("herdr-app"));
+        assert!(!is_transient_wrapper_comm(
+            "/Applications/Herdr.app/Contents/MacOS/herdr-app"
+        ));
+    }
+
+    #[tokio::test]
+    async fn daemon_is_ready_requires_both_local_socket_and_ws_json() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut paths = DaemonPaths::resolve(Some("ready-test"), None);
+        paths.state_dir = tmp.path().to_path_buf();
+        paths.db_path = paths.state_dir.join("state.db");
+        paths.daemon_sock_path = paths.state_dir.join("daemon.sock");
+        paths.daemon_lock_path = paths.state_dir.join("daemon.lock");
+        paths.ws_json_path = paths.state_dir.join("ws.json");
+        paths.pid_path = paths.state_dir.join("daemon.pid");
+
+        let _listener = platform::LocalListener::bind(&paths.daemon_sock_path).expect("bind");
+        assert!(!daemon_is_ready(&paths).await);
+
+        std::fs::write(&paths.ws_json_path, b"{\"port\":1234}\n").expect("write ws.json");
+        assert!(daemon_is_ready(&paths).await);
+    }
 }

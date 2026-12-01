@@ -41,6 +41,7 @@
     "fs.clone",
     "fs.diff",
     "fs.read",
+    "fs.branches",
     "env.probe_agents",
     "workspace.prepare_thread",
     "git.refresh",
@@ -58,6 +59,7 @@
     "unknown_method",
     "invalid_params",
     "target_offline",
+    "core_disconnected",
     "not_found",
     "internal_error"
   ],
@@ -219,7 +221,7 @@
       "properties": {
         "type": { "const": "event" },
         "event": {
-          "enum": ["state.patch", "state.snapshot", "peer.status", "git_pr.updated", "cleanup.status", "core.disconnected", "sync.reset_required"]
+          "enum": ["state.patch", "state.snapshot", "peer.status", "git_pr.updated", "cleanup.status", "machines.updated", "doc.synced", "core.disconnected", "sync.reset_required"]
         },
         "core_id": { "type": "string" },
         "seq": { "type": ["integer", "null"] },
