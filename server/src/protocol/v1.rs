@@ -100,22 +100,26 @@ impl WireCodec for V1Codec {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
                 pinned: opt_bool(&params, &["pinned"]).unwrap_or(true),
+                resume_if_unloaded: opt_bool(&params, &["resume_if_unloaded", "resumeIfUnloaded"]),
             }),
             "thread.settle" => Ok(DomainRequest::ThreadSettle {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
                 settled: opt_bool(&params, &["settled"]).unwrap_or(true),
                 reason: opt_str(&params, &["reason"]),
+                resume_if_unloaded: opt_bool(&params, &["resume_if_unloaded", "resumeIfUnloaded"]),
             }),
             "thread.snooze" => Ok(DomainRequest::ThreadSnooze {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
                 until_ms: opt_i64(&params, &["until_ms", "untilMs"])
                     .ok_or_else(|| ProtocolError::InvalidParams("until_ms is required".into()))?,
+                resume_if_unloaded: opt_bool(&params, &["resume_if_unloaded", "resumeIfUnloaded"]),
             }),
             "thread.wake" => Ok(DomainRequest::ThreadWake {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                resume_if_unloaded: opt_bool(&params, &["resume_if_unloaded", "resumeIfUnloaded"]),
             }),
             "thread.dismiss_woke" => Ok(DomainRequest::ThreadDismissWoke {
                 target,
@@ -140,6 +144,7 @@ impl WireCodec for V1Codec {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
                 archived: opt_bool(&params, &["archived"]).unwrap_or(true),
+                resume_if_unloaded: opt_bool(&params, &["resume_if_unloaded", "resumeIfUnloaded"]),
             }),
             "thread.delete" => Ok(DomainRequest::ThreadDelete {
                 target,
@@ -157,6 +162,10 @@ impl WireCodec for V1Codec {
             "thread.resume" => Ok(DomainRequest::ThreadResume {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                unsettle: opt_bool(&params, &["unsettle"]).unwrap_or(false),
+                unarchive: opt_bool(&params, &["unarchive"]).unwrap_or(false),
+                wake: opt_bool(&params, &["wake"]).unwrap_or(false),
+                pin: opt_bool(&params, &["pin"]).unwrap_or(false),
                 fallback_snapshot: params
                     .get("fallback_snapshot")
                     .or_else(|| params.get("fallbackSnapshot"))
@@ -242,6 +251,10 @@ impl WireCodec for V1Codec {
                 path: req_str(&params, &["path"])?,
                 max_bytes: opt_i64(&params, &["max_bytes", "maxBytes"])
                     .map(|n| n.clamp(1024, 1_000_000) as usize),
+            }),
+            "fs.branches" => Ok(DomainRequest::FsBranches {
+                target,
+                folder: req_str(&params, &["folder", "cwd", "path"])?,
             }),
             "env.probe_agents" => Ok(DomainRequest::EnvProbeAgents { target }),
             "workspace.prepare_thread" => Ok(DomainRequest::WorkspacePrepareThread {
@@ -373,6 +386,7 @@ impl WireCodec for V1Codec {
                 "fs.clone",
                 "fs.diff",
                 "fs.read",
+                "fs.branches",
                 "env.probe_agents",
                 "workspace.prepare_thread",
                 "git.refresh",
@@ -386,6 +400,8 @@ impl WireCodec for V1Codec {
                 "peer.status",
                 "git_pr.updated",
                 "cleanup.status",
+                "machines.updated",
+                "doc.synced",
                 "core.disconnected",
                 "sync.reset_required"
             ],
@@ -409,27 +425,53 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
         DomainRequest::SyncSince { after_seq, .. } => {
             ("sync.since".into(), json!({ "after_seq": after_seq }))
         }
-        DomainRequest::ThreadPin { tab_id, pinned, .. } => (
-            "thread.pin".into(),
-            json!({ "tab_id": tab_id, "pinned": pinned }),
-        ),
+        DomainRequest::ThreadPin {
+            tab_id,
+            pinned,
+            resume_if_unloaded,
+            ..
+        } => {
+            let mut p = json!({ "tab_id": tab_id, "pinned": pinned });
+            if let Some(r) = resume_if_unloaded {
+                p["resume_if_unloaded"] = json!(r);
+            }
+            ("thread.pin".into(), p)
+        }
         DomainRequest::ThreadSettle {
             tab_id,
             settled,
             reason,
+            resume_if_unloaded,
             ..
-        } => (
-            "thread.settle".into(),
-            json!({ "tab_id": tab_id, "settled": settled, "reason": reason }),
-        ),
+        } => {
+            let mut p = json!({ "tab_id": tab_id, "settled": settled, "reason": reason });
+            if let Some(r) = resume_if_unloaded {
+                p["resume_if_unloaded"] = json!(r);
+            }
+            ("thread.settle".into(), p)
+        }
         DomainRequest::ThreadSnooze {
-            tab_id, until_ms, ..
-        } => (
-            "thread.snooze".into(),
-            json!({ "tab_id": tab_id, "until_ms": until_ms }),
-        ),
-        DomainRequest::ThreadWake { tab_id, .. } => {
-            ("thread.wake".into(), json!({ "tab_id": tab_id }))
+            tab_id,
+            until_ms,
+            resume_if_unloaded,
+            ..
+        } => {
+            let mut p = json!({ "tab_id": tab_id, "until_ms": until_ms });
+            if let Some(r) = resume_if_unloaded {
+                p["resume_if_unloaded"] = json!(r);
+            }
+            ("thread.snooze".into(), p)
+        }
+        DomainRequest::ThreadWake {
+            tab_id,
+            resume_if_unloaded,
+            ..
+        } => {
+            let mut p = json!({ "tab_id": tab_id });
+            if let Some(r) = resume_if_unloaded {
+                p["resume_if_unloaded"] = json!(r);
+            }
+            ("thread.wake".into(), p)
         }
         DomainRequest::ThreadDismissWoke { tab_id, .. } => {
             ("thread.dismiss_woke".into(), json!({ "tab_id": tab_id }))
@@ -449,11 +491,17 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
             json!({ "tab_id": tab_id, "title": title }),
         ),
         DomainRequest::ThreadArchive {
-            tab_id, archived, ..
-        } => (
-            "thread.archive".into(),
-            json!({ "tab_id": tab_id, "archived": archived }),
-        ),
+            tab_id,
+            archived,
+            resume_if_unloaded,
+            ..
+        } => {
+            let mut p = json!({ "tab_id": tab_id, "archived": archived });
+            if let Some(r) = resume_if_unloaded {
+                p["resume_if_unloaded"] = json!(r);
+            }
+            ("thread.archive".into(), p)
+        }
         DomainRequest::ThreadDelete { tab_id, .. } => {
             ("thread.delete".into(), json!({ "tab_id": tab_id }))
         }
@@ -467,11 +515,22 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
         ),
         DomainRequest::ThreadResume {
             tab_id,
+            unsettle,
+            unarchive,
+            wake,
+            pin,
             fallback_snapshot,
             ..
         } => (
             "thread.resume".into(),
-            json!({ "tab_id": tab_id, "fallback_snapshot": fallback_snapshot }),
+            json!({
+                "tab_id": tab_id,
+                "unsettle": unsettle,
+                "unarchive": unarchive,
+                "wake": wake,
+                "pin": pin,
+                "fallback_snapshot": fallback_snapshot,
+            }),
         ),
         DomainRequest::ProjectUpsert {
             folder,
@@ -545,6 +604,9 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
             "fs.read".into(),
             json!({ "path": path, "max_bytes": max_bytes }),
         ),
+        DomainRequest::FsBranches { folder, .. } => {
+            ("fs.branches".into(), json!({ "folder": folder }))
+        }
         DomainRequest::EnvProbeAgents { .. } => ("env.probe_agents".into(), json!({})),
         DomainRequest::WorkspacePrepareThread {
             folder,

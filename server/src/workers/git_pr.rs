@@ -350,9 +350,12 @@ impl GitPrWorker {
                             branch = Some(b.to_string());
                         }
                     } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
-                        ahead_known = true;
-                        if let Some(tok) = rest.split_whitespace().find(|t| t.starts_with('+')) {
-                            ahead_count = tok[1..].parse::<i64>().unwrap_or(0);
+                        if let Some(Ok(cnt)) = rest
+                            .split_whitespace()
+                            .find_map(|t| t.strip_prefix('+').map(|s| s.parse::<i64>()))
+                        {
+                            ahead_count = cnt;
+                            ahead_known = true;
                         }
                     } else if !line.starts_with('#') {
                         dirty = true;
@@ -361,51 +364,64 @@ impl GitPrWorker {
             }
 
             if is_worktree && !ahead_known {
+                let _permit = self.sem.acquire().await.ok()?;
+                let mut base_candidates: Vec<String> = Vec::new();
+                if let Ok(sym_out) = run_git_async(
+                    Some(folder_path),
+                    &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+                    Duration::from_secs(4),
+                )
+                .await
+                {
+                    let sym = String::from_utf8_lossy(&sym_out.stdout).trim().to_string();
+                    let self_ref = branch.as_deref().map(|b| format!("refs/heads/{}", b));
+                    if !sym.is_empty()
+                        && Some(sym.as_str()) != self_ref.as_deref()
+                        && is_safe_git_ref_token(&sym)
+                    {
+                        base_candidates.push(sym);
+                    }
+                }
                 if let Some(ref br) = branch {
-                    if br != "main" && br != "master" {
-                        let _permit = self.sem.acquire().await.ok()?;
-                        let mut base_candidates: Vec<String> = Vec::new();
-                        if let Ok(sym_out) = run_git_async(
-                            Some(folder_path),
-                            &[
-                                "symbolic-ref",
-                                "--quiet",
-                                "--short",
-                                "refs/remotes/origin/HEAD",
-                            ],
-                            Duration::from_secs(4),
-                        )
-                        .await
+                    let remote_br = format!("refs/remotes/origin/{}", br);
+                    if is_safe_git_ref_token(&remote_br)
+                        && !base_candidates.iter().any(|b| b == &remote_br)
+                    {
+                        base_candidates.push(remote_br);
+                    }
+                }
+                for remote_ref in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
+                    if !base_candidates.iter().any(|b| b == remote_ref) {
+                        base_candidates.push(remote_ref.to_string());
+                    }
+                }
+                for local_b in ["main", "master"] {
+                    if branch.as_deref() != Some(local_b) {
+                        let local_ref = format!("refs/heads/{}", local_b);
+                        if !base_candidates.iter().any(|b| b == &local_ref) {
+                            base_candidates.push(local_ref);
+                        }
+                    }
+                }
+                for base_ref in base_candidates {
+                    if !is_safe_git_ref_token(&base_ref) {
+                        continue;
+                    }
+                    let range = format!("{}..HEAD", base_ref);
+                    if let Ok(ah_out) = run_git_async(
+                        Some(folder_path),
+                        &["rev-list", "--count", &range],
+                        Duration::from_secs(6),
+                    )
+                    .await
+                    {
+                        if let Ok(cnt) = String::from_utf8_lossy(&ah_out.stdout)
+                            .trim()
+                            .parse::<i64>()
                         {
-                            let sym = String::from_utf8_lossy(&sym_out.stdout).trim().to_string();
-                            if is_safe_git_ref_token(&sym) {
-                                base_candidates.push(sym);
-                            }
-                        }
-                        for fallback_base in ["main", "master", "origin/main", "origin/master"] {
-                            if !base_candidates.iter().any(|b| b == fallback_base) {
-                                base_candidates.push(fallback_base.to_string());
-                            }
-                        }
-                        for base_ref in base_candidates {
-                            if !is_safe_git_ref_token(&base_ref) {
-                                continue;
-                            }
-                            let range = format!("{}..HEAD", base_ref);
-                            if let Ok(ah_out) = run_git_async(
-                                Some(folder_path),
-                                &["rev-list", "--count", "--", &range],
-                                Duration::from_secs(6),
-                            )
-                            .await
-                            {
-                                ahead_count = String::from_utf8_lossy(&ah_out.stdout)
-                                    .trim()
-                                    .parse::<i64>()
-                                    .unwrap_or(0);
-                                ahead_known = true;
-                                break;
-                            }
+                            ahead_count = cnt;
+                            ahead_known = true;
+                            break;
                         }
                     }
                 }
@@ -804,5 +820,114 @@ mod tests {
         assert!(!is_safe_git_ref_token("--upload-pack=evil"));
         assert!(!is_safe_git_ref_token("branch with space"));
         assert!(!is_safe_git_ref_token("bad\nref"));
+    }
+
+    fn git_sync(dir: &std::path::Path, args: &[&str]) {
+        let mut full_args = vec!["-c", "commit.gpgsign=false"];
+        full_args.extend_from_slice(args);
+        let out = std::process::Command::new("git")
+            .args(&full_args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "QA")
+            .env("GIT_AUTHOR_EMAIL", "qa@example.com")
+            .env("GIT_COMMITTER_NAME", "QA")
+            .env("GIT_COMMITTER_EMAIL", "qa@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_ahead_count_detects_local_commits_detached_head_and_merged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        git_sync(&main_repo, &["init", "-b", "main"]);
+        std::fs::write(main_repo.join("README.md"), "hello\n").unwrap();
+        git_sync(&main_repo, &["add", "README.md"]);
+        git_sync(&main_repo, &["commit", "-m", "init"]);
+
+        // 1. Worktree with an unpushed commit ahead of local main (no origin remote)
+        let wt_ahead = tmp.path().join("wt-ahead");
+        git_sync(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/unpushed",
+                wt_ahead.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(wt_ahead.join("feat.txt"), "work\n").unwrap();
+        git_sync(&wt_ahead, &["add", "feat.txt"]);
+        git_sync(&wt_ahead, &["commit", "-m", "feat commit"]);
+
+        // 2. Worktree merged/at main (ahead = 0)
+        let wt_merged = tmp.path().join("wt-merged");
+        git_sync(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/merged",
+                wt_merged.to_str().unwrap(),
+            ],
+        );
+
+        // 3. Detached HEAD worktree with 1 commit ahead of main
+        let wt_detached = tmp.path().join("wt-detached");
+        git_sync(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_detached.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::write(wt_detached.join("det.txt"), "detached work\n").unwrap();
+        git_sync(&wt_detached, &["add", "det.txt"]);
+        git_sync(&wt_detached, &["commit", "-m", "detached commit"]);
+
+        let store = std::sync::Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let events = crate::protocol::EventBus::new(16);
+        let worker = super::GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-local".into()),
+        );
+
+        let (rec_ahead, _) = worker
+            .refresh_git_info_detailed(&store, &events, "c", &wt_ahead.to_string_lossy(), true)
+            .await
+            .expect("refresh wt-ahead");
+        assert!(rec_ahead.is_worktree);
+        assert!(rec_ahead.ahead_known);
+        assert_eq!(rec_ahead.ahead_count, 1);
+
+        let (rec_merged, _) = worker
+            .refresh_git_info_detailed(&store, &events, "c", &wt_merged.to_string_lossy(), true)
+            .await
+            .expect("refresh wt-merged");
+        assert!(rec_merged.is_worktree);
+        assert!(rec_merged.ahead_known);
+        assert_eq!(rec_merged.ahead_count, 0);
+
+        let (rec_detached, _) = worker
+            .refresh_git_info_detailed(&store, &events, "c", &wt_detached.to_string_lossy(), true)
+            .await
+            .expect("refresh wt-detached");
+        assert!(rec_detached.is_worktree);
+        assert_eq!(rec_detached.branch, None);
+        assert!(rec_detached.ahead_known);
+        assert_eq!(rec_detached.ahead_count, 1);
     }
 }

@@ -1,7 +1,5 @@
 use crate::domain::DomainError;
-use crate::protocol::domain::{
-    PendingClosePane, SecondaryPaneSnapshot, ThreadRecord, ThreadSnapshot,
-};
+use crate::protocol::domain::{SecondaryPaneSnapshot, ThreadRecord, ThreadSnapshot};
 
 pub const DORMANT_PREVIEW_LINE_CAP: usize = 14;
 
@@ -379,13 +377,7 @@ impl ShelfState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DormantState {
     Live,
-    Unloading {
-        unloaded_at: i64,
-        pending_close_panes: Vec<PendingClosePane>,
-    },
-    Dormant {
-        unloaded_at: i64,
-    },
+    Dormant { unloaded_at: i64 },
 }
 
 impl DormantState {
@@ -396,9 +388,7 @@ impl DormantState {
     pub fn unloaded_at(&self) -> Option<i64> {
         match self {
             Self::Live => None,
-            Self::Unloading { unloaded_at, .. } | Self::Dormant { unloaded_at } => {
-                Some(*unloaded_at)
-            }
+            Self::Dormant { unloaded_at } => Some(*unloaded_at),
         }
     }
 }
@@ -425,6 +415,10 @@ pub struct ThreadState {
     pub unread: bool,
     pub snapshot: Option<ThreadSnapshot>,
     pub last_known_agent: Option<String>,
+    pub live_agent: Option<String>,
+    pub live_session_id: Option<String>,
+    pub live_session_file: Option<String>,
+    pub agent_started_at_ms: Option<i64>,
     pub revision: i64,
 }
 
@@ -453,6 +447,10 @@ impl ThreadState {
             unread: false,
             snapshot: None,
             last_known_agent: None,
+            live_agent: None,
+            live_session_id: None,
+            live_session_file: None,
+            agent_started_at_ms: None,
             revision: 0,
         }
     }
@@ -558,14 +556,7 @@ impl ThreadState {
             let u_at = rec
                 .unloaded_at
                 .unwrap_or_else(|| rec.updated_at.max(rec.created_at));
-            if !rec.dormant_pane_synced || !rec.pending_close_panes.is_empty() {
-                DormantState::Unloading {
-                    unloaded_at: u_at,
-                    pending_close_panes: rec.pending_close_panes.clone(),
-                }
-            } else {
-                DormantState::Dormant { unloaded_at: u_at }
-            }
+            DormantState::Dormant { unloaded_at: u_at }
         } else {
             DormantState::Live
         };
@@ -606,6 +597,10 @@ impl ThreadState {
             unread,
             snapshot: rec.snapshot.clone(),
             last_known_agent: rec.last_known_agent.clone(),
+            live_agent: rec.live_agent.clone(),
+            live_session_id: rec.live_session_id.clone(),
+            live_session_file: rec.live_session_file.clone(),
+            agent_started_at_ms: rec.agent_started_at_ms,
             revision: rec.revision,
         }
     }
@@ -703,10 +698,6 @@ impl ThreadState {
         let (unloaded, unloaded_at, dormant_pane_synced, pending_close_panes) = match &self.dormant
         {
             DormantState::Live => (false, None, true, Vec::new()),
-            DormantState::Unloading {
-                unloaded_at,
-                pending_close_panes,
-            } => (true, Some(*unloaded_at), false, pending_close_panes.clone()),
             DormantState::Dormant { unloaded_at } => (true, Some(*unloaded_at), true, Vec::new()),
         };
 
@@ -748,6 +739,10 @@ impl ThreadState {
             status_msg: self.activity.status_msg().map(str::to_string),
             status_progress: self.activity.status_progress(),
             last_known_agent: self.last_known_agent.clone(),
+            live_agent: self.live_agent.clone(),
+            live_session_id: self.live_session_id.clone(),
+            live_session_file: self.live_session_file.clone(),
+            agent_started_at_ms: self.agent_started_at_ms,
             revision: self.revision,
         }
     }
@@ -772,6 +767,15 @@ pub struct TransitionOutcome {
     pub effects: Vec<ThreadEffect>,
 }
 
+/// Persisted live session claim resolved for hookless/live agents (`F-12`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveSessionClaim {
+    pub agent: Option<String>,
+    pub session_id: Option<String>,
+    pub session_file: Option<String>,
+    pub started_at_ms: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RuntimeTickInput {
     pub space_id: String,
@@ -781,13 +785,14 @@ pub struct RuntimeTickInput {
     pub has_live_term: bool,
     pub has_dormant_pane: bool,
     pub has_keep_dormant: bool,
-    pub has_legacy_dormant: bool,
     pub all_panes_detached: bool,
     pub recovered_snapshot: Option<ThreadSnapshot>,
     pub desired_title: Option<(String, String)>, // (title, title_source)
     pub last_seen_tab_name: Option<String>,
     pub clear_jsonl_title: bool,
     pub last_known_agent: Option<String>,
+    pub live_claim: Option<LiveSessionClaim>,
+    pub clear_live_claim: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -815,6 +820,7 @@ pub enum ThreadEvent {
     },
     Rename {
         title: Option<String>,
+        synced_tab_name: Option<String>,
     },
     Archive {
         archived: bool,
@@ -822,12 +828,21 @@ pub enum ThreadEvent {
     },
     Unload {
         snapshot: ThreadSnapshot,
-        pending_close_panes: Vec<PendingClosePane>,
         force: bool,
         live_activity: Option<ActivityState>,
     },
-    AckDormantPane,
+    #[cfg(test)]
     Resume {
+        fallback_snapshot: Option<ThreadSnapshot>,
+        home_cwd: String,
+        extra_panes: Vec<SecondaryPaneSnapshot>,
+    },
+    CompoundResume {
+        unsettle: bool,
+        unarchive: bool,
+        wake: bool,
+        pin: bool,
+        space_id: Option<String>,
         fallback_snapshot: Option<ThreadSnapshot>,
         home_cwd: String,
         extra_panes: Vec<SecondaryPaneSnapshot>,
@@ -845,6 +860,24 @@ pub enum ThreadEvent {
         session_discovery_checked_at: Option<i64>,
     },
     RuntimeTick(RuntimeTickInput),
+}
+
+/// Validates compound `resume_if_unloaded` shelf flags before mutating external state.
+pub fn validate_compound_resume_flags(
+    pin: Option<bool>,
+    settle: Option<bool>,
+    is_snooze: bool,
+    archive: Option<bool>,
+    resume_if_unloaded: Option<bool>,
+) -> Result<(), DomainError> {
+    if resume_if_unloaded == Some(true)
+        && (pin == Some(false) || settle == Some(true) || is_snooze || archive == Some(true))
+    {
+        return Err(DomainError::InvalidInput(
+            "resume_if_unloaded=true conflicts with non-resuming shelf transition".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn fields_semantically_equal(a: &ThreadState, b: &ThreadState) -> bool {
@@ -866,6 +899,10 @@ fn fields_semantically_equal(a: &ThreadState, b: &ThreadState) -> bool {
         && a.unread == b.unread
         && a.snapshot == b.snapshot
         && a.last_known_agent == b.last_known_agent
+        && a.live_agent == b.live_agent
+        && a.live_session_id == b.live_session_id
+        && a.live_session_file == b.live_session_file
+        && a.agent_started_at_ms == b.agent_started_at_ms
 }
 
 pub fn merge_resume_snapshot(
@@ -891,6 +928,7 @@ pub fn merge_resume_snapshot(
         preview_lines: Vec::new(),
         captured_at: now_ms,
         secondary_panes: Vec::new(),
+        pane_layout: None,
     });
     if let Some(fb) = fallback {
         if snap.cwd.trim().is_empty() && !fb.cwd.trim().is_empty() {
@@ -920,6 +958,9 @@ pub fn merge_resume_snapshot(
         }
         if snap.secondary_panes.is_empty() && !fb.secondary_panes.is_empty() {
             snap.secondary_panes = fb.secondary_panes.clone();
+        }
+        if snap.pane_layout.is_none() && fb.pane_layout.is_some() {
+            snap.pane_layout = fb.pane_layout.clone();
         }
     }
     if snap.cwd.trim().is_empty() {
@@ -1046,12 +1087,18 @@ pub fn apply_event(
             next.unread = false;
             next.seen_turn = target_seen;
         }
-        ThreadEvent::Rename { title } => {
+        ThreadEvent::Rename {
+            title,
+            synced_tab_name,
+        } => {
             if let Some(clean) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 next.title = clean.to_string();
                 next.title_source = "manual".to_string();
             } else {
                 next.title_source = "auto".to_string();
+            }
+            if let Some(st_name) = synced_tab_name {
+                next.last_seen_tab_name = st_name;
             }
         }
         ThreadEvent::Archive {
@@ -1088,7 +1135,6 @@ pub fn apply_event(
         }
         ThreadEvent::Unload {
             snapshot,
-            pending_close_panes,
             force,
             live_activity,
         } => {
@@ -1105,48 +1151,58 @@ pub fn apply_event(
             }
             if !snapshot.agent.is_empty() && snapshot.agent != "shell" {
                 next.last_known_agent = Some(snapshot.agent.clone());
+            } else if snapshot.agent == "shell" {
+                next.last_known_agent = None;
             }
             next.snapshot = Some(snapshot);
             next.working_left_at = None;
-            if pending_close_panes.is_empty() {
-                next.dormant = DormantState::Dormant { unloaded_at: now };
-            } else {
-                next.dormant = DormantState::Unloading {
-                    unloaded_at: now,
-                    pending_close_panes,
-                };
-            }
+            next.live_agent = None;
+            next.live_session_id = None;
+            next.live_session_file = None;
+            next.agent_started_at_ms = None;
+            next.dormant = DormantState::Dormant { unloaded_at: now };
         }
-        ThreadEvent::AckDormantPane => {
-            if let DormantState::Unloading { unloaded_at, .. } = state.dormant {
-                next.dormant = DormantState::Dormant { unloaded_at };
-            }
-        }
+        #[cfg(test)]
         ThreadEvent::Resume {
             fallback_snapshot,
             home_cwd,
             extra_panes,
         } => {
-            let merged = merge_resume_snapshot(
-                &next.id,
-                next.snapshot.as_ref(),
-                fallback_snapshot.as_ref(),
-                &next.title,
-                &home_cwd,
+            apply_compound_resume_into(
+                &mut next,
                 now,
+                false,
+                true,
+                false,
+                false,
+                None,
+                fallback_snapshot.as_ref(),
+                &home_cwd,
                 extra_panes,
             );
-            if !merged.agent.is_empty() && merged.agent != "shell" {
-                next.last_known_agent = Some(merged.agent.clone());
-            }
-            next.snapshot = Some(merged);
-            next.dormant = DormantState::Live;
-            // Locked decision: resuming an Archived thread explicitly transitions Archived -> Active.
-            if matches!(state.shelf, ShelfState::Archived { .. }) {
-                next.shelf = ShelfState::Active {
-                    woke_from_snooze: false,
-                };
-            }
+        }
+        ThreadEvent::CompoundResume {
+            unsettle,
+            unarchive,
+            wake,
+            pin,
+            space_id,
+            fallback_snapshot,
+            home_cwd,
+            extra_panes,
+        } => {
+            apply_compound_resume_into(
+                &mut next,
+                now,
+                unsettle,
+                unarchive,
+                wake,
+                pin,
+                space_id,
+                fallback_snapshot.as_ref(),
+                &home_cwd,
+                extra_panes,
+            );
         }
         ThreadEvent::SnoozeExpired => {
             if let ShelfState::Snoozed { until_ms, .. } = state.shelf {
@@ -1188,12 +1244,6 @@ pub fn apply_event(
             if tick.clear_jsonl_title && !next.jsonl_title.is_empty() {
                 next.jsonl_title.clear();
             }
-            if let Some(ag) = tick
-                .last_known_agent
-                .filter(|s| !s.is_empty() && s != "shell")
-            {
-                next.last_known_agent = Some(ag);
-            }
             if let Some((t, src)) = tick.desired_title {
                 if (src == "manual" || next.title_source != "manual") && !t.is_empty() {
                     next.title = t;
@@ -1205,7 +1255,7 @@ pub fn apply_event(
 
             let is_archived = matches!(next.shelf, ShelfState::Archived { .. });
 
-            // Dormant pane reconciliation runs regardless of archive shelf.
+            // Dormant pane reconciliation runs first so live agent cleanup below sees resumed state immediately.
             if tick.has_live_term && next.dormant.is_unloaded() {
                 next.dormant = DormantState::Live;
             } else if !tick.has_live_term && tick.has_dormant_pane {
@@ -1215,30 +1265,36 @@ pub fn apply_event(
                         next.snapshot = Some(recov);
                     }
                 }
-                if tick.has_legacy_dormant && !tick.has_keep_dormant {
-                    if !matches!(next.dormant, DormantState::Unloading { .. }) {
-                        next.dormant = DormantState::Unloading {
-                            unloaded_at: u_at,
-                            pending_close_panes: Vec::new(),
-                        };
-                    }
-                } else if tick.has_keep_dormant
-                    && !tick.has_legacy_dormant
-                    && tick.all_panes_detached
+                if (tick.has_keep_dormant && tick.all_panes_detached)
+                    || matches!(next.dormant, DormantState::Live)
                 {
-                    let can_ack = match &next.dormant {
-                        DormantState::Live => true,
-                        DormantState::Unloading {
-                            pending_close_panes,
-                            ..
-                        } => pending_close_panes.is_empty(),
-                        DormantState::Dormant { .. } => false,
-                    };
-                    if can_ack {
-                        next.dormant = DormantState::Dormant { unloaded_at: u_at };
-                    }
-                } else if matches!(next.dormant, DormantState::Live) {
                     next.dormant = DormantState::Dormant { unloaded_at: u_at };
+                }
+            }
+
+            if !next.dormant.is_unloaded() {
+                if let Some(ag) = tick.last_known_agent {
+                    let clean = ag.trim();
+                    if clean == "shell" {
+                        next.last_known_agent = None;
+                        next.live_agent = None;
+                        next.live_session_id = None;
+                        next.live_session_file = None;
+                        next.agent_started_at_ms = None;
+                    } else if !clean.is_empty() {
+                        next.last_known_agent = Some(clean.to_string());
+                    }
+                }
+                if tick.clear_live_claim {
+                    next.live_agent = None;
+                    next.live_session_id = None;
+                    next.live_session_file = None;
+                    next.agent_started_at_ms = None;
+                } else if let Some(claim) = tick.live_claim {
+                    next.live_agent = claim.agent;
+                    next.live_session_id = claim.session_id;
+                    next.live_session_file = claim.session_file;
+                    next.agent_started_at_ms = claim.started_at_ms;
                 }
             }
 
@@ -1451,6 +1507,87 @@ pub fn apply_event(
         changed,
         effects,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_compound_resume_into(
+    next: &mut ThreadState,
+    now: i64,
+    unsettle: bool,
+    unarchive: bool,
+    wake: bool,
+    pin: bool,
+    space_id: Option<String>,
+    fallback_snapshot: Option<&ThreadSnapshot>,
+    home_cwd: &str,
+    extra_panes: Vec<SecondaryPaneSnapshot>,
+) {
+    if let Some(sid) = space_id {
+        let clean_sid = sid.trim();
+        if !clean_sid.is_empty() {
+            next.space_id = clean_sid.to_string();
+        }
+    }
+
+    // Apply shelf transitions first cleanly before clearing dormant/activity timers.
+    if pin {
+        next.shelf = ShelfState::Pinned { pinned_at: now };
+    } else if (unsettle && matches!(next.shelf, ShelfState::Settled { .. }))
+        || (wake
+            && matches!(
+                next.shelf,
+                ShelfState::Snoozed { .. }
+                    | ShelfState::Settled { .. }
+                    | ShelfState::Active {
+                        woke_from_snooze: true
+                    }
+            ))
+        || matches!(next.shelf, ShelfState::Archived { .. })
+    {
+        next.shelf = ShelfState::Active {
+            woke_from_snooze: false,
+        };
+    }
+
+    let merged = merge_resume_snapshot(
+        &next.id,
+        next.snapshot.as_ref(),
+        fallback_snapshot,
+        &next.title,
+        home_cwd,
+        now,
+        extra_panes,
+    );
+    if !merged.agent.is_empty() && merged.agent != "shell" {
+        next.last_known_agent = Some(merged.agent.clone());
+        next.agent_started_at_ms = Some(now);
+        if !merged.session_id.trim().is_empty() || !merged.session_file.trim().is_empty() {
+            next.live_agent = Some(merged.agent.clone());
+            next.live_session_id =
+                (!merged.session_id.trim().is_empty()).then(|| merged.session_id.clone());
+            next.live_session_file =
+                (!merged.session_file.trim().is_empty()).then(|| merged.session_file.clone());
+        } else {
+            next.live_agent = None;
+            next.live_session_id = None;
+            next.live_session_file = None;
+        }
+    } else {
+        next.last_known_agent = None;
+        next.agent_started_at_ms = None;
+        next.live_agent = None;
+        next.live_session_id = None;
+        next.live_session_file = None;
+    }
+    next.snapshot = Some(merged);
+    next.dormant = DormantState::Live;
+    next.activity = ActivityState::Idle;
+    next.working_left_at = None;
+    next.last_activity_at = now;
+    if unsettle || unarchive {
+        next.unread = false;
+        next.seen_turn = next.seen_turn.max(next.last_turn);
+    }
 }
 
 pub fn pick_lead_pane_index<T>(
@@ -1709,7 +1846,6 @@ mod tests {
                     cwd: String::new(),
                     ..Default::default()
                 },
-                pending_close_panes: vec![],
                 force: true,
                 live_activity: None,
             },
@@ -1792,7 +1928,6 @@ mod tests {
                     cwd: "/repo/a".into(),
                     ..Default::default()
                 },
-                pending_close_panes: vec![],
                 force: true,
                 live_activity: None,
             },
@@ -1938,5 +2073,201 @@ mod tests {
                 woke_from_snooze: false
             }
         ));
+    }
+
+    #[test]
+    fn compound_resume_bumps_activity_resets_hysteresis_and_validates_flags() {
+        assert!(validate_compound_resume_flags(Some(true), None, false, None, Some(true)).is_ok());
+        assert!(matches!(
+            validate_compound_resume_flags(Some(false), None, false, None, Some(true)),
+            Err(DomainError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_compound_resume_flags(None, Some(true), false, None, Some(true)),
+            Err(DomainError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_compound_resume_flags(None, None, true, None, Some(true)),
+            Err(DomainError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_compound_resume_flags(None, None, false, Some(true), Some(true)),
+            Err(DomainError::InvalidInput(_))
+        ));
+
+        let mut st = ThreadState::new_default("tb-cr", 100);
+        st.last_turn = 4;
+        st.seen_turn = 1;
+        st.unread = true;
+        st.last_activity_at = 50;
+        st.working_left_at = Some(200);
+        st.activity = ActivityState::Working {
+            since_ms: 100,
+            progress: Some(50),
+            msg: Some("old".into()),
+        };
+        st.shelf = ShelfState::Settled {
+            settled_at: 250,
+            reason: "manual".into(),
+            while_active: None,
+        };
+        st.dormant = DormantState::Dormant { unloaded_at: 300 };
+
+        let out = apply_event(
+            &st,
+            ThreadEvent::CompoundResume {
+                unsettle: true,
+                unarchive: false,
+                wake: false,
+                pin: false,
+                space_id: Some("sp-new".into()),
+                fallback_snapshot: Some(ThreadSnapshot {
+                    tab_id: "tb-cr".into(),
+                    agent: "codex".into(),
+                    cwd: "/repo/cr".into(),
+                    ..Default::default()
+                }),
+                home_cwd: "/home/qa".into(),
+                extra_panes: vec![],
+            },
+            &ctx(9_999),
+        )
+        .unwrap();
+
+        assert_eq!(out.next.space_id, "sp-new");
+        assert_eq!(out.next.dormant, DormantState::Live);
+        assert!(matches!(
+            out.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: false
+            }
+        ));
+        assert_eq!(out.next.last_activity_at, 9_999);
+        assert_eq!(out.next.updated_at, 9_999);
+        assert_eq!(out.next.working_left_at, None);
+        assert_eq!(out.next.activity, ActivityState::Idle);
+        assert!(!out.next.unread);
+        assert_eq!(out.next.seen_turn, 4);
+    }
+
+    #[test]
+    fn shell_runtime_tick_clears_last_known_agent_and_live_claim_when_live() {
+        let mut st = ThreadState::new_default("tb-sh", 100);
+        st.last_known_agent = Some("codex".into());
+        st.live_agent = Some("codex".into());
+        st.live_session_id = Some("sid-1".into());
+        st.live_session_file = Some("/tmp/s.jsonl".into());
+        st.agent_started_at_ms = Some(120);
+        st.dormant = DormantState::Dormant { unloaded_at: 200 };
+
+        // While dormant without resume, "shell" runtime tick does NOT wipe dormant metadata.
+        let still_dormant = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                has_live_term: false,
+                has_dormant_pane: true,
+                has_keep_dormant: true,
+                all_panes_detached: true,
+                last_known_agent: Some("shell".into()),
+                ..Default::default()
+            }),
+            &ctx(300),
+        )
+        .unwrap();
+        assert_eq!(
+            still_dormant.next.last_known_agent.as_deref(),
+            Some("codex")
+        );
+
+        // On live tick (even transitioning Dormant -> Live), "shell" clears agent + claim immediately.
+        let now_live = apply_event(
+            &still_dormant.next,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                has_live_term: true,
+                last_known_agent: Some("shell".into()),
+                ..Default::default()
+            }),
+            &ctx(400),
+        )
+        .unwrap();
+        assert_eq!(now_live.next.dormant, DormantState::Live);
+        assert_eq!(now_live.next.last_known_agent, None);
+        assert_eq!(now_live.next.live_agent, None);
+        assert_eq!(now_live.next.live_session_id, None);
+        assert_eq!(now_live.next.live_session_file, None);
+        assert_eq!(now_live.next.agent_started_at_ms, None);
+    }
+
+    #[test]
+    fn compound_resume_seeds_live_claim_until_agent_exits_to_shell() {
+        let mut st = ThreadState::new_default("tb-res-sid", 100);
+        st.dormant = DormantState::Dormant { unloaded_at: 200 };
+        st.snapshot = Some(ThreadSnapshot {
+            tab_id: "tb-res-sid".into(),
+            agent: "codex".into(),
+            session_id: "sid-original-123".into(),
+            session_file: "/tmp/codex-sid.jsonl".into(),
+            cwd: "/repo/app".into(),
+            ..Default::default()
+        });
+
+        let resumed = apply_event(
+            &st,
+            ThreadEvent::CompoundResume {
+                unsettle: true,
+                unarchive: false,
+                wake: false,
+                pin: false,
+                space_id: Some("sp1".into()),
+                fallback_snapshot: None,
+                home_cwd: "/home/qa".into(),
+                extra_panes: vec![],
+            },
+            &ctx(300),
+        )
+        .unwrap()
+        .next;
+        assert_eq!(resumed.live_agent.as_deref(), Some("codex"));
+        assert_eq!(resumed.live_session_id.as_deref(), Some("sid-original-123"));
+        assert_eq!(
+            resumed.live_session_file.as_deref(),
+            Some("/tmp/codex-sid.jsonl")
+        );
+
+        // Transient wrapper tick (best_agent = None, clear_live_claim = false) preserves claim.
+        let transient = apply_event(
+            &resumed,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                has_live_term: true,
+                last_known_agent: None,
+                clear_live_claim: false,
+                ..Default::default()
+            }),
+            &ctx(400),
+        )
+        .unwrap()
+        .next;
+        assert_eq!(transient.live_agent.as_deref(), Some("codex"));
+        assert_eq!(
+            transient.live_session_id.as_deref(),
+            Some("sid-original-123")
+        );
+
+        // Exiting back to interactive shell clears last_known_agent and live claim (Bug #1).
+        let exited = apply_event(
+            &transient,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                has_live_term: true,
+                last_known_agent: Some("shell".into()),
+                ..Default::default()
+            }),
+            &ctx(500),
+        )
+        .unwrap()
+        .next;
+        assert_eq!(exited.last_known_agent, None);
+        assert_eq!(exited.live_agent, None);
+        assert_eq!(exited.live_session_id, None);
+        assert_eq!(exited.live_session_file, None);
     }
 }

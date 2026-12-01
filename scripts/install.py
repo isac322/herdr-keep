@@ -122,12 +122,25 @@ def collect_node_ids(node, ids=None) -> set:
     return ids
 
 
+def collect_layout_constraints(node, out=None) -> dict:
+    if out is None:
+        out = {}
+    if isinstance(node, dict):
+        nid = node.get("id")
+        if nid in ("sidebar", "panel"):
+            out[nid] = (node.get("min"), node.get("max"))
+        for child in node.get("children") or []:
+            collect_layout_constraints(child, out)
+    return out
+
+
 def validate_or_clean_layout_state(
     app_home: Path,
     layout_name: str,
     expected_mods: set,
     force_reset: bool = False,
     rollback: "RollbackManager | None" = None,
+    expected_layout: dict | None = None,
 ) -> bool:
     state_path = app_home / "layouts" / ".state" / f"{layout_name}.json"
     if not state_path.is_file():
@@ -141,7 +154,9 @@ def validate_or_clean_layout_state(
     reason = None
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
-        root = data.get("root", data) if isinstance(data, dict) else None
+        # Real herdr-app persists .state/<layout>.json as {"nodes": {...}, "file": <layout_doc>}.
+        layout_doc = data.get("file") if isinstance(data, dict) and isinstance(data.get("file"), dict) else data
+        root = layout_doc.get("root", layout_doc) if isinstance(layout_doc, dict) else None
         if not isinstance(root, dict):
             reason = "invalid layout state root"
         else:
@@ -153,6 +168,15 @@ def validate_or_clean_layout_state(
                 dups = {m: c for m, c in collect_mod_counts(root).items() if m in expected_mods and c > 1}
                 if dups:
                     reason = f"duplicated mod nodes detected ({dups})"
+                elif isinstance(expected_layout, dict):
+                    exp_root = expected_layout.get("root", expected_layout)
+                    exp_c = collect_layout_constraints(exp_root)
+                    cur_c = collect_layout_constraints(root)
+                    drifted = [nid for nid, bounds in exp_c.items() if cur_c.get(nid) != bounds]
+                    if drifted:
+                        reason = f"stale layout constraints for {drifted}"
+                    elif exp_root.get("toast") != root.get("toast"):
+                        reason = f"toast mod changed ({root.get('toast')!r} != {exp_root.get('toast')!r})"
     except Exception as exc:
         reason = f"corrupt JSON ({exc})"
 
@@ -713,7 +737,7 @@ def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
         return
     client_cfg = schema_cfg.get("client") or {}
     schema_v = int(client_cfg.get("schema_version", 1))
-    rel_v = str(client_cfg.get("release_version") or "0.1.11")
+    rel_v = str(client_cfg.get("release_version") or "0.1.12")
     content = (
         "// Auto-synced from protocol/schema_version.json by scripts/install.py.\n"
         "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.\n\n"
@@ -796,7 +820,7 @@ def main() -> int:
     ledger = dict(prev_ledger)
 
     ledger["name"] = manifest.get("name", "herdr-keep")
-    ledger["version"] = manifest.get("version", "0.1.11")
+    ledger["version"] = manifest.get("version", "0.1.12")
     layout_name = manifest.get("layout", "keep")
     mods_dir = app_home / "mods"
     daemon_name = "herdr-keepd.exe" if platform == "windows" else "herdr-keepd"
@@ -908,7 +932,15 @@ def main() -> int:
             dst_layout = layouts_dir / f"{layout_name}.json"
             copy_file_tracked(root / "layouts" / f"{layout_name}.json", dst_layout, rollback)
             expected_mods = set(ledger["mods"])
-            validate_or_clean_layout_state(app_home, layout_name, expected_mods, force_reset=args.reset_layout_state, rollback=rollback)
+            expected_layout = json.loads((root / "layouts" / f"{layout_name}.json").read_text(encoding="utf-8"))
+            validate_or_clean_layout_state(
+                app_home,
+                layout_name,
+                expected_mods,
+                force_reset=args.reset_layout_state,
+                rollback=rollback,
+                expected_layout=expected_layout,
+            )
 
         # 4. Native Rust herdr-keepd daemon binary, POSIX fallback hook scripts & Claude session plugin
         bin_dest = app_home / "bin"
@@ -987,7 +1019,7 @@ def main() -> int:
                     )
                 else:
                     server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
-                    server_rel = str((server_cfg or {}).get("release_version") or "0.1.11")
+                    server_rel = str((server_cfg or {}).get("release_version") or "0.1.12")
                     tag = args.release_tag or f"v{server_rel}"
                     base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
                     failures = []

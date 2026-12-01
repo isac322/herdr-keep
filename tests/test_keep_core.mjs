@@ -662,6 +662,26 @@ function resetHost({
   const afterDismiss = core.computeBannerModel();
   assert.equal(afterDismiss.kind, "woke");
   assert.equal(afterDismiss.threadBanner?.isUnloaded, true);
+
+  // Dormant pane suppression: settled and snoozed hide banner when keep-dormant is mounted,
+  // while woke and daemon/system alerts STILL show above keep-dormant.
+  host.panes = [{ pane: "p1", tab: "tb1", mod: "keep-dormant", cwd: "/tmp/repo" }];
+  assert.equal(core.computeBannerModel().kind, "woke", "woke banner stays visible over keep-dormant");
+
+  core.mutateState((d) => {
+    d.threads.tb1 = { ...d.threads.tb1, wokeFromSnooze: false, snoozedUntil: Date.now() + 600000, settled: false };
+  });
+  assert.equal(core.computeBannerModel().visible, false, "snoozed banner suppressed when keep-dormant renders single bar");
+  assert.equal(core.computeBannerModel(null, null, null, [{ pane: "p1", tab: "tb1", terminal: "t1" }]).kind, "snoozed", "snoozed banner shows when tab has live terminal");
+
+  core.mutateState((d) => {
+    d.threads.tb1 = { ...d.threads.tb1, snoozedUntil: null, settled: true, settledAt: Date.now() - 1000 };
+  });
+  assert.equal(core.computeBannerModel().visible, false, "settled banner suppressed when keep-dormant renders single bar");
+  assert.equal(core.computeBannerModel(null, null, null, [{ pane: "p1", tab: "tb1", terminal: "t1" }]).kind, "settled", "settled banner shows when tab has live terminal");
+
+  host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
+  assert.equal(core.computeBannerModel().kind, "disconnected", "system alert overrides dormant suppression cleanly");
 }
 
 // B3: syncHostChrome memoizes dock badge & window title (zero duplicate host calls on repeat calls)
@@ -740,7 +760,8 @@ function resetHost({
   assert.equal(core.getState().threads.tb1?.archivedAt > 0, true);
   assert.equal(core.getState().ui.unloadingByTab?.tb1, undefined, "snooze/archive delegate unload to daemon without duplicate client unload");
 
-  // Unarchive unloaded thread with autoResumeOnUnsettle=true triggers resumeThread (pane.split)
+  // Unarchive unloaded thread with autoResumeOnUnsettle=true:
+  // Offline enqueues outbox + tab.unsettle without client pane.split; online sends compound RPC.
   host.spaces[0].tabs[0].archived = true;
   host.panes = [{ pane: "p-dorm", tab: "tb1", mod: "keep-dormant", props: { snapshot: { agent: "claude", sessionId: "s-unarch", sessionFileExists: true, cwd: "/tmp/repo" } } }];
   host.terminals = [];
@@ -751,11 +772,51 @@ function resetHost({
     d.threads.tb1.snapshot = { agent: "claude", sessionId: "s-unarch", sessionFileExists: true, cwd: "/tmp/repo" };
   });
   host.runs.length = 0;
-  core.unarchiveThread("tb1");
-  await new Promise((r) => setTimeout(r, 10));
+  const offRet = core.unarchiveThread("tb1");
+  assert.equal(offRet, false, "unarchiveThread offline returns false while queuing outbox");
   assert.equal(core.getState().threads.tb1?.archivedAt ?? null, null);
-  assert.ok(host.runs.some((r) => r.cmd === "tab.unsettle" && r.args?.id === "tb1"), "unarchiveThread runs tab.unsettle");
-  assert.ok(host.runs.some((r) => r.cmd === "pane.split"), "unarchiveThread auto-resumes unloaded thread when autoResumeOnUnsettle=true");
+  assert.ok(host.runs.some((r) => r.cmd === "tab.unsettle" && r.args?.id === "tb1"), "unarchiveThread runs tab.unsettle offline");
+  assert.equal(host.runs.filter((r) => r.cmd === "pane.split").length, 0, "server owns terminal materialization (no client pane.split)");
+
+  // Online unarchiveThread calls compound RPC with resume_if_unloaded: true
+  host.shared.delete("keep.rpcOutbox");
+  const unarchRpc = [];
+  const prevWsB5 = host.wsMockActive;
+  const prevHandlerB5 = host.rpcHandler;
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    unarchRpc.push({ method, params });
+    if (method === "state.snapshot") {
+      return {
+        local_core_id: "local-1",
+        machines: {
+          "local-1": {
+            head_seq: 1,
+            projects: {},
+            threads: {
+              tb1: { id: "tb1", spaceId: host.spaces[0]?.id || "sp1", unloaded: true, archivedAt: Date.now() - 5000 },
+            },
+            settings: {},
+          },
+        },
+        peers: [],
+      };
+    }
+    if (method === "thread.archive") return { ok: true, resumed: true, thread: { id: "tb1", unloaded: false, settled: false, archivedAt: null } };
+    return { ok: true };
+  };
+  core.startDaemonSync();
+  await new Promise((r) => setTimeout(r, 45));
+  const onRet = core.unarchiveThread("tb1");
+  assert.equal(typeof onRet?.then, "function", "online compound unarchiveThread returns promise");
+  assert.equal(await onRet, true);
+  assert.ok(
+    unarchRpc.some((c) => c.method === "thread.archive" && c.params?.archived === false && c.params?.resume_if_unloaded === true),
+    "online unarchiveThread emits compound thread.archive with resume_if_unloaded=true"
+  );
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = prevWsB5;
+  host.rpcHandler = prevHandlerB5;
 }
 
 console.log("PASS Part B: 5/5 pure outbox, chrome/banner, idle-timer & unarchive lifecycle assertions");
@@ -802,7 +863,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.ok(list2.some((x) => x.name === "auto-proj" && x.machine === "devbox"));
 
   // Explicitly remove persisted project -> gone
-  core.removeProject(p.key);
+  await core.removeProject(p.key);
   const list3 = core.getAllProjects();
   assert.equal(list3.length, 1);
   assert.ok(!list3.some((x) => x.name === "my-repo"));
@@ -1163,8 +1224,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const ov5 = host.overlays[4].id;
     const p6 = core.capturePopupTriggerPress("hdr-snooze", { bounds: { x: 740, y: 10, width: 24, height: 24 } });
     assert.equal(p6.suppressOpen, false);
-    assert.ok(host.closedOverlays.includes(ov5));
     assert.equal(core.toggleAnchoredPopup({ triggerId: "hdr-snooze", pressState: p6, mod: "keep-snooze", width: core.UI.popupSnoozeW }), true);
+    assert.ok(host.closedOverlays.includes(ov5));
     assert.equal(host.overlays.at(-1).spec.frame, undefined);
     assert.equal(host.overlays.at(-1).spec.width, core.UI.popupSnoozeW);
     assert.equal(host.shared.get("keep.activePopup")?.triggerId, "hdr-snooze");
@@ -1722,7 +1783,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.resolveWorktreeBaseDir(null, "/Users/tester"), "/Users/tester/.keep-worktrees");
   core.resetMachineSettings("devbox");
   assert.equal(core.hasMachineOverride("devbox"), false);
-  assert.equal(core.getMachineSettings("devbox").unloadGraceSeconds, 15, "Reset remote falls back to local default");
+  assert.equal(core.getMachineSettings("devbox").unloadGraceSeconds, core.DEFAULT_SETTINGS.unloadGraceSeconds, "Reset remote falls back to DEFAULT_SETTINGS, isolated from local override");
 
   // #02: Dialog specs use frame: 'none' + 1x1 and modal: true only on keep-confirm
   host.overlays.length = 0;
@@ -1918,7 +1979,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.getState().threads["tb-agy-live"].title, "API 403 Error Cause");
     assert.equal(core.getState().threads["tb-agy-live"].snapshot?.sessionId, "7e2f2f68-f587-468d-bba2-1328cc01d85c");
     assert.equal(core.getState().threads["tb-agy-dorm"].title, "Terraform Apply No Response Troubleshooting");
-    assert.ok(host.runs.some((r) => r.cmd === "pane.split" && r.args?.mod === "keep-dormant"), "reconcileDormantPanes splits unloaded thread pane with keep-dormant");
+    assert.equal(typeof core.reconcileDormantPanes, "undefined", "reconcileDormantPanes removed under server-owned dormant architecture");
 
     // Local view prefs go to keep-local-prefs.json while core settings sync to daemon
     core.updateSettings({ language: "ko", uxCompactRows: true, unloadGraceSeconds: 45 });
@@ -1947,7 +2008,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   host.spaces = [{ id: "sp-rem", index: 1, name: "remote-app", folder: "/srv/remote-app", machine: "devbox", active: true, tabs: [{ id: "devbox/tb-r9", index: 1, name: "R9", named: true, active: true, settled: false }] }];
   host.panes = [{ pane: "devbox/p-r9", tab: "devbox/tb-r9", mod: "keep-dormant", cwd: "/srv/remote-app" }];
   host.terminals = [];
-  await core.resumeThread("devbox/tb-r9", {
+  const offResOk = await core.resumeThread("devbox/tb-r9", {
     cwd: "/srv/remote-app",
     machine: "devbox",
     agent: "codex",
@@ -1955,23 +2016,23 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     sessionFileExists: true,
     secondaryPanes: [{ agent: "shell", cwd: "/srv/remote-app" }],
   });
-  const splitCmds = host.runs.filter((r) => r.cmd === "pane.split");
-  assert.equal(splitCmds.length, 2, "resumeThread spawns primary + secondaryPanes fallback splits when offline");
-  assert.ok(splitCmds[0]?.args?.argv?.join(" ").includes("cdx-99"), "resumeThread works from embedded fallback snapshot");
+  assert.equal(offResOk, false, "offline resumeThread fails closed without local pane.split fallback");
+  assert.equal(host.runs.filter((r) => r.cmd === "pane.split").length, 0, "offline resumeThread emits zero client pane.split commands");
 
-  // Online resumeThread honors secondary_commands returned by daemon RPC
+  // Online resumeThread calls thread.resume RPC cleanly; server owns pane materialization
   host.runs.length = 0;
   core.stopDaemonSync({ disconnect: true });
+  const resumeCalls = [];
   host.wsMockActive = true;
-  host.rpcHandler = async (method) => {
+  host.rpcHandler = async (method, params) => {
+    resumeCalls.push({ method, params });
     if (method === "state.snapshot") {
-      return { local_core_id: "local-1", machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } }, peers: [] };
+      return { local_core_id: "local-1", machines: { "local-1": { head_seq: 1, projects: {}, threads: {}, settings: {} } }, peers: [] };
     }
     if (method === "thread.resume") {
       return {
-        argv: ["claude", "--resume", "s-main"],
-        secondary_commands: [{ argv: ["omp", "-c"] }],
-        thread: { id: "tb-r9", spaceId: "sp-rem", unloaded: false, settled: false },
+        resumed: true,
+        thread: { id: "tb-r9", spaceId: "sp-rem", unloaded: false, settled: false, snapshot: { agent: "claude", cwd: "/srv/remote-app" } },
       };
     }
     return { ok: true };
@@ -1979,10 +2040,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   core.mutateUi((u) => { delete u.resumingByTab; });
   core.startDaemonSync();
   await new Promise((r) => setTimeout(r, 35));
-  await core.resumeThread("devbox/tb-r9", { cwd: "/srv/remote-app", machine: "devbox", agent: "claude" });
-  const rpcSplits = host.runs.filter((r) => r.cmd === "pane.split");
-  assert.equal(rpcSplits.length, 2, "online resumeThread splits both primary argv and daemon secondary_commands");
-  assert.deepEqual([...rpcSplits[1].args.argv], ["omp", "-c"]);
+  const onResOk = await core.resumeThread("devbox/tb-r9", { cwd: "/srv/remote-app", machine: "devbox", agent: "claude" });
+  assert.equal(onResOk, true, "online resumeThread returns true on daemon thread.resume ack");
+  assert.ok(resumeCalls.some((c) => c.method === "thread.resume" && c.params?.machine === "devbox"), "online resumeThread dispatches thread.resume with machine target");
+  assert.equal(host.runs.filter((r) => r.cmd === "pane.split").length, 0, "online resumeThread leaves terminal materialization to daemon doc.set CAS");
   core.stopDaemonSync({ disconnect: true });
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
@@ -2490,21 +2551,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       core.mutateState((d) => {
         d.threads["tb-leg"] = { id: "tb-leg", spaceId: "sp-leg", settled: true, unloaded: true, dormantPaneSynced: true };
       });
-      core.reconcileDormantPanes();
-      const legSplit = host.runs.find((r) => r.cmd === "pane.split" && r.args?.mod === "keep-dormant");
-      assert.ok(legSplit, "reconcileDormantPanes migrates legacy t3-dormant pane to keep-dormant");
-      assert.equal(legSplit.args.props?.snapshot?.agent, "omp");
-      assert.equal(legSplit.args.props?.snapshot?.cwd, "/tmp/legacy-proj");
-
-      host.runs.length = 0;
-      host.panes = [
-        { pane: "p-leg", tab: "tb-leg", mod: "t3-dormant" },
-        { pane: "p-leg-new", tab: "tb-leg", mod: "keep-dormant" },
-      ];
-      core.reconcileDormantPanes();
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(host.runs.some((r) => r.cmd === "pane.close" && r.args?.pane === "p-leg"), "Migration closes legacy t3-dormant pane");
-      assert.ok(rpcCalls.some((c) => c.method === "thread.ack_dormant_pane" && c.params?.tab_id === "tb-leg"), "Migration sends ack_dormant_pane");
+      // Sleep regression guards: server owns legacy t3-dormant migration & classifyThread isUnloaded rules
+      assert.equal(typeof core.reconcileDormantPanes, "undefined", "Client does not run reconcileDormantPanes");
 
       const finInfo = core.classifyThread(
         { id: "tb-fin" },
@@ -2626,30 +2674,31 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
       core.startDaemonSync();
       await new Promise((r) => setTimeout(r, 15));
-      // Snapshot still blocked; pre-snapshot reconcileDormantPanes must NOT touch tb-gate
-      core.reconcileDormantPanes();
-      assert.ok(!host.runs.some((r) => r.cmd === "pane.split" && r.args?.props?.tabId === "tb-gate"), "reconcileDormantPanes waits until local snapshot sync completes");
+      // Outbox still blocked until snapshot arrives
+      assert.equal(sentCalls.filter((c) => c.method === "thread.settle").length, 0, "Outbox waits until local snapshot sync completes");
 
       releaseSnap();
       await new Promise((r) => setTimeout(r, 40));
 
       assert.ok(sentCalls.some((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-ob1" && c.params?.settled === true), "Outbox flushes queued settleThread on connect");
       assert.ok(sentCalls.some((c) => c.method === "thread.pin" && c.params?.tab_id === "tb-ob2" && c.params?.pinned === true), "Outbox flushes queued pinThread on connect");
-      assert.ok(host.runs.some((r) => r.cmd === "pane.split" && r.args?.props?.tabId === "tb-gate"), "reconcileDormantPanes runs once local snapshot arrives");
 
       const remaining = host.shared.get("keep.rpcOutbox") || [];
       assert.equal(remaining.length, 1, "Failed remote outbox entry stays queued while local entries flush");
       assert.equal(remaining[0].params?.machine, "rem-down");
       assert.equal(core.getState().threads["rem-down/tb-rem1"]?.pinnedAt > 0, true, "applyPendingOutboxOverlay keeps pending optimistic thread mutation across stale snapshot");
 
-      // 3) Auto-start local daemon invokes --managed-by-app with 10s cooldown
+      // 3) F-37 Auto-start candidate probing + --managed-by-app + 10s cooldown + transient sendDaemonRpc retry
+      const candsMac = core.localDaemonExeCandidates();
+      assert.ok(candsMac.some((p) => p.includes("/bin/herdr-keepd")), "localDaemonExeCandidates probes appHome/bin/herdr-keepd");
+      assert.ok(candsMac.some((p) => p.includes("/.nix-profile/bin/herdr-keepd")), "localDaemonExeCandidates probes .nix-profile/bin/herdr-keepd");
       host.shared.delete("keep.rpcOutbox");
       core.stopDaemonSync({ disconnect: true });
       const execInvocations = [];
       host.wsMockActive = false;
       host.execImpl = async (cmd, args) => {
         execInvocations.push({ cmd, args });
-        return { code: 0, stdout: "", stderr: "" };
+        return cmd.endsWith("herdr-keepd") ? { code: 0, stdout: "", stderr: "" } : { code: 1, stdout: "", stderr: "" };
       };
       core.startDaemonSync();
       await new Promise((r) => setTimeout(r, 30));
@@ -2663,6 +2712,36 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await core.reconnectDaemon();
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(execInvocations.length, countAfterFirst, "10s auto-start cooldown suppresses duplicate spawns on immediate retry");
+
+      // F-37 transient sendDaemonRpc auto-start retry on daemon_offline / connect_failed + formatDaemonError masking
+      core.stopDaemonSync({ disconnect: true });
+      host.shared.delete("keep.daemonStatus");
+      let offlineAttempts = 0;
+      host.execImpl = async (cmd, args) => {
+        if (cmd.endsWith("herdr-keepd") && args.includes("--daemon")) {
+          host.wsMockActive = true;
+          host.rpcHandler = async (method) => {
+            if (method === "fs.repos") return { repos: [{ name: "recovered-repo", path: "/tmp/recovered-repo", isGit: true }], warnings: [] };
+            return { ok: true };
+          };
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: -1, stdout: "", stderr: "" };
+      };
+      host.wsMockActive = false;
+      const recRes = await core.discoverMachineRepos(null);
+      assert.ok(Array.isArray(recRes) && recRes[0]?.name === "recovered-repo", "discoverMachineRepos auto-starts local daemon & retries when transient client hits daemon_offline");
+      await core.releaseTransientRpcClient().catch(() => {});
+
+      // When auto-start fails cleanly, discoverMachineRepos & cloneGitRepository surface localized formatDaemonError (never raw ws.json ENOENT)
+      host.wsMockActive = false;
+      host.execImpl = async () => ({ code: 1, stdout: "", stderr: "not found" });
+      let offlineErr = null;
+      await core.discoverMachineRepos(null, { onError: (m) => { offlineErr = m; } });
+      assert.ok(offlineErr && !offlineErr.includes("ws.json"), `discoverMachineRepos must localize daemon_offline instead of leaking ws.json path (got: ${offlineErr})`);
+      const failClone = await core.cloneGitRepository({ machine: null, url: "https://example.com/a/b.git", parentDir: "/tmp" });
+      assert.ok(failClone.error && !failClone.error.includes("ws.json"), `cloneGitRepository must localize daemon_offline instead of leaking ws.json path (got: ${failClone.error})`);
+      await core.releaseTransientRpcClient().catch(() => {});
     } finally {
       core.stopDaemonSync({ disconnect: true });
       host.shared.delete("keep.rpcOutbox");
@@ -3178,7 +3257,6 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(coreL.isTabPendingDeletion("tb-del-last"), true, "snapshot.deleted_tabs marks tab pending deletion");
-    assert.ok(host.runs.some((r) => r.cmd === "space.close" && r.args?.id === "sp-last"), "Closing last tab in space emits space.close");
 
     host.runs.length = 0;
     host._activeWsPush?.({
@@ -3190,50 +3268,27 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     });
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(coreL.isTabPendingDeletion("tb-del-1"), true, "delete_thread patch marks tab pending deletion");
-    assert.ok(host.runs.some((r) => r.cmd === "tab.close" && r.args?.id === "tb-del-1"), "delete_thread patch emits tab.close when other tabs remain");
+    assert.equal(host.runs.filter((r) => r.cmd === "tab.close" || r.cmd === "space.close").length, 0, "delete_thread delegates close to daemon doc.set CAS");
 
-    // 4. reconcileDormantPanes preserves rich legacySnap fields when meta.snapshot has shell/empty defaults
-    host.runs.length = 0;
-    host.spaces = [
-      {
-        id: "sp-mig",
-        name: "charts",
-        folder: "/tmp/charts-mig",
-        tabs: [{ id: "tb-mig", index: 1, name: "charts", named: true }],
-      },
-    ];
-    host.panes = [
-      {
-        pane: "p-mig",
-        tab: "tb-mig",
-        mod: "t3-dormant",
-        props: {
-          snapshot: {
-            agent: "agy",
-            sessionId: "5d751876-9e21-4653-9dc7-ab9a0e874703",
-            cwd: "/tmp/charts-mig",
-            title: "Codex WebSocket 503 Error Causes",
-            previewLines: ["line-a", "line-b"],
-          },
-        },
-      },
-    ];
-    coreL.mutateState((d) => {
-      d.threads["tb-mig"] = {
-        id: "tb-mig",
-        title: "charts",
-        unloaded: true,
-        dormantPaneSynced: false,
-        snapshot: { agent: "shell", sessionId: "", cwd: "/tmp/charts-mig", title: "charts", previewLines: [] },
-      };
-    });
-    coreL.reconcileDormantPanes();
-    const migSplit = host.runs.find((r) => r.cmd === "pane.split" && r.args?.mod === "keep-dormant");
-    assert.ok(migSplit, "reconcileDormantPanes upgrades t3-dormant pane");
-    assert.equal(migSplit.args.props.snapshot.agent, "agy", "mergeDormantSnapshots preserves non-shell agent from legacySnap");
-    assert.equal(migSplit.args.props.snapshot.sessionId, "5d751876-9e21-4653-9dc7-ab9a0e874703", "mergeDormantSnapshots preserves sessionId");
-    assert.equal(migSplit.args.props.snapshot.title, "Codex WebSocket 503 Error Causes", "mergeDormantSnapshots preserves rich title");
-    assert.deepEqual(migSplit.args.props.snapshot.previewLines, ["line-a", "line-b"], "mergeDormantSnapshots preserves previewLines");
+    // 4. resolveCleanupRule OFF_WORKTREE_CLEANUP_DEFAULTS & anyCleanupRuleActive + readProgramMeta
+    const offGlobal = { mode: "off", worktreeOnDelete: true, worktreeOnMerge: true, worktreeSettledAfterDays: 7, worktreeAfterDays: 30, worktreeUnchanged: true, worktreeKeepWhen: "uncommitted-changes" };
+    assert.equal(coreL.isCleanupRuleActive(offGlobal), false, "global mode=off is inactive even with stale toggles");
+    const customWhenOff = coreL.resolveCleanupRule(
+      { worktreeCleanup: offGlobal, projectCleanupOverrides: { "local::/tmp/proj": { mode: "custom", worktreeSettledAfterDays: 3 } } },
+      "local::/tmp/proj"
+    );
+    assert.equal(coreL.isCleanupRuleActive(customWhenOff), true);
+    assert.equal(customWhenOff.worktreeOnDelete, false, "custom override over mode=off inherits OFF_WORKTREE_CLEANUP_DEFAULTS instead of dirty global flags");
+    assert.equal(coreL.anyCleanupRuleActive({ worktreeCleanup: offGlobal, projectCleanupOverrides: {} }), false);
+    assert.equal(
+      coreL.anyCleanupRuleActive({ worktreeCleanup: offGlobal, projectCleanupOverrides: { "local::/tmp/proj": { mode: "custom", worktreeSettledAfterDays: 3 } } }),
+      true
+    );
+    const metaShell = coreL.readProgramMeta("zsh");
+    assert.equal(metaShell.name, "zsh");
+    assert.equal(metaShell.shell, true);
+    assert.equal(metaShell.agent, false);
+    assert.equal(coreL.detectAgentKind(metaShell.name), null, "bare shell name never misclassified as AI harness");
   } finally {
     coreL.stopDaemonSync({ disconnect: true });
     host.shared.clear();
@@ -3556,7 +3611,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       mockModules.websocket.WebSocket.connect = origConnect;
     }
 
-    // Offline resumeThread clears unloaded=false so subsequent reconcileDormantPanes closes dormant & preserves live terminal
+    // Server-owned resumeThread requires connected daemon and fails cleanly offline
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;
     host.spaces = [{
@@ -3573,30 +3628,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.mutateUi((u) => { delete u.resumingByTab; });
     host.runs.length = 0;
     const okOffRes = await core.resumeThread("tb-off-res");
-    assert.equal(okOffRes, true);
-    assert.equal(core.getState().threads["tb-off-res"].unloaded, false, "offline resumeThread persists unloaded=false in keep.state");
-    // Simulate terminal spawned alongside dormant pane
-    host.panes = [
-      { pane: "p-off-dorm", tab: "tb-off-res", mod: "keep-dormant" },
-      { pane: "p-off-term", tab: "tb-off-res", terminal: "term-off-live", cwd: "/tmp/off-res" },
-    ];
-    host.terminals = [{ address: "term-off-live", status: "idle" }];
-    host.runs.length = 0;
-    core.reconcileDormantPanes();
-    assert.ok(host.runs.some((r) => r.cmd === "pane.close" && r.args?.pane === "p-off-dorm"), "reconcileDormantPanes closes dormant pane");
-    host.runs.length = 0;
-    core.reconcileDormantPanes();
-    assert.equal(host.runs.filter((r) => r.cmd === "pane.split" && r.args?.mod === "keep-dormant").length, 0, "second reconcileDormantPanes does NOT re-unload resumed terminal");
+    assert.equal(okOffRes, false, "offline resumeThread fails closed without local pane.split");
+    assert.equal(host.runs.filter((r) => r.cmd === "pane.split").length, 0);
 
-    // Stale resumingByTab entry is swept cleanly if tab closed or live terminal already exists without dormant pane
-    core.mutateUi((u) => { u.resumingByTab = { "tb-closed-ghost": { dormantPane: "p-gone", startedAt: Date.now() }, "tb-off-res": { dormantPane: "p-gone-dorm", startedAt: Date.now() } }; });
-    host.panes = [{ pane: "p-off-term", tab: "tb-off-res", terminal: "term-off-live", cwd: "/tmp/off-res" }];
-    host.terminals = [{ address: "term-off-live", status: "idle" }];
-    core.reconcileDormantPanes();
-    assert.equal(core.getUi().resumingByTab?.["tb-closed-ghost"], undefined, "reconcileDormantPanes sweeps resumingByTab for closed tabs");
-    assert.equal(core.getUi().resumingByTab?.["tb-off-res"], undefined, "reconcileDormantPanes sweeps resumingByTab when live terminal exists without dormant pane");
-
-    // pinThread returns resumeThread promise when autoResumeOnUnsettle wakes an unloaded thread
+    // pinThread offline fails closed on compound resume while enqueuing thread.pin in outbox
     host.spaces = [{
       id: "sp-pin-res",
       name: "pin-res",
@@ -3609,9 +3644,43 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     core.mutateState((d) => {
       d.threads["tb-pin-res"] = { id: "tb-pin-res", spaceId: "sp-pin-res", settled: true, unloaded: true, dormantPaneSynced: true, snapshot: { agent: "claude", cwd: "/tmp/pin-res" } };
     });
+    const pinOffRet = core.pinThread("tb-pin-res");
+    assert.equal(pinOffRet, false, "pinThread offline returns false while queuing outbox");
+    assert.ok((host.shared.get("keep.rpcOutbox") || []).some((e) => e.method === "thread.pin" && e.params?.pinned === true));
+
+    // Online pinThread sends compound thread.pin with resume_if_unloaded: true
+    host.shared.delete("keep.rpcOutbox");
+    host.wsMockActive = true;
+    const pinOnlineCalls = [];
+    host.rpcHandler = async (method, params) => {
+      pinOnlineCalls.push({ method, params });
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: {
+            "local-1": {
+              head_seq: 1,
+              projects: {},
+              threads: {
+                "tb-pin-res": { id: "tb-pin-res", spaceId: "sp-pin-res", settled: true, unloaded: true, dormantPaneSynced: true, snapshot: { agent: "claude", cwd: "/tmp/pin-res" } },
+              },
+              settings: {},
+            },
+          },
+          peers: [],
+        };
+      }
+      if (method === "thread.pin") return { ok: true, resumed: true, thread: { id: "tb-pin-res", unloaded: false, settled: false, pinnedAt: Date.now() } };
+      return { ok: true };
+    };
+    core.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 45));
     const pinRet = core.pinThread("tb-pin-res");
-    assert.equal(typeof pinRet?.then, "function", "pinThread returns resumeThread promise when autoResumeOnUnsettle triggers resume");
+    assert.equal(typeof pinRet?.then, "function", "online compound pinThread returns promise");
     assert.equal(await pinRet, true);
+    assert.ok(pinOnlineCalls.some((c) => c.method === "thread.pin" && c.params?.pinned === true && c.params?.resume_if_unloaded === true));
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
 
     // Offline remote createNewThread expands $HOME via sh -lc and sets "~" for remote scratch
     host.runs.length = 0;
@@ -3620,6 +3689,34 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(remScrCmd?.args?.folder, "~", "offline remote scratch sets ~ folder instead of empty string");
     assert.equal(remScrCmd?.args?.argv?.[0], "sh", "offline remote claude wraps command with sh -lc $HOME expansion");
     assert.ok(remScrCmd?.args?.argv?.[2]?.includes("$HOME/.config/herdr-app/agent-hooks/claude-plugin"));
+
+    // Bidirectional < 960px mutual collapse between left sidebar and right panel
+    const prevLayoutSave = JSON.parse(JSON.stringify(host.layout));
+    try {
+      host.shared.set("keep.hdrW", 560);
+      host.shared.set("keep.sideW", 300); // logicalWindowWidth = 860 < 960
+      host.layout.children = [
+        { id: "sidebar", hidden: true, px: 300 },
+        { id: "work", children: [{ id: "banner", hidden: true }, { id: "panel", hidden: false, children: [{ id: "panel-body", active: "diff", children: [] }] }] },
+      ];
+      assert.equal(core.logicalWindowWidth(), 560, "logicalWindowWidth reads hdrW when sidebar hidden");
+      host.runs.length = 0;
+      core.toggleLeftSidebar();
+      assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "panel"), "opening sidebar at < 960px closes right panel");
+      assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sidebar"), "opening sidebar at < 960px shows sidebar");
+
+      // Conversely opening right panel when sidebar is open at < 960px hides sidebar
+      host.layout.children[0].hidden = false;
+      host.layout.children[1].children[1].hidden = true;
+      host.runs.length = 0;
+      core.openRightPanel("files");
+      assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "sidebar"), "opening right panel at < 960px hides sidebar");
+      assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "panel"), "opening right panel shows panel");
+    } finally {
+      host.layout = prevLayoutSave;
+      host.shared.delete("keep.hdrW");
+      host.shared.delete("keep.sideW");
+    }
   } finally {
     core.stopDaemonSync({ disconnect: true });
     await core.releaseTransientRpcClient().catch(() => {});

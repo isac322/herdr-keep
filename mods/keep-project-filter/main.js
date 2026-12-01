@@ -18,6 +18,7 @@ import {
   zedRailRow,
   zedIconBtn,
   zedPopupFrame,
+  bindPopupEscapeKey,
   captureAnchorBounds,
   toggleAnchoredPopup,
   createViewScope,
@@ -28,6 +29,7 @@ import {
 export default class KeepProjectFilter extends View {
   init(_props, cx) {
     this._scope = createViewScope(this, cx);
+    bindPopupEscapeKey(cx);
     this.at = -1;
     this.handle = cx.focus_handle();
     this.handle.focus();
@@ -79,11 +81,11 @@ export default class KeepProjectFilter extends View {
     return zedPopupFrame(c, {
       id: "keep-project-filter-popup",
       width: UI.popupFilterW,
-      onDismiss: () => closePopupAction(props()),
       focusHandle: this.handle,
+      onEscape: () => closePopupAction(props(), "escape"),
       onKeyDown: (ev, c2) => {
         const nk = normalizeKey(ev);
-        if (nk.key === "escape" && nk.unmodified) return closePopupAction(props());
+        if (nk.key === "escape" && nk.unmodified) return closePopupAction(props(), "escape");
         if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
           this.at = (this.at + 1) % entries.length;
           c2.notify();
@@ -146,7 +148,6 @@ export default class KeepProjectFilter extends View {
                   toggleAnchoredPopup({
                     triggerId: menuTriggerId,
                     pressState: { bounds, suppressOpen: false },
-                    bounds,
                     mod: "keep-context-menu",
                     width: UI.popupMenuW,
                     align: "right",

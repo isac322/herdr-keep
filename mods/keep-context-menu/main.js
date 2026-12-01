@@ -1,13 +1,16 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, openOverlay, run, panes, terminals } from "herdr";
+import { props, openOverlay, closeOverlay, run, panes, terminals, spaces } from "herdr";
 import {
   C,
   I,
   UI,
+  DEFAULT_WORKTREE_CLEANUP,
   getState,
   getSettings,
   getMachineSettings,
+  updateMachineSettings,
+  projectOverrideKeyForProject,
   spaceMachine,
   pinThread,
   unpinThread,
@@ -20,6 +23,7 @@ import {
   deleteThread,
   unloadThread,
   resumeThread,
+  renameThread,
   resetAutoTitle,
   openNewThreadDialog,
   openLocalFolder,
@@ -29,20 +33,25 @@ import {
   renderProjectIcon,
   PROJECT_QUICK_SWATCHES,
   openRightPanel,
+  openSettingsDialog,
   showToast,
   buildShortcutMap,
   copyToClipboard,
   markPopupOpened,
   markPopupClosed,
   closePopupAction,
+  toggleAnchoredPopup,
   zedRailRow,
   zedIconBtn,
   zedBtn,
   zedKbd,
   zedPopupFrame,
+  bindPopupEscapeKey,
   t,
   createViewScope,
   normalizeKey,
+  trackInputFocus,
+  setInputFocusTracked,
   anyInputFocused,
   flexTruncateText,
 } from "./keep_core.js";
@@ -52,15 +61,17 @@ const TRIAGE_IDS = new Set(["pin", "snooze", "settle", "mem"]);
 export default class KeepContextMenu extends View {
   init(_props, cx) {
     this._scope = createViewScope(this, cx);
+    bindPopupEscapeKey(cx);
     this._closed = false;
     this.at = 0;
     this._busy = false;
     this._settingRename = false;
     this._renameCancelled = false;
+    this._threadRenameActive = false;
     this.handle = cx.focus_handle();
     const p = props();
     if (p?.mode === "project") {
-      this.renameInput = InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") });
+      this.renameInput = trackInputFocus(InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") }));
       this._settingRename = true;
       this.renameInput.set_value(p.projectName || "");
       this._settingRename = false;
@@ -88,9 +99,63 @@ export default class KeepContextMenu extends View {
     return true;
   }
 
+  startThreadRename(cx = null) {
+    const p = props() || {};
+    const tabId = p.tabId;
+    if (!tabId) return;
+    const meta = getState().threads?.[tabId];
+    const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId));
+    const tb = sp?.tabs?.find((x) => x.id === tabId);
+    const curTitle = meta?.title || (tb?.name && tb.name !== String(tb?.index) ? tb.name : "") || "";
+    if (!this.renameInput) {
+      this.renameInput = trackInputFocus(InputState.new({ placeholder: t("header.renamePlaceholder") }));
+      this.renameInput.on("submit", (_e, c2) => this.commitThreadRename(c2));
+    }
+    this._threadRenameActive = true;
+    this._renameCancelled = false;
+    this._settingRename = true;
+    this.renameInput.set_value(curTitle);
+    this._settingRename = false;
+    setInputFocusTracked(this.renameInput, true);
+    this.renameInput.focus();
+    cx?.notify?.();
+  }
+
+  cancelThreadRename(cx = null) {
+    this._threadRenameActive = false;
+    this.renameInput?.release?.();
+    this.renameInput = null;
+    this.handle?.focus?.();
+    cx?.notify?.();
+  }
+
+  commitThreadRename(cx = null) {
+    const p = props() || {};
+    const tabId = p.tabId;
+    if (!this._threadRenameActive || !this.renameInput || !tabId) return false;
+    const nextVal = String(this.renameInput.value() || "").trim();
+    this._threadRenameActive = false;
+    this.renameInput?.release?.();
+    this.renameInput = null;
+    renameThread(tabId, nextVal);
+    closePopupAction(p);
+    cx?.notify?.();
+    return true;
+  }
+
   invokeItem(item, cx) {
     if (!item || this._busy) return;
     const popupProps = props();
+    if (item.keepOpen) {
+      item.run(cx);
+      return;
+    }
+    if (item.opensPopup) {
+      const prevOverlay = popupProps?.overlay;
+      item.run(cx);
+      if (prevOverlay) closeOverlay(prevOverlay);
+      return;
+    }
     if (item.directAsync) {
       this._busy = true;
       if (cx?.spawn) {
@@ -128,6 +193,7 @@ export default class KeepContextMenu extends View {
     }
     this.renameInput?.release?.();
     this.renameInput = null;
+    this._threadRenameActive = false;
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
     this.handle?.release();
   }
@@ -159,7 +225,7 @@ export default class KeepContextMenu extends View {
           label: isPinned ? t("sidebar.unpinThread") : t("sidebar.pinThread"),
           shortLabel: isPinned ? t("common.unpin") : t("common.pin"),
           icon: isPinned ? "pin-off" : "pin",
-          shortcut: shortcut("keep-sidebar.toggle_pin"),
+          shortcut: shortcut("keep-header.toggle_pin"),
           directAsync: !isPinned && autoResumes,
           run: () => (isPinned ? unpinThread(tabId) : pinThread(tabId)),
         },
@@ -168,12 +234,17 @@ export default class KeepContextMenu extends View {
           label: isSnoozed ? t("common.wakeNow") : `${t("common.snooze")}...`,
           shortLabel: isSnoozed ? t("common.wake") : t("common.snooze"),
           icon: isSnoozed ? "bell" : "alarm-clock",
-          shortcut: shortcut("keep-sidebar.open_snooze"),
+          shortcut: shortcut("keep-header.open_snooze"),
+          opensPopup: !isSnoozed,
           directAsync: isSnoozed && autoResumes,
           run: () => {
             if (isSnoozed) return wakeThread(tabId);
-            const id = openOverlay({ mod: "keep-snooze", kind: "popup", width: UI.popupSnoozeW, props: { tabId, triggerId: "cm-snooze" } });
-            markPopupOpened("cm-snooze", id);
+            toggleAnchoredPopup({
+              triggerId: "cm-snooze",
+              mod: "keep-snooze",
+              width: UI.popupSnoozeW,
+              props: { tabId, title: meta?.title || "" },
+            });
           },
         },
         {
@@ -181,7 +252,7 @@ export default class KeepContextMenu extends View {
           label: isSettled ? t("sidebar.unsettleThread") : t("sidebar.settleThread"),
           shortLabel: isSettled ? t("common.unsettle") : t("common.settle"),
           icon: isSettled ? "rotate-ccw" : "moon",
-          shortcut: shortcut("keep-sidebar.toggle_settle"),
+          shortcut: shortcut("keep-header.toggle_settle"),
           directAsync: isSettled && autoResumes,
           run: () => (isSettled ? unsettleThread(tabId) : settleThread(tabId, "manual")),
         },
@@ -204,8 +275,9 @@ export default class KeepContextMenu extends View {
           id: "rename",
           label: t("ctx.renameThread"),
           icon: "edit",
-          shortcut: shortcut("tab.rename", "F2"),
-          run: () => run("tab.rename", { id: tabId }),
+          shortcut: shortcut("keep-header.rename_thread", "F2"),
+          keepOpen: true,
+          run: (c2) => this.startThreadRename(c2),
         },
         ...(meta?.titleSource === "manual"
           ? [
@@ -221,7 +293,7 @@ export default class KeepContextMenu extends View {
           id: "changes",
           label: t("ctx.viewChanges"),
           icon: "file-diff",
-          shortcut: shortcut("keep-sidebar.toggle_panel"),
+          shortcut: shortcut("keep-header.toggle_panel"),
           run: () => openRightPanel("diff"),
         },
         {
@@ -295,13 +367,26 @@ export default class KeepContextMenu extends View {
     });
   }
 
-  renderProjectMenu(c, p, cx) {
+  renderProjectMenu(c, p, _cx) {
     const st = getState();
     const persisted = (p.projectKey && st.projects?.[p.projectKey]) || null;
     const curName = persisted?.name || p.projectName || t("common.project");
     const curColor = persisted?.color || p.color || null;
     const isCustomColor = Boolean(persisted?.customColor);
     const curFav = persisted?.faviconPath || p.faviconPath || "";
+    const ovKey = p.folder ? projectOverrideKeyForProject({ folder: p.folder, machine: p.machine ?? null }) : "";
+    const ms = getMachineSettings(p.machine ?? null);
+    const curOv = ovKey ? (ms.projectCleanupOverrides?.[ovKey] || ms.projectCleanupOverrides?.[p.projectKey] || null) : null;
+    const curOvMode = curOv?.mode || "inherit";
+    const setProjCleanupMode = (mode, c2) => {
+      if (!ovKey) return;
+      const rule =
+        mode === "custom"
+          ? { ...(curOv && curOv.mode === "custom" ? curOv : ms.worktreeCleanup?.mode === "custom" ? ms.worktreeCleanup : DEFAULT_WORKTREE_CLEANUP), mode: "custom" }
+          : { mode };
+      updateMachineSettings(p.machine ?? null, { projectCleanupOverrides: { [ovKey]: rule } });
+      c2?.notify?.();
+    };
     const actions = [
       {
         id: "proj-new",
@@ -338,6 +423,16 @@ export default class KeepContextMenu extends View {
             },
           ]
         : []),
+      ...(ovKey
+        ? [
+            {
+              id: "proj-cleanup-settings",
+              label: t("ctx.projectCleanup"),
+              icon: "trash",
+              run: () => openSettingsDialog({ tab: "storage" }),
+            },
+          ]
+        : []),
       { sep: true },
       {
         id: "proj-remove",
@@ -347,7 +442,6 @@ export default class KeepContextMenu extends View {
         run: () => {
           this._renameCancelled = true;
           removeProject(p.projectKey, { closeSpaces: false });
-          showToast(t("toast.projectRemoved"));
         },
       },
     ];
@@ -356,16 +450,16 @@ export default class KeepContextMenu extends View {
     return zedPopupFrame(c, {
       id: "keep-context-menu-popup",
       width: UI.popupMenuW,
-      onDismiss: () => {
-        this._renameCancelled = true;
-        closePopupAction(p);
-      },
       focusHandle: this.handle,
+      onEscape: () => {
+        this._renameCancelled = true;
+        closePopupAction(p, "escape");
+      },
       onKeyDown: (ev, c2) => {
         const nk = normalizeKey(ev);
         if (nk.key === "escape" && nk.unmodified) {
           this._renameCancelled = true;
-          return closePopupAction(p);
+          return closePopupAction(p, "escape");
         }
         if (anyInputFocused([this.renameInput], c2)) return;
         if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
@@ -454,6 +548,47 @@ export default class KeepContextMenu extends View {
                 )
             )
         )
+        .when(Boolean(ovKey), (el) =>
+          el.child(
+            v_flex()
+              .px(9)
+              .py(6)
+              .gap(5)
+              .bg(c.raised)
+              .border_t(1)
+              .border_color(c.borderSubtle)
+              .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("settings.pcSection")))
+              .child(
+                h_flex()
+                  .w_full()
+                  .gap(4)
+                  .children([
+                    { id: "inherit", label: t("settings.pcInherit") },
+                    { id: "off", label: t("settings.pcOff") },
+                    { id: "custom", label: t("settings.pcCustom") },
+                  ].map((opt) => {
+                    const active = curOvMode === opt.id;
+                    return div()
+                      .id(`cm-proj-cl-${opt.id}`)
+                      .flex_1()
+                      .h(22)
+                      .px(6)
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .bg(active ? c.selected : c.chrome)
+                      .border_1()
+                      .border_color(active ? c.accent : c.borderSubtle)
+                      .cursor_pointer()
+                      .hover((sh) => {
+                        if (!active) sh.bg(c.hover);
+                      })
+                      .on_click((_e, c2) => setProjCleanupMode(opt.id, c2))
+                      .child(div().text_size(UI.fsMeta).font_medium().text_color(active ? c.fg : c.muted).child(opt.label));
+                  }))
+              )
+          )
+        )
         .when(Boolean(this.renameInput), (el) =>
           el.child(
             v_flex()
@@ -526,25 +661,83 @@ export default class KeepContextMenu extends View {
     return zedPopupFrame(c, {
       id: "keep-context-menu-popup",
       width: UI.popupMenuW,
-      onDismiss: () => closePopupAction(props()),
       focusHandle: this.handle,
-      onKeyDown: (ev, cx) => {
+      onEscape: (c2) => {
+        if (this._threadRenameActive) {
+          this.cancelThreadRename(c2);
+          return;
+        }
+        closePopupAction(props(), "escape");
+      },
+      onKeyDown: (ev, c2) => {
         const nk = normalizeKey(ev);
-        if (nk.key === "escape" && nk.unmodified) return closePopupAction(props());
+        if (this._threadRenameActive) {
+          if (nk.key === "escape" && nk.unmodified) {
+            c2?.stop_propagation?.();
+            this.cancelThreadRename(c2);
+            return;
+          }
+          if (anyInputFocused([this.renameInput], c2)) return;
+        }
+        if (nk.key === "escape" && nk.unmodified) return closePopupAction(props(), "escape");
         if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
           this.at = (this.at + 1) % actionable.length;
-          cx.notify();
+          c2.notify();
         } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified) {
           this.at = (this.at - 1 + actionable.length) % actionable.length;
-          cx.notify();
+          c2.notify();
         } else if (nk.key === "enter" && nk.unmodified) {
           const item = actionable[this.at];
-          this.invokeItem(item, cx);
+          this.invokeItem(item, c2);
         }
       },
       child: v_flex()
         .w_full()
         .bg(c.popover)
+        .when(this._threadRenameActive && Boolean(this.renameInput), (el) =>
+          el.child(
+            v_flex()
+              .px(9)
+              .py(7)
+              .gap(5)
+              .bg(c.raised)
+              .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("header.renameThread")))
+              .child(
+                h_flex()
+                  .id("cm-thread-rename-bar")
+                  .w_full()
+                  .h(28)
+                  .p(0)
+                  .gap(0)
+                  .bg(c.chrome)
+                  .border_1()
+                  .border_color(c.accent)
+                  .items_center()
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .h_full()
+                      .px(8)
+                      .flex()
+                      .items_center()
+                      .child(Input.new(this.renameInput).w_full().text_size(UI.fsControl).text_color(c.fg))
+                  )
+                  .child(
+                    zedIconBtn(c, {
+                      id: "cm-thread-rename-ok",
+                      icon: "check",
+                      tip: t("common.confirm"),
+                      flush: true,
+                      bg: c.raised,
+                      size: 28,
+                      iconSize: 13,
+                      onClick: (_e, c2) => this.commitThreadRename(c2),
+                    })
+                  )
+              )
+          )
+        )
         .when(showTriageGrid, (el) =>
           el
             .child(
@@ -575,10 +768,10 @@ export default class KeepContextMenu extends View {
                             .bg(sel ? c.selected : altCell ? c.chrome : c.raised)
                             .cursor_pointer()
                             .hover((sh) => sh.bg(c.hover))
-                            .on_hover((hov, cx) => {
+                            .on_hover((hov, cx2) => {
                               if (hov && this.at !== actIdx) {
                                 this.at = actIdx;
-                                cx.notify();
+                                cx2.notify();
                               }
                             })
                             .on_click((_e, c2) => {

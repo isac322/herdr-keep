@@ -19,6 +19,7 @@ import {
   zedBtn,
   zedRailRow,
   zedPopupFrame,
+  bindPopupEscapeKey,
   createViewScope,
   normalizeKey,
   flexTruncateText,
@@ -27,6 +28,7 @@ import {
 export default class KeepSnooze extends View {
   init(_props, cx) {
     this._scope = createViewScope(this, cx);
+    bindPopupEscapeKey(cx);
     this.customText = "45m";
     this.invalid = false;
     this.input = InputState.new({ placeholder: t("snooze.placeholder"), value: "45m" });
@@ -104,11 +106,11 @@ export default class KeepSnooze extends View {
     return zedPopupFrame(c, {
       id: "keep-snooze-popup",
       width: UI.popupSnoozeW,
-      onDismiss: () => closePopupAction(props()),
       focusHandle: this.handle,
+      onEscape: () => closePopupAction(props(), "escape"),
       onKeyDown: (ev) => {
         const nk = normalizeKey(ev);
-        if (nk.key === "escape" && nk.unmodified) closePopupAction(props());
+        if (nk.key === "escape" && nk.unmodified) closePopupAction(props(), "escape");
       },
       child: v_flex()
         .w_full()

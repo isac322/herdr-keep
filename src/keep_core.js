@@ -8,6 +8,8 @@ import {
   KeepClient,
   KeepClientError,
   scheduleSafeTimer,
+  hasLiveTimerProvider,
+  closeSocketWithTimeout,
   CLIENT_SCHEMA_VERSION,
   CLIENT_RELEASE_VERSION,
 } from "./keep_client.js";
@@ -21,6 +23,7 @@ import {
   getActiveLocale,
   t,
   registerTimerDisposeHook,
+  registerTimerMountHook,
   makeTimerProviderFromCx,
   setSyncTimerProviderFromCx,
   clearSyncTimerProvider,
@@ -29,6 +32,9 @@ import {
   createViewScope,
   AsyncLoader,
   normalizeKey,
+  trackInputFocus,
+  setInputFocusTracked,
+  isInputFocused,
   anyInputFocused,
   C,
   flexTruncateText,
@@ -44,6 +50,7 @@ import {
   zedFloatCard,
   zedDialogFrame,
   zedPopupFrame,
+  bindPopupEscapeKey,
   zedSwitch,
   zedSeg,
   zedStepper,
@@ -63,9 +70,14 @@ export {
   bindModTimerContext,
   setSyncTimerProviderFromCx,
   scheduleSafeTimer,
+  hasLiveTimerProvider,
+  closeSocketWithTimeout,
   createViewScope,
   AsyncLoader,
   normalizeKey,
+  trackInputFocus,
+  setInputFocusTracked,
+  isInputFocused,
   anyInputFocused,
   C,
   flexTruncateText,
@@ -81,6 +93,7 @@ export {
   zedFloatCard,
   zedDialogFrame,
   zedPopupFrame,
+  bindPopupEscapeKey,
   zedSwitch,
   zedSeg,
   zedStepper,
@@ -387,6 +400,21 @@ export function markPopupOpened(triggerId, overlayId = null) {
   });
 }
 
+export function markKeepDocWrite({ machine = null, version = null } = {}) {
+  try {
+    setShared("keep.lastDocWrite", { at: Date.now(), machine, version });
+  } catch {}
+}
+
+export function isRecentKeepDocWrite(windowMs = 4500) {
+  try {
+    const rec = shared("keep.lastDocWrite");
+    return Boolean(rec?.at && Date.now() - Number(rec.at) <= windowMs);
+  } catch {
+    return false;
+  }
+}
+
 export function markPopupClosed(triggerId, overlayId = null, reason = "dismiss") {
   const cur = shared("keep.activePopup");
   if (!cur || !cur.open) return;
@@ -400,9 +428,19 @@ export function markPopupClosed(triggerId, overlayId = null, reason = "dismiss")
   });
 }
 
-export function closePopupAction(popupProps) {
-  markPopupClosed(popupProps?.triggerId, popupProps?.overlay, "action");
+export function closePopupAction(popupProps, reason = "action") {
+  markPopupClosed(popupProps?.triggerId, popupProps?.overlay, reason);
   if (popupProps?.overlay) closeOverlay(popupProps.overlay);
+  if (
+    reason === "escape" &&
+    !isSidebarHidden() &&
+    !String(popupProps?.triggerId || "").startsWith("hdr-") &&
+    String(getUi()?.searchQuery || "").trim().length > 0
+  ) {
+    try {
+      run("keep-sidebar.focus_search");
+    } catch {}
+  }
 }
 
 export function closeActivePopup(reason = "toggle") {
@@ -424,9 +462,6 @@ export function capturePopupTriggerPress(triggerId, ev) {
   if (cur && !cur.open && cur.triggerId === triggerId && cur.reason === "dismiss" && now - (cur.closedAt || 0) < POPUP_DISMISS_GUARD_MS) {
     setShared("keep.activePopup", { ...cur, reason: "toggle" });
     return { bounds, suppressOpen: true };
-  }
-  if (cur?.open && cur.triggerId !== triggerId) {
-    closeActivePopup("switch");
   }
   return { bounds, suppressOpen: false };
 }
@@ -787,6 +822,21 @@ export function stripAnsiAndControls(raw) {
   return line.join("").replace(/[ \t]+$/g, "");
 }
 
+function isCjkCodePoint(ch) {
+  if (!ch) return false;
+  const cp = ch.codePointAt(0);
+  if (cp == null) return false;
+  return (
+    (cp >= 0x1100 && cp <= 0x11ff) ||
+    (cp >= 0x3040 && cp <= 0x30ff) ||
+    (cp >= 0x3130 && cp <= 0x318f) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xf900 && cp <= 0xfaff)
+  );
+}
+
 export function projectMonogram(name, colorOverride = null) {
   const clean = String(name || "").trim();
   if (!clean) return { code: "PR", color: colorOverride || MONOGRAM_COLORS[0] };
@@ -795,7 +845,8 @@ export function projectMonogram(name, colorOverride = null) {
   if (parts.length >= 2) {
     code = (firstCodePoint(parts[0]) + firstCodePoint(parts[1])).toUpperCase();
   } else {
-    code = codePointSlice(clean, 0, 2).toUpperCase();
+    const first = firstCodePoint(clean);
+    code = isCjkCodePoint(first) ? first : codePointSlice(clean, 0, 2).toUpperCase();
   }
   const color = colorOverride || MONOGRAM_COLORS[fnv1aHash(clean) % MONOGRAM_COLORS.length];
   return { code, color };
@@ -894,6 +945,16 @@ export const DEFAULT_SNOOZE_PRESETS = [
   { kind: "at", day: "monday", time: "09:00" },
 ];
 
+export const OFF_WORKTREE_CLEANUP_DEFAULTS = {
+  mode: "off",
+  worktreeOnDelete: false,
+  worktreeOnMerge: false,
+  worktreeAfterDays: null,
+  worktreeSettledAfterDays: null,
+  worktreeUnchanged: false,
+  worktreeKeepWhen: "uncommitted-changes",
+};
+
 export const DEFAULT_WORKTREE_CLEANUP = {
   mode: "custom",
   worktreeOnDelete: true,
@@ -944,7 +1005,6 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "projectsBaseDir",
   "worktreeBaseDir",
   "scratchBaseDir",
-  "machineSettings",
 ]);
 
 function pickKeys(src, keys) {
@@ -964,6 +1024,7 @@ export const MACHINE_SCOPED_KEYS = [
   "worktreeBaseDir",
   "scratchBaseDir",
   "worktreeCleanup",
+  "projectCleanupOverrides",
   "settledThreadCleanupAction",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
@@ -1046,13 +1107,114 @@ function mergeSettings(raw) {
   return s;
 }
 
+export function canonicalProjectOverrideKey(rawKey, machineHint = null) {
+  const s = String(rawKey || "").trim();
+  if (!s) return "";
+  const sep = s.indexOf("::");
+  if (sep >= 0) {
+    const m = s.slice(0, sep).trim() || "local";
+    const path = s.slice(sep + 2).trim();
+    return `${m}::${canonicalComparePath(path, m === "local" ? null : m)}`;
+  }
+  const mk = normalizeMachineKey(machineHint);
+  return `${mk}::${canonicalComparePath(s, mk === "local" ? null : mk)}`;
+}
+
+export function projectOverrideKeyForProject(projOrKey) {
+  if (!projOrKey) return "";
+  if (typeof projOrKey === "object") {
+    if (projOrKey.isScratch || !projOrKey.folder) return "";
+    const mk = normalizeMachineKey(projOrKey.machine);
+    return `${mk}::${canonicalComparePath(projOrKey.folder, mk === "local" ? null : mk)}`;
+  }
+  const s = String(projOrKey || "").trim();
+  if (!s) return "";
+  if (s.includes("::")) return canonicalProjectOverrideKey(s);
+  const all = getAllProjects();
+  const hit = all.find((p) => p.key === s || p.persistedKey === s);
+  if (hit && !hit.isScratch && hit.folder) {
+    return projectOverrideKeyForProject(hit);
+  }
+  return canonicalProjectOverrideKey(s);
+}
+
+function aliasProjectKeysInSettingsObj(obj, alias) {
+  if (!obj || typeof obj !== "object" || !alias) return obj;
+  const out = { ...obj };
+  const prefix = `${alias}::`;
+  if (Array.isArray(obj.projectOrder)) {
+    out.projectOrder = obj.projectOrder.map((k) =>
+      typeof k === "string" && k.startsWith("local::") ? `${prefix}${k.slice(7)}` : k
+    );
+  }
+  if (obj.projectCleanupOverrides && typeof obj.projectCleanupOverrides === "object") {
+    const ov = {};
+    for (const [k, v] of Object.entries(obj.projectCleanupOverrides)) {
+      const nk = k.startsWith("local::") ? `${prefix}${k.slice(7)}` : k;
+      ov[canonicalProjectOverrideKey(nk)] = v;
+    }
+    out.projectCleanupOverrides = ov;
+  }
+  return out;
+}
+
+function wireProjectKeysInSettingsObj(obj, alias) {
+  if (!obj || typeof obj !== "object") return obj;
+  const out = { ...obj };
+  const prefix = alias && alias !== "local" ? `${alias}::` : null;
+  if (prefix && Array.isArray(obj.projectOrder)) {
+    out.projectOrder = obj.projectOrder.map((k) =>
+      typeof k === "string" && k.startsWith(prefix) ? `local::${k.slice(prefix.length)}` : k
+    );
+  }
+  if (obj.projectCleanupOverrides && typeof obj.projectCleanupOverrides === "object") {
+    const ov = {};
+    for (const [k, v] of Object.entries(obj.projectCleanupOverrides)) {
+      const ck = canonicalProjectOverrideKey(k, alias);
+      const wk = prefix && ck.startsWith(prefix) ? `local::${ck.slice(prefix.length)}` : ck;
+      ov[wk] = v;
+    }
+    out.projectCleanupOverrides = ov;
+  }
+  return out;
+}
+
+function remoteMachineIsolatedDefaults() {
+  return {
+    ...pickKeys(DEFAULT_SETTINGS, MACHINE_SCOPED_KEYS),
+    worktreeCleanup: { ...DEFAULT_WORKTREE_CLEANUP },
+    projectCleanupOverrides: {},
+    projectsBaseDir: "",
+    worktreeBaseDir: "",
+    scratchBaseDir: "",
+  };
+}
+
 export function getMachineSettings(machine = null, rawSettings = null) {
   const s = rawSettings ? mergeSettings(rawSettings) : getSettings();
   const mk = normalizeMachineKey(machine);
+  if (mk === "local") return s;
+  const peerEff = !rawSettings ? shared("keep.remoteMachineEffective")?.[mk] : null;
   const ov = s.machineSettings?.[mk];
-  if (!ov || typeof ov !== "object") return s;
-  const merged = { ...s, ...ov };
-  merged.worktreeCleanup = ov.worktreeCleanup ? { ...s.worktreeCleanup, ...ov.worktreeCleanup } : s.worktreeCleanup;
+  const baseRemote = {
+    ...s,
+    ...remoteMachineIsolatedDefaults(),
+    ...(peerEff && typeof peerEff === "object" ? pickKeys(peerEff, MACHINE_SCOPED_KEYS) : {}),
+  };
+  if (peerEff?.worktreeCleanup && typeof peerEff.worktreeCleanup === "object") {
+    baseRemote.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...peerEff.worktreeCleanup };
+  }
+  if (peerEff?.projectCleanupOverrides && typeof peerEff.projectCleanupOverrides === "object") {
+    baseRemote.projectCleanupOverrides = { ...peerEff.projectCleanupOverrides };
+  }
+  if (!ov || typeof ov !== "object") return baseRemote;
+  const merged = { ...baseRemote, ...pickKeys(ov, MACHINE_SCOPED_KEYS) };
+  if (ov.worktreeCleanup && typeof ov.worktreeCleanup === "object") {
+    merged.worktreeCleanup = { ...baseRemote.worktreeCleanup, ...ov.worktreeCleanup };
+  }
+  if (ov.projectCleanupOverrides && typeof ov.projectCleanupOverrides === "object") {
+    merged.projectCleanupOverrides = { ...ov.projectCleanupOverrides };
+  }
   return merged;
 }
 
@@ -1203,6 +1365,27 @@ export async function loadSettingsFromDisk() {
   return merged;
 }
 
+function mergeProjectCleanupOverridesMap(curMap, patchMap, machineHint = "local") {
+  const out = {};
+  for (const [k, v] of Object.entries(curMap || {})) {
+    if (!v || typeof v !== "object") continue;
+    const ck = canonicalProjectOverrideKey(k, machineHint);
+    if (ck && !(v.mode === "inherit" && Object.keys(v).length <= 1)) {
+      out[ck] = { ...v };
+    }
+  }
+  for (const [k, v] of Object.entries(patchMap || {})) {
+    const ck = canonicalProjectOverrideKey(k, machineHint);
+    if (!ck) continue;
+    if (!v || typeof v !== "object" || (v.mode === "inherit" && Object.keys(v).length <= 1)) {
+      delete out[ck];
+    } else {
+      out[ck] = { ...v };
+    }
+  }
+  return out;
+}
+
 export function updateSettings(patch) {
   const cur = getSettings();
   const next = mergeSettings({
@@ -1210,7 +1393,7 @@ export function updateSettings(patch) {
     ...patch,
     worktreeCleanup: patch.worktreeCleanup ? { ...cur.worktreeCleanup, ...patch.worktreeCleanup } : cur.worktreeCleanup,
     projectCleanupOverrides: patch.projectCleanupOverrides
-      ? { ...cur.projectCleanupOverrides, ...patch.projectCleanupOverrides }
+      ? mergeProjectCleanupOverridesMap(cur.projectCleanupOverrides, patch.projectCleanupOverrides, "local")
       : cur.projectCleanupOverrides,
     machineSettings: patch.machineSettings !== undefined ? patch.machineSettings : cur.machineSettings,
   });
@@ -1245,6 +1428,7 @@ export function updateSettings(patch) {
 
 export function resetSettingKey(key) {
   if (key === "worktreeCleanup") return updateSettings({ worktreeCleanup: { ...DEFAULT_WORKTREE_CLEANUP } });
+  if (key === "projectCleanupOverrides") return updateSettings({ projectCleanupOverrides: {} });
   if (key === "snoozePresets") return updateSettings({ snoozePresets: DEFAULT_SNOOZE_PRESETS.map((p) => ({ ...p })) });
   return updateSettings({ [key]: DEFAULT_SETTINGS[key] });
 }
@@ -1258,10 +1442,28 @@ export function updateMachineSettings(machine = null, patch = {}) {
     return updateSettings({ ...patch, machineSettings: ms });
   }
   const cur = getSettings();
+  const prevEff = getMachineSettings(mk);
   const prevOv = cur.machineSettings?.[mk] || {};
   const nextOv = { ...prevOv, ...patch };
   if (patch.worktreeCleanup) {
-    nextOv.worktreeCleanup = { ...(prevOv.worktreeCleanup || cur.worktreeCleanup), ...patch.worktreeCleanup };
+    nextOv.worktreeCleanup = { ...(prevOv.worktreeCleanup || prevEff.worktreeCleanup), ...patch.worktreeCleanup };
+  }
+  if (patch.projectCleanupOverrides) {
+    nextOv.projectCleanupOverrides = mergeProjectCleanupOverridesMap(
+      prevOv.projectCleanupOverrides || prevEff.projectCleanupOverrides,
+      patch.projectCleanupOverrides,
+      mk
+    );
+  }
+  const effMap = { ...(shared("keep.remoteMachineEffective") || {}) };
+  if (effMap[mk] && typeof effMap[mk] === "object") {
+    effMap[mk] = {
+      ...effMap[mk],
+      ...patch,
+      ...(nextOv.worktreeCleanup ? { worktreeCleanup: { ...nextOv.worktreeCleanup } } : {}),
+      ...(nextOv.projectCleanupOverrides ? { projectCleanupOverrides: { ...nextOv.projectCleanupOverrides } } : {}),
+    };
+    setShared("keep.remoteMachineEffective", effMap);
   }
   const next = updateSettings({
     machineSettings: {
@@ -1269,22 +1471,34 @@ export function updateMachineSettings(machine = null, patch = {}) {
       [mk]: nextOv,
     },
   });
+  const wireSource = {
+    ...patch,
+    ...(patch.worktreeCleanup ? { worktreeCleanup: nextOv.worktreeCleanup } : {}),
+    ...(patch.projectCleanupOverrides ? { projectCleanupOverrides: nextOv.projectCleanupOverrides } : {}),
+  };
+  const wirePatch = wireProjectKeysInSettingsObj(wireSource, mk);
   enqueueDaemonMutation({
     method: "settings.update",
-    params: { ...toRpcTargetParams(mk), patch },
+    params: { ...toRpcTargetParams(mk), patch: wirePatch },
   });
   return next;
 }
 
 export function resetMachineSettings(machine = null, key = null) {
   const mk = normalizeMachineKey(machine);
+  const cloneDefault = (k) => {
+    if (k === "worktreeCleanup") return { ...DEFAULT_WORKTREE_CLEANUP };
+    if (k === "projectCleanupOverrides") return {};
+    if (k === "projectOrder") return [];
+    return DEFAULT_SETTINGS[k];
+  };
   if (mk === "local") {
     const patch = {};
     if (key) {
-      patch[key] = key === "worktreeCleanup" ? { ...DEFAULT_WORKTREE_CLEANUP } : DEFAULT_SETTINGS[key];
+      patch[key] = cloneDefault(key);
     } else {
       for (const k of MACHINE_SCOPED_KEYS) {
-        patch[k] = k === "worktreeCleanup" ? { ...DEFAULT_WORKTREE_CLEANUP } : DEFAULT_SETTINGS[k];
+        patch[k] = cloneDefault(k);
       }
     }
     const next = updateSettings(patch);
@@ -1305,6 +1519,16 @@ export function resetMachineSettings(machine = null, key = null) {
       if (Object.keys(nextOv).length === 0) delete ms[mk];
       else ms[mk] = nextOv;
     }
+  }
+  const effMap = { ...(shared("keep.remoteMachineEffective") || {}) };
+  if (effMap[mk] && typeof effMap[mk] === "object") {
+    const iso = remoteMachineIsolatedDefaults();
+    if (!key) {
+      effMap[mk] = { ...effMap[mk], ...iso };
+    } else if (Object.prototype.hasOwnProperty.call(iso, key)) {
+      effMap[mk] = { ...effMap[mk], [key]: iso[key] };
+    }
+    setShared("keep.remoteMachineEffective", effMap);
   }
   const next = updateSettings({ machineSettings: ms });
   enqueueDaemonMutation({
@@ -1335,13 +1559,363 @@ let _bufferedSyncEvents = [];
 const _daemonHomeCache = new Map();
 const _daemonHomePending = new Map();
 const _lastSeqByCore = new Map();
-const _dormantAckPending = new Map();
-const DORMANT_SPLIT_RETRY_MS = 5000;
 const TRANSIENT_RPC_IDLE_MS = 30000;
 const _pendingDeletedTabs = new Set();
-const _tabCloseRequestedAt = new Map();
-const TAB_CLOSE_RETRY_MS = 5000;
-const _resumingTabs = new Set();
+
+function publishPendingDeletedTabs() {
+  const out = {};
+  for (const id of _pendingDeletedTabs) {
+    if (id) out[id] = true;
+  }
+  setShared("keep.pendingDeletedTabs", out);
+}
+
+const FOCUS_RETAIN_TTL_MS = 8000;
+const FOCUS_VANISH_WINDOW_MS = 4000;
+const FOCUS_VANISH_HOLD_MS = 1200;
+const USER_SELECT_GRACE_MS = 1500;
+const FOCUS_SELECT_THROTTLE_MS = 80;
+const FOCUS_MAX_ATTEMPTS = 8;
+
+function getPendingDeletedTabsSet() {
+  const out = new Set(_pendingDeletedTabs);
+  const sh = typeof shared === "function" ? shared("keep.pendingDeletedTabs") : null;
+  if (Array.isArray(sh)) {
+    for (const id of sh) {
+      if (id) out.add(id);
+    }
+  } else if (sh && typeof sh === "object") {
+    for (const [id, v] of Object.entries(sh)) {
+      if (id && v) out.add(id);
+    }
+  }
+  return out;
+}
+
+function paneTabHasDormant(allPanes, tabId) {
+  return Boolean(
+    tabId &&
+      Array.isArray(allPanes) &&
+      allPanes.some((p) => p.tab === tabId && (p.mod === "keep-dormant" || p.mod === "t3-dormant"))
+  );
+}
+
+function paneTabHasLiveTerm(allPanes, allTerms, tabId) {
+  if (!tabId || !Array.isArray(allPanes)) return false;
+  const termMap = new Map((Array.isArray(allTerms) ? allTerms : []).map((t) => [t.address, t]));
+  return allPanes.some((p) => p.tab === tabId && Boolean(p.terminal) && termMap.get(p.terminal)?.state !== "finished");
+}
+
+function isRawThreadUnloaded(tabId, projectedExisting = null) {
+  if (!tabId) return Boolean(projectedExisting?.unloaded);
+  const rawMap = rawDomainState().threads;
+  const rawRec = lookupThreadMeta(rawMap, tabId) || rawMap?.[tabId] || null;
+  if (rawRec) return Boolean(rawRec.unloaded);
+  return Boolean(projectedExisting?.unloaded);
+}
+
+export function armFocusRetain(tabId, kind = "unload") {
+  if (!tabId || (typeof checking === "function" && checking())) return;
+  const now = Date.now();
+  setShared("keep.focusRetain", {
+    tabId,
+    kind,
+    startedAt: now,
+    expiresAt: now + FOCUS_RETAIN_TTL_MS,
+    lastSelectAt: 0,
+    attempts: 0,
+  });
+}
+
+export function clearFocusRetain(tabId = null) {
+  if (typeof checking === "function" && checking()) return;
+  const cur = shared("keep.focusRetain");
+  if (!cur) return;
+  if (!tabId || cur.tabId === tabId) {
+    setShared("keep.focusRetain", null);
+  }
+}
+
+export function trackObservedFocus(activeFocused, allSpaces, allPanes = null, allTerms = null) {
+  if (typeof checking === "function" && checking()) return null;
+  const curTab = activeFocused?.tab || null;
+  const curPanes = Array.isArray(allPanes) ? allPanes : (typeof panes === "function" ? panes() : []);
+  const curTabHasDormant = paneTabHasDormant(curPanes, curTab);
+  const prev = shared("keep.focusTrack") || null;
+  const now = Date.now();
+  if (prev && prev.currentTab === curTab) {
+    const prevWasDormant = Boolean(prev.currentTabHasDormant);
+    if (prevWasDormant !== curTabHasDormant) {
+      const updated = {
+        ...prev,
+        currentTabHasDormant: curTabHasDormant,
+        currentTabDormantSince: curTabHasDormant ? (!prevWasDormant ? now : (prev.currentTabDormantSince ?? 0)) : null,
+      };
+      setShared("keep.focusTrack", updated);
+      return updated;
+    }
+    return prev;
+  }
+  const prevTab = prev?.currentTab || null;
+  const pendingDel = getPendingDeletedTabsSet();
+  const prevTabStillInSpaces = Boolean(
+    prevTab && Array.isArray(allSpaces) && allSpaces.some((sp) => sp.tabs?.some((tb) => tb.id === prevTab))
+  );
+  const prevTabHasDormant = paneTabHasDormant(curPanes, prevTab);
+  const curTerms = Array.isArray(allTerms) ? allTerms : (typeof terminals === "function" ? terminals() : []);
+  const prevTabHasLiveTerm = paneTabHasLiveTerm(curPanes, curTerms, prevTab);
+  const prevWasDormant = Boolean(prev?.currentTabHasDormant);
+  const prevDormantSince = Number(prev?.currentTabDormantSince || 0);
+  const justBecameDormantBeforeBounce = Boolean(
+    prevTabHasDormant && prevDormantSince > 0 && now - prevDormantSince < FOCUS_VANISH_HOLD_MS
+  );
+  const prevTabBecameDormant = Boolean(
+    prevTab && prevTabHasDormant && (!prevWasDormant || justBecameDormantBeforeBounce || !isRawThreadUnloaded(prevTab))
+  );
+  const prevTabBecameLive = Boolean(prevTab && prevWasDormant && !prevTabHasDormant && prevTabHasLiveTerm);
+  const prevTabVanished = Boolean(
+    prevTab && !pendingDel.has(prevTab) && (!prevTabStillInSpaces || prevTabBecameDormant || prevTabBecameLive)
+  );
+  const prevTabTransitionKind = !prevTabVanished
+    ? null
+    : prevTabBecameDormant
+      ? "unload"
+      : prevTabBecameLive
+        ? "resume"
+        : "vanished";
+  let nextTrack;
+  if (
+    !prevTab &&
+    prev?.prevTab &&
+    prev.prevTabVanished &&
+    curTab &&
+    curTab !== prev.prevTab &&
+    now - (prev.changedAt || 0) < 1000
+  ) {
+    nextTrack = {
+      currentTab: curTab,
+      currentTabHasDormant: curTabHasDormant,
+      currentTabDormantSince: curTabHasDormant ? 0 : null,
+      prevTab: prev.prevTab,
+      prevTabVanished: true,
+      prevTabTransitionKind: prev.prevTabTransitionKind || "vanished",
+      prevTabEnteredAt: prev.prevTabEnteredAt || 0,
+      changedAt: prev.changedAt,
+    };
+  } else {
+    nextTrack = {
+      currentTab: curTab,
+      currentTabHasDormant: curTabHasDormant,
+      currentTabDormantSince: curTabHasDormant ? 0 : null,
+      prevTab,
+      prevTabVanished,
+      prevTabTransitionKind,
+      prevTabEnteredAt: prev?.changedAt || 0,
+      changedAt: now,
+    };
+  }
+  setShared("keep.focusTrack", nextTrack);
+  return nextTrack;
+}
+
+function isUserSelectedTab(tabId, track, lastUserSel, now = Date.now()) {
+  if (!tabId || !lastUserSel || lastUserSel.tabId !== tabId) return false;
+  const selAt = Number(lastUserSel.at || 0);
+  if (!selAt || now - selAt > 5000) return false;
+  const changedAt = Number(track?.changedAt || 0);
+  const prevEnteredAt = Number(track?.prevTabEnteredAt || 0);
+  return selAt >= Math.max(prevEnteredAt, changedAt - USER_SELECT_GRACE_MS);
+}
+
+function shouldRetainFocusForTransition(tabId, activeFocused, allSpaces = null, allPanes = null, allTerms = null) {
+  if (!tabId) return false;
+  const effSpaces = Array.isArray(allSpaces) ? allSpaces : (typeof spaces === "function" ? spaces() : []);
+  trackObservedFocus(activeFocused, effSpaces, allPanes, allTerms);
+  const now = Date.now();
+  const track = shared("keep.focusTrack");
+  const lastUserSel = shared("keep.lastUserSelect");
+  if (activeFocused?.tab === tabId) {
+    if (
+      lastUserSel &&
+      lastUserSel.tabId !== tabId &&
+      now - (lastUserSel.at || 0) < USER_SELECT_GRACE_MS &&
+      (lastUserSel.at || 0) >= (track?.changedAt || 0)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (
+    track?.prevTab === tabId &&
+    track.prevTabVanished &&
+    now - (track.changedAt || 0) < FOCUS_VANISH_WINDOW_MS
+  ) {
+    if (isUserSelectedTab(activeFocused?.tab, track, lastUserSel, now)) {
+      return false;
+    }
+    if (
+      lastUserSel &&
+      lastUserSel.tabId !== tabId &&
+      (lastUserSel.at || 0) >= Math.max(track?.prevTabEnteredAt || 0, (track?.changedAt || 0) - USER_SELECT_GRACE_MS) &&
+      now - (lastUserSel.at || 0) < 5000
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function reconcileFocusRetain(nextState, activeFocused, allSpaces, allPanes = null, allTerms = null) {
+  if (typeof checking === "function" && checking()) {
+    return { active: false, restoring: false, suppressMarkSeen: false };
+  }
+  const curPanes = Array.isArray(allPanes) ? allPanes : (typeof panes === "function" ? panes() : []);
+  const curTerms = Array.isArray(allTerms) ? allTerms : (typeof terminals === "function" ? terminals() : []);
+  const track = trackObservedFocus(activeFocused, allSpaces, curPanes, curTerms);
+  const now = Date.now();
+  const pendingDel = getPendingDeletedTabsSet();
+  const lastUserSel = shared("keep.lastUserSelect");
+  let retain = shared("keep.focusRetain");
+  if (!retain?.tabId) {
+    const prevTab = track?.prevTab || null;
+    const userSelectedCurrent = isUserSelectedTab(activeFocused?.tab, track, lastUserSel, now);
+    if (
+      prevTab &&
+      activeFocused?.tab &&
+      activeFocused.tab !== prevTab &&
+      track?.prevTabVanished &&
+      !pendingDel.has(prevTab) &&
+      !userSelectedCurrent
+    ) {
+      if (
+        (track.prevTabTransitionKind === "unload" || track.prevTabTransitionKind === "resume") &&
+        now - (track.changedAt || 0) < FOCUS_VANISH_WINDOW_MS
+      ) {
+        armFocusRetain(prevTab, track.prevTabTransitionKind);
+        retain = shared("keep.focusRetain");
+      } else if (now - (track.changedAt || 0) < FOCUS_VANISH_HOLD_MS) {
+        return { active: true, restoring: false, suppressMarkSeen: true };
+      }
+    }
+    if (!retain?.tabId) {
+      return { active: false, restoring: false, suppressMarkSeen: false };
+    }
+  }
+  const expired = now > (retain.expiresAt || 0);
+  const deleted = pendingDel.has(retain.tabId);
+  const retainEnteredAt =
+    track?.currentTab === retain.tabId
+      ? Number(track?.changedAt || 0)
+      : track?.prevTab === retain.tabId
+        ? Number(track?.prevTabEnteredAt || 0)
+        : 0;
+  const userSelectedElsewhere = Boolean(
+    lastUserSel &&
+      lastUserSel.tabId !== retain.tabId &&
+      now - (lastUserSel.at || 0) < 5000 &&
+      (lastUserSel.at || 0) >= Math.max(retainEnteredAt, (retain.startedAt || 0) - USER_SELECT_GRACE_MS)
+  );
+  const maxed = (retain.attempts || 0) >= FOCUS_MAX_ATTEMPTS;
+  if (expired || deleted || userSelectedElsewhere || maxed) {
+    setShared("keep.focusRetain", null);
+    return { active: false, restoring: false, suppressMarkSeen: false };
+  }
+
+  const tabInSpaces = allSpaces.some((sp) => sp.tabs?.some((tb) => tb.id === retain.tabId));
+  const termMap = new Map(curTerms.map((t) => [t.address, t]));
+  const tabPanes = curPanes.filter((p) => p.tab === retain.tabId);
+  const targetReady =
+    retain.kind === "unload"
+      ? tabPanes.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant")
+      : tabPanes.some((p) => Boolean(p.terminal) && termMap.get(p.terminal)?.state !== "finished");
+
+  if (targetReady && activeFocused?.tab === retain.tabId) {
+    setShared("keep.focusRetain", null);
+    return { active: false, restoring: false, suppressMarkSeen: false };
+  }
+
+  if (tabInSpaces && targetReady && activeFocused?.tab !== retain.tabId) {
+    if (now - (retain.lastSelectAt || 0) >= FOCUS_SELECT_THROTTLE_MS) {
+      setShared("keep.focusRetain", {
+        ...retain,
+        lastSelectAt: now,
+        attempts: (retain.attempts || 0) + 1,
+      });
+      run("tab.select", { id: retain.tabId });
+    }
+    return { active: true, restoring: true, suppressMarkSeen: true };
+  }
+
+  return {
+    active: true,
+    restoring: false,
+    suppressMarkSeen: Boolean(activeFocused?.tab && activeFocused.tab !== retain.tabId),
+  };
+}
+const _resumingTabs = new Map();
+const _unloadingTabs = new Map();
+const LOCAL_FLIGHT_TTL_MS = 30000;
+const ACTION_QUEUE_SHARED_KEY = "keep.rpcActions";
+const ACTION_QUEUE_MAX_ENTRIES = 50;
+const ACTION_STALE_TTL_MS = 15000;
+const HEADER_OWNER_SHARED_KEY = "keep.headerOwnerAlive";
+let _actionSeq = 0;
+
+function hasLocalFlight(map, key) {
+  if (!key || !map.has(key)) return false;
+  const startedAt = map.get(key) || 0;
+  if (Date.now() - startedAt >= LOCAL_FLIGHT_TTL_MS) {
+    map.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markLocalFlight(map, key) {
+  if (key) map.set(key, Date.now());
+}
+
+function clearLocalFlight(map, key) {
+  if (key) map.delete(key);
+}
+
+const hasLocalResuming = (key) => hasLocalFlight(_resumingTabs, key);
+const markLocalResuming = (key) => markLocalFlight(_resumingTabs, key);
+const clearLocalResuming = (key) => clearLocalFlight(_resumingTabs, key);
+const hasLocalUnloading = (key) => hasLocalFlight(_unloadingTabs, key);
+const markLocalUnloading = (key) => markLocalFlight(_unloadingTabs, key);
+const clearLocalUnloading = (key) => clearLocalFlight(_unloadingTabs, key);
+
+function snapshotUnloadedMap(threadsMap) {
+  const out = new Map();
+  for (const [k, rec] of Object.entries(threadsMap || {})) {
+    if (rec && typeof rec === "object") out.set(k, Boolean(rec.unloaded));
+  }
+  return out;
+}
+
+function retainFocusForUnloadedTransitions(prevUnloadedMap, nextThreadsMap) {
+  if (!prevUnloadedMap || !nextThreadsMap) return;
+  const curFocused = typeof focused === "function" ? focused() : null;
+  const allSpaces = typeof spaces === "function" ? spaces() : [];
+  const allPanes = typeof panes === "function" ? panes() : [];
+  const allTerms = typeof terminals === "function" ? terminals() : [];
+  for (const [tabKey, rec] of Object.entries(nextThreadsMap)) {
+    if (!rec || !prevUnloadedMap.has(tabKey)) continue;
+    const wasUnloaded = Boolean(prevUnloadedMap.get(tabKey));
+    const isUnloaded = Boolean(rec.unloaded);
+    if (!wasUnloaded && isUnloaded) {
+      if (shouldRetainFocusForTransition(tabKey, curFocused, allSpaces, allPanes, allTerms)) {
+        armFocusRetain(tabKey, "unload");
+      }
+    } else if (wasUnloaded && !isUnloaded) {
+      if (shouldRetainFocusForTransition(tabKey, curFocused, allSpaces, allPanes, allTerms)) {
+        armFocusRetain(tabKey, "resume");
+      }
+    }
+  }
+}
 const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
 const OUTBOX_MAX_ENTRIES = 200;
 const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
@@ -1371,8 +1945,26 @@ const PERMANENT_OUTBOX_ERR_CODES = new Set([
 ]);
 const SILENT_DROP_OUTBOX_ERR_CODES = new Set(["deleted", "thread_deleted"]);
 const SILENT_OUTBOX_METHODS = new Set(["thread.mark_seen", "thread.ack_dormant_pane"]);
+const FAST_MUTATION_OUTBOX_METHODS = new Set([
+  "thread.pin",
+  "thread.settle",
+  "thread.snooze",
+  "thread.wake",
+  "thread.dismiss_woke",
+  "thread.mark_unread",
+  "thread.mark_seen",
+  "thread.rename",
+  "thread.archive",
+  "project.upsert",
+  "project.update",
+  "project.remove",
+  "settings.update",
+]);
+const FAST_OUTBOX_RPC_TIMEOUT_MS = 20000;
 let _outboxSeq = 0;
 let _outboxFlushRunning = false;
+let _outboxFlushToken = 0;
+const OUTBOX_FLUSH_WALL_BUDGET_MS = 30000;
 let _localStartAttemptedAt = 0;
 let _localStartInFlight = false;
 const _syncedMachines = new Set();
@@ -1472,12 +2064,34 @@ function enqueueDaemonMutation({
     projectRemove: Boolean(projectRemove),
     dedupeKey,
   };
+  const docMutating =
+    method.startsWith("thread.") &&
+    method !== "thread.mark_seen" &&
+    method !== "thread.mark_unread" &&
+    method !== "thread.dismiss_woke";
+  if (docMutating) {
+    markKeepDocWrite({ machine: params?.machine ?? null });
+  }
   next.push(entry);
   setShared(OUTBOX_SHARED_KEY, next);
   if (_daemonSyncOwner && _daemonClient && _daemonClient.isConnected()) {
     flushDaemonRpcOutbox().catch(() => {});
+  } else if (isDaemonConnected()) {
+    try {
+      run("keep-header.flush_outbox");
+    } catch {}
   }
   return entry;
+}
+
+function removeOutboxMatching(predicate) {
+  if (typeof predicate !== "function") return;
+  const prev = readRpcOutbox();
+  if (prev.length === 0) return;
+  const next = prev.filter((item) => !predicate(item));
+  if (next.length !== prev.length) {
+    setShared(OUTBOX_SHARED_KEY, next);
+  }
 }
 
 function removeOutboxEntryById(entryId) {
@@ -1500,6 +2114,8 @@ export async function flushDaemonRpcOutbox(cx = null) {
     _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
     return 0;
   }
+  const flushToken = _outboxFlushToken;
+  const startedAt = Date.now();
   _outboxFlushRunning = true;
   let flushed = 0;
   let droppedUserFacingErr = null;
@@ -1507,6 +2123,11 @@ export async function flushDaemonRpcOutbox(cx = null) {
   try {
     const blockedTargets = new Set();
     for (const entry of snapshot) {
+      if (flushToken !== _outboxFlushToken) break;
+      if (Date.now() - startedAt > OUTBOX_FLUSH_WALL_BUDGET_MS) {
+        hasTransientBlocked = true;
+        break;
+      }
       if (!entry?.id || !entry?.method) {
         if (entry?.id) removeOutboxEntryById(entry.id);
         continue;
@@ -1515,7 +2136,19 @@ export async function flushDaemonRpcOutbox(cx = null) {
       const targetKey = entry.params?.machine || "local";
       if (blockedTargets.has(targetKey)) continue;
       try {
-        const rpcRes = await _daemonClient.request(entry.method, entry.params || {});
+        if (
+          entry.method.startsWith("thread.") &&
+          entry.method !== "thread.mark_seen" &&
+          entry.method !== "thread.mark_unread" &&
+          entry.method !== "thread.dismiss_woke"
+        ) {
+          markKeepDocWrite({ machine: entry.params?.machine ?? null });
+        }
+        const reqOpts = FAST_MUTATION_OUTBOX_METHODS.has(entry.method)
+          ? { timeoutMs: FAST_OUTBOX_RPC_TIMEOUT_MS }
+          : {};
+        const rpcRes = await _daemonClient.request(entry.method, entry.params || {}, reqOpts);
+        if (flushToken !== _outboxFlushToken) break;
         if (rpcRes && typeof rpcRes === "object") {
           const mAlias = entry.params?.machine || null;
           mutateState((d) => {
@@ -1527,7 +2160,7 @@ export async function flushDaemonRpcOutbox(cx = null) {
                   ? { ...rpcRes.thread.snapshot, machine: mAlias ?? rpcRes.thread.snapshot.machine ?? null }
                   : rpcRes.thread.snapshot;
                 d.threads[tabKey] = { ...rpcRes.thread, id: tabKey, snapshot: snapObj };
-                _pendingDeletedTabs.delete(tabKey);
+                if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
               }
             } else if (rpcRes.project && typeof rpcRes.project === "object" && rpcRes.project.folder) {
               const pKey = projectStorageKey(mAlias, rpcRes.project.folder);
@@ -1542,6 +2175,7 @@ export async function flushDaemonRpcOutbox(cx = null) {
         removeOutboxEntryById(entry.id);
         flushed++;
       } catch (err) {
+        if (flushToken !== _outboxFlushToken) break;
         const code = typeof err?.code === "string" ? err.code : "";
         const isTransient = TRANSIENT_OUTBOX_ERR_CODES.has(code);
         if (!isTransient || PERMANENT_OUTBOX_ERR_CODES.has(code)) {
@@ -1559,9 +2193,14 @@ export async function flushDaemonRpcOutbox(cx = null) {
         }
       }
     }
-    if (flushed > 0) cx?.notify?.();
+    if (flushed > 0 && flushToken === _outboxFlushToken) cx?.notify?.();
   } finally {
-    _outboxFlushRunning = false;
+    if (flushToken === _outboxFlushToken) {
+      _outboxFlushRunning = false;
+    }
+  }
+  if (flushToken !== _outboxFlushToken) {
+    return flushed;
   }
   if (droppedUserFacingErr) {
     showToast(droppedUserFacingErr);
@@ -1581,6 +2220,78 @@ export async function flushDaemonRpcOutbox(cx = null) {
     _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
   }
   return flushed;
+}
+
+function shouldDelegateLifecycleRpcToHeader() {
+  if (_daemonSyncOwner) return false;
+  if (!isDaemonConnected()) return false;
+  if (!shared(HEADER_OWNER_SHARED_KEY)) return false;
+  return Boolean(findLayoutNode(layout()?.root || layout(), "header"));
+}
+
+function readRpcActions() {
+  const raw = shared(ACTION_QUEUE_SHARED_KEY);
+  return Array.isArray(raw) ? raw : [];
+}
+
+function enqueueDaemonAction(action) {
+  if (typeof checking === "function" && checking()) return false;
+  if (!action?.kind) return false;
+  const now = Date.now();
+  const prev = readRpcActions().filter((item) => item && now - (item.createdAt || 0) < ACTION_STALE_TTL_MS);
+  let next = action.dedupeKey ? prev.filter((item) => item?.dedupeKey !== action.dedupeKey) : [...prev];
+  if (next.length >= ACTION_QUEUE_MAX_ENTRIES) {
+    next = next.slice(-(ACTION_QUEUE_MAX_ENTRIES - 1));
+  }
+  next.push({
+    ...action,
+    id: `act-${now}-${++_actionSeq}-${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: now,
+  });
+  setShared(ACTION_QUEUE_SHARED_KEY, next);
+  try {
+    run("keep-header.flush_actions");
+  } catch {}
+  return true;
+}
+
+export async function flushDaemonRpcActions(cx = null) {
+  if (typeof checking === "function" && checking()) return 0;
+  if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected()) return 0;
+  const pending = readRpcActions();
+  if (pending.length === 0) return 0;
+  setShared(ACTION_QUEUE_SHARED_KEY, []);
+  const now = Date.now();
+  const fresh = pending.filter((entry) => entry?.kind && now - (entry.createdAt || 0) < ACTION_STALE_TTL_MS);
+  if (fresh.length === 0) return 0;
+
+  const tasks = fresh.map((entry) => {
+    if (entry.kind === "resume") {
+      return resumeThread(entry.tabId, entry.fallbackSnapshot || null, {
+        ...(entry.opts || {}),
+        _delegatedFromUi: true,
+      }).catch(() => false);
+    }
+    if (entry.kind === "unload") {
+      return unloadThread(entry.tabId, Boolean(entry.forceAllowActive), { _delegatedFromUi: true }).catch(() => false);
+    }
+    if (entry.kind === "delete") {
+      return deleteThread(entry.tabId, true, { _delegatedFromUi: true }).catch(() => false);
+    }
+    if (entry.kind === "compound_shelf") {
+      if (entry.action === "pin") return Promise.resolve(pinThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
+      if (entry.action === "unsettle") return Promise.resolve(unsettleThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
+      if (entry.action === "wake") return Promise.resolve(wakeThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
+      if (entry.action === "unarchive") return Promise.resolve(unarchiveThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
+    }
+    return Promise.resolve(false);
+  });
+
+  await Promise.allSettled(tasks);
+  try {
+    cx?.notify?.();
+  } catch {}
+  return fresh.length;
 }
 
 /**
@@ -1715,6 +2426,7 @@ function notifyRpcIdleWaiters() {
 
 function waitForActiveRpcDispatches(timeoutMs = 1500) {
   if (_activeRpcDispatchCount <= 0) return Promise.resolve(true);
+  if (!hasLiveTimerProvider()) return Promise.resolve(false);
   return new Promise((resolve) => {
     let done = false;
     let cancelTimer = null;
@@ -1727,28 +2439,38 @@ function waitForActiveRpcDispatches(timeoutMs = 1500) {
       resolve(ok);
     };
     _rpcIdleWaiters.push(finish);
-    cancelTimer = scheduleSafeTimer(timeoutMs, () => finish(false));
+    cancelTimer = scheduleSafeTimer(timeoutMs, () => finish(false), {
+      onCancel: () => finish(false),
+    });
   });
 }
 
+function forceResetTransientRpcState() {
+  if (_daemonSyncOwner) return;
+  clearTransientIdleTimer();
+  _resumingTabs.clear();
+  _unloadingTabs.clear();
+  _activeRpcDispatchCount = 0;
+  notifyRpcIdleWaiters();
+  const stale = _daemonClient;
+  _daemonClient = null;
+  if (stale) {
+    stale.disconnect({ keepReconnectFalse: true }).catch(() => {});
+  }
+}
+
 export async function releaseTransientRpcClient() {
-  if (_daemonSyncOwner || !_daemonClient || hasActiveModTimerEntries()) return;
+  if (_daemonSyncOwner || (!_daemonClient && _resumingTabs.size === 0 && _unloadingTabs.size === 0) || hasActiveModTimerEntries()) return;
   const client = _daemonClient;
-  try {
-    await waitForActiveRpcDispatches(1500);
-    await client.waitForIdle(1500);
-    await waitForActiveRpcDispatches(250);
-  } catch {}
-  if (
-    !_daemonSyncOwner &&
-    _daemonClient === client &&
-    !hasActiveModTimerEntries() &&
-    _activeRpcDispatchCount === 0 &&
-    !(typeof client.isBusy === "function" ? client.isBusy() : client.pendingCount?.() > 0)
-  ) {
-    clearTransientIdleTimer();
-    _daemonClient = null;
-    await client.disconnect({ keepReconnectFalse: true }).catch(() => {});
+  if (client) {
+    try {
+      await waitForActiveRpcDispatches(1500);
+      await client.waitForIdle(1500);
+      await waitForActiveRpcDispatches(250);
+    } catch {}
+  }
+  if (!_daemonSyncOwner && !hasActiveModTimerEntries() && (!client || _daemonClient === client)) {
+    forceResetTransientRpcState();
   }
 }
 
@@ -1756,22 +2478,45 @@ registerTimerDisposeHook(() => {
   releaseTransientRpcClient().catch(() => {});
 });
 
-function sendDaemonRpc(fn, _opts = {}) {
-  if (typeof checking === "function" && checking()) return Promise.resolve(null);
+registerTimerMountHook(() => {
+  if (!_daemonSyncOwner) {
+    forceResetTransientRpcState();
+  }
+});
+
+async function sendDaemonRpc(fn, opts = {}) {
+  if (typeof checking === "function" && checking()) return null;
   const client = ensureRpcClient();
-  if (!client) return Promise.resolve(null);
+  if (!client) return null;
   if (!_daemonSyncOwner) touchTransientIdleTimer();
   _activeRpcDispatchCount++;
-  return Promise.resolve()
-    .then(() => {
-      if (client !== _daemonClient || client._closed) return null;
-      return fn(client);
-    })
-    .finally(() => {
-      _activeRpcDispatchCount = Math.max(0, _activeRpcDispatchCount - 1);
-      notifyRpcIdleWaiters();
-      if (!_daemonSyncOwner) touchTransientIdleTimer();
-    });
+  try {
+    if (client !== _daemonClient || client._closed) return null;
+    try {
+      return await fn(client);
+    } catch (err) {
+      if (
+        !opts?._autoStartRetried &&
+        (err?.code === "daemon_offline" || err?.code === "connect_failed") &&
+        client === _daemonClient &&
+        !client._closed &&
+        !(typeof checking === "function" && checking())
+      ) {
+        const started = await maybeAutoStartLocalDaemon({ session: client.session });
+        if (started && client === _daemonClient && !client._closed) {
+          await client.reconnect().catch(() => {});
+          if (client === _daemonClient && !client._closed) {
+            return await fn(client);
+          }
+        }
+      }
+      throw err;
+    }
+  } finally {
+    _activeRpcDispatchCount = Math.max(0, _activeRpcDispatchCount - 1);
+    notifyRpcIdleWaiters();
+    if (!_daemonSyncOwner) touchTransientIdleTimer();
+  }
 }
 
 export function getDaemonClient() {
@@ -1795,25 +2540,35 @@ export function getDaemonStatus() {
   );
 }
 
+export function isDaemonConnected() {
+  return getDaemonStatus().status === "connected" || _daemonClient?.getStatus?.()?.status === "connected";
+}
+
 export function getDaemonPeers() {
   const p = shared("keep.daemonPeers");
   return Array.isArray(p) ? p : [];
 }
 
-function mergeSyncedSettingsIntoShared(localSynced, remoteMachineSettings = null) {
+function mergeSyncedSettingsIntoShared(localSynced, remoteMachineSettings = null, remoteEffective = null) {
   const curSettings = getSettings();
   const localPrefs = pickKeys(curSettings, LOCAL_ONLY_PREF_KEYS);
   const baseSynced = pickKeys(localSynced || {}, SYNCED_SETTINGS_KEYS);
+  if (remoteEffective && typeof remoteEffective === "object") {
+    const prevEff = shared("keep.remoteMachineEffective") || {};
+    shared("keep.remoteMachineEffective");
+    setShared("keep.remoteMachineEffective", { ...prevEff, ...remoteEffective });
+  }
   const nextMachineSettings = {
     ...(curSettings.machineSettings || {}),
     ...(remoteMachineSettings || {}),
   };
-  const nextSynced = { ...baseSynced, machineSettings: nextMachineSettings };
+  const nextSynced = { ...baseSynced };
   setShared("keep.syncedSettings", nextSynced);
   const merged = mergeSettings({
     ...curSettings,
     ...nextSynced,
     ...localPrefs,
+    machineSettings: nextMachineSettings,
   });
   setShared("keep.settings", merged);
 }
@@ -1835,35 +2590,50 @@ function syncPendingDeletedTabsForHost(mAlias, deletedTabsArr, liveKeys) {
   for (const tabKey of incoming) {
     _pendingDeletedTabs.add(tabKey);
   }
+  publishPendingDeletedTabs();
 }
 
 export function isTabPendingDeletion(tabId) {
-  return Boolean(tabId && _pendingDeletedTabs.has(tabId));
+  return Boolean(tabId && (_pendingDeletedTabs.has(tabId) || shared("keep.pendingDeletedTabs")?.[tabId]));
 }
 
-function closeDeletedTabsInHost(tabKeys) {
-  if (typeof checking === "function" && checking()) return;
-  if (!_daemonSyncOwner) return;
-  const targets = new Set((Array.isArray(tabKeys) ? tabKeys : []).filter(Boolean));
-  if (targets.size === 0) return;
-  const now = Date.now();
+export function sweepUiFlightHints() {
+  const liveTabs = new Set();
   for (const sp of spaces()) {
-    const spTabs = sp?.tabs || [];
-    if (spTabs.length === 0) continue;
-    const matching = spTabs.filter((tb) => tb?.id && targets.has(tb.id));
-    if (matching.length === 0) continue;
-    if (matching.length >= spTabs.length) {
-      const lastReq = _tabCloseRequestedAt.get(`sp:${sp.id}`) || 0;
-      if (now - lastReq < TAB_CLOSE_RETRY_MS) continue;
-      _tabCloseRequestedAt.set(`sp:${sp.id}`, now);
-      run("space.close", { id: sp.id, confirmed: true });
-    } else {
-      for (const tb of matching) {
-        const lastReq = _tabCloseRequestedAt.get(tb.id) || 0;
-        if (now - lastReq < TAB_CLOSE_RETRY_MS) continue;
-        _tabCloseRequestedAt.set(tb.id, now);
-        run("tab.close", { id: tb.id, confirmed: true });
+    for (const tb of sp.tabs || []) liveTabs.add(tb.id);
+  }
+  let delChanged = false;
+  for (const delId of [..._pendingDeletedTabs]) {
+    if (!liveTabs.has(delId)) {
+      _pendingDeletedTabs.delete(delId);
+      delChanged = true;
+    }
+  }
+  if (delChanged) publishPendingDeletedTabs();
+  const uiResuming = getUi().resumingByTab;
+  if (uiResuming && typeof uiResuming === "object") {
+    const allPanes = panes();
+    const now = Date.now();
+    const staleKeys = [];
+    for (const [rKey, rVal] of Object.entries(uiResuming)) {
+      if (!liveTabs.has(rKey)) {
+        staleKeys.push(rKey);
+        continue;
       }
+      const rPanes = allPanes.filter((p) => p.tab === rKey);
+      const rTermPanes = rPanes.filter((p) => p.terminal);
+      const rDormantPanes = rPanes.filter((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
+      if (!hasLocalResuming(rKey) && rTermPanes.length > 0 && rDormantPanes.length === 0) {
+        staleKeys.push(rKey);
+      } else if (rTermPanes.length === 0 && now - (rVal?.startedAt || 0) >= 8000) {
+        staleKeys.push(rKey);
+      }
+    }
+    if (staleKeys.length > 0) {
+      mutateUi((u) => {
+        if (!u.resumingByTab) return;
+        for (const k of staleKeys) delete u.resumingByTab[k];
+      });
     }
   }
 }
@@ -1957,6 +2727,7 @@ function applyServerFullSnapshot(snapRes) {
   let mergedCleanup = null;
   let syncedLocal = null;
   const remoteMachineSettings = {};
+  const remoteMachineEffective = {};
 
   const coveredRemoteAliases = new Set();
 
@@ -2010,11 +2781,14 @@ function applyServerFullSnapshot(snapRes) {
       if (Array.isArray(mSnap.machines)) mergedMachines = mSnap.machines;
       if (mSnap.cleanup && typeof mSnap.cleanup === "object") mergedCleanup = mSnap.cleanup;
     } else if (mAlias && mSnap.settings && typeof mSnap.settings === "object") {
+      const mk = normalizeMachineKey(mAlias);
+      const effAliased = aliasProjectKeysInSettingsObj(mSnap.settings, mk);
+      remoteMachineEffective[mk] = effAliased;
       const ovSrc =
         mSnap.settings_overrides && typeof mSnap.settings_overrides === "object"
-          ? mSnap.settings_overrides
-          : mSnap.settings;
-      remoteMachineSettings[normalizeMachineKey(mAlias)] = pickKeys(ovSrc, MACHINE_SCOPED_KEYS);
+          ? aliasProjectKeysInSettingsObj(mSnap.settings_overrides, mk)
+          : effAliased;
+      remoteMachineSettings[mk] = pickKeys(ovSrc, MACHINE_SCOPED_KEYS);
     }
   }
 
@@ -2034,6 +2808,7 @@ function applyServerFullSnapshot(snapRes) {
     }
   }
 
+  const prevUnloadedMap = snapshotUnloadedMap(rawDomainState().threads);
   mutateState((d) => {
     if (pendingRemoteAliases.size > 0) {
       for (const [k, v] of Object.entries(d.projects || {})) {
@@ -2067,6 +2842,7 @@ function applyServerFullSnapshot(snapRes) {
     if (mergedMachines) d.machines = mergedMachines;
     if (mergedCleanup) d.cleanup = { ...d.cleanup, ...mergedCleanup };
   });
+  retainFocusForUnloadedTransitions(prevUnloadedMap, mergedThreads);
 
   const hasLocalEntry = Boolean(
     (localCoreId && machinesMap[localCoreId]) ||
@@ -2075,8 +2851,8 @@ function applyServerFullSnapshot(snapRes) {
   if (hasLocalEntry) _syncedMachines.add("local");
   for (const alias of coveredRemoteAliases) _syncedMachines.add(alias);
 
-  if (syncedLocal || Object.keys(remoteMachineSettings).length > 0) {
-    mergeSyncedSettingsIntoShared(syncedLocal, remoteMachineSettings);
+  if (syncedLocal || Object.keys(remoteMachineSettings).length > 0 || Object.keys(remoteMachineEffective).length > 0) {
+    mergeSyncedSettingsIntoShared(syncedLocal, remoteMachineSettings, remoteMachineEffective);
   }
 }
 
@@ -2094,6 +2870,8 @@ function applySingleMachineSnapshot(coreId, mSnap) {
     if (k) deletedProjectKeys.add(k);
   }
 
+  const prevUnloadedMap = snapshotUnloadedMap(rawDomainState().threads);
+  let updatedHostThreads = {};
   mutateState((d) => {
     for (const [k, v] of Object.entries(d.projects)) {
       if ((v?.machine ?? null) === mAlias || deletedProjectKeys.has(k)) delete d.projects[k];
@@ -2124,7 +2902,9 @@ function applySingleMachineSnapshot(coreId, mSnap) {
       if (!tRec) continue;
       const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, tRec.id || rawId);
       const snapObj = tRec.snapshot ? { ...tRec.snapshot, machine: isLocal ? (tRec.snapshot.machine ?? null) : mAlias } : tRec.snapshot;
-      d.threads[tabKey] = { ...tRec, id: tabKey, snapshot: snapObj };
+      const mergedRec = { ...tRec, id: tabKey, snapshot: snapObj };
+      d.threads[tabKey] = mergedRec;
+      updatedHostThreads[tabKey] = mergedRec;
       hostThreadKeys.add(tabKey);
     }
     syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostThreadKeys);
@@ -2139,18 +2919,23 @@ function applySingleMachineSnapshot(coreId, mSnap) {
     if (isLocal && Array.isArray(mSnap.machines)) d.machines = mSnap.machines;
     if (isLocal && mSnap.cleanup) d.cleanup = { ...d.cleanup, ...mSnap.cleanup };
   });
+  retainFocusForUnloadedTransitions(prevUnloadedMap, updatedHostThreads);
 
   if (mSnap.settings) {
     if (isLocal) {
-      mergeSyncedSettingsIntoShared(mSnap.settings, null);
+      mergeSyncedSettingsIntoShared(mSnap.settings, null, null);
     } else if (mAlias) {
+      const mk = normalizeMachineKey(mAlias);
+      const effAliased = aliasProjectKeysInSettingsObj(mSnap.settings, mk);
       const ovSrc =
         mSnap.settings_overrides && typeof mSnap.settings_overrides === "object"
-          ? mSnap.settings_overrides
-          : mSnap.settings;
-      mergeSyncedSettingsIntoShared(shared("keep.syncedSettings") || {}, {
-        [normalizeMachineKey(mAlias)]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS),
-      });
+          ? aliasProjectKeysInSettingsObj(mSnap.settings_overrides, mk)
+          : effAliased;
+      mergeSyncedSettingsIntoShared(
+        shared("keep.syncedSettings") || {},
+        { [mk]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS) },
+        { [mk]: effAliased }
+      );
     }
   }
 }
@@ -2172,28 +2957,31 @@ function applyStatePatchEvent(ev) {
     if (payload && typeof payload === "object") {
       const { __settingsOverrides, ...cleanPayload } = payload;
       if (!mAlias) {
-        mergeSyncedSettingsIntoShared(cleanPayload, null);
+        mergeSyncedSettingsIntoShared(cleanPayload, null, null);
       } else {
+        const mk = normalizeMachineKey(mAlias);
+        const effAliased = aliasProjectKeysInSettingsObj(cleanPayload, mk);
         const ovSrc =
           __settingsOverrides && typeof __settingsOverrides === "object"
-            ? __settingsOverrides
-            : cleanPayload;
-        mergeSyncedSettingsIntoShared(shared("keep.syncedSettings") || {}, {
-          [normalizeMachineKey(mAlias)]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS),
-        });
+            ? aliasProjectKeysInSettingsObj(__settingsOverrides, mk)
+            : effAliased;
+        mergeSyncedSettingsIntoShared(
+          shared("keep.syncedSettings") || {},
+          { [mk]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS) },
+          { [mk]: effAliased }
+        );
       }
     }
     return;
   }
 
-  let wokeDormantCheck = null;
   const tabKey =
     kind === "upsert_thread" && payload
       ? (mAlias ? remoteScopedTabKey(mAlias, payload.id || entityId) : (payload.id || entityId))
       : kind === "delete_thread"
         ? (mAlias ? remoteScopedTabKey(mAlias, entityId) : entityId)
         : null;
-  const prevThread = tabKey ? rawDomainState().threads?.[tabKey] || null : null;
+  const prevThreadMeta = tabKey ? (rawDomainState().threads?.[tabKey] || getState().threads?.[tabKey]) : null;
 
   mutateState((d) => {
     if (kind === "upsert_project" && payload?.folder) {
@@ -2208,28 +2996,37 @@ function applyStatePatchEvent(ev) {
         ? { ...payload.snapshot, machine: mAlias ?? payload.snapshot.machine ?? null }
         : payload.snapshot;
       d.threads[tabKey] = { ...payload, id: tabKey, snapshot: snapObj };
-      _pendingDeletedTabs.delete(tabKey);
-      if (!payload.unloaded || payload.dormantPaneSynced) {
-        _dormantAckPending.delete(tabKey);
-      }
-      if (
-        prevThread &&
-        prevThread.snoozedUntil != null &&
-        !prevThread.wokeFromSnooze &&
-        payload.wokeFromSnooze === true
-      ) {
-        wokeDormantCheck = { tabKey, unloaded: Boolean(payload.unloaded), machine: mAlias };
-      }
+      if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
     } else if (kind === "delete_thread" && tabKey) {
       delete d.threads[tabKey];
-      _dormantAckPending.delete(tabKey);
       _pendingDeletedTabs.add(tabKey);
+      publishPendingDeletedTabs();
     } else if (kind === "upsert_git_cache" && payload?.cwd) {
       d.gitCache[locKey(mAlias, payload.cwd)] = { ...payload, machine: mAlias };
     } else if (kind === "upsert_pr_cache" && payload?.root && payload?.branch) {
       d.prCache[prCacheKey(mAlias, payload.root, payload.branch)] = { ...payload, machine: mAlias };
     }
   });
+
+  if (kind === "delete_thread" && tabKey) {
+    clearFocusRetain(tabKey);
+  } else if (kind === "upsert_thread" && payload && tabKey) {
+    const wasUnloaded = Boolean(prevThreadMeta?.unloaded);
+    const isUnloaded = Boolean(payload.unloaded);
+    const curSpaces = typeof spaces === "function" ? spaces() : [];
+    const curPanes = typeof panes === "function" ? panes() : [];
+    const curTerms = typeof terminals === "function" ? terminals() : [];
+    const curFocused = typeof focused === "function" ? focused() : null;
+    if (!wasUnloaded && isUnloaded) {
+      if (shouldRetainFocusForTransition(tabKey, curFocused, curSpaces, curPanes, curTerms)) {
+        armFocusRetain(tabKey, "unload");
+      }
+    } else if (wasUnloaded && !isUnloaded) {
+      if (shouldRetainFocusForTransition(tabKey, curFocused, curSpaces, curPanes, curTerms)) {
+        armFocusRetain(tabKey, "resume");
+      }
+    }
+  }
 
   if (tabKey && ((kind === "upsert_thread" && !payload?.unloaded) || kind === "delete_thread")) {
     const curUi = getUi();
@@ -2240,17 +3037,6 @@ function applyStatePatchEvent(ev) {
         if (kind === "delete_thread" && u.viewingSettledTab === tabKey) u.viewingSettledTab = null;
       });
     }
-  }
-
-  if (wokeDormantCheck && _daemonSyncOwner) {
-    run("tab.unsettle", { id: wokeDormantCheck.tabKey });
-    if (wokeDormantCheck.unloaded && getMachineSettings(wokeDormantCheck.machine).autoResumeOnUnsettle) {
-      resumeThread(wokeDormantCheck.tabKey);
-    }
-  }
-
-  if (kind === "delete_thread" && _daemonSyncOwner && tabKey) {
-    closeDeletedTabsInHost([tabKey]);
   }
 }
 
@@ -2281,6 +3067,11 @@ async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
             }
             if (Number.isFinite(deltaRes.head_seq)) {
               _lastSeqByCore.set(evCid, deltaRes.head_seq);
+            }
+            if (Array.isArray(deltaRes.machines)) {
+              mutateState((d) => {
+                d.machines = deltaRes.machines;
+              });
             }
             _syncedMachines.add("local");
             didDeltaLocal = true;
@@ -2331,11 +3122,27 @@ async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
           gapDetected = true;
           break;
         }
+        if (ev.event === "doc.synced") {
+          markKeepDocWrite({ machine: ev.data?.machine ?? null, version: ev.data?.version ?? null });
+          continue;
+        }
         if (ev.event === "state.snapshot") {
           applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
           continue;
         }
+        if (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) {
+          mutateState((d) => {
+            d.machines = ev.data.machines;
+          });
+          continue;
+        }
         if (ev.event !== "state.patch") continue;
+        if (
+          ev.data?.kind === "delete_thread" ||
+          (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled))
+        ) {
+          markKeepDocWrite({ machine: ev.data?.machine ?? null });
+        }
         const cid = ev.core_id || ev.data?.core_id || null;
         const seq = Number.isFinite(ev.seq) ? ev.seq : ev.data?.seq;
         const prevSeq = cid ? _lastSeqByCore.get(cid) : undefined;
@@ -2354,8 +3161,9 @@ async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
       }
 
       await flushDaemonRpcOutbox(cx);
+      await flushDaemonRpcActions(cx);
       syncToastTimer(cx);
-      reconcileDormantPanes();
+      sweepUiFlightHints();
       syncHostChrome();
       cx?.notify?.();
     } catch {} finally {
@@ -2382,144 +3190,6 @@ export function markTabSeen(tabId, seenTurn = 0) {
   });
 }
 
-export function reconcileDormantPanes() {
-  if (typeof checking === "function" && checking()) return;
-  const st = getState();
-  const allPanes = panes();
-  const panesByTab = new Map();
-  for (const p of allPanes) {
-    if (!p?.tab) continue;
-    let arr = panesByTab.get(p.tab);
-    if (!arr) {
-      arr = [];
-      panesByTab.set(p.tab, arr);
-    }
-    arr.push(p);
-  }
-  const liveTabs = new Set();
-  for (const sp of spaces()) {
-    for (const tb of sp.tabs || []) liveTabs.add(tb.id);
-  }
-
-  for (const delId of [..._pendingDeletedTabs]) {
-    if (!liveTabs.has(delId)) {
-      _pendingDeletedTabs.delete(delId);
-      _tabCloseRequestedAt.delete(delId);
-    }
-  }
-  if (_pendingDeletedTabs.size > 0) {
-    closeDeletedTabsInHost([..._pendingDeletedTabs]);
-  }
-
-  const now = Date.now();
-  for (const [tabId, meta] of Object.entries(st.threads || {})) {
-    if (!meta || !liveTabs.has(tabId) || _pendingDeletedTabs.has(tabId)) continue;
-    if (_daemonSyncOwner) {
-      const mKey = getTabMachine(tabId) || "local";
-      if (!_syncedMachines.has(mKey)) continue;
-    }
-    const tabPanes = panesByTab.get(tabId) || [];
-    const termPanes = tabPanes.filter((p) => p.terminal);
-    const dormantPanes = tabPanes.filter((p) => p.mod === "keep-dormant");
-    const legacyDormantPanes = tabPanes.filter((p) => p.mod === "t3-dormant");
-    const needsSync = (meta.unloaded && !meta.dormantPaneSynced) || (legacyDormantPanes.length > 0 && termPanes.length === 0);
-
-    if (needsSync) {
-      const pendingAt = _dormantAckPending.get(tabId) || 0;
-      const splitPending = pendingAt > 0 && now - pendingAt < DORMANT_SPLIT_RETRY_MS;
-      if (dormantPanes.length === 0 && tabPanes.length > 0 && !splitPending) {
-        const spaceObj =
-          typeof spaces === "function"
-            ? spaces().find((sp) => (meta?.spaceId && sp.id === meta.spaceId) || sp.tabs?.some((tb) => tb.id === tabId))
-            : null;
-        const legacySnap =
-          legacyDormantPanes[0]?.props?.snapshot && typeof legacyDormantPanes[0].props.snapshot === "object"
-            ? legacyDormantPanes[0].props.snapshot
-            : null;
-        const snap = mergeDormantSnapshots(meta.snapshot, legacySnap, meta.title || "Thread", spaceObj?.name || "");
-        const lightSnapshot = {
-          agent: snap.agent,
-          machine: snap.machine ?? getTabMachine(tabId),
-          sessionId: snap.sessionId || "",
-          sessionFile: snap.sessionFile || "",
-          sessionFileExists: Boolean(snap.sessionFileExists),
-          cwd: snap.cwd || "",
-          branch: snap.branch || null,
-          isScratch: Boolean(snap.isScratch),
-          title: snap.title || meta.title || "Thread",
-          capturedAt: snap.capturedAt || now,
-          previewLines: Array.isArray(snap.previewLines)
-            ? snap.previewLines.slice(-DORMANT_PREVIEW_LINES).map((l) => stripAnsiAndControls(l))
-            : [],
-          ...(Array.isArray(snap.secondaryPanes) && snap.secondaryPanes.length > 0
-            ? { secondaryPanes: snap.secondaryPanes }
-            : {}),
-        };
-        _dormantAckPending.set(tabId, now);
-        run("pane.split", {
-          direction: "right",
-          pane: tabPanes[0].pane,
-          mod: "keep-dormant",
-          props: { tabId, snapshot: lightSnapshot },
-        });
-      } else if (dormantPanes.length > 0) {
-        for (const p of [...termPanes, ...legacyDormantPanes]) {
-          run("pane.close", { pane: p.pane });
-        }
-        _dormantAckPending.delete(tabId);
-        const m = getTabMachine(tabId);
-        enqueueDaemonMutation({
-          method: "thread.ack_dormant_pane",
-          params: { ...toRpcTargetParams(resolveDaemonTarget(m)), tab_id: wireTabIdForMachine(tabId, m) },
-          threadKey: tabId,
-          patch: {
-            unloaded: true,
-            unloadedAt: meta.unloadedAt ?? now,
-            dormantPaneSynced: true,
-            pendingClosePanes: [],
-          },
-          dedupeKey: `ack_dormant:${tabId}`,
-        });
-      }
-    } else if (!meta.unloaded && termPanes.length > 0 && (dormantPanes.length > 0 || legacyDormantPanes.length > 0)) {
-      for (const dp of [...dormantPanes, ...legacyDormantPanes]) {
-        run("pane.close", { pane: dp.pane });
-      }
-      if (meta.resuming || getUi().resumingByTab?.[tabId]) {
-        mutateUi((u) => {
-          if (u.resumingByTab) delete u.resumingByTab[tabId];
-        });
-      }
-    }
-  }
-  // Sweep orphaned or timed-out resumingByTab hints (e.g. tab closed before terminal spawned)
-  const uiResuming = getUi().resumingByTab;
-  if (uiResuming && typeof uiResuming === "object") {
-    const staleKeys = [];
-    for (const [rKey, rVal] of Object.entries(uiResuming)) {
-      if (!liveTabs.has(rKey)) {
-        staleKeys.push(rKey);
-        continue;
-      }
-      const rPanes = panesByTab.get(rKey) || [];
-      const rTermPanes = rPanes.filter((p) => p.terminal);
-      const rDormantPanes = rPanes.filter((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
-      if (!_resumingTabs.has(rKey) && rTermPanes.length > 0 && rDormantPanes.length === 0) {
-        staleKeys.push(rKey);
-      } else if (rTermPanes.length === 0 && now - (rVal?.startedAt || 0) >= 8000) {
-        staleKeys.push(rKey);
-      }
-    }
-    if (staleKeys.length > 0) {
-      mutateUi((u) => {
-        if (!u.resumingByTab) return;
-        for (const k of staleKeys) delete u.resumingByTab[k];
-      });
-    }
-  }
-  syncHostChrome();
-}
-
 export function checkPendingDaemonReconnect() {
   if (!_daemonSyncOwner || !_daemonClient) return;
   const reqTs = Number(shared("keep.daemonReconnectReq")?.ts) || 0;
@@ -2529,40 +3199,81 @@ export function checkPendingDaemonReconnect() {
   }
 }
 
-async function maybeAutoStartLocalDaemon() {
-  if (typeof checking === "function" && checking()) return;
-  if (!_daemonSyncOwner || !_daemonClient) return;
+let _localStartPromise = null;
+
+export function localDaemonExeCandidates() {
+  const h = typeof home === "function" ? String(home() || "").replace(/[\\/]+$/, "") : "";
+  const appDir = typeof appHome === "function" ? String(appHome() || "").replace(/[\\/]+$/, "") : "";
+  const plat = hostWindow()?.platform || "macos";
+  const raw = [];
+  if (plat === "windows") {
+    if (appDir) raw.push(`${appDir}\\bin\\herdr-keepd.exe`, `${appDir}/bin/herdr-keepd.exe`);
+    if (h) raw.push(`${h}\\.local\\bin\\herdr-keepd.exe`);
+    raw.push("herdr-keepd.exe", "herdr-keepd");
+  } else if (plat === "macos") {
+    if (h) raw.push(`${h}/.local/libexec/herdr-keepd/herdr-keepd`);
+    if (appDir) raw.push(`${appDir}/bin/herdr-keepd`);
+    if (h) {
+      raw.push(`${h}/.nix-profile/bin/herdr-keepd`);
+      const m = h.match(/^\/Users\/([^/]+)$/);
+      if (m?.[1]) raw.push(`/etc/profiles/per-user/${m[1]}/bin/herdr-keepd`);
+      raw.push(`${h}/.local/bin/herdr-keepd`);
+    }
+    raw.push("/opt/homebrew/bin/herdr-keepd", "/usr/local/bin/herdr-keepd", "herdr-keepd");
+  } else {
+    if (appDir) raw.push(`${appDir}/bin/herdr-keepd`);
+    if (h) {
+      raw.push(`${h}/.nix-profile/bin/herdr-keepd`);
+      const m = h.match(/^\/home\/([^/]+)$/);
+      if (m?.[1]) raw.push(`/etc/profiles/per-user/${m[1]}/bin/herdr-keepd`);
+      raw.push(`${h}/.local/bin/herdr-keepd`);
+    }
+    raw.push("/run/current-system/sw/bin/herdr-keepd", "/usr/local/bin/herdr-keepd", "herdr-keepd");
+  }
+  return [...new Set(raw.filter(Boolean))];
+}
+
+export async function maybeAutoStartLocalDaemon({ force = false, session = null } = {}) {
+  if (typeof checking === "function" && checking()) return false;
+  if (_localStartPromise) return await _localStartPromise;
   const now = Date.now();
-  if (_localStartInFlight || now - _localStartAttemptedAt < LOCAL_DAEMON_START_COOLDOWN_MS) return;
+  if (!force && now - _localStartAttemptedAt < LOCAL_DAEMON_START_COOLDOWN_MS) return false;
   _localStartAttemptedAt = now;
   _localStartInFlight = true;
-  try {
-    const sess = _daemonClient.session || "default";
-    const args = ["serve", "--daemon", "--managed-by-app", "--session", sess];
-    let res = null;
-    if (isMacPlatform()) {
-      const stableExe = `${String(home() || "").replace(/[\\/]+$/, "")}/.local/libexec/herdr-keepd/herdr-keepd`;
-      res = await exec(stableExe, args, { timeout: 10000 }).catch(() => ({ code: -1 }));
+  _localStartPromise = (async () => {
+    try {
+      const sess = String(session || _daemonClient?.session || "default").trim() || "default";
+      const args = ["serve", "--daemon", "--managed-by-app", "--session", sess];
+      let started = false;
+      for (const exe of localDaemonExeCandidates()) {
+        const res = await exec(exe, args, { timeout: 10000 }).catch(() => ({ code: -1 }));
+        if (res?.code === 0) {
+          started = true;
+          break;
+        }
+      }
+      if (started && _daemonSyncOwner && _daemonClient && !_daemonClient.isConnected()) {
+        _daemonClient.reconnect().catch(() => {});
+      }
+      return started;
+    } finally {
+      _localStartInFlight = false;
+      _localStartPromise = null;
     }
-    if (!res || res.code !== 0) {
-      res = await exec("herdr-keepd", args, { timeout: 10000 }).catch(() => ({ code: -1 }));
-    }
-    if (res?.code === 0 && _daemonSyncOwner && _daemonClient && !_daemonClient.isConnected()) {
-      _daemonClient.reconnect().catch(() => {});
-    }
-  } finally {
-    _localStartInFlight = false;
-  }
+  })();
+  return await _localStartPromise;
 }
 
 export function startDaemonSync(cx = null) {
   if (typeof checking === "function" && checking()) return;
   stopDaemonSync({ disconnect: true });
   _daemonSyncOwner = true;
+  setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
   _syncedMachines.clear();
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;
+  _outboxFlushToken++;
   _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
   _syncBuffering = false;
   _bufferedSyncEvents = [];
@@ -2578,6 +3289,7 @@ export function startDaemonSync(cx = null) {
   _syncUnsubStatus = _daemonClient.onStatus((st) => {
     setShared("keep.daemonStatus", st);
     if (st.status === "connected") {
+      setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
       syncSnapshotFromDaemon(cx);
     } else {
       syncHostChrome();
@@ -2594,6 +3306,10 @@ export function startDaemonSync(cx = null) {
 
   _syncUnsubEvent = _daemonClient.onEvent((ev) => {
     if (!ev || ev.type !== "event") return;
+    if (ev.event === "doc.synced") {
+      markKeepDocWrite({ machine: ev.data?.machine ?? null, version: ev.data?.version ?? null });
+      return;
+    }
     if (ev.event === "sync.reset_required") {
       syncSnapshotFromDaemon(cx, { forceFull: true });
       return;
@@ -2606,6 +3322,12 @@ export function startDaemonSync(cx = null) {
         flushDaemonRpcOutbox(cx).catch(() => {});
       }
     } else if (ev.event === "state.patch") {
+      if (
+        ev.data?.kind === "delete_thread" ||
+        (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled))
+      ) {
+        markKeepDocWrite({ machine: ev.data?.machine ?? null });
+      }
       if (_syncBuffering) {
         _bufferedSyncEvents.push(ev);
       } else {
@@ -2622,12 +3344,21 @@ export function startDaemonSync(cx = null) {
         _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
         flushDaemonRpcOutbox(cx).catch(() => {});
       }
+    } else if (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) {
+      if (_syncBuffering) {
+        _bufferedSyncEvents.push(ev);
+      } else {
+        mutateState((d) => {
+          d.machines = ev.data.machines;
+        });
+      }
     } else if (ev.event === "cleanup.status" && ev.data?.cleanup) {
       mutateState((d) => {
         d.cleanup = { ...(d.cleanup || {}), ...ev.data.cleanup };
       });
     }
-    reconcileDormantPanes();
+    sweepUiFlightHints();
+    syncHostChrome();
     cx?.notify?.();
   });
 
@@ -2636,6 +3367,10 @@ export function startDaemonSync(cx = null) {
 
 export function stopDaemonSync({ disconnect = true } = {}) {
   _daemonSyncOwner = false;
+  setShared(HEADER_OWNER_SHARED_KEY, null);
+  setShared(ACTION_QUEUE_SHARED_KEY, []);
+  _resumingTabs.clear();
+  _unloadingTabs.clear();
   clearOutboxRetryTimer();
   clearTransientIdleTimer();
   clearSyncTimerProvider();
@@ -2645,13 +3380,13 @@ export function stopDaemonSync({ disconnect = true } = {}) {
   _syncUnsubEvent = null;
   _syncBuffering = false;
   _bufferedSyncEvents = [];
-  _dormantAckPending.clear();
   _pendingDeletedTabs.clear();
-  _tabCloseRequestedAt.clear();
+  publishPendingDeletedTabs();
   _syncedMachines.clear();
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;
+  _outboxFlushToken++;
   _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
   if (disconnect && _daemonClient) {
     _daemonClient.disconnect({ keepReconnectFalse: true }).catch(() => {});
@@ -2676,6 +3411,9 @@ export async function reconnectDaemon() {
     _lastHandledReconnectTs = reqTs;
     return _daemonClient.reconnect().catch(() => getDaemonStatus());
   }
+  try {
+    run("keep-header.reconnect_daemon");
+  } catch {}
   return getDaemonStatus();
 }
 
@@ -2695,7 +3433,6 @@ const DEFAULT_UI_STATE = {
   settledVisibleCount: 10,
   expandedOlderSettled: false,
   collapsedSections: {},
-  removedProjectKeys: [],
   viewingSettledTab: null,
   rightPanelTab: "diff",
   toast: null,
@@ -2712,7 +3449,6 @@ function normalizeUiState(rawUi) {
     ...DEFAULT_UI_STATE,
     ...src,
     collapsedSections: { ...(src.collapsedSections || {}) },
-    removedProjectKeys: Array.isArray(src.removedProjectKeys) ? [...src.removedProjectKeys] : [],
     undoStack: Array.isArray(src.undoStack) ? [...src.undoStack] : [],
     dismissedPeerAlerts: Array.isArray(src.dismissedPeerAlerts) ? [...src.dismissedPeerAlerts] : [],
     resumingByTab: src.resumingByTab && typeof src.resumingByTab === "object" ? { ...src.resumingByTab } : {},
@@ -3013,10 +3749,11 @@ export function resolveTabContext(tabId, { exactFirst = true, machine = null } =
   };
 }
 
-export function computeBannerModel(stArg = null, focusArg = null, spacesArg = null) {
+export function computeBannerModel(stArg = null, focusArg = null, spacesArg = null, panesArg = null) {
   const nextState = stArg || getState();
   const activeFocused = focusArg || focused();
   const allSpaces = spacesArg || spaces();
+  const allPanes = Array.isArray(panesArg) ? panesArg : (typeof panes === "function" ? panes() : []);
   const now = Date.now();
   const dStatus = getDaemonStatus();
   const dPeers = getDaemonPeers();
@@ -3054,13 +3791,14 @@ export function computeBannerModel(stArg = null, focusArg = null, spacesArg = nu
       return false;
     }) || null;
 
+  const tabHasDormantPane = Boolean(activeFocused?.tab && paneTabHasDormant(allPanes, activeFocused.tab));
   let threadBanner = null;
   if (curMeta && activeFocused?.tab) {
     if (curMeta.wokeFromSnooze) {
       threadBanner = { kind: "woke", tabId: activeFocused.tab, meta: curMeta, isUnloaded: Boolean(curMeta.unloaded) };
-    } else if (curMeta.snoozedUntil && curMeta.snoozedUntil > now) {
+    } else if (!tabHasDormantPane && curMeta.snoozedUntil && curMeta.snoozedUntil > now) {
       threadBanner = { kind: "snoozed", tabId: activeFocused.tab, meta: curMeta, until: curMeta.snoozedUntil };
-    } else if (curMeta.settled) {
+    } else if (!tabHasDormantPane && curMeta.settled) {
       threadBanner = { kind: "settled", tabId: activeFocused.tab, meta: curMeta };
     }
   }
@@ -3236,10 +3974,37 @@ const STATUS_RANK = {
   idle: 1,
 };
 
+export function readProgramMeta(raw) {
+  if (!raw) return { key: "", name: "", shell: false, agent: false };
+  if (typeof raw === "object") {
+    return {
+      key: String(raw.key || "").trim().toLowerCase(),
+      name: String(raw.name || "").trim().toLowerCase(),
+      shell: Boolean(raw.shell),
+      agent: Boolean(raw.agent),
+    };
+  }
+  const s = String(raw || "").trim().toLowerCase();
+  const base = s.split(/\s+/)[0]?.split(/[\\/]/).pop() || "";
+  const isShell =
+    s === "shell" ||
+    base === "zsh" ||
+    base === "bash" ||
+    base === "sh" ||
+    base === "fish" ||
+    base === "dash" ||
+    base === "nu" ||
+    base === "pwsh" ||
+    base === "powershell.exe" ||
+    base === "cmd.exe";
+  return { key: s, name: base || s, shell: isShell, agent: Boolean(detectAgentKind(s)) };
+}
+
 export function pickHighestStatus(panesOfTab, termMap, agentMap = null, tab = null) {
   let best = null;
   let bestRank = 0;
   let bestAgent = null;
+  let bestAgentPriority = -1;
   let maxTurn = 0;
   for (const p of panesOfTab || []) {
     const term = p.terminal ? termMap?.get(p.terminal) : null;
@@ -3271,14 +4036,34 @@ export function pickHighestStatus(panesOfTab, termMap, agentMap = null, tab = nu
       bestRank = r;
       best = norm;
     }
-    const detected =
-      detectAgentKind(term?.labels?.["keep.agent"]) ||
-      detectAgentKind(agent?.app) ||
-      detectAgentKind(agent?.program?.key) ||
-      detectAgentKind(p.program) ||
-      detectAgentKind(p.app) ||
-      detectAgentKind(term?.agent);
-    if (!bestAgent && detected) bestAgent = detected;
+    const pProg = readProgramMeta(p?.program);
+    const tProg = readProgramMeta(term?.program);
+    const paneHasLiveAgentStatus = Boolean(agent) || (Boolean(st) && st !== "idle" && state !== "finished");
+    let detected = null;
+    if (!paneHasLiveAgentStatus && (pProg.shell || tProg.shell) && !pProg.agent && !tProg.agent) {
+      detected = "shell";
+    } else {
+      detected =
+        detectAgentKind(pProg.agent ? pProg.name || pProg.key : "") ||
+        detectAgentKind(tProg.agent ? tProg.name || tProg.key : "") ||
+        detectAgentKind(agent?.app) ||
+        detectAgentKind(agent?.program?.key) ||
+        detectAgentKind(term?.labels?.["keep.agent"]) ||
+        detectAgentKind(pProg.name || pProg.key) ||
+        detectAgentKind(tProg.name || tProg.key) ||
+        detectAgentKind(p.app) ||
+        detectAgentKind(term?.agent) ||
+        (pProg.shell || tProg.shell ? "shell" : null);
+    }
+    if (detected) {
+      const isShell = detected === "shell";
+      const activeBoost = p?.active ? 10 : 0;
+      const priority = (isShell ? r : 100 + r) + activeBoost;
+      if (priority > bestAgentPriority) {
+        bestAgentPriority = priority;
+        bestAgent = detected;
+      }
+    }
   }
   if (tab?.status) {
     const tabNorm = tab.status === "blocked" ? "pending_approval" : tab.status === "done" ? "completed" : tab.status;
@@ -3350,11 +4135,11 @@ export function getMachineOptions() {
   }
   for (const dm of docMachines) {
     if (!dm?.name) continue;
-    const prev = byName.get(dm.name) || { name: dm.name, label: dm.name, state: "connected", target: "" };
+    const prev = byName.get(dm.name) || { name: dm.name, label: dm.name, state: null, target: "" };
     byName.set(dm.name, {
       ...prev,
       layout: dm.layout || prev.layout,
-      state: prev.state || (dm.layout === "ready" ? "connected" : dm.layout === "unavailable" ? "unreachable" : "connecting"),
+      state: dm.layout === "ready" ? "connected" : prev.state || (dm.layout === "unavailable" ? "unreachable" : "connecting"),
     });
   }
   for (const sm of spMachines) {
@@ -3557,7 +4342,7 @@ export async function cloneGitRepository({ url, destFolder, machine = null }) {
     if (res?.ok) return { ok: true, folder: res.folder || expanded };
     return { ok: false, error: res?.error || t("newProject.cloneFailed") };
   } catch (e) {
-    return { ok: false, error: e?.message || t("daemon.offlineOn", { host: formatLocalMachineScope() }) };
+    return { ok: false, error: formatDaemonError(e, machine) };
   }
 }
 
@@ -3624,7 +4409,7 @@ export async function discoverMachineRepos(machine = null, { limit = 40, onError
     if (Array.isArray(res?.repos)) rawRepos = res.repos;
     if (Array.isArray(res?.warnings)) warnings = res.warnings.filter(Boolean);
   } catch (e) {
-    rpcErr = e?.message || t("daemon.offlineOn", { host: formatLocalMachineScope() });
+    rpcErr = formatDaemonError(e, machine);
   }
 
   const excluded = new Set();
@@ -3688,7 +4473,7 @@ export async function listMachineDirectories(dirPath, on = null, showHidden = fa
       hasMore: false,
       truncated: false,
       partial: false,
-      error: e?.message || t("daemon.offlineOn", { host: formatLocalMachineScope() }),
+      error: formatDaemonError(e, on),
     };
   }
   return {
@@ -3699,7 +4484,7 @@ export async function listMachineDirectories(dirPath, on = null, showHidden = fa
     hasMore: false,
     truncated: false,
     partial: false,
-    error: t("daemon.offlineOn", { host: formatLocalMachineScope() }),
+    error: t("daemon.offlineOn", { host: on || formatLocalMachineScope() }),
   };
 }
 
@@ -3732,7 +4517,7 @@ export async function listMachineFiles(dirPath, on = null, opts = {}) {
       total: 0,
       hasMore: false,
       partial: false,
-      error: e?.message || t("daemon.offlineOn", { host: formatLocalMachineScope() }),
+      error: formatDaemonError(e, on),
     };
   }
   return {
@@ -3741,7 +4526,7 @@ export async function listMachineFiles(dirPath, on = null, opts = {}) {
     total: 0,
     hasMore: false,
     partial: false,
-    error: t("daemon.offlineOn", { host: formatLocalMachineScope() }),
+    error: t("daemon.offlineOn", { host: on || formatLocalMachineScope() }),
   };
 }
 
@@ -3780,6 +4565,38 @@ export async function fetchGitDiff(cwd, on = null) {
     truncated: false,
     error: formatDaemonError(null, on),
   };
+}
+
+export async function listMachineBranches(folder, machine = null) {
+  const targetFolder = String(folder || "").trim();
+  if (!targetFolder || (typeof checking === "function" && checking())) {
+    return { ok: false, isGit: false, repoRoot: null, current: null, defaultBranch: null, branches: [], error: null };
+  }
+  try {
+    const res = await sendDaemonRpc((c) => c.fsBranches(targetFolder, resolveDaemonTarget(machine)));
+    if (res && typeof res === "object") {
+      return {
+        ok: Boolean(res.ok),
+        isGit: Boolean(res.isGit),
+        repoRoot: res.repoRoot || null,
+        current: res.current || null,
+        defaultBranch: res.defaultBranch || null,
+        branches: Array.isArray(res.branches) ? res.branches : [],
+        error: res.error || null,
+      };
+    }
+  } catch (e) {
+    return {
+      ok: false,
+      isGit: false,
+      repoRoot: null,
+      current: null,
+      defaultBranch: null,
+      branches: [],
+      error: formatDaemonError(e, machine),
+    };
+  }
+  return { ok: false, isGit: false, repoRoot: null, current: null, defaultBranch: null, branches: [], error: null };
 }
 
 export async function readMachineFile(rawPath, on = null, maxBytes = 524288) {
@@ -3928,11 +4745,6 @@ export function registerProject({ name, folder, machine = null, color = undefine
     createdAt: prev?.createdAt || now,
     updatedAt: now,
   };
-  if (Array.isArray(stNow.ui?.removedProjectKeys) && stNow.ui.removedProjectKeys.includes(key)) {
-    mutateUi((u) => {
-      u.removedProjectKeys = (u.removedProjectKeys || []).filter((k) => k !== key);
-    });
-  }
   enqueueDaemonMutation({
     method: "project.upsert",
     params: {
@@ -4098,8 +4910,8 @@ export async function detectProjectFavicon(folder, machine = null) {
   return "";
 }
 
-export function removeProject(projectKey, { closeSpaces = false } = {}) {
-  if (!projectKey) return;
+export async function removeProject(projectKey, { closeSpaces = false } = {}) {
+  if (!projectKey) return false;
   const st = getState();
   const s = getSettings();
   const allSpaces = spaces();
@@ -4107,12 +4919,32 @@ export function removeProject(projectKey, { closeSpaces = false } = {}) {
   const targetSpaces = proj ? proj.spaceIds || [] : [];
   const pKey = proj?.persistedKey || (proj?.folder ? projectStorageKey(proj.machine, proj.folder) : projectKey);
 
-  mutateUi((u) => {
-    if (!closeSpaces && targetSpaces.length > 0 && pKey) {
-      const removed = new Set(u.removedProjectKeys || []);
-      removed.add(pKey);
-      u.removedProjectKeys = Array.from(removed);
+  if (targetSpaces.length > 0 && !closeSpaces) {
+    openConfirmDialog({
+      title: t("confirm.removeProjectTitle"),
+      message: t("confirm.removeProjectMsg", { name: proj?.name || projectKey }),
+      confirmLabel: t("common.remove"),
+      destructive: true,
+      action: { type: "removeProject", projectKey, closeSpaces: true },
+    });
+    return false;
+  }
+
+  if (targetSpaces.length > 0) {
+    for (const spId of targetSpaces) {
+      const spObj = spaces().find((sp) => sp.id === spId);
+      const tabs = [...(spObj?.tabs || [])];
+      for (const tb of tabs) {
+        const ok = await deleteThread(tb.id, true);
+        if (ok === false) return false;
+      }
+      if (spaces().some((sp) => sp.id === spId)) {
+        run("space.close", { id: spId, confirmed: true });
+      }
     }
+  }
+
+  mutateUi((u) => {
     if (u.projectFilter === projectKey || u.projectFilter === pKey) {
       u.projectFilter = null;
     }
@@ -4127,12 +4959,8 @@ export function removeProject(projectKey, { closeSpaces = false } = {}) {
       projectRemove: true,
     });
   }
-
-  if (closeSpaces && targetSpaces.length > 0) {
-    for (const spId of targetSpaces) {
-      run("space.close", { id: spId, confirmed: true });
-    }
-  }
+  showToast(t("toast.projectRemoved"));
+  return true;
 }
 
 export function resolveEffectiveProject(space, gitInfo, groupingMode) {
@@ -4205,39 +5033,43 @@ export function getAllProjects(st = null, allSpaces = null, settings = null) {
     const pf = normalizeFolderPath(p.folder);
     const gi = curSt.gitCache?.[locKey(pm, pf)] || curSt.gitCache?.[pf] || null;
     if (isScratchFolder(pf, s, pm) || (isHomeFolder(pf) && !gi?.isGit && !gi?.commonDir)) continue;
-    let matched = null;
-    if (groupingMode !== "separate") {
-      const pfCanon = canonicalComparePath(pf, pm);
-      for (const entry of map.values()) {
-        if ((entry.machine ?? null) !== pm || entry.isScratch) continue;
-        if (
-          entry.key === p.key ||
-          canonicalComparePath(entry.folder, pm) === pfCanon ||
-          canonicalComparePath(entry.root, pm) === pfCanon
-        ) {
-          matched = entry;
-          break;
-        }
-        if (
-          groupingMode === "repository" &&
-          gi?.commonDir &&
-          entry.commonDir &&
-          canonicalComparePath(entry.commonDir, pm) === canonicalComparePath(gi.commonDir, pm)
-        ) {
-          matched = entry;
-          break;
-        }
+    const pfCanon = canonicalComparePath(pf, pm);
+    const pIsWt = Boolean(gi?.isWorktree);
+    const matches = [];
+    for (const entry of map.values()) {
+      if ((entry.machine ?? null) !== pm || entry.isScratch) continue;
+      if (
+        entry.key === p.key ||
+        canonicalComparePath(entry.folder, pm) === pfCanon ||
+        canonicalComparePath(entry.root, pm) === pfCanon
+      ) {
+        matches.push(entry);
+      } else if (
+        groupingMode === "repository" &&
+        gi?.commonDir &&
+        entry.commonDir &&
+        canonicalComparePath(entry.commonDir, pm) === canonicalComparePath(gi.commonDir, pm)
+      ) {
+        matches.push(entry);
       }
     }
-    if (matched) {
-      matched.persisted = true;
-      matched.persistedKey = p.key;
-      if (p.customName && p.name) matched.name = p.name;
-      if (p.color) matched.color = p.color;
-      matched.customColor = Boolean(p.customColor);
-      if (p.faviconPath) matched.faviconPath = p.faviconPath;
-      if (p.updatedAt) matched.updatedAt = Math.max(matched.updatedAt || 0, p.updatedAt);
-      if (p.createdAt) matched.createdAt = Math.min(matched.createdAt || Infinity, p.createdAt);
+    if (matches.length > 0) {
+      for (const matched of matches) {
+        matched.persisted = true;
+        const folderMatch = canonicalComparePath(matched.folder, pm) === pfCanon;
+        const prevExact = Boolean(matched._persistedExact);
+        if (!matched.persistedKey || (!pIsWt && (matched._persistedWt || (folderMatch && !prevExact)))) {
+          matched.persistedKey = p.key;
+          matched._persistedWt = pIsWt;
+          matched._persistedExact = folderMatch;
+        }
+        if (p.customName && p.name) matched.name = p.name;
+        if (p.color) matched.color = p.color;
+        matched.customColor = Boolean(p.customColor);
+        if (p.faviconPath) matched.faviconPath = p.faviconPath;
+        if (p.updatedAt) matched.updatedAt = Math.max(matched.updatedAt || 0, p.updatedAt);
+        if (p.createdAt) matched.createdAt = Math.min(matched.createdAt || Infinity, p.createdAt);
+      }
     } else {
       const pKey = p.key || projectStorageKey(pm, pf);
       if (!map.has(pKey)) {
@@ -4262,6 +5094,8 @@ export function getAllProjects(st = null, allSpaces = null, settings = null) {
   }
 
   for (const entry of map.values()) {
+    delete entry._persistedWt;
+    delete entry._persistedExact;
     if (entry.createdAt === Infinity) entry.createdAt = entry.updatedAt || 0;
   }
 
@@ -4320,7 +5154,7 @@ export function cleanHarnessTitle(raw, { cwd = "", spaceFolder = "" } = {}) {
 function isAutoTabPlaceholder(tabName, spaceName = "") {
   const n = String(tabName || "").trim();
   if (!n) return true;
-  if (/^\d+$/.test(n) || /^(?:Thread\s+\d+|New thread|keep-dormant)$/i.test(n) || WORKTREE_SLUG_TITLE_RE.test(n)) return true;
+  if (/^\d+$/.test(n) || /^(?:tab\s+\d+|Thread\s+\d+|New thread|keep-dormant)$/i.test(n) || WORKTREE_SLUG_TITLE_RE.test(n)) return true;
   if (/^[\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*/.test(n)) return true;
   if (spaceName && n === String(spaceName).trim()) return true;
   return false;
@@ -4399,7 +5233,7 @@ export async function readSessionJsonlTitle(agentKind, sessionFile, machine = nu
 
 export function resetAutoTitle(tabId) {
   if (!tabId) return null;
-  const existing = getState().threads[tabId];
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId));
   const tab = sp?.tabs?.find((tb) => tb.id === tabId);
   const tabPanes = panes().filter((p) => p.tab === tabId);
@@ -4408,12 +5242,16 @@ export function resetAutoTitle(tabId) {
     cwd: sp?.folder || "",
     spaceFolder: sp?.folder || "",
   });
+  const tabNameUsable = tab?.name && !isAutoTabPlaceholder(tab.name, sp?.name);
   const cleanTitleFallback =
     liveTitle ||
     existing?.jsonlTitle ||
     (sp?.name && sp.name !== "No project" ? sp.name : null) ||
-    (tab?.name && tab.name !== String(tab?.index) ? tab.name : `Thread ${tab?.index || 1}`);
+    (tabNameUsable ? tab.name : `Thread ${tab?.index || 1}`);
   const machine = getTabMachine(tabId);
+  if (!isDaemonConnected()) {
+    run("tab.rename", { id: tabId, name: "" });
+  }
   enqueueDaemonMutation({
     method: "thread.rename",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), title: null },
@@ -4421,7 +5259,7 @@ export function resetAutoTitle(tabId) {
     dedupeKey: `rename:${tabId}`,
     patch: {
       titleSource: "auto",
-      _lastSeenTabName: tab?.named ? tab.name || "" : "",
+      lastSeenTabName: tab?.name || "",
       title: cleanTitleFallback,
     },
   });
@@ -4429,10 +5267,40 @@ export function resetAutoTitle(tabId) {
   return getState().threads[tabId] || null;
 }
 
+export async function renameThread(tabId, rawTitle) {
+  if (!tabId) return null;
+  const clean = String(rawTitle || "").trim();
+  if (!clean) {
+    return resetAutoTitle(tabId);
+  }
+  const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId));
+  const title =
+    cleanHarnessTitle(clean, { cwd: sp?.folder || "", spaceFolder: sp?.folder || "" }) ||
+    codePointSlice(clean, 0, 84);
+  const machine = getTabMachine(tabId);
+  if (!isDaemonConnected()) {
+    run("tab.rename", { id: tabId, name: title });
+  }
+  enqueueDaemonMutation({
+    method: "thread.rename",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), title },
+    threadKey: tabId,
+    dedupeKey: `rename:${tabId}`,
+    patch: {
+      titleSource: "manual",
+      lastSeenTabName: title,
+      title,
+    },
+  });
+  showToast(t("toast.threadRenamed"));
+  return getState().threads[tabId] || null;
+}
+
 export function classifyThread(tab, space, meta, settings, st, panesOfTab, termMap, nowMs = Date.now(), agentMap = null, cArg = null) {
   const c = cArg || C();
   const hasLiveTermPane = panesOfTab.some((p) => p.terminal && termMap?.get(p.terminal)?.state !== "finished");
   const hasDormantPane = panesOfTab.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
+  const isUnloaded = !hasLiveTermPane && (Boolean(meta?.unloaded) || hasDormantPane);
   let { status: liveStatus, agentKind: liveAgent, maxTurn } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
   const statusKind = meta?.statusKind || null;
   if (liveStatus === "pending_approval" && (statusKind === "question" || statusKind === "awaiting_input")) {
@@ -4449,16 +5317,21 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
   const snapValidAgent = meta?.snapshot?.agent && meta.snapshot.agent !== "shell" ? meta.snapshot.agent : null;
   const liveValidAgent = liveAgent && liveAgent !== "shell" ? liveAgent : null;
   const storedValidAgent = meta?.lastKnownAgent && meta.lastKnownAgent !== "shell" ? meta.lastKnownAgent : null;
-  const progAgent = detectAgentKind(panesOfTab[0]?.program);
-  const agentKind =
-    snapValidAgent ||
-    liveValidAgent ||
-    storedValidAgent ||
-    liveAgent ||
-    progAgent ||
-    meta?.snapshot?.agent ||
-    meta?.lastKnownAgent ||
-    "shell";
+  const progMeta = readProgramMeta(panesOfTab[0]?.program);
+  const progAgent = progMeta.agent ? detectAgentKind(progMeta.name || progMeta.key) : progMeta.shell ? "shell" : null;
+  const agentKind = isUnloaded
+    ? snapValidAgent ||
+      storedValidAgent ||
+      liveValidAgent ||
+      liveAgent ||
+      progAgent ||
+      meta?.snapshot?.agent ||
+      meta?.lastKnownAgent ||
+      "shell"
+    : liveValidAgent ||
+      (liveAgent === "shell"
+        ? "shell"
+        : progAgent || snapValidAgent || storedValidAgent || meta?.snapshot?.agent || meta?.lastKnownAgent || "shell");
   const agent = agentMeta(agentKind, c);
   const machine = space?.machine ?? meta?.snapshot?.machine ?? null;
   const leadPane = panesOfTab[0] || null;
@@ -4476,7 +5349,6 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
       null
     : null;
 
-  const isUnloaded = !hasLiveTermPane && (Boolean(meta?.unloaded) || hasDormantPane);
   const settled = Boolean(meta?.settled);
   const pinned = meta?.pinnedAt != null;
   const archived = meta?.archivedAt != null;
@@ -4550,24 +5422,34 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
   const workingSince = meta?.workingSince || tab?.working_since || null;
 
   const isManualTitle = meta?.titleSource === "manual";
+  const rawTabName = String(tab?.name || "").trim();
+  const prevLastSeen = String(meta?.lastSeenTabName ?? meta?._lastSeenTabName ?? "").trim();
+  const tabNameUsable = Boolean(rawTabName && !isAutoTabPlaceholder(rawTabName, space?.name));
+  const tabNameChangedFromHost = Boolean(tabNameUsable && rawTabName !== prevLastSeen);
   const liveSessionTitle = isManualTitle
     ? ""
     : extractSessionTitleFromPane(panesOfTab, agentMap, { cwd: cwd || space?.folder || "", spaceFolder: space?.folder || "" });
+  const fallbackTabOrDefault =
+    (tabNameUsable ? rawTabName : "") ||
+    (space?.name && space.name !== "No project" ? `${space.name}` : "") ||
+    `Thread ${tab?.index || 1}`;
   const title = isManualTitle
-    ? (tab?.named ? tab.name : "") || meta?.title || "Thread"
+    ? (tabNameChangedFromHost ? rawTabName : "") ||
+      (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
+      (tabNameUsable ? rawTabName : "") ||
+      meta?.title ||
+      "Thread"
     : agentKind === "agy"
       ? meta?.jsonlTitle ||
         liveSessionTitle ||
-        (tab?.named && tab.name && !isAutoTabPlaceholder(tab.name, space?.name) ? tab.name : "") ||
+        (tabNameUsable ? rawTabName : "") ||
         (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
-        (space?.name && space.name !== "No project" ? `${space.name}` : "") ||
-        (tab?.name && tab.name !== String(tab?.index) ? tab.name : `Thread ${tab?.index || 1}`)
+        fallbackTabOrDefault
       : liveSessionTitle ||
         meta?.jsonlTitle ||
-        (tab?.named && tab.name && !isAutoTabPlaceholder(tab.name, space?.name) ? tab.name : "") ||
+        (tabNameUsable ? rawTabName : "") ||
         (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
-        (space?.name && space.name !== "No project" ? `${space.name}` : "") ||
-        (tab?.name && tab.name !== String(tab?.index) ? tab.name : `Thread ${tab?.index || 1}`);
+        fallbackTabOrDefault;
 
   const baseItem = {
     tabId: tab?.id || meta?.id,
@@ -4621,22 +5503,37 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
 // =========================================================================
 
 export function resolveCleanupRule(settings, projectKey) {
-  const globalRule = settings.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-  const ov = settings.projectCleanupOverrides?.[projectKey];
+  const globalRule = settings?.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+  const overrides = settings?.projectCleanupOverrides || {};
+  const ck = projectOverrideKeyForProject(projectKey);
+  const ov = overrides[projectKey] || (ck ? overrides[ck] : null);
   if (!ov || ov.mode === "inherit") return globalRule;
-  if (ov.mode === "off") return { ...globalRule, mode: "off" };
-  return { ...globalRule, ...ov, mode: "custom" };
+  if (ov.mode === "off") return { ...OFF_WORKTREE_CLEANUP_DEFAULTS };
+  const base = globalRule.mode !== "custom" ? OFF_WORKTREE_CLEANUP_DEFAULTS : globalRule;
+  return { ...base, ...ov, mode: "custom" };
 }
 
 export function isCleanupRuleActive(rule) {
-  if (!rule || rule.mode === "off") return false;
-  return (
-    rule.worktreeOnDelete ||
+  if (!rule || rule.mode !== "custom") return false;
+  return Boolean(
     rule.worktreeOnMerge ||
-    rule.worktreeAfterDays !== null ||
-    rule.worktreeSettledAfterDays !== null ||
-    rule.worktreeUnchanged
+      rule.worktreeAfterDays != null ||
+      rule.worktreeSettledAfterDays != null ||
+      rule.worktreeUnchanged
   );
+}
+
+export function anyCleanupRuleActive(settings) {
+  if (!settings) return false;
+  if (isCleanupRuleActive(settings.worktreeCleanup)) return true;
+  const overrides = settings.projectCleanupOverrides;
+  if (overrides && typeof overrides === "object") {
+    for (const [key, ov] of Object.entries(overrides)) {
+      if (!ov || ov.mode === "inherit") continue;
+      if (isCleanupRuleActive(resolveCleanupRule(settings, key))) return true;
+    }
+  }
+  return false;
 }
 
 // =========================================================================
@@ -4656,17 +5553,137 @@ function getTabMachine(tabId) {
   return null;
 }
 
-export function pinThread(tabId) {
+function clearResumingEntry(tabId, metaKey) {
+  mutateUi((u) => {
+    if (!u.resumingByTab) return;
+    delete u.resumingByTab[metaKey];
+    if (tabId && tabId !== metaKey) delete u.resumingByTab[tabId];
+  });
+}
+
+function dispatchCompoundShelfTransition({
+  tabId,
+  shouldResume = false,
+  rpcCall,
+  outboxMethod,
+  outboxParams,
+  patch,
+  dedupeKey,
+  actionName = null,
+  delegatedFromUi = false,
+}) {
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
+  if (!shouldResume) {
+    enqueueDaemonMutation({
+      method: outboxMethod,
+      params: outboxParams,
+      threadKey: metaKey,
+      dedupeKey,
+      patch,
+    });
+    return false;
+  }
+  if (!isDaemonConnected()) {
+    enqueueDaemonMutation({
+      method: outboxMethod,
+      params: outboxParams,
+      threadKey: metaKey,
+      dedupeKey,
+      patch,
+    });
+    if (!(typeof checking === "function" && checking())) {
+      showToast(t("toast.daemonDisconnected"));
+    }
+    return false;
+  }
+  if (hasLocalResuming(metaKey)) return false;
+  const existingResuming = getUi().resumingByTab?.[metaKey] || existing?.resuming;
+  if (!delegatedFromUi && existingResuming && Date.now() - (existingResuming.startedAt || 0) < 4000) return false;
+
+  const tabPanes = panes().filter((p) => p.tab === tabId || normalizeTabId(p.tab) === normalizeTabId(tabId));
+  const dormant = tabPanes.find((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant") || tabPanes[0];
+  removeOutboxMatching((item) => item?.threadKey === metaKey || item?.threadKey === tabId);
+
+  if (focused()?.tab === tabId || shouldRetainFocusForTransition(tabId, focused())) {
+    armFocusRetain(tabId, "resume");
+  }
+  mutateState((draft) => {
+    if (draft.threads[metaKey]) {
+      draft.threads[metaKey] = { ...draft.threads[metaKey], ...patch };
+    }
+  });
+  mutateUi((u) => {
+    if (!u.resumingByTab) u.resumingByTab = {};
+    u.resumingByTab[metaKey] = { dormantPane: dormant?.pane ?? null, startedAt: Date.now() };
+  });
+
+  markKeepDocWrite({ machine });
+  if (!delegatedFromUi && actionName && shouldDelegateLifecycleRpcToHeader()) {
+    enqueueDaemonAction({
+      kind: "compound_shelf",
+      action: actionName,
+      dedupeKey: `shelf:${actionName}:${metaKey}`,
+      tabId,
+    });
+    return true;
+  }
+
+  markLocalResuming(metaKey);
+  return (async () => {
+    try {
+      const res = await sendDaemonRpc(rpcCall, { directAsync: true });
+      if (res && typeof res === "object") {
+        markKeepDocWrite({ machine });
+      }
+      if (res?.thread && typeof res.thread === "object") {
+        mutateState((d) => {
+          const snapObj = res.thread.snapshot
+            ? { ...res.thread.snapshot, machine: machine ?? res.thread.snapshot.machine ?? null }
+            : res.thread.snapshot;
+          d.threads[metaKey] = { ...res.thread, id: metaKey, snapshot: snapObj };
+        });
+      }
+      if (!res || res.resumed === false) {
+        clearFocusRetain(tabId);
+        clearResumingEntry(tabId, metaKey);
+      }
+      return Boolean(res?.resumed ?? true);
+    } catch (err) {
+      clearFocusRetain(tabId);
+      clearResumingEntry(tabId, metaKey);
+      if (_daemonSyncOwner) syncSnapshotFromDaemon().catch(() => {});
+      if (!(typeof checking === "function" && checking())) {
+        showToast(formatDaemonError(err, machine));
+      }
+      return false;
+    } finally {
+      clearLocalResuming(metaKey);
+    }
+  })();
+}
+
+export function pinThread(tabId, opts = null) {
   const now = Date.now();
-  const machine = getTabMachine(tabId);
+  const delegatedFromUi = Boolean(opts?._delegatedFromUi);
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
-  const wasUnloaded = Boolean(getState().threads[tabId]?.unloaded);
-  run("tab.unsettle", { id: tabId });
-  enqueueDaemonMutation({
-    method: "thread.pin",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), pinned: true },
-    threadKey: tabId,
-    dedupeKey: `pin:${tabId}`,
+  const shouldResume = Boolean(isRawThreadUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
+  if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
+  const target = resolveDaemonTarget(machine);
+  const wireId = wireTabIdForMachine(metaKey, machine);
+  return dispatchCompoundShelfTransition({
+    tabId,
+    shouldResume,
+    actionName: "pin",
+    delegatedFromUi,
+    rpcCall: (c) => c.pinThread(wireId, true, target, { resumeIfUnloaded: true }),
+    outboxMethod: "thread.pin",
+    outboxParams: { ...toRpcTargetParams(target), tab_id: wireId, pinned: true },
+    dedupeKey: `pin:${metaKey}`,
     patch: {
       pinnedAt: now,
       snoozedUntil: null,
@@ -4678,10 +5695,6 @@ export function pinThread(tabId) {
       settledWhileWorking: false,
     },
   });
-  if (wasUnloaded && ms.autoResumeOnUnsettle) {
-    return resumeThread(tabId);
-  }
-  return false;
 }
 
 export function unpinThread(tabId, skipConfirm = false) {
@@ -4707,8 +5720,9 @@ export function unpinThread(tabId, skipConfirm = false) {
 
 export function settleThread(tabId, reason = "manual") {
   const now = Date.now();
-  const machine = getTabMachine(tabId);
-  const existing = getState().threads[tabId];
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   const tabPanes = panes().filter((p) => p.tab === tabId);
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   const agentMap = new Map(agents().map((a) => [a.address, a]));
@@ -4717,14 +5731,14 @@ export function settleThread(tabId, reason = "manual") {
   const nextLastTurn = Math.max(existing?.lastTurn || 0, maxTurn || 0);
   const nextSeenTurn = Math.max(existing?.seenTurn || 0, nextLastTurn);
   const activeTab = focused()?.tab;
-  if (tabId && tabId !== activeTab) {
+  if (!isDaemonConnected() && tabId && tabId !== activeTab) {
     run("tab.settle", { id: tabId });
   }
   enqueueDaemonMutation({
     method: "thread.settle",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), settled: true, reason },
-    threadKey: tabId,
-    dedupeKey: `settle:${tabId}`,
+    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(metaKey, machine), settled: true, reason },
+    threadKey: metaKey,
+    dedupeKey: `settle:${metaKey}`,
     patch: {
       settled: true,
       settledAt: now,
@@ -4742,29 +5756,32 @@ export function settleThread(tabId, reason = "manual") {
   });
 }
 
-export function unsettleThread(tabId, { skipAutoResume = false } = {}) {
-  const machine = getTabMachine(tabId);
+export function unsettleThread(tabId, { skipAutoResume = false, _delegatedFromUi = false } = {}) {
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
-  const existing = getState().threads[tabId];
-  const shouldResume = !skipAutoResume && Boolean(existing?.unloaded && ms.autoResumeOnUnsettle);
-  run("tab.unsettle", { id: tabId });
-  enqueueDaemonMutation({
-    method: "thread.settle",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), settled: false, reason: null },
-    threadKey: tabId,
-    dedupeKey: `settle:${tabId}`,
+  const shouldResume = !skipAutoResume && Boolean(isRawThreadUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
+  if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
+  const target = resolveDaemonTarget(machine);
+  const wireId = wireTabIdForMachine(metaKey, machine);
+  return dispatchCompoundShelfTransition({
+    tabId,
+    shouldResume,
+    actionName: "unsettle",
+    delegatedFromUi: Boolean(_delegatedFromUi),
+    rpcCall: (c) => c.settleThread(wireId, false, null, target, { resumeIfUnloaded: true }),
+    outboxMethod: "thread.settle",
+    outboxParams: { ...toRpcTargetParams(target), tab_id: wireId, settled: false, reason: null },
+    dedupeKey: `settle:${metaKey}`,
     patch: { settled: false, settledAt: null, settledReason: null, settledWhileWorking: false },
   });
-  if (shouldResume) {
-    return resumeThread(tabId);
-  }
-  return false;
 }
 
 export function snoozeThread(tabId, untilMs) {
   const now = Date.now();
   const machine = getTabMachine(tabId);
-  run("tab.settle", { id: tabId });
+  if (!isDaemonConnected()) run("tab.settle", { id: tabId });
   enqueueDaemonMutation({
     method: "thread.snooze",
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), until_ms: untilMs },
@@ -4782,17 +5799,25 @@ export function snoozeThread(tabId, untilMs) {
   });
 }
 
-export function wakeThread(tabId) {
-  const machine = getTabMachine(tabId);
+export function wakeThread(tabId, opts = null) {
+  const delegatedFromUi = Boolean(opts?._delegatedFromUi);
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
-  const existing = getState().threads[tabId];
-  const shouldResume = Boolean(existing?.unloaded && ms.autoResumeOnUnsettle);
-  run("tab.unsettle", { id: tabId });
-  enqueueDaemonMutation({
-    method: "thread.wake",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine) },
-    threadKey: tabId,
-    dedupeKey: `snooze:${tabId}`,
+  const shouldResume = Boolean(isRawThreadUnloaded(metaKey, existing) && ms.autoResumeOnUnsettle);
+  if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
+  const target = resolveDaemonTarget(machine);
+  const wireId = wireTabIdForMachine(metaKey, machine);
+  return dispatchCompoundShelfTransition({
+    tabId,
+    shouldResume,
+    actionName: "wake",
+    delegatedFromUi,
+    rpcCall: (c) => c.wakeThread(wireId, target, { resumeIfUnloaded: true }),
+    outboxMethod: "thread.wake",
+    outboxParams: { ...toRpcTargetParams(target), tab_id: wireId },
+    dedupeKey: `snooze:${metaKey}`,
     patch: {
       snoozedUntil: null,
       snoozedAt: null,
@@ -4803,8 +5828,6 @@ export function wakeThread(tabId) {
       settledWhileWorking: false,
     },
   });
-  if (shouldResume) return resumeThread(tabId);
-  return false;
 }
 
 export function dismissWoke(tabId) {
@@ -4869,24 +5892,31 @@ export function archiveThread(tabId, skipConfirm = false) {
   });
 }
 
-export function unarchiveThread(tabId) {
-  const machine = getTabMachine(tabId);
+export function unarchiveThread(tabId, opts = null) {
+  const delegatedFromUi = Boolean(opts?._delegatedFromUi);
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
   const ms = getMachineSettings(machine);
-  const existing = getState().threads[tabId];
-  const shouldResume = Boolean(existing?.unloaded && ms.autoResumeOnUnsettle);
-  run("tab.unsettle", { id: tabId });
-  enqueueDaemonMutation({
-    method: "thread.archive",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), archived: false },
-    threadKey: tabId,
-    dedupeKey: `archive:${tabId}`,
+  const tabInSpaces = spaces().some((sp) => sp.tabs?.some((tb) => tb.id === tabId || tb.id === metaKey));
+  const shouldResume = Boolean((isRawThreadUnloaded(metaKey, existing) || !tabInSpaces) && ms.autoResumeOnUnsettle);
+  if (!isDaemonConnected()) run("tab.unsettle", { id: tabId });
+  const target = resolveDaemonTarget(machine);
+  const wireId = wireTabIdForMachine(metaKey, machine);
+  return dispatchCompoundShelfTransition({
+    tabId,
+    shouldResume,
+    actionName: "unarchive",
+    delegatedFromUi,
+    rpcCall: (c) => c.archiveThread(wireId, false, target, { resumeIfUnloaded: true }),
+    outboxMethod: "thread.archive",
+    outboxParams: { ...toRpcTargetParams(target), tab_id: wireId, archived: false },
+    dedupeKey: `archive:${metaKey}`,
     patch: { archivedAt: null, settled: false, settledAt: null },
   });
-  if (shouldResume) return resumeThread(tabId);
-  return false;
 }
 
-export async function deleteThread(tabId, skipConfirm = false) {
+export async function deleteThread(tabId, skipConfirm = false, internalOpts = null) {
   const s = getSettings();
   if (s.confirmThreadDelete && !skipConfirm) {
     openConfirmDialog({
@@ -4896,24 +5926,44 @@ export async function deleteThread(tabId, skipConfirm = false) {
       destructive: true,
       action: { type: "delete", tabId },
     });
-    return;
+    return false;
   }
   const st = getState();
-  const m = st.threads[tabId];
+  const m = lookupThreadMeta(st.threads, tabId) || st.threads[tabId];
   const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId));
   const machine = spaceObj?.machine ?? m?.snapshot?.machine ?? null;
   const termIds = panes().filter((p) => p.tab === tabId && p.terminal).map((p) => p.terminal);
+  clearFocusRetain(tabId);
+  if (m?.id && m.id !== tabId) clearFocusRetain(m.id);
+  if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
+    markKeepDocWrite({ machine });
+    enqueueDaemonAction({ kind: "delete", dedupeKey: `delete:${m?.id || tabId}`, tabId });
+    return true;
+  }
   let daemonHandled = false;
+  markKeepDocWrite({ machine });
   try {
-    const res = await sendDaemonRpc((c) => c.deleteThread(wireTabIdForMachine(tabId, machine), resolveDaemonTarget(machine)));
-    if (res && typeof res === "object") daemonHandled = true;
-  } catch {}
-  if (spaceObj && spaceObj.tabs.length <= 1) {
-    run("space.close", { id: spaceObj.id, confirmed: true });
-  } else {
-    run("tab.close", { id: tabId, confirmed: true });
+    const res = await sendDaemonRpc((c) => c.deleteThread(wireTabIdForMachine(tabId, machine), resolveDaemonTarget(machine)), { directAsync: true });
+    if (res && typeof res === "object") {
+      markKeepDocWrite({ machine });
+      daemonHandled = true;
+    }
+  } catch (err) {
+    const code = err?.code || "";
+    const isOffline = !code || code === "daemon_offline" || code === "connect_failed" || code === "disconnected";
+    if (!isOffline) {
+      if (!(typeof checking === "function" && checking())) {
+        showToast(formatDaemonError(err, machine));
+      }
+      return false;
+    }
   }
   if (!daemonHandled) {
+    if (spaceObj && spaceObj.tabs.length <= 1) {
+      run("space.close", { id: spaceObj.id, confirmed: true });
+    } else {
+      run("tab.close", { id: tabId, confirmed: true });
+    }
     for (const tid of termIds) {
       await hc(["kill", tid]).catch(() => {});
       await hc(["rm", tid]).catch(() => {});
@@ -4921,12 +5971,20 @@ export async function deleteThread(tabId, skipConfirm = false) {
   }
   mutateUi((u) => {
     if (u.viewingSettledTab === tabId) u.viewingSettledTab = null;
-    if (u.resumingByTab) delete u.resumingByTab[tabId];
+    if (u.resumingByTab) {
+      delete u.resumingByTab[tabId];
+      if (m?.id && m.id !== tabId) delete u.resumingByTab[m.id];
+    }
     if (u.unloadingByTab) delete u.unloadingByTab[tabId];
   });
   mutateState((draft) => {
     delete draft.threads[tabId];
+    if (m?.id && m.id !== tabId) delete draft.threads[m.id];
   });
+  _pendingDeletedTabs.add(tabId);
+  if (m?.id && m.id !== tabId) _pendingDeletedTabs.add(m.id);
+  publishPendingDeletedTabs();
+  return true;
 }
 
 export function selectThread(tabId) {
@@ -4938,6 +5996,13 @@ export function selectThread(tabId) {
   const nextViewing = meta?.settled ? tabId : null;
   if ((st.ui?.viewingSettledTab || null) !== nextViewing) {
     setUi({ viewingSettledTab: nextViewing });
+  }
+  if (!(typeof checking === "function" && checking())) {
+    setShared("keep.lastUserSelect", { tabId, at: Date.now() });
+    const curRetain = shared("keep.focusRetain");
+    if (curRetain?.tabId && curRetain.tabId !== tabId) {
+      clearFocusRetain();
+    }
   }
   run("tab.select", { id: tabId });
   if (needsMarkSeen) {
@@ -4955,113 +6020,107 @@ export function selectThread(tabId) {
 // Memory Unload & Exact Session Resume
 // =========================================================================
 
-export async function unloadThread(tabId, forceAllowActive = false) {
+export async function unloadThread(tabId, forceAllowActive = false, internalOpts = null) {
+  const delegatedFromUi = Boolean(internalOpts?._delegatedFromUi);
   const st = getState();
-  const meta = st.threads[tabId];
+  const meta = lookupThreadMeta(st.threads, tabId) || st.threads[tabId];
+  const metaKey = meta?.id || tabId;
   const tabPanes = panes().filter((p) => p.tab === tabId);
   const termPanes = tabPanes.filter((p) => p.terminal);
-  if (termPanes.length === 0) return false;
-  if (meta?.unloading || st.ui?.unloadingByTab?.[tabId]) return false;
+  if (termPanes.length === 0) {
+    if (delegatedFromUi && st.ui?.unloadingByTab?.[tabId]) {
+      mutateUi((u) => {
+        if (u.unloadingByTab) delete u.unloadingByTab[tabId];
+      });
+    }
+    return false;
+  }
+  if (hasLocalUnloading(metaKey)) return false;
+  if (!delegatedFromUi && (meta?.unloading || st.ui?.unloadingByTab?.[tabId])) return false;
 
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   for (const p of termPanes) {
     const { status: s } = pickHighestStatus([p], termMap, null, null);
-    if (s === "working" || s === "pending_approval" || s === "awaiting_input") return false;
+    if (s === "working" || s === "pending_approval" || s === "awaiting_input") {
+      if (delegatedFromUi && st.ui?.unloadingByTab?.[tabId]) {
+        mutateUi((u) => {
+          if (u.unloadingByTab) delete u.unloadingByTab[tabId];
+        });
+      }
+      return false;
+    }
+  }
+
+  const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId));
+  const machine = spaceObj?.machine ?? meta?.snapshot?.machine ?? null;
+  if (typeof checking === "function" && checking()) return false;
+  if (!isDaemonConnected()) {
+    if (delegatedFromUi && st.ui?.unloadingByTab?.[tabId]) {
+      mutateUi((u) => {
+        if (u.unloadingByTab) delete u.unloadingByTab[tabId];
+      });
+    }
+    showToast(t("toast.daemonDisconnected"));
+    return false;
   }
 
   mutateUi((u) => {
-    if (u.resumingByTab) delete u.resumingByTab[tabId];
+    if (u.resumingByTab) {
+      delete u.resumingByTab[tabId];
+      if (metaKey !== tabId) delete u.resumingByTab[metaKey];
+    }
     if (!u.unloadingByTab) u.unloadingByTab = {};
     u.unloadingByTab[tabId] = { startedAt: Date.now() };
   });
 
-  const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId));
-  const machine = spaceObj?.machine ?? meta?.snapshot?.machine ?? null;
+  if (focused()?.tab === tabId || shouldRetainFocusForTransition(tabId, focused())) {
+    armFocusRetain(tabId, "unload");
+  }
+  markKeepDocWrite({ machine });
+  if (!delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
+    enqueueDaemonAction({
+      kind: "unload",
+      dedupeKey: `unload:${metaKey}`,
+      tabId,
+      forceAllowActive: Boolean(forceAllowActive),
+    });
+    return true;
+  }
 
+  markLocalUnloading(metaKey);
   try {
     const res = await sendDaemonRpc(
-      (c) => c.unloadThread(wireTabIdForMachine(tabId, machine), forceAllowActive, resolveDaemonTarget(machine)),
+      (c) => c.unloadThread(wireTabIdForMachine(metaKey, machine), forceAllowActive, resolveDaemonTarget(machine)),
       { directAsync: true }
     );
     if (res && typeof res === "object" && "unloaded" in res) {
+      markKeepDocWrite({ machine });
       mutateState((draft) => {
         const nextThread = res.thread
-          ? { ...res.thread, id: tabId, snapshot: res.thread.snapshot ? { ...res.thread.snapshot, machine } : res.thread.snapshot }
-          : draft.threads[tabId];
+          ? { ...res.thread, id: metaKey, snapshot: res.thread.snapshot ? { ...res.thread.snapshot, machine } : res.thread.snapshot }
+          : draft.threads[metaKey];
         if (nextThread) {
-          draft.threads[tabId] = nextThread;
+          draft.threads[metaKey] = nextThread;
         }
       });
-      if (res.unloaded) reconcileDormantPanes();
+      if (!res.unloaded) {
+        clearFocusRetain(tabId);
+      }
+      sweepUiFlightHints();
+      syncHostChrome();
       return Boolean(res.unloaded);
     }
-  } catch (e) {
-    if (e?.code !== "daemon_offline" && e?.code !== "connect_failed" && e?.code !== "disconnected") {
-      return false;
-    }
+    clearFocusRetain(tabId);
+    return false;
+  } catch (err) {
+    clearFocusRetain(tabId);
+    showToast(formatDaemonError(err, machine));
+    return false;
   } finally {
+    clearLocalUnloading(metaKey);
     mutateUi((u) => {
       if (u.unloadingByTab) delete u.unloadingByTab[tabId];
     });
-  }
-
-  // Offline / unit-test fallback when daemon is unavailable
-  try {
-    const leadPane = termPanes[0];
-    const leadTerm = termMap.get(leadPane.terminal);
-    const hcGet = await hc(["get", leadPane.terminal, "--json"]).catch(() => null);
-    let hcDetail = {};
-    if (hcGet?.code === 0) {
-      try { hcDetail = JSON.parse(hcGet.stdout); } catch {}
-    }
-    const labels = { ...(leadTerm?.labels || {}), ...(hcDetail.labels || {}) };
-    const cwd = leadPane.cwd || hcDetail.cwd || spaceObj?.folder || (machine ? "~" : home());
-    const gitCached = st.gitCache?.[locKey(machine, cwd)] || st.gitCache?.[cwd] || null;
-    const branch = leadPane.branch || gitCached?.branch || null;
-    const agentKind =
-      detectAgentKind(labels["keep.agent"]) ||
-      detectAgentKind(leadPane.program) ||
-      detectAgentKind(leadPane.app) ||
-      detectAgentKind(hcDetail.agent) ||
-      "shell";
-    const snapshot = {
-      agent: agentKind,
-      machine,
-      sessionId: labels["keep.session_id"] || "",
-      sessionFile: labels["keep.session_file"] || "",
-      sessionFileExists: false,
-      cwd,
-      branch,
-      isScratch: Boolean(isScratchFolder(cwd, null, machine) || spaceObj?.name === "No project" || meta?.snapshot?.isScratch),
-      title: meta?.title || leadPane.title || spaceObj?.name || "Thread",
-      capturedAt: Date.now(),
-      previewLines: [],
-    };
-    if (!tabPanes.some((p) => p.mod === "keep-dormant")) {
-      run("pane.split", {
-        direction: "right",
-        pane: leadPane.pane,
-        mod: "keep-dormant",
-        props: { tabId, snapshot },
-      });
-    }
-    for (const tp of termPanes) {
-      if (tp.terminal) {
-        await hc(["kill", tp.terminal]).catch(() => {});
-        await hc(["rm", tp.terminal]).catch(() => {});
-      }
-    }
-    mutateState((draft) => {
-      const m = draft.threads[tabId] || { id: tabId, createdAt: Date.now() };
-      m.snapshot = snapshot;
-      m.unloaded = true;
-      m.unloadedAt = Date.now();
-      m.dormantPaneSynced = false;
-      draft.threads[tabId] = m;
-    });
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -5140,24 +6199,28 @@ export function buildResumeCommand(snapshot) {
   ];
 }
 
-export async function resumeThread(tabId, fallbackSnapshot = null) {
+export async function resumeThread(tabId, fallbackSnapshot = null, opts = null) {
+  const delegatedFromUi = Boolean(opts?._delegatedFromUi);
+  let cleanWireOpts = null;
+  if (opts && typeof opts === "object") {
+    const { _delegatedFromUi: _ignoredDelegated, ...restOpts } = opts;
+    if (Object.keys(restOpts).length > 0) cleanWireOpts = restOpts;
+  }
   const st = getState();
   const meta = lookupThreadMeta(st.threads, tabId);
   const metaKey = meta?.id || tabId;
   const tabPanes = panes().filter((p) => p.tab === tabId || normalizeTabId(p.tab) === normalizeTabId(tabId));
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   const hasLiveTerm = tabPanes.some((p) => p.terminal && termMap.get(p.terminal)?.state !== "finished");
-  if (hasLiveTerm) {
-    if (st.ui?.resumingByTab?.[metaKey]) {
-      mutateUi((u) => {
-        if (u.resumingByTab) delete u.resumingByTab[metaKey];
-      });
+  if (hasLiveTerm && !cleanWireOpts?.unsettle && !cleanWireOpts?.unarchive && !cleanWireOpts?.wake && !cleanWireOpts?.pin) {
+    if (st.ui?.resumingByTab?.[metaKey] || (tabId && st.ui?.resumingByTab?.[tabId])) {
+      clearResumingEntry(tabId, metaKey);
     }
     return false;
   }
-  if (_resumingTabs.has(metaKey)) return false;
+  if (hasLocalResuming(metaKey)) return false;
   const existingResuming = st.ui?.resumingByTab?.[metaKey] || meta?.resuming;
-  if (existingResuming && Date.now() - (existingResuming.startedAt || 0) < 4000) return false;
+  if (!delegatedFromUi && existingResuming && Date.now() - (existingResuming.startedAt || 0) < 4000) return false;
 
   const spFallback = spaces().find((sp) => sp.tabs?.some((tb) => tb.id === tabId || normalizeTabId(tb.id) === normalizeTabId(tabId)));
   const machine = meta?.snapshot?.machine ?? fallbackSnapshot?.machine ?? spFallback?.machine ?? null;
@@ -5169,70 +6232,39 @@ export async function resumeThread(tabId, fallbackSnapshot = null) {
     branch: meta?.snapshot?.branch || fallbackSnapshot?.branch || spFallback?.branch || null,
     title: meta?.snapshot?.title || meta?.title || fallbackSnapshot?.title || spFallback?.name || "Thread",
   };
-  const dormant = tabPanes.find((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant") || tabPanes[0];
-  if (!dormant) return false;
+  const dormant = tabPanes.find((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant") || tabPanes[0] || null;
 
-  _resumingTabs.add(metaKey);
-  mutateUi((u) => {
-    if (!u.resumingByTab) u.resumingByTab = {};
-    u.resumingByTab[metaKey] = { dormantPane: dormant.pane, startedAt: Date.now() };
-  });
-
-  const spawnSecondaryFallback = () => {
-    for (const sp of mergedSnapshot.secondaryPanes || []) {
-      if (!sp) continue;
-      const secArgv = buildResumeCommand({
-        agent: sp.agent || "shell",
-        machine,
-        sessionId: sp.sessionId || "",
-        sessionFile: sp.sessionFile || "",
-        sessionFileExists: Boolean(sp.sessionFileExists),
-        cwd: sp.cwd || mergedSnapshot.cwd || "",
-        branch: sp.branch || mergedSnapshot.branch || null,
-        isScratch: mergedSnapshot.isScratch,
-        title: sp.title || "",
-      });
-      run("pane.split", {
-        direction: "right",
-        pane: dormant.pane,
-        argv: secArgv,
-      });
-    }
-  };
-
-  const clearUnloadedLocal = () => {
-    mutateState((draft) => {
-      const cur = draft.threads[metaKey];
-      if (cur) {
-        cur.unloaded = false;
-        cur.unloadedAt = null;
-        cur.dormantPaneSynced = false;
-      }
-    });
-  };
-
-  const dStatus = getDaemonStatus();
-  const canUseDaemon =
-    !(typeof checking === "function" && checking()) &&
-    (dStatus.status === "connected" || _daemonClient?.getStatus?.()?.status === "connected");
-  if (!canUseDaemon) {
-    try {
-      clearUnloadedLocal();
-      run("pane.split", {
-        direction: "right",
-        pane: dormant.pane,
-        argv: buildResumeCommand(mergedSnapshot),
-      });
-      spawnSecondaryFallback();
-      return true;
-    } finally {
-      _resumingTabs.delete(metaKey);
-    }
+  if (typeof checking === "function" && checking()) return false;
+  if (!isDaemonConnected()) {
+    if (delegatedFromUi) clearResumingEntry(tabId, metaKey);
+    showToast(t("toast.daemonDisconnected"));
+    return false;
   }
 
+  if (focused()?.tab === tabId || shouldRetainFocusForTransition(tabId, focused())) {
+    armFocusRetain(tabId, "resume");
+  }
+  mutateUi((u) => {
+    if (!u.resumingByTab) u.resumingByTab = {};
+    u.resumingByTab[metaKey] = { dormantPane: dormant?.pane ?? null, startedAt: Date.now() };
+  });
+
+  markKeepDocWrite({ machine });
+  if (!delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
+    enqueueDaemonAction({
+      kind: "resume",
+      dedupeKey: `resume:${metaKey}`,
+      tabId,
+      fallbackSnapshot: mergedSnapshot,
+      opts: cleanWireOpts,
+    });
+    return true;
+  }
+
+  markLocalResuming(metaKey);
   try {
     const res = await sendDaemonRpc(
-      (c) => c.resumeThread(wireTabIdForMachine(metaKey, machine), mergedSnapshot, resolveDaemonTarget(machine)),
+      (c) => c.resumeThread(wireTabIdForMachine(metaKey, machine), mergedSnapshot, resolveDaemonTarget(machine), cleanWireOpts),
       { directAsync: true }
     );
     if (res?.thread && typeof res.thread === "object") {
@@ -5242,36 +6274,24 @@ export async function resumeThread(tabId, fallbackSnapshot = null) {
           : res.thread.snapshot;
         d.threads[metaKey] = { ...res.thread, id: metaKey, snapshot: snapObj };
       });
-    } else {
-      clearUnloadedLocal();
     }
-    const argv = Array.isArray(res?.argv) && res.argv.length > 0 ? res.argv : buildResumeCommand(mergedSnapshot);
-    run("pane.split", {
-      direction: "right",
-      pane: dormant.pane,
-      argv,
-    });
-    for (const sc of res?.secondary_commands || []) {
-      if (Array.isArray(sc?.argv) && sc.argv.length > 0) {
-        run("pane.split", {
-          direction: "right",
-          pane: dormant.pane,
-          argv: sc.argv,
-        });
-      }
+    if (!res || res.resumed === false) {
+      clearFocusRetain(tabId);
+      clearResumingEntry(tabId, metaKey);
+      return false;
     }
-    return true;
-  } catch {
-    clearUnloadedLocal();
-    run("pane.split", {
-      direction: "right",
-      pane: dormant.pane,
-      argv: buildResumeCommand(mergedSnapshot),
-    });
-    spawnSecondaryFallback();
-    return true;
+    markKeepDocWrite({ machine });
+    clearLocalResuming(metaKey);
+    sweepUiFlightHints();
+    syncHostChrome();
+    return Boolean(res.resumed ?? true);
+  } catch (err) {
+    clearFocusRetain(tabId);
+    clearResumingEntry(tabId, metaKey);
+    showToast(formatDaemonError(err, machine));
+    return false;
   } finally {
-    _resumingTabs.delete(metaKey);
+    clearLocalResuming(metaKey);
   }
 }
 
@@ -5338,11 +6358,12 @@ export async function refreshGitInfo(folder, on = null, { force = false, deferCo
   }
 }
 
-export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null) {
+export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null, panesArg = null, termsArg = null) {
   const nextState = stArg || getState();
   const activeFocused = focusArg || focused();
   const allSpaces = spacesArg || spaces();
-  const bannerModel = computeBannerModel(nextState, activeFocused, allSpaces);
+  const focusRes = reconcileFocusRetain(nextState, activeFocused, allSpaces, panesArg, termsArg);
+  const bannerModel = computeBannerModel(nextState, activeFocused, allSpaces, panesArg);
   const bannerNeeded = Boolean(bannerModel.visible);
   const lTree = layout();
   const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
@@ -5373,7 +6394,13 @@ export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null) 
     globalThis.__keepLastWinTitle = nextTitle;
     setWindowTitle(nextTitle);
   }
-  return { workingCount, blockedCount, bannerNeeded };
+  return {
+    workingCount,
+    blockedCount,
+    bannerNeeded,
+    suppressMarkSeen: Boolean(focusRes?.suppressMarkSeen),
+    focusActive: Boolean(focusRes?.active),
+  };
 }
 
 export function findLayoutNode(node, id) {
@@ -5399,22 +6426,20 @@ export function getPanelAnim() {
   return shared("keep.panelAnim") || "open";
 }
 
-export function toggleLeftSidebar(cx = null) {
-  const hidden = isSidebarHidden();
-  if (hidden) {
-    if (cx?.timer?.after && !checking()) {
-      setShared("keep.sideAnim", "entering");
-      run("layout.show", { id: "sidebar" });
-      cx.timer.after(32, () => {
-        if (shared("keep.sideAnim") === "entering") setShared("keep.sideAnim", "open");
-      });
-    } else {
-      setShared("keep.sideAnim", "open");
-      run("layout.show", { id: "sidebar" });
-    }
-    return;
-  }
+export function logicalWindowWidth() {
+  const win = hostWindow();
+  const zoom = Number(hostSettings()?.zoom) || 1;
+  const rawWinW = Number(win?.bounds?.width || win?.size?.width || win?.width || 0);
+  if (rawWinW > 0) return Math.round(rawWinW / zoom);
+  const hdrW = Number(shared("keep.hdrW")) || 0;
+  if (hdrW <= 0) return 0;
+  if (isSidebarHidden()) return hdrW;
+  const sideW = Number(shared("keep.sideW")) || Number(findLayoutNode(layout()?.root || layout(), "sidebar")?.px) || 312;
+  return hdrW + sideW;
+}
 
+export function closeLeftSidebar(cx = null) {
+  if (isSidebarHidden()) return;
   if (cx?.timer?.after && !checking()) {
     setShared("keep.sideAnim", "closing");
     cx.timer.after(150, () => {
@@ -5429,6 +6454,29 @@ export function toggleLeftSidebar(cx = null) {
   }
 }
 
+export function toggleLeftSidebar(cx = null) {
+  const hidden = isSidebarHidden();
+  if (hidden) {
+    const winW = logicalWindowWidth();
+    if (winW > 0 && winW < 960 && isPanelOpen("panel")) {
+      closeRightPanel(cx);
+    }
+    if (cx?.timer?.after && !checking()) {
+      setShared("keep.sideAnim", "entering");
+      run("layout.show", { id: "sidebar" });
+      cx.timer.after(32, () => {
+        if (shared("keep.sideAnim") === "entering") setShared("keep.sideAnim", "open");
+      });
+    } else {
+      setShared("keep.sideAnim", "open");
+      run("layout.show", { id: "sidebar" });
+    }
+    return;
+  }
+
+  closeLeftSidebar(cx);
+}
+
 export function isPanelOpen(panelId = "panel") {
   const n = findLayoutNode(layout()?.root || layout(), panelId);
   return Boolean(n && !n.hidden);
@@ -5436,6 +6484,13 @@ export function isPanelOpen(panelId = "panel") {
 
 export function openRightPanel(tabName, cx = null) {
   const wasClosed = !isPanelOpen("panel");
+  const isClosing = shared("keep.panelAnim") === "closing";
+  if (wasClosed || isClosing) {
+    const winW = logicalWindowWidth();
+    if (winW > 0 && winW < 960 && !isSidebarHidden()) {
+      closeLeftSidebar(cx);
+    }
+  }
   setUi({ rightPanelTab: tabName });
   run("layout.select", { stack: "panel-body", child: tabName });
   if (wasClosed) {
@@ -5449,7 +6504,7 @@ export function openRightPanel(tabName, cx = null) {
       setShared("keep.panelAnim", "open");
       run("layout.show", { id: "panel" });
     }
-  } else if (shared("keep.panelAnim") === "closing") {
+  } else if (isClosing) {
     setShared("keep.panelAnim", "open");
   }
 }
@@ -5488,7 +6543,7 @@ export function handleUndoToast() {
   clearToast();
   if (act.type === "restore_thread_meta" && act.prev) {
     const machine = getTabMachine(act.tabId);
-    if (!act.prev.settled) run("tab.unsettle", { id: act.tabId });
+    if (!isDaemonConnected() && !act.prev.settled) run("tab.unsettle", { id: act.tabId });
     enqueueDaemonMutation({
       method: "thread.settle",
       params: {

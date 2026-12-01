@@ -10,6 +10,13 @@ import {
   renderAgentIcon,
   DEFAULT_SETTINGS,
   DEFAULT_WORKTREE_CLEANUP,
+  OFF_WORKTREE_CLEANUP_DEFAULTS,
+  anyCleanupRuleActive,
+  resolveCleanupRule,
+  projectOverrideKeyForProject,
+  getAllProjects,
+  isTabPendingDeletion,
+  normalizeMachineKey,
   getSettings,
   getMachineSettings,
   hasMachineOverride,
@@ -51,6 +58,8 @@ import {
   t,
   createViewScope,
   normalizeKey,
+  trackInputFocus,
+  isInputFocused,
   flexTruncateText,
   getActiveLocale,
   getLanguageSetting,
@@ -92,7 +101,7 @@ export default class KeepSettings extends View {
     this._syncingLocInputs = false;
     const initMs = getMachineSettings(this.targetMachine);
     const mkLocInput = (key, placeholder, val = initMs[key] || "") => {
-      const inp = InputState.new({ value: val, placeholder });
+      const inp = trackInputFocus(InputState.new({ value: val, placeholder }));
       inp.on("change", (_e, c2) => {
         if (this._syncingLocInputs) return;
         updateMachineSettings(this.targetMachine, { [key]: inp.value().trim() });
@@ -106,11 +115,11 @@ export default class KeepSettings extends View {
     this.scratchDirInput = mkLocInput("scratchBaseDir", "~/.herdr/scratch");
     this._scope = createViewScope(this, cx);
     this.browsingLoc = null;
-    this.browser = new FolderBrowserController();
+    this.browser = new FolderBrowserController({ scope: this._scope });
     this.handle = cx.focus_handle();
     this.browser.pathInput.on("submit", (_e, c2) => {
       const target = this.browser.pathInput.value().trim() || "~";
-      (c2 || cx).spawn(async (c3) => this.browser.navigate(target, c3));
+      this._scope?.spawn(async (c3) => this.browser.navigate(target, c3));
     });
     this.handle.focus();
     if (!checking()) {
@@ -130,7 +139,7 @@ export default class KeepSettings extends View {
     if (loc === this._locLocale) return;
     const old = this.projectsDirInput;
     const prevVal = old?.value?.() ?? getMachineSettings(this.targetMachine)?.projectsBaseDir ?? "";
-    const wasFocused = old?.is_focused?.() ?? false;
+    const wasFocused = isInputFocused(old);
     let next = null;
     try {
       next = this._mkLocInput("projectsBaseDir", t("settings.locProjectsPlaceholder"), prevVal);
@@ -687,7 +696,7 @@ export default class KeepSettings extends View {
     const hl = s.uxHighlightNeedsYou !== false;
     const ms = getMachineSettings(this.targetMachine, s);
     const isRemote = Boolean(this.targetMachine);
-    const baseRef = isRemote ? s : DEFAULT_SETTINGS;
+    const baseRef = DEFAULT_SETTINGS;
     const isAutoMod = (k) => (isRemote ? hasMachineOverride(this.targetMachine, k, s) || ms[k] !== baseRef[k] : ms[k] !== DEFAULT_SETTINGS[k]);
     const autoSteps = [null, 1, 3, 7, 14, 30, 60, 90];
     const autoIdx = autoSteps.indexOf(ms.sidebarAutoSettleAfterDays);
@@ -830,13 +839,15 @@ export default class KeepSettings extends View {
 
   renderStorage(c, s, cx) {
     const hl = s.uxHighlightNeedsYou !== false;
+    const isRemote = Boolean(this.targetMachine);
     const ms = getMachineSettings(this.targetMachine, s);
     const wc = ms.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
-    const baseAction = this.targetMachine ? s.settledThreadCleanupAction || "delete_thread" : DEFAULT_SETTINGS.settledThreadCleanupAction;
-    const baseWc = this.targetMachine ? s.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP : DEFAULT_WORKTREE_CLEANUP;
+    const baseAction = DEFAULT_SETTINGS.settledThreadCleanupAction;
+    const baseWc = DEFAULT_WORKTREE_CLEANUP;
     const st = getState();
-    const lastRun = st.cleanup?.lastRun;
+    const lastRun = isRemote ? null : st.cleanup?.lastRun;
     const running = Boolean(st.cleanup?.running);
+    const canCleanupNow = anyCleanupRuleActive(ms);
     const updateWc = (patch) => updateMachineSettings(this.targetMachine, { worktreeCleanup: { ...wc, ...patch } });
 
     const settledDayOpts = [null, 0, 1, 3, 7, 14, 30];
@@ -1064,31 +1075,49 @@ export default class KeepSettings extends View {
             )
           )
           .child(
-            this.row(
-              c,
-              "wc-keep",
-              t("settings.wcKeepTitle"),
-              t("settings.wcKeepDesc"),
-              zedSeg(
-                c,
-                "wckeep",
-                [
-                  { value: "any-local-files", label: t("settings.wcKeepAny") },
-                  { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
-                  { value: "tracked-changes", label: t("settings.wcKeepTracked") },
-                ],
-                wc.worktreeKeepWhen,
-                (v) => updateWc({ worktreeKeepWhen: v })
-              ),
-              {
-                modified: wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen,
-                highlightNeeds: hl,
-                resetAction:
-                  wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen
-                    ? () => updateWc({ worktreeKeepWhen: baseWc.worktreeKeepWhen })
-                    : null,
-              }
-            )
+            wc.worktreeKeepWhen === "never"
+              ? this.row(
+                  c,
+                  "wc-keep",
+                  t("settings.wcKeepTitle"),
+                  t("settings.wcKeepNeverReadOnly"),
+                  zedBtn(c, {
+                    id: "wc-keep-safe-reset",
+                    label: t("settings.wcKeepUncomm"),
+                    size: "xs",
+                    onClick: () => updateWc({ worktreeKeepWhen: "uncommitted-changes" }),
+                  }),
+                  {
+                    modified: true,
+                    highlightNeeds: hl,
+                    resetAction: () => updateWc({ worktreeKeepWhen: baseWc.worktreeKeepWhen }),
+                  }
+                )
+              : this.row(
+                  c,
+                  "wc-keep",
+                  t("settings.wcKeepTitle"),
+                  t("settings.wcKeepDesc"),
+                  zedSeg(
+                    c,
+                    "wckeep",
+                    [
+                      { value: "any-local-files", label: t("settings.wcKeepAny") },
+                      { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                      { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+                    ],
+                    wc.worktreeKeepWhen,
+                    (v) => updateWc({ worktreeKeepWhen: v })
+                  ),
+                  {
+                    modified: wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen,
+                    highlightNeeds: hl,
+                    resetAction:
+                      wc.worktreeKeepWhen !== baseWc.worktreeKeepWhen
+                        ? () => updateWc({ worktreeKeepWhen: baseWc.worktreeKeepWhen })
+                        : null,
+                  }
+                )
           )
           .child(
             this.row(
@@ -1108,16 +1137,195 @@ export default class KeepSettings extends View {
                 (v) => updateMachineSettings(this.targetMachine, { settledThreadCleanupAction: v })
               ),
               {
-                modified: (ms.settledThreadCleanupAction || "delete_thread") !== baseAction,
+                modified: (ms.settledThreadCleanupAction || "delete_thread") !== baseAction || (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s)),
                 highlightNeeds: hl,
                 resetAction:
-                  (ms.settledThreadCleanupAction || "delete_thread") !== baseAction
+                  (ms.settledThreadCleanupAction || "delete_thread") !== baseAction || (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s))
                     ? () => resetMachineSettings(this.targetMachine, "settledThreadCleanupAction")
                     : null,
               }
             )
           )
       )
+      .child((() => {
+        const mkTarget = normalizeMachineKey(this.targetMachine);
+        const rawOverrides = ms.projectCleanupOverrides || {};
+        const projItems = [];
+        const seenOv = new Set();
+        for (const pr of getAllProjects(st)) {
+          if (pr.isScratch || (pr.machine ?? null) !== (this.targetMachine ?? null) || !pr.folder) continue;
+          const ovKey = projectOverrideKeyForProject(pr);
+          if (!ovKey || seenOv.has(ovKey)) continue;
+          seenOv.add(ovKey);
+          projItems.push({ ovKey, name: pr.name || ovKey, folder: pr.folder });
+        }
+        for (const [k, v] of Object.entries(rawOverrides)) {
+          if (seenOv.has(k) || !v || typeof v !== "object") continue;
+          if (k.startsWith(`${mkTarget}::`)) {
+            seenOv.add(k);
+            const folderPart = k.slice(mkTarget.length + 2);
+            const label = folderPart.split("/").filter(Boolean).pop() || folderPart;
+            projItems.push({ ovKey: k, name: label, folder: folderPart });
+          }
+        }
+        const setPcRule = (ovKey, nextRule) =>
+          updateMachineSettings(this.targetMachine, { projectCleanupOverrides: { [ovKey]: nextRule } });
+
+        return v_flex()
+          .w_full()
+          .gap(0)
+          .child(zedColHead(c, t("settings.pcSection")))
+          .when(projItems.length === 0, (el) =>
+            el.child(div().px(12).py(10).text_size(UI.fsSub).text_color(c.dim).child(t("settings.pcEmpty")))
+          )
+          .children(
+            projItems.map((proj, idx) => {
+              const rawRule = rawOverrides[proj.ovKey];
+              const ovMode = !rawRule || rawRule.mode === "inherit" ? "inherit" : rawRule.mode === "off" ? "off" : "custom";
+              const effRule =
+                ovMode === "custom"
+                  ? resolveCleanupRule({ ...ms, projectCleanupOverrides: { [proj.ovKey]: rawRule } }, proj.ovKey)
+                  : { ...OFF_WORKTREE_CLEANUP_DEFAULTS, ...wc, mode: "custom" };
+              const patchPc = (patch) => setPcRule(proj.ovKey, { ...effRule, ...patch, mode: "custom" });
+              return v_flex()
+                .w_full()
+                .gap(0)
+                .child(
+                  this.row(
+                    c,
+                    `pc-mode-${idx}`,
+                    proj.name,
+                    proj.folder,
+                    zedSeg(
+                      c,
+                      `pcmode-${idx}`,
+                      [
+                        { value: "inherit", label: t("settings.pcInherit") },
+                        { value: "off", label: t("settings.pcOff") },
+                        { value: "custom", label: t("settings.pcCustom") },
+                      ],
+                      ovMode,
+                      (v) => {
+                        if (v === "inherit") setPcRule(proj.ovKey, null);
+                        else if (v === "off") setPcRule(proj.ovKey, { mode: "off" });
+                        else {
+                          const safeKeep = wc.worktreeKeepWhen === "never" ? "uncommitted-changes" : wc.worktreeKeepWhen;
+                          setPcRule(proj.ovKey, { ...OFF_WORKTREE_CLEANUP_DEFAULTS, ...wc, mode: "custom", worktreeKeepWhen: safeKeep });
+                        }
+                      }
+                    ),
+                    {
+                      modified: ovMode !== "inherit",
+                      highlightNeeds: hl,
+                      resetAction: ovMode !== "inherit" ? () => setPcRule(proj.ovKey, null) : null,
+                    }
+                  )
+                )
+                .when(ovMode === "custom", (el) =>
+                  el
+                    .child(
+                      this.row(
+                        c,
+                        `pc-del-${idx}`,
+                        t("settings.wcDelTitle"),
+                        t("settings.wcDelDesc"),
+                        zedSwitch(c, `pc-del-${idx}`, effRule.worktreeOnDelete, () => patchPc({ worktreeOnDelete: !effRule.worktreeOnDelete })),
+                        { dimOff: !effRule.worktreeOnDelete }
+                      )
+                    )
+                    .child(
+                      this.row(
+                        c,
+                        `pc-mrg-${idx}`,
+                        t("settings.wcMrgTitle"),
+                        t("settings.wcMrgDesc"),
+                        zedSwitch(c, `pc-mrg-${idx}`, effRule.worktreeOnMerge, () => patchPc({ worktreeOnMerge: !effRule.worktreeOnMerge })),
+                        { dimOff: !effRule.worktreeOnMerge }
+                      )
+                    )
+                    .child(
+                      this.row(
+                        c,
+                        `pc-stld-${idx}`,
+                        t("settings.wcStldTitle"),
+                        t("settings.wcStldDesc"),
+                        zedStepper(
+                          c,
+                          `pc-stld-${idx}`,
+                          effRule.worktreeSettledAfterDays == null
+                            ? t("common.off")
+                            : effRule.worktreeSettledAfterDays === 0
+                              ? t("time.zeroDaysNow")
+                              : t("time.daysCount", { n: effRule.worktreeSettledAfterDays }),
+                          () => patchPc({ worktreeSettledAfterDays: stepList(settledDayOpts, effRule.worktreeSettledAfterDays, -1) }),
+                          () => patchPc({ worktreeSettledAfterDays: stepList(settledDayOpts, effRule.worktreeSettledAfterDays, 1) }),
+                          76
+                        )
+                      )
+                    )
+                    .child(
+                      this.row(
+                        c,
+                        `pc-inact-${idx}`,
+                        t("settings.wcInactTitle"),
+                        t("settings.wcInactDesc"),
+                        zedStepper(
+                          c,
+                          `pc-inact-${idx}`,
+                          effRule.worktreeAfterDays == null ? t("common.off") : t("time.daysCount", { n: effRule.worktreeAfterDays }),
+                          () => patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, -1) }),
+                          () => patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, 1) }),
+                          76
+                        )
+                      )
+                    )
+                    .child(
+                      this.row(
+                        c,
+                        `pc-unch-${idx}`,
+                        t("settings.wcUnchTitle"),
+                        t("settings.wcUnchDesc"),
+                        zedSwitch(c, `pc-unch-${idx}`, effRule.worktreeUnchanged, () => patchPc({ worktreeUnchanged: !effRule.worktreeUnchanged })),
+                        { dimOff: !effRule.worktreeUnchanged }
+                      )
+                    )
+                    .child(
+                      effRule.worktreeKeepWhen === "never"
+                        ? this.row(
+                            c,
+                            `pc-keep-${idx}`,
+                            t("settings.wcKeepTitle"),
+                            t("settings.wcKeepNeverReadOnly"),
+                            zedBtn(c, {
+                              id: `pc-keep-safe-${idx}`,
+                              label: t("settings.wcKeepUncomm"),
+                              size: "xs",
+                              onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
+                            }),
+                            { modified: true, highlightNeeds: hl }
+                          )
+                        : this.row(
+                            c,
+                            `pc-keep-${idx}`,
+                            t("settings.wcKeepTitle"),
+                            t("settings.wcKeepDesc"),
+                            zedSeg(
+                              c,
+                              `pckeep-${idx}`,
+                              [
+                                { value: "any-local-files", label: t("settings.wcKeepAny") },
+                                { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                                { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+                              ],
+                              effRule.worktreeKeepWhen,
+                              (v) => patchPc({ worktreeKeepWhen: v })
+                            )
+                          )
+                    )
+                );
+            })
+          );
+      })())
       .child(
         h_flex()
           .w_full()
@@ -1153,10 +1361,10 @@ export default class KeepSettings extends View {
               id: "set-delete-now",
               label: running ? t("settings.cleanupRunning") : t("settings.cleanupBtn"),
               variant: running ? "default" : "primary",
-              disabled: running,
+              disabled: running || !canCleanupNow,
               minW: 96,
               onClick: (_e, cx) => {
-                if (running) return;
+                if (running || !canCleanupNow) return;
                 cx.spawn(async (c2) => {
                   await runStorageCleanup({ force: true, machine: this.targetMachine });
                   c2.notify();
@@ -1196,8 +1404,10 @@ export default class KeepSettings extends View {
 
   renderMemory(c, s) {
     const hl = s.uxHighlightNeedsYou !== false;
+    const isRemote = Boolean(this.targetMachine);
     const ms = getMachineSettings(this.targetMachine, s);
-    const baseRef = this.targetMachine ? s : DEFAULT_SETTINGS;
+    const baseRef = DEFAULT_SETTINGS;
+    const isMemMod = (k) => (isRemote ? hasMachineOverride(this.targetMachine, k, s) || ms[k] !== baseRef[k] : ms[k] !== DEFAULT_SETTINGS[k]);
     const graceOpts = [1, 2, 3, 5, 10, 30, 60];
     const stepGrace = (dir) => {
       const i = graceOpts.indexOf(ms.unloadGraceSeconds);
@@ -1218,10 +1428,10 @@ export default class KeepSettings extends View {
           t("settings.memUnloadDesc"),
           zedSwitch(c, "mem-unload", ms.unloadSettledWhenIdle, () => updateMachineSettings(this.targetMachine, { unloadSettledWhenIdle: !ms.unloadSettledWhenIdle })),
           {
-            modified: ms.unloadSettledWhenIdle !== baseRef.unloadSettledWhenIdle,
+            modified: isMemMod("unloadSettledWhenIdle"),
             dimOff: !ms.unloadSettledWhenIdle,
             highlightNeeds: hl,
-            resetAction: ms.unloadSettledWhenIdle !== baseRef.unloadSettledWhenIdle ? () => resetMachineSettings(this.targetMachine, "unloadSettledWhenIdle") : null,
+            resetAction: isMemMod("unloadSettledWhenIdle") ? () => resetMachineSettings(this.targetMachine, "unloadSettledWhenIdle") : null,
           }
         )
       )
@@ -1233,9 +1443,9 @@ export default class KeepSettings extends View {
           t("settings.memGraceDesc"),
           zedStepper(c, "mem-g", t("time.secondsShort", { n: ms.unloadGraceSeconds }), () => stepGrace(-1), () => stepGrace(1), 58),
           {
-            modified: ms.unloadGraceSeconds !== baseRef.unloadGraceSeconds,
+            modified: isMemMod("unloadGraceSeconds"),
             highlightNeeds: hl,
-            resetAction: ms.unloadGraceSeconds !== baseRef.unloadGraceSeconds ? () => resetMachineSettings(this.targetMachine, "unloadGraceSeconds") : null,
+            resetAction: isMemMod("unloadGraceSeconds") ? () => resetMachineSettings(this.targetMachine, "unloadGraceSeconds") : null,
           }
         )
       )
@@ -1247,10 +1457,10 @@ export default class KeepSettings extends View {
           t("settings.memSnzDesc"),
           zedSwitch(c, "mem-snz", ms.unloadSnoozedWhenIdle, () => updateMachineSettings(this.targetMachine, { unloadSnoozedWhenIdle: !ms.unloadSnoozedWhenIdle })),
           {
-            modified: ms.unloadSnoozedWhenIdle !== baseRef.unloadSnoozedWhenIdle,
+            modified: isMemMod("unloadSnoozedWhenIdle"),
             dimOff: !ms.unloadSnoozedWhenIdle,
             highlightNeeds: hl,
-            resetAction: ms.unloadSnoozedWhenIdle !== baseRef.unloadSnoozedWhenIdle ? () => resetMachineSettings(this.targetMachine, "unloadSnoozedWhenIdle") : null,
+            resetAction: isMemMod("unloadSnoozedWhenIdle") ? () => resetMachineSettings(this.targetMachine, "unloadSnoozedWhenIdle") : null,
           }
         )
       )
@@ -1262,10 +1472,10 @@ export default class KeepSettings extends View {
           t("settings.memResDesc"),
           zedSwitch(c, "mem-res", ms.autoResumeOnUnsettle, () => updateMachineSettings(this.targetMachine, { autoResumeOnUnsettle: !ms.autoResumeOnUnsettle })),
           {
-            modified: ms.autoResumeOnUnsettle !== baseRef.autoResumeOnUnsettle,
+            modified: isMemMod("autoResumeOnUnsettle"),
             dimOff: !ms.autoResumeOnUnsettle,
             highlightNeeds: hl,
-            resetAction: ms.autoResumeOnUnsettle !== baseRef.autoResumeOnUnsettle ? () => resetMachineSettings(this.targetMachine, "autoResumeOnUnsettle") : null,
+            resetAction: isMemMod("autoResumeOnUnsettle") ? () => resetMachineSettings(this.targetMachine, "autoResumeOnUnsettle") : null,
           }
         )
       );
@@ -1274,7 +1484,7 @@ export default class KeepSettings extends View {
   renderArchived(c) {
     const st = getState();
     const list = Object.values(st.threads || {})
-      .filter((m) => m.archivedAt != null)
+      .filter((m) => m.archivedAt != null && !isTabPendingDeletion(m.id))
       .sort((a, b) => (b.archivedAt || 0) - (a.archivedAt || 0));
 
     return v_flex()
@@ -1579,7 +1789,7 @@ export default class KeepSettings extends View {
                   .bg(c.blockedSurface)
                   .items_center()
                   .gap(8)
-                  .child(flexTruncateText(t("daemon.peerIncompatible", { name: m.name, code: errCode }), { size: UI.fsSub, color: c.blocked }))
+                  .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.blocked).child(t("daemon.peerIncompatible", { name: m.name, code: errCode })))
               )
             )
             .when(notInstalled && !protoMismatch, (el) =>
@@ -1591,7 +1801,7 @@ export default class KeepSettings extends View {
                   .items_center()
                   .justify_between()
                   .gap(8)
-                  .child(flexTruncateText(t("daemon.peerNotInstalledHint", { name: m.name }), { size: UI.fsSub, color: c.blocked }))
+                  .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.blocked).child(t("daemon.peerNotInstalledHint", { name: m.name })))
                   .child(
                     zedBtn(c, {
                       id: `set-m-copy-keepd-${m.name}`,
@@ -1616,13 +1826,17 @@ export default class KeepSettings extends View {
                   .items_center()
                   .gap(8)
                   .child(
-                    flexTruncateText(
-                      t("daemon.peerDisconnectedHint", {
-                        name: m.name,
-                        detail: peer?.message || peer?.error_code || peerState || "unreachable",
-                      }),
-                      { size: UI.fsSub, color: c.blocked }
-                    )
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .text_size(UI.fsSub)
+                      .text_color(c.blocked)
+                      .child(
+                        t("daemon.peerDisconnectedHint", {
+                          name: m.name,
+                          detail: peer?.message || peer?.error_code || peerState || "unreachable",
+                        })
+                      )
                   )
               )
             )
@@ -1635,7 +1849,7 @@ export default class KeepSettings extends View {
                   .items_center()
                   .justify_between()
                   .gap(8)
-                  .child(flexTruncateText(t("settings.loginRequired", { cmd: loginCmd }), { size: UI.fsSub, color: c.blocked }))
+                  .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.blocked).child(t("settings.loginRequired", { cmd: loginCmd })))
                   .child(
                     zedBtn(c, {
                       id: `set-m-copy-${m.name}`,

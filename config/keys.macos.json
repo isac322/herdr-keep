@@ -4,9 +4,11 @@
     "cmd-shift-n": "mod.open:keep-new-thread",
     "cmd-shift-o": "mod.open:keep-new-project",
     "cmd-shift-,": "mod.open:keep-settings",
-    "cmd-shift-b": "keep-sidebar.toggle_panel",
-    "cmd-shift-s": "keep-sidebar.toggle_settle",
-    "cmd-alt-z": "keep-sidebar.open_snooze",
-    "cmd-alt-p": "keep-sidebar.toggle_pin"
+    "f2": "keep-header.rename_thread",
+    "cmd-shift-r": "keep-header.rename_thread",
+    "cmd-shift-b": "keep-header.toggle_panel",
+    "cmd-shift-s": "keep-header.toggle_settle",
+    "cmd-alt-z": "keep-header.open_snooze",
+    "cmd-alt-p": "keep-header.toggle_pin"
   }
 }

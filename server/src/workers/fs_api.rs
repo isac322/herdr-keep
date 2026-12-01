@@ -1,5 +1,6 @@
 use crate::config::home_dir;
 use crate::domain::path::{canonical_path, clean_display_path, expand_tilde_nonempty};
+use crate::domain::settings::main_repo_root_from_common_dir;
 use crate::workers::git_cmd::{
     generate_safe_worktree_leaf, run_git_async, run_git_blocking, validate_git_branch_name,
     GitError,
@@ -115,7 +116,10 @@ pub fn list_dirs(
             has_more: false,
             truncated: false,
             partial: false,
-            error: Some(format!("Not a directory: {}", expanded.display())),
+            error: Some(format!(
+                "Not a directory: {}",
+                clean_display_path(&expanded)
+            )),
         };
     }
 
@@ -938,6 +942,223 @@ pub fn probe_agents() -> Value {
     })
 }
 
+fn git_worktree_list_checked_out(repo_dir: &Path) -> BTreeMap<String, String> {
+    let mut out_map = BTreeMap::new();
+    let Ok(out) = run_git_blocking(
+        Some(repo_dir),
+        &["worktree", "list", "--porcelain"],
+        Duration::from_secs(10),
+    ) else {
+        return out_map;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cur_path = String::new();
+    let mut cur_branch = String::new();
+    let mut prunable = false;
+
+    let flush = |path: &mut String,
+                 branch: &mut String,
+                 prun: &mut bool,
+                 dst: &mut BTreeMap<String, String>| {
+        if !*prun && !path.is_empty() && !branch.is_empty() {
+            dst.insert(branch.clone(), path.clone());
+        }
+        path.clear();
+        branch.clear();
+        *prun = false;
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            flush(&mut cur_path, &mut cur_branch, &mut prunable, &mut out_map);
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("worktree ") {
+            cur_path = p.trim().to_string();
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            cur_branch = b.trim().to_string();
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            prunable = true;
+        }
+    }
+    flush(&mut cur_path, &mut cur_branch, &mut prunable, &mut out_map);
+    out_map
+}
+
+fn resolve_main_repo_root(target: &Path) -> Result<(String, bool), String> {
+    let rev = run_git_blocking(
+        Some(target),
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ],
+        Duration::from_secs(10),
+    )
+    .or_else(|_| {
+        run_git_blocking(
+            Some(target),
+            &["rev-parse", "--show-toplevel", "--git-common-dir"],
+            Duration::from_secs(10),
+        )
+    });
+
+    match rev {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut lines = stdout.lines().map(str::trim).filter(|s| !s.is_empty());
+            let toplevel = lines.next().unwrap_or("").to_string();
+            let common_dir = lines.next().map(str::to_string);
+            if toplevel.is_empty() {
+                return Err("git rev-parse returned empty repository root".into());
+            }
+            if let Some(main_root) =
+                main_repo_root_from_common_dir(&toplevel, common_dir.as_deref())
+            {
+                let mr_path = Path::new(&main_root);
+                if mr_path.join(".git").exists() {
+                    return Ok((clean_display_path(&canonical_path(mr_path)), false));
+                }
+            }
+            Ok((
+                clean_display_path(&canonical_path(Path::new(&toplevel))),
+                false,
+            ))
+        }
+        Err(first_err) => {
+            // Handle bare repositories cleanly (`--show-toplevel` fails inside bare repos).
+            let bare_out = run_git_blocking(
+                Some(target),
+                &["rev-parse", "--git-common-dir"],
+                Duration::from_secs(10),
+            );
+            if let Ok(out) = bare_out {
+                let raw_cd = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !raw_cd.is_empty() {
+                    let cd_path = Path::new(&raw_cd);
+                    let abs_cd = if cd_path.is_absolute() {
+                        cd_path.to_path_buf()
+                    } else {
+                        target.join(cd_path)
+                    };
+                    return Ok((clean_display_path(&canonical_path(&abs_cd)), true));
+                }
+            }
+            Err(first_err.best_message())
+        }
+    }
+}
+
+pub fn list_branches(folder: &str) -> Value {
+    let Some(exp) = expand_tilde_nonempty(folder) else {
+        return json!({
+            "ok": false,
+            "isGit": false,
+            "error": "Folder path is empty",
+            "branches": [],
+        });
+    };
+    if !exp.is_dir() {
+        return json!({
+            "ok": false,
+            "isGit": false,
+            "error": format!("Not a directory: {}", clean_display_path(&exp)),
+            "branches": [],
+        });
+    }
+    let Ok((repo_root, _is_bare)) = resolve_main_repo_root(&exp) else {
+        return json!({
+            "ok": true,
+            "isGit": false,
+            "current": Value::Null,
+            "defaultBranch": Value::Null,
+            "branches": [],
+        });
+    };
+
+    let checked_out = git_worktree_list_checked_out(Path::new(&repo_root));
+    let mut branches: Vec<Value> = Vec::new();
+    let mut current: Option<String> = None;
+
+    if let Ok(refs_out) = run_git_blocking(
+        Some(Path::new(&repo_root)),
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)\t%(HEAD)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+        Duration::from_secs(8),
+    ) {
+        for raw_line in String::from_utf8_lossy(&refs_out.stdout).lines() {
+            let mut parts = raw_line.splitn(2, '\t');
+            let full_ref = parts.next().unwrap_or("").trim();
+            let head_mark = parts.next().unwrap_or("").trim();
+            if full_ref.is_empty() {
+                continue;
+            }
+            if let Some(local_name) = full_ref.strip_prefix("refs/heads/") {
+                let is_cur = head_mark == "*";
+                if is_cur && current.is_none() {
+                    current = Some(local_name.to_string());
+                }
+                let wt_in = checked_out.get(full_ref).cloned();
+                branches.push(json!({
+                    "name": local_name,
+                    "shortName": local_name,
+                    "ref": full_ref,
+                    "remote": Value::Null,
+                    "kind": "local",
+                    "isCurrent": is_cur,
+                    "checkedOutIn": wt_in,
+                }));
+            } else if let Some(remote_full) = full_ref.strip_prefix("refs/remotes/") {
+                let Some((remote, short_br)) = remote_full.split_once('/') else {
+                    continue;
+                };
+                if short_br == "HEAD" || short_br.is_empty() {
+                    continue;
+                }
+                branches.push(json!({
+                    "name": remote_full,
+                    "shortName": short_br,
+                    "ref": full_ref,
+                    "remote": remote,
+                    "kind": "remote",
+                    "isCurrent": false,
+                    "checkedOutIn": Value::Null,
+                }));
+            }
+        }
+    }
+
+    let default_branch = run_git_blocking(
+        Some(Path::new(&repo_root)),
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+        Duration::from_secs(4),
+    )
+    .ok()
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    json!({
+        "ok": true,
+        "isGit": true,
+        "repoRoot": repo_root,
+        "current": current,
+        "defaultBranch": default_branch,
+        "branches": branches,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_thread_workspace(
     folder: &str,
@@ -1004,25 +1225,18 @@ pub fn prepare_thread_workspace(
         if target_folder.is_empty() {
             return json!({ "ok": false, "error": "Target workspace folder is empty" });
         }
-        let repo_root = match run_git_blocking(
-            Some(Path::new(&target_folder)),
-            &["rev-parse", "--show-toplevel"],
-            Duration::from_secs(10),
-        ) {
-            Ok(top_out) => {
-                let s = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
-                if s.is_empty() {
-                    return json!({ "ok": false, "error": "git rev-parse returned empty repository root" });
-                }
-                s
-            }
-            Err(e) => {
+        let (repo_root, is_bare) = match resolve_main_repo_root(Path::new(&target_folder)) {
+            Ok(pair) => pair,
+            Err(msg) => {
                 return json!({
                     "ok": false,
-                    "error": format!("Failed to locate git repository at {}: {}", target_folder, e.best_message()),
+                    "error": format!("Failed to locate git repository at {}: {}", target_folder, msg),
                 });
             }
         };
+        if !is_bare {
+            base_project_folder = repo_root.clone();
+        }
 
         let repo_name = Path::new(&repo_root)
             .file_name()
@@ -1038,12 +1252,85 @@ pub fn prepare_thread_workspace(
             rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut b);
             hex::encode(b)
         };
-        let safe_branch = match branch_name.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw_br) => match validate_git_branch_name(raw_br) {
-                Ok(valid) => valid,
-                Err(e) => return json!({ "ok": false, "error": e.best_message() }),
-            },
-            None => format!("keep/{}-{}", ts_secs, rand_hex),
+
+        let explicit_branch = branch_name.map(str::trim).filter(|s| !s.is_empty());
+        let (safe_branch, attach_existing_local, remote_track_ref) = match explicit_branch {
+            Some(raw_input) => {
+                let normalized_input = raw_input
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| raw_input.strip_prefix("refs/remotes/"))
+                    .unwrap_or(raw_input);
+                let valid = match validate_git_branch_name(normalized_input) {
+                    Ok(v) => v,
+                    Err(e) => return json!({ "ok": false, "error": e.best_message() }),
+                };
+
+                let checked_out = git_worktree_list_checked_out(Path::new(&repo_root));
+                let mut local_refs = BTreeSet::new();
+                let mut remote_refs = BTreeSet::new();
+                if let Ok(refs_out) = run_git_blocking(
+                    Some(Path::new(&repo_root)),
+                    &[
+                        "for-each-ref",
+                        "--format=%(refname)",
+                        "refs/heads",
+                        "refs/remotes",
+                    ],
+                    Duration::from_secs(8),
+                ) {
+                    for line in String::from_utf8_lossy(&refs_out.stdout).lines() {
+                        let r = line.trim();
+                        if let Some(l) = r.strip_prefix("refs/heads/") {
+                            local_refs.insert(l.to_string());
+                        } else if let Some(rem) = r.strip_prefix("refs/remotes/") {
+                            if !rem.ends_with("/HEAD") {
+                                remote_refs.insert(rem.to_string());
+                            }
+                        }
+                    }
+                }
+
+                let explicit_remote = raw_input.starts_with("refs/remotes/");
+                if !explicit_remote && local_refs.contains(&valid) {
+                    if let Some(wt_dir) = checked_out.get(&format!("refs/heads/{}", valid)) {
+                        return json!({
+                            "ok": false,
+                            "error": format!(
+                                "Branch '{}' is already checked out in worktree '{}'",
+                                valid, wt_dir
+                            ),
+                        });
+                    }
+                    (valid, true, None)
+                } else if remote_refs.contains(&valid) {
+                    let short_br = valid
+                        .split_once('/')
+                        .map(|(_, b)| b.to_string())
+                        .unwrap_or_else(|| valid.clone());
+                    if local_refs.contains(&short_br) {
+                        if let Some(wt_dir) = checked_out.get(&format!("refs/heads/{}", short_br)) {
+                            return json!({
+                                "ok": false,
+                                "error": format!(
+                                    "Local branch '{}' already exists and is checked out in '{}'",
+                                    short_br, wt_dir
+                                ),
+                            });
+                        }
+                        return json!({
+                            "ok": false,
+                            "error": format!(
+                                "Local branch '{}' already exists; choose the local branch or pick a distinct name",
+                                short_br
+                            ),
+                        });
+                    }
+                    (short_br, false, Some(format!("refs/remotes/{}", valid)))
+                } else {
+                    (valid, false, None)
+                }
+            }
+            None => (format!("keep/{}-{}", ts_secs, rand_hex), false, None),
         };
 
         let wt_root = resolve_base("worktreeBaseDir", ".keep-worktrees");
@@ -1057,11 +1344,35 @@ pub fn prepare_thread_workspace(
         let leaf = generate_safe_worktree_leaf(&safe_branch.replace('/', "-"), ts_secs, &rand_hex);
         let wt_path = wt_base.join(leaf);
         let wt_path_str = wt_path.to_string_lossy().into_owned();
-        if let Err(e) = run_git_blocking(
-            Some(Path::new(&repo_root)),
-            &["worktree", "add", "-b", &safe_branch, "--", &wt_path_str],
-            Duration::from_secs(30),
-        ) {
+        let git_res = if attach_existing_local {
+            run_git_blocking(
+                Some(Path::new(&repo_root)),
+                &["worktree", "add", "--", &wt_path_str, &safe_branch],
+                Duration::from_secs(30),
+            )
+        } else if let Some(ref rem_ref) = remote_track_ref {
+            run_git_blocking(
+                Some(Path::new(&repo_root)),
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &safe_branch,
+                    "--track",
+                    "--",
+                    &wt_path_str,
+                    rem_ref,
+                ],
+                Duration::from_secs(30),
+            )
+        } else {
+            run_git_blocking(
+                Some(Path::new(&repo_root)),
+                &["worktree", "add", "-b", &safe_branch, "--", &wt_path_str],
+                Duration::from_secs(30),
+            )
+        };
+        if let Err(e) = git_res {
             return json!({
                 "ok": false,
                 "error": format!("Failed to create git worktree: {}", e.best_message()),
@@ -1511,5 +1822,154 @@ mod tests {
             dir.path(),
         );
         assert_eq!(bad_branch["ok"], json!(false));
+
+        // Nonexistent folder for list_dirs returns explicit Not a directory error
+        let missing_dir = dir.path().join("does-not-exist");
+        let missing_res = list_dirs(&missing_dir.to_string_lossy(), false, 0, 50, "");
+        assert!(missing_res
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Not a directory:"));
+    }
+
+    fn git_sync(dir: &Path, args: &[&str]) {
+        let mut full_args = vec!["-c", "commit.gpgsign=false"];
+        full_args.extend_from_slice(args);
+        let out = std::process::Command::new("git")
+            .args(&full_args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "QA")
+            .env("GIT_AUTHOR_EMAIL", "qa@example.com")
+            .env("GIT_COMMITTER_NAME", "QA")
+            .env("GIT_COMMITTER_EMAIL", "qa@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn linked_worktree_parent_existing_branch_checked_out_conflict_and_multi_remote_list_branches()
+    {
+        let tmp = TempDir::new().unwrap();
+        let origin_bare = tmp.path().join("origin.git");
+        let upstream_bare = tmp.path().join("upstream.git");
+        let repo = tmp.path().join("app-main");
+        fs::create_dir_all(&origin_bare).unwrap();
+        fs::create_dir_all(&upstream_bare).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        git_sync(&origin_bare, &["init", "--bare"]);
+        git_sync(&upstream_bare, &["init", "--bare"]);
+
+        git_sync(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "1\n").unwrap();
+        git_sync(&repo, &["add", "a.txt"]);
+        git_sync(&repo, &["commit", "-m", "init"]);
+        git_sync(&repo, &["branch", "local-only"]);
+        git_sync(&repo, &["branch", "remote-feature"]);
+        git_sync(
+            &repo,
+            &["remote", "add", "origin", origin_bare.to_str().unwrap()],
+        );
+        git_sync(
+            &repo,
+            &["remote", "add", "upstream", upstream_bare.to_str().unwrap()],
+        );
+        git_sync(&repo, &["push", "origin", "main", "remote-feature"]);
+        git_sync(&repo, &["push", "upstream", "main"]);
+        git_sync(&repo, &["branch", "-D", "remote-feature"]);
+        git_sync(&repo, &["fetch", "--all"]);
+
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "worktreeBaseDir".into(),
+            json!(tmp.path().join("wt-root").to_string_lossy()),
+        );
+
+        // 1. list_branches distinguishes multi-remote refs cleanly
+        let br_list = list_branches(&repo.to_string_lossy());
+        assert_eq!(br_list["ok"], json!(true));
+        assert_eq!(br_list["isGit"], json!(true));
+        let names: Vec<&str> = br_list["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert!(names.contains(&"main"));
+        assert!(names.contains(&"local-only"));
+        assert!(names.contains(&"origin/remote-feature"));
+        assert!(names.contains(&"upstream/main"));
+
+        // 2. Checked-out branch (`main`) returns clear error
+        let clash = prepare_thread_workspace(
+            &repo.to_string_lossy(),
+            Some("worktree"),
+            Some("main"),
+            false,
+            None,
+            None,
+            None,
+            &settings,
+            tmp.path(),
+        );
+        assert_eq!(clash["ok"], json!(false));
+        assert!(clash["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already checked out"));
+
+        // 3. Existing local branch attaches without `-b`
+        let attached = prepare_thread_workspace(
+            &repo.to_string_lossy(),
+            Some("worktree"),
+            Some("local-only"),
+            false,
+            None,
+            None,
+            None,
+            &settings,
+            tmp.path(),
+        );
+        assert_eq!(attached["ok"], json!(true));
+        let wt_local_folder = attached["folder"].as_str().unwrap().to_string();
+        assert_eq!(
+            attached["baseProjectFolder"].as_str().unwrap(),
+            clean_display_path(&canonical_path(&repo))
+        );
+
+        // 4. Creating worktree from inside linked worktree resolves main repo root (`baseProjectFolder` = `app-main`)
+        let from_wt = prepare_thread_workspace(
+            &wt_local_folder,
+            Some("worktree"),
+            Some("origin/remote-feature"),
+            false,
+            None,
+            None,
+            None,
+            &settings,
+            tmp.path(),
+        );
+        assert_eq!(from_wt["ok"], json!(true));
+        assert_eq!(
+            from_wt["baseProjectFolder"].as_str().unwrap(),
+            clean_display_path(&canonical_path(&repo))
+        );
+        let tracked_wt = PathBuf::from(from_wt["folder"].as_str().unwrap());
+        let br_head = run_git_blocking(
+            Some(&tracked_wt),
+            &["branch", "--show-current"],
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&br_head.stdout).trim(),
+            "remote-feature"
+        );
     }
 }
