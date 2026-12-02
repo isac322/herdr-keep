@@ -18,6 +18,46 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 const EVENT_LOG_RING_LIMIT: i64 = 2000;
+/// Push SHAs kept per tracked branch; enough to match a PR head after force-pushes and follow-up commits.
+const PENDING_PR_MAX_SHAS: usize = 50;
+const PENDING_PR_SELECT: &str = "SELECT tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at FROM thread_pending_prs";
+/// Additive table (no `user_version` bump): branches each thread pushed and the PRs they resolved to.
+const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS thread_pending_prs (
+    tab_id          TEXT NOT NULL REFERENCES threads(tab_id) ON DELETE CASCADE,
+    repo            TEXT NOT NULL,
+    branch          TEXT NOT NULL,
+    shas_json       TEXT NOT NULL DEFAULT '[]',
+    first_pushed_at INTEGER NOT NULL,
+    last_pushed_at  INTEGER NOT NULL,
+    pr_number       INTEGER,
+    pr_state        TEXT,
+    pr_url          TEXT,
+    checked_at      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (tab_id, repo, branch)
+);";
+
+/// One branch a thread pushed, plus the pull request it resolved to (if any yet).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingPrRow {
+    pub tab_id: String,
+    /// `gh --repo` spec: `HOST/OWNER/REPO`.
+    pub repo: String,
+    pub branch: String,
+    pub shas: Vec<String>,
+    pub first_pushed_at: i64,
+    pub last_pushed_at: i64,
+    pub pr_number: Option<i64>,
+    pub pr_state: Option<String>,
+    pub pr_url: Option<String>,
+    pub checked_at: i64,
+}
+
+impl PendingPrRow {
+    /// The tracked PR reached a final state (merged or closed).
+    pub fn is_terminal(&self) -> bool {
+        self.pr_number.is_some() && matches!(self.pr_state.as_deref(), Some("MERGED" | "CLOSED"))
+    }
+}
 
 pub const DEFAULT_WORKTREE_CLEANUP_JSON: &str = r#"{
   "mode": "custom",
@@ -491,6 +531,7 @@ impl Store {
                     deleted_at INTEGER NOT NULL
                  );"
             ))?;
+            conn.execute_batch(THREAD_PENDING_PRS_DDL)?;
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')",
                 [],
@@ -684,6 +725,7 @@ impl Store {
         if !reclaim_tids.is_empty() {
             *self.startup_reclaim_terminals.lock().unwrap() = reclaim_tids;
         }
+        conn.execute_batch(THREAD_PENDING_PRS_DDL)?;
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')",
             [],
@@ -1256,6 +1298,182 @@ impl Store {
             .optional()?;
         span.record("found", found.is_some());
         Ok(found)
+    }
+
+    /// Records one `git push` of `branch` to `repo` made from inside `tab_id`.
+    /// Returns `false` (nothing written) when the thread row does not exist yet, so callers can retry later.
+    /// A push onto a branch whose tracked PR already merged/closed starts a fresh tracking cycle.
+    pub fn record_pending_push(
+        &self,
+        tab_id: &str,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+        pushed_at: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let thread_exists = tx
+            .query_row(
+                "SELECT 1 FROM threads WHERE tab_id = ?1",
+                params![tab_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !thread_exists {
+            return Ok(false);
+        }
+        let existing = tx
+            .query_row(
+                &format!("{PENDING_PR_SELECT} WHERE tab_id = ?1 AND repo = ?2 AND branch = ?3"),
+                params![tab_id, repo, branch],
+                Self::row_to_pending_pr,
+            )
+            .optional()?;
+        let next = match existing {
+            Some(mut row) if !row.is_terminal() => {
+                if !row.shas.iter().any(|s| s == sha) {
+                    row.shas.push(sha.to_string());
+                    let excess = row.shas.len().saturating_sub(PENDING_PR_MAX_SHAS);
+                    row.shas.drain(..excess);
+                }
+                row.last_pushed_at = row.last_pushed_at.max(pushed_at);
+                row
+            }
+            _ => PendingPrRow {
+                tab_id: tab_id.to_string(),
+                repo: repo.to_string(),
+                branch: branch.to_string(),
+                shas: vec![sha.to_string()],
+                first_pushed_at: pushed_at,
+                last_pushed_at: pushed_at,
+                pr_number: None,
+                pr_state: None,
+                pr_url: None,
+                checked_at: 0,
+            },
+        };
+        tx.execute(
+            "INSERT INTO thread_pending_prs
+                (tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(tab_id, repo, branch) DO UPDATE SET
+                shas_json = excluded.shas_json,
+                first_pushed_at = excluded.first_pushed_at,
+                last_pushed_at = excluded.last_pushed_at,
+                pr_number = excluded.pr_number,
+                pr_state = excluded.pr_state,
+                pr_url = excluded.pr_url,
+                checked_at = excluded.checked_at",
+            params![
+                next.tab_id,
+                next.repo,
+                next.branch,
+                serde_json::to_string(&next.shas)?,
+                next.first_pushed_at,
+                next.last_pushed_at,
+                next.pr_number,
+                next.pr_state,
+                next.pr_url,
+                next.checked_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn row_to_pending_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingPrRow> {
+        let shas_json: String = r.get(3)?;
+        Ok(PendingPrRow {
+            tab_id: r.get(0)?,
+            repo: r.get(1)?,
+            branch: r.get(2)?,
+            shas: serde_json::from_str(&shas_json).unwrap_or_default(),
+            first_pushed_at: r.get(4)?,
+            last_pushed_at: r.get(5)?,
+            pr_number: r.get(6)?,
+            pr_state: r.get(7)?,
+            pr_url: r.get(8)?,
+            checked_at: r.get(9)?,
+        })
+    }
+
+    pub fn list_pending_prs(&self) -> Result<Vec<PendingPrRow>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(&format!(
+            "{PENDING_PR_SELECT} ORDER BY tab_id, repo, branch"
+        ))?;
+        let rows = stmt.query_map([], Self::row_to_pending_pr)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn has_pending_prs(&self) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT 1 FROM thread_pending_prs LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Stores the latest PR lookup for one tracked push. Only touches the row when its push history is unchanged
+    /// (`last_pushed_at` guard), so a push that lands during a slow `gh` lookup is never overwritten.
+    pub fn update_pending_pr_lookup(
+        &self,
+        row: &PendingPrRow,
+        pr_number: Option<i64>,
+        pr_state: Option<&str>,
+        pr_url: Option<&str>,
+        checked_at: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE thread_pending_prs
+             SET pr_number = ?5, pr_state = ?6, pr_url = ?7, checked_at = ?8
+             WHERE tab_id = ?1 AND repo = ?2 AND branch = ?3 AND last_pushed_at = ?4",
+            params![
+                row.tab_id,
+                row.repo,
+                row.branch,
+                row.last_pushed_at,
+                pr_number,
+                pr_state,
+                pr_url,
+                checked_at
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_pending_pr(&self, row: &PendingPrRow) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM thread_pending_prs
+             WHERE tab_id = ?1 AND repo = ?2 AND branch = ?3 AND last_pushed_at = ?4",
+            params![row.tab_id, row.repo, row.branch, row.last_pushed_at],
+        )?;
+        Ok(())
+    }
+
+    /// Drops the tab's finished PRs and pushes that never got a PR (`last_pushed_at < stale_before`).
+    /// Pushes that arrived after the settle decision stay tracked as new work.
+    pub fn clear_finished_pending_prs(
+        &self,
+        tab_id: &str,
+        stale_before: i64,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "DELETE FROM thread_pending_prs
+             WHERE tab_id = ?1
+               AND ((pr_number IS NOT NULL AND pr_state IN ('MERGED', 'CLOSED'))
+                    OR (pr_number IS NULL AND last_pushed_at < ?2))",
+            params![tab_id, stale_before],
+        )?)
     }
 
     fn list_deleted_tabs_conn(conn: &Connection) -> Result<Vec<String>, StoreError> {

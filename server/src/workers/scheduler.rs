@@ -12,6 +12,7 @@ use crate::store::{now_ms, MutationPolicy, Store};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
+use crate::workers::pending_prs::{summarize_pending, TabPendingSummary};
 use crate::workers::reconciler::{
     delete_local_thread_locked, normalize_pane_status, reconcile_local_once,
     resume_local_thread_locked, sync_tab_settled_in_doc_value, unload_local_thread_locked,
@@ -29,9 +30,34 @@ pub struct DeadlineEvalCtx {
     pub snap: CoreSnapshot,
     pub settings: Map<String, Value>,
     pub threads: BTreeMap<String, ThreadRecord>,
-    pub git_cache: BTreeMap<String, GitInfoRecord>,
 }
 
+fn auto_settle_on_merge_setting(settings: &Map<String, Value>) -> bool {
+    settings
+        .get("sidebarAutoSettleOnMerge")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+fn keep_open_prs_setting(settings: &Map<String, Value>) -> bool {
+    settings
+        .get("sidebarAutoSettleKeepPullRequests")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Pending PRs feed both the merge settle and the "keep threads with an open PR" inactivity guard.
+fn pending_prs_needed(settings: &Map<String, Value>) -> bool {
+    auto_settle_on_merge_setting(settings) || keep_open_prs_setting(settings)
+}
+
+fn pr_settle_reason_of(p: &TabPendingSummary) -> Option<&'static str> {
+    p.ready.then_some(if p.any_merged {
+        "pr_merged"
+    } else {
+        "pr_closed"
+    })
+}
 pub(crate) fn resolve_thread_cwd(
     meta: &ThreadRecord,
     tab_panes: &[&CorePane],
@@ -542,16 +568,19 @@ pub async fn evaluate_deadlines_with_ctx(
         let mut woken_count = 0_i64;
         let mut unloaded_count = 0_i64;
         let now = now_ms();
-        let (settings, snap, threads, git_cache) = match shared_ctx {
-            Some(ctx) => (ctx.settings, ctx.snap, ctx.threads, ctx.git_cache),
+        let (settings, snap, threads) = match shared_ctx {
+            Some(ctx) => (ctx.settings, ctx.snap, ctx.threads),
             None => (
                 store.get_settings_map().unwrap_or_default(),
                 core_client.snapshot().await,
                 store.list_threads().unwrap_or_default(),
-                store.list_git_cache().unwrap_or_default(),
             ),
         };
-        let pr_cache = store.list_pr_cache().unwrap_or_default();
+        let pending_prs = if pending_prs_needed(&settings) {
+            summarize_pending(&store.list_pending_prs().unwrap_or_default(), now)
+        } else {
+            BTreeMap::new()
+        };
 
         let grace_ms = settings
             .get("unloadGraceSeconds")
@@ -571,10 +600,7 @@ pub async fn evaluate_deadlines_with_ctx(
             .get("autoResumeOnUnsettle")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let auto_settle_on_merge = settings
-            .get("sidebarAutoSettleOnMerge")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let auto_settle_on_merge = auto_settle_on_merge_setting(&settings);
         let auto_settle_days = match settings.get("sidebarAutoSettleAfterDays") {
             Some(Value::Null) => None,
             Some(v) => v.as_i64().filter(|&d| d > 0),
@@ -585,10 +611,7 @@ pub async fn evaluate_deadlines_with_ctx(
             .and_then(|v| v.as_i64())
             .unwrap_or(2000)
             .clamp(0, 60_000);
-        let keep_prs = settings
-            .get("sidebarAutoSettleKeepPullRequests")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let keep_prs = keep_open_prs_setting(&settings);
 
         let mut next_deadline: Option<i64> = None;
         let mut push_dl = |ts: i64| {
@@ -601,7 +624,6 @@ pub async fn evaluate_deadlines_with_ctx(
             if sp.machine.is_some() {
                 continue;
             }
-            let norm_sp = normalize_folder(&sp.folder);
             for tab in &sp.tabs {
                 let Some(m) = threads.get(&tab.id).cloned() else {
                     continue;
@@ -620,19 +642,7 @@ pub async fn evaluate_deadlines_with_ctx(
                         push_dl(left_at + hysteresis_ms);
                     }
                 }
-                let cwd = resolve_thread_cwd(&m, &tab_panes, &sp.folder);
-                let norm_cwd = normalize_folder(&cwd);
-                let gi = git_cache
-                    .get(&format!("local::{}", norm_cwd))
-                    .or_else(|| git_cache.get(&format!("local::{}", cwd)))
-                    .or_else(|| git_cache.get(&format!("local::{}", norm_sp)));
-                let pr = gi.and_then(|g| {
-                    g.branch.as_ref().and_then(|b| {
-                        pr_cache
-                            .get(&format!("local::{}::{}", normalize_folder(&g.root), b))
-                            .or_else(|| pr_cache.get(&format!("local::{}::{}", g.root, b)))
-                    })
-                });
+                let pending = pending_prs.get(&tab.id);
                 let tctx = TransitionCtx {
                     now_ms: now,
                     working_hysteresis_ms: hysteresis_ms,
@@ -647,20 +657,10 @@ pub async fn evaluate_deadlines_with_ctx(
                         push_dl(until);
                     }
                 }
-                let pr_settle_reason = if auto_settle_on_merge
-                    && !m.settled
-                    && m.pinned_at.is_none()
-                    && m.archived_at.is_none()
-                    && !is_busy
-                    && !is_snoozed
-                {
-                    pr.filter(|p| !p.none)
-                        .and_then(|p| p.state.as_deref())
-                        .and_then(|st_str| match st_str {
-                            "MERGED" => Some("pr_merged"),
-                            "CLOSED" => Some("pr_closed"),
-                            _ => None,
-                        })
+                // Settle only on PRs this thread pushed itself, and only once it is idle: a busy thread keeps
+                // its pending list and settles on the first tick after it goes idle.
+                let pr_settle_reason = if auto_settle_on_merge && !is_busy {
+                    pending.and_then(pr_settle_reason_of)
                 } else {
                     None
                 };
@@ -675,10 +675,7 @@ pub async fn evaluate_deadlines_with_ctx(
                     if let Some(days) = auto_settle_days {
                         let due = m.last_activity_at + days * 86_400_000;
                         if due <= now {
-                            let has_open_pr = keep_prs
-                                && pr
-                                    .map(|p| !p.none && p.state.as_deref() == Some("OPEN"))
-                                    .unwrap_or(false);
+                            let has_open_pr = keep_prs && pending.is_some_and(|p| p.open);
                             days_settle_due = !has_open_pr;
                         } else {
                             push_dl(due);
@@ -716,6 +713,21 @@ pub async fn evaluate_deadlines_with_ctx(
                 let tab_guard = tab_locks.lock(&tab.id).await;
                 let Some(mut cur_m) = store.get_thread(&tab.id).ok().flatten() else {
                     continue;
+                };
+                // The pre-lock summary can predate a push the reconciler recorded since (ingest takes this
+                // lock), so settle on PRs only if the tab's rows, re-read under the lock, still all finished.
+                let pr_settle_reason = if pr_settle_reason.is_some() {
+                    let rows: Vec<_> = store
+                        .list_pending_prs()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|r| r.tab_id == tab.id)
+                        .collect();
+                    summarize_pending(&rows, now)
+                        .get(&tab.id)
+                        .and_then(pr_settle_reason_of)
+                } else {
+                    None
                 };
 
                 // 1. Wake snoozed threads (+ atomic CompoundResume on F-05 if unloaded & autoResumeOnUnsettle).
@@ -774,16 +786,16 @@ pub async fn evaluate_deadlines_with_ctx(
                     }
                 }
 
-                // 2 & 3. Auto-settle (PR merged/closed or inactive days) + sync `tab.settled` in docs.json.
+                // 2 & 3. Auto-settle (pending PRs finished or inactive days) + sync `tab.settled` in docs.json.
                 let settle_reason = pr_settle_reason
                     .map(str::to_string)
                     .or_else(|| days_settle_due.then(|| "inactive".to_string()));
                 if let Some(reason) = settle_reason {
-                    if !cur_m.settled
+                    let settleable = !cur_m.settled
                         && cur_m.pinned_at.is_none()
                         && cur_m.archived_at.is_none()
-                        && !(cur_m.snoozed_until.is_some() && !cur_m.woke_from_snooze)
-                    {
+                        && !(cur_m.snoozed_until.is_some() && !cur_m.woke_from_snooze);
+                    if settleable {
                         if let Ok((updated_rec, Some(_))) = store.transition_thread(
                             core_id,
                             &tab.id,
@@ -815,6 +827,14 @@ pub async fn evaluate_deadlines_with_ctx(
                             }
                         }
                     }
+                }
+                // Finished PRs are consumed once: whether they settled the thread or the user had already
+                // pinned/settled/snoozed it, the list is cleared so a later unsettle/resume is never undone.
+                if pr_settle_reason.is_some() {
+                    let _ = store.clear_finished_pending_prs(
+                        &tab.id,
+                        now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS,
+                    );
                 }
 
                 // 4. Headless idle unload
@@ -864,6 +884,41 @@ pub async fn evaluate_deadlines_with_ctx(
     .await
 }
 
+/// Polls GitHub only for PRs that threads pushed themselves (`thread_pending_prs`), every `prPollSeconds`.
+/// With no tracked pushes this is a single `SELECT ... LIMIT 1` per interval and no `gh` calls. A status change
+/// wakes the scheduler, which settles threads whose tracked PRs all finished.
+fn spawn_pending_pr_poller(
+    store: Arc<Store>,
+    wake_notify: Arc<Notify>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let settings = store.get_settings_map().unwrap_or_default();
+            let poll_ms = settings
+                .get("prPollSeconds")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(60)
+                .clamp(5, 3600)
+                * 1000;
+            if pending_prs_needed(&settings)
+                && store.has_pending_prs().unwrap_or(false)
+                && crate::workers::pending_prs::refresh_pending_prs(&store).await
+            {
+                wake_notify.notify_one();
+            }
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(poll_ms as u64)) => {}
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_background_loop(
     store: Arc<Store>,
@@ -876,6 +931,11 @@ pub fn spawn_background_loop(
     wake_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    spawn_pending_pr_poller(
+        Arc::clone(&store),
+        Arc::clone(&wake_notify),
+        shutdown.clone(),
+    );
     tokio::spawn(async move {
         let mut core_rx = core_client.subscribe_updates();
         let mut last_pr_poll_ms = now_ms();
@@ -1931,5 +1991,318 @@ mod tests {
         assert!(store.get_thread("tb-unknown").unwrap().is_some());
         assert!(store.get_thread("tb-ahead").unwrap().is_some());
         assert!(store.get_thread("tb-dirty").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn pending_prs_settle_only_own_finished_prs_when_idle_and_unsettle_sticks() {
+        use crate::protocol::domain::{GitInfoRecord, PrInfoRecord, ThreadRecord};
+        use crate::workers::pending_prs::ingest_push_labels;
+
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let mut patch = Map::new();
+        patch.insert("unloadSettledWhenIdle".into(), Value::Bool(false));
+        store.update_settings_patch(&patch).expect("settings");
+
+        let tab = |id: &str, term: &str| json!({ "id": id, "name": id, "root": { "id": format!("p-{id}"), "type": "block", "content": { "terminal": term } } });
+        let push_label = json!({
+            "repo": "github.com/o/r", "branch": "feat-own", "sha": "sha-own", "at": 1_000
+        })
+        .to_string();
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp/demo", "tabs": [
+                tab("tb-guess", "t-guess"), tab("tb-own", "t-own"), tab("tb-busy", "t-busy"), tab("tb-mixed", "t-mixed")
+            ] }] }),
+            vec![
+                json!({ "address": "t-guess", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-own", "status": "idle", "term_state": "live", "cwd": "/tmp/demo",
+                        "labels": { "keep.push.1-1-0": push_label, "keep.agent": "claude" } }),
+                json!({ "address": "t-busy", "status": "working", "term_state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-mixed", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let events = EventBus::new(32);
+        let tab_locks = TabLockRegistry::new();
+        let now = now_ms();
+        let active = |id: &str| ThreadRecord {
+            id: id.into(),
+            space_id: "sp1".into(),
+            title: id.into(),
+            title_source: "manual".into(),
+            created_at: now,
+            updated_at: now,
+            last_activity_at: now,
+            last_status: "idle".into(),
+            dormant_pane_synced: true,
+            ..Default::default()
+        };
+        for id in ["tb-guess", "tb-own", "tb-busy", "tb-mixed"] {
+            store.upsert_thread(&active(id)).unwrap();
+        }
+
+        // Reported bug: the folder's branch already has a merged PR the thread never pushed. Must not settle.
+        store
+            .upsert_git_cache_if_changed(&GitInfoRecord {
+                cwd: "/tmp/demo".into(),
+                machine: None,
+                canonical_cwd: None,
+                checked_at: now,
+                is_git: true,
+                root: "/tmp/demo".into(),
+                common_dir: Some("/tmp/demo/.git".into()),
+                branch: Some("feat-old".into()),
+                is_worktree: false,
+                dirty: false,
+                ahead_count: 0,
+                ahead_known: true,
+            })
+            .unwrap();
+        store
+            .upsert_pr_cache(&PrInfoRecord {
+                root: "/tmp/demo".into(),
+                branch: "feat-old".into(),
+                machine: None,
+                checked_at: now,
+                none: false,
+                number: Some(1383),
+                title: Some("old".into()),
+                url: None,
+                state: Some("MERGED".into()),
+                is_draft: Some(false),
+                head_ref_name: Some("feat-old".into()),
+                base_ref_name: Some("main".into()),
+                additions: None,
+                deletions: None,
+            })
+            .unwrap();
+
+        // Push labels from the hook become pending rows and are removed from the terminal.
+        let snap = core_client.snapshot().await;
+        let own_panes: Vec<&CorePane> = snap.panes.iter().filter(|p| p.tab == "tb-own").collect();
+        assert_eq!(
+            ingest_push_labels(&store, &core_client, &snap, "tb-own", &own_panes).await,
+            1
+        );
+        let labels = mock.state.lock().unwrap().terminals["t-own"]["labels"].clone();
+        assert!(labels.get("keep.push.1-1-0").is_none(), "{labels}");
+        assert_eq!(labels["keep.agent"], "claude");
+
+        let resolve = |tab: &str, branch: &str, number: i64, state: &str| {
+            store
+                .record_pending_push(tab, "github.com/o/r", branch, "s", now)
+                .unwrap();
+            let row = store
+                .list_pending_prs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.tab_id == tab && r.branch == branch)
+                .unwrap();
+            assert!(store
+                .update_pending_pr_lookup(&row, Some(number), Some(state), None, now)
+                .unwrap());
+        };
+        let own = store.list_pending_prs().unwrap();
+        assert_eq!(own.len(), 1);
+        assert!(store
+            .update_pending_pr_lookup(&own[0], Some(7), Some("MERGED"), None, now)
+            .unwrap());
+        resolve("tb-busy", "feat-busy", 8, "MERGED");
+        resolve("tb-mixed", "feat-a", 9, "MERGED");
+        resolve("tb-mixed", "feat-b", 10, "OPEN");
+
+        let eval = || {
+            evaluate_deadlines_with_ctx(
+                &store,
+                &core_client,
+                &events,
+                "core-test",
+                dir.path(),
+                &tab_locks,
+                None,
+            )
+        };
+        let pending_of = |tab: &str| {
+            store
+                .list_pending_prs()
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.tab_id == tab)
+                .count()
+        };
+        eval().await;
+
+        assert!(!store.get_thread("tb-guess").unwrap().unwrap().settled);
+        let own_t = store.get_thread("tb-own").unwrap().unwrap();
+        assert!(own_t.settled);
+        assert_eq!(own_t.settled_reason.as_deref(), Some("pr_merged"));
+        assert_eq!(
+            pending_of("tb-own"),
+            0,
+            "settling consumes the pending list"
+        );
+        assert!(!store.get_thread("tb-busy").unwrap().unwrap().settled);
+        assert_eq!(pending_of("tb-busy"), 1, "busy thread keeps its list");
+        assert!(!store.get_thread("tb-mixed").unwrap().unwrap().settled);
+        assert_eq!(pending_of("tb-mixed"), 2);
+
+        // User unsettles: nothing re-settles it on later ticks.
+        store.upsert_thread(&active("tb-own")).unwrap();
+        eval().await;
+        assert!(!store.get_thread("tb-own").unwrap().unwrap().settled);
+
+        // The busy thread settles on the first tick after it goes idle.
+        mock.state
+            .lock()
+            .unwrap()
+            .terminals
+            .get_mut("t-busy")
+            .unwrap()["status"] = json!("idle");
+        core_client.refresh_all().await.unwrap();
+        eval().await;
+        let busy_t = store.get_thread("tb-busy").unwrap().unwrap();
+        assert!(busy_t.settled);
+        assert_eq!(pending_of("tb-busy"), 0);
+    }
+
+    #[tokio::test]
+    async fn keep_open_prs_guards_inactive_settle_with_merge_settle_off() {
+        use crate::protocol::domain::ThreadRecord;
+
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let mut patch = Map::new();
+        patch.insert("unloadSettledWhenIdle".into(), Value::Bool(false));
+        patch.insert("sidebarAutoSettleOnMerge".into(), Value::Bool(false));
+        patch.insert(
+            "sidebarAutoSettleKeepPullRequests".into(),
+            Value::Bool(true),
+        );
+        patch.insert("sidebarAutoSettleAfterDays".into(), json!(1));
+        store.update_settings_patch(&patch).expect("settings");
+
+        let tab = |id: &str, term: &str| json!({ "id": id, "name": id, "root": { "id": format!("p-{id}"), "type": "block", "content": { "terminal": term } } });
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp/demo", "tabs": [
+                tab("tb-open", "t-open"), tab("tb-plain", "t-plain"), tab("tb-done", "t-done")
+            ] }] }),
+            vec![
+                json!({ "address": "t-open", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-plain", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-done", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let now = now_ms();
+        let thread = |id: &str, last_activity_at: i64| ThreadRecord {
+            id: id.into(),
+            space_id: "sp1".into(),
+            title: id.into(),
+            title_source: "manual".into(),
+            created_at: last_activity_at,
+            updated_at: last_activity_at,
+            last_activity_at,
+            last_status: "idle".into(),
+            dormant_pane_synced: true,
+            ..Default::default()
+        };
+        let two_days_ago = now - 2 * 86_400_000;
+        store
+            .upsert_thread(&thread("tb-open", two_days_ago))
+            .unwrap();
+        store
+            .upsert_thread(&thread("tb-plain", two_days_ago))
+            .unwrap();
+        store.upsert_thread(&thread("tb-done", now)).unwrap();
+        for (tab, number, state) in [("tb-open", 1, "OPEN"), ("tb-done", 2, "MERGED")] {
+            store
+                .record_pending_push(tab, "github.com/o/r", "b", "s", now)
+                .unwrap();
+            let row = store
+                .list_pending_prs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.tab_id == tab)
+                .unwrap();
+            store
+                .update_pending_pr_lookup(&row, Some(number), Some(state), None, now)
+                .unwrap();
+        }
+
+        evaluate_deadlines_with_ctx(
+            &store,
+            &core_client,
+            &EventBus::new(32),
+            "core-test",
+            dir.path(),
+            &TabLockRegistry::new(),
+            None,
+        )
+        .await;
+
+        assert!(
+            !store.get_thread("tb-open").unwrap().unwrap().settled,
+            "an open tracked PR keeps an inactive thread even with merge settle off"
+        );
+        let plain = store.get_thread("tb-plain").unwrap().unwrap();
+        assert!(plain.settled);
+        assert_eq!(plain.settled_reason.as_deref(), Some("inactive"));
+        assert!(
+            !store.get_thread("tb-done").unwrap().unwrap().settled,
+            "merge settle is off"
+        );
+    }
+
+    #[test]
+    fn pending_push_rows_require_thread_reset_after_finish_and_cascade() {
+        use crate::protocol::domain::ThreadRecord;
+        let store = Store::open_in_memory().unwrap();
+        assert!(!store
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
+            .unwrap());
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-x".into(),
+                title: "x".into(),
+                last_status: "idle".into(),
+                dormant_pane_synced: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
+            .unwrap());
+        assert!(store
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s2", 20)
+            .unwrap());
+        let rows = store.list_pending_prs().unwrap();
+        assert_eq!(rows[0].shas, vec!["s1", "s2"]);
+        assert_eq!((rows[0].first_pushed_at, rows[0].last_pushed_at), (10, 20));
+
+        // Lookup that raced with a newer push is discarded.
+        let mut stale = rows[0].clone();
+        stale.last_pushed_at = 10;
+        assert!(!store
+            .update_pending_pr_lookup(&stale, Some(1), Some("MERGED"), None, 30)
+            .unwrap());
+        assert!(store
+            .update_pending_pr_lookup(&rows[0], Some(1), Some("MERGED"), None, 30)
+            .unwrap());
+
+        // Pushing again after the PR finished starts a new tracking cycle.
+        store
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s3", 40)
+            .unwrap();
+        let rows = store.list_pending_prs().unwrap();
+        assert_eq!(rows[0].shas, vec!["s3"]);
+        assert_eq!(rows[0].pr_number, None);
+        assert_eq!(rows[0].first_pushed_at, 40);
+
+        // A fresh push survives clearing finished rows; deleting the thread drops everything.
+        assert_eq!(store.clear_finished_pending_prs("tb-x", 0).unwrap(), 0);
+        store.delete_thread("tb-x").unwrap();
+        assert!(store.list_pending_prs().unwrap().is_empty());
     }
 }
