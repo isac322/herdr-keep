@@ -451,7 +451,8 @@ const EN = {
   "settings.cdelDesc": "Ask before closing a thread tab permanently.",
   "settings.secAutoSettle": "AUTO-SETTLE RULES",
   "settings.automergeTitle": "Settle when its PRs merge or close",
-  "settings.automergeDesc": "Settle an idle thread once every pull request pushed from it has merged or closed. Resuming it afterwards keeps it open.",
+  "settings.automergeDesc":
+    "Settle an idle thread once every pull request pushed from it has merged or closed. Resuming it afterwards keeps it open.",
   "settings.asDaysTitle": "Auto-settle inactive threads",
   "settings.asDaysDesc": "Threads with no activity for this many days settle automatically.",
   "settings.keepPrTitle": "Keep threads with an open PR",
@@ -1048,7 +1049,8 @@ const KO = {
   "settings.cdelDesc": "스레드 탭을 영구적으로 닫기 전에 확인합니다.",
   "settings.secAutoSettle": "자동 정리 규칙",
   "settings.automergeTitle": "PR 병합/종료 시 자동 정리",
-  "settings.automergeDesc": "이 스레드에서 push한 PR이 모두 병합되거나 닫히면, 스레드가 쉬는 시점에 자동으로 정리합니다. 이후 다시 열면 그대로 유지됩니다.",
+  "settings.automergeDesc":
+    "이 스레드에서 push한 PR이 모두 병합되거나 닫히면, 스레드가 쉬는 시점에 자동으로 정리합니다. 이후 다시 열면 그대로 유지됩니다.",
   "settings.asDaysTitle": "비활성 스레드 자동 정리",
   "settings.asDaysDesc": "지정된 기간 동안 활동이 없으면 스레드를 자동으로 정리합니다.",
   "settings.keepPrTitle": "열린 PR이 있는 스레드 유지",

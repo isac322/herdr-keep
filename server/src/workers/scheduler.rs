@@ -2021,6 +2021,7 @@ mod tests {
             .upsert_git_cache_if_changed(&GitInfoRecord {
                 cwd: "/tmp/demo".into(),
                 machine: None,
+                canonical_cwd: None,
                 checked_at: now,
                 is_git: true,
                 root: "/tmp/demo".into(),
