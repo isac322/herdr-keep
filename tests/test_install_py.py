@@ -21,6 +21,8 @@ def run_script(script: Path, args: list[str], *, home_dir: Path | None = None, e
     env = dict(os.environ)
     if home_dir is not None:
         env["HOME"] = str(home_dir)
+        env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
+        env.pop("GIT_CONFIG_GLOBAL", None)
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
@@ -328,6 +330,133 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc_missing.returncode, 0, proc_missing.stderr)
         self.assertFalse(state_file.is_file())
         self.assertIn("missing required nodes", proc_missing.stdout)
+
+def load_install_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("herdr_keep_install", INSTALL_PY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def git_version() -> tuple[int, int]:
+    out = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.split()
+    parts = (out[2] if len(out) > 2 else "0.0").split(".")
+    return int(parts[0]), int(parts[1])
+
+
+@unittest.skipIf(shutil.which("git") is None, "git required")
+class TestGitPushHook(unittest.TestCase):
+    """Global pre-push hook: one include.path line added, exactly that line removed, never blocks a push."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="herdr-keep-git-hook-")
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.app_home = self.root / "app home"
+        self.env = {
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        self._saved = {k: os.environ.get(k) for k in [*self.env, "GIT_CONFIG_GLOBAL", "HC_TERMINAL_ID"]}
+        os.environ.update(self.env)
+        os.environ.pop("GIT_CONFIG_GLOBAL", None)
+        os.environ.pop("HC_TERMINAL_ID", None)
+        self.inst = load_install_module()
+
+    def tearDown(self) -> None:
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def git(self, *args: str, cwd: Path | None = None, env: dict | None = None):
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd else None,
+            env={**os.environ, **(env or {})},
+            capture_output=True,
+            text=True,
+        )
+
+    def test_install_adds_one_include_and_uninstall_removes_exactly_it(self):
+        gitconfig = self.home / ".gitconfig"
+        original = "[user]\n\tname = Someone\n[include]\n\tpath = ~/other.gitconfig\n[alias]\n\tst = status\n"
+        gitconfig.write_text(original, encoding="utf-8")
+        ledger: dict = {}
+
+        self.assertIsNone(self.inst.install_git_hook(self.app_home, "/opt/keep/herdr-keepd", ledger))
+        self.assertIsNone(self.inst.install_git_hook(self.app_home, "/opt/keep/herdr-keepd", ledger))
+        include_file = str(self.app_home / "git" / "herdr-keep.gitconfig")
+        includes = self.git("config", "--global", "--get-all", "include.path").stdout.splitlines()
+        self.assertEqual(includes, ["~/other.gitconfig", include_file])
+        self.assertEqual(ledger["gitHookInclude"], include_file)
+
+        # Ledger-driven uninstall through the real uninstall script.
+        (self.app_home / ".herdr-keep-install.json").write_text(json.dumps(ledger), encoding="utf-8")
+        proc = run_script(UNINSTALL_PY, ["--app-home", str(self.app_home), "--no-restart-daemon"], home_dir=self.home)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(gitconfig.read_text(encoding="utf-8"), original)
+        self.assertFalse(Path(include_file).exists())
+
+    def test_off_removes_and_symlinked_config_is_left_alone(self):
+        ledger: dict = {}
+        self.assertIsNone(self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger))
+        self.assertIsNone(self.inst.uninstall_git_hook(self.app_home, ledger))
+        self.assertEqual(self.git("config", "--global", "--get-all", "include.path").stdout, "")
+        self.assertNotIn("gitHookInclude", ledger)
+
+        self.assertFalse((self.home / ".gitconfig").exists(), "config the installer created is removed again")
+        managed = self.root / "store-config"
+        managed.write_text("[user]\n\tname = Nix\n", encoding="utf-8")
+        xdg = self.home / ".config" / "git"
+        xdg.mkdir(parents=True)
+        (xdg / "config").symlink_to(managed)
+        warn = self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger)
+        self.assertIn("symlink", warn or "")
+        self.assertIn("programs.git.includes", warn or "")
+        self.assertTrue((xdg / "config").is_symlink())
+        self.assertEqual(managed.read_text(encoding="utf-8"), "[user]\n\tname = Nix\n")
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell hook")
+    def test_hook_records_only_inside_herdr_and_never_blocks_push(self):
+        if git_version() < (2, 54):
+            self.skipTest("config-based hooks need git 2.54+")
+        log = self.root / "calls.log"
+        fake = self.root / "bin dir" / "herdr-keepd"
+        fake.parent.mkdir()
+        # A crashing daemon (non-zero exit) must still not block the push.
+        fake.write_text(f'#!/bin/sh\necho "args:$*" >> "{log}"\ncat >> "{log}"\nexit 3\n', encoding="utf-8")
+        fake.chmod(0o755)
+        self.assertIsNone(self.inst.install_git_hook(self.app_home, str(fake), {}))
+
+        remote = self.root / "remote.git"
+        work = self.root / "work"
+        self.git("init", "-q", "--bare", str(remote))
+        self.git("init", "-q", str(work))
+        ident = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        self.git("commit", "-q", "--allow-empty", "-m", "x", cwd=work, env=ident)
+        self.git("remote", "add", "origin", str(remote), cwd=work)
+
+        outside = self.git("push", "-q", "origin", "HEAD:refs/heads/a", cwd=work)
+        self.assertEqual(outside.returncode, 0, outside.stderr)
+        self.assertFalse(log.exists(), "no HC_TERMINAL_ID: hook must not call the daemon")
+
+        inside = self.git("push", "-q", "origin", "HEAD:refs/heads/b", cwd=work, env={"HC_TERMINAL_ID": "t7"})
+        self.assertEqual(inside.returncode, 0, inside.stderr)
+        calls = log.read_text(encoding="utf-8")
+        self.assertIn(f"args:git-hook pre-push origin {remote}", calls)
+        self.assertIn("refs/heads/b", calls)
+
+        fake.unlink()
+        missing = self.git("push", "-q", "origin", "HEAD:refs/heads/c", cwd=work, env={"HC_TERMINAL_ID": "t7"})
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+
 
 
 if __name__ == "__main__":

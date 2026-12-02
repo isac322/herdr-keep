@@ -1424,6 +1424,16 @@ pub async fn reconcile_local_once(
                     .get(&tab.id)
                     .cloned()
                     .unwrap_or_default();
+                if cur_threads.contains_key(&tab.id) {
+                    crate::workers::pending_prs::ingest_push_labels(
+                        store,
+                        core_client,
+                        &snap,
+                        &tab.id,
+                        &tab_panes,
+                    )
+                    .await;
+                }
 
                 // Heal legacy `t3-dormant` / half-unloaded `unloaded=1` tabs & F-17(c) alias prefixes in docs.json.
                 let existing_rec_pre = cur_threads.get(&tab.id);
@@ -2443,7 +2453,6 @@ pub async fn reconcile_local_once(
                 snap,
                 settings,
                 threads: cur_threads,
-                git_cache,
             })
         } else {
             None
