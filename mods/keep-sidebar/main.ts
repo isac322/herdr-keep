@@ -692,8 +692,14 @@ export default class KeepSidebar extends View {
     return out;
   }
 
-  /** Rows the user moved, drawn above the whole sidebar body while they travel. */
-  motionFlights(c: ThemePalette, s: KeepSettings, activeTabId: string | null, now: number): Element[] {
+  /** Rows the user moved, drawn in the motion layer while they travel. */
+  motionFlights(
+    c: ThemePalette,
+    s: KeepSettings,
+    activeTabId: string | null,
+    now: number,
+    layerTop: number
+  ): Element[] {
     const M = SIDEBAR_MOTION;
     const out: Element[] = [];
     for (const move of this._moves.values()) {
@@ -2215,12 +2221,19 @@ export default class KeepSidebar extends View {
       }
       const slots = new Map<string, SidebarRowSlot>();
       const slotItems = new Map<string, ClassifiedThread>();
-      const topScrollY = Number(this.topScroll?.offset?.().y) || 0;
-      for (const r of topRowEntries) {
-        const pos = place(topAreaTop + r.y - topScrollY, r.h, topAreaTop, topAreaBottom);
-        slots.set(r.tabId, { container: "top", sec: r.sec, y: r.y, h: r.h, ...pos, hidden: false });
-        slotItems.set(r.tabId, r.item);
-      }
+      const addSlot = (
+        item: ClassifiedThread,
+        container: string,
+        sec: string,
+        y: number,
+        h: number,
+        hidden: boolean
+      ) => {
+        const slot: SidebarRowSlot = { container, sec, y, h, hidden, absY: 0 };
+        slots.set(item.tabId, { ...slot, ...this.motionPlace(slot, geom.get(container)!) });
+        slotItems.set(item.tabId, item);
+      };
+      for (const r of topRowEntries) addSlot(r.item, "top", r.sec, r.y, r.h, false);
       for (const r of topHiddenRows) {
         if (!slots.has(r.item.tabId)) addSlot(r.item, "top", "attn", r.y, r.h, true);
       }
@@ -2326,17 +2339,17 @@ export default class KeepSidebar extends View {
             )
         )
         .children(
-          sh.extras.map((x) =>
-            div()
-              .id(`sb-sx-${sh.key}-${x.key}`)
-              .absolute()
-              .left(0)
-              .right(0)
-              .top(x.y)
-              .h(x.h)
-              .spring("top", { response: SIDEBAR_MOTION.springResponse, damping: SIDEBAR_MOTION.springDamping })
-              .child(x.node)
-          )
+          sh.extras.map((x) => {
+            const extra = div().id(`sb-sx-${sh.key}-${x.key}`).absolute().left(0).right(0).top(x.y).h(x.h);
+            return (
+              useFlowTop
+                ? extra
+                : extra.spring("top", {
+                    response: SIDEBAR_MOTION.springResponse,
+                    damping: SIDEBAR_MOTION.springDamping,
+                  })
+            ).child(x.node);
+          })
         );
 
     const topListNode = useFlowTop
