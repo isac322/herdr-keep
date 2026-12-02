@@ -669,7 +669,9 @@ export default class KeepSidebar extends View {
       const { from, to, toItem } = move;
       if (move.kind !== "glide" || !from || !to || !toItem || move.step >= 2) continue;
       const flying = move.step >= 1;
-      let el = div()
+      const fadesOut = to.hidden || to.offscreen;
+      const fadesIn = from.hidden || from.offscreen;
+      const el = div()
         .id(`sb-fly-${move.tabId}-${move.seq}`)
         .absolute()
         .left(0)
@@ -678,14 +680,15 @@ export default class KeepSidebar extends View {
         .h(flying ? to.h : from.h)
         .transition("top", { duration: M.flightMs, easing: "ease-out" })
         .transition("height", { duration: M.flightResizeMs, easing: "ease-out" })
-        .shadow_lg();
-      if (to.hidden || to.offscreen) {
-        el = el
-          .opacity(flying ? 0 : 1)
-          .transition("opacity", { duration: M.flightFadeMs, delay: M.flightMs - M.flightFadeMs, easing: "ease-in" });
-      } else if (from.hidden || from.offscreen) {
-        el = el.opacity(flying ? 1 : 0).transition("opacity", { duration: M.flightFadeMs, easing: "ease-out" });
-      }
+        .shadow_lg()
+        .opacity((flying ? fadesOut : fadesIn) ? 0 : 1)
+        // Declared on every frame so a destination that leaves view mid-flight still fades.
+        .transition(
+          "opacity",
+          flying && fadesOut
+            ? { duration: M.flightFadeMs, delay: M.flightMs - M.flightFadeMs, easing: "ease-in" }
+            : { duration: M.flightFadeMs, easing: "ease-out" }
+        );
       out.push(
         el.child(
           div()
@@ -2211,8 +2214,10 @@ export default class KeepSidebar extends View {
       // A flight in progress follows its destination if the layout shifts under it.
       for (const move of this._moves.values()) {
         const latest = slots.get(move.tabId);
-        if (move.kind === "glide" && move.step < 2 && latest && latest.container === move.to?.container)
+        if (move.kind === "glide" && move.step < 2 && latest && latest.container === move.to?.container) {
           move.to = latest;
+          move.toItem = slotItems.get(move.tabId) ?? move.toItem;
+        }
       }
       this._motionPrev = slots;
       this._motionItems = slotItems;
