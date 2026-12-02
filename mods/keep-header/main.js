@@ -73,7 +73,6 @@ export default class KeepHeader extends View {
     this._asyncCx = null;
     this._cancelFocusRetainTimer = null;
     this._scope = createViewScope(this, cx);
-    this._titlePress = null;
     this._snoozePress = null;
     this._morePress = null;
     this._lastSyncSig = "";
@@ -514,51 +513,26 @@ export default class KeepHeader extends View {
             )
           )
           .when(!isRenamingCur, (el) =>
-            el
-              .child(
-                h_flex()
-                  .id("hdr-thread-title-btn")
-                  .flex_initial()
-                  .min_w(0)
-                  .overflow_hidden()
-                  .h(32)
-                  .px(6)
-                  .items_center()
-                  .cursor_pointer()
-                  .hover((sh) => sh.bg(c.hover))
-                  .tooltip(tipWithKey(t("header.renameThread"), "keep-header.rename_thread"))
-                  .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                  .on_click((ev, c2) => {
-                    if (ev?.click_count >= 2) {
-                      this.startRename(tab.id, c2);
-                    }
-                  })
-                  .child(flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false }))
-              )
-              .child(
-                zedIconBtn(c, {
-                  id: "hdr-thread-menu-btn",
-                  icon: "chevron-down",
-                  tip: activePopupTrigger === "hdr-title" ? "" : t("header.threadMenuTip"),
-                  size: 24,
-                  iconSize: 13,
-                  quiet,
-                  onMouseDown: (ev) => {
-                    this._titlePress = capturePopupTriggerPress("hdr-title", ev);
-                  },
-                  onClick: () => {
-                    toggleAnchoredPopup({
-                      triggerId: "hdr-title",
-                      pressState: this._titlePress,
-                      mod: "keep-context-menu",
-                      width: UI.popupMenuW,
-                      align: "left",
-                      props: { tabId: tab.id, spaceId: sp.id },
-                    });
-                    this._titlePress = null;
-                  },
+            el.child(
+              h_flex()
+                .id("hdr-thread-title-btn")
+                .flex_initial()
+                .min_w(0)
+                .overflow_hidden()
+                .h(32)
+                .px(6)
+                .items_center()
+                .cursor_pointer()
+                .hover((sh) => sh.bg(c.hover))
+                .tooltip(tipWithKey(t("header.renameThread"), "keep-header.rename_thread"))
+                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                .on_click((ev, c2) => {
+                  if (ev?.click_count >= 2) {
+                    this.startRename(tab.id, c2);
+                  }
                 })
-              )
+                .child(flexTruncateText(info.title, { size: UI.fsBody, weight: "semibold", color: c.fg, flex: false }))
+            )
           )
           .when(Boolean(info.branch) && !compactSm, (el) =>
             el.child(
