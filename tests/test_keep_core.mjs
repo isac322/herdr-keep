@@ -1666,24 +1666,26 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   const oldFolder = "/tmp/workspace/old";
   const newFolder = "/tmp/workspace/new";
-  const aliasProjects = core.getAllProjects(
-    {
-      projects: { [`local::${newFolder}`]: { key: `local::${newFolder}`, folder: newFolder } },
-      gitCache: {
-        [`local::${oldFolder}`]: {
-          root: "/tmp/workspace",
-          canonicalCwd: newFolder,
-          commonDir: "/tmp/workspace/.git",
-          isGit: true,
+  for (const groupingMode of ["separate", "repository"]) {
+    const aliasProjects = core.getAllProjects(
+      {
+        projects: { [`local::${newFolder}`]: { key: `local::${newFolder}`, folder: newFolder } },
+        gitCache: {
+          [`local::${oldFolder}`]: {
+            root: "/tmp/workspace",
+            canonicalCwd: newFolder,
+            commonDir: "/tmp/workspace/.git",
+            isGit: true,
+          },
         },
       },
-    },
-    [{ id: "alias-space", name: "Nested workspace", folder: oldFolder }],
-    { ...core.getSettings(), sidebarProjectGroupingMode: "separate" }
-  );
-  assert.equal(aliasProjects.length, 1);
-  assert.equal(aliasProjects[0].persistedKey, `local::${newFolder}`);
-  assert.deepEqual([...aliasProjects[0].spaceIds], ["alias-space"]);
+      [{ id: "alias-space", name: "Nested workspace", folder: oldFolder }],
+      { ...core.getSettings(), sidebarProjectGroupingMode: groupingMode }
+    );
+    assert.equal(aliasProjects.length, 1, groupingMode);
+    assert.equal(aliasProjects[0].persistedKey, `local::${newFolder}`);
+    assert.deepEqual([...aliasProjects[0].spaceIds], ["alias-space"]);
+  }
 
   // createNewThread in worktree mode keeps parent repo name instead of branch leaf name
   host.runs.length = 0;

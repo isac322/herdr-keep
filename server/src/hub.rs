@@ -1802,6 +1802,10 @@ impl Hub {
                 let alias_core = core_id.clone();
                 let alias_key = key.clone();
                 let alias_events = self.events.clone();
+                let legacy_defaults = custom_name == Some(false) && custom_color == Some(false);
+                let legacy_alias = legacy_defaults
+                    && normalize_folder(&folder) != norm
+                    && crate::domain::path::verified_folder_key(&folder).as_deref() == Some(&norm);
                 let migrated_alias = tokio::task::spawn_blocking(move || {
                     alias_store.reconcile_project_aliases(
                         &alias_core,
@@ -1860,15 +1864,12 @@ impl Hub {
                         |pctx| {
                             let mut spec_tx = spec.clone();
                             spec_tx.default_sort_order = pctx.next_sort_order;
-                            if migrated_alias {
-                                if spec_tx.custom_name == Some(false) {
-                                    spec_tx.custom_name = None;
-                                }
-                                if spec_tx.custom_color == Some(false)
-                                    && pctx
-                                        .existing
-                                        .as_ref()
-                                        .is_some_and(|project| project.custom_color)
+                            if legacy_defaults && (migrated_alias || legacy_alias) {
+                                spec_tx.custom_name = None;
+                                if pctx
+                                    .existing
+                                    .as_ref()
+                                    .is_some_and(|project| project.custom_color)
                                 {
                                     spec_tx.color = None;
                                     spec_tx.custom_color = None;
@@ -4247,7 +4248,9 @@ mod tests {
             let registered = register(&new, None, old_client.then_some(false))
                 .await
                 .unwrap();
-            register(&old, None, None).await.unwrap();
+            register(&old, None, old_client.then_some(false))
+                .await
+                .unwrap();
 
             let projects = store.list_projects().unwrap();
             let project_key = registered["project"]["key"].as_str().unwrap();

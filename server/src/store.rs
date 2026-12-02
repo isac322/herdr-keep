@@ -1651,8 +1651,7 @@ impl Store {
                     true
                 });
             } else if value.is_object() {
-                // Capture the rules after path normalization and before deleting the
-                // aliases. The cleanup resolver prefers a local:: key to a bare path.
+                let prior_rules = normalize_stored_setting_entry(setting, value.clone());
                 let keys: HashSet<_> = migrated
                     .values()
                     .flat_map(|target| {
@@ -1682,6 +1681,10 @@ impl Store {
                     normalize_stored_setting_entry(setting, Value::Object(aliases))
                 {
                     overrides.extend(normalized);
+                }
+                // Leave the raw rules intact if reordering them would change cleanup behavior.
+                if dirty && normalize_stored_setting_entry(setting, value.clone()) != prior_rules {
+                    continue;
                 }
             }
             if dirty {
@@ -3084,7 +3087,7 @@ mod tests {
         // A lossy display path can collide without the underlying directories matching.
         let slash_path = root.join("slash/nested");
         let literal_path = root.join(r"slash\nested");
-        let moved_path = root.join("moved");
+        let moved_path = root.join("x-moved");
         fs::create_dir_all(&slash_path).unwrap();
         fs::create_dir(&literal_path).unwrap();
         std::os::unix::fs::symlink(&literal_path, &moved_path).unwrap();
@@ -3103,6 +3106,37 @@ mod tests {
         assert_eq!(projects.len(), 3);
         assert_eq!(projects[&slash_key].name, "real");
         assert_eq!(projects[&moved_key].name, "Saved");
+
+        let safe_alias = root.join("z-safe-alias");
+        let safe_folder = safe_alias.to_str().unwrap();
+        let safe_key = format!("local::{safe_folder}");
+        store
+            .upsert_project(&make_project(
+                safe_key.clone(),
+                safe_folder.into(),
+                false,
+                4,
+            ))
+            .unwrap();
+        std::os::unix::fs::symlink(&slash_path, &safe_alias).unwrap();
+        let raw_overrides = json!({
+            (&moved_key): { "mode": "custom", "worktreeOnDelete": true },
+            (&safe_key): { "mode": "off" },
+        });
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE machine_settings SET value_json = ?1 WHERE key = 'projectCleanupOverrides'",
+                [raw_overrides.to_string()],
+            )
+            .unwrap();
+        let before = store.get_settings_map().unwrap();
+        assert_eq!(before["projectCleanupOverrides"][&slash_key]["mode"], "off");
+        store.reconcile_project_aliases("test", None, None).unwrap();
+        assert!(!store.list_projects().unwrap().contains_key(&safe_key));
+        assert_eq!(store.get_settings_map().unwrap(), before);
     }
 
     #[test]

@@ -5657,10 +5657,20 @@ export function getAllProjects(
   const s = settings || getSettings();
   const groupingMode = s.sidebarProjectGroupingMode || "repository";
   const map = new Map<string, ProjectMeta>();
+  const workspaceAliases = new Map<string, Set<string>>();
 
   for (const sp of spaceList as any[]) {
     const gi = curSt.gitCache?.[locKey(sp.machine, sp.folder)] || curSt.gitCache?.[sp.folder] || null;
     const proj = resolveEffectiveProject(sp, gi, groupingMode);
+    if (gi?.canonicalCwd) {
+      const canonicalFolder = canonicalComparePath(gi.canonicalCwd, sp.machine);
+      let aliases = workspaceAliases.get(proj.key);
+      if (!aliases) {
+        aliases = new Set();
+        workspaceAliases.set(proj.key, aliases);
+      }
+      aliases.add(canonicalFolder);
+    }
     if (!map.has(proj.key)) {
       map.set(proj.key, {
         ...proj,
@@ -5692,7 +5702,8 @@ export function getAllProjects(
       if (
         entry.key === p.key ||
         canonicalComparePath(entry.folder, pm) === pfCanon ||
-        canonicalComparePath(entry.root, pm) === pfCanon
+        canonicalComparePath(entry.root, pm) === pfCanon ||
+        workspaceAliases.get(entry.key)?.has(pfCanon)
       ) {
         matches.push(entry);
       } else if (
