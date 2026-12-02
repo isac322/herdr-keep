@@ -1179,6 +1179,7 @@ fn send_terminal_labels_unix_socket(
 /// Line appended to Claude Code's `CLAUDE_ENV_FILE` (sourced before its shell commands) so git there loads
 /// herdr-keep's `pre-push` hook config through `GIT_CONFIG_*`. It goes after any include already set this
 /// way and is applied once, however often the file is sourced.
+#[cfg(unix)]
 pub fn claude_git_hook_env_line(hook_file: &str) -> String {
     let quoted = format!("'{}'", hook_file.replace('\'', "'\\''"));
     format!(

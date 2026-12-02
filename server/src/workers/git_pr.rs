@@ -69,9 +69,11 @@ pub struct GitPrWorker {
 const PUSH_REFLOG_MAX_AGE_MS: i64 = 10 * 60 * 1000;
 
 fn reflog_key(path: &Path) -> Option<String> {
-    std::fs::canonicalize(path)
-        .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
+    std::fs::canonicalize(path).ok().map(|p| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        // Windows canonical paths are verbatim (`\\?\C:\...`), which git and most tools reject.
+        s.strip_prefix("//?/").map(str::to_string).unwrap_or(s)
+    })
 }
 
 /// The branch `refs/remotes/<remote>/HEAD` points at, if the clone recorded one.
