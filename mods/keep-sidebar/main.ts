@@ -722,9 +722,11 @@ export default class KeepSidebar extends View {
         .transition("top", { duration: ms, easing: "ease-in" })
         .transition("opacity", { duration: ms, easing: "ease-in" })
         .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true));
-      // Every copy animates in its old viewport's coordinates (origin `vLo`), so it keeps its
-      // position when it changes parent (its shelf closes mid-fade), when the shelf stops
-      // scrolling, or when its clip moves. The clip keeps the old viewport's crop.
+      // Every copy animates in its old viewport's coordinates (origin `vLo`), so its animation
+      // target stays the same when it changes parent (its shelf closes mid-fade), when the shelf
+      // stops scrolling, or when its clip moves. The clip keeps the old viewport's crop. If the
+      // shelf has already shifted on screen before the copy moves to the overlay, the copy shifts
+      // by that much once.
       const drift = leaving ? shift : 0;
       const vLo = from.viewLo ?? from.absY - from.y;
       const vHi = from.viewHi ?? from.absY + from.h;
