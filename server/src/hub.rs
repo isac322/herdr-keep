@@ -203,9 +203,6 @@ impl Hub {
             Store::open(&paths.db_path).map_err(|e| format!("Failed to open state.db: {}", e))?,
         );
         let _ = store.import_legacy_if_needed(&paths.app_home);
-        store
-            .reconcile_project_aliases("", None, None)
-            .map_err(|e| format!("Failed to reconcile project paths: {e}"))?;
 
         let core_client = CoreClient::new(paths.core_sock_path.clone());
         let _ = core_client.refresh_all().await;
@@ -1801,9 +1798,20 @@ impl Hub {
                 if is_home_folder(&norm) && !allow_home_git && !is_home_git {
                     return Ok(json!({ "skipped": true }));
                 }
-                self.store
-                    .reconcile_project_aliases(&core_id, Some(&key), Some(&self.events))
-                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                let alias_store = Arc::clone(&self.store);
+                let alias_core = core_id.clone();
+                let alias_key = key.clone();
+                let alias_events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    alias_store.reconcile_project_aliases(
+                        &alias_core,
+                        Some(&alias_key),
+                        Some(&alias_events),
+                    )
+                })
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 let existing_favicon = self
                     .store
                     .get_project(&key)
@@ -4199,9 +4207,9 @@ mod tests {
                         target: TargetSpec::default(),
                         folder: path.to_string_lossy().into_owned(),
                         name: name.map(str::to_string),
-                        custom_name: Some(name.is_some()),
-                        color: Some(if name.is_some() { "#abcdef" } else { "#123456" }.into()),
-                        custom_color: Some(name.is_some()),
+                        custom_name: name.map(|_| true),
+                        color: name.map(|_| "#abcdef".into()),
+                        custom_color: name.map(|_| true),
                         allow_home_git: false,
                     },
                 )
@@ -4256,6 +4264,38 @@ mod tests {
             assert_eq!(workspace.root, new.to_string_lossy());
         }
         assert_eq!(store.list_projects().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn project_upsert_respects_explicit_false_custom_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_test_hub(
+            Arc::new(Store::open_in_memory().unwrap()),
+            CoreClient::new(tmp.path().join("no-core.sock")),
+            EventBus::new(64),
+            tmp.path(),
+        );
+        let codec = codec_for(1).unwrap();
+        let upsert = |color: &str, custom| {
+            hub.execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectUpsert {
+                    target: TargetSpec::default(),
+                    folder: tmp.path().to_string_lossy().into_owned(),
+                    name: Some("Project".into()),
+                    custom_name: Some(custom),
+                    color: Some(color.into()),
+                    custom_color: Some(custom),
+                    allow_home_git: false,
+                },
+            )
+        };
+        upsert("#abcdef", true).await.unwrap();
+        let updated = upsert("#123456", false).await.unwrap();
+        assert_eq!(updated["project"]["color"], "#123456");
+        assert_eq!(updated["project"]["customColor"], false);
+        assert_eq!(updated["project"]["customName"], false);
     }
 
     #[tokio::test]

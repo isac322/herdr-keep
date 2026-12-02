@@ -5364,9 +5364,9 @@ export function registerProject({
       ...toRpcTargetParams(resolveDaemonTarget(targetMachine)),
       folder: normFolder,
       name: saved.name || finalName,
-      custom_name: saved.customName,
-      color: saved.color,
-      custom_color: saved.customColor,
+      custom_name: customName,
+      color,
+      custom_color: customColor,
       allow_home_git: Boolean(allowHomeGit),
     },
     projectKey: key,
@@ -5539,6 +5539,7 @@ export async function removeProject(
   const proj = getAllProjects(st, allSpaces, s).find((p) => p.key === projectKey || p.persistedKey === projectKey);
   const targetSpaces = proj ? proj.spaceIds || [] : [];
   const pKey = proj?.persistedKey || (proj?.folder ? projectStorageKey(proj.machine, proj.folder) : projectKey);
+  if (closeSpaces && !proj) return false;
 
   if (targetSpaces.length > 0 && !closeSpaces) {
     openConfirmDialog({
@@ -5616,7 +5617,7 @@ export function resolveEffectiveProject(space: any, gitInfo: any, groupingMode: 
       key: `space:${space?.id}`,
       machine,
       name,
-      folder,
+      folder: gitInfo?.canonicalCwd || folder,
       root,
       commonDir: gitInfo?.commonDir || null,
       isScratch: false,

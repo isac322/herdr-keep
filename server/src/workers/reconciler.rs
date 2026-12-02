@@ -5081,6 +5081,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(layout_git.root, repo.to_string_lossy());
+            assert_eq!(
+                layout_git.canonical_cwd.as_deref(),
+                renamed.then(|| new.to_str().unwrap()),
+            );
             assert_eq!(project_git.common_dir, layout_git.common_dir);
             assert_eq!(store.get_thread("tb1").unwrap().unwrap().space_id, "sp1");
         }

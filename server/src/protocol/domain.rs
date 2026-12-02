@@ -325,6 +325,8 @@ fn default_true() -> bool {
 pub struct GitInfoRecord {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     pub checked_at: i64,
     pub is_git: bool,
@@ -343,6 +345,7 @@ pub struct GitInfoRecord {
 impl GitInfoRecord {
     pub fn semantic_eq(&self, other: &Self) -> bool {
         self.cwd == other.cwd
+            && self.canonical_cwd == other.canonical_cwd
             && self.machine == other.machine
             && self.is_git == other.is_git
             && self.root == other.root

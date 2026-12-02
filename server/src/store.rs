@@ -1,5 +1,5 @@
 use crate::domain::project::canonical_project_identity;
-use crate::domain::settings::normalize_stored_setting_entry;
+use crate::domain::settings::{normalize_override_key, normalize_stored_setting_entry};
 use crate::domain::thread::ThreadState;
 use crate::domain::DomainError;
 use crate::protocol::domain::{
@@ -451,7 +451,8 @@ impl Store {
                     is_worktree INTEGER NOT NULL DEFAULT 0,
                     dirty       INTEGER NOT NULL DEFAULT 0,
                     ahead_count INTEGER NOT NULL DEFAULT 0,
-                    ahead_known INTEGER NOT NULL DEFAULT 0
+                    ahead_known INTEGER NOT NULL DEFAULT 0,
+                    canonical_cwd TEXT
                  );
 
                  CREATE TABLE IF NOT EXISTS pr_cache (
@@ -674,6 +675,10 @@ impl Store {
             )?;
             tx.execute_batch("PRAGMA user_version = 2;")?;
             tx.commit()?;
+        }
+
+        if !Self::table_has_column(&conn, "git_cache", "canonical_cwd")? {
+            conn.execute_batch("ALTER TABLE git_cache ADD COLUMN canonical_cwd TEXT;")?;
         }
 
         if !reclaim_tids.is_empty() {
@@ -1123,6 +1128,7 @@ impl Store {
             dirty: r.get::<_, i64>(7)? != 0,
             ahead_count: r.get(8)?,
             ahead_known: r.get::<_, i64>(9)? != 0,
+            canonical_cwd: r.get(10)?,
         })
     }
 
@@ -1144,7 +1150,7 @@ impl Store {
         conn: &Connection,
     ) -> Result<BTreeMap<String, GitInfoRecord>, StoreError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known FROM git_cache",
+            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd FROM git_cache",
         )?;
         let mut out = BTreeMap::new();
         let rows = stmt.query_map([], Self::row_to_git_record)?;
@@ -1165,7 +1171,7 @@ impl Store {
         let (conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
         let mut stmt = conn.prepare_cached(
-            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known FROM git_cache WHERE cwd = ?1",
+            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd FROM git_cache WHERE cwd = ?1",
         )?;
         let found = stmt
             .query_row(params![cwd], Self::row_to_git_record)
@@ -1629,20 +1635,28 @@ impl Store {
                 // Capture the rules after path normalization and before deleting the
                 // aliases. The cleanup resolver prefers a local:: key to a bare path.
                 let normalized = normalize_stored_setting_entry(setting, value.clone());
+                let keys: HashSet<_> = migrated
+                    .values()
+                    .flat_map(|target| {
+                        [
+                            target.as_str(),
+                            target.strip_prefix("local::").unwrap_or(target),
+                        ]
+                    })
+                    .collect();
                 let overrides = value.as_object_mut().unwrap();
-                for (&alias, target) in migrated {
-                    let alias_path = alias.strip_prefix("local::").unwrap_or(alias);
-                    let old = overrides.remove(alias);
-                    let old_path = overrides.remove(alias_path);
-                    if old.is_some() || old_path.is_some() {
-                        let target_path = target.strip_prefix("local::").unwrap_or(target);
-                        for key in [target.as_str(), target_path] {
-                            if let Some(rule) = normalized.as_ref().and_then(|map| map.get(key)) {
-                                overrides.insert(key.into(), rule.clone());
-                            }
-                        }
-                        dirty = true;
-                    }
+                overrides.retain(|key, _| {
+                    let rewritten = normalize_override_key(key)
+                        .is_some_and(|normalized_key| keys.contains(normalized_key.as_str()));
+                    dirty |= rewritten;
+                    !rewritten
+                });
+                if let Some(Value::Object(normalized)) = normalized {
+                    overrides.extend(
+                        normalized
+                            .into_iter()
+                            .filter(|(key, _)| keys.contains(key.as_str())),
+                    );
                 }
             }
             if dirty {
@@ -2416,8 +2430,8 @@ impl Store {
         rec: &GitInfoRecord,
     ) -> Result<(), StoreError> {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO git_cache(cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO git_cache(cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(cwd) DO UPDATE SET
                 checked_at = excluded.checked_at,
                 is_git = excluded.is_git,
@@ -2427,7 +2441,8 @@ impl Store {
                 is_worktree = excluded.is_worktree,
                 dirty = excluded.dirty,
                 ahead_count = excluded.ahead_count,
-                ahead_known = excluded.ahead_known",
+                ahead_known = excluded.ahead_known,
+                canonical_cwd = excluded.canonical_cwd",
         )?;
         stmt.execute(params![
             rec.cwd,
@@ -2440,6 +2455,7 @@ impl Store {
             if rec.dirty { 1 } else { 0 },
             rec.ahead_count,
             if rec.ahead_known { 1 } else { 0 },
+            rec.canonical_cwd,
         ])?;
         Ok(())
     }
@@ -2462,7 +2478,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = {
             let mut stmt = tx.prepare_cached(
-                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known
+                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd
                  FROM git_cache WHERE cwd = ?1",
             )?;
             stmt.query_row(params![rec.cwd], Self::row_to_git_record)
@@ -2946,8 +2962,8 @@ mod tests {
     fn project_alias_reconciliation_preserves_state_and_is_idempotent() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let real = root.join("real");
-        let alias = root.join("alias");
+        let real = root.join("a-real");
+        let alias = root.join("z-alias");
         fs::create_dir(&real).unwrap();
         let (real_key, real_folder) = canonical_project_identity(real.to_str().unwrap()).unwrap();
         let (alias_key, alias_folder) =
@@ -2974,12 +2990,15 @@ mod tests {
         store
             .upsert_project(&make_project(alias_key.clone(), alias_folder, true, 1))
             .unwrap();
+        let override_alias = root.join("b-alias-without-project");
+        let override_key = format!("local::{}", override_alias.display());
         store
             .update_settings_patch(
                 json!({
                     "projectOrder": [&alias_key, &real_key],
                     "projectCleanupOverrides": {
                         (&alias_key): { "mode": "off" },
+                        (&override_key): { "mode": "custom", "worktreeOnDelete": true },
                         (real.to_str().unwrap()): { "mode": "custom", "worktreeOnDelete": true },
                     },
                 })
@@ -2987,6 +3006,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
+        std::os::unix::fs::symlink(&real, &override_alias).unwrap();
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         let cleanup_rule = |settings: &Map<String, Value>| {
             crate::domain::settings::resolve_project_cleanup_rule(
@@ -3268,6 +3288,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let g1 = GitInfoRecord {
             cwd: "/tmp/repo".into(),
+            canonical_cwd: None,
             machine: None,
             checked_at: 100,
             is_git: true,
