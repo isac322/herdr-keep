@@ -1842,6 +1842,28 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(view._moves.get("tb2").kind, "land", "A mark for another section does not make the move fly");
     fireUpTo(2000);
 
+    // A row leaving a shelf that stays open: the shelf shrinks and its header moves into the
+    // freed space, so the departing copy is clipped to what the shelf body still holds.
+    core.mutateState((d) => {
+      d.ui.collapsedSections = { working: false, snoozed: true, settled: false };
+    });
+    getTree();
+    getTree();
+    core.mutateState((d) => {
+      d.threads.tb2 = { ...d.threads.tb2, settled: false, settledAt: null, settledWhileWorking: false };
+    });
+    tree = getTree();
+    const leaveIds = idsWith(tree, "sb-ghost-clip-tb2-");
+    assert.equal(leaveIds.length, 1, "Row leaving the open Settled shelf leaves a fading copy");
+    const settledBody = view._motionGeom.get("shelf:settled");
+    assert.ok(settledBody, "Settled shelf is still open after the row leaves");
+    const clipProps = findById(tree, leaveIds[0]).node?._meta?.props;
+    assert.ok(
+      clipProps.top + 46 >= settledBody.lo && clipProps.top + 46 + clipProps.h <= settledBody.hi,
+      "Departing copy stays inside the shelf body, off the header that moved into its place"
+    );
+    fireUpTo(2000);
+
     // By Project keeps the shelves static: rows have no spring.
     core.mutateState((d) => {
       d.ui.collapsedSections = { working: false, snoozed: true, settled: false };

@@ -697,15 +697,20 @@ export default class KeepSidebar extends View {
         continue;
       }
       const leaving = move.step >= 1;
+      // Clipped to the part of the area it left that its container still holds in this layout:
+      // a partly visible row stays off its neighbors, and when the container shrinks, the copy
+      // does not cover the header or shelf that moved into the freed space.
+      const cur = this._motionGeom.get(from.container);
+      const clipLo = Math.max(from.viewLo ?? layerTop, cur?.lo ?? Number.NEGATIVE_INFINITY);
+      const clipHi = Math.min(from.viewHi ?? from.absY + from.h, cur?.hi ?? Number.POSITIVE_INFINITY);
       out.push(
-        // Clipped to the visible area it left, so a partly visible row stays off its neighbors.
         div()
           .id(`sb-ghost-clip-${move.tabId}-${move.seq}`)
           .absolute()
           .left(0)
           .right(0)
-          .top((from.viewLo ?? layerTop) - layerTop)
-          .h(Math.max(0, (from.viewHi ?? from.absY + from.h) - (from.viewLo ?? layerTop)))
+          .top(clipLo - layerTop)
+          .h(Math.max(0, clipHi - clipLo))
           .overflow_hidden()
           .child(
             div()
@@ -713,7 +718,7 @@ export default class KeepSidebar extends View {
               .absolute()
               .left(0)
               .right(0)
-              .top((leaving ? from.absY + shift : from.absY) - (from.viewLo ?? layerTop))
+              .top((leaving ? from.absY + shift : from.absY) - clipLo)
               .h(from.h)
               .overflow_hidden()
               .bg(c.chrome)
