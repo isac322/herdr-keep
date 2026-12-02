@@ -117,6 +117,8 @@ interface SidebarMove extends SidebarMovePlan {
   landAt: number | null;
   /** The flight's opacity target and the fade duration chosen when that target was set. */
   fade: { visible: boolean; ms: number } | null;
+  /** The flight's position target and the travel duration chosen when that target was set. */
+  track: { y: number; h: number; ms: number } | null;
 }
 
 /** Where one row container (top list or a shelf body) sits in the sidebar body this frame. */
@@ -597,7 +599,7 @@ export default class KeepSidebar extends View {
     const seq = ++this._moveSeq;
     const marks = sidebarMoveMarks(plan);
     const landAt = plan.kind === "glide" ? Date.now() + marks[2] : null;
-    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem, landAt, fade: null });
+    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem, landAt, fade: null, track: null });
     marks.forEach((at, idx) => {
       this._scope?.after(
         at,
@@ -744,19 +746,28 @@ export default class KeepSidebar extends View {
       // destination that leaves or re-enters view only reverses the fade. A fade-out that starts
       // late is shortened to the time left; the duration is chosen once per target change.
       const visible = flying ? !(move.step >= 2 && (to.hidden || to.offscreen)) : !(from.hidden || from.offscreen);
+      const left = move.landAt === null ? M.flightMs : move.landAt - now;
+      const fitLeft = (ms: number) => Math.max(16, Math.min(ms, left));
       if (move.fade?.visible !== visible) {
-        const left = move.landAt === null ? M.flightFadeMs : move.landAt - now;
-        move.fade = { visible, ms: visible ? M.flightFadeMs : Math.max(16, Math.min(M.flightFadeMs, left)) };
+        move.fade = { visible, ms: visible ? M.flightFadeMs : fitLeft(M.flightFadeMs) };
       }
+      // Each position target (the first leg, or a destination that moves later on resize or a
+      // row change above it) is reached by the landing deadline.
+      const y = (flying ? to.absY : from.absY) - layerTop;
+      const h = flying ? to.h : from.h;
+      if (flying && (move.track?.y !== y || move.track?.h !== h)) {
+        move.track = { y, h, ms: fitLeft(M.flightMs) };
+      }
+      const travelMs = move.track?.ms ?? M.flightMs;
       const el = div()
         .id(`sb-fly-${move.tabId}-${move.seq}`)
         .absolute()
         .left(0)
         .right(0)
-        .top((flying ? to.absY : from.absY) - layerTop)
-        .h(flying ? to.h : from.h)
-        .transition("top", { duration: M.flightMs, easing: "ease-out" })
-        .transition("height", { duration: M.flightResizeMs, easing: "ease-out" })
+        .top(y)
+        .h(h)
+        .transition("top", { duration: travelMs, easing: "ease-out" })
+        .transition("height", { duration: Math.min(M.flightResizeMs, travelMs), easing: "ease-out" })
         .shadow_lg()
         .opacity(visible ? 1 : 0)
         .transition("opacity", { duration: move.fade.ms, easing: "ease-in-out" });

@@ -6635,7 +6635,8 @@ export function dismissWoke(tabId: string): void {
 }
 
 export function markUnread(tabId: string, unread = true): void {
-  if (unread) noteUserShelfMove(tabId, ["attn"]);
+  // Mark unread moves a row into Needs attention only from a live section, not out of a snooze.
+  if (unread) noteUserShelfMove(tabId, ["attn"], ["pinned", "active", "working"]);
   else noteUserShelfMove(tabId, ["pinned", "active", "working"], ["attn"]);
   const machine = getTabMachine(tabId);
   const existing = getState().threads[tabId];
