@@ -15,37 +15,11 @@
     },
     "codex": {
       "icon": "mods/keep-sidebar/icons/harness-codex.svg",
-      "tint": true,
-      "run": [
-        "codex",
-        "--no-daemon",
-        "-c",
-        "shell_environment_policy.set.GIT_CONFIG_COUNT='1'",
-        "-c",
-        "shell_environment_policy.set.GIT_CONFIG_KEY_0='include.path'",
-        "-c",
-        "shell_environment_policy.set.GIT_CONFIG_VALUE_0='{{APP_HOME}}/git/herdr-keep.gitconfig'"
-      ]
+      "tint": true
     },
     "omp": {
       "icon": "mods/keep-sidebar/icons/harness-omp.png",
-      "tint": false,
-      "run": [
-        "env",
-        "GIT_CONFIG_COUNT=1",
-        "GIT_CONFIG_KEY_0=include.path",
-        "GIT_CONFIG_VALUE_0={{APP_HOME}}/git/herdr-keep.gitconfig",
-        "omp"
-      ]
-    },
-    "gemini": {
-      "run": [
-        "env",
-        "GIT_CONFIG_COUNT=1",
-        "GIT_CONFIG_KEY_0=include.path",
-        "GIT_CONFIG_VALUE_0={{APP_HOME}}/git/herdr-keep.gitconfig",
-        "gemini"
-      ]
+      "tint": false
     },
     "omo": {
       "name": "OmO",

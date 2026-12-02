@@ -112,7 +112,9 @@ def remove_git_hook_include(git_bin: str | None, include_file: str, created_conf
         capture_output=True,
         text=True,
     )
-    if listed.returncode != 0 or include_file not in listed.stdout.splitlines():
+    if listed.returncode not in (0, 1):
+        return False  # could not read the config: tell the user rather than assume the line is gone
+    if include_file not in listed.stdout.splitlines():
         return True
     target = git_global_config_target()
     if target.is_symlink():

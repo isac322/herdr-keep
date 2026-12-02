@@ -475,21 +475,40 @@ class TestGitPushHook(unittest.TestCase):
         missing = self.git("push", "-q", "origin", "HEAD:refs/heads/c", cwd=work, env={**self.include_env(), "HC_TERMINAL_ID": "t7"})
         self.assertEqual(missing.returncode, 0, missing.stderr)
 
-    def test_agents_get_the_hook_env_at_launch_except_env_wrapper_on_windows(self):
-        for platform in ("linux", "windows"):
-            app_home = self.root / f"programs-{platform}"
-            self.inst.merge_programs(app_home, REPO_ROOT, {}, platform=platform)
-            programs = json.loads((app_home / "programs.json").read_text(encoding="utf-8"))["programs"]
-            hook = str(app_home / "git" / "herdr-keep.gitconfig")
-            if platform == "windows":
-                self.assertEqual(programs["omp"]["run"], ["omp"], "Windows has no `env`")
-                self.assertEqual(programs["gemini"]["run"], ["gemini"])
-            else:
-                self.assertEqual(
-                    programs["omp"]["run"],
-                    ["env", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=include.path", f"GIT_CONFIG_VALUE_0={hook}", "omp"],
-                )
-            self.assertIn(f"shell_environment_policy.set.GIT_CONFIG_VALUE_0='{hook}'", programs["codex"]["run"])
+    def test_codex_gets_the_hook_include_only_when_hooks_are_on_with_toml_safe_paths(self):
+        import tomllib
+
+        app_home = self.root / "it's app home"
+        self.inst.merge_programs(app_home, REPO_ROOT, {}, git_hooks=True)
+        run = json.loads((app_home / "programs.json").read_text(encoding="utf-8"))["programs"]["codex"]["run"]
+        self.assertEqual(run[:2], ["codex", "--no-daemon"])
+        overrides = dict(v.split("=", 1) for v in run[3::2])
+        prefix = "shell_environment_policy.set.GIT_CONFIG_"
+        # Codex parses each value as TOML; the apostrophe in the path must not break it.
+        value = tomllib.loads(f"v = {overrides[prefix + 'VALUE_0']}")["v"]
+        self.assertEqual(value, str(app_home / "git" / "herdr-keep.gitconfig").replace("\\", "/"))
+        self.assertEqual(tomllib.loads(f"v = {overrides[prefix + 'COUNT']}")["v"], "1")
+
+        off_home = self.root / "off"
+        self.inst.merge_programs(off_home, REPO_ROOT, {}, git_hooks=False)
+        codex = json.loads((off_home / "programs.json").read_text(encoding="utf-8"))["programs"]["codex"]
+        self.assertNotIn("run", codex, "hooks off: Herdr's own Codex launch is left as is")
+
+    def test_failed_legacy_include_removal_keeps_the_record_for_a_retry(self):
+        gitconfig = self.home / ".gitconfig"
+        include_file = str(self.app_home / "git" / "herdr-keep.gitconfig")
+        gitconfig.write_text("[user]\n\tname = Someone\n", encoding="utf-8")
+        self.git("config", "--global", "--add", "include.path", include_file)
+        ledger: dict = {"gitHookInclude": include_file}
+        lock = self.home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")  # another git holds the config: reading works, writing fails
+        warn = self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger)
+        self.assertIn("retry", warn or "")
+        self.assertEqual(ledger.get("gitHookInclude"), include_file)
+        lock.unlink()
+        self.assertIsNone(self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger))
+        self.assertNotIn("gitHookInclude", ledger)
+        self.assertEqual(self.git("config", "--global", "--get-all", "include.path").stdout, "")
 
 
 

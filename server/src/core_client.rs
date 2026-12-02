@@ -156,30 +156,65 @@ pub struct CoreClient {
     push_commands: std::sync::Mutex<HashMap<String, (i64, Option<i64>)>>,
 }
 
-/// Whether a foreground argv or the words of a shell title (the typed command line) run `git push` or
-/// `gh pr create`.
+/// Whether a foreground argv or the words of a shell title (the typed command line, with `;` standing for any
+/// command separator) run `git push` or `gh pr create`. Only words in command position count, so
+/// `echo git push` or `git commit -m "git push"` do not.
 pub fn is_push_command(words: &[&str]) -> bool {
     let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string();
-    words.iter().enumerate().any(|(i, w)| {
-        let rest = &words[i + 1..];
-        match base(w).as_str() {
+    let mut at_start = true;
+    for (i, w) in words.iter().enumerate() {
+        if *w == ";" {
+            at_start = true;
+            continue;
+        }
+        if !at_start {
+            continue;
+        }
+        // `VAR=value git push` still runs git.
+        if w.contains('=') && !w.starts_with('-') {
+            continue;
+        }
+        at_start = false;
+        let rest = words[i + 1..].split(|x| *x == ";").next().unwrap_or(&[]);
+        let hit = match base(w).as_str() {
             "git" => {
                 let mut it = rest.iter();
+                let mut sub = None;
                 while let Some(arg) = it.next() {
                     match *arg {
                         "-C" | "-c" => {
                             it.next();
                         }
                         a if a.starts_with('-') => {}
-                        a => return a == "push",
+                        a => {
+                            sub = Some(a);
+                            break;
+                        }
                     }
                 }
-                false
+                sub == Some("push")
             }
-            "gh" => rest.windows(2).any(|p| p == ["pr", "create"]),
+            "gh" => rest.starts_with(&["pr", "create"]),
             _ => false,
+        };
+        if hit {
+            return true;
         }
-    })
+    }
+    false
+}
+
+/// Words of a shell title, each command separator (`;`, `&&`, `||`, `|`, `&`, parentheses) as `;`.
+fn title_words(title: &str) -> Vec<String> {
+    let mut spaced = String::with_capacity(title.len() + 8);
+    for c in title.chars() {
+        if ";&|()".contains(c) {
+            spaced.push_str(" ; ");
+        } else {
+            spaced.push(c);
+        }
+    }
+    spaced.split_whitespace().map(str::to_string).collect()
 }
 
 enum RpcCallError {
@@ -286,12 +321,9 @@ impl CoreClient {
     }
 
     fn note_push_command(&self, addr: &str, kind: &str, data: Option<&Value>) {
-        let Some(data) = data else {
-            return;
-        };
         let words: Vec<String> = match kind {
             "foreground" => data
-                .get("argv")
+                .and_then(|d| d.get("argv"))
                 .and_then(|v| v.as_array())
                 .map(|a| {
                     a.iter()
@@ -300,15 +332,12 @@ impl CoreClient {
                 })
                 .unwrap_or_default(),
             "title" => data
-                .get("title")
+                .and_then(|d| d.get("title"))
                 .and_then(|v| v.as_str())
-                .map(|t| {
-                    t.split(|c: char| c.is_whitespace() || ";&|()".contains(c))
-                        .filter(|w| !w.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
+                .map(title_words)
                 .unwrap_or_default(),
+            // The terminal ended: whatever it ran is over.
+            "finished" | "removed" | "lost" => Vec::new(),
             _ => return,
         };
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -318,6 +347,14 @@ impl CoreClient {
             seen.insert(addr.to_string(), (now, None));
         } else if let Some((_, end @ None)) = seen.get_mut(addr) {
             *end = Some(now);
+        }
+    }
+
+    /// After a resync, events may have been missed: no push command is assumed to still be running.
+    fn close_push_commands(&self) {
+        let now = crate::store::now_ms();
+        for (_, end) in self.push_commands.lock().unwrap().values_mut() {
+            end.get_or_insert(now);
         }
     }
 
@@ -426,6 +463,7 @@ impl CoreClient {
                 snap.core_name = core_name.or(snap.core_name.take());
                 snap.connected = true;
                 snap.terminals = term_map;
+                self.close_push_commands();
                 match doc_res {
                     Ok(Some((val, ver))) => {
                         let _ = apply_doc_value_to_snapshot(&mut snap, &val, Some(ver), true);
@@ -983,6 +1021,7 @@ async fn run_terminal_subscription(
                             let mut snap = client.snapshot.write().await;
                             snap.terminals = term_map;
                         }
+                        client.close_push_commands();
                         let _ = client.updates.send(CoreUpdate::Synced);
                     } else {
                         let _ = client.refresh_all().await;
@@ -1238,7 +1277,10 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
     if kind == "heartbeat" || kind == "doc" || kind == "size" {
         return false;
     }
-    if kind == "foreground" || kind == "title" {
+    if matches!(
+        kind,
+        "foreground" | "title" | "finished" | "removed" | "lost"
+    ) {
         let addr = params.get("terminal").and_then(|t| {
             t.as_str()
                 .or_else(|| t.get("address").and_then(|a| a.as_str()))
@@ -2723,17 +2765,32 @@ mod tests {
                 "feat",
             ],
             vec!["gh", "pr", "create", "--fill"],
-            vec!["cd", "..", "git", "push", "-q"],
         ] {
             assert!(is_push_command(&words), "{words:?}");
+        }
+        for title in [
+            "cd ../wt && git push -q",
+            "GIT_TRACE=1 git push",
+            "make test; gh pr create --fill",
+        ] {
+            let words = title_words(title);
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            assert!(is_push_command(&refs), "{title}");
         }
         for words in [
             vec!["git", "commit", "-m", "push", "it"],
             vec!["git", "-C", "push", "status"],
             vec!["gh", "pr", "view"],
             vec!["zsh", "-l"],
+            vec!["echo", "git", "push"],
         ] {
             assert!(!is_push_command(&words), "{words:?}");
         }
+        let words = title_words("git commit -m 'fix: git push hook' && echo done");
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        assert!(
+            !is_push_command(&refs),
+            "words inside a message are not a command"
+        );
     }
 }

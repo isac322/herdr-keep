@@ -1178,14 +1178,17 @@ fn send_terminal_labels_unix_socket(
 
 /// Line appended to Claude Code's `CLAUDE_ENV_FILE` (sourced before its shell commands) so git there loads
 /// herdr-keep's `pre-push` hook config through `GIT_CONFIG_*`. It goes after any include already set this
-/// way and is applied once, however often the file is sourced.
+/// way (a count git accepts, like `+1` or `01`, is normalized to decimal; anything else is left untouched) and
+/// is applied once, however often the file is sourced.
 #[cfg(unix)]
 pub fn claude_git_hook_env_line(hook_file: &str) -> String {
     let quoted = format!("'{}'", hook_file.replace('\'', "'\\''"));
     format!(
-        "if [ -z \"${{HERDR_KEEP_GIT_HOOK:-}}\" ]; then _hk_n=\"${{GIT_CONFIG_COUNT:-0}}\"; \
+        "if [ -z \"${{HERDR_KEEP_GIT_HOOK:-}}\" ]; then _hk_n=\"${{GIT_CONFIG_COUNT:-0}}\"; _hk_n=\"${{_hk_n#+}}\"; \
+         case \"$_hk_n\" in ''|*[!0-9]*) ;; *) \
+         while [ \"${{_hk_n#0}}\" != \"$_hk_n\" ] && [ -n \"${{_hk_n#0}}\" ]; do _hk_n=\"${{_hk_n#0}}\"; done; \
          export HERDR_KEEP_GIT_HOOK=1 \"GIT_CONFIG_KEY_$_hk_n=include.path\" \
-         \"GIT_CONFIG_VALUE_$_hk_n=\"{quoted} GIT_CONFIG_COUNT=$((_hk_n + 1)); unset _hk_n; fi\n"
+         \"GIT_CONFIG_VALUE_$_hk_n=\"{quoted} GIT_CONFIG_COUNT=$((_hk_n + 1)) ;; esac; unset _hk_n; fi\n"
     )
 }
 
@@ -1994,23 +1997,33 @@ mod tests {
             ". '{0}'; . '{0}'; git config --get-all include.path",
             env_file.display()
         );
-        let out = std::process::Command::new("sh")
-            .args(["-c", &script])
-            .current_dir(dir.path())
-            .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("HOME", dir.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "include.path")
-            .env("GIT_CONFIG_VALUE_0", "/user/own.gitconfig")
-            .output()
-            .unwrap();
-        assert_eq!(
+        let includes = |count: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("PATH", std::env::var("PATH").unwrap_or_default())
+                .env("HOME", dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", count)
+                .env("GIT_CONFIG_KEY_0", "include.path")
+                .env("GIT_CONFIG_VALUE_0", "/user/own.gitconfig")
+                .output()
+                .unwrap();
             String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .collect::<Vec<_>>(),
-            vec!["/user/own.gitconfig", hook]
-        );
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        // `+1` and `01` are counts git accepts; they must not become variable names like `GIT_CONFIG_KEY_+1`.
+        for count in ["1", "+1", "01"] {
+            assert_eq!(
+                includes(count),
+                vec!["/user/own.gitconfig", hook],
+                "count {count}"
+            );
+        }
+        // A count git would reject is left alone rather than made worse.
+        assert!(includes("x").is_empty());
     }
 }
