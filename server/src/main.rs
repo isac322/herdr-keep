@@ -791,15 +791,18 @@ mod tests {
         let mut paths = DaemonPaths::resolve(Some("ready-test"), None);
         paths.state_dir = tmp.path().to_path_buf();
         paths.db_path = paths.state_dir.join("state.db");
-        paths.daemon_sock_path = paths.state_dir.join("daemon.sock");
+        paths.daemon_sock_path = platform::test_local_endpoint(tmp.path(), "daemon.sock");
         paths.daemon_lock_path = paths.state_dir.join("daemon.lock");
         paths.ws_json_path = paths.state_dir.join("ws.json");
         paths.pid_path = paths.state_dir.join("daemon.pid");
 
-        let _listener = platform::LocalListener::bind(&paths.daemon_sock_path).expect("bind");
+        let mut listener = platform::LocalListener::bind(&paths.daemon_sock_path).expect("bind");
+        let accept_connections =
+            tokio::spawn(async move { while listener.accept().await.is_ok() {} });
         assert!(!daemon_is_ready(&paths).await);
 
         std::fs::write(&paths.ws_json_path, b"{\"port\":1234}\n").expect("write ws.json");
         assert!(daemon_is_ready(&paths).await);
+        accept_connections.abort();
     }
 }

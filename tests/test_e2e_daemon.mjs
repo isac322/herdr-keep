@@ -412,12 +412,15 @@ const wtCleanDir = path.join(rootTmp, "wt-clean-delete");
 execFileSync("git", ["worktree", "add", "-q", wtCleanDir, "-b", "e2e-wt-del"], { cwd: workRepo });
 assert.equal(fs.existsSync(wtCleanDir), true);
 
+const gitTracePath = path.join(rootTmp, "git-trace.jsonl");
+
 const env = {
   ...process.env,
   HOME: fakeHome,
   HERDR_KEEPD_STATE_DIR: stateBase,
   HERDR_CORE_SOCK: coreSock,
   HERDR_APP_HOME: appHome,
+  ...(IS_WIN ? { GIT_TRACE2_EVENT: gitTracePath } : {}),
 };
 
 let mockCore = null;
@@ -438,8 +441,9 @@ try {
     spaces: [
       {
         id: "sp-wt-clean",
-        name: "wt-clean-delete",
-        folder: wtCleanDir,
+        name: "sample-repo",
+        // Keep background Git probes in the repository. The two test panes use the linked worktree.
+        folder: workRepo,
         tabs: [
           { id: "tb-sync-1", name: "Sync 1", root: { type: "pane", id: "p-sync-1", cwd: workRepo } },
           { id: "tb-wt-off", name: "WT Off", root: { type: "pane", id: "p-wt-off", cwd: wtCleanDir } },
@@ -714,6 +718,13 @@ try {
   await clientC.updateMachineSettings({ worktreeCleanup: { mode: "custom", worktreeOnDelete: true } });
   await clientC.pinThread("tb-wt-on", true);
   const delOnRes = await clientC.deleteThread("tb-wt-on");
+  if (IS_WIN && fs.existsSync(wtCleanDir) && fs.existsSync(gitTracePath)) {
+    const gitErrors = fs
+      .readFileSync(gitTracePath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes('"event":"error"') || line.includes('"worktree","remove"'));
+    console.error(gitErrors.slice(-20).join("\n"));
+  }
   assert.equal(
     fs.existsSync(wtCleanDir),
     false,

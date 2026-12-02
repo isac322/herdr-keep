@@ -40,6 +40,7 @@ use tracing::Instrument;
 
 pub struct ReconcileState {
     pub last_git_sweep_at: i64,
+    last_project_alias_scan_at: i64,
     pub tab_enrich_checked_at: HashMap<String, (i64, String)>,
     pub agy_meta_cache: HashMap<(String, String, String), (i64, String)>,
     pub session_probe_cache: HashMap<(String, String, String), (i64, String)>,
@@ -55,6 +56,7 @@ impl Default for ReconcileState {
     fn default() -> Self {
         Self {
             last_git_sweep_at: 0,
+            last_project_alias_scan_at: 0,
             tab_enrich_checked_at: HashMap::new(),
             agy_meta_cache: HashMap::new(),
             session_probe_cache: HashMap::new(),
@@ -1222,6 +1224,14 @@ pub async fn reconcile_local_once(
             }
         }
 
+        let mut aliases_scanned = force_git || now - state.last_project_alias_scan_at >= 15_000;
+        if aliases_scanned {
+            state.last_project_alias_scan_at = now;
+            if let Err(error) = store.reconcile_project_aliases(core_id, None, Some(events)) {
+                tracing::warn!(%error, "project path reconciliation failed");
+            }
+        }
+
         let settings = store.get_settings_map().unwrap_or_default();
         let mut cur_threads = store.list_threads().unwrap_or_default();
         let mut cur_projects = store.list_projects().unwrap_or_default();
@@ -1308,6 +1318,27 @@ pub async fn reconcile_local_once(
             // Auto-register project when folder is a real local workspace directory (excluding linked worktrees on Tick 1)
             if sp.name != "No project" {
                 if let Some((pkey, norm_sp_folder)) = canonical_project_identity(&sp.folder) {
+                    if norm_sp_folder != sp.folder {
+                        // The sidebar also looks up Git metadata by the registered
+                        // folder, which may be a subdirectory of the Git root.
+                        folders_to_refresh.push(norm_sp_folder.clone());
+                    }
+                    if !aliases_scanned
+                        && !cur_projects.contains_key(&pkey)
+                        && !deleted_projects.contains(&pkey)
+                    {
+                        aliases_scanned = true;
+                        state.last_project_alias_scan_at = now;
+                        match store.reconcile_project_aliases(core_id, None, Some(events)) {
+                            Ok(true) => {
+                                cur_projects = store.list_projects().unwrap_or(cur_projects);
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "project path reconciliation failed");
+                            }
+                        }
+                    }
                     if !is_scratch_folder(&norm_sp_folder, &settings)
                         && !cur_projects.contains_key(&pkey)
                         && !deleted_projects.contains(&pkey)
@@ -4978,6 +5009,89 @@ pub async fn delete_local_thread_locked(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_alias_keeps_nested_workspace_thread_grouped() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let old = repo.join("old");
+        let new = repo.join("new");
+        std::fs::create_dir(&old).unwrap();
+        let (mock, core) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "Workspace",
+                    "folder": old,
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Saved thread",
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t-shell" } }
+                    }]
+                }]
+            }),
+            vec![
+                json!({ "address": "t-shell", "cwd": old, "status": "idle", "term_state": "live" }),
+            ],
+        );
+        core.refresh_all().await.unwrap();
+        let store = std::sync::Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(64);
+        let worker = GitPrWorker::new(
+            store.clone(),
+            events.clone(),
+            std::sync::Arc::new(|| "test".into()),
+        );
+        let locks = TabLockRegistry::new();
+        let mut state = ReconcileState::default();
+        for renamed in [false, true] {
+            if renamed {
+                std::fs::rename(&old, &new).unwrap();
+                std::os::unix::fs::symlink(&new, &old).unwrap();
+            }
+            reconcile_local_once(
+                &store,
+                &core,
+                &worker,
+                &events,
+                "test",
+                dir.path(),
+                true,
+                &locks,
+                &mut state,
+            )
+            .await;
+            let folder = if renamed { &new } else { &old };
+            let projects = store.list_projects().unwrap();
+            assert_eq!(projects.len(), 1);
+            assert_eq!(
+                projects.values().next().unwrap().folder,
+                folder.to_string_lossy()
+            );
+            let layout_git = store.get_git_cache(old.to_str().unwrap()).unwrap().unwrap();
+            let project_git = store
+                .get_git_cache(folder.to_str().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(layout_git.root, repo.to_string_lossy());
+            assert_eq!(
+                layout_git.canonical_cwd.as_deref(),
+                renamed.then(|| new.to_str().unwrap()),
+            );
+            assert_eq!(project_git.common_dir, layout_git.common_dir);
+            assert_eq!(store.get_thread("tb1").unwrap().unwrap().space_id, "sp1");
+        }
+        drop(mock);
+    }
+
     #[test]
     fn windows_resume_argv_quotes_single_quotes_safely() {
         let argv = build_windows_resume_argv(
@@ -6566,7 +6680,7 @@ mod tests {
         assert_eq!(rec_manual.live_session_id.as_deref(), Some("claim-sid-123"));
         assert_eq!(
             rec_manual.live_session_file.as_deref(),
-            Some(session_file.to_string_lossy().as_ref())
+            Some(clean_display_path(&session_file).as_str())
         );
 
         let rec_num = store.get_thread("tb-num").unwrap().unwrap();

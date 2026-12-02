@@ -79,6 +79,22 @@ pub fn canonical_folder_key(raw: &str) -> Option<String> {
     (!resolved.is_empty()).then_some(resolved)
 }
 
+/// A display key that can safely be used to identify an existing native path.
+pub(crate) fn verified_folder_key(raw: &str) -> Option<String> {
+    let native = if raw == "~" {
+        fs::canonicalize(home_dir())
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        fs::canonicalize(home_dir().join(rest))
+    } else {
+        fs::canonicalize(raw)
+    }
+    .ok()?;
+    let key = normalize_folder(&clean_display_path(&native));
+    fs::canonicalize(&key)
+        .is_ok_and(|resolved| resolved == native)
+        .then_some(key)
+}
+
 /// Canonicalizes an existing path for equality comparisons (resolving symlinks and Windows ASCII case).
 pub fn canonical_existing_path_for_compare(p: &str) -> String {
     let trimmed = p.trim();
@@ -144,7 +160,20 @@ pub fn is_scratch_folder(folder: &str, settings: &Map<String, Value>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn project_alias_verification_does_not_trim_native_spelling() {
+        let root = TempDir::new().unwrap();
+        let plain = root.path().join("workspace");
+        let spaced = root.path().join("workspace ");
+        fs::create_dir(&plain).unwrap();
+        fs::create_dir(&spaced).unwrap();
+        assert_eq!(verified_folder_key(spaced.to_str().unwrap()), None);
+        assert!(verified_folder_key(plain.to_str().unwrap()).is_some());
+    }
 
     #[test]
     fn expand_tilde_nonempty_never_defaults_empty_to_home() {

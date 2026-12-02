@@ -1,3 +1,4 @@
+use crate::domain::path::verified_folder_key;
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, PrInfoRecord};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, Store};
@@ -259,6 +260,7 @@ impl GitPrWorker {
             tracing::Span::current().record("cache_hit", false);
 
             let folder_path = Path::new(folder);
+            let canonical_cwd = verified_folder_key(folder).filter(|path| path != folder);
             let (rev_res, st_res) = {
                 let _permit = self.sem.acquire().await.ok()?;
                 tokio::join!(
@@ -290,10 +292,11 @@ impl GitPrWorker {
                     let checked_at = now_ms();
                     let rec = GitInfoRecord {
                         cwd: folder.to_string(),
+                        canonical_cwd: canonical_cwd.clone(),
                         machine: None,
                         checked_at,
                         is_git: false,
-                        root: folder.to_string(),
+                        root: canonical_cwd.unwrap_or_else(|| folder.to_string()),
                         common_dir: None,
                         branch: None,
                         is_worktree: false,
@@ -432,6 +435,7 @@ impl GitPrWorker {
 
             let rec = GitInfoRecord {
                 cwd: folder.to_string(),
+                canonical_cwd,
                 machine: None,
                 checked_at,
                 is_git: true,

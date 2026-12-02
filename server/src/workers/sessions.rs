@@ -1,14 +1,14 @@
 use crate::config::home_dir;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 pub use crate::domain::path::{canonical_path, clean_display_path, expand_tilde_nonempty};
 
@@ -110,6 +110,24 @@ fn read_first_line(path: &Path) -> String {
     let mut line = String::new();
     let _ = reader.read_line(&mut line);
     line
+}
+
+fn matching_omp_session_id(path: &Path, target_cwd: &Path) -> Option<String> {
+    // The session header is first, or follows OMP's optional title slot.
+    let reader = BufReader::new(File::open(path).ok()?);
+    for line in reader.lines().take(2) {
+        let obj: Value = serde_json::from_str(line.ok()?.trim()).ok()?;
+        if obj.get("type").and_then(Value::as_str) != Some("session") {
+            continue;
+        }
+        let cwd = Path::new(obj.get("cwd")?.as_str()?);
+        if !cwd.is_absolute() || !fs::canonicalize(cwd).is_ok_and(|resolved| resolved == target_cwd)
+        {
+            return None;
+        }
+        return Some(obj.get("id")?.as_str()?.trim().to_owned()).filter(|id| !id.is_empty());
+    }
+    None
 }
 
 pub fn detect_agent_kind(raw: &str) -> String {
@@ -984,7 +1002,10 @@ pub fn discover_session_filtered(
         }
     } else if agent == "omp" || agent == "omo" {
         let clean = clean_display_path(&target_cwd);
-        let trimmed = clean.trim_matches(['/', '\\']).replace(['/', '\\'], "-");
+        let trimmed = clean.trim_matches(['/', '\\']).replace(
+            |c| matches!(c, '/' | '\\') || (cfg!(windows) && c == ':'),
+            "-",
+        );
         let enc = format!("--{}--", trimmed);
         let base = home
             .join(format!(".{}", agent))
@@ -994,13 +1015,18 @@ pub fn discover_session_filtered(
             if !passes_filter("", &cand, filter) {
                 continue;
             }
-            let mut cand_sid = String::new();
-            let line = read_first_line(&cand);
-            if let Ok(obj) = serde_json::from_str::<Value>(&line) {
-                if let Some(id_val) = obj.get("id").and_then(|v| v.as_str()) {
-                    cand_sid = id_val.trim().to_string();
-                }
-            }
+            let mut cand_sid = if cfg!(windows) {
+                let Some(id) = matching_omp_session_id(&cand, &target_cwd) else {
+                    continue;
+                };
+                id
+            } else {
+                let line = read_first_line(&cand);
+                serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|obj| Some(obj.get("id")?.as_str()?.trim().to_owned()))
+                    .unwrap_or_default()
+            };
             if cand_sid.is_empty() {
                 if let Some(stem) = cand.file_stem().and_then(|s| s.to_str()) {
                     cand_sid = stem.rsplit('_').next().unwrap_or(stem).to_string();
@@ -1092,7 +1118,9 @@ fn send_terminal_labels_unix_socket(
     term_id: &str,
     labels: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    use serde_json::json;
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
     let stream = UnixStream::connect(sock_path).map_err(|e| e.to_string())?;
     let timeout = Some(Duration::from_secs(2));
     let _ = stream.set_read_timeout(timeout);
@@ -1619,6 +1647,8 @@ mod tests {
                 .trim_matches(['/', '\\'])
                 .replace(['/', '\\'], "-")
         );
+        #[cfg(windows)]
+        let omp_enc = omp_enc.replace(':', "-");
         let omp_dir = home_dir_tmp.join(".omp/agent/sessions").join(omp_enc);
         fs::create_dir_all(&omp_dir).unwrap();
 
@@ -1627,20 +1657,50 @@ mod tests {
         let omp_mine = omp_dir.join("2026-11-30_omp-mine.jsonl");
         {
             let f_old = File::create(&omp_old).unwrap();
-            writeln!(&f_old, r#"{{"id":"omp-old","type":"session"}}"#).unwrap();
+            writeln!(
+                &f_old,
+                "{}",
+                serde_json::json!({ "id": "omp-old", "type": "session", "cwd": canon_repo })
+            )
+            .unwrap();
             f_old
                 .set_modified(now_sys - Duration::from_secs(600))
                 .unwrap();
 
             let f_mine = File::create(&omp_mine).unwrap();
-            writeln!(&f_mine, r#"{{"id":"omp-mine","type":"session"}}"#).unwrap();
+            #[cfg(windows)]
+            writeln!(&f_mine, r#"{{"type":"session_title","title":"Fixture"}}"#).unwrap();
+            writeln!(
+                &f_mine,
+                "{}",
+                serde_json::json!({ "id": "omp-mine", "type": "session", "cwd": canon_repo })
+            )
+            .unwrap();
             f_mine
                 .set_modified(now_sys - Duration::from_secs(1))
                 .unwrap();
 
             let f_claimed = File::create(&omp_claimed).unwrap();
-            writeln!(&f_claimed, r#"{{"id":"omp-claimed","type":"session"}}"#).unwrap();
+            writeln!(
+                &f_claimed,
+                "{}",
+                serde_json::json!({ "id": "omp-claimed", "type": "session", "cwd": canon_repo })
+            )
+            .unwrap();
             f_claimed.set_modified(now_sys).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let other = dir.path().join("other-repo");
+            fs::create_dir(&other).unwrap();
+            let file = File::create(omp_dir.join("2026-11-30_omp-other.jsonl")).unwrap();
+            writeln!(
+                &file,
+                "{}",
+                serde_json::json!({ "id": "omp-other", "type": "session", "cwd": other })
+            )
+            .unwrap();
+            file.set_modified(now_sys + Duration::from_secs(1)).unwrap();
         }
 
         // Only omp_old exists relative to a strict min_modified_ms when omp_claimed & omp_mine are excluded

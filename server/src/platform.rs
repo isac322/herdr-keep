@@ -354,30 +354,30 @@ mod imp {
 pub use imp::*;
 
 #[cfg(test)]
+pub(crate) fn test_local_endpoint(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        dir.join(name)
+    }
+    #[cfg(windows)]
+    {
+        let suffix = dir.file_name().expect("test directory").to_string_lossy();
+        std::path::PathBuf::from(format!(
+            r"\\.\pipe\herdr-keepd-test-{}-{suffix}-{name}",
+            std::process::id(),
+        ))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
     async fn local_ipc_echo_round_trip() {
-        #[cfg(unix)]
-        let (_guard, endpoint) = {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let sock = dir.path().join("ipc.sock");
-            (dir, sock)
-        };
-        #[cfg(windows)]
-        let endpoint = {
-            let suffix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            std::path::PathBuf::from(format!(
-                r"\\.\pipe\herdr-keepd-test-{}-{}",
-                std::process::id(),
-                suffix
-            ))
-        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = test_local_endpoint(dir.path(), "ipc.sock");
 
         let mut listener = LocalListener::bind(&endpoint).expect("bind local listener");
         let server_task = tokio::spawn(async move {
