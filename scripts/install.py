@@ -1019,8 +1019,6 @@ def main() -> int:
             )
             if not ok:
                 raise RuntimeError(f"--prebuilt-bin failed verification: {reason}")
-            if not skip_restart and daemon_dest.is_file():
-                stop_daemon_best_effort(daemon_dest, daemon_env)
             # Windows cannot replace a running executable, even with identical bytes.
             same_windows_binary = (
                 platform == "windows"
@@ -1030,6 +1028,9 @@ def main() -> int:
             )
             if not same_windows_binary:
                 rollback.snapshot_file(daemon_dest)
+            if not skip_restart and daemon_dest.is_file():
+                stop_daemon_best_effort(daemon_dest, daemon_env)
+            if not same_windows_binary:
                 copy_file_atomic(pb, daemon_dest)
             if platform != "windows":
                 set_exec_bit(daemon_dest)
