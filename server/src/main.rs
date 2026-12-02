@@ -79,6 +79,12 @@ enum Commands {
     },
     /// Agent hook entry point
     Hook { agent: String },
+    /// Git hook entry point (`pre-push`): records branches pushed from Herdr terminals as pending PRs
+    GitHook {
+        event: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Directory listing helper
     Dirs {
         path: Option<String>,
@@ -645,6 +651,9 @@ fn main() {
             Some(0)
         }
         Commands::Hook { agent } => Some(run_hook_cli(agent)),
+        Commands::GitHook { event, args } => {
+            Some(workers::pending_prs::run_git_hook_cli(event, args))
+        }
         Commands::Dirs {
             path,
             show_hidden,
@@ -757,6 +766,7 @@ fn main() {
             }
             Commands::Version { .. }
             | Commands::Hook { .. }
+            | Commands::GitHook { .. }
             | Commands::Dirs { .. }
             | Commands::Files { .. }
             | Commands::Repos { .. }

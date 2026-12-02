@@ -146,6 +146,8 @@ try {
     PATH: noCargoPath,
     HERDR_KEEPD_STATE_DIR: path.join(sharedIsoRoot, "state"),
     HERDR_CORE_SOCK: path.join(sharedIsoRoot, "core.sock"),
+    // Keep the installer's global pre-push hook include out of the developer's real git config.
+    GIT_CONFIG_GLOBAL: path.join(sharedIsoRoot, "gitconfig"),
   };
 
   let mode = "ok";
@@ -200,6 +202,11 @@ try {
       "Downloaded herdr-keepd executes version --json"
     );
     assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(installedBin, "hook claude"));
+    const gitIncludes = fs.readFileSync(baseTestEnv.GIT_CONFIG_GLOBAL, "utf8");
+    assert.ok(
+      gitIncludes.includes(path.join(appHome, "git", "herdr-keep.gitconfig")),
+      "Default install adds the pre-push hook include to the (isolated) global git config"
+    );
     console.log("PASS Install-1: Tier 1 GitHub Release prebuilt download + SHA256 + binary verification");
   }
 
@@ -421,6 +428,7 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
       HERDR_APP_HOME: appHome,
       HERDR_KEEPD_STATE_DIR: stateDir,
       HERDR_CORE_SOCK: coreSock,
+      GIT_CONFIG_GLOBAL: path.join(sharedIsoRoot, "gitconfig"),
     };
     const installedBin = path.join(appHome, "bin", BIN_NAME);
     try {

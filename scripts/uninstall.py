@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ABSENT = "__ABSENT__"
@@ -86,6 +87,48 @@ def restore_sections(file_path: Path, backups: list, existed_flag) -> None:
         write_json(file_path, data)
 
 
+def git_global_config_target() -> Path:
+    """File `git config --global` writes to (GIT_CONFIG_GLOBAL, else ~/.gitconfig, else existing XDG config)."""
+    env_path = os.environ.get("GIT_CONFIG_GLOBAL")
+    if env_path:
+        return Path(os.path.expanduser(env_path))
+    home_cfg = Path.home() / ".gitconfig"
+    if home_cfg.exists() or home_cfg.is_symlink():
+        return home_cfg
+    xdg_root = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    xdg_cfg = xdg_root / "git" / "config"
+    if xdg_cfg.exists() or xdg_cfg.is_symlink():
+        return xdg_cfg
+    return home_cfg
+
+
+def remove_git_hook_include(git_bin: str | None, include_file: str, created_config: str | None = None) -> bool:
+    """Removes exactly the `include.path = <include_file>` entry the installer added to the global git config.
+    A config file the installer itself created is deleted again once that entry was its only content."""
+    if not git_bin:
+        return True
+    listed = subprocess.run(
+        [git_bin, "config", "--global", "--get-all", "include.path"],
+        capture_output=True,
+        text=True,
+    )
+    if listed.returncode != 0 or include_file not in listed.stdout.splitlines():
+        return True
+    target = git_global_config_target()
+    if target.is_symlink():
+        return False
+    proc = subprocess.run(
+        [git_bin, "config", "--global", "--fixed-value", "--unset-all", "include.path", include_file],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return False
+    if created_config == str(target) and target.is_file() and not target.read_text(encoding="utf-8").strip():
+        target.unlink()
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Uninstall herdr-keep from Herdr.")
     parser.add_argument("--app-home", type=Path, default=None, help="Target Herdr config folder (default: $HERDR_APP_HOME or ~/.config/herdr-app)")
@@ -148,6 +191,17 @@ def main() -> int:
     for script_name in ("herdr-keepd", "herdr-keepd.exe", "herdr-hook-json.sh", "herdr-hook-json.py", "herdr-record-session.sh"):
         (app_home / "bin" / script_name).unlink(missing_ok=True)
 
+    git_hook_file = ledger.get("gitHookInclude") or str(app_home / "git" / "herdr-keep.gitconfig")
+    if not remove_git_hook_include(shutil.which("git"), git_hook_file, ledger.get("gitConfigCreated")):
+        print(
+            f"WARN: remove `[include] path = {git_hook_file}` from your global git config manually.",
+            file=sys.stderr,
+        )
+    Path(git_hook_file).unlink(missing_ok=True)
+    git_hook_dir = app_home / "git"
+    if git_hook_dir.is_dir() and not any(git_hook_dir.iterdir()):
+        git_hook_dir.rmdir()
+
     if "geminiHooksBackup" in ledger:
         gemini_hooks_path = Path.home() / ".gemini" / "config" / "hooks.json"
         if gemini_hooks_path.is_file():
@@ -185,7 +239,7 @@ def main() -> int:
                     write_json(codex_hooks_path, codex_hooks)
 
     if args.daemon_only:
-        for k in ("daemonBin", "daemonSource", "geminiHooksBackup", "geminiHooksExisted", "codexHooksBackup", "codexHooksExisted"):
+        for k in ("daemonBin", "daemonSource", "geminiHooksBackup", "geminiHooksExisted", "codexHooksBackup", "codexHooksExisted", "gitHookInclude", "gitConfigCreated"):
             ledger.pop(k, None)
         if ledger.get("mods"):
             write_json(ledger_path, ledger)
