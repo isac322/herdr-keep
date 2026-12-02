@@ -339,11 +339,14 @@ impl GitPrWorker {
         std::mem::take(&mut *self.observed_pushes.lock().unwrap())
     }
 
-    /// Puts back pushes whose tab was busy with another operation; the next scheduler cycle retries them.
+    /// Puts back pushes that could not be judged yet (core not connected, git failed, tab busy with another
+    /// operation); the next scheduler cycle retries them until they age out.
     pub fn requeue_observed_pushes(&self, pushes: Vec<ObservedPush>) {
-        if !pushes.is_empty() {
-            self.observed_pushes.lock().unwrap().extend(pushes);
-        }
+        let cutoff = now_ms() - PUSH_REFLOG_MAX_AGE_MS;
+        self.observed_pushes
+            .lock()
+            .unwrap()
+            .extend(pushes.into_iter().filter(|p| p.at >= cutoff));
     }
 
     fn mem_get_git(&self, folder: &str) -> Option<GitInfoRecord> {

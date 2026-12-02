@@ -1995,6 +1995,7 @@ mod tests {
         );
         let out = std::process::Command::new("sh")
             .args(["-c", &script])
+            .current_dir(dir.path())
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", dir.path())

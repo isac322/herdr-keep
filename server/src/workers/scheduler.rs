@@ -13,7 +13,8 @@ use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::pending_prs::{
-    parse_worktree_heads, pick_push_tab, summarize_pending, PushTabCandidate, TabPendingSummary,
+    parse_worktree_heads, pick_push_tab, summarize_pending, PushRecord, PushTabCandidate,
+    TabPendingSummary, PUSH_LABEL_PREFIX,
 };
 use crate::workers::reconciler::{
     delete_local_thread_locked, normalize_pane_status, reconcile_local_once,
@@ -100,7 +101,8 @@ fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> 
 }
 
 /// Ties pushes seen in remote-tracking reflogs to the tab that made them and records them as pending PRs.
-/// Pushes the `pre-push` hook already recorded (exactly, by terminal) are skipped.
+/// Pushes the `pre-push` hook recorded (exactly, by terminal) are skipped, whether its label is already
+/// ingested or still on the terminal. Pushes that could not be judged yet are retried on the next cycle.
 async fn attribute_observed_pushes(
     store: &Store,
     core_client: &CoreClient,
@@ -112,8 +114,19 @@ async fn attribute_observed_pushes(
         return;
     }
     let snap = core_client.snapshot().await;
+    if !snap.connected {
+        git_pr.requeue_observed_pushes(pushes);
+        return;
+    }
     let threads = store.list_threads().unwrap_or_default();
     let recorded = store.list_pending_prs().unwrap_or_default();
+    let hook_labeled: Vec<PushRecord> = snap
+        .terminals
+        .values()
+        .flat_map(|t| &t.labels)
+        .filter(|(k, _)| k.starts_with(PUSH_LABEL_PREFIX))
+        .filter_map(|(_, v)| serde_json::from_str::<PushRecord>(v).ok())
+        .collect();
     let mut tabs = Vec::new();
     for sp in snap.spaces.iter().filter(|sp| sp.machine.is_none()) {
         for tab in &sp.tabs {
@@ -121,9 +134,18 @@ async fn attribute_observed_pushes(
                 continue;
             };
             let panes: Vec<&CorePane> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
+            // The terminal's live directory (its foreground program's), else the layout's pane folder.
             let cwds: Vec<String> = panes
                 .iter()
-                .map(|p| canonical_existing_path_for_compare(&p.cwd))
+                .map(|p| {
+                    p.terminal
+                        .as_ref()
+                        .and_then(|a| snap.terminals.get(a))
+                        .map(|t| t.cwd.as_str())
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or(&p.cwd)
+                })
+                .map(canonical_existing_path_for_compare)
                 .filter(|c| !c.is_empty())
                 .collect();
             if cwds.is_empty() {
@@ -143,12 +165,15 @@ async fn attribute_observed_pushes(
             });
         }
     }
-    let mut worktrees: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut worktrees: BTreeMap<String, Option<Vec<(String, String)>>> = BTreeMap::new();
     let mut retry = Vec::new();
     for push in pushes {
         let already = recorded
             .iter()
-            .any(|r| r.repo == push.repo && r.branch == push.branch && r.shas.contains(&push.sha));
+            .any(|r| r.repo == push.repo && r.branch == push.branch && r.shas.contains(&push.sha))
+            || hook_labeled
+                .iter()
+                .any(|r| r.repo == push.repo && r.branch == push.branch && r.sha == push.sha);
         if already {
             continue;
         }
@@ -162,15 +187,20 @@ async fn attribute_observed_pushes(
             .await
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| parse_worktree_heads(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(path, head)| (canonical_existing_path_for_compare(&path), head))
-            .collect();
+            .map(|o| {
+                parse_worktree_heads(&String::from_utf8_lossy(&o.stdout))
+                    .into_iter()
+                    .map(|(path, head)| (canonical_existing_path_for_compare(&path), head))
+                    .collect()
+            });
             worktrees.insert(push.common_dir.clone(), heads);
         }
-        let Some(tab_id) = pick_push_tab(&push.sha, push.at, &worktrees[&push.common_dir], &tabs)
-        else {
+        let Some(heads) = &worktrees[&push.common_dir] else {
+            retry.push(push);
+            continue;
+        };
+        // Ambiguous: credit nobody rather than settle an unrelated tab.
+        let Some(tab_id) = pick_push_tab(&push.sha, push.at, heads, &tabs) else {
             continue;
         };
         let Some(_guard) = tab_locks.try_lock(&tab_id) else {
@@ -2399,5 +2429,104 @@ mod tests {
         assert_eq!(store.clear_finished_pending_prs("tb-x", 0).unwrap(), 0);
         store.delete_thread("tb-x").unwrap();
         assert!(store.list_pending_prs().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reflog_push_goes_to_the_worktree_tab_unless_the_hook_already_named_another() {
+        use crate::protocol::domain::ThreadRecord;
+        use crate::workers::pending_prs::ObservedPush;
+
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "QA")
+                .env("GIT_AUTHOR_EMAIL", "qa@example.com")
+                .env("GIT_COMMITTER_NAME", "QA")
+                .env("GIT_COMMITTER_EMAIL", "qa@example.com")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "feat"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let repo_dir = repo.to_string_lossy().to_string();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let tab = |id: &str, term: &str| json!({ "id": id, "name": id, "root": { "id": format!("p-{id}"), "type": "block", "content": { "terminal": term } } });
+        let hook_label =
+            json!({ "repo": "github.com/o/r", "branch": "feat", "sha": sha, "at": 1_000 })
+                .to_string();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": repo_dir, "tabs": [
+                tab("tb-wt", "t-wt"), tab("tb-hook", "t-hook")
+            ] }] }),
+            vec![
+                json!({ "address": "t-wt", "status": "idle", "term_state": "live", "cwd": repo_dir }),
+                json!({ "address": "t-hook", "status": "idle", "term_state": "live",
+                        "cwd": elsewhere.to_string_lossy(), "labels": { "keep.push.1-1-0": hook_label } }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let now = now_ms();
+        for id in ["tb-wt", "tb-hook"] {
+            store
+                .upsert_thread(&ThreadRecord {
+                    id: id.into(),
+                    space_id: "sp1".into(),
+                    title: id.into(),
+                    created_at: now - 60_000,
+                    updated_at: now,
+                    last_activity_at: now,
+                    last_status: "idle".into(),
+                    dormant_pane_synced: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            EventBus::new(16),
+            Arc::new(|| "core-local".into()),
+        );
+        let push = |branch: &str| ObservedPush {
+            common_dir: repo.join(".git").to_string_lossy().to_string(),
+            repo: "github.com/o/r".into(),
+            branch: branch.into(),
+            sha: sha.clone(),
+            at: now,
+        };
+        let tab_locks = TabLockRegistry::new();
+
+        // The hook's label for this push is still on tb-hook's terminal (not ingested yet): the lone tab in
+        // the pushed worktree must not be credited as well.
+        git_pr.requeue_observed_pushes(vec![push("feat")]);
+        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+        assert!(store.list_pending_prs().unwrap().is_empty());
+
+        // Without a hook record, the push goes to the tab working in the worktree at the pushed commit.
+        git_pr.requeue_observed_pushes(vec![push("feat-2")]);
+        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+        let rows = store.list_pending_prs().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].tab_id.as_str(), rows[0].branch.as_str()),
+            ("tb-wt", "feat-2")
+        );
     }
 }
