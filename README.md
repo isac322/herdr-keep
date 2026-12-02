@@ -80,8 +80,8 @@ nix run github:isac322/herdr-keep#install-client -- --use-path-daemon --reset-la
 ## Architecture
 
 - **`herdr-keepd` daemon (`server/`)** — Standalone Rust binary shared by server and client, owning the local SQLite WAL store (`state.db`), file/git/PR workers, session hooks (`herdr-keepd hook <agent>`), and SSH remote hub (`herdr-keepd connect`). Exposes a local WebSocket (`ws://127.0.0.1:<port>/ws`, advertised via `~/.local/state/herdr-keepd/<session>/ws.json`) and local IPC (`daemon.sock` Unix socket on macOS/Linux, `\\.\pipe\herdr-keepd-...` Named Pipe on Windows), with opt-in OpenTelemetry trace export (`HERDR_KEEPD_OTEL_JSONL` / OTLP HTTP).
-- **Schema-versioned single WebSocket (`protocol/schema_version.json`, `src/keep_client.js`)** — Every client bakes in one `CLIENT_SCHEMA_VERSION` without backwards-compatibility branches; every server bakes in `[min_schema_version..=max_schema_version]`. Frame 1 negotiates schema and auth (`hello`/`welcome` or `hello_error`), while peer tunnels negotiate `min(local.max, remote.max)`. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
-- **UI skin & mods (`mods/keep-*`, `src/keep_core.js`, `layouts/keep.json`, `themes/`)** — Pure reactive presentation layer reading/writing state via `KeepClient` and keeping only local view preferences in `<app-home>/keep-local-prefs.json`.
+- **Schema-versioned single WebSocket (`protocol/schema_version.json`, `src/keep_client.ts`)** — Every client bakes in one `CLIENT_SCHEMA_VERSION` without backwards-compatibility branches; every server bakes in `[min_schema_version..=max_schema_version]`. Frame 1 negotiates schema and auth (`hello`/`welcome` or `hello_error`), while peer tunnels negotiate `min(local.max, remote.max)`. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- **UI skin & mods (`mods/keep-*`, `src/keep_core.ts`, `layouts/keep.json`, `themes/`)** — Pure reactive TypeScript presentation layer (compiled with `bun run build` into prebuilt JS tarballs) reading/writing state via `KeepClient` and keeping only local view preferences in `<app-home>/keep-local-prefs.json`.
 - **Installer & Release Artifacts (`scripts/install.py`, `.github/workflows/release.yml`, `flake.nix`)** — Distributes `herdr-keep-client.tar.gz` alongside ThinLTO native daemon archives (`herdr-keepd-macos-{aarch64,x86_64}.tar.gz`, static musl `herdr-keepd-linux-{x86_64,aarch64}.tar.gz`, and best-effort `herdr-keepd-windows-x86_64.tar.gz`).
 
 ## Installer Flags (`scripts/install.py`)
@@ -105,10 +105,13 @@ cargo fmt --manifest-path server/Cargo.toml -- --check
 cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path server/Cargo.toml
 cargo build --release --manifest-path server/Cargo.toml
-node tests/test_keep_core.mjs
-node tests/test_ui_interactions.mjs
-node tests/test_e2e_daemon.mjs
-node tests/test_install_fallback.mjs
+bun run check:biome
+bun check
+bun run build
+bun tests/test_keep_core.mjs
+bun tests/test_ui_interactions.mjs
+bun tests/test_e2e_daemon.mjs
+bun tests/test_install_fallback.mjs
 ```
 
 ## Uninstall

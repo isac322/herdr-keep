@@ -16,18 +16,20 @@ When bumping to version `X.Y.Z`, update every one of these 6 files together:
 2. `protocol/schema_version.json` -> `client.release_version` and `server.release_version` (`"X.Y.Z"`)
 3. `server/Cargo.toml` -> `[package].version = "X.Y.Z"`
 4. `server/Cargo.lock` -> sync via `cargo check --manifest-path server/Cargo.toml`
-5. `src/keep_schema_version.js` -> `export const CLIENT_RELEASE_VERSION = "X.Y.Z";`
+5. `src/keep_schema_version.ts` (and rebuilt `dist/src/keep_schema_version.js`) -> `export const CLIENT_RELEASE_VERSION = "X.Y.Z";`
 6. `scripts/install.py` -> fallback default strings (`rel_v`, `ledger["version"]`, `server_rel`)
 
 Verify version/schema parity (same assertion CI runs in `.github/workflows/release.yml`, plus `install.py` check):
 
 ```bash
+bun run build
 python3 - <<'PY'
 import json, pathlib, re
 schema = json.loads(pathlib.Path("protocol/schema_version.json").read_text())
 manifest = json.loads(pathlib.Path("manifest.json").read_text())
 cargo = pathlib.Path("server/Cargo.toml").read_text()
-js_ver = pathlib.Path("src/keep_schema_version.js").read_text()
+ts_ver = pathlib.Path("src/keep_schema_version.ts").read_text()
+js_ver = pathlib.Path("dist/src/keep_schema_version.js").read_text()
 v1_schema = json.loads(pathlib.Path("protocol/v1.schema.json").read_text())
 install_py = pathlib.Path("scripts/install.py").read_text()
 rel = schema["client"]["release_version"]
@@ -36,8 +38,9 @@ assert manifest["version"] == rel, "manifest version mismatch"
 assert manifest["clientSchemaVersion"] == schema["client"]["schema_version"], "manifest clientSchemaVersion mismatch"
 m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
 assert m and m.group(1) == schema["server"]["release_version"], "Cargo.toml version mismatch"
-assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]};' in js_ver
-assert f'CLIENT_RELEASE_VERSION = "{rel}";' in js_ver
+for src in (ts_ver, js_ver):
+    assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]}' in src
+    assert f'CLIENT_RELEASE_VERSION = "{rel}"' in src
 assert v1_schema.get("$schema"), "protocol/v1.schema.json missing $schema"
 assert install_py.count(f'"{rel}"') >= 3, "scripts/install.py missing updated fallback version"
 print("Version & schema parity OK:", schema)
@@ -51,15 +54,17 @@ Run all checks sequentially or cleanly before tagging:
 ```bash
 cargo fmt --manifest-path server/Cargo.toml -- --check
 cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
-for f in src/*.js mods/*/main.js tests/*.mjs; do node --check "$f"; done
+bun run check:biome
+bun check
+bun run build
 python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py
 for f in bin/*.sh; do sh -n "$f"; done
 cargo test --manifest-path server/Cargo.toml --locked
 cargo build --manifest-path server/Cargo.toml --locked
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_keep_core.mjs
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_ui_interactions.mjs
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_e2e_daemon.mjs
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_install_fallback.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_ui_interactions.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_e2e_daemon.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_install_fallback.mjs
 python3 -m unittest tests/test_install_py.py
 ```
 
@@ -71,7 +76,7 @@ python3 -m unittest tests/test_install_py.py
 Because annotated tag config in this environment fails if git opens an empty editor (`core.editor=false`), **always pass `-m`**:
 
 ```bash
-git add manifest.json protocol/schema_version.json server/Cargo.toml server/Cargo.lock src/keep_schema_version.js scripts/install.py
+git add manifest.json protocol/schema_version.json server/Cargo.toml server/Cargo.lock src/keep_schema_version.ts scripts/install.py
 git commit -m "chore: bump version to vX.Y.Z"
 git tag -m "Release vX.Y.Z" vX.Y.Z
 git push origin main vX.Y.Z

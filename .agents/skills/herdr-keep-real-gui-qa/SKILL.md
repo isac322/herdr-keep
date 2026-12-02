@@ -67,7 +67,7 @@ docker exec herdr-keep-qa-1 bash -lc '
   herdr-app do layout.switch --name keep
   ```
   (**not** `layout.use`).
-- When updating only JS mods in an already-bootstrapped container, run:
+- When updating only JS/TS mods in an already-bootstrapped container, rebuild `dist/` on the host (`bun run build`) first, then run:
   ```bash
   python3 /repo/scripts/install.py --app-home "$HOME/.config/herdr-app" \
     --no-native --no-restart-daemon --reset-layout-state --activate

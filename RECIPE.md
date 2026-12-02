@@ -9,7 +9,7 @@ A multi-machine agent workspace layout and dark/light theme pair for Herdr (`0.1
 Read this section completely before touching any files in `~/.config/herdr-app`.
 
 > **CRITICAL — Do NOT raw-copy `mods/keep-*/` folders manually.**
-> Inside this repository, each `mods/keep-*/` folder only contains `main.js`. Shared modules (`src/keep_core.js`, `src/keep_client.js`, `src/keep_schema_version.js`, `src/keep_i18n.js`, `src/keep_folder_browser.js`), `mod.json` manifests, and icons live outside `mods/` and are assembled atomically by `scripts/install.py`.
+> Inside this repository, each `mods/keep-*/` folder only contains `main.ts` (built to JS in `dist/` via `bun run build`, or prebuilt in release tarballs). Shared modules (`src/keep_core.ts`, `src/keep_client.ts`, `src/keep_schema_version.ts`, `src/keep_i18n.ts`, `src/keep_folder_browser.ts`), `mod.json` manifests, and icons live outside `mods/` and are assembled atomically by `scripts/install.py`.
 
 ### 1. Security & Disclosure (Tell the User First per `AGENTS.md`)
 
@@ -115,12 +115,12 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 - **Mods (17 total)**:
   - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-banner`, `keep-dormant` (`focusable: true`), `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`, plus shipped `pane` mod inside `active-tab`.
   - Popups/dialogs: `keep-snooze`, `keep-project-filter`, `keep-context-menu`, `keep-new-thread`, `keep-new-project`, `keep-settings`, `keep-prs`, `keep-confirm`.
-- **Shared JS SDK & Localization**: `src/keep_client.js` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 1`), `src/keep_core.js`, `src/keep_i18n.js` (EN/KO), `src/keep_folder_browser.js`, `src/icons/`.
+- **Shared TypeScript SDK & Localization**: `src/keep_client.ts` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 1`), `src/keep_core.ts`, `src/keep_i18n.ts` (EN/KO), `src/keep_folder_browser.ts`, `src/icons/`.
 - **Sidecar Daemon & Hooks**: `server/` (`herdr-keepd` Rust binary, SQLite WAL `state.db`, `git_pr`/`fs_api`/`reconciler`/`scheduler`/`sessions` workers, `hub.rs` SSH peer manager), `agent-hooks/claude-plugin/`, `config/programs.keep.json`, `config/keys.{macos,linux}.json`, `bin/herdr-hook-json.sh`.
 
 ## Watch out
 
-- Never copy `mods/keep-*` without running `scripts/install.py` — mods depend on per-folder copies of `keep_core.js`, `keep_client.js`, `keep_schema_version.js`, `keep_i18n.js`, `mod.json`, and `keep-sidebar/icons/`.
+- Never copy `mods/keep-*` without building via `bun run build` and running `scripts/install.py` — mods depend on per-folder compiled copies of `keep_core.js`, `keep_client.js`, `keep_schema_version.js`, `keep_i18n.js`, `mod.json`, and `keep-sidebar/icons/`.
 - Requires **Herdr `0.1.17+`**.
 - Client requires `herdr-keepd` running locally (installed automatically by `scripts/install.py`); any remote `herdr-core` host that should sync projects/threads/diffs/PRs also needs `herdr-keepd` (`--daemon-only`). If a remote lacks it, the banner and **Settings → Machines** report `"keepd not installed"` with a one-click install prompt copy button.
 - `scripts/install.py` validates cached `layouts/.state/keep.json` and recreates it if corrupted or duplicated (or when `--reset-layout-state` is passed).

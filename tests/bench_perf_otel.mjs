@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -22,7 +22,12 @@ function parseArgs(argv) {
     if (a === "--label") out.label = argv[++i];
     else if (a === "--out") out.out = argv[++i];
     else if (a === "--md") out.md = argv[++i];
-    else if (a === "--scenarios") out.scenarios = new Set(String(argv[++i]).split(",").map((s) => s.trim().toLowerCase()));
+    else if (a === "--scenarios")
+      out.scenarios = new Set(
+        String(argv[++i])
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+      );
   }
   return out;
 }
@@ -93,7 +98,9 @@ async function stopDaemonAndWait(daemonEnv, wsJsonPath, pidPath) {
       await sleep(25);
     }
     if (isPidAlive(pid)) {
-      try { process.kill(pid, "SIGKILL"); } catch {}
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {}
       await sleep(100);
     }
   } else {
@@ -136,7 +143,11 @@ function startMockCore(sockPath, initState = {}) {
         buf = buf.slice(idx + 1);
         if (!line) continue;
         let msg;
-        try { msg = JSON.parse(line); } catch { continue; }
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
         const id = msg.id ?? null;
         let result = { ok: true };
         if (msg.method === "hello") {
@@ -226,17 +237,23 @@ class BenchWsClient {
     return new Promise((resolve, reject) => {
       let settled = false;
       this.ws.addEventListener("open", () => {
-        this.ws.send(JSON.stringify({
-          type: "hello",
-          id: "hello-1",
-          token: this.token,
-          client: { kind: "bench", name: this.name, version: "0.1.0", schema_version: 1 },
-        }));
+        this.ws.send(
+          JSON.stringify({
+            type: "hello",
+            id: "hello-1",
+            token: this.token,
+            client: { kind: "bench", name: this.name, version: "0.1.0", schema_version: 1 },
+          })
+        );
       });
       this.ws.addEventListener("message", (ev) => {
         const recvAt = performance.now();
         let msg;
-        try { msg = JSON.parse(String(ev.data)); } catch { return; }
+        try {
+          msg = JSON.parse(String(ev.data));
+        } catch {
+          return;
+        }
         if (!settled) {
           if (msg.type === "welcome") {
             settled = true;
@@ -253,14 +270,23 @@ class BenchWsClient {
             this.pending.delete(String(msg.id));
             const dt = recvAt - p.sentAt;
             this.reqLatencies.push(dt);
-            p.resolve({ ok: Boolean(msg.ok), result: msg.result, error: msg.error, dtMs: dt, bytes: String(ev.data).length });
+            p.resolve({
+              ok: Boolean(msg.ok),
+              result: msg.result,
+              error: msg.error,
+              dtMs: dt,
+              bytes: String(ev.data).length,
+            });
           }
         } else if (msg.type === "event") {
           this.events.push({ recvAt, msg });
         }
       });
       this.ws.addEventListener("error", () => {
-        if (!settled) { settled = true; reject(new Error("ws error")); }
+        if (!settled) {
+          settled = true;
+          reject(new Error("ws error"));
+        }
       });
       this.ws.addEventListener("close", () => {
         for (const [, p] of this.pending) p.reject(new Error("ws closed"));
@@ -278,7 +304,9 @@ class BenchWsClient {
   }
 
   close() {
-    try { this.ws?.close(); } catch {}
+    try {
+      this.ws?.close();
+    } catch {}
   }
 }
 
@@ -297,13 +325,15 @@ class BenchUnixPeer {
       let buf = "";
       let welcomed = false;
       sock.on("connect", () => {
-        sock.write(`${JSON.stringify({
-          type: "peer_hello",
-          id: "ph-1",
-          peer_core_id: this.peerId,
-          peer_version: "0.1.0",
-          schema_range: { min: 1, max: 1 },
-        })}\n`);
+        sock.write(
+          `${JSON.stringify({
+            type: "peer_hello",
+            id: "ph-1",
+            peer_core_id: this.peerId,
+            peer_version: "0.1.0",
+            schema_range: { min: 1, max: 1 },
+          })}\n`
+        );
       });
       sock.on("data", (chunk) => {
         const recvAt = performance.now();
@@ -315,7 +345,11 @@ class BenchUnixPeer {
           buf = buf.slice(i + 1);
           if (!line) continue;
           let msg;
-          try { msg = JSON.parse(line); } catch { continue; }
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
           if (!welcomed) {
             welcomed = true;
             if (msg.type === "peer_welcome" && msg.ok) resolve(msg);
@@ -325,12 +359,16 @@ class BenchUnixPeer {
           }
         }
       });
-      sock.on("error", (e) => { if (!welcomed) reject(e); });
+      sock.on("error", (e) => {
+        if (!welcomed) reject(e);
+      });
     });
   }
 
   close() {
-    try { this.sock?.destroy(); } catch {}
+    try {
+      this.sock?.destroy();
+    } catch {}
   }
 }
 
@@ -425,7 +463,14 @@ print(json.dumps({"head_seq": head_seq, "min_seq": min_seq, "event_log_rows": cn
 
 function analyzeSpansJsonl(jsonlPath) {
   if (!fs.existsSync(jsonlPath)) {
-    return { total_spans: 0, total_span_ms: 0, spans: {}, lock_wait_us: summarizeNumbers([]), append_event_by_kind: {}, lagged_events: 0 };
+    return {
+      total_spans: 0,
+      total_span_ms: 0,
+      spans: {},
+      lock_wait_us: summarizeNumbers([]),
+      append_event_by_kind: {},
+      lagged_events: 0,
+    };
   }
   const raw = fs.readFileSync(jsonlPath, "utf8");
   const byName = new Map();
@@ -439,13 +484,20 @@ function analyzeSpansJsonl(jsonlPath) {
     const tr = line.trim();
     if (!tr) continue;
     let obj;
-    try { obj = JSON.parse(tr); } catch { continue; }
+    try {
+      obj = JSON.parse(tr);
+    } catch {
+      continue;
+    }
     totalSpans++;
     const name = String(obj.name || "unknown");
     const durUs = Number(obj.duration_us) || 0;
     totalDurUs += durUs;
     let arr = byName.get(name);
-    if (!arr) { arr = []; byName.set(name, arr); }
+    if (!arr) {
+      arr = [];
+      byName.set(name, arr);
+    }
     arr.push(durUs);
 
     const attrs = obj.attributes || {};
@@ -465,16 +517,19 @@ function analyzeSpansJsonl(jsonlPath) {
   const sortedEntries = Array.from(byName.entries())
     .map(([name, durs]) => {
       const st = summarizeNumbers(durs);
-      return [name, {
-        count: st.count,
-        total_ms: Number((st.sum / 1000).toFixed(3)),
-        mean_us: st.mean,
-        p50_us: st.p50,
-        p95_us: st.p95,
-        p99_us: st.p99,
-        max_us: st.max,
-        pct_span_time: totalDurUs > 0 ? Number(((st.sum / totalDurUs) * 100).toFixed(2)) : 0,
-      }];
+      return [
+        name,
+        {
+          count: st.count,
+          total_ms: Number((st.sum / 1000).toFixed(3)),
+          mean_us: st.mean,
+          p50_us: st.p50,
+          p95_us: st.p95,
+          p99_us: st.p99,
+          max_us: st.max,
+          pct_span_time: totalDurUs > 0 ? Number(((st.sum / totalDurUs) * 100).toFixed(2)) : 0,
+        },
+      ];
     })
     .sort((a, b) => b[1].total_ms - a[1].total_ms);
 
@@ -490,13 +545,22 @@ function analyzeSpansJsonl(jsonlPath) {
   };
 }
 
-async function seedPreloadedState(dbPath, { numThreads = 60, numProjects = 20, numGit = 12, numPr = 12, withSnapshots = false, numEvents = 0, repoDirs = [] } = {}) {
+async function seedPreloadedState(
+  dbPath,
+  {
+    numThreads = 60,
+    numProjects = 20,
+    numGit = 12,
+    numPr = 12,
+    withSnapshots = false,
+    numEvents = 0,
+    repoDirs = [],
+  } = {}
+) {
   const payload = JSON.stringify({ numThreads, numProjects, numGit, numPr, withSnapshots, numEvents, repoDirs });
-  execFileSync(
-    "python3",
-    [
-      "-c",
-      `import sqlite3, json, time, sys
+  execFileSync("python3", [
+    "-c",
+    `import sqlite3, json, time, sys
 db_path, cfg_json = sys.argv[1], sys.argv[2]
 cfg = json.loads(cfg_json)
 con = sqlite3.connect(db_path)
@@ -546,10 +610,9 @@ for i in range(cfg["numEvents"]):
 con.commit()
 con.close()
 `,
-      dbPath,
-      payload,
-    ]
-  );
+    dbPath,
+    payload,
+  ]);
 }
 
 async function runWithIsolatedDaemon(name, fn) {
@@ -599,7 +662,13 @@ async function runWithIsolatedDaemon(name, fn) {
         await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env });
         const wsPath = path.join(stateDir, "ws.json");
         const wsCfg = JSON.parse(await waitForFile(wsPath));
-        return { wsCfg, wsPath, sockPath: path.join(stateDir, "daemon.sock"), pidPath: path.join(stateDir, "daemon.pid"), dbPath: path.join(stateDir, "state.db") };
+        return {
+          wsCfg,
+          wsPath,
+          sockPath: path.join(stateDir, "daemon.sock"),
+          pidPath: path.join(stateDir, "daemon.pid"),
+          dbPath: path.join(stateDir, "state.db"),
+        };
       },
       stopDaemon: async () => {
         await stopDaemonAndWait(daemonEnv, path.join(stateDir, "ws.json"), path.join(stateDir, "daemon.pid"));
@@ -607,7 +676,9 @@ async function runWithIsolatedDaemon(name, fn) {
     });
   } finally {
     await stopDaemonAndWait(daemonEnv, path.join(stateDir, "ws.json"), path.join(stateDir, "daemon.pid"));
-    try { await mockCore?.close(); } catch {}
+    try {
+      await mockCore?.close();
+    } catch {}
     fs.rmSync(rootTmp, { recursive: true, force: true });
   }
 }
@@ -650,24 +721,27 @@ async function scenarioS1() {
     const writerPromises = [];
     for (let w = 0; w < 5; w++) {
       const client = wsClients[w];
-      writerPromises.push((async () => {
-        for (let batch = 0; batch < 5; batch++) {
-          const batchReqs = [];
-          for (let j = 0; j < 6; j++) {
-            const idx = w * 30 + batch * 6 + j;
-            const tabId = `tab-seed-${String(idx % 40).padStart(3, "0")}`;
-            const sentTs = performance.now();
-            sentAtByTab.set(`${tabId}:${idx}`, sentTs);
-            const p = (idx % 3 === 0)
-              ? client.request("thread.pin", { tab_id: tabId, pinned: idx % 2 === 0 })
-              : (idx % 3 === 1)
-                ? client.request("thread.mark_seen", { tab_id: tabId, seen_turn: idx + 1 })
-                : client.request("thread.rename", { tab_id: tabId, title: `Renamed-${idx}` });
-            batchReqs.push(p.then((r) => mutLatencies.push(r.dtMs)));
+      writerPromises.push(
+        (async () => {
+          for (let batch = 0; batch < 5; batch++) {
+            const batchReqs = [];
+            for (let j = 0; j < 6; j++) {
+              const idx = w * 30 + batch * 6 + j;
+              const tabId = `tab-seed-${String(idx % 40).padStart(3, "0")}`;
+              const sentTs = performance.now();
+              sentAtByTab.set(`${tabId}:${idx}`, sentTs);
+              const p =
+                idx % 3 === 0
+                  ? client.request("thread.pin", { tab_id: tabId, pinned: idx % 2 === 0 })
+                  : idx % 3 === 1
+                    ? client.request("thread.mark_seen", { tab_id: tabId, seen_turn: idx + 1 })
+                    : client.request("thread.rename", { tab_id: tabId, title: `Renamed-${idx}` });
+              batchReqs.push(p.then((r) => mutLatencies.push(r.dtMs)));
+            }
+            await Promise.all(batchReqs);
           }
-          await Promise.all(batchReqs);
-        }
-      })());
+        })()
+      );
     }
 
     // Wait for writers AND measure broadcast receipt on listener client #19 & unix peer #0
@@ -711,7 +785,14 @@ async function scenarioS2() {
 
     const boot1 = await ctx.startDaemon({ enableOtel: false });
     await ctx.stopDaemon();
-    await seedPreloadedState(boot1.dbPath, { numThreads: 60, numProjects: 20, numGit: 12, numPr: 12, withSnapshots: true, repoDirs: repos });
+    await seedPreloadedState(boot1.dbPath, {
+      numThreads: 60,
+      numProjects: 20,
+      numGit: 12,
+      numPr: 12,
+      withSnapshots: true,
+      repoDirs: repos,
+    });
 
     const { wsCfg, dbPath } = await ctx.startDaemon({ enableOtel: true });
     const client = new BenchWsClient(wsCfg.url, wsCfg.token, "single-burst");
@@ -719,17 +800,29 @@ async function scenarioS2() {
 
     // Build 240 mixed realistic RPCs
     const jobs = [];
-    for (let i = 0; i < 80; i++) jobs.push(["thread.mark_seen", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, seen_turn: 2 + i }]);
-    for (let i = 0; i < 60; i++) jobs.push(["thread.pin", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, pinned: i % 2 === 0 }]);
-    for (let i = 0; i < 30; i++) jobs.push(["thread.rename", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, title: `Burst-${i}` }]);
+    for (let i = 0; i < 80; i++)
+      jobs.push(["thread.mark_seen", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, seen_turn: 2 + i }]);
+    for (let i = 0; i < 60; i++)
+      jobs.push(["thread.pin", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, pinned: i % 2 === 0 }]);
+    for (let i = 0; i < 30; i++)
+      jobs.push(["thread.rename", { tab_id: `tab-seed-${String(i % 60).padStart(3, "0")}`, title: `Burst-${i}` }]);
     for (let i = 0; i < 20; i++) jobs.push(["state.snapshot", {}]);
     for (let i = 0; i < 20; i++) jobs.push(["sync.since", { after_seq: Math.max(0, i * 3) }]);
-    for (let i = 0; i < 15; i++) jobs.push(["fs.dirs", { path: ctx.largeDir, show_hidden: false, offset: 0, limit: 100, query: "" }]);
+    for (let i = 0; i < 15; i++)
+      jobs.push(["fs.dirs", { path: ctx.largeDir, show_hidden: false, offset: 0, limit: 100, query: "" }]);
     for (let i = 0; i < 15; i++) jobs.push(["fs.diff", { cwd: repos[i % repos.length] }]);
 
     // Deterministic interleave
     const ordered = [];
-    const buckets = [jobs.slice(0, 80), jobs.slice(80, 140), jobs.slice(140, 170), jobs.slice(170, 190), jobs.slice(190, 210), jobs.slice(210, 225), jobs.slice(225, 240)];
+    const buckets = [
+      jobs.slice(0, 80),
+      jobs.slice(80, 140),
+      jobs.slice(140, 170),
+      jobs.slice(170, 190),
+      jobs.slice(190, 210),
+      jobs.slice(210, 225),
+      jobs.slice(225, 240),
+    ];
     let idx = 0;
     while (ordered.length < jobs.length) {
       for (const b of buckets) {
@@ -750,7 +843,8 @@ async function scenarioS2() {
         const r = await client.request(m, p);
         assert.equal(r.ok, true, `RPC ${m} failed: ${JSON.stringify(r.error)}`);
         allLat.push(r.dtMs);
-        (byMethod[m] ||= []).push(r.dtMs);
+        if (!byMethod[m]) byMethod[m] = [];
+        byMethod[m].push(r.dtMs);
       }
     }
     await Promise.all(Array.from({ length: conc }, () => worker()));
@@ -842,11 +936,12 @@ async function scenarioS3() {
         while (!stopLoad) {
           const tid = `tab-s3-${(step + ci) % 12}-${step % 5}`;
           const method = step % 3 === 0 ? "thread.mark_seen" : step % 3 === 1 ? "thread.pin" : "sync.since";
-          const params = method === "sync.since"
-            ? { after_seq: 0 }
-            : method === "thread.pin"
-              ? { tab_id: tid, pinned: step % 2 === 0 }
-              : { tab_id: tid, seen_turn: step + 2 };
+          const params =
+            method === "sync.since"
+              ? { after_seq: 0 }
+              : method === "thread.pin"
+                ? { tab_id: tid, pinned: step % 2 === 0 }
+                : { tab_id: tid, seen_turn: step + 2 };
           const res = await c.request(method, params);
           interactiveLat.push(res.dtMs);
           step++;
@@ -987,13 +1082,17 @@ function renderMarkdownReport(report) {
     lines.push("```json");
     lines.push(JSON.stringify(sc.sqlite, null, 2));
     lines.push("```");
-    lines.push(`### OTel Span Breakdown (total_spans=${sc.otel.total_spans}, lock_wait_us p95=${sc.otel.lock_wait_us.p95}, max=${sc.otel.lock_wait_us.max}, lagged=${sc.otel.lagged_events})`);
+    lines.push(
+      `### OTel Span Breakdown (total_spans=${sc.otel.total_spans}, lock_wait_us p95=${sc.otel.lock_wait_us.p95}, max=${sc.otel.lock_wait_us.max}, lagged=${sc.otel.lagged_events})`
+    );
     lines.push("");
     lines.push("| Span Name | Count | Total (ms) | Mean (us) | P95 (us) | P99 (us) | Max (us) | % Time |");
     lines.push("|---|---:|---:|---:|---:|---:|---:|---:|");
     const entries = Object.entries(sc.otel.spans).slice(0, 20);
     for (const [k, s] of entries) {
-      lines.push(`| \`${k}\` | ${s.count} | ${s.total_ms} | ${s.mean_us} | ${s.p95_us} | ${s.p99_us} | ${s.max_us} | ${s.pct_span_time}% |`);
+      lines.push(
+        `| \`${k}\` | ${s.count} | ${s.total_ms} | ${s.mean_us} | ${s.p95_us} | ${s.p99_us} | ${s.max_us} | ${s.pct_span_time}% |`
+      );
     }
     if (Object.keys(sc.otel.append_event_by_kind).length > 0) {
       lines.push("");

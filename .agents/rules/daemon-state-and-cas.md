@@ -45,5 +45,5 @@ paths:
 ## 5. Fail-Closed Worktree Safety & `@peer` Isolation
 
 - In `server/src/workers/git_pr.rs`, **never** insert `--` before `base..HEAD` in `git rev-list --count` (exit code 129 breaks commit counting). Compare against remote and local baselines (`main`/`master`, including detached `HEAD`), and refuse automatic worktree deletion unless `ahead_known && !dirty`.
-- Keep `OFF_WORKTREE_CLEANUP_DEFAULTS` and `merge_custom_rule` aligned 1:1 with JS (`src/keep_core.js`) so `global.mode == "off"` never leaks into deletions under `force: true` or per-project overrides.
-- Keep `MACHINE_SCOPED_KEYS` (including `projectCleanupOverrides`) synchronized between `server/src/hub.rs` and `src/keep_core.js`. Never mirror `@peer` settings into local overrides, and always diff `@peer` settings against `DEFAULT_SETTINGS` rather than local machine settings.
+- Keep `OFF_WORKTREE_CLEANUP_DEFAULTS` and `merge_custom_rule` aligned 1:1 with TS/JS (`src/keep_core.ts`) so `global.mode == "off"` never leaks into deletions under `force: true` or per-project overrides.
+- Keep `MACHINE_SCOPED_KEYS` (including `projectCleanupOverrides`) synchronized between `server/src/hub.rs` and `src/keep_core.ts`. Never mirror `@peer` settings into local overrides, and always diff `@peer` settings against `DEFAULT_SETTINGS` rather than local machine settings.

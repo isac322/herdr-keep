@@ -1,6 +1,8 @@
 import { View, div, svg } from "gpui-kit";
+import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, focused } from "herdr";
+import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
@@ -23,10 +25,17 @@ import {
   createViewScope,
   normalizeKey,
   flexTruncateText,
-} from "./keep_core.js";
+} from "../../src/keep_core.ts";
 
 export default class KeepSnooze extends View {
-  init(_props, cx) {
+  _scope!: ViewScope | null;
+  _closed!: boolean;
+  customText!: string;
+  invalid!: boolean;
+  input!: InputState;
+  handle!: FocusHandle;
+
+  init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     bindPopupEscapeKey(cx);
     this.customText = "45m";
@@ -44,7 +53,7 @@ export default class KeepSnooze extends View {
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
   }
 
-  close() {
+  close(): void {
     this._scope?.close();
     this._scope = null;
     const p = props();
@@ -53,12 +62,14 @@ export default class KeepSnooze extends View {
     this.handle?.release();
   }
 
-  tabId() {
+  tabId(): string | null {
     return props()?.tabId || focused()?.tab || null;
   }
 
-  parseCustomMs(raw) {
-    const str = String(raw || "").trim().toLowerCase();
+  parseCustomMs(raw: string): number | null {
+    const str = String(raw || "")
+      .trim()
+      .toLowerCase();
     if (!str) return null;
     const dur = str.match(/^(\d+(?:\.\d+)?)\s*(m|min|mins|분|h|hr|hrs|시간|d|day|days|일)?$/);
     if (dur) {
@@ -82,7 +93,7 @@ export default class KeepSnooze extends View {
     return null;
   }
 
-  applyCustom(cx = null) {
+  applyCustom(cx: KeepCx | null = null): void {
     const id = this.tabId();
     const until = this.parseCustomMs(this.customText);
     if (id && until) {
@@ -94,13 +105,14 @@ export default class KeepSnooze extends View {
     }
   }
 
-  render(_cx) {
+  render(_cx: Context): Element {
     const c = C();
     const s = getSettings();
     const st = getState();
     const id = this.tabId();
     const meta = id ? st.threads[id] : null;
-    const isSnoozed = meta?.snoozedUntil != null && meta.snoozedUntil > Date.now() && !meta.wokeFromSnooze;
+    const snoozedUntil = typeof meta?.snoozedUntil === "number" ? meta.snoozedUntil : null;
+    const isSnoozed = snoozedUntil != null && snoozedUntil > Date.now() && !meta?.wokeFromSnooze;
     const options = buildSnoozePresetOptions(s.snoozePresets, Date.now(), s.timestampFormat);
 
     return zedPopupFrame(c, {
@@ -131,7 +143,12 @@ export default class KeepSnooze extends View {
                 .h_full()
                 .items_center()
                 .justify_center()
-                .child(svg(I("alarm-clock")).w(14).h(14).text_color(this.invalid ? c.error : c.dim))
+                .child(
+                  svg(I("alarm-clock"))
+                    .w(14)
+                    .h(14)
+                    .text_color(this.invalid ? c.error : c.dim)
+                )
             )
             .child(Input.new(this.input).flex_1().min_w(0).pr(6).text_size(UI.fsControl).text_color(c.fg))
             .child(
@@ -146,7 +163,9 @@ export default class KeepSnooze extends View {
             )
         )
         .when(this.invalid, (el) =>
-          el.child(div().px(9).py(5).bg(c.errorSurface).text_size(UI.fsMeta).text_color(c.error).child(t("snooze.invalidHint")))
+          el.child(
+            div().px(9).py(5).bg(c.errorSurface).text_size(UI.fsMeta).text_color(c.error).child(t("snooze.invalidHint"))
+          )
         )
         // Borderless preset rows
         .child(
@@ -175,9 +194,16 @@ export default class KeepSnooze extends View {
                         .gap(7)
                         .items_center()
                         .child(svg(I("bell")).w(14).h(14).text_color(c.blocked))
-                        .child(div().text_size(UI.fsControl).font_medium().text_color(c.blocked).child(t("common.wakeNow")))
+                        .child(
+                          div().text_size(UI.fsControl).font_medium().text_color(c.blocked).child(t("common.wakeNow"))
+                        )
                     )
-                    .child(div().text_size(UI.fsMeta).text_color(c.blocked).child(t("time.left", { time: formatTimeLeft(meta.snoozedUntil - Date.now()) }))),
+                    .child(
+                      div()
+                        .text_size(UI.fsMeta)
+                        .text_color(c.blocked)
+                        .child(t("time.left", { time: formatTimeLeft((snoozedUntil ?? 0) - Date.now()) }))
+                    ),
                 })
               )
             )

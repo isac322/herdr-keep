@@ -1,10 +1,53 @@
 import { View, div, svg } from "gpui-kit";
+import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout, watchFolder, home, checking } from "herdr";
-import { C, I, UI, hostCodeFont, createViewScope, AsyncLoader, flexTruncateText, getState, getPanelAnim, isPanelOpen, findLayoutNode, fetchGitDiff, isWindowsDriveRoot, zedBtn, zedIconBtn, t } from "./keep_core.js";
+import type { FolderWatch, PaneInfo } from "herdr";
+import {
+  C,
+  I,
+  UI,
+  hostCodeFont,
+  createViewScope,
+  AsyncLoader,
+  flexTruncateText,
+  getState,
+  getPanelAnim,
+  isPanelOpen,
+  findLayoutNode,
+  fetchGitDiff,
+  isWindowsDriveRoot,
+  zedBtn,
+  zedIconBtn,
+  t,
+} from "../../src/keep_core.ts";
+import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
+
+interface DiffLineItem {
+  kind: string;
+  text: string;
+}
 
 export default class KeepDiff extends View {
-  init(_props, cx) {
+  _scope!: ViewScope | null;
+  _loader!: AsyncLoader;
+  _closed!: boolean;
+  cwd!: string | null;
+  machine!: string | null;
+  lines!: DiffLineItem[];
+  statusLines!: string[];
+  loading!: boolean;
+  truncated!: boolean;
+  error!: string | null;
+  refreshQueued!: boolean;
+  wasVisible!: boolean;
+  lastTriggerKey!: string;
+  watchedRoot!: string | null;
+  watcher!: FolderWatch | null;
+  watchGen!: number;
+  collapsed!: { files: boolean; diff: boolean };
+
+  init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this._loader = new AsyncLoader({ view: this });
     this.cwd = null;
@@ -23,21 +66,21 @@ export default class KeepDiff extends View {
     this.collapsed = { files: false, diff: false };
   }
 
-  close() {
+  close(): void {
     this._loader?.cancel();
     this._scope?.close();
     this._scope = null;
     this.stopWatch();
   }
 
-  stopWatch() {
+  stopWatch(): void {
     this.watchGen++;
     this.watcher?.cancel();
     this.watcher = null;
     this.watchedRoot = null;
   }
 
-  ensureWatch(root, on, cx) {
+  ensureWatch(root: string, on: string | null, cx: KeepCx): void {
     const localHome = home();
     if (checking() || on || !root || root === localHome || root === "/" || isWindowsDriveRoot(root)) {
       this.stopWatch();
@@ -64,18 +107,20 @@ export default class KeepDiff extends View {
     });
   }
 
-  activeLoc() {
+  activeLoc(): { cwd: string | null; on: string | null; tabId: string | undefined; tabPanes: PaneInfo[] } {
     const f = focused();
     const tabId = f?.tab;
     const p = panes().find((x) => x.tab === tabId && x.cwd);
     const m = tabId ? getState().threads[tabId] : null;
-    const sp = spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((t) => t.id === tabId))) || spaces().find((x) => x.active);
+    const sp =
+      spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((t) => t.id === tabId))) ||
+      spaces().find((x) => x.active);
     const cwd = p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
     const on = sp?.machine ?? m?.snapshot?.machine ?? null;
     return { cwd, on, tabId, tabPanes: tabId ? panes().filter((x) => x.tab === tabId) : [] };
   }
 
-  async refresh(cx = null) {
+  async refresh(cx: KeepCx | null = null): Promise<void> {
     const { cwd: dir, on } = this.activeLoc();
     if (!dir) {
       this._loader.cancel();
@@ -91,7 +136,7 @@ export default class KeepDiff extends View {
     }
     this.cwd = dir;
     this.machine = on;
-    let repoRoot = null;
+    let repoRoot: string | null = null;
     await this._loader.run(
       async (isStale) => {
         const diffRes = await fetchGitDiff(dir, on);
@@ -114,7 +159,7 @@ export default class KeepDiff extends View {
     if (!this._closed) cx?.notify();
   }
 
-  sectionHead(c, key, label, countText) {
+  sectionHead(c: ThemePalette, key: "files" | "diff", label: string, countText: string): Element {
     const col = Boolean(this.collapsed[key]);
     return h_flex()
       .id(`diff-hdr-${key}`)
@@ -137,15 +182,22 @@ export default class KeepDiff extends View {
           .min_w(0)
           .gap(6)
           .items_center()
-          .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).flex_none().text_color(c.dim))
+          .child(
+            svg(I(col ? "chevron-right" : "chevron-down"))
+              .w(13)
+              .h(13)
+              .flex_none()
+              .text_color(c.dim)
+          )
           .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
       )
       .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(countText));
   }
 
-  render(cx) {
-    const lTree = layout();
-    const panelActive = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
+  render(cx: Context): Element {
+    const lTree = layout() as { root?: unknown } | null;
+    const panelActive =
+      findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
     const panelVisible = isPanelOpen("panel") && panelActive === "diff";
 
     if (!panelVisible) {
@@ -268,38 +320,36 @@ export default class KeepDiff extends View {
             el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.clean")))
           )
           .when(this.statusLines.length > 0, (el) =>
-            el
-              .child(this.sectionHead(c, "files", t("diff.changedFiles"), `${this.statusLines.length}`))
-              .child(
-                v_flex()
-                  .id("diff-sec-files")
-                  .w_full()
-                  .flex_none()
-                  .h(filesOpen ? filesBodyH : 0)
-                  .opacity(filesOpen ? 1 : 0)
-                  .overflow_y_scrollbar()
-                  .px(0)
-                  .py(filesOpen ? 4 : 0)
-                  .gap(0)
-                  .transition("height", { duration: 160, easing: "ease-out" })
-                  .transition("opacity", { duration: 130, easing: "ease-out" })
-                  .when(filesOpen, (e2) =>
-                    e2.children(
-                      this.statusLines.map((l, idx) =>
-                        h_flex()
-                          .w_full()
-                          .h(26)
-                          .px(14)
-                          .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                          .flex_none()
-                          .items_center()
-                          .min_w(0)
-                          .overflow_hidden()
-                          .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
-                      )
+            el.child(this.sectionHead(c, "files", t("diff.changedFiles"), `${this.statusLines.length}`)).child(
+              v_flex()
+                .id("diff-sec-files")
+                .w_full()
+                .flex_none()
+                .h(filesOpen ? filesBodyH : 0)
+                .opacity(filesOpen ? 1 : 0)
+                .overflow_y_scrollbar()
+                .px(0)
+                .py(filesOpen ? 4 : 0)
+                .gap(0)
+                .transition("height", { duration: 160, easing: "ease-out" })
+                .transition("opacity", { duration: 130, easing: "ease-out" })
+                .when(filesOpen, (e2) =>
+                  e2.children(
+                    this.statusLines.map((l, idx) =>
+                      h_flex()
+                        .w_full()
+                        .h(26)
+                        .px(14)
+                        .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                        .flex_none()
+                        .items_center()
+                        .min_w(0)
+                        .overflow_hidden()
+                        .child(flexTruncateText(l, { size: UI.fsSub, color: c.fg }))
                     )
                   )
-              )
+                )
+            )
           )
           .when(this.lines.length > 0, (el) =>
             el
@@ -335,7 +385,7 @@ export default class KeepDiff extends View {
                               .child(
                                 flexTruncateText(item.text, {
                                   childEl: div()
-                                    .when(Boolean(cf.family), (el) => el.font_family(cf.family))
+                                    .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
                                     .text_size(cf.size)
                                     .text_color(fg)
                                     .truncate()

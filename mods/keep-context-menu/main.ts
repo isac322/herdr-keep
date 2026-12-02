@@ -1,4 +1,5 @@
 import { View, div, svg } from "gpui-kit";
+import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, openOverlay, closeOverlay, run, panes, terminals, spaces } from "herdr";
 import {
@@ -54,12 +55,39 @@ import {
   setInputFocusTracked,
   anyInputFocused,
   flexTruncateText,
-} from "./keep_core.js";
+} from "../../src/keep_core.ts";
+import type { KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
 const TRIAGE_IDS = new Set(["pin", "snooze", "settle", "mem"]);
 
+type MenuActionItem = {
+  sep?: false;
+  id: string;
+  label: string;
+  shortLabel?: string;
+  icon: string;
+  shortcut?: string;
+  danger?: boolean;
+  keepOpen?: boolean;
+  opensPopup?: boolean;
+  directAsync?: boolean;
+  run: (cx?: KeepCx | null) => unknown;
+};
+
+type MenuItem = { sep: true } | MenuActionItem;
+
 export default class KeepContextMenu extends View {
-  init(_props, cx) {
+  _scope!: ViewScope | null;
+  _closed!: boolean;
+  at!: number;
+  _busy!: boolean;
+  _settingRename!: boolean;
+  _renameCancelled!: boolean;
+  _threadRenameActive!: boolean;
+  handle!: FocusHandle | null;
+  renameInput!: InputState | null;
+
+  init(_props: Record<string, any> | undefined, cx: AsyncContext) {
     this._scope = createViewScope(this, cx);
     bindPopupEscapeKey(cx);
     this._closed = false;
@@ -83,7 +111,7 @@ export default class KeepContextMenu extends View {
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
   }
 
-  commitProjectRename(cx = null, closeAfter = false) {
+  commitProjectRename(cx: KeepCx | null = null, closeAfter = false): boolean {
     const p = props();
     if (p?.mode !== "project" || !this.renameInput || this._renameCancelled) return false;
     const nextVal = String(this.renameInput.value() || "").trim();
@@ -99,7 +127,7 @@ export default class KeepContextMenu extends View {
     return true;
   }
 
-  startThreadRename(cx = null) {
+  startThreadRename(cx: KeepCx | null = null) {
     const p = props() || {};
     const tabId = p.tabId;
     if (!tabId) return;
@@ -121,7 +149,7 @@ export default class KeepContextMenu extends View {
     cx?.notify?.();
   }
 
-  cancelThreadRename(cx = null) {
+  cancelThreadRename(cx: KeepCx | null = null) {
     this._threadRenameActive = false;
     this.renameInput?.release?.();
     this.renameInput = null;
@@ -129,7 +157,7 @@ export default class KeepContextMenu extends View {
     cx?.notify?.();
   }
 
-  commitThreadRename(cx = null) {
+  commitThreadRename(cx: KeepCx | null = null): boolean {
     const p = props() || {};
     const tabId = p.tabId;
     if (!this._threadRenameActive || !this.renameInput || !tabId) return false;
@@ -143,7 +171,7 @@ export default class KeepContextMenu extends View {
     return true;
   }
 
-  invokeItem(item, cx) {
+  invokeItem(item: MenuActionItem | undefined, cx: KeepCx | null | undefined) {
     if (!item || this._busy) return;
     const popupProps = props();
     if (item.keepOpen) {
@@ -198,7 +226,11 @@ export default class KeepContextMenu extends View {
     this.handle?.release();
   }
 
-  buildItems(shortcut) {
+  buildItems(shortcut: (action: string, fallback?: string) => string): {
+    title: string;
+    isPinned: boolean;
+    items: MenuItem[];
+  } {
     const p = props() || {};
     const tabId = p.tabId;
     const s = getSettings();
@@ -212,7 +244,9 @@ export default class KeepContextMenu extends View {
     const tabPanes = panes().filter((x) => x.tab === tabId);
     const termMap = new Map(terminals().map((t) => [t.address, t]));
     const hasLiveTerm = tabPanes.some((x) => x.terminal && termMap.get(x.terminal)?.state !== "finished");
-    const isUnloaded = !hasLiveTerm && (Boolean(meta?.unloaded) || tabPanes.some((x) => x.mod === "keep-dormant" || x.mod === "t3-dormant"));
+    const isUnloaded =
+      !hasLiveTerm &&
+      (Boolean(meta?.unloaded) || tabPanes.some((x) => x.mod === "keep-dormant" || x.mod === "t3-dormant"));
     const isUnread = Boolean(meta?.unread);
     const autoResumes = Boolean(isUnloaded && getMachineSettings(spaceMachine(tabId)).autoResumeOnUnsettle);
 
@@ -331,7 +365,7 @@ export default class KeepContextMenu extends View {
     };
   }
 
-  renderMenuRow(c, item, idx, actIdx) {
+  renderMenuRow(c: ThemePalette, item: MenuActionItem, idx: number, actIdx: number): Element {
     const sel = actIdx === this.at;
     return zedRailRow(c, {
       id: `cm-${item.id}-${idx}`,
@@ -360,14 +394,26 @@ export default class KeepContextMenu extends View {
             .gap(6)
             .items_center()
             .min_w(0)
-            .child(svg(I(item.icon)).w(14).h(14).flex_none().text_color(item.danger ? c.error : sel ? c.fg : c.muted))
-            .child(flexTruncateText(item.label, { size: UI.fsControl, weight: "medium", color: item.danger ? c.error : sel ? c.fg : c.muted }))
+            .child(
+              svg(I(item.icon))
+                .w(14)
+                .h(14)
+                .flex_none()
+                .text_color(item.danger ? c.error : sel ? c.fg : c.muted)
+            )
+            .child(
+              flexTruncateText(item.label, {
+                size: UI.fsControl,
+                weight: "medium",
+                color: item.danger ? c.error : sel ? c.fg : c.muted,
+              })
+            )
         )
-        .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut))),
+        .when(Boolean(item.shortcut), (el) => el.child(zedKbd(c, item.shortcut!))),
     });
   }
 
-  renderProjectMenu(c, p, _cx) {
+  renderProjectMenu(c: ThemePalette, p: Record<string, any>, _cx: Context): Element {
     const st = getState();
     const persisted = (p.projectKey && st.projects?.[p.projectKey]) || null;
     const curName = persisted?.name || p.projectName || t("common.project");
@@ -376,18 +422,27 @@ export default class KeepContextMenu extends View {
     const curFav = persisted?.faviconPath || p.faviconPath || "";
     const ovKey = p.folder ? projectOverrideKeyForProject({ folder: p.folder, machine: p.machine ?? null }) : "";
     const ms = getMachineSettings(p.machine ?? null);
-    const curOv = ovKey ? (ms.projectCleanupOverrides?.[ovKey] || ms.projectCleanupOverrides?.[p.projectKey] || null) : null;
+    const curOv = ovKey
+      ? ms.projectCleanupOverrides?.[ovKey] || ms.projectCleanupOverrides?.[p.projectKey] || null
+      : null;
     const curOvMode = curOv?.mode || "inherit";
-    const setProjCleanupMode = (mode, c2) => {
+    const setProjCleanupMode = (mode: string, c2: KeepCx | null | undefined) => {
       if (!ovKey) return;
       const rule =
         mode === "custom"
-          ? { ...(curOv && curOv.mode === "custom" ? curOv : ms.worktreeCleanup?.mode === "custom" ? ms.worktreeCleanup : DEFAULT_WORKTREE_CLEANUP), mode: "custom" }
+          ? {
+              ...(curOv && curOv.mode === "custom"
+                ? curOv
+                : ms.worktreeCleanup?.mode === "custom"
+                  ? ms.worktreeCleanup
+                  : DEFAULT_WORKTREE_CLEANUP),
+              mode: "custom",
+            }
           : { mode };
       updateMachineSettings(p.machine ?? null, { projectCleanupOverrides: { [ovKey]: rule } });
       c2?.notify?.();
     };
-    const actions = [
+    const actions: MenuItem[] = [
       {
         id: "proj-new",
         label: t("sidebar.newThread"),
@@ -416,7 +471,7 @@ export default class KeepContextMenu extends View {
               id: "proj-copy",
               label: t("ctx.copyPath"),
               icon: "copy",
-              run: (c2) => {
+              run: (c2?: KeepCx | null) => {
                 copyToClipboard(p.folder, c2);
                 showToast(t("toast.pathCopied"));
               },
@@ -445,7 +500,7 @@ export default class KeepContextMenu extends View {
         },
       },
     ];
-    const actionable = actions.filter((a) => !a.sep);
+    const actionable = actions.filter((a): a is MenuActionItem => !a.sep);
 
     return zedPopupFrame(c, {
       id: "keep-context-menu-popup",
@@ -562,30 +617,38 @@ export default class KeepContextMenu extends View {
                 h_flex()
                   .w_full()
                   .gap(4)
-                  .children([
-                    { id: "inherit", label: t("settings.pcInherit") },
-                    { id: "off", label: t("settings.pcOff") },
-                    { id: "custom", label: t("settings.pcCustom") },
-                  ].map((opt) => {
-                    const active = curOvMode === opt.id;
-                    return div()
-                      .id(`cm-proj-cl-${opt.id}`)
-                      .flex_1()
-                      .h(22)
-                      .px(6)
-                      .flex()
-                      .items_center()
-                      .justify_center()
-                      .bg(active ? c.selected : c.chrome)
-                      .border_1()
-                      .border_color(active ? c.accent : c.borderSubtle)
-                      .cursor_pointer()
-                      .hover((sh) => {
-                        if (!active) sh.bg(c.hover);
-                      })
-                      .on_click((_e, c2) => setProjCleanupMode(opt.id, c2))
-                      .child(div().text_size(UI.fsMeta).font_medium().text_color(active ? c.fg : c.muted).child(opt.label));
-                  }))
+                  .children(
+                    [
+                      { id: "inherit", label: t("settings.pcInherit") },
+                      { id: "off", label: t("settings.pcOff") },
+                      { id: "custom", label: t("settings.pcCustom") },
+                    ].map((opt) => {
+                      const active = curOvMode === opt.id;
+                      return div()
+                        .id(`cm-proj-cl-${opt.id}`)
+                        .flex_1()
+                        .h(22)
+                        .px(6)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(active ? c.selected : c.chrome)
+                        .border_1()
+                        .border_color(active ? c.accent : c.borderSubtle)
+                        .cursor_pointer()
+                        .hover((sh) => {
+                          if (!active) sh.bg(c.hover);
+                        })
+                        .on_click((_e, c2) => setProjCleanupMode(opt.id, c2))
+                        .child(
+                          div()
+                            .text_size(UI.fsMeta)
+                            .font_medium()
+                            .text_color(active ? c.fg : c.muted)
+                            .child(opt.label)
+                        );
+                    })
+                  )
               )
           )
         )
@@ -613,7 +676,7 @@ export default class KeepContextMenu extends View {
                       .px(8)
                       .flex()
                       .items_center()
-                      .child(Input.new(this.renameInput).w_full().text_size(UI.fsControl).text_color(c.fg))
+                      .child(Input.new(this.renameInput!).w_full().text_size(UI.fsControl).text_color(c.fg))
                   )
                   .child(
                     zedIconBtn(c, {
@@ -644,7 +707,7 @@ export default class KeepContextMenu extends View {
     });
   }
 
-  render(cx) {
+  render(cx: Context): Element {
     const p = props() || {};
     const c = C();
     if (p.mode === "project") {
@@ -653,9 +716,9 @@ export default class KeepContextMenu extends View {
     const s = getSettings();
     const shortcut = buildShortcutMap();
     const { title, isPinned, items } = this.buildItems(shortcut);
-    const actionable = items.filter((x) => !x.sep);
-    const triageItems = items.filter((x) => !x.sep && TRIAGE_IDS.has(x.id));
-    const utilityItems = items.filter((x) => !TRIAGE_IDS.has(x.id));
+    const actionable = items.filter((x): x is MenuActionItem => !x.sep);
+    const triageItems = items.filter((x): x is MenuActionItem => !x.sep && TRIAGE_IDS.has(x.id));
+    const utilityItems = items.filter((x) => x.sep || !TRIAGE_IDS.has(x.id));
     const showTriageGrid = Boolean(s.uxGroupAttention);
 
     return zedPopupFrame(c, {
@@ -721,7 +784,7 @@ export default class KeepContextMenu extends View {
                       .px(8)
                       .flex()
                       .items_center()
-                      .child(Input.new(this.renameInput).w_full().text_size(UI.fsControl).text_color(c.fg))
+                      .child(Input.new(this.renameInput!).w_full().text_size(UI.fsControl).text_color(c.fg))
                   )
                   .child(
                     zedIconBtn(c, {
@@ -783,10 +846,22 @@ export default class KeepContextMenu extends View {
                                 .gap(5)
                                 .items_center()
                                 .min_w(0)
-                                .child(svg(I(it.icon)).w(14).h(14).flex_none().text_color(sel ? c.fg : c.muted))
-                                .child(flexTruncateText(it.shortLabel, { size: UI.fsControl, weight: "medium", color: sel ? c.fg : c.muted }))
+                                .child(
+                                  svg(I(it.icon))
+                                    .w(14)
+                                    .h(14)
+                                    .flex_none()
+                                    .text_color(sel ? c.fg : c.muted)
+                                )
+                                .child(
+                                  flexTruncateText(it.shortLabel, {
+                                    size: UI.fsControl,
+                                    weight: "medium",
+                                    color: sel ? c.fg : c.muted,
+                                  })
+                                )
                             )
-                            .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut)));
+                            .when(Boolean(it.shortcut), (k) => k.child(zedKbd(c, it.shortcut!)));
                         })
                       )
                   )

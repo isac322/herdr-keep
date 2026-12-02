@@ -1,10 +1,20 @@
-import { View, div } from "gpui-kit";
+import { View, div, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { run } from "herdr";
-import { C, t, getSettings, toggleLeftSidebar, getSideAnim, isSidebarHidden, titlebarLeftPadding, buildShortcutMap, zedIconBtn } from "./keep_core.js";
+import {
+  C,
+  t,
+  getSettings,
+  toggleLeftSidebar,
+  getSideAnim,
+  isSidebarHidden,
+  titlebarLeftPadding,
+  buildShortcutMap,
+  zedIconBtn,
+} from "../../src/keep_core.ts";
 
 export default class KeepSideHead extends View {
-  render(_cx) {
+  render(_cx: Context): Element {
     if (isSidebarHidden()) return div();
 
     const c = C();
@@ -47,8 +57,24 @@ export default class KeepSideHead extends View {
           .transition("opacity", { duration: 140, easing: "ease-out" })
           .gap(2)
           .items_center()
-          .child(zedIconBtn(c, { id: "side-nav-back", icon: "chevron-left", tip: prevTip, quiet, onClick: () => run("tab.prev") }))
-          .child(zedIconBtn(c, { id: "side-nav-fwd", icon: "chevron-right", tip: nextTip, quiet, onClick: () => run("tab.next") }))
+          .child(
+            zedIconBtn(c, {
+              id: "side-nav-back",
+              icon: "chevron-left",
+              tip: prevTip,
+              quiet,
+              onClick: () => run("tab.prev"),
+            })
+          )
+          .child(
+            zedIconBtn(c, {
+              id: "side-nav-fwd",
+              icon: "chevron-right",
+              tip: nextTip,
+              quiet,
+              onClick: () => run("tab.next"),
+            })
+          )
       );
   }
 }
