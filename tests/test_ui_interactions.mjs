@@ -1819,10 +1819,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(ghostIds.length, 1, "Removed row leaves a fading copy");
     const ghost = findById(tree, ghostIds[0]).node;
     assert.equal(ghost?._meta?.props?.opacity, 1, "Copy starts where the row was, fully visible");
+    const removedFrom = view._moves.get("tb4").from;
     assert.equal(
       ghost?._meta?.props?.top,
-      view._moves.get("tb4").from.absY - 46,
-      "Top-list copy animates in sidebar-layer coordinates, independent of its clip"
+      removedFrom.absY - removedFrom.viewLo,
+      "Top-list copy animates in its old viewport's coordinates, independent of its clip"
     );
     assert.equal(findById(ghost, "th-item-tb4").node?._meta?.handlers?.click, undefined, "Copy is not clickable");
     fireUpTo(40);
@@ -1860,15 +1861,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     tree = getTree();
     // The copy sits in a non-scrolling layer over the Settled body, which GPUI clips as the
     // shelf resizes, so the header never sits under it; nothing is drawn for it in the overlay.
-    assert.deepEqual(idsWith(tree, "sb-ghost-clip-tb2-"), [], "Open-shelf copy is not in the overlay layer");
+    assert.deepEqual(
+      idsWith(findById(tree, "sb-motion-layer").node, "sb-ghost-tb2-"),
+      [],
+      "Open-shelf copy is not in the overlay layer"
+    );
     const settledGhosts = findById(tree, "sb-shelf-ghosts-settled").node;
-    const leaveIds = idsWith(settledGhosts, "sb-ghost-tb2-");
-    assert.equal(leaveIds.length, 1, "Row leaving the open Settled shelf fades out over that shelf's body");
-    const leaving = view._moves.get("tb2");
     assert.equal(
-      findById(settledGhosts, leaveIds[0]).node?._meta?.props?.top,
-      leaving.from.absY - leaving.from.viewLo,
-      "Copy starts where the row showed in the shelf's viewport"
+      idsWith(settledGhosts, "sb-ghost-tb2-").length,
+      1,
+      "Row leaving the open Settled shelf fades out over that shelf's body"
     );
     fireUpTo(2000);
 

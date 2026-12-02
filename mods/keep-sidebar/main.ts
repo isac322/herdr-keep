@@ -722,36 +722,40 @@ export default class KeepSidebar extends View {
         .transition("top", { duration: ms, easing: "ease-in" })
         .transition("opacity", { duration: ms, easing: "ease-in" })
         .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true));
+      // Every copy animates in its old viewport's coordinates (origin `vLo`), so it keeps its
+      // position when it changes parent (its shelf closes mid-fade), when the shelf stops
+      // scrolling, or when its clip moves. The clip keeps the old viewport's crop.
       const drift = leaving ? shift : 0;
-      if ("shelf" in place) {
-        // Where the row showed in the shelf's viewport, so the copy stays put if the shelf
-        // stops scrolling or its scroll offset changes as the row leaves.
-        const viewY = from.viewLo === undefined ? from.y : from.absY - from.viewLo;
-        out.push(ghost.top(viewY + drift));
-        continue;
+      const vLo = from.viewLo ?? from.absY - from.y;
+      const vHi = from.viewHi ?? from.absY + from.h;
+      const placed = ghost.top(from.absY - vLo + drift);
+      let clipLo = vLo;
+      let clipHi = vHi;
+      let clipTop = 0;
+      if (!("shelf" in place)) {
+        // Also off any space its container gave up in this layout.
+        const cur = this._motionGeom.get(from.container);
+        clipLo = Math.max(vLo, cur?.lo ?? Number.NEGATIVE_INFINITY);
+        clipHi = Math.min(vHi, cur?.hi ?? Number.POSITIVE_INFINITY);
+        clipTop = clipLo - place.layerTop;
       }
-      const { layerTop } = place;
-      const cur = this._motionGeom.get(from.container);
-      const clipLo = Math.max(from.viewLo ?? layerTop, cur?.lo ?? Number.NEGATIVE_INFINITY);
-      const clipHi = Math.min(from.viewHi ?? from.absY + from.h, cur?.hi ?? Number.POSITIVE_INFINITY);
       out.push(
         div()
           .id(`sb-ghost-clip-${move.tabId}-${move.seq}`)
           .absolute()
           .left(0)
           .right(0)
-          .top(clipLo - layerTop)
+          .top(clipTop)
           .h(Math.max(0, clipHi - clipLo))
           .overflow_hidden()
-          // Unanimated offset that cancels the clip origin, so the copy's animated `top` stays in
-          // layer coordinates when the clip moves mid-fade.
+          // Unanimated offset from the clip to the old viewport's origin.
           .child(
             div()
               .absolute()
               .left(0)
               .right(0)
-              .top(layerTop - clipLo)
-              .child(ghost.top(from.absY + drift - layerTop))
+              .top(vLo - clipLo)
+              .child(placed)
           )
       );
     }
