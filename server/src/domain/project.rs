@@ -228,9 +228,16 @@ pub fn apply_project_upsert(
     } else {
         req_name.unwrap_or(fallback_name)
     };
-    let resolved_color = spec
-        .color
-        .clone()
+    let saved_custom_name = prev.is_some_and(|project| project.custom_name);
+    let saved_custom_color = prev.is_some_and(|project| project.custom_color);
+    // The Add Project client includes a generated color and false custom flags
+    // when the destination key is new to it.
+    let requested_color = if saved_custom_color && spec.custom_color == Some(false) {
+        None
+    } else {
+        spec.color.clone()
+    };
+    let resolved_color = requested_color
         .or_else(|| prev.and_then(|p| p.color.clone()))
         .unwrap_or_else(|| pick_distinct_color(other_colors, &norm));
     let resolved_favicon = prev
@@ -243,13 +250,9 @@ pub fn apply_project_upsert(
         folder: norm,
         machine: None,
         name: resolved_name,
-        custom_name: spec
-            .custom_name
-            .unwrap_or_else(|| prev.map(|p| p.custom_name).unwrap_or(false)),
+        custom_name: saved_custom_name || spec.custom_name == Some(true),
         color: Some(resolved_color),
-        custom_color: spec
-            .custom_color
-            .unwrap_or_else(|| prev.map(|p| p.custom_color).unwrap_or(false)),
+        custom_color: saved_custom_color || spec.custom_color == Some(true),
         favicon_path: resolved_favicon,
         favicon_checked_at: prev.map(|p| p.favicon_checked_at).unwrap_or(spec.now_ms),
         sort_order: prev

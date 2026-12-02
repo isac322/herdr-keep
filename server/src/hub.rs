@@ -4199,9 +4199,9 @@ mod tests {
                         target: TargetSpec::default(),
                         folder: path.to_string_lossy().into_owned(),
                         name: name.map(str::to_string),
-                        custom_name: name.map(|_| true),
-                        color: None,
-                        custom_color: None,
+                        custom_name: Some(name.is_some()),
+                        color: Some(if name.is_some() { "#abcdef" } else { "#123456" }.into()),
+                        custom_color: Some(name.is_some()),
                         allow_home_git: false,
                     },
                 )
@@ -4227,6 +4227,13 @@ mod tests {
             assert_eq!(projects[project_key].folder, new.to_string_lossy());
             if register_first {
                 assert_eq!(projects[project_key].name, "Saved name", "{case}");
+                assert!(projects[project_key].custom_name, "{case}");
+                assert!(projects[project_key].custom_color, "{case}");
+                assert_eq!(
+                    projects[project_key].color.as_deref(),
+                    Some("#abcdef"),
+                    "{case}"
+                );
             }
             assert!(
                 !projects

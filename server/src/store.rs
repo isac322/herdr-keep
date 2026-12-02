@@ -1497,6 +1497,12 @@ impl Store {
                 continue;
             };
             if key != project.key && target_key.is_none_or(|target| target == key) {
+                let Ok(source) = fs::canonicalize(&project.folder) else {
+                    continue;
+                };
+                if !fs::canonicalize(&folder).is_ok_and(|resolved| source == resolved) {
+                    continue;
+                }
                 aliases.insert(project.key.as_str(), (key, folder));
             }
         }
@@ -1619,15 +1625,21 @@ impl Store {
                     }
                     true
                 });
-            } else if let Some(overrides) = value.as_object_mut() {
+            } else if value.is_object() {
+                // Capture the rules after path normalization and before deleting the
+                // aliases. The cleanup resolver prefers a local:: key to a bare path.
+                let normalized = normalize_stored_setting_entry(setting, value.clone());
+                let overrides = value.as_object_mut().unwrap();
                 for (&alias, target) in migrated {
                     let alias_path = alias.strip_prefix("local::").unwrap_or(alias);
                     let old = overrides.remove(alias);
                     let old_path = overrides.remove(alias_path);
-                    if let Some(rule) = old.or(old_path) {
+                    if old.is_some() || old_path.is_some() {
                         let target_path = target.strip_prefix("local::").unwrap_or(target);
-                        if !overrides.contains_key(target_path) {
-                            overrides.entry(target.clone()).or_insert(rule);
+                        for key in [target.as_str(), target_path] {
+                            if let Some(rule) = normalized.as_ref().and_then(|map| map.get(key)) {
+                                overrides.insert(key.into(), rule.clone());
+                            }
                         }
                         dirty = true;
                     }
@@ -2966,13 +2978,25 @@ mod tests {
             .update_settings_patch(
                 json!({
                     "projectOrder": [&alias_key, &real_key],
-                    "projectCleanupOverrides": { (&alias_key): { "mode": "off" } },
+                    "projectCleanupOverrides": {
+                        (&alias_key): { "mode": "off" },
+                        (real.to_str().unwrap()): { "mode": "custom", "worktreeOnDelete": true },
+                    },
                 })
                 .as_object()
                 .unwrap(),
             )
             .unwrap();
         std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let cleanup_rule = |settings: &Map<String, Value>| {
+            crate::domain::settings::resolve_project_cleanup_rule(
+                &settings["worktreeCleanup"],
+                settings,
+                &[real.to_str().unwrap()],
+            )
+        };
+        let previous_rule = cleanup_rule(&store.get_settings_map().unwrap());
+        assert_eq!(previous_rule["mode"], "off");
         let before = store.head_seq().unwrap();
         store.reconcile_project_aliases("test", None, None).unwrap();
         let projects = store.list_projects().unwrap();
@@ -2983,6 +3007,7 @@ mod tests {
         assert_eq!((project.created_at, project.sort_order), (1, 1));
         let settings = store.get_settings_map().unwrap();
         assert_eq!(settings["projectOrder"], json!([&real_key]));
+        assert_eq!(cleanup_rule(&settings), previous_rule);
         assert_eq!(
             settings["projectCleanupOverrides"][&real_key]["mode"],
             "off"
@@ -2992,6 +3017,29 @@ mod tests {
         assert_eq!(after - before, 3);
         store.reconcile_project_aliases("test", None, None).unwrap();
         assert_eq!(store.head_seq().unwrap(), after);
+
+        // A lossy display path can collide without the underlying directories matching.
+        let slash_path = root.join("slash/nested");
+        let literal_path = root.join(r"slash\nested");
+        let moved_path = root.join("moved");
+        fs::create_dir_all(&slash_path).unwrap();
+        fs::create_dir(&literal_path).unwrap();
+        std::os::unix::fs::symlink(&literal_path, &moved_path).unwrap();
+        let (slash_key, slash_folder) =
+            canonical_project_identity(slash_path.to_str().unwrap()).unwrap();
+        let moved_folder = moved_path.to_str().unwrap().to_owned();
+        let moved_key = format!("local::{moved_folder}");
+        store
+            .upsert_project(&make_project(slash_key.clone(), slash_folder, false, 2))
+            .unwrap();
+        store
+            .upsert_project(&make_project(moved_key.clone(), moved_folder, true, 3))
+            .unwrap();
+        store.reconcile_project_aliases("test", None, None).unwrap();
+        let projects = store.list_projects().unwrap();
+        assert_eq!(projects.len(), 3);
+        assert_eq!(projects[&slash_key].name, "real");
+        assert_eq!(projects[&moved_key].name, "Saved");
     }
 
     #[test]
