@@ -678,10 +678,20 @@ export default class KeepSidebar extends View {
   }
 
   /**
-   * Departing copies of rows that left their place. They sit in the motion layer above the
-   * sidebar body (top at `layerTop`), so they survive their container shrinking or unmounting.
+   * Departing copies of rows that left their place. A copy from a shelf that is still open is
+   * drawn inside that shelf's content (`place.shelf`), so the shelf body as GPUI animates it
+   * clips the copy and the shelf header always stays above it, even mid-resize. Copies from
+   * the top list or from a shelf that closed sit in the motion layer above the sidebar body
+   * (top at `place.layerTop`), clipped to the part of the area they left that their container
+   * still holds in this layout.
    */
-  motionGhosts(c: ThemePalette, s: KeepSettings, activeTabId: string | null, now: number, layerTop: number): Element[] {
+  motionGhosts(
+    c: ThemePalette,
+    s: KeepSettings,
+    activeTabId: string | null,
+    now: number,
+    place: { shelf: string } | { layerTop: number }
+  ): Element[] {
     const M = SIDEBAR_MOTION;
     const out: Element[] = [];
     for (const move of this._moves.values()) {
@@ -696,10 +706,27 @@ export default class KeepSidebar extends View {
       } else if (move.kind !== "exit") {
         continue;
       }
+      const inOpenShelf = from.container !== "top" && this._motionGeom.has(from.container);
+      if ("shelf" in place ? from.container !== place.shelf || !inOpenShelf : inOpenShelf) continue;
       const leaving = move.step >= 1;
-      // Clipped to the part of the area it left that its container still holds in this layout:
-      // a partly visible row stays off its neighbors, and when the container shrinks, the copy
-      // does not cover the header or shelf that moved into the freed space.
+      const ghost = div()
+        .id(`sb-ghost-${move.tabId}-${move.seq}`)
+        .absolute()
+        .left(0)
+        .right(0)
+        .h(from.h)
+        .overflow_hidden()
+        .bg(c.chrome)
+        .opacity(leaving ? 0 : 1)
+        .transition("top", { duration: ms, easing: "ease-in" })
+        .transition("opacity", { duration: ms, easing: "ease-in" })
+        .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true));
+      const drift = leaving ? shift : 0;
+      if ("shelf" in place) {
+        out.push(ghost.top(from.y + drift));
+        continue;
+      }
+      const { layerTop } = place;
       const cur = this._motionGeom.get(from.container);
       const clipLo = Math.max(from.viewLo ?? layerTop, cur?.lo ?? Number.NEGATIVE_INFINITY);
       const clipHi = Math.min(from.viewHi ?? from.absY + from.h, cur?.hi ?? Number.POSITIVE_INFINITY);
@@ -712,20 +739,15 @@ export default class KeepSidebar extends View {
           .top(clipLo - layerTop)
           .h(Math.max(0, clipHi - clipLo))
           .overflow_hidden()
+          // Unanimated offset that cancels the clip origin, so the copy's animated `top` stays in
+          // layer coordinates when the clip moves mid-fade.
           .child(
             div()
-              .id(`sb-ghost-${move.tabId}-${move.seq}`)
               .absolute()
               .left(0)
               .right(0)
-              .top((leaving ? from.absY + shift : from.absY) - clipLo)
-              .h(from.h)
-              .overflow_hidden()
-              .bg(c.chrome)
-              .opacity(leaving ? 0 : 1)
-              .transition("top", { duration: ms, easing: "ease-in" })
-              .transition("opacity", { duration: ms, easing: "ease-in" })
-              .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true))
+              .top(layerTop - clipLo)
+              .child(ghost.top(from.absY + drift - layerTop))
           )
       );
     }
@@ -2420,7 +2442,8 @@ export default class KeepSidebar extends View {
                   })
             ).child(x.node);
           })
-        );
+        )
+        .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }));
 
     const topListNode = useFlowTop
       ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
@@ -2890,7 +2913,7 @@ export default class KeepSidebar extends View {
                 .top(46)
                 .h(availH)
                 .overflow_hidden()
-                .children(this.motionGhosts(c, s, activeTabId, now, 46))
+                .children(this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 }))
                 .children(this.motionFlights(c, s, activeTabId, now, 46))
             )
           )

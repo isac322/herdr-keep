@@ -1819,6 +1819,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(ghostIds.length, 1, "Removed row leaves a fading copy");
     const ghost = findById(tree, ghostIds[0]).node;
     assert.equal(ghost?._meta?.props?.opacity, 1, "Copy starts where the row was, fully visible");
+    assert.equal(
+      ghost?._meta?.props?.top,
+      view._moves.get("tb4").from.absY - 46,
+      "Top-list copy animates in sidebar-layer coordinates, independent of its clip"
+    );
     assert.equal(findById(ghost, "th-item-tb4").node?._meta?.handlers?.click, undefined, "Copy is not clickable");
     fireUpTo(40);
     assert.equal(findById(getTree(), ghostIds[0]).node?._meta?.props?.opacity, 0, "Copy fades out");
@@ -1853,14 +1858,17 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       d.threads.tb2 = { ...d.threads.tb2, settled: false, settledAt: null, settledWhileWorking: false };
     });
     tree = getTree();
-    const leaveIds = idsWith(tree, "sb-ghost-clip-tb2-");
-    assert.equal(leaveIds.length, 1, "Row leaving the open Settled shelf leaves a fading copy");
-    const settledBody = view._motionGeom.get("shelf:settled");
-    assert.ok(settledBody, "Settled shelf is still open after the row leaves");
-    const clipProps = findById(tree, leaveIds[0]).node?._meta?.props;
-    assert.ok(
-      clipProps.top + 46 >= settledBody.lo && clipProps.top + 46 + clipProps.h <= settledBody.hi,
-      "Departing copy stays inside the shelf body, off the header that moved into its place"
+    // The copy lives in the Settled shelf body, which clips it as GPUI resizes the shelf, so the
+    // header never sits under it; nothing is drawn for it in the overlay layer.
+    assert.deepEqual(idsWith(tree, "sb-ghost-clip-tb2-"), [], "Open-shelf copy is not in the overlay layer");
+    const settledBodyNode = findById(tree, "sb-shelf-body-settled").node;
+    const leaveIds = idsWith(settledBodyNode, "sb-ghost-tb2-");
+    assert.equal(leaveIds.length, 1, "Row leaving the open Settled shelf fades out inside that shelf");
+    const leaving = view._moves.get("tb2");
+    assert.equal(
+      findById(settledBodyNode, leaveIds[0]).node?._meta?.props?.top,
+      leaving.from.y,
+      "Copy starts at the row's place in the shelf content"
     );
     fireUpTo(2000);
 
