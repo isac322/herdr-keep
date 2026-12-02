@@ -160,6 +160,7 @@ pub fn is_scratch_folder(folder: &str, settings: &Map<String, Value>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use tempfile::TempDir;
 
     #[cfg(unix)]

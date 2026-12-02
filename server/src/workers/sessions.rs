@@ -1,14 +1,14 @@
 use crate::config::home_dir;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 pub use crate::domain::path::{canonical_path, clean_display_path, expand_tilde_nonempty};
 
@@ -1092,7 +1092,9 @@ fn send_terminal_labels_unix_socket(
     term_id: &str,
     labels: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    use serde_json::json;
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
     let stream = UnixStream::connect(sock_path).map_err(|e| e.to_string())?;
     let timeout = Some(Duration::from_secs(2));
     let _ = stream.set_read_timeout(timeout);
