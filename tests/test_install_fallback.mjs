@@ -202,10 +202,18 @@ try {
       "Downloaded herdr-keepd executes version --json"
     );
     assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(installedBin, "hook claude"));
-    const gitIncludes = fs.readFileSync(baseTestEnv.GIT_CONFIG_GLOBAL, "utf8");
+    // Read back through git: config files escape backslashes, so raw text never matches Windows paths.
+    const hookFile = fs.realpathSync.native(path.join(appHome, "git", "herdr-keep.gitconfig"));
+    const gitIncludes = execFileSync(
+      "git",
+      ["config", "--file", baseTestEnv.GIT_CONFIG_GLOBAL, "--get-all", "include.path"],
+      { env: baseTestEnv, encoding: "utf8" }
+    )
+      .split(/\r?\n/)
+      .filter(Boolean);
     assert.ok(
-      gitIncludes.includes(path.join(appHome, "git", "herdr-keep.gitconfig")),
-      "Default install adds the pre-push hook include to the (isolated) global git config"
+      gitIncludes.some((p) => fs.existsSync(p) && fs.realpathSync.native(p) === hookFile),
+      `Default install adds the pre-push hook include to the (isolated) global git config: ${gitIncludes}`
     );
     console.log("PASS Install-1: Tier 1 GitHub Release prebuilt download + SHA256 + binary verification");
   }
