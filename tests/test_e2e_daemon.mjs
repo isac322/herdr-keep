@@ -441,8 +441,9 @@ try {
     spaces: [
       {
         id: "sp-wt-clean",
-        name: "wt-clean-delete",
-        folder: wtCleanDir,
+        name: "sample-repo",
+        // Keep background Git probes in the repository. The two test panes use the linked worktree.
+        folder: workRepo,
         tabs: [
           { id: "tb-sync-1", name: "Sync 1", root: { type: "pane", id: "p-sync-1", cwd: workRepo } },
           { id: "tb-wt-off", name: "WT Off", root: { type: "pane", id: "p-wt-off", cwd: wtCleanDir } },
