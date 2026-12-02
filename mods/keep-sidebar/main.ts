@@ -101,7 +101,7 @@ import type {
   ThemePalette,
   ViewScope,
 } from "../../src/keep_types.ts";
-import type { SidebarMovePlan, SidebarRowSlot } from "../../src/keep_ui.ts";
+import type { SidebarMovePlan, SidebarRowSlot, SidebarUserMove } from "../../src/keep_ui.ts";
 
 const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
 
@@ -113,10 +113,6 @@ interface SidebarMove extends SidebarMovePlan {
   fromItem: ClassifiedThread | null;
   /** The row as it is now, drawn in flight. */
   toItem: ClassifiedThread | null;
-  /** When a glide lands (its step-2 deadline), so a late fade-out still finishes in time. */
-  landAt: number | null;
-  /** The fade-out policy, fixed when a flight starts fading so redraws do not restart it. */
-  fadeOut: { duration: number; delay: number } | null;
 }
 
 /** Where one row container (top list or a shelf body) sits in the sidebar body this frame. */
@@ -551,7 +547,10 @@ export default class KeepSidebar extends View {
    * Body position of a row slot in a container this frame. `offscreen` when none of it is
    * visible; `viewLo`/`viewHi` bound the container's visible area, for clipping a departure.
    */
-  motionPlace(slot: SidebarRowSlot, g: MotionGeom): Pick<SidebarRowSlot, "absY" | "offscreen" | "viewLo" | "viewHi"> {
+  motionPlace(
+    slot: SidebarRowSlot,
+    g: MotionGeom
+  ): Pick<SidebarRowSlot, "absY" | "offscreen" | "unmeasured" | "viewLo" | "viewHi"> {
     const view = { viewLo: g.lo, viewHi: g.hi };
     // A row in a collapsed shelf stands at that shelf's header.
     if (slot.hidden && slot.container !== "top") return { absY: g.hdr, offscreen: false, ...view };
@@ -563,7 +562,12 @@ export default class KeepSidebar extends View {
       };
     }
     const absY = g.origin + slot.y;
-    return { absY, offscreen: !g.measured || absY + slot.h <= g.lo || absY >= g.hi, ...view };
+    return {
+      absY,
+      offscreen: !g.measured || absY + slot.h <= g.lo || absY >= g.hi,
+      unmeasured: !g.measured,
+      ...view,
+    };
   }
 
   motionTintColor(c: ThemePalette, item: ClassifiedThread | null, sec: string): Color {
@@ -588,8 +592,7 @@ export default class KeepSidebar extends View {
   armMove(plan: SidebarMovePlan, fromItem: ClassifiedThread | null, toItem: ClassifiedThread | null, cx: Context) {
     const seq = ++this._moveSeq;
     const marks = sidebarMoveMarks(plan);
-    const landAt = plan.kind === "glide" ? Date.now() + marks[1] : null;
-    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem, landAt, fadeOut: null });
+    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem });
     marks.forEach((at, idx) => {
       this._scope?.after(
         at,
@@ -609,8 +612,8 @@ export default class KeepSidebar extends View {
    * Positions one row inside its container, applying the arrival half of a motion.
    * Every animated property declares its transition from step 0: GPUI creates a motion's
    * state on the first frame that declares it and adopts that frame's value without animating.
-   * While the row is still invisible (before it lands) it is drawn inert, so the empty slot
-   * takes no clicks.
+   * An arriving row stays transparent and inert until the step that starts its fade, so the
+   * empty slot takes no clicks and the fade starts in the frame that makes the row clickable.
    */
   motionRowWrap(
     id: string,
@@ -625,16 +628,16 @@ export default class KeepSidebar extends View {
     const { c, s, activeTabId, now } = view;
     let top = y;
     let opacity: number | null = null;
-    let fade: { duration: number; delay: number } | null = null;
+    let fadeMs: number | null = null;
     if (move?.to && !move.to.hidden) {
       if (move.kind === "land") {
-        fade = { duration: M.landFadeMs, delay: M.landFadeDelayMs };
-        opacity = move.step === 0 ? 0 : 1;
-        if (move.step === 0) top = y - M.landShiftPx * move.dir;
-      } else if (move.kind === "glide") {
+        fadeMs = M.landFadeMs;
         opacity = move.step < 2 ? 0 : 1;
+        if (move.step < 2) top = y - M.landShiftPx * move.dir;
+      } else if (move.kind === "glide") {
+        opacity = move.step < 3 ? 0 : 1;
       } else if (move.kind === "enter") {
-        fade = { duration: M.enterFadeMs, delay: M.enterFadeDelayMs };
+        fadeMs = M.enterFadeMs;
         opacity = move.step === 0 ? 0 : 1;
         if (move.step === 0) top = y - M.enterShiftPx;
       }
@@ -642,15 +645,12 @@ export default class KeepSidebar extends View {
     let el = div().id(id).absolute().left(0).right(0).top(top).h(h).overflow_hidden();
     if (view.spring) el = el.spring("top", { response: M.springResponse, damping: M.springDamping });
     if (opacity !== null) el = el.opacity(opacity);
-    if (fade) el = el.transition("opacity", { duration: fade.duration, delay: fade.delay, easing: "ease-out" });
-    // Arrivals take clicks only once they show: hidden until a glide lands, and through the
-    // first fade step of a land or enter.
-    const arriving = (move?.kind === "land" || move?.kind === "enter") && move.step < 2;
-    el = el.child(this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0 || arriving));
+    if (fadeMs !== null) el = el.transition("opacity", { duration: fadeMs, easing: "ease-out" });
+    el = el.child(this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0));
 
     if (move?.to && !move.to.hidden && (move.kind === "tint" || move.kind === "land" || move.kind === "glide")) {
-      const shown = move.kind !== "glide" || move.step >= 2;
-      const fading = move.kind === "glide" ? move.step >= 3 : move.step >= 1;
+      const shown = move.kind !== "glide" || move.step >= 3;
+      const fading = move.kind === "glide" ? move.step >= 4 : move.step >= 1;
       const delay = move.kind === "land" ? M.landTintDelayMs : move.kind === "tint" ? M.tintDelayMs : 0;
       if (shown) {
         el = el.child(
@@ -683,7 +683,7 @@ export default class KeepSidebar extends View {
       let shift = 0;
       let ms: number = M.exitFadeMs;
       if (move.kind === "land") {
-        if (move.step >= 2) continue;
+        if (move.step >= 3) continue;
         shift = M.landShiftPx * move.dir;
         ms = M.ghostMs;
       } else if (move.kind !== "exit") {
@@ -732,19 +732,12 @@ export default class KeepSidebar extends View {
     const out: Element[] = [];
     for (const move of this._moves.values()) {
       const { from, to, toItem } = move;
-      if (move.kind !== "glide" || !from || !to || !toItem || move.step >= 2) continue;
+      if (move.kind !== "glide" || !from || !to || !toItem || move.step >= 3) continue;
       const flying = move.step >= 1;
-      const fadesOut = to.hidden || to.offscreen;
-      const fadesIn = from.hidden || from.offscreen;
-      // A destination can leave view mid-flight. The fade-out is fixed when it starts and fits
-      // in the time left before the landing step.
-      if (flying && fadesOut && !move.fadeOut) {
-        const left = Math.max(0, (move.landAt ?? now + M.flightMs) - now);
-        const duration = Math.min(M.flightFadeMs, left);
-        move.fadeOut = { duration, delay: Math.max(0, left - duration) };
-      } else if (!fadesOut) {
-        move.fadeOut = null;
-      }
+      // A flight from out of view fades in as it starts; one whose destination is out of view
+      // fades out over the last `flightFadeMs` (step 2). One fixed policy and no native delay,
+      // so a destination that leaves or re-enters view only reverses the fade.
+      const visible = flying ? !(move.step >= 2 && (to.hidden || to.offscreen)) : !(from.hidden || from.offscreen);
       const el = div()
         .id(`sb-fly-${move.tabId}-${move.seq}`)
         .absolute()
@@ -755,12 +748,8 @@ export default class KeepSidebar extends View {
         .transition("top", { duration: M.flightMs, easing: "ease-out" })
         .transition("height", { duration: M.flightResizeMs, easing: "ease-out" })
         .shadow_lg()
-        .opacity((flying ? fadesOut : fadesIn) ? 0 : 1)
-        // Declared on every frame so a destination that leaves view mid-flight still fades.
-        .transition(
-          "opacity",
-          move.fadeOut ? { ...move.fadeOut, easing: "ease-in" } : { duration: M.flightFadeMs, easing: "ease-out" }
-        );
+        .opacity(visible ? 1 : 0)
+        .transition("opacity", { duration: M.flightFadeMs, easing: "ease-in-out" });
       out.push(
         el.child(
           div()
@@ -2304,13 +2293,15 @@ export default class KeepSidebar extends View {
         }
       }
       // A user mark explains the layout change rendered with it (the action's own optimistic
-      // update) and nothing later, even when that change moved nothing.
-      const userMoves: Record<string, number> = {};
-      const marks = (shared("keep.userShelfMoves") as Record<string, number> | null) || {};
-      for (const [tabId, at] of Object.entries(marks)) {
-        if (Number(at) <= (this._userMovesSeen.get(tabId) || 0)) continue;
-        userMoves[tabId] = Number(at);
-        this._userMovesSeen.set(tabId, Number(at));
+      // update) and nothing later, even when that change moved nothing. Even then it only
+      // explains a move into a section its action leads to.
+      const userMoves: Record<string, SidebarUserMove> = {};
+      const marks = (shared("keep.userShelfMoves") as Record<string, SidebarUserMove> | null) || {};
+      for (const [tabId, mark] of Object.entries(marks)) {
+        const at = Number(mark?.at);
+        if (!(at > (this._userMovesSeen.get(tabId) || 0)) || !Array.isArray(mark?.secs)) continue;
+        userMoves[tabId] = mark;
+        this._userMovesSeen.set(tabId, at);
       }
       for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
         this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
@@ -2319,12 +2310,15 @@ export default class KeepSidebar extends View {
         if (now - at > SIDEBAR_MOTION.userMoveWindowMs) this._userMovesSeen.delete(tabId);
       }
       // Moves follow this frame's layout. A move whose row went somewhere else since it was
-      // planned (or an exit whose row came back) is dropped rather than finished in the wrong place.
+      // planned (or an exit whose row came back) is dropped rather than finished in the wrong
+      // place, and so is a flight whose destination can no longer be measured.
       for (const [tabId, move] of this._moves) {
         const latest = slots.get(tabId);
         if (move.kind === "exit") {
           if (latest) this._moves.delete(tabId);
         } else if (!latest || latest.container !== move.to?.container || latest.hidden !== move.to?.hidden) {
+          this._moves.delete(tabId);
+        } else if (move.kind === "glide" && move.step < 3 && latest.unmeasured) {
           this._moves.delete(tabId);
         } else {
           move.to = latest;

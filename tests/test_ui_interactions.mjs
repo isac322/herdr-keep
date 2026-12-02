@@ -1756,43 +1756,57 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       "Tint declares its fade on the first frame"
     );
     assert.deepEqual(idsWith(tree, "sb-fly-"), [], "Background change does not fly the row");
-    fireUpTo(40);
+    const M = core.SIDEBAR_MOTION;
+    fireUpTo(M.armMs);
     tree = getTree();
-    const arrived = findById(tree, "sb-pos-tb4").node;
-    assert.equal(arrived?._meta?.props?.opacity, 1, "Woken row fades in at its new place");
-    assert.ok(
-      arrived?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
-      "Arrival fades in natively"
+    assert.equal(
+      findById(tree, "sb-pos-tb4").node?._meta?.props?.opacity,
+      0,
+      "Row stays hidden while the ghost leaves"
+    );
+    assert.equal(
+      findById(tree, "th-item-tb4").node?._meta?.handlers?.click,
+      undefined,
+      "Arriving row stays inert until its fade starts"
     );
     const tintIds = idsWith(tree, "sb-tint-tb4-");
     assert.equal(tintIds.length, 1, "Arrival tints the row in its new state color");
     assert.equal(findById(tree, tintIds[0]).node?._meta?.props?.opacity, 0, "Tint fades out");
+    fireUpTo(M.armMs + M.landFadeDelayMs);
+    tree = getTree();
+    const arrived = findById(tree, "sb-pos-tb4").node;
+    assert.equal(arrived?._meta?.props?.opacity, 1, "Woken row fades in at its new place");
+    const arrivalFade = arrived?._meta?.props?.transitions?.find((tr) => tr[0] === "opacity")?.[1];
+    assert.ok(arrivalFade && !arrivalFade.delay, "Arrival fade starts in this frame, with no native delay");
     assert.equal(
-      findById(tree, "th-item-tb4").node?._meta?.handlers?.click,
-      undefined,
-      "Arriving row stays inert while its fade-in is still delayed"
-    );
-    fireUpTo(300);
-    assert.equal(
-      typeof findById(getTree(), "th-item-tb4").node?._meta?.handlers?.click,
+      typeof findById(tree, "th-item-tb4").node?._meta?.handlers?.click,
       "function",
-      "Arriving row takes clicks once it is visible"
+      "Arriving row takes clicks from the frame that starts its fade"
     );
     fireUpTo(2000);
     pending.length = 0;
 
     // User: Settle moves the row from the top list into the collapsed Settled shelf -> it flies there.
     core.settleThread("tb1", "manual");
-    assert.equal(typeof host.shared.get("keep.userShelfMoves")?.tb1, "number", "Settle records a user move");
+    assert.deepEqual(
+      [...(host.shared.get("keep.userShelfMoves")?.tb1?.secs || [])],
+      ["settled"],
+      "Settle records a user move toward Settled"
+    );
     tree = getTree();
     const flyIds = idsWith(tree, "sb-fly-tb1-");
     assert.equal(flyIds.length, 1, "User settle flies the row");
     const flyStartTop = findById(tree, flyIds[0]).node?._meta?.props?.top;
-    fireUpTo(40);
+    fireUpTo(M.armMs);
     tree = getTree();
     const flying = findById(tree, flyIds[0]).node;
     assert.ok(flying?._meta?.props?.top > flyStartTop, "Row flies down toward the Settled shelf header");
-    assert.equal(flying?._meta?.props?.opacity, 0, "Flight into a collapsed shelf fades out on arrival");
+    assert.equal(flying?._meta?.props?.opacity, 1, "Flight stays visible while it travels");
+    fireUpTo(M.armMs + M.flightMs - M.flightFadeMs);
+    const fading = findById(getTree(), flyIds[0]).node;
+    assert.equal(fading?._meta?.props?.opacity, 0, "Flight into a collapsed shelf fades out on arrival");
+    const flightFade = fading?._meta?.props?.transitions?.find((tr) => tr[0] === "opacity")?.[1];
+    assert.ok(flightFade && !flightFade.delay, "Flight fade has no native delay");
     fireUpTo(2000);
     assert.deepEqual(idsWith(getTree(), "sb-fly-"), [], "Flight ends after landing");
 
@@ -1811,9 +1825,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     fireUpTo(2000);
     assert.deepEqual(idsWith(getTree(), "sb-ghost-"), [], "Copy is removed after fading");
 
-    // A user mark that moved nothing explains no later background move.
-    host.shared.set("keep.userShelfMoves", { tb2: Date.now() });
-    getTree();
+    // A user mark explains only moves into the sections its action leads to, even when the
+    // action and a background change reach the same render.
+    host.shared.set("keep.userShelfMoves", { tb2: { at: Date.now(), secs: ["attn"] } });
     core.mutateState((d) => {
       d.threads.tb2 = {
         ...d.threads.tb2,
@@ -1825,7 +1839,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     });
     tree = getTree();
     assert.ok(view._moves.get("tb2"), "Working row moving to Settled plans a move");
-    assert.equal(view._moves.get("tb2").kind, "land", "Stale user mark does not make a background move fly");
+    assert.equal(view._moves.get("tb2").kind, "land", "A mark for another section does not make the move fly");
     fireUpTo(2000);
 
     // By Project keeps the shelves static: rows have no spring.

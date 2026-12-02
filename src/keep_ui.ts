@@ -1596,6 +1596,10 @@ export function zedStepper(
  * Sidebar row motion when a thread changes place. Timings are in milliseconds.
  * `armMs` is the gap between the frame that draws a motion's start values and the
  * frame that sets its targets: GPUI adopts a new element's first value without animating.
+ * Row and flight fades never use a native `delay`: GPUI counts it from the first frame that
+ * declares the target, so a late or retargeted frame would shift or restart it, and a row
+ * could take clicks while still invisible. A timer step starts each of those fades. Tints set
+ * their target once and take no input, so they keep a native delay.
  */
 export const SIDEBAR_MOTION = {
   armMs: 34,
@@ -1636,6 +1640,8 @@ export interface SidebarRowSlot {
   hidden: boolean;
   /** The row is drawn but scrolled outside its container's visible area. */
   offscreen?: boolean;
+  /** The container scrolls and its offset cannot be read (Herdr 0.1.17), so `absY` is a guess. */
+  unmeasured?: boolean;
   /** Visible body range of the row's container, for clipping its departing copy. */
   viewLo?: number;
   viewHi?: number;
@@ -1652,11 +1658,18 @@ export interface SidebarMovePlan {
   dir: 1 | -1;
 }
 
+/** A user action on a thread, and the sections it can send the thread to. */
+export interface SidebarUserMove {
+  at: number;
+  secs: readonly string[];
+}
+
 /**
  * Diffs two sidebar layouts into row motions.
  * - Changing container (top list ↔ shelf, shelf ↔ shelf), or becoming shown or hidden inside
  *   one (a collapsed section): `glide` when the user moved the thread within
- *   `userMoveWindowMs`, otherwise `land`.
+ *   `userMoveWindowMs` toward one of the sections that action leads to and both ends have
+ *   measured positions; otherwise `land`.
  * - Changing section inside one container: `tint` (the existing spring moves the row).
  * - New and removed rows: `enter` and `exit`.
  * A burst larger than `maxMovesPerFrame` (reconnect, bulk sync) plans nothing.
@@ -1664,7 +1677,7 @@ export interface SidebarMovePlan {
 export function planSidebarMotion(
   prev: Map<string, SidebarRowSlot> | null,
   next: Map<string, SidebarRowSlot>,
-  userMoves: Record<string, number> | null | undefined,
+  userMoves: Record<string, SidebarUserMove> | null | undefined,
   now: number
 ): SidebarMovePlan[] {
   if (!prev) return [];
@@ -1677,8 +1690,14 @@ export function planSidebarMotion(
     }
     if (from.container !== to.container || from.hidden !== to.hidden) {
       if (from.hidden && to.hidden) continue;
-      const at = Number(userMoves?.[tabId] || 0);
-      const byUser = at > 0 && now >= at && now - at <= SIDEBAR_MOTION.userMoveWindowMs;
+      const mark = userMoves?.[tabId];
+      const byUser =
+        !!mark &&
+        now >= mark.at &&
+        now - mark.at <= SIDEBAR_MOTION.userMoveWindowMs &&
+        mark.secs.includes(to.sec) &&
+        !from.unmeasured &&
+        !to.unmeasured;
       plans.push({ tabId, kind: byUser ? "glide" : "land", from, to, dir: to.absY >= from.absY ? 1 : -1 });
     } else if (from.sec !== to.sec && !to.hidden && !from.hidden) {
       plans.push({ tabId, kind: "tint", from, to, dir: to.y >= from.y ? 1 : -1 });
@@ -1693,9 +1712,9 @@ export function planSidebarMotion(
 /**
  * Step boundaries of a planned motion, in ms after it is armed. A motion starts at step 0;
  * when boundary `i` passes it moves to step `i + 1`, and the last boundary ends it.
- * - glide: 0 start, 1 flying, 2 landed (tint shown), 3 tint fading
- * - land: 0 start, 1 arriving (ghost leaving), 2 ghost gone and the row takes clicks
- * - enter: 0 start, 1 fading in, 2 the row takes clicks
+ * - glide: 0 start, 1 flying, 2 flight may fade (destination out of view), 3 landed (tint shown), 4 tint fading
+ * - land: 0 start, 1 ghost leaving, 2 row fading in and taking clicks, 3 ghost gone
+ * - enter: 0 start, 1 row fading in and taking clicks
  * - tint / exit: 0 start, 1 animating
  */
 export function sidebarMoveMarks(plan: SidebarMovePlan): number[] {
@@ -1703,24 +1722,20 @@ export function sidebarMoveMarks(plan: SidebarMovePlan): number[] {
   switch (plan.kind) {
     case "glide": {
       const landed = M.armMs + M.flightMs;
-      if (plan.to?.hidden) return [M.armMs, landed];
-      return [M.armMs, landed, landed + M.armMs, landed + M.armMs + M.tintFadeMs + 50];
+      const fadeAt = landed - M.flightFadeMs;
+      if (plan.to?.hidden) return [M.armMs, fadeAt, landed];
+      return [M.armMs, fadeAt, landed, landed + M.armMs, landed + M.armMs + M.tintFadeMs + 50];
     }
     case "land": {
       const ghostGone = M.armMs + M.ghostMs + 40;
       if (plan.to?.hidden) return [M.armMs, ghostGone];
       const arrived = M.armMs + Math.max(M.landFadeDelayMs + M.landFadeMs, M.landTintDelayMs + M.tintFadeMs) + 50;
-      return [M.armMs, ghostGone, arrived];
+      return [M.armMs, M.armMs + M.landFadeDelayMs, ghostGone, arrived];
     }
     case "tint":
       return [M.armMs, M.armMs + M.tintDelayMs + M.tintFadeMs + 50];
     case "enter":
-      // Step 2 marks the new row as visible enough to take clicks.
-      return [
-        M.armMs,
-        M.armMs + M.enterFadeDelayMs + M.enterFadeMs / 2,
-        M.armMs + M.enterFadeDelayMs + M.enterFadeMs + 80,
-      ];
+      return [M.armMs + M.enterFadeDelayMs, M.armMs + M.enterFadeDelayMs + M.enterFadeMs + 80];
     default:
       return [M.armMs, M.armMs + M.exitFadeMs + 40];
   }

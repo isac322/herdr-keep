@@ -4747,11 +4747,23 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     [["w1", "land", -1]],
     "Background move up the sidebar lands with dir -1"
   );
-  assert.equal(core.planSidebarMotion(prev, done, { w1: now - 500 }, now)[0].kind, "glide", "Recent user move glides");
+  const mark = (at, secs = ["attn"]) => ({ at, secs });
+  assert.equal(plan(prev, done, { w1: mark(now - 500) }, now)[0].kind, "glide", "Recent user move glides");
   assert.equal(
-    core.planSidebarMotion(prev, done, { w1: now - core.SIDEBAR_MOTION.userMoveWindowMs - 1 }, now)[0].kind,
+    plan(prev, done, { w1: mark(now - core.SIDEBAR_MOTION.userMoveWindowMs - 1) }, now)[0].kind,
     "land",
     "Expired user mark falls back to land"
+  );
+  assert.equal(
+    plan(prev, done, { w1: mark(now - 500, ["pinned"]) }, now)[0].kind,
+    "land",
+    "A move into a section the action does not lead to is a background move"
+  );
+  const unmeasuredTo = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { unmeasured: true })]]);
+  assert.equal(
+    plan(prev, unmeasuredTo, { w1: mark(now - 500) }, now)[0].kind,
+    "land",
+    "A user move to a position that cannot be measured lands instead of flying"
   );
 
   // Section change inside one container only tints: the existing spring moves the row.
@@ -4764,7 +4776,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   // Moving into or out of a collapsed section in the same container is a move, not a tint.
   const toCollapsedAttn = new Map([...prev, ["a1", slot("top", "attn", 0, 46, { hidden: true })]]);
   assert.deepEqual(
-    plan(prev, toCollapsedAttn, { a1: now }, now).map((p) => p.kind),
+    plan(prev, toCollapsedAttn, { a1: mark(now) }, now).map((p) => p.kind),
     ["glide"]
   );
   assert.deepEqual(
@@ -4776,12 +4788,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const hiddenMove = new Map([...prev, ["s1", slot("shelf:snoozed", "snoozed", 0, 700, { hidden: true })]]);
   assert.deepEqual(plan(prev, hiddenMove, null, now), []);
   const toCollapsed = new Map([...prev, ["a1", slot("shelf:settled", "settled", 0, 760, { hidden: true })]]);
-  const collapsedPlan = core.planSidebarMotion(prev, toCollapsed, { a1: now }, now)[0];
+  const collapsedPlan = plan(prev, toCollapsed, { a1: mark(now, ["settled"]) }, now)[0];
   assert.deepEqual([collapsedPlan.kind, collapsedPlan.dir], ["glide", 1]);
+  const M = core.SIDEBAR_MOTION;
   assert.deepEqual(
     [...core.sidebarMoveMarks(collapsedPlan)],
-    [core.SIDEBAR_MOTION.armMs, core.SIDEBAR_MOTION.armMs + core.SIDEBAR_MOTION.flightMs],
-    "Flight into a collapsed shelf ends when it lands"
+    [M.armMs, M.armMs + M.flightMs - M.flightFadeMs, M.armMs + M.flightMs],
+    "Flight into a collapsed shelf fades over its last flightFadeMs and ends when it lands"
   );
 
   // New and removed rows.
@@ -4819,11 +4832,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
   }
 
-  // User actions record which thread moved; old marks expire.
-  host.shared.set("keep.userShelfMoves", { stale: Date.now() - 60_000 });
-  core.noteUserShelfMove("tb-motion");
-  core.noteUserShelfMove("tb-other");
-  assert.deepEqual(Object.keys(host.shared.get("keep.userShelfMoves")).sort(), ["tb-motion", "tb-other"]);
+  // User actions record which thread moved and where it can go; old marks expire.
+  host.shared.set("keep.userShelfMoves", { stale: { at: Date.now() - 60_000, secs: ["settled"] } });
+  core.noteUserShelfMove("tb-motion", ["settled"]);
+  core.noteUserShelfMove("tb-other", ["pinned"]);
+  const recorded = host.shared.get("keep.userShelfMoves");
+  assert.deepEqual(Object.keys(recorded).sort(), ["tb-motion", "tb-other"]);
+  assert.deepEqual([...recorded["tb-motion"].secs], ["settled"]);
   host.shared.delete("keep.userShelfMoves");
 
   console.log("PASS Part O: sidebar row motion planner and user-move marks");
