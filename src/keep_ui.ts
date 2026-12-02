@@ -1634,6 +1634,8 @@ export interface SidebarRowSlot {
   absY: number;
   /** The row is not drawn (collapsed section, no shelf budget, past "show more"). */
   hidden: boolean;
+  /** The row is drawn but scrolled outside its container's visible area. */
+  offscreen?: boolean;
 }
 
 export type SidebarMoveKind = "glide" | "land" | "tint" | "enter" | "exit";

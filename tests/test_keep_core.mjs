@@ -4784,9 +4784,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     ["enter:n1", "exit:a1"]
   );
 
-  // A burst (reconnect, bulk sync) plans nothing instead of animating everything at once.
-  const burst = new Map(prev);
-  for (let i = 0; i <= core.SIDEBAR_MOTION.maxMovesPerFrame; i++) burst.set(`b${i}`, slot("top", "active", 200, 300));
+  // A burst (reconnect, bulk sync) plans nothing instead of animating everything at once;
+  // exactly maxMovesPerFrame changes still animate.
+  const atLimit = new Map(prev);
+  for (let i = 0; i < core.SIDEBAR_MOTION.maxMovesPerFrame; i++) atLimit.set(`b${i}`, slot("top", "active", 200, 300));
+  assert.equal(plan(prev, atLimit, null, now).length, core.SIDEBAR_MOTION.maxMovesPerFrame);
+  const burst = new Map(atLimit);
+  burst.set("b-over", slot("top", "active", 200, 300));
   assert.deepEqual(plan(prev, burst, null, now), []);
 
   // Step boundaries always move forward in time.

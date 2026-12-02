@@ -1780,6 +1780,21 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     fireUpTo(2000);
     assert.deepEqual(idsWith(getTree(), "sb-fly-"), [], "Flight ends after landing");
 
+    // Removal (archived from elsewhere): an inert copy fades out where the row was.
+    core.mutateState((d) => {
+      d.threads.tb4 = { ...d.threads.tb4, archivedAt: Date.now() };
+    });
+    tree = getTree();
+    const ghostIds = idsWith(tree, "sb-ghost-tb4-");
+    assert.equal(ghostIds.length, 1, "Removed row leaves a fading copy");
+    const ghost = findById(tree, ghostIds[0]).node;
+    assert.equal(ghost?._meta?.props?.opacity, 1, "Copy starts where the row was, fully visible");
+    assert.equal(findById(ghost, "th-item-tb4").node?._meta?.handlers?.click, undefined, "Copy is not clickable");
+    fireUpTo(40);
+    assert.equal(findById(getTree(), ghostIds[0]).node?._meta?.props?.opacity, 0, "Copy fades out");
+    fireUpTo(2000);
+    assert.deepEqual(idsWith(getTree(), "sb-ghost-"), [], "Copy is removed after fading");
+
     // Search mode keeps flow layout and plans no motion.
     view.search.set_value("Thread");
     view.search.emit("change", {}, motionCx);

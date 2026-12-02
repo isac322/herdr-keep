@@ -6404,7 +6404,7 @@ function dispatchCompoundShelfTransition({
   })();
 }
 
-const USER_SHELF_MOVE_TTL_MS = 6000;
+const USER_SHELF_MOVE_TTL_MS = SIDEBAR_MOTION.userMoveWindowMs;
 
 /**
  * Records that the user just moved a thread between sidebar sections, so the sidebar
