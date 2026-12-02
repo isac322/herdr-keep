@@ -1803,8 +1803,11 @@ impl Hub {
                 let alias_key = key.clone();
                 let alias_events = self.events.clone();
                 let legacy_defaults = custom_name == Some(false) && custom_color == Some(false);
+                // A compatibility link replaces the workspace directory itself.
+                // Symlinked ancestors such as macOS /var also occur in explicit upserts.
                 let legacy_alias = legacy_defaults
                     && normalize_folder(&folder) != norm
+                    && std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_symlink())
                     && crate::domain::path::verified_folder_key(&folder).as_deref() == Some(&norm);
                 let migrated_alias = tokio::task::spawn_blocking(move || {
                     alias_store.reconcile_project_aliases(
