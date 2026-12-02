@@ -154,6 +154,8 @@ pub struct CoreClient {
     /// shell title: when it started and, once the terminal showed something else, when it ended. Pushes seen in
     /// git reflogs use it to tell apart tabs that share a worktree.
     push_commands: std::sync::Mutex<HashMap<String, (i64, Option<i64>)>>,
+    /// Last title each terminal reported: a repeated title (a reconnect replaying state) is not a new command.
+    last_titles: std::sync::Mutex<HashMap<String, String>>,
 }
 
 /// Whether a foreground argv or the words of a shell title (the typed command line, with `;` standing for any
@@ -204,17 +206,36 @@ pub fn is_push_command(words: &[&str]) -> bool {
     false
 }
 
-/// Words of a shell title, each command separator (`;`, `&&`, `||`, `|`, `&`, parentheses) as `;`.
+/// Words of a shell title, each unquoted command separator (`;`, `&&`, `||`, `|`, `&`, parentheses) as `;`.
+/// Quoted text stays inside its word, so `git commit -m "a; git push"` has no second command.
 fn title_words(title: &str) -> Vec<String> {
-    let mut spaced = String::with_capacity(title.len() + 8);
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let flush = |cur: &mut String, words: &mut Vec<String>| {
+        if !cur.is_empty() {
+            words.push(std::mem::take(cur));
+        }
+    };
     for c in title.chars() {
-        if ";&|()".contains(c) {
-            spaced.push_str(" ; ");
-        } else {
-            spaced.push(c);
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                // Mark the word as quoted so it never reads as a command name.
+                cur.push('\u{0}');
+            }
+            None if c.is_whitespace() => flush(&mut cur, &mut words),
+            None if ";&|()".contains(c) => {
+                flush(&mut cur, &mut words);
+                words.push(";".into());
+            }
+            None => cur.push(c),
         }
     }
-    spaced.split_whitespace().map(str::to_string).collect()
+    flush(&mut cur, &mut words);
+    words
 }
 
 enum RpcCallError {
@@ -312,6 +333,7 @@ impl CoreClient {
             doc_write_lock: Mutex::new(()),
             updates,
             push_commands: std::sync::Mutex::new(HashMap::new()),
+            last_titles: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -331,11 +353,17 @@ impl CoreClient {
                         .collect()
                 })
                 .unwrap_or_default(),
-            "title" => data
-                .and_then(|d| d.get("title"))
-                .and_then(|v| v.as_str())
-                .map(title_words)
-                .unwrap_or_default(),
+            "title" => {
+                let Some(title) = data.and_then(|d| d.get("title")).and_then(|v| v.as_str()) else {
+                    return;
+                };
+                let mut last = self.last_titles.lock().unwrap();
+                if last.get(addr).map(String::as_str) == Some(title) {
+                    return;
+                }
+                last.insert(addr.to_string(), title.to_string());
+                title_words(title)
+            }
             // The terminal ended: whatever it ran is over.
             "finished" | "removed" | "lost" => Vec::new(),
             _ => return,
@@ -350,12 +378,16 @@ impl CoreClient {
         }
     }
 
-    /// After a resync, events may have been missed: no push command is assumed to still be running.
-    fn close_push_commands(&self) {
+    /// After a resync, events may have been missed: no push command is assumed to still be running, and the
+    /// titles the terminals show now are the baseline (replaying them is not a new command).
+    fn close_push_commands<'a>(&self, titles: impl Iterator<Item = (&'a str, &'a str)>) {
         let now = crate::store::now_ms();
         for (_, end) in self.push_commands.lock().unwrap().values_mut() {
             end.get_or_insert(now);
         }
+        let mut last = self.last_titles.lock().unwrap();
+        last.clear();
+        last.extend(titles.map(|(a, t)| (a.to_string(), t.to_string())));
     }
 
     pub fn subscribe_updates(&self) -> broadcast::Receiver<CoreUpdate> {
@@ -463,7 +495,11 @@ impl CoreClient {
                 snap.core_name = core_name.or(snap.core_name.take());
                 snap.connected = true;
                 snap.terminals = term_map;
-                self.close_push_commands();
+                self.close_push_commands(
+                    snap.terminals
+                        .values()
+                        .map(|t| (t.address.as_str(), t.title.as_str())),
+                );
                 match doc_res {
                     Ok(Some((val, ver))) => {
                         let _ = apply_doc_value_to_snapshot(&mut snap, &val, Some(ver), true);
@@ -1020,8 +1056,12 @@ async fn run_terminal_subscription(
                         {
                             let mut snap = client.snapshot.write().await;
                             snap.terminals = term_map;
+                            client.close_push_commands(
+                                snap.terminals
+                                    .values()
+                                    .map(|t| (t.address.as_str(), t.title.as_str())),
+                            );
                         }
-                        client.close_push_commands();
                         let _ = client.updates.send(CoreUpdate::Synced);
                     } else {
                         let _ = client.refresh_all().await;

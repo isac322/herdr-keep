@@ -486,8 +486,17 @@ class TestGitPushHook(unittest.TestCase):
         prefix = "shell_environment_policy.set.GIT_CONFIG_"
         # Codex parses each value as TOML; the apostrophe in the path must not break it.
         value = tomllib.loads(f"v = {overrides[prefix + 'VALUE_0']}")["v"]
-        self.assertEqual(value, str(app_home / "git" / "herdr-keep.gitconfig").replace("\\", "/"))
+        self.assertEqual(value, str(app_home / "git" / "herdr-keep.gitconfig"))
         self.assertEqual(tomllib.loads(f"v = {overrides[prefix + 'COUNT']}")["v"], "1")
+
+        # A non-BMP character stays literal: Codex's raw fallback would keep a `\ud83d` escape as text.
+        emoji_home = self.root / "home \U0001F600"
+        self.inst.merge_programs(emoji_home, REPO_ROOT, {}, git_hooks=True)
+        run = json.loads((emoji_home / "programs.json").read_text(encoding="utf-8"))["programs"]["codex"]["run"]
+        overrides = dict(v.split("=", 1) for v in run[3::2])
+        self.assertNotIn("\\u", overrides[prefix + "VALUE_0"])
+        value = tomllib.loads(f"v = {overrides[prefix + 'VALUE_0']}")["v"]
+        self.assertEqual(value, str(emoji_home / "git" / "herdr-keep.gitconfig"))
 
         off_home = self.root / "off"
         self.inst.merge_programs(off_home, REPO_ROOT, {}, git_hooks=False)

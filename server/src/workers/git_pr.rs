@@ -4,8 +4,8 @@ use crate::protocol::EventBus;
 use crate::store::{now_ms, Store};
 use crate::workers::git_cmd::{is_gh_transient_or_auth_error, run_git_async};
 use crate::workers::pending_prs::{
-    is_default_branch, parse_fetch_specs, parse_push_reflog_line, repo_spec_from_remote_url,
-    resolve_tracking_ref, split_push_reflog_path, ObservedPush,
+    is_default_branch, parse_fetch_specs, parse_push_reflog_line, reflog_line_identity,
+    repo_spec_from_remote_url, resolve_tracking_ref, split_push_reflog_path, ObservedPush,
 };
 use futures_util::future::join_all;
 use notify::{Event, RecursiveMode, Watcher};
@@ -58,10 +58,10 @@ pub struct GitPrWorker {
     _watcher: Mutex<Option<notify::RecommendedWatcher>>,
     git_mem: RwLock<HashMap<String, GitInfoRecord>>,
     pr_mem: RwLock<HashMap<(String, String), PrInfoRecord>>,
-    /// Lines of each remote-tracking reflog (canonical path) already seen, so only lines git adds afterwards
-    /// count as new pushes. Comparing lines rather than offsets survives `git reflog expire` (which drops old
-    /// lines) and a deleted and recreated branch log of the same length.
-    reflog_seen: std::sync::Mutex<HashMap<String, HashSet<String>>>,
+    /// Entries (new sha, time) of each remote-tracking reflog (canonical path) already seen, so only entries git
+    /// adds afterwards count as new pushes. Comparing entries rather than offsets or raw lines survives
+    /// `git reflog expire` (with or without `--rewrite`) and a deleted and recreated branch log.
+    reflog_seen: std::sync::Mutex<HashMap<String, HashSet<(String, i64)>>>,
     observed_pushes: std::sync::Mutex<Vec<ObservedPush>>,
     /// Notified whenever a push lands in `observed_pushes`, so the scheduler attributes it right away.
     pub push_notify: Arc<Notify>,
@@ -81,6 +81,18 @@ fn reflog_key(path: &Path) -> Option<String> {
     })?;
     // `clean_display_path` drops Windows verbatim prefixes and keeps a UNC share as `//server/share/...`.
     Some(clean_display_path(&canon).replace('\\', "/"))
+}
+
+/// Complete lines of a reflog, decoded per line (a committer name may not be UTF-8). The last line is left out
+/// until git finishes writing it.
+fn complete_reflog_lines(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
+    let done = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(&bytes[..0], |i| &bytes[..i]);
+    done.split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| String::from_utf8_lossy(l).into_owned())
 }
 
 async fn git_in(common_dir: &str, args: &[&str]) -> Option<String> {
@@ -293,33 +305,43 @@ impl GitPrWorker {
                 let p = entry.path();
                 if p.is_dir() {
                     stack.push(p);
-                } else if let (Some(key), Ok(text)) = (reflog_key(&p), std::fs::read_to_string(&p))
-                {
-                    seen.entry(key)
-                        .or_insert_with(|| text.lines().map(str::to_string).collect());
+                } else if let (Some(key), Ok(bytes)) = (reflog_key(&p), std::fs::read(&p)) {
+                    seen.entry(key).or_insert_with(|| {
+                        complete_reflog_lines(&bytes)
+                            .filter_map(|l| reflog_line_identity(&l))
+                            .collect()
+                    });
                 }
             }
         }
     }
 
-    /// `(new sha, ms)` of the `update by push` lines a reflog gained since it was last seen.
+    /// `(new sha, ms)` of the `update by push` entries a reflog gained since it was last seen.
     fn read_new_pushes(&self, key: &str) -> Vec<(String, i64)> {
         let mut seen = self.reflog_seen.lock().unwrap();
-        let Ok(text) = std::fs::read_to_string(key) else {
-            // Deleted (branch removed): a recreated log starts over.
-            seen.remove(key);
-            return Vec::new();
+        let bytes = match std::fs::read(key) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                // Deleted (branch removed): a recreated log starts over. Other errors keep the state.
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    seen.remove(key);
+                }
+                return Vec::new();
+            }
         };
-        // Only complete lines: git may still be appending the last one.
-        let complete = text.rsplit_once('\n').map_or("", |(done, _)| done);
-        let lines: HashSet<String> = complete.lines().map(str::to_string).collect();
         let before = seen.entry(key.to_string()).or_default();
-        let pushes = complete
-            .lines()
-            .filter(|l| !before.contains(*l))
-            .filter_map(parse_push_reflog_line)
-            .collect();
-        *before = lines;
+        let mut now_seen = HashSet::new();
+        let mut pushes = Vec::new();
+        for line in complete_reflog_lines(&bytes) {
+            let Some(id) = reflog_line_identity(&line) else {
+                continue;
+            };
+            if !before.contains(&id) {
+                pushes.extend(parse_push_reflog_line(&line));
+            }
+            now_seen.insert(id);
+        }
+        *before = now_seen;
         pushes
     }
 
@@ -1260,5 +1282,25 @@ mod tests {
         )
         .unwrap();
         assert!(worker.read_new_pushes(&key).is_empty());
+
+        // `git reflog expire --rewrite` changes the old sha of a kept entry: still the same push.
+        let rewritten = format!(
+            "{} {} A <a@b.c> 300 +0000\tupdate by push\n",
+            "e".repeat(40),
+            "c".repeat(40)
+        );
+        std::fs::write(&file, &rewritten).unwrap();
+        assert!(worker.read_new_pushes(&key).is_empty());
+
+        // A committer name that is not UTF-8 does not hide the push.
+        let mut bytes = rewritten.into_bytes();
+        bytes.extend_from_slice(format!("{} {} A", "c".repeat(40), "f".repeat(40)).as_bytes());
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        bytes.extend_from_slice(b" <a@b.c> 500 +0000\tupdate by push\n");
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(
+            worker.read_new_pushes(&key),
+            vec![("f".repeat(40), 500_000)]
+        );
     }
 }

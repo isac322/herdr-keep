@@ -106,7 +106,7 @@ def remove_git_hook_include(git_bin: str | None, include_file: str, created_conf
     """Removes exactly the `include.path = <include_file>` entry v0.1.15 added to the global git config. A config
     file that version itself created is deleted again once that entry was its only content."""
     if not git_bin:
-        return True
+        return False  # git is gone, not the line: tell the user rather than assume it was removed
     listed = subprocess.run(
         [git_bin, "config", "--global", "--get-all", "include.path"],
         capture_output=True,

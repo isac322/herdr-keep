@@ -104,10 +104,14 @@ fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> 
 /// A push not judged this long after it was read (core away, git failing) is dropped rather than credited to
 /// whoever sits in the checkout by then.
 const PUSH_JUDGE_WINDOW_MS: i64 = 30_000;
+/// A push judged within this long of being read may go to a lone tab at the pushed commit without other
+/// evidence; later it needs a push command or a busy agent.
+const PUSH_FRESH_MS: i64 = 3_000;
 /// A push command still open after this long is a missed end event, not a push that is still running.
 const PUSH_COMMAND_MAX_MS: i64 = 10 * 60 * 1000;
 /// How far a `pre-push` hook label may precede (slow push) or follow (clock skew) the reflog entry it matches.
-const HOOK_CLAIM_BEFORE_MS: i64 = 10 * 60 * 1000;
+/// Kept short: a label from a rejected push must not hide a later successful push of the same commit.
+const HOOK_CLAIM_BEFORE_MS: i64 = 2 * 60 * 1000;
 const HOOK_CLAIM_AFTER_MS: i64 = 60_000;
 
 async fn git_common_dir(cwd: &str) -> Option<String> {
@@ -152,49 +156,49 @@ async fn attribute_observed_pushes(
     }
     let threads = store.list_threads().unwrap_or_default();
     let recorded = store.list_pending_prs().unwrap_or_default();
-    let mut tabs = Vec::new();
+    // Per tab, its panes with a live terminal: (directory, busy, push-command window). A pane without a running
+    // terminal (dormant) cannot have pushed.
+    type PaneEvidence = (String, bool, Option<(i64, i64)>);
+    let mut tabs: Vec<(String, i64, Vec<PaneEvidence>)> = Vec::new();
     let mut managed_terms = Vec::new();
     for sp in snap.spaces.iter().filter(|sp| sp.machine.is_none()) {
         for tab in &sp.tabs {
             let Some(thread) = threads.get(&tab.id) else {
                 continue;
             };
-            let panes: Vec<&CorePane> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
-            managed_terms.extend(panes.iter().filter_map(|p| p.terminal.as_deref()));
-            // The terminal's live directory (its foreground program's), else the layout's pane folder.
-            let cwds: Vec<String> = panes
-                .iter()
-                .map(|p| {
-                    p.terminal
-                        .as_ref()
-                        .and_then(|a| snap.terminals.get(a))
-                        .map(|t| t.cwd.as_str())
-                        .filter(|c| !c.is_empty())
-                        .unwrap_or(&p.cwd)
-                })
-                .map(canonical_existing_path_for_compare)
-                .filter(|c| !c.is_empty())
-                .collect();
-            if cwds.is_empty() {
-                continue;
+            let mut panes = Vec::new();
+            for p in snap.panes.iter().filter(|p| p.tab == tab.id) {
+                let Some(addr) = p.terminal.as_deref() else {
+                    continue;
+                };
+                managed_terms.push(addr);
+                let Some(term) = snap
+                    .terminals
+                    .get(addr)
+                    .filter(|t| t.term_state != "finished")
+                else {
+                    continue;
+                };
+                // The terminal's live directory (its foreground program's), else the layout's pane folder.
+                let cwd = canonical_existing_path_for_compare(if term.cwd.is_empty() {
+                    &p.cwd
+                } else {
+                    &term.cwd
+                });
+                if cwd.is_empty() {
+                    continue;
+                }
+                let window = core_client.last_push_command(addr).map(|(start, end)| {
+                    (
+                        start,
+                        end.unwrap_or_else(|| now.min(start + PUSH_COMMAND_MAX_MS)),
+                    )
+                });
+                panes.push((cwd, is_pane_busy(p, &snap.terminals), window));
             }
-            tabs.push(PushTabCandidate {
-                tab_id: tab.id.clone(),
-                created_at: thread.created_at,
-                cwds,
-                busy: panes.iter().any(|p| is_pane_busy(p, &snap.terminals)),
-                push_command: panes
-                    .iter()
-                    .filter_map(|p| p.terminal.as_deref())
-                    .filter_map(|addr| core_client.last_push_command(addr))
-                    .map(|(start, end)| {
-                        (
-                            start,
-                            end.unwrap_or_else(|| now.min(start + PUSH_COMMAND_MAX_MS)),
-                        )
-                    })
-                    .max(),
-            });
+            if !panes.is_empty() {
+                tabs.push((tab.id.clone(), thread.created_at, panes));
+            }
         }
     }
     // Hook labels a managed tab has yet to ingest; an unattached terminal's stale label never counts.
@@ -247,26 +251,39 @@ async fn attribute_observed_pushes(
                     retry.push(push);
                     continue;
                 };
-                // Only directories that belong to this repository: an independent repository nested inside a
-                // checkout is not one of its worktrees.
+                // Only panes in this repository count, and only their own busy/push signals: an independent
+                // repository nested inside a checkout is not one of its worktrees, and a push command in another
+                // repository says nothing about this push.
                 let repo = canonical_existing_path_for_compare(&push.common_dir);
                 let mut in_repo = Vec::new();
-                for t in &tabs {
-                    let mut cwds = Vec::new();
-                    for c in &t.cwds {
-                        if !cwd_repos.contains_key(c) {
-                            cwd_repos.insert(c.clone(), git_common_dir(c).await);
+                for (tab_id, created_at, panes) in &tabs {
+                    let mut cand = PushTabCandidate {
+                        tab_id: tab_id.clone(),
+                        created_at: *created_at,
+                        cwds: Vec::new(),
+                        busy: false,
+                        push_command: None,
+                    };
+                    for (cwd, busy, window) in panes {
+                        if !cwd_repos.contains_key(cwd) {
+                            cwd_repos.insert(cwd.clone(), git_common_dir(cwd).await);
                         }
-                        if cwd_repos[c].as_deref() == Some(repo.as_str()) {
-                            cwds.push(c.clone());
+                        if cwd_repos[cwd].as_deref() != Some(repo.as_str()) {
+                            continue;
                         }
+                        cand.cwds.push(cwd.clone());
+                        cand.busy |= busy;
+                        cand.push_command = cand.push_command.max(*window);
                     }
-                    if !cwds.is_empty() {
-                        in_repo.push(PushTabCandidate { cwds, ..t.clone() });
+                    if !cand.cwds.is_empty() {
+                        in_repo.push(cand);
                     }
                 }
-                // Ambiguous: credit nobody rather than settle an unrelated tab.
-                let Some(tab_id) = pick_push_tab(&push.sha, push.at, &heads, &in_repo) else {
+                // A push judged late (core away, git failing) needs evidence from the time; sitting in the
+                // checkout now is not enough. Ambiguous: credit nobody rather than settle an unrelated tab.
+                let lone_wins = now - push.observed_at <= PUSH_FRESH_MS;
+                let Some(tab_id) = pick_push_tab(&push.sha, push.at, &heads, &in_repo, lone_wins)
+                else {
                     continue;
                 };
                 tab_id

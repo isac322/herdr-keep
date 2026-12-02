@@ -310,7 +310,7 @@ def remove_git_hook_include(git_bin: str | None, include_file: str, created_conf
     installer itself created is deleted again once that entry was its only content. Returns "ok" (gone),
     "symlink" (config managed elsewhere, left untouched) or "failed" (worth retrying, e.g. a held config lock)."""
     if not git_bin:
-        return "ok"
+        return "failed"  # git is gone, not the line: keep the record until git can remove it
     paths = git_global_include_paths(git_bin)
     if paths is None:
         return "failed"
@@ -834,8 +834,9 @@ def merge_keys(app_home: Path, root: Path, platform: str, ledger: dict, rollback
 
 def codex_git_hook_args(app_home: Path) -> list[str]:
     """`-c` overrides that give Codex's shell tool the pre-push hook include. The path is a TOML basic string
-    (JSON escaping is valid TOML), so apostrophes and backslashes in the app home survive."""
-    path = json.dumps(str(app_home / GIT_HOOK_REL).replace("\\", "/"))
+    with every character kept literal (JSON escaping without ASCII escapes is valid TOML), so apostrophes,
+    backslashes and non-BMP characters in the app home survive."""
+    path = json.dumps(str(app_home / GIT_HOOK_REL), ensure_ascii=False)
     prefix = "shell_environment_policy.set.GIT_CONFIG_"
     return [
         "-c", f'{prefix}COUNT="1"',
@@ -1410,7 +1411,15 @@ def main() -> int:
             if not args.no_keys:
                 merge_keys(app_home, root, platform, ledger, rollback=rollback)
             if not args.no_programs:
-                merge_programs(app_home, root, ledger, rollback=rollback, git_hooks=args.git_hooks == "on" and has_daemon)
+                # Not on Windows: like Claude's env line the hook is unix-only, and a Windows path in a launch
+                # Herdr forwards to a Unix peer would be a relative include there, which git rejects.
+                merge_programs(
+                    app_home,
+                    root,
+                    ledger,
+                    rollback=rollback,
+                    git_hooks=args.git_hooks == "on" and has_daemon and platform != "windows",
+                )
 
         write_json_tracked(ledger_path, ledger, rollback)
     except BaseException as exc:
