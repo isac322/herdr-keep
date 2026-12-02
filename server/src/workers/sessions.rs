@@ -1261,59 +1261,61 @@ pub fn run_hook_cli(agent: &str) -> i32 {
         if !sfile.is_empty() {
             labels.insert("keep.session_file".to_string(), sfile.clone());
         }
-
-        #[cfg(unix)]
-        let sock_ok = {
-            let paths = crate::config::DaemonPaths::resolve(None, None);
-            send_terminal_labels_unix_socket(&paths.core_sock_path, &term_id, &labels).is_ok()
-        };
-        #[cfg(not(unix))]
-        let sock_ok = false;
-
-        if !sock_ok {
-            if let Some(hc_bin) = find_hc_bin() {
-                let mut cmd = Command::new(hc_bin);
-                cmd.arg("label")
-                    .arg(&term_id)
-                    .arg(format!("keep.agent={}", agent));
-                if !sid.is_empty() {
-                    cmd.arg(format!("keep.session_id={}", sid));
-                }
-                if !sfile.is_empty() {
-                    cmd.arg(format!("keep.session_file={}", sfile));
-                }
-                crate::platform::hide_window(&mut cmd);
-                let res = cmd
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .output();
-                if env::var("HERDR_KEEPD_DEBUG").ok().as_deref() == Some("1") {
-                    match res {
-                        Ok(out) if !out.status.success() => {
-                            let err = String::from_utf8_lossy(&out.stderr);
-                            let _ = writeln!(
-                                io::stderr(),
-                                "herdr-keepd hook: hc label failed ({}): {}",
-                                out.status,
-                                err.trim()
-                            );
-                        }
-                        Err(e) => {
-                            let _ =
-                                writeln!(io::stderr(), "herdr-keepd hook: failed to run hc: {}", e);
-                        }
-                        _ => {}
-                    }
-                }
-            } else if env::var("HERDR_KEEPD_DEBUG").ok().as_deref() == Some("1") {
-                let _ = writeln!(io::stderr(), "herdr-keepd hook: hc binary not found");
-            }
-        }
+        write_own_terminal_labels(&term_id, &labels);
     }
 
     emit_agy();
     0
+}
+
+/// Writes labels onto the calling terminal (`HC_TERMINAL_ID`) via the core socket, falling back to `hc label`.
+/// Best effort: hook callers must never fail or block the host program because of label delivery.
+pub(crate) fn write_own_terminal_labels(term_id: &str, labels: &BTreeMap<String, String>) {
+    #[cfg(unix)]
+    let sock_ok = {
+        let paths = crate::config::DaemonPaths::resolve(None, None);
+        send_terminal_labels_unix_socket(&paths.core_sock_path, term_id, labels).is_ok()
+    };
+    #[cfg(not(unix))]
+    let sock_ok = false;
+    if sock_ok {
+        return;
+    }
+    let debug = env::var("HERDR_KEEPD_DEBUG").ok().as_deref() == Some("1");
+    let Some(hc_bin) = find_hc_bin() else {
+        if debug {
+            let _ = writeln!(io::stderr(), "herdr-keepd hook: hc binary not found");
+        }
+        return;
+    };
+    let mut cmd = Command::new(hc_bin);
+    cmd.arg("label").arg(term_id);
+    for (k, v) in labels {
+        cmd.arg(format!("{}={}", k, v));
+    }
+    crate::platform::hide_window(&mut cmd);
+    let res = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    if debug {
+        match res {
+            Ok(out) if !out.status.success() => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let _ = writeln!(
+                    io::stderr(),
+                    "herdr-keepd hook: hc label failed ({}): {}",
+                    out.status,
+                    err.trim()
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "herdr-keepd hook: failed to run hc: {}", e);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

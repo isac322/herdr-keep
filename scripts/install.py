@@ -254,6 +254,131 @@ def format_hook_cmd(exe: str, args: str) -> str:
     return f"{quoted} {args}"
 
 
+GIT_HOOK_NAME = "herdr-keep-pending-pr"
+GIT_HOOK_REL = Path("git") / "herdr-keep.gitconfig"
+
+
+def git_global_config_target() -> Path:
+    """File `git config --global` writes to (GIT_CONFIG_GLOBAL, else ~/.gitconfig, else existing XDG config)."""
+    env_path = os.environ.get("GIT_CONFIG_GLOBAL")
+    if env_path:
+        return Path(os.path.expanduser(env_path))
+    home_cfg = Path.home() / ".gitconfig"
+    if home_cfg.exists() or home_cfg.is_symlink():
+        return home_cfg
+    xdg_root = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    xdg_cfg = xdg_root / "git" / "config"
+    if xdg_cfg.exists() or xdg_cfg.is_symlink():
+        return xdg_cfg
+    return home_cfg
+
+
+def render_git_hook_config(hook_exe: str) -> str:
+    """Config-based pre-push hook (git 2.54+). Git runs `<command> "$@"` through sh, so the command ends in a
+    function call that receives the hook arguments. It always exits 0 and is a no-op outside Herdr terminals
+    (no HC_TERMINAL_ID) or when the daemon binary is gone, so it can never block a push."""
+    exe = hook_exe.replace("\\", "/")
+    quoted = "'" + exe.replace("'", "'\\''") + "'"
+    command = (
+        f'_herdr_keep_pre_push() {{ [ -z "$HC_TERMINAL_ID" ] || ! command -v {quoted} >/dev/null 2>&1 '
+        f'|| {quoted} git-hook pre-push "$@" || :; }}; _herdr_keep_pre_push'
+    )
+    escaped = command.replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        "# Managed by herdr-keep: records branches pushed from Herdr terminals so their PRs can settle the\n"
+        "# thread. Remove with `scripts/install.py --git-hooks off` or `scripts/uninstall.py`.\n"
+        f'[hook "{GIT_HOOK_NAME}"]\n'
+        "\tevent = pre-push\n"
+        f'\tcommand = "{escaped}"\n'
+    )
+
+
+def git_global_include_paths(git_bin: str) -> list[str]:
+    proc = subprocess.run(
+        [git_bin, "config", "--global", "--get-all", "include.path"],
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.splitlines() if proc.returncode == 0 else []
+
+
+def remove_git_hook_include(git_bin: str | None, include_file: str, created_config: str | None = None) -> bool:
+    """Removes exactly the `include.path = <include_file>` entry from the global git config. A config file the
+    installer itself created is deleted again once that entry was its only content."""
+    if not git_bin or include_file not in git_global_include_paths(git_bin):
+        return True
+    target = git_global_config_target()
+    if target.is_symlink():
+        return False
+    proc = subprocess.run(
+        [git_bin, "config", "--global", "--fixed-value", "--unset-all", "include.path", include_file],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return False
+    if created_config == str(target) and target.is_file() and not target.read_text(encoding="utf-8").strip():
+        target.unlink()
+    return True
+
+
+def install_git_hook(
+    app_home: Path,
+    hook_exe: str,
+    ledger: dict,
+    rollback: RollbackManager | None = None,
+) -> str | None:
+    """Writes <app-home>/git/herdr-keep.gitconfig and adds one `include.path` line for it to the global git
+    config. Returns a warning when the include could not be added automatically."""
+    git_bin = shutil.which("git")
+    include_file = app_home / GIT_HOOK_REL
+    if rollback:
+        rollback.track_dir(include_file.parent)
+    include_file.parent.mkdir(parents=True, exist_ok=True)
+    write_text_tracked(include_file, render_git_hook_config(hook_exe), rollback)
+    ledger["gitHookInclude"] = str(include_file)
+    manual = (
+        f"add `[include] path = {include_file}` to your global git config "
+        f"(Home Manager: programs.git.includes = [ {{ path = \"{include_file}\"; }} ])"
+    )
+    if not git_bin:
+        return f"git not found; to track pushed PRs, {manual}"
+    if str(include_file) in git_global_include_paths(git_bin):
+        return None
+    target = git_global_config_target()
+    if target.is_symlink():
+        return f"{target} is a symlink (managed elsewhere), left untouched; {manual}"
+    if rollback:
+        rollback.snapshot_file(target)
+    if not target.exists():
+        ledger["gitConfigCreated"] = str(target)
+    proc = subprocess.run(
+        [git_bin, "config", "--global", "--add", "include.path", str(include_file)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return f"could not update {target} ({proc.stderr.strip()}); {manual}"
+    return None
+
+
+def uninstall_git_hook(app_home: Path, ledger: dict, rollback: RollbackManager | None = None) -> str | None:
+    include_file = ledger.get("gitHookInclude") or str(app_home / GIT_HOOK_REL)
+    if rollback:
+        rollback.snapshot_file(git_global_config_target())
+    removed = remove_git_hook_include(shutil.which("git"), include_file, ledger.get("gitConfigCreated"))
+    path = Path(include_file)
+    if path.is_file():
+        if rollback:
+            rollback.snapshot_file(path)
+        path.unlink()
+    ledger.pop("gitHookInclude", None)
+    ledger.pop("gitConfigCreated", None)
+    if not removed:
+        return f"remove `[include] path = {include_file}` from your global git config manually"
+    return None
+
+
 def verify_daemon_binary(
     bin_path: Path,
     expected_client_schema: int | None = None,
@@ -747,7 +872,7 @@ def merge_programs(app_home: Path, root: Path, ledger: dict, rollback: RollbackM
 def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
     client_cfg = schema_cfg.get("client") or {}
     schema_v = int(client_cfg.get("schema_version", 1))
-    rel_v = str(client_cfg.get("release_version") or "0.1.14")
+    rel_v = str(client_cfg.get("release_version") or "0.1.15")
     content = (
         "// Auto-synced from protocol/schema_version.json by scripts/install.py.\n"
         "// Clients pin a SINGLE schema version and contain zero backwards-compatibility code.\n\n"
@@ -789,6 +914,13 @@ def main() -> int:
         choices=("auto", "on", "off"),
         default="auto",
         help="Install ~/.gemini/config/hooks.json integration: auto (default, only default app-home when Gemini/agy detected), on, or off",
+    )
+    parser.add_argument(
+        "--git-hooks",
+        choices=("on", "off"),
+        default="on",
+        help="Global pre-push hook that tracks PRs pushed from Herdr terminals for auto-settle: on (default) adds one "
+        "include.path line to your global git config; off removes exactly that line and the hook file",
     )
     parser.add_argument("--daemon-only", action="store_true", help="Install/configure only herdr-keepd daemon and agent hooks (skip GUI mods, themes, layout, keys, programs)")
     parser.add_argument("--start-daemon", action="store_true", help="Restart herdr-keepd daemon in background after installing")
@@ -840,7 +972,7 @@ def main() -> int:
     ledger = dict(prev_ledger)
 
     ledger["name"] = manifest.get("name", "herdr-keep")
-    ledger["version"] = manifest.get("version", "0.1.14")
+    ledger["version"] = manifest.get("version", "0.1.15")
     layout_name = manifest.get("layout", "keep")
     mods_dir = app_home / "mods"
     daemon_name = "herdr-keepd.exe" if platform == "windows" else "herdr-keepd"
@@ -1049,7 +1181,7 @@ def main() -> int:
                     )
                 else:
                     server_cfg = schema_cfg.get("server") if isinstance(schema_cfg, dict) else None
-                    server_rel = str((server_cfg or {}).get("release_version") or "0.1.14")
+                    server_rel = str((server_cfg or {}).get("release_version") or "0.1.15")
                     tag = args.release_tag or f"v{server_rel}"
                     base_url = args.release_base_url or f"https://github.com/{args.release_repo}/releases/download/{tag}"
                     failures = []
@@ -1241,6 +1373,15 @@ def main() -> int:
                 if gemini_hooks.get("herdr-session") != desired_herdr_session:
                     gemini_hooks["herdr-session"] = desired_herdr_session
                     write_json_tracked(gemini_hooks_path, gemini_hooks, rollback)
+
+        # 4b. Global pre-push hook for per-thread pending PRs (one include.path line; exact removal with off)
+        git_hook_warning = None
+        if args.git_hooks == "on" and has_daemon:
+            git_hook_warning = install_git_hook(app_home, str(hook_daemon_cmd), ledger, rollback)
+        elif args.git_hooks == "off" or "gitHookInclude" in ledger:
+            git_hook_warning = uninstall_git_hook(app_home, ledger, rollback)
+        if git_hook_warning:
+            print(f"WARN: git push tracking: {git_hook_warning}", file=sys.stderr)
 
         # 5. Merge keys.json (layout:keep only) and programs.json non-destructively
         if not args.daemon_only:
