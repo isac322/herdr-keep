@@ -1636,6 +1636,9 @@ export interface SidebarRowSlot {
   hidden: boolean;
   /** The row is drawn but scrolled outside its container's visible area. */
   offscreen?: boolean;
+  /** Visible body range of the row's container, for clipping its departing copy. */
+  viewLo?: number;
+  viewHi?: number;
 }
 
 export type SidebarMoveKind = "glide" | "land" | "tint" | "enter" | "exit";
@@ -1691,8 +1694,9 @@ export function planSidebarMotion(
  * Step boundaries of a planned motion, in ms after it is armed. A motion starts at step 0;
  * when boundary `i` passes it moves to step `i + 1`, and the last boundary ends it.
  * - glide: 0 start, 1 flying, 2 landed (tint shown), 3 tint fading
- * - land: 0 start, 1 arriving (ghost leaving), 2 ghost gone
- * - tint / enter / exit: 0 start, 1 animating
+ * - land: 0 start, 1 arriving (ghost leaving), 2 ghost gone and the row takes clicks
+ * - enter: 0 start, 1 fading in, 2 the row takes clicks
+ * - tint / exit: 0 start, 1 animating
  */
 export function sidebarMoveMarks(plan: SidebarMovePlan): number[] {
   const M = SIDEBAR_MOTION;
@@ -1711,7 +1715,12 @@ export function sidebarMoveMarks(plan: SidebarMovePlan): number[] {
     case "tint":
       return [M.armMs, M.armMs + M.tintDelayMs + M.tintFadeMs + 50];
     case "enter":
-      return [M.armMs, M.armMs + M.enterFadeDelayMs + M.enterFadeMs + 80];
+      // Step 2 marks the new row as visible enough to take clicks.
+      return [
+        M.armMs,
+        M.armMs + M.enterFadeDelayMs + M.enterFadeMs / 2,
+        M.armMs + M.enterFadeDelayMs + M.enterFadeMs + 80,
+      ];
     default:
       return [M.armMs, M.armMs + M.exitFadeMs + 40];
   }

@@ -1767,6 +1767,17 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const tintIds = idsWith(tree, "sb-tint-tb4-");
     assert.equal(tintIds.length, 1, "Arrival tints the row in its new state color");
     assert.equal(findById(tree, tintIds[0]).node?._meta?.props?.opacity, 0, "Tint fades out");
+    assert.equal(
+      findById(tree, "th-item-tb4").node?._meta?.handlers?.click,
+      undefined,
+      "Arriving row stays inert while its fade-in is still delayed"
+    );
+    fireUpTo(300);
+    assert.equal(
+      typeof findById(getTree(), "th-item-tb4").node?._meta?.handlers?.click,
+      "function",
+      "Arriving row takes clicks once it is visible"
+    );
     fireUpTo(2000);
     pending.length = 0;
 
@@ -1799,6 +1810,23 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(findById(getTree(), ghostIds[0]).node?._meta?.props?.opacity, 0, "Copy fades out");
     fireUpTo(2000);
     assert.deepEqual(idsWith(getTree(), "sb-ghost-"), [], "Copy is removed after fading");
+
+    // A user mark that moved nothing explains no later background move.
+    host.shared.set("keep.userShelfMoves", { tb2: Date.now() });
+    getTree();
+    core.mutateState((d) => {
+      d.threads.tb2 = {
+        ...d.threads.tb2,
+        settled: true,
+        settledAt: Date.now(),
+        settledWhileWorking: true,
+        lastStatus: "working",
+      };
+    });
+    tree = getTree();
+    assert.ok(view._moves.get("tb2"), "Working row moving to Settled plans a move");
+    assert.equal(view._moves.get("tb2").kind, "land", "Stale user mark does not make a background move fly");
+    fireUpTo(2000);
 
     // By Project keeps the shelves static: rows have no spring.
     core.mutateState((d) => {

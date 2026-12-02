@@ -113,8 +113,10 @@ interface SidebarMove extends SidebarMovePlan {
   fromItem: ClassifiedThread | null;
   /** The row as it is now, drawn in flight. */
   toItem: ClassifiedThread | null;
-  /** When the flight started moving (glide step 1), to fit a late fade into the time left. */
-  flightAt: number | null;
+  /** When a glide lands (its step-2 deadline), so a late fade-out still finishes in time. */
+  landAt: number | null;
+  /** The fade-out policy, fixed when a flight starts fading so redraws do not restart it. */
+  fadeOut: { duration: number; delay: number } | null;
 }
 
 /** Where one row container (top list or a shelf body) sits in the sidebar body this frame. */
@@ -128,6 +130,9 @@ interface MotionGeom {
   hdr: number;
   /** False when the scroll offset cannot be read (Herdr 0.1.17) and the container scrolls. */
   measured: boolean;
+  /** Scroll offset folded into `origin`, and whether the container scrolls at all. */
+  scrollY: number;
+  scrolls: boolean;
 }
 
 const DEFAULT_COLLAPSED_SHELVES = new Set(["snoozed", "settled"]);
@@ -542,14 +547,23 @@ export default class KeepSidebar extends View {
     return this.cardRow(c, item, s, activeTabId, sec === "attn", now, inert);
   }
 
-  /** Body position of a row slot in a container this frame; `offscreen` when none of it is visible. */
-  motionPlace(slot: SidebarRowSlot, g: MotionGeom): { absY: number; offscreen: boolean } {
+  /**
+   * Body position of a row slot in a container this frame. `offscreen` when none of it is
+   * visible; `viewLo`/`viewHi` bound the container's visible area, for clipping a departure.
+   */
+  motionPlace(slot: SidebarRowSlot, g: MotionGeom): Pick<SidebarRowSlot, "absY" | "offscreen" | "viewLo" | "viewHi"> {
+    const view = { viewLo: g.lo, viewHi: g.hi };
+    // A row in a collapsed shelf stands at that shelf's header.
+    if (slot.hidden && slot.container !== "top") return { absY: g.hdr, offscreen: false, ...view };
     if (slot.hidden) {
-      const absY = slot.container === "top" ? g.origin + slot.y : g.hdr;
-      return { absY: Math.min(Math.max(absY, g.lo), Math.max(g.lo, g.hi - 32)), offscreen: false };
+      return {
+        absY: Math.min(Math.max(g.origin + slot.y, g.lo), Math.max(g.lo, g.hi - 32)),
+        offscreen: false,
+        ...view,
+      };
     }
     const absY = g.origin + slot.y;
-    return { absY, offscreen: !g.measured || absY + slot.h <= g.lo || absY >= g.hi };
+    return { absY, offscreen: !g.measured || absY + slot.h <= g.lo || absY >= g.hi, ...view };
   }
 
   motionTintColor(c: ThemePalette, item: ClassifiedThread | null, sec: string): Color {
@@ -573,8 +587,9 @@ export default class KeepSidebar extends View {
    */
   armMove(plan: SidebarMovePlan, fromItem: ClassifiedThread | null, toItem: ClassifiedThread | null, cx: Context) {
     const seq = ++this._moveSeq;
-    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem, flightAt: null });
     const marks = sidebarMoveMarks(plan);
+    const landAt = plan.kind === "glide" ? Date.now() + marks[1] : null;
+    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem, landAt, fadeOut: null });
     marks.forEach((at, idx) => {
       this._scope?.after(
         at,
@@ -583,7 +598,6 @@ export default class KeepSidebar extends View {
           if (!cur || cur.seq !== seq) return;
           if (idx === marks.length - 1) this._moves.delete(plan.tabId);
           else cur.step = idx + 1;
-          if (idx === 0 && cur.kind === "glide") cur.flightAt = Date.now();
           this._scope?.notify();
         },
         cx
@@ -629,7 +643,10 @@ export default class KeepSidebar extends View {
     if (view.spring) el = el.spring("top", { response: M.springResponse, damping: M.springDamping });
     if (opacity !== null) el = el.opacity(opacity);
     if (fade) el = el.transition("opacity", { duration: fade.duration, delay: fade.delay, easing: "ease-out" });
-    el = el.child(this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0));
+    // Arrivals take clicks only once they show: hidden until a glide lands, and through the
+    // first fade step of a land or enter.
+    const arriving = (move?.kind === "land" || move?.kind === "enter") && move.step < 2;
+    el = el.child(this.rowNodeFor(c, item, sec, s, activeTabId, now, opacity === 0 || arriving));
 
     if (move?.to && !move.to.hidden && (move.kind === "tint" || move.kind === "land" || move.kind === "glide")) {
       const shown = move.kind !== "glide" || move.step >= 2;
@@ -674,19 +691,30 @@ export default class KeepSidebar extends View {
       }
       const leaving = move.step >= 1;
       out.push(
+        // Clipped to the visible area it left, so a partly visible row stays off its neighbors.
         div()
-          .id(`sb-ghost-${move.tabId}-${move.seq}`)
+          .id(`sb-ghost-clip-${move.tabId}-${move.seq}`)
           .absolute()
           .left(0)
           .right(0)
-          .top((leaving ? from.absY + shift : from.absY) - layerTop)
-          .h(from.h)
+          .top((from.viewLo ?? layerTop) - layerTop)
+          .h(Math.max(0, (from.viewHi ?? from.absY + from.h) - (from.viewLo ?? layerTop)))
           .overflow_hidden()
-          .bg(c.chrome)
-          .opacity(leaving ? 0 : 1)
-          .transition("top", { duration: ms, easing: "ease-in" })
-          .transition("opacity", { duration: ms, easing: "ease-in" })
-          .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true))
+          .child(
+            div()
+              .id(`sb-ghost-${move.tabId}-${move.seq}`)
+              .absolute()
+              .left(0)
+              .right(0)
+              .top((leaving ? from.absY + shift : from.absY) - (from.viewLo ?? layerTop))
+              .h(from.h)
+              .overflow_hidden()
+              .bg(c.chrome)
+              .opacity(leaving ? 0 : 1)
+              .transition("top", { duration: ms, easing: "ease-in" })
+              .transition("opacity", { duration: ms, easing: "ease-in" })
+              .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true))
+          )
       );
     }
     return out;
@@ -708,9 +736,15 @@ export default class KeepSidebar extends View {
       const flying = move.step >= 1;
       const fadesOut = to.hidden || to.offscreen;
       const fadesIn = from.hidden || from.offscreen;
-      // A destination can leave view mid-flight, so the fade-out fits in the flight time left.
-      const left = move.flightAt ? Math.max(0, move.flightAt + M.flightMs - now) : M.flightMs;
-      const fadeOutMs = Math.min(M.flightFadeMs, left);
+      // A destination can leave view mid-flight. The fade-out is fixed when it starts and fits
+      // in the time left before the landing step.
+      if (flying && fadesOut && !move.fadeOut) {
+        const left = Math.max(0, (move.landAt ?? now + M.flightMs) - now);
+        const duration = Math.min(M.flightFadeMs, left);
+        move.fadeOut = { duration, delay: Math.max(0, left - duration) };
+      } else if (!fadesOut) {
+        move.fadeOut = null;
+      }
       const el = div()
         .id(`sb-fly-${move.tabId}-${move.seq}`)
         .absolute()
@@ -725,9 +759,7 @@ export default class KeepSidebar extends View {
         // Declared on every frame so a destination that leaves view mid-flight still fades.
         .transition(
           "opacity",
-          flying && fadesOut
-            ? { duration: fadeOutMs, delay: Math.max(0, left - fadeOutMs), easing: "ease-in" }
-            : { duration: M.flightFadeMs, easing: "ease-out" }
+          move.fadeOut ? { ...move.fadeOut, easing: "ease-in" } : { duration: M.flightFadeMs, easing: "ease-out" }
         );
       out.push(
         el.child(
@@ -2196,26 +2228,37 @@ export default class KeepSidebar extends View {
     } else {
       // Container geometry this frame, from the live scroll offsets.
       const canMeasure = typeof this.topScroll?.offset === "function";
+      const liveScroll = (container: string): number => {
+        if (!canMeasure) return 0;
+        const handle = container === "top" ? this.topScroll : this.shelfScrolls[container.slice("shelf:".length)];
+        return Number(handle?.offset().y) || 0;
+      };
       const topAreaTop = 46;
       const topAreaBottom = topAreaTop + Math.max(0, availH - botBoxH);
       const geom = new Map<string, MotionGeom>();
+      const topScrolls = topCursorY > topAreaBottom - topAreaTop;
+      const topScrollY = topScrolls ? liveScroll("top") : 0;
       geom.set("top", {
-        origin: topAreaTop - (canMeasure ? Number(this.topScroll!.offset().y) || 0 : 0),
+        origin: topAreaTop - topScrollY,
         lo: topAreaTop,
         hi: topAreaBottom,
         hdr: topAreaTop,
-        measured: canMeasure || topCursorY <= topAreaBottom - topAreaTop,
+        measured: canMeasure || !topScrolls,
+        scrollY: topScrollY,
+        scrolls: topScrolls,
       });
       let shelfY = topAreaBottom + botPadTop;
       for (const sh of bottomShelves) {
         const bodyTop = shelfY + sh.hdrH;
-        const scrollY = canMeasure && sh.needsScroll ? Number(this.shelfScrolls[sh.key]?.offset().y) || 0 : 0;
+        const scrollY = sh.needsScroll ? liveScroll(`shelf:${sh.key}`) : 0;
         geom.set(`shelf:${sh.key}`, {
           origin: bodyTop - scrollY,
           lo: bodyTop,
           hi: bodyTop + sh.allocH,
           hdr: shelfY,
           measured: canMeasure || !sh.needsScroll,
+          scrollY,
+          scrolls: sh.needsScroll,
         });
         shelfY = bodyTop + sh.allocH;
       }
@@ -2244,25 +2287,32 @@ export default class KeepSidebar extends View {
 
       const ctxSame = motionCtx === this._motionCtx;
       if (!ctxSame) this._moves.clear();
-      // Last frame's rows, projected through this frame's scroll offsets (the list may have
-      // scrolled natively since). A container that is gone keeps its last geometry. An empty
-      // last frame is a baseline only after rows were seen once (not at startup).
+      // Last frame's rows, placed where they were on screen just before this layout: in last
+      // frame's viewport, moved by any native scrolling since (scrolling repaints without a
+      // render). An empty last frame is a baseline only after rows were seen once (not at startup).
       let prevSlots: Map<string, SidebarRowSlot> | null = null;
       if (ctxSame && this._motionPrev && (this._motionPrev.size > 0 || this._motionSeeded)) {
         prevSlots = new Map();
         for (const [tabId, slot] of this._motionPrev) {
-          const g = geom.get(slot.container) ?? this._motionGeom.get(slot.container);
-          prevSlots.set(tabId, g ? { ...slot, ...this.motionPlace(slot, g) } : { ...slot, offscreen: true });
+          const old = this._motionGeom.get(slot.container) ?? geom.get(slot.container);
+          if (!old) {
+            prevSlots.set(tabId, { ...slot, offscreen: true });
+            continue;
+          }
+          const scrollY = old.scrolls && old.measured ? liveScroll(slot.container) : old.scrollY;
+          prevSlots.set(tabId, { ...slot, ...this.motionPlace(slot, { ...old, origin: old.lo - scrollY }) });
         }
       }
-      // A user mark explains only the first move planned after it.
+      // A user mark explains the layout change rendered with it (the action's own optimistic
+      // update) and nothing later, even when that change moved nothing.
       const userMoves: Record<string, number> = {};
       const marks = (shared("keep.userShelfMoves") as Record<string, number> | null) || {};
       for (const [tabId, at] of Object.entries(marks)) {
-        if (Number(at) > (this._userMovesSeen.get(tabId) || 0)) userMoves[tabId] = Number(at);
+        if (Number(at) <= (this._userMovesSeen.get(tabId) || 0)) continue;
+        userMoves[tabId] = Number(at);
+        this._userMovesSeen.set(tabId, Number(at));
       }
       for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
-        if (userMoves[plan.tabId]) this._userMovesSeen.set(plan.tabId, userMoves[plan.tabId]);
         this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
       }
       for (const [tabId, at] of this._userMovesSeen) {
