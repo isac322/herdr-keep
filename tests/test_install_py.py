@@ -475,6 +475,22 @@ class TestGitPushHook(unittest.TestCase):
         missing = self.git("push", "-q", "origin", "HEAD:refs/heads/c", cwd=work, env={**self.include_env(), "HC_TERMINAL_ID": "t7"})
         self.assertEqual(missing.returncode, 0, missing.stderr)
 
+    def test_agents_get_the_hook_env_at_launch_except_env_wrapper_on_windows(self):
+        for platform in ("linux", "windows"):
+            app_home = self.root / f"programs-{platform}"
+            self.inst.merge_programs(app_home, REPO_ROOT, {}, platform=platform)
+            programs = json.loads((app_home / "programs.json").read_text(encoding="utf-8"))["programs"]
+            hook = str(app_home / "git" / "herdr-keep.gitconfig")
+            if platform == "windows":
+                self.assertEqual(programs["omp"]["run"], ["omp"], "Windows has no `env`")
+                self.assertEqual(programs["gemini"]["run"], ["gemini"])
+            else:
+                self.assertEqual(
+                    programs["omp"]["run"],
+                    ["env", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=include.path", f"GIT_CONFIG_VALUE_0={hook}", "omp"],
+                )
+            self.assertIn(f"shell_environment_policy.set.GIT_CONFIG_VALUE_0='{hook}'", programs["codex"]["run"])
+
 
 
 if __name__ == "__main__":

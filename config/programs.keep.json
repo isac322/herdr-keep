@@ -29,7 +29,23 @@
     },
     "omp": {
       "icon": "mods/keep-sidebar/icons/harness-omp.png",
-      "tint": false
+      "tint": false,
+      "run": [
+        "env",
+        "GIT_CONFIG_COUNT=1",
+        "GIT_CONFIG_KEY_0=include.path",
+        "GIT_CONFIG_VALUE_0={{APP_HOME}}/git/herdr-keep.gitconfig",
+        "omp"
+      ]
+    },
+    "gemini": {
+      "run": [
+        "env",
+        "GIT_CONFIG_COUNT=1",
+        "GIT_CONFIG_KEY_0=include.path",
+        "GIT_CONFIG_VALUE_0={{APP_HOME}}/git/herdr-keep.gitconfig",
+        "gemini"
+      ]
     },
     "omo": {
       "name": "OmO",

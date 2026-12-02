@@ -7,10 +7,11 @@
 //!   remote-tracking reflog (`<common-dir>/logs/refs/remotes/<remote>/<branch>`). `GitPrWorker` watches those
 //!   files, and [`pick_push_tab`] ties each push to the tab working in the worktree whose `HEAD` is the pushed
 //!   commit, or else to the one busy tab in that repository.
-//! - **Pre-push hook (Herdr-launched Claude Code and Codex).** Their shell tools get `GIT_CONFIG_*` variables
-//!   that include `<app-home>/git/herdr-keep.gitconfig`, a `pre-push` hook (`herdr-keepd git-hook pre-push`)
-//!   that stamps the branch onto the calling terminal (`HC_TERMINAL_ID`) as a `keep.push.*` label. This names
-//!   the tab exactly, even for a worktree no tab is in. A push the hook recorded is not attributed again.
+//! - **Pre-push hook (Herdr-launched Claude Code, Codex, omp, Gemini CLI).** Their shell tools get `GIT_CONFIG_*`
+//!   variables that include `<app-home>/git/herdr-keep.gitconfig`, a `pre-push` hook (`herdr-keepd git-hook
+//!   pre-push`) that stamps the branch onto the calling terminal (`HC_TERMINAL_ID`) as a `keep.push.*` label.
+//!   This names the tab exactly, even for a worktree no tab is in. A push the hook recorded is not attributed
+//!   again.
 //!
 //! Only threads with pending rows are polled; once every tracked PR is merged or closed the scheduler settles
 //! the idle thread and clears its list, so a later manual unsettle/resume sticks.

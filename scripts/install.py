@@ -285,7 +285,7 @@ def render_git_hook_config(hook_exe: str) -> str:
     )
     escaped = command.replace("\\", "\\\\").replace('"', '\\"')
     return (
-        "# Managed by herdr-keep: records branches pushed by agents Herdr launches (Claude Code, Codex), which\n"
+        "# Managed by herdr-keep: records branches pushed by agents Herdr launches (Claude Code, Codex, omp, Gemini), which\n"
         "# include this file through GIT_CONFIG_* in their own environment. Nothing includes it globally.\n"
         f'[hook "{GIT_HOOK_NAME}"]\n'
         "\tevent = pre-push\n"
@@ -820,10 +820,30 @@ def merge_keys(app_home: Path, root: Path, platform: str, ledger: dict, rollback
     write_json(keys_path, current)
 
 
-def merge_programs(app_home: Path, root: Path, ledger: dict, rollback: RollbackManager | None = None) -> None:
+def strip_env_wrapper(run: list) -> list:
+    """`["env", "K=V", ..., "prog", ...]` -> `["prog", ...]`, for Windows, which has no `env`."""
+    if not run or run[0] != "env":
+        return run
+    rest = run[1:]
+    while rest and "=" in rest[0] and not rest[0].startswith("-"):
+        rest = rest[1:]
+    return rest
+
+
+def merge_programs(
+    app_home: Path,
+    root: Path,
+    ledger: dict,
+    rollback: RollbackManager | None = None,
+    platform: str = "",
+) -> None:
     raw = load_json(root / "config" / "programs.keep.json", {})
     src = render_placeholders(raw, str(app_home))
     keep_programs = src.get("programs", {})
+    if platform == "windows":
+        for entry in keep_programs.values():
+            if isinstance(entry, dict) and isinstance(entry.get("run"), list):
+                entry["run"] = strip_env_wrapper(entry["run"])
     prog_path = app_home / "programs.json"
     existed = prog_path.is_file()
     if "programsExisted" not in ledger:
@@ -907,8 +927,9 @@ def main() -> int:
         "--git-hooks",
         choices=("on", "off"),
         default="on",
-        help="Global pre-push hook that tracks PRs pushed from Herdr terminals for auto-settle: on (default) adds one "
-        "include.path line to your global git config; off removes exactly that line and the hook file",
+        help="pre-push hook file (<app-home>/git/herdr-keep.gitconfig) that Herdr-launched Claude Code, Codex, omp "
+        "and Gemini include through their own environment to record pushed PRs exactly: on (default) writes it; off "
+        "removes it. Your git config is never changed",
     )
     parser.add_argument("--daemon-only", action="store_true", help="Install/configure only herdr-keepd daemon and agent hooks (skip GUI mods, themes, layout, keys, programs)")
     parser.add_argument("--start-daemon", action="store_true", help="Restart herdr-keepd daemon in background after installing")
@@ -1362,11 +1383,11 @@ def main() -> int:
                     gemini_hooks["herdr-session"] = desired_herdr_session
                     write_json_tracked(gemini_hooks_path, gemini_hooks, rollback)
 
-        # 4b. Global pre-push hook for per-thread pending PRs (one include.path line; exact removal with off)
+        # 4b. pre-push hook file that Herdr-launched agents include through GIT_CONFIG_* (never the global config)
         git_hook_warning = None
         if args.git_hooks == "on" and has_daemon:
             git_hook_warning = install_git_hook(app_home, str(hook_daemon_cmd), ledger, rollback)
-        elif args.git_hooks == "off" or "gitHookInclude" in ledger:
+        elif args.git_hooks == "off" or "gitHookFile" in ledger or "gitHookInclude" in ledger:
             git_hook_warning = uninstall_git_hook(app_home, ledger, rollback)
         if git_hook_warning:
             print(f"WARN: git push tracking: {git_hook_warning}", file=sys.stderr)
@@ -1376,7 +1397,7 @@ def main() -> int:
             if not args.no_keys:
                 merge_keys(app_home, root, platform, ledger, rollback=rollback)
             if not args.no_programs:
-                merge_programs(app_home, root, ledger, rollback=rollback)
+                merge_programs(app_home, root, ledger, rollback=rollback, platform=platform)
 
         write_json_tracked(ledger_path, ledger, rollback)
     except BaseException as exc:
