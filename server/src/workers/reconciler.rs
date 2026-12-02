@@ -40,6 +40,7 @@ use tracing::Instrument;
 
 pub struct ReconcileState {
     pub last_git_sweep_at: i64,
+    last_project_alias_scan_at: i64,
     pub tab_enrich_checked_at: HashMap<String, (i64, String)>,
     pub agy_meta_cache: HashMap<(String, String, String), (i64, String)>,
     pub session_probe_cache: HashMap<(String, String, String), (i64, String)>,
@@ -55,6 +56,7 @@ impl Default for ReconcileState {
     fn default() -> Self {
         Self {
             last_git_sweep_at: 0,
+            last_project_alias_scan_at: 0,
             tab_enrich_checked_at: HashMap::new(),
             agy_meta_cache: HashMap::new(),
             session_probe_cache: HashMap::new(),
@@ -1222,6 +1224,14 @@ pub async fn reconcile_local_once(
             }
         }
 
+        let mut aliases_scanned = force_git || now - state.last_project_alias_scan_at >= 15_000;
+        if aliases_scanned {
+            state.last_project_alias_scan_at = now;
+            if let Err(error) = store.reconcile_project_aliases(core_id, None, Some(events)) {
+                tracing::warn!(%error, "project path reconciliation failed");
+            }
+        }
+
         let settings = store.get_settings_map().unwrap_or_default();
         let mut cur_threads = store.list_threads().unwrap_or_default();
         let mut cur_projects = store.list_projects().unwrap_or_default();
@@ -1308,6 +1318,21 @@ pub async fn reconcile_local_once(
             // Auto-register project when folder is a real local workspace directory (excluding linked worktrees on Tick 1)
             if sp.name != "No project" {
                 if let Some((pkey, norm_sp_folder)) = canonical_project_identity(&sp.folder) {
+                    if !aliases_scanned
+                        && !cur_projects.contains_key(&pkey)
+                        && !deleted_projects.contains(&pkey)
+                    {
+                        aliases_scanned = true;
+                        state.last_project_alias_scan_at = now;
+                        match store.reconcile_project_aliases(core_id, None, Some(events)) {
+                            Ok(()) => {
+                                cur_projects = store.list_projects().unwrap_or(cur_projects);
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "project path reconciliation failed");
+                            }
+                        }
+                    }
                     if !is_scratch_folder(&norm_sp_folder, &settings)
                         && !cur_projects.contains_key(&pkey)
                         && !deleted_projects.contains(&pkey)

@@ -1,3 +1,4 @@
+use crate::domain::project::canonical_project_identity;
 use crate::domain::settings::normalize_stored_setting_entry;
 use crate::domain::thread::ThreadState;
 use crate::domain::DomainError;
@@ -1460,6 +1461,7 @@ impl Store {
                 favicon_path = excluded.favicon_path,
                 favicon_checked_at = excluded.favicon_checked_at,
                 sort_order = excluded.sort_order,
+                created_at = MIN(projects.created_at, excluded.created_at),
                 updated_at = excluded.updated_at,
                 archived_at = excluded.archived_at",
         )?;
@@ -1477,6 +1479,184 @@ impl Store {
             rec.updated_at,
             rec.archived_at,
         ])?;
+        Ok(())
+    }
+
+    pub fn reconcile_project_aliases(
+        &self,
+        core_id: &str,
+        target_key: Option<&str>,
+        events: Option<&EventBus>,
+    ) -> Result<(), StoreError> {
+        // Resolve paths before taking the write lock. A directory lookup may block
+        // on a mount, and most scans have nothing to migrate.
+        let projects = self.list_projects()?;
+        let mut aliases = BTreeMap::new();
+        for project in projects.values() {
+            let Some((key, folder)) = canonical_project_identity(&project.folder) else {
+                continue;
+            };
+            if key != project.key && target_key.is_none_or(|target| target == key) {
+                aliases.insert(project.key.as_str(), (key, folder));
+            }
+        }
+        if aliases.is_empty() {
+            return Ok(());
+        }
+
+        let (mut conn, _) = self.lock_timed();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        let mut emitted = Vec::new();
+        let mut migrated = BTreeMap::new();
+        for (alias_key, (key, folder)) in aliases {
+            let Some(alias) = Self::get_project_tx(&tx, alias_key)? else {
+                continue;
+            };
+            if alias.folder != projects[alias_key].folder || alias.archived_at.is_some() {
+                continue;
+            }
+            let deleted = tx
+                .query_row(
+                    "SELECT 1 FROM deleted_projects WHERE key = ?1",
+                    [&key],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if deleted && target_key.is_none() {
+                // Automatic reconciliation must not restore a removed project.
+                continue;
+            }
+            let mut survivor = Self::get_project_tx(&tx, &key)?
+                .filter(|project| project.archived_at.is_none())
+                .unwrap_or_else(|| alias.clone());
+            if !survivor.custom_name && alias.custom_name {
+                survivor.name.clone_from(&alias.name);
+                survivor.custom_name = true;
+            }
+            if !survivor.custom_color && alias.custom_color {
+                survivor.color.clone_from(&alias.color);
+                survivor.custom_color = true;
+            }
+            if survivor.favicon_path.is_empty() {
+                survivor.favicon_path.clone_from(&alias.favicon_path);
+                survivor.favicon_checked_at = alias.favicon_checked_at;
+            }
+            survivor.key.clone_from(&key);
+            survivor.folder = folder;
+            survivor.sort_order = survivor.sort_order.min(alias.sort_order);
+            survivor.created_at = survivor.created_at.min(alias.created_at);
+            survivor.updated_at = ts;
+            tx.execute("DELETE FROM projects WHERE key = ?1", [alias_key])?;
+            tx.execute("DELETE FROM deleted_projects WHERE key = ?1", [&key])?;
+            Self::write_project_row_tx(&tx, &survivor)?;
+            for (kind, entity_id, payload) in [
+                ("remove_project", alias_key, json!({ "key": alias_key })),
+                (
+                    "upsert_project",
+                    key.as_str(),
+                    serde_json::to_value(&survivor)?,
+                ),
+            ] {
+                let seq = Self::append_event_tx(&tx, kind, entity_id, &payload, ts)?;
+                emitted.push(EventLogEntry {
+                    seq,
+                    kind: kind.into(),
+                    entity_id: entity_id.into(),
+                    payload,
+                    created_at: ts,
+                });
+            }
+            migrated.insert(alias_key, key);
+        }
+        if !migrated.is_empty() {
+            Self::migrate_project_settings(&tx, &migrated, ts, &mut emitted)?;
+        }
+        tx.commit()?;
+        let mut cache = self.cache.write().unwrap();
+        for event in emitted {
+            Self::publish_event_under_lock(events, core_id, &event);
+            cache.push_event(event);
+        }
+        Ok(())
+    }
+
+    fn migrate_project_settings(
+        tx: &rusqlite::Transaction<'_>,
+        migrated: &BTreeMap<&str, String>,
+        ts: i64,
+        events: &mut Vec<EventLogEntry>,
+    ) -> Result<(), StoreError> {
+        let mut changed = false;
+        for setting in ["projectOrder", "projectCleanupOverrides"] {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM machine_settings WHERE key = ?1",
+                    [setting],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(mut value) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            else {
+                continue;
+            };
+            let mut dirty = false;
+            if let Some(order) = value.as_array_mut() {
+                let mut seen = HashSet::new();
+                order.retain_mut(|item| {
+                    let Some(key) = item.as_str() else {
+                        return true;
+                    };
+                    if let Some(target) = migrated.get(key) {
+                        dirty = true;
+                        *item = Value::String(target.clone());
+                        return seen.insert(target.clone());
+                    }
+                    if migrated.values().any(|target| target == key) && !seen.insert(key.into()) {
+                        dirty = true;
+                        return false;
+                    }
+                    true
+                });
+            } else if let Some(overrides) = value.as_object_mut() {
+                for (&alias, target) in migrated {
+                    let alias_path = alias.strip_prefix("local::").unwrap_or(alias);
+                    let old = overrides.remove(alias);
+                    let old_path = overrides.remove(alias_path);
+                    if let Some(rule) = old.or(old_path) {
+                        let target_path = target.strip_prefix("local::").unwrap_or(target);
+                        if !overrides.contains_key(target_path) {
+                            overrides.entry(target.clone()).or_insert(rule);
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                tx.execute(
+                    "UPDATE machine_settings SET value_json = ?1, updated_at = ?2 WHERE key = ?3",
+                    params![serde_json::to_string(&value)?, ts, setting],
+                )?;
+                changed = true;
+            }
+        }
+        if changed {
+            let mut settings = Self::get_settings_map_conn(tx)?;
+            settings.insert(
+                "__settingsOverrides".into(),
+                Value::Object(Self::get_explicit_settings_map_conn(tx)?),
+            );
+            let payload = Value::Object(settings);
+            let seq = Self::append_event_tx(tx, "update_settings", "settings", &payload, ts)?;
+            events.push(EventLogEntry {
+                seq,
+                kind: "update_settings".into(),
+                entity_id: "settings".into(),
+                payload,
+                created_at: ts,
+            });
+        }
         Ok(())
     }
 
@@ -2748,6 +2928,71 @@ mod tests {
     use super::*;
     use crate::config::write_atomic_private;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn project_alias_reconciliation_preserves_state_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let real = root.join("real");
+        let alias = root.join("alias");
+        fs::create_dir(&real).unwrap();
+        let (real_key, real_folder) = canonical_project_identity(real.to_str().unwrap()).unwrap();
+        let (alias_key, alias_folder) =
+            canonical_project_identity(alias.to_str().unwrap()).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let make_project = |key: String, folder: String, custom: bool, order| ProjectRecord {
+            key,
+            folder,
+            machine: None,
+            name: if custom { "Saved" } else { "real" }.into(),
+            custom_name: custom,
+            color: Some(if custom { "#abcdef" } else { "#112233" }.into()),
+            custom_color: custom,
+            favicon_path: String::new(),
+            favicon_checked_at: 0,
+            sort_order: order,
+            created_at: i64::from(order),
+            updated_at: 42,
+            archived_at: None,
+        };
+        store
+            .upsert_project(&make_project(real_key.clone(), real_folder, false, 2))
+            .unwrap();
+        store
+            .upsert_project(&make_project(alias_key.clone(), alias_folder, true, 1))
+            .unwrap();
+        store
+            .update_settings_patch(
+                json!({
+                    "projectOrder": [&alias_key, &real_key],
+                    "projectCleanupOverrides": { (&alias_key): { "mode": "off" } },
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let before = store.head_seq().unwrap();
+        store.reconcile_project_aliases("test", None, None).unwrap();
+        let projects = store.list_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        let project = &projects[&real_key];
+        assert_eq!(project.name, "Saved");
+        assert_eq!(project.color.as_deref(), Some("#abcdef"));
+        assert_eq!((project.created_at, project.sort_order), (1, 1));
+        let settings = store.get_settings_map().unwrap();
+        assert_eq!(settings["projectOrder"], json!([&real_key]));
+        assert_eq!(
+            settings["projectCleanupOverrides"][&real_key]["mode"],
+            "off"
+        );
+        assert!(!store.list_deleted_projects().unwrap().contains(&alias_key));
+        let after = store.head_seq().unwrap();
+        assert_eq!(after - before, 3);
+        store.reconcile_project_aliases("test", None, None).unwrap();
+        assert_eq!(store.head_seq().unwrap(), after);
+    }
 
     #[test]
     fn sqlite_wal_crud_and_sync_since() {

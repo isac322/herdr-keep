@@ -1,3 +1,4 @@
+use crate::domain::path::canonical_folder_key;
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, PrInfoRecord};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, Store};
@@ -293,7 +294,7 @@ impl GitPrWorker {
                         machine: None,
                         checked_at,
                         is_git: false,
-                        root: folder.to_string(),
+                        root: canonical_folder_key(folder).unwrap_or_else(|| folder.to_string()),
                         common_dir: None,
                         branch: None,
                         is_worktree: false,

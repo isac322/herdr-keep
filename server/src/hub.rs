@@ -203,6 +203,9 @@ impl Hub {
             Store::open(&paths.db_path).map_err(|e| format!("Failed to open state.db: {}", e))?,
         );
         let _ = store.import_legacy_if_needed(&paths.app_home);
+        store
+            .reconcile_project_aliases("", None, None)
+            .map_err(|e| format!("Failed to reconcile project paths: {e}"))?;
 
         let core_client = CoreClient::new(paths.core_sock_path.clone());
         let _ = core_client.refresh_all().await;
@@ -1798,6 +1801,9 @@ impl Hub {
                 if is_home_folder(&norm) && !allow_home_git && !is_home_git {
                     return Ok(json!({ "skipped": true }));
                 }
+                self.store
+                    .reconcile_project_aliases(&core_id, Some(&key), Some(&self.events))
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 let existing_favicon = self
                     .store
                     .get_project(&key)
@@ -4160,6 +4166,89 @@ mod tests {
             .await
             .expect("re-upsert ok");
         assert!(!store.list_deleted_projects().unwrap().contains(&pkey));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_upsert_reconciles_paths_that_become_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let hub = make_test_hub(
+            Arc::clone(&store),
+            CoreClient::new(root.join("no-core.sock")),
+            EventBus::new(64),
+            &root,
+        );
+        let codec = codec_for(1).unwrap();
+
+        for (case, register_first, create_first) in [
+            ("existing-link", false, false),
+            ("moved-folder", true, true),
+            ("missing-folder", true, false),
+        ] {
+            let parent = root.join(case);
+            std::fs::create_dir(&parent).unwrap();
+            let old = parent.join("old");
+            let new = parent.join("new");
+            let register = |path: &std::path::Path, name: Option<&str>| {
+                hub.execute_local_json(
+                    codec.as_ref(),
+                    "core-local".into(),
+                    DomainRequest::ProjectUpsert {
+                        target: TargetSpec::default(),
+                        folder: path.to_string_lossy().into_owned(),
+                        name: name.map(str::to_string),
+                        custom_name: name.map(|_| true),
+                        color: None,
+                        custom_color: None,
+                        allow_home_git: false,
+                    },
+                )
+            };
+            if create_first {
+                std::fs::create_dir(&old).unwrap();
+            }
+            if register_first {
+                register(&old, Some("Saved name")).await.unwrap();
+            }
+            if create_first {
+                std::fs::rename(&old, &new).unwrap();
+            } else {
+                std::fs::create_dir(&new).unwrap();
+            }
+            std::os::unix::fs::symlink(&new, &old).unwrap();
+            assert_eq!(old.canonicalize().unwrap(), new);
+            let registered = register(&old, None).await.unwrap();
+            register(&new, None).await.unwrap();
+
+            let projects = store.list_projects().unwrap();
+            let project_key = registered["project"]["key"].as_str().unwrap();
+            assert_eq!(projects[project_key].folder, new.to_string_lossy());
+            if register_first {
+                assert_eq!(projects[project_key].name, "Saved name", "{case}");
+            }
+            assert!(
+                !projects
+                    .values()
+                    .any(|project| project.folder == old.to_string_lossy()),
+                "{case}: the alias remains registered",
+            );
+            let (workspace, _) = hub
+                .git_pr
+                .refresh_git_info_detailed(
+                    &store,
+                    &hub.events,
+                    "core-local",
+                    old.to_str().unwrap(),
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(!workspace.is_git);
+            assert_eq!(workspace.root, new.to_string_lossy());
+        }
+        assert_eq!(store.list_projects().unwrap().len(), 3);
     }
 
     #[tokio::test]
