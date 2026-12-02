@@ -412,12 +412,15 @@ const wtCleanDir = path.join(rootTmp, "wt-clean-delete");
 execFileSync("git", ["worktree", "add", "-q", wtCleanDir, "-b", "e2e-wt-del"], { cwd: workRepo });
 assert.equal(fs.existsSync(wtCleanDir), true);
 
+const gitTracePath = path.join(rootTmp, "git-trace.jsonl");
+
 const env = {
   ...process.env,
   HOME: fakeHome,
   HERDR_KEEPD_STATE_DIR: stateBase,
   HERDR_CORE_SOCK: coreSock,
   HERDR_APP_HOME: appHome,
+  ...(IS_WIN ? { GIT_TRACE2_EVENT: gitTracePath } : {}),
 };
 
 let mockCore = null;
@@ -714,6 +717,13 @@ try {
   await clientC.updateMachineSettings({ worktreeCleanup: { mode: "custom", worktreeOnDelete: true } });
   await clientC.pinThread("tb-wt-on", true);
   const delOnRes = await clientC.deleteThread("tb-wt-on");
+  if (IS_WIN && fs.existsSync(wtCleanDir) && fs.existsSync(gitTracePath)) {
+    const gitErrors = fs
+      .readFileSync(gitTracePath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes('"event":"error"') || line.includes('"worktree","remove"'));
+    console.error(gitErrors.slice(-20).join("\n"));
+  }
   assert.equal(
     fs.existsSync(wtCleanDir),
     false,
