@@ -2,8 +2,9 @@
 // Authoritative copy: src/keep_core.js (synced into each mods/keep-* folder by scripts/install.py).
 
 import { div, svg, image } from "gpui-kit";
+import type { Color, Element } from "gpui-kit";
 import * as fs from "fs/promises";
-import { MESSAGES, SUPPORTED_LOCALES, normalizeLocale } from "./keep_i18n.js";
+import { MESSAGES, SUPPORTED_LOCALES, normalizeLocale } from "./keep_i18n.ts";
 import {
   KeepClient,
   KeepClientError,
@@ -12,7 +13,26 @@ import {
   closeSocketWithTimeout,
   CLIENT_SCHEMA_VERSION,
   CLIENT_RELEASE_VERSION,
-} from "./keep_client.js";
+} from "./keep_client.ts";
+import type {
+  ClassifiedThread,
+  DaemonPeer,
+  DaemonStatus,
+  DormantSnapshot,
+  KeepClientStatusInfo,
+  KeepCx,
+  KeepRpcEvent,
+  KeepSettings,
+  KeepState,
+  KeepTarget,
+  KeepUiState,
+  PopupPressState,
+  ProjectMeta,
+  SnoozePreset,
+  ThemePalette,
+  ThreadMeta,
+  WorktreeCleanupRule,
+} from "./keep_types.ts";
 import {
   I,
   hostUiFontSize,
@@ -54,7 +74,7 @@ import {
   zedSwitch,
   zedSeg,
   zedStepper,
-} from "./keep_ui.js";
+} from "./keep_ui.ts";
 
 export {
   CLIENT_SCHEMA_VERSION,
@@ -128,37 +148,37 @@ import {
   checking,
 } from "herdr";
 
-export function getClaudePluginDir() {
+export function getClaudePluginDir(): string {
   return `${appHome().replace(/[\\/]+$/, "")}/agent-hooks/claude-plugin`;
 }
 
-export function isMacPlatform() {
+export function isMacPlatform(): boolean {
   return (hostWindow()?.platform || "macos") === "macos";
 }
 
-export function titlebarLeftPadding() {
-  const w = hostWindow();
-  const root = layout();
+export function titlebarLeftPadding(): number {
+  const w = hostWindow() as Record<string, any> | null;
+  const root = layout() as Record<string, any> | null;
   const lights = root?.traffic_lights || root?.root?.traffic_lights;
   if (w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && Array.isArray(lights)) {
-    const zoom = Number(hostSettings()?.zoom) || 1;
+    const zoom = Number((hostSettings() as Record<string, any> | null)?.zoom) || 1;
     return Math.max(8, Math.round((lights[0] + 64) / zoom));
   }
   return 8;
 }
 
-export function formatStroke(stroke, mac = isMacPlatform()) {
+export function formatStroke(stroke: unknown, mac = isMacPlatform()): string {
   const s = String(stroke || "").trim();
   if (!s) return "";
-  const names = mac
+  const names: Record<string, string> = mac
     ? { ctrl: "⌃", alt: "⌥", shift: "⇧", cmd: "⌘", fn: "fn" }
     : { ctrl: "Ctrl", alt: "Alt", shift: "Shift", cmd: "Super", fn: "Fn" };
-  const alias = { secondary: mac ? "cmd" : "ctrl", super: "cmd", win: "cmd" };
+  const alias: Record<string, string> = { secondary: mac ? "cmd" : "ctrl", super: "cmd", win: "cmd" };
   return s
     .split(/\s+/)
     .map((part) => {
       const tokens = part.split("-");
-      let key = tokens.pop();
+      let key = tokens.pop() || "";
       if (key === "") {
         key = "-";
         tokens.pop();
@@ -170,12 +190,17 @@ export function formatStroke(stroke, mac = isMacPlatform()) {
       else if (key === "escape") label = "Esc";
       else if (key.length === 1) label = key.toUpperCase();
       else label = key[0].toUpperCase() + key.slice(1).toLowerCase();
-      return [...Object.keys(names).filter((m) => held.has(m)).map((m) => names[m]), label].join(mac ? "" : "+");
+      return [
+        ...Object.keys(names)
+          .filter((m) => held.has(m))
+          .map((m) => names[m]),
+        label,
+      ].join(mac ? "" : "+");
     })
     .join(" ");
 }
 
-export function formatShortcut(action, fallback = "") {
+export function formatShortcut(action: string, fallback = ""): string {
   const mac = isMacPlatform();
   const list = typeof hostKeys === "function" ? hostKeys() || [] : [];
   const binding =
@@ -185,10 +210,10 @@ export function formatShortcut(action, fallback = "") {
   return stroke ? formatStroke(stroke, mac) : "";
 }
 
-export function buildShortcutMap() {
+export function buildShortcutMap(): (action: string, fallback?: string) => string {
   const mac = isMacPlatform();
   const list = typeof hostKeys === "function" ? hostKeys() || [] : [];
-  const byAction = new Map();
+  const byAction = new Map<string, string>();
   for (const b of list) {
     if (!b?.action || !b?.keys) continue;
     if (b.section === "layout:keep") {
@@ -197,14 +222,20 @@ export function buildShortcutMap() {
       byAction.set(b.action, formatStroke(b.keys, mac));
     }
   }
-  return (action, fallback = "") => byAction.get(action) || (fallback ? formatStroke(fallback, mac) : "");
+  return (action: string, fallback = "") => byAction.get(action) || (fallback ? formatStroke(fallback, mac) : "");
 }
 
-export function primaryEnterHint() {
+export function primaryEnterHint(): string {
   return isMacPlatform() ? "⌘↵" : "Ctrl+↵";
 }
 
-export function popupAnchor(bounds, popupW = 260, align = "left", gutter = 0, topGutter = gutter) {
+export function popupAnchor(
+  bounds: { x?: number; y?: number; width?: number; height?: number } | null | undefined,
+  popupW = 260,
+  align = "left",
+  gutter = 0,
+  topGutter = gutter
+): { x: number; y: number } | undefined {
   if (!bounds || typeof bounds.x !== "number" || typeof bounds.y !== "number") return undefined;
   const rawX =
     align === "right"
@@ -218,11 +249,12 @@ export function popupAnchor(bounds, popupW = 260, align = "left", gutter = 0, to
   };
 }
 
-export function openExternalUrl(url, cx = null) {
+export function openExternalUrl(url: string, cx: KeepCx | Record<string, any> | null = null): void {
   const u = String(url || "").trim();
   if (!u) return;
-  if (typeof cx?.open_url === "function") {
-    cx.open_url(u);
+  const cxAny = cx as Record<string, any> | null;
+  if (typeof cxAny?.open_url === "function") {
+    cxAny.open_url(u);
     return;
   }
   const plat = hostWindow()?.platform || "macos";
@@ -231,8 +263,8 @@ export function openExternalUrl(url, cx = null) {
   else exec("xdg-open", [u]).catch(() => {});
 }
 
-function encodeUtf8BytesFallback(str) {
-  const bytes = [];
+function encodeUtf8BytesFallback(str: string): Uint8Array {
+  const bytes: number[] = [];
   for (let i = 0; i < str.length; i++) {
     let cp = str.charCodeAt(i);
     if (cp < 0x80) {
@@ -257,7 +289,7 @@ function encodeUtf8BytesFallback(str) {
   return new Uint8Array(bytes);
 }
 
-function utf8ToBase64(str) {
+function utf8ToBase64(str: string): string {
   const s = String(str ?? "");
   const bytes = typeof TextEncoder === "function" ? new TextEncoder().encode(s) : encodeUtf8BytesFallback(s);
   let bin = "";
@@ -280,10 +312,11 @@ function utf8ToBase64(str) {
   return out;
 }
 
-export function copyToClipboard(text, cx = null) {
+export function copyToClipboard(text: string, cx: KeepCx | Record<string, any> | null = null): void {
   const val = String(text ?? "");
-  if (typeof cx?.write_to_clipboard === "function") {
-    cx.write_to_clipboard(val);
+  const cxAny = cx as Record<string, any> | null;
+  if (typeof cxAny?.write_to_clipboard === "function") {
+    cxAny.write_to_clipboard(val);
     return;
   }
   const plat = hostWindow()?.platform || "macos";
@@ -299,11 +332,25 @@ export function copyToClipboard(text, cx = null) {
       b64,
     ]).catch(() => {});
   } else {
-    exec("sh", ["-c", 'if command -v wl-copy >/dev/null 2>&1; then printf %s "$1" | wl-copy; elif command -v xclip >/dev/null 2>&1; then printf %s "$1" | xclip -selection clipboard; elif command -v xsel >/dev/null 2>&1; then printf %s "$1" | xsel --clipboard --input; fi', "sh", val]).catch(() => {});
+    exec("sh", [
+      "-c",
+      'if command -v wl-copy >/dev/null 2>&1; then printf %s "$1" | wl-copy; elif command -v xclip >/dev/null 2>&1; then printf %s "$1" | xclip -selection clipboard; elif command -v xsel >/dev/null 2>&1; then printf %s "$1" | xsel --clipboard --input; fi',
+      "sh",
+      val,
+    ]).catch(() => {});
   }
 }
 
-export const AGENT_DEFS = {
+export interface AgentDef {
+  id: string;
+  name: string;
+  icon: string;
+  tint: boolean;
+  color: Color | null;
+  tile?: Color;
+}
+
+export const AGENT_DEFS: Record<string, AgentDef> = {
   agy: { id: "agy", name: "Antigravity", icon: I("harness-antigravity.png"), tint: false, color: "#60a5fa" },
   claude: { id: "claude", name: "Claude Code", icon: I("harness-claude"), tint: true, color: "#d97757" },
   codex: { id: "codex", name: "Codex", icon: I("harness-codex"), tint: true, color: null },
@@ -315,15 +362,15 @@ export const AGENT_DEFS = {
 // Regular Dialog vs Alert Dialog Openers & Anchored Popup Toggle Machine
 // =========================================================================
 
-export function isNewThreadDraftOpen() {
+export function isNewThreadDraftOpen(): boolean {
   return false;
 }
 
-export function closeNewThreadDraft(overlayId = null) {
+export function closeNewThreadDraft(overlayId: string | null = null): void {
   if (overlayId) closeOverlay(overlayId);
 }
 
-export function openNewThreadDialog(props = {}) {
+export function openNewThreadDialog(props: Record<string, any> = {}): string {
   closeActivePopup("action");
   return openOverlay({
     mod: "keep-new-thread",
@@ -337,7 +384,7 @@ export function openNewThreadDialog(props = {}) {
 
 export const openNewThreadDraft = openNewThreadDialog;
 
-export function openNewProjectDialog(props = {}) {
+export function openNewProjectDialog(props: Record<string, any> = {}): string {
   return openOverlay({
     mod: "keep-new-project",
     kind: "dialog",
@@ -348,7 +395,7 @@ export function openNewProjectDialog(props = {}) {
   });
 }
 
-export function openSettingsDialog(props = {}) {
+export function openSettingsDialog(props: Record<string, any> = {}): string {
   return openOverlay({
     mod: "keep-settings",
     kind: "dialog",
@@ -359,7 +406,7 @@ export function openSettingsDialog(props = {}) {
   });
 }
 
-export function openPrsDialog(props = {}) {
+export function openPrsDialog(props: Record<string, any> = {}): string {
   return openOverlay({
     mod: "keep-prs",
     kind: "dialog",
@@ -370,7 +417,7 @@ export function openPrsDialog(props = {}) {
   });
 }
 
-export function openConfirmDialog(props = {}) {
+export function openConfirmDialog(props: Record<string, any> = {}): string {
   return openOverlay({
     mod: "keep-confirm",
     kind: "dialog",
@@ -384,11 +431,11 @@ export function openConfirmDialog(props = {}) {
 
 const POPUP_DISMISS_GUARD_MS = 280;
 
-export function captureAnchorBounds(ev) {
+export function captureAnchorBounds(ev: any): { x: number; y: number; width: number; height: number } | null {
   return ev?.bounds || (ev?.position ? { x: ev.position.x, y: ev.position.y, width: 0, height: 0 } : null);
 }
 
-export function markPopupOpened(triggerId, overlayId = null) {
+export function markPopupOpened(triggerId: string | null | undefined, overlayId: string | null = null): void {
   if (!triggerId) return;
   setShared("keep.activePopup", {
     triggerId,
@@ -400,23 +447,33 @@ export function markPopupOpened(triggerId, overlayId = null) {
   });
 }
 
-export function markKeepDocWrite({ machine = null, version = null } = {}) {
+export function markKeepDocWrite({
+  machine = null,
+  version = null,
+}: {
+  machine?: string | null;
+  version?: number | string | null;
+} = {}): void {
   try {
     setShared("keep.lastDocWrite", { at: Date.now(), machine, version });
   } catch {}
 }
 
-export function isRecentKeepDocWrite(windowMs = 4500) {
+export function isRecentKeepDocWrite(windowMs = 4500): boolean {
   try {
-    const rec = shared("keep.lastDocWrite");
+    const rec = shared("keep.lastDocWrite") as Record<string, any> | null;
     return Boolean(rec?.at && Date.now() - Number(rec.at) <= windowMs);
   } catch {
     return false;
   }
 }
 
-export function markPopupClosed(triggerId, overlayId = null, reason = "dismiss") {
-  const cur = shared("keep.activePopup");
+export function markPopupClosed(
+  triggerId: string | null | undefined,
+  overlayId: string | null = null,
+  reason = "dismiss"
+): void {
+  const cur = shared("keep.activePopup") as Record<string, any> | null;
   if (!cur || !cur.open) return;
   if (triggerId && cur.triggerId && cur.triggerId !== triggerId) return;
   if (overlayId && cur.overlayId && cur.overlayId !== overlayId) return;
@@ -428,7 +485,7 @@ export function markPopupClosed(triggerId, overlayId = null, reason = "dismiss")
   });
 }
 
-export function closePopupAction(popupProps, reason = "action") {
+export function closePopupAction(popupProps: Record<string, any> | null | undefined, reason = "action"): void {
   markPopupClosed(popupProps?.triggerId, popupProps?.overlay, reason);
   if (popupProps?.overlay) closeOverlay(popupProps.overlay);
   if (
@@ -443,31 +500,51 @@ export function closePopupAction(popupProps, reason = "action") {
   }
 }
 
-export function closeActivePopup(reason = "toggle") {
-  const cur = shared("keep.activePopup");
+export function closeActivePopup(reason = "toggle"): boolean {
+  const cur = shared("keep.activePopup") as Record<string, any> | null;
   if (!cur?.open) return false;
   markPopupClosed(cur.triggerId, cur.overlayId, reason);
   if (cur.overlayId) closeOverlay(cur.overlayId);
   return true;
 }
 
-export function capturePopupTriggerPress(triggerId, ev) {
+export function capturePopupTriggerPress(triggerId: string, ev: any): { bounds: any; suppressOpen: boolean } {
   const bounds = captureAnchorBounds(ev);
-  const cur = shared("keep.activePopup");
+  const cur = shared("keep.activePopup") as Record<string, any> | null;
   const now = Date.now();
   if (cur?.open && cur.triggerId === triggerId) {
     closeActivePopup("toggle");
     return { bounds, suppressOpen: true };
   }
-  if (cur && !cur.open && cur.triggerId === triggerId && cur.reason === "dismiss" && now - (cur.closedAt || 0) < POPUP_DISMISS_GUARD_MS) {
+  if (
+    cur &&
+    !cur.open &&
+    cur.triggerId === triggerId &&
+    cur.reason === "dismiss" &&
+    now - (cur.closedAt || 0) < POPUP_DISMISS_GUARD_MS
+  ) {
     setShared("keep.activePopup", { ...cur, reason: "toggle" });
     return { bounds, suppressOpen: true };
   }
   return { bounds, suppressOpen: false };
 }
 
-export function toggleAnchoredPopup({ triggerId, pressState = null, mod, width = 280, align = "left", props = {} }) {
-  const cur = shared("keep.activePopup");
+export function toggleAnchoredPopup({
+  triggerId,
+  pressState = null,
+  mod,
+  width = 280,
+  align = "left",
+  props = {},
+}: {
+  triggerId: string;
+  pressState?: { bounds?: any; suppressOpen?: boolean } | null;
+  mod: string;
+  width?: number;
+  align?: string;
+  props?: Record<string, any>;
+}): boolean {
+  const cur = shared("keep.activePopup") as Record<string, any> | null;
   const now = Date.now();
   if (pressState?.suppressOpen) {
     return false;
@@ -476,7 +553,13 @@ export function toggleAnchoredPopup({ triggerId, pressState = null, mod, width =
     closeActivePopup("toggle");
     return false;
   }
-  if (cur && !cur.open && cur.triggerId === triggerId && cur.reason === "dismiss" && now - (cur.closedAt || 0) < POPUP_DISMISS_GUARD_MS) {
+  if (
+    cur &&
+    !cur.open &&
+    cur.triggerId === triggerId &&
+    cur.reason === "dismiss" &&
+    now - (cur.closedAt || 0) < POPUP_DISMISS_GUARD_MS
+  ) {
     setShared("keep.activePopup", { ...cur, reason: "toggle" });
     return false;
   }
@@ -495,7 +578,7 @@ export function toggleAnchoredPopup({ triggerId, pressState = null, mod, width =
   return true;
 }
 
-export function detectAgentKind(raw) {
+export function detectAgentKind(raw: unknown): string | null {
   const s = String(raw || "").toLowerCase();
   if (!s) return null;
   if (s.includes("antigravity") || s === "agy" || s.startsWith("agy ")) return "agy";
@@ -519,19 +602,36 @@ export function detectAgentKind(raw) {
   return null;
 }
 
-export function agentMeta(kind, cArg = null) {
+export function agentMeta(kind: string | null | undefined, cArg: ThemePalette | null = null): AgentDef {
   const c = cArg || C();
-  return AGENT_DEFS[kind] || { id: kind || "shell", name: kind || "Terminal", icon: I("terminal"), tint: true, color: c.muted };
+  return (
+    (kind ? AGENT_DEFS[kind] : null) || {
+      id: kind || "shell",
+      name: kind || "Terminal",
+      icon: I("terminal"),
+      tint: true,
+      color: c.muted,
+    }
+  );
 }
 
 /**
  * Render an agent's icon consistently across header, sidebar, settings, dormant, and dialogs.
  * Uses theme-aware `svg()` when `agent.tint` is true, or `image()` for full-color PNG artwork.
  */
-export function renderAgentIcon(agent, size = 16, { c = null, colorOverride = null, opacity = 1 } = {}) {
-  const a = agent || { icon: I("terminal"), tint: true, color: "#a1a1aa" };
+export function renderAgentIcon(
+  agent: Partial<AgentDef> | null | undefined,
+  size = 16,
+  {
+    c = null,
+    colorOverride = null,
+    opacity = 1,
+  }: { c?: ThemePalette | null; colorOverride?: Color | null; opacity?: number } = {}
+): Element {
+  const a: Partial<AgentDef> = agent || { icon: I("terminal"), tint: true, color: "#a1a1aa" };
   const pal = c || C();
-  let el;
+  const iconPath = a.icon || I("terminal");
+  let el: Element;
   if (a.tint && a.tile) {
     const inner = Math.max(10, Math.round(size - 2));
     el = div()
@@ -543,21 +643,31 @@ export function renderAgentIcon(agent, size = 16, { c = null, colorOverride = nu
       .flex()
       .items_center()
       .justify_center()
-      .child(svg(a.icon).w(inner).h(inner).flex_none().text_color(colorOverride || a.color || pal.fg));
+      .child(
+        svg(iconPath)
+          .w(inner)
+          .h(inner)
+          .flex_none()
+          .text_color(colorOverride || a.color || pal.fg)
+      );
   } else if (a.tint) {
-    el = svg(a.icon).w(size).h(size).flex_none().text_color(colorOverride || a.color || pal.fg);
+    el = svg(iconPath)
+      .w(size)
+      .h(size)
+      .flex_none()
+      .text_color(colorOverride || a.color || pal.fg);
   } else {
-    el = image(a.icon).w(size).h(size).flex_none();
+    el = image(iconPath).w(size).h(size).flex_none();
   }
   return opacity < 1 ? el.opacity(opacity) : el;
 }
 
 export const SCRATCH_PROJECT_KEY = "__no_project__";
 
-export function oklchToHex(L, C, hDeg) {
+export function oklchToHex(L: number, CVal: number, hDeg: number): Color {
   const rad = (Number(hDeg) * Math.PI) / 180;
-  const a = Number(C) * Math.cos(rad);
-  const b = Number(C) * Math.sin(rad);
+  const a = Number(CVal) * Math.cos(rad);
+  const b = Number(CVal) * Math.sin(rad);
   const l_ = Number(L) + 0.3963377774 * a + 0.2158037573 * b;
   const m_ = Number(L) - 0.1055613458 * a - 0.0638541728 * b;
   const s_ = Number(L) - 0.0894841775 * a - 1.291485548 * b;
@@ -567,34 +677,40 @@ export function oklchToHex(L, C, hDeg) {
   const lr = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
   const lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
   const lb = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
-  const toSrgb = (x) => {
+  const toSrgb = (x: number): number => {
     const cl = Math.max(0, Math.min(1, x));
     return cl <= 0.0031308 ? 12.92 * cl : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
   };
-  const byteHex = (v) =>
+  const byteHex = (v: number): string =>
     Math.round(toSrgb(v) * 255)
       .toString(16)
       .padStart(2, "0");
-  return `#${byteHex(lr)}${byteHex(lg)}${byteHex(lb)}`;
+  return `#${byteHex(lr)}${byteHex(lg)}${byteHex(lb)}` as Color;
 }
 
-const PROJECT_RING1_ENTRIES = Array.from({ length: 16 }, (_, i) => {
+interface PaletteEntry {
+  hex: Color;
+  hue: number;
+  ring: number;
+}
+
+const PROJECT_RING1_ENTRIES: PaletteEntry[] = Array.from({ length: 16 }, (_, i) => {
   const hue = (20 + i * 22.5) % 360;
   return { hex: oklchToHex(0.5, 0.14, hue), hue, ring: 1 };
 });
 
-const PROJECT_RING2_ENTRIES = Array.from({ length: 16 }, (_, i) => {
+const PROJECT_RING2_ENTRIES: PaletteEntry[] = Array.from({ length: 16 }, (_, i) => {
   const hue = (20 + i * 22.5 + 11.25) % 360;
   return { hex: oklchToHex(0.41, 0.13, hue), hue, ring: 2 };
 });
 
-export const PROJECT_RING1_COLORS = PROJECT_RING1_ENTRIES.map((e) => e.hex);
-export const PROJECT_RING2_COLORS = PROJECT_RING2_ENTRIES.map((e) => e.hex);
-export const PROJECT_PALETTE = [...PROJECT_RING1_COLORS, ...PROJECT_RING2_COLORS];
-export const PROJECT_QUICK_SWATCHES = [0, 2, 4, 6, 8, 10, 12, 14].map((idx) => PROJECT_RING1_COLORS[idx]);
-const MONOGRAM_COLORS = PROJECT_RING1_COLORS;
+export const PROJECT_RING1_COLORS: Color[] = PROJECT_RING1_ENTRIES.map((e) => e.hex);
+export const PROJECT_RING2_COLORS: Color[] = PROJECT_RING2_ENTRIES.map((e) => e.hex);
+export const PROJECT_PALETTE: Color[] = [...PROJECT_RING1_COLORS, ...PROJECT_RING2_COLORS];
+export const PROJECT_QUICK_SWATCHES: Color[] = [0, 2, 4, 6, 8, 10, 12, 14].map((idx) => PROJECT_RING1_COLORS[idx]);
+const MONOGRAM_COLORS: Color[] = PROJECT_RING1_COLORS;
 
-function fnv1aHash(str) {
+function fnv1aHash(str: unknown): number {
   let h = 2166136261;
   const s = String(str || "");
   for (let i = 0; i < s.length; i++) {
@@ -604,8 +720,10 @@ function fnv1aHash(str) {
   return Math.abs(h);
 }
 
-function hexApproxHue(hex) {
-  const m = String(hex || "").trim().match(/^#?([0-9a-f]{6})$/i);
+function hexApproxHue(hex: unknown): number | null {
+  const m = String(hex || "")
+    .trim()
+    .match(/^#?([0-9a-f]{6})$/i);
   if (!m) return null;
   const n = parseInt(m[1], 16);
   const r = ((n >> 16) & 255) / 255;
@@ -621,21 +739,23 @@ function hexApproxHue(hex) {
   return h;
 }
 
-const ALL_PROJECT_PALETTE_ENTRIES = [...PROJECT_RING1_ENTRIES, ...PROJECT_RING2_ENTRIES];
-const HEX_TO_HUE = new Map(ALL_PROJECT_PALETTE_ENTRIES.map((e) => [e.hex.toLowerCase(), e.hue]));
+const ALL_PROJECT_PALETTE_ENTRIES: PaletteEntry[] = [...PROJECT_RING1_ENTRIES, ...PROJECT_RING2_ENTRIES];
+const HEX_TO_HUE = new Map<string, number>(ALL_PROJECT_PALETTE_ENTRIES.map((e) => [e.hex.toLowerCase(), e.hue]));
 
-export function pickDistinctProjectColor(existingColors = [], seed = "") {
-  const usedList = (Array.isArray(existingColors) ? existingColors : []).filter(Boolean).map((x) => String(x).toLowerCase());
+export function pickDistinctProjectColor(existingColors: Array<string | null | undefined> = [], seed = ""): Color {
+  const usedList = (Array.isArray(existingColors) ? existingColors : [])
+    .filter(Boolean)
+    .map((x) => String(x).toLowerCase());
   const usedSet = new Set(usedList);
-  const usedHues = usedList.map((hx) => HEX_TO_HUE.get(hx) ?? hexApproxHue(hx)).filter((h) => h != null);
+  const usedHues = usedList.map((hx) => HEX_TO_HUE.get(hx) ?? hexApproxHue(hx)).filter((h): h is number => h != null);
 
-  const pickBest = (candidates) => {
+  const pickBest = (candidates: PaletteEntry[]): Color | null => {
     if (candidates.length === 0) return null;
     if (usedHues.length === 0) {
       return candidates[fnv1aHash(seed) % candidates.length].hex;
     }
     let bestScore = -1;
-    let best = [];
+    let best: PaletteEntry[] = [];
     for (const cand of candidates) {
       let minDist = 360;
       for (const uh of usedHues) {
@@ -654,11 +774,11 @@ export function pickDistinctProjectColor(existingColors = [], seed = "") {
   };
 
   const ring1Unused = PROJECT_RING1_ENTRIES.filter((e) => !usedSet.has(e.hex.toLowerCase()));
-  if (ring1Unused.length > 0) return pickBest(ring1Unused);
+  if (ring1Unused.length > 0) return pickBest(ring1Unused)!;
   const ring2Unused = PROJECT_RING2_ENTRIES.filter((e) => !usedSet.has(e.hex.toLowerCase()));
-  if (ring2Unused.length > 0) return pickBest(ring2Unused);
+  if (ring2Unused.length > 0) return pickBest(ring2Unused)!;
 
-  const counts = new Map();
+  const counts = new Map<string, number>();
   for (const hx of usedList) counts.set(hx, (counts.get(hx) || 0) + 1);
   let minCount = Infinity;
   for (const e of ALL_PROJECT_PALETTE_ENTRIES) {
@@ -669,7 +789,7 @@ export function pickDistinctProjectColor(existingColors = [], seed = "") {
   return leastUsed[fnv1aHash(seed) % leastUsed.length].hex;
 }
 
-export function isHomeFolder(folder, machineHome = null) {
+export function isHomeFolder(folder: string | null | undefined, machineHome: string | null = null): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (norm === "~") return true;
@@ -680,11 +800,16 @@ export function isHomeFolder(folder, machineHome = null) {
   return /^\/(Users|home)\/[^/]+$/.test(norm) || /^[a-zA-Z]:\/(?:Users|home)\/[^/]+$/i.test(norm);
 }
 
-function matchesConfiguredBasePrefix(normFolder, settingVal) {
+function matchesConfiguredBasePrefix(normFolder: string, settingVal: string | null | undefined): string | null {
   const custom = normalizeFolderPath(settingVal || "");
   if (!custom) return null;
   const homeDir = normalizeFolderPath(home() || "");
-  const exp = custom === "~" ? homeDir : custom.startsWith("~/") && homeDir ? `${homeDir === "/" ? "" : homeDir}/${custom.slice(2)}` : custom;
+  const exp =
+    custom === "~"
+      ? homeDir
+      : custom.startsWith("~/") && homeDir
+        ? `${homeDir === "/" ? "" : homeDir}/${custom.slice(2)}`
+        : custom;
   const cNorm = canonicalComparePath(normFolder);
   const cBase = canonicalComparePath(exp);
   if (cBase && cNorm.startsWith(`${cBase}/`)) {
@@ -698,15 +823,26 @@ function matchesConfiguredBasePrefix(normFolder, settingVal) {
   return null;
 }
 
-export function isScratchFolder(folder, settings = null, machine = null) {
+export function isScratchFolder(
+  folder: string | null | undefined,
+  settings: KeepSettings | null = null,
+  machine: string | null = null
+): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (/(^|\/)\.(herdr|keep)\/scratch(\/|$)/.test(norm)) return true;
-  const ms = settings && !settings.machineSettings && !("worktreeBaseDir" in settings) ? settings : getMachineSettings(machine, settings);
+  const ms =
+    settings && !settings.machineSettings && !("worktreeBaseDir" in settings)
+      ? settings
+      : getMachineSettings(machine, settings);
   return matchesConfiguredBasePrefix(norm, ms?.scratchBaseDir) !== null;
 }
 
-export function extractWorktreeRepoName(folder, settings = null, machine = null) {
+export function extractWorktreeRepoName(
+  folder: string | null | undefined,
+  settings: KeepSettings | null = null,
+  machine: string | null = null
+): string | null {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return null;
   const wtMatch = norm.match(/\/\.keep-worktrees\/([^/]+)\//);
@@ -720,7 +856,11 @@ export function extractWorktreeRepoName(folder, settings = null, machine = null)
   return null;
 }
 
-export function isManagedWorktreePath(folder, settings = null, machine = null) {
+export function isManagedWorktreePath(
+  folder: string | null | undefined,
+  settings: KeepSettings | null = null,
+  machine: string | null = null
+): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   return norm.includes("/.keep-worktrees/") || Boolean(extractWorktreeRepoName(norm, settings, machine));
@@ -728,20 +868,20 @@ export function isManagedWorktreePath(folder, settings = null, machine = null) {
 
 export const DORMANT_PREVIEW_LINES = 14;
 
-export function codePointSlice(str, start = 0, end = undefined) {
+export function codePointSlice(str: unknown, start = 0, end: number | undefined = undefined): string {
   const chars = Array.from(String(str ?? ""));
   return chars.slice(start, end).join("");
 }
 
-export function firstCodePoint(str) {
+export function firstCodePoint(str: unknown): string {
   const it = String(str ?? "")[Symbol.iterator]();
   const first = it.next();
   return first.done ? "" : first.value;
 }
 
-export function stripAnsiAndControls(raw) {
+export function stripAnsiAndControls(raw: unknown): string {
   const input = String(raw ?? "");
-  const line = [];
+  const line: string[] = [];
   let col = 0;
   let i = 0;
   while (i < input.length) {
@@ -811,7 +951,7 @@ export function stripAnsiAndControls(raw) {
       i++;
       continue;
     }
-    const cp = input.codePointAt(i);
+    const cp = input.codePointAt(i) ?? 0;
     const ch = String.fromCodePoint(cp);
     i += ch.length;
     while (line.length < col) line.push(" ");
@@ -822,7 +962,7 @@ export function stripAnsiAndControls(raw) {
   return line.join("").replace(/[ \t]+$/g, "");
 }
 
-function isCjkCodePoint(ch) {
+function isCjkCodePoint(ch: string): boolean {
   if (!ch) return false;
   const cp = ch.codePointAt(0);
   if (cp == null) return false;
@@ -837,7 +977,7 @@ function isCjkCodePoint(ch) {
   );
 }
 
-export function projectMonogram(name, colorOverride = null) {
+export function projectMonogram(name: unknown, colorOverride: Color | null = null): { code: string; color: Color } {
   const clean = String(name || "").trim();
   if (!clean) return { code: "PR", color: colorOverride || MONOGRAM_COLORS[0] };
   const parts = clean.split(/[-_\s/]+/).filter(Boolean);
@@ -852,9 +992,26 @@ export function projectMonogram(name, colorOverride = null) {
   return { code, color };
 }
 
-export function renderProjectIcon(projectName, { isScratch = false, size = 16, c = null, opacity = 1, color = null, faviconPath = null } = {}) {
+export function renderProjectIcon(
+  projectName: unknown,
+  {
+    isScratch = false,
+    size = 16,
+    c = null,
+    opacity = 1,
+    color = null,
+    faviconPath = null,
+  }: {
+    isScratch?: boolean;
+    size?: number;
+    c?: ThemePalette | null;
+    opacity?: number;
+    color?: Color | null;
+    faviconPath?: string | null;
+  } = {}
+): Element {
   const pal = c || C();
-  let el;
+  let el: Element;
   const showFav = !isScratch && Boolean(faviconPath) && getSettings().showRepoFavicons !== false;
   if (isScratch) {
     el = svg(I("message-square-dashed")).w(size).h(size).flex_none().text_color(pal.dim);
@@ -870,7 +1027,7 @@ export function renderProjectIcon(projectName, { isScratch = false, size = 16, c
       .flex()
       .items_center()
       .justify_center()
-      .child(image(faviconPath).w(size).h(size).flex_none());
+      .child(image(faviconPath!).w(size).h(size).flex_none());
   } else {
     const { code, color: finalColor } = projectMonogram(projectName, color);
     const fs = Math.max(8, Math.round(size * 0.53));
@@ -888,7 +1045,7 @@ export function renderProjectIcon(projectName, { isScratch = false, size = 16, c
   return opacity < 1 ? el.opacity(opacity) : el;
 }
 
-export function middleTruncate(str, maxLen = 24) {
+export function middleTruncate(str: unknown, maxLen = 24): string {
   const s = String(str || "");
   if (!s || maxLen < 5) return s;
   const chars = Array.from(s);
@@ -900,17 +1057,17 @@ export function middleTruncate(str, maxLen = 24) {
 
 export { SUPPORTED_LOCALES as I18N_LOCALES, MESSAGES as I18N_MESSAGES, normalizeLocale };
 
-export function getLocalHostLabel() {
-  return shared("keep.localHostLabel") || t("common.thisComputer");
+export function getLocalHostLabel(): string {
+  return (shared("keep.localHostLabel") as string | null) || t("common.thisComputer");
 }
 
-export function formatLocalMachineScope() {
-  const host = shared("keep.localHostLabel");
+export function formatLocalMachineScope(): string {
+  const host = shared("keep.localHostLabel") as string | null;
   return host ? t("daemon.localHostNamed", { host }) : t("daemon.localHostUnnamed");
 }
 
-export async function refreshLocalHostLabel() {
-  const cached = shared("keep.localHostLabel");
+export async function refreshLocalHostLabel(): Promise<string> {
+  const cached = shared("keep.localHostLabel") as string | null;
   if (cached) return cached;
   let label = "";
   const plat = hostWindow()?.platform || "macos";
@@ -927,13 +1084,13 @@ export async function refreshLocalHostLabel() {
   return finalLabel || t("common.thisComputer");
 }
 
-export function isTwoLineCard(item) {
+export function isTwoLineCard(item: ClassifiedThread | null | undefined): boolean {
   if (!item) return true;
   const hasBranch = Boolean(item.branch);
   const hasScratchMachine = !hasBranch && Boolean(item.isScratch && item.machineLabel);
   const hasPr = Boolean(item.pr && !item.pr.none);
   const hasDiff = Boolean(hasPr && ((item.pr.additions || 0) > 0 || (item.pr.deletions || 0) > 0));
-  const hasExtraTerms = (item.panes?.filter((p) => p.terminal).length || 0) > 1;
+  const hasExtraTerms = (item.panes?.filter((p: any) => p.terminal).length || 0) > 1;
   return !hasBranch && !hasScratchMachine && !hasPr && !hasDiff && !hasExtraTerms;
 }
 
@@ -1007,8 +1164,8 @@ const SYNCED_SETTINGS_KEYS = new Set([
   "scratchBaseDir",
 ]);
 
-function pickKeys(src, keys) {
-  const out = {};
+function pickKeys(src: Record<string, any> | null | undefined, keys: Iterable<string>): Record<string, any> {
+  const out: Record<string, any> = {};
   if (!src || typeof src !== "object" || !keys) return out;
   const keySet = keys instanceof Set ? keys : new Set(keys);
   for (const k of Object.keys(src)) {
@@ -1035,7 +1192,7 @@ export const MACHINE_SCOPED_KEYS = [
   "sidebarAutoSettleKeepPullRequests",
 ];
 
-export const DEFAULT_SETTINGS = {
+export const DEFAULT_SETTINGS: KeepSettings = {
   sidebarWorkingShelfEnabled: true,
   boringSidebarEnabled: false,
   boringSidebarMultilineRows: false,
@@ -1075,13 +1232,13 @@ export const DEFAULT_SETTINGS = {
   machineSettings: {},
 };
 
-export function normalizeMachineKey(machine = null) {
+export function normalizeMachineKey(machine: string | null | undefined = null): string {
   const m = String(machine || "").trim();
   return !m || m === "local" ? "local" : m;
 }
 
-function cloneMachineSettingsMap(rawMap) {
-  const out = {};
+function cloneMachineSettingsMap(rawMap: Record<string, any> | null | undefined): Record<string, any> {
+  const out: Record<string, any> = {};
   if (!rawMap || typeof rawMap !== "object") return out;
   for (const [k, v] of Object.entries(rawMap)) {
     if (!v || typeof v !== "object" || Array.isArray(v)) continue;
@@ -1094,11 +1251,12 @@ function cloneMachineSettingsMap(rawMap) {
   return out;
 }
 
-function mergeSettings(raw) {
-  const s = { ...DEFAULT_SETTINGS, ...(raw && typeof raw === "object" ? raw : {}) };
-  s.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...(raw?.worktreeCleanup || {}) };
-  s.projectCleanupOverrides = { ...(raw?.projectCleanupOverrides || {}) };
-  s.machineSettings = cloneMachineSettingsMap(raw?.machineSettings);
+function mergeSettings(raw: unknown): KeepSettings {
+  const r = raw && typeof raw === "object" ? (raw as Record<string, any>) : null;
+  const s: KeepSettings = { ...DEFAULT_SETTINGS, ...(r || {}) };
+  s.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...(r?.worktreeCleanup || {}) };
+  s.projectCleanupOverrides = { ...(r?.projectCleanupOverrides || {}) };
+  s.machineSettings = cloneMachineSettingsMap(r?.machineSettings);
   if (!Array.isArray(s.snoozePresets) || s.snoozePresets.length === 0) {
     s.snoozePresets = DEFAULT_SNOOZE_PRESETS.map((p) => ({ ...p }));
   }
@@ -1107,7 +1265,10 @@ function mergeSettings(raw) {
   return s;
 }
 
-export function canonicalProjectOverrideKey(rawKey, machineHint = null) {
+export function canonicalProjectOverrideKey(
+  rawKey: string | null | undefined,
+  machineHint: string | null = null
+): string {
   const s = String(rawKey || "").trim();
   if (!s) return "";
   const sep = s.indexOf("::");
@@ -1120,7 +1281,7 @@ export function canonicalProjectOverrideKey(rawKey, machineHint = null) {
   return `${mk}::${canonicalComparePath(s, mk === "local" ? null : mk)}`;
 }
 
-export function projectOverrideKeyForProject(projOrKey) {
+export function projectOverrideKeyForProject(projOrKey: ProjectMeta | string | null | undefined): string {
   if (!projOrKey) return "";
   if (typeof projOrKey === "object") {
     if (projOrKey.isScratch || !projOrKey.folder) return "";
@@ -1138,17 +1299,20 @@ export function projectOverrideKeyForProject(projOrKey) {
   return canonicalProjectOverrideKey(s);
 }
 
-function aliasProjectKeysInSettingsObj(obj, alias) {
+function aliasProjectKeysInSettingsObj(
+  obj: Record<string, any> | null | undefined,
+  alias: string | null | undefined
+): Record<string, any> | null | undefined {
   if (!obj || typeof obj !== "object" || !alias) return obj;
-  const out = { ...obj };
+  const out: Record<string, any> = { ...obj };
   const prefix = `${alias}::`;
   if (Array.isArray(obj.projectOrder)) {
-    out.projectOrder = obj.projectOrder.map((k) =>
+    out.projectOrder = obj.projectOrder.map((k: unknown) =>
       typeof k === "string" && k.startsWith("local::") ? `${prefix}${k.slice(7)}` : k
     );
   }
   if (obj.projectCleanupOverrides && typeof obj.projectCleanupOverrides === "object") {
-    const ov = {};
+    const ov: Record<string, any> = {};
     for (const [k, v] of Object.entries(obj.projectCleanupOverrides)) {
       const nk = k.startsWith("local::") ? `${prefix}${k.slice(7)}` : k;
       ov[canonicalProjectOverrideKey(nk)] = v;
@@ -1158,17 +1322,20 @@ function aliasProjectKeysInSettingsObj(obj, alias) {
   return out;
 }
 
-function wireProjectKeysInSettingsObj(obj, alias) {
+function wireProjectKeysInSettingsObj(
+  obj: Record<string, any> | null | undefined,
+  alias: string | null | undefined
+): Record<string, any> | null | undefined {
   if (!obj || typeof obj !== "object") return obj;
-  const out = { ...obj };
+  const out: Record<string, any> = { ...obj };
   const prefix = alias && alias !== "local" ? `${alias}::` : null;
   if (prefix && Array.isArray(obj.projectOrder)) {
-    out.projectOrder = obj.projectOrder.map((k) =>
+    out.projectOrder = obj.projectOrder.map((k: unknown) =>
       typeof k === "string" && k.startsWith(prefix) ? `local::${k.slice(prefix.length)}` : k
     );
   }
   if (obj.projectCleanupOverrides && typeof obj.projectCleanupOverrides === "object") {
-    const ov = {};
+    const ov: Record<string, any> = {};
     for (const [k, v] of Object.entries(obj.projectCleanupOverrides)) {
       const ck = canonicalProjectOverrideKey(k, alias);
       const wk = prefix && ck.startsWith(prefix) ? `local::${ck.slice(prefix.length)}` : ck;
@@ -1179,7 +1346,7 @@ function wireProjectKeysInSettingsObj(obj, alias) {
   return out;
 }
 
-function remoteMachineIsolatedDefaults() {
+function remoteMachineIsolatedDefaults(): KeepSettings {
   return {
     ...pickKeys(DEFAULT_SETTINGS, MACHINE_SCOPED_KEYS),
     worktreeCleanup: { ...DEFAULT_WORKTREE_CLEANUP },
@@ -1190,13 +1357,16 @@ function remoteMachineIsolatedDefaults() {
   };
 }
 
-export function getMachineSettings(machine = null, rawSettings = null) {
+export function getMachineSettings(
+  machine: string | null | undefined = null,
+  rawSettings: KeepSettings | null = null
+): KeepSettings {
   const s = rawSettings ? mergeSettings(rawSettings) : getSettings();
   const mk = normalizeMachineKey(machine);
   if (mk === "local") return s;
-  const peerEff = !rawSettings ? shared("keep.remoteMachineEffective")?.[mk] : null;
+  const peerEff = !rawSettings ? (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk] : null;
   const ov = s.machineSettings?.[mk];
-  const baseRemote = {
+  const baseRemote: KeepSettings = {
     ...s,
     ...remoteMachineIsolatedDefaults(),
     ...(peerEff && typeof peerEff === "object" ? pickKeys(peerEff, MACHINE_SCOPED_KEYS) : {}),
@@ -1208,7 +1378,7 @@ export function getMachineSettings(machine = null, rawSettings = null) {
     baseRemote.projectCleanupOverrides = { ...peerEff.projectCleanupOverrides };
   }
   if (!ov || typeof ov !== "object") return baseRemote;
-  const merged = { ...baseRemote, ...pickKeys(ov, MACHINE_SCOPED_KEYS) };
+  const merged: KeepSettings = { ...baseRemote, ...pickKeys(ov, MACHINE_SCOPED_KEYS) };
   if (ov.worktreeCleanup && typeof ov.worktreeCleanup === "object") {
     merged.worktreeCleanup = { ...baseRemote.worktreeCleanup, ...ov.worktreeCleanup };
   }
@@ -1218,7 +1388,11 @@ export function getMachineSettings(machine = null, rawSettings = null) {
   return merged;
 }
 
-export function hasMachineOverride(machine = null, key = null, rawSettings = null) {
+export function hasMachineOverride(
+  machine: string | null | undefined = null,
+  key: string | null = null,
+  rawSettings: KeepSettings | null = null
+): boolean {
   const mk = normalizeMachineKey(machine);
   if (mk === "local") return false;
   const s = rawSettings ? mergeSettings(rawSettings) : getSettings();
@@ -1230,31 +1404,31 @@ export function hasMachineOverride(machine = null, key = null, rawSettings = nul
   return ov[key] !== undefined;
 }
 
-export function getSettings() {
+export function getSettings(): KeepSettings {
   return mergeSettings(shared("keep.settings"));
 }
 
-export function settingsFilePath() {
+export function settingsFilePath(): string {
   return `${appHome()}/keep-settings.json`;
 }
 
-export function localPrefsFilePath() {
+export function localPrefsFilePath(): string {
   return `${appHome()}/keep-local-prefs.json`;
 }
 
-export function herdrSettingsPath() {
+export function herdrSettingsPath(): string {
   return `${appHome()}/settings.json`;
 }
 
-export function getHerdrAppearance() {
+export function getHerdrAppearance(): "dark" | "light" | "system" {
   const cached = shared("keep.appearance");
   if (cached === "dark" || cached === "light" || cached === "system") return cached;
-  const hs = typeof hostSettings === "function" ? hostSettings() : null;
+  const hs = typeof hostSettings === "function" ? (hostSettings() as Record<string, any> | null) : null;
   if (hs && (hs.appearance === "dark" || hs.appearance === "light")) return hs.appearance;
   return "system";
 }
 
-export async function readHerdrAppearance() {
+export async function readHerdrAppearance(): Promise<"dark" | "light" | "system"> {
   try {
     const raw = await readTextFile(herdrSettingsPath());
     if (raw) {
@@ -1272,7 +1446,7 @@ export async function readHerdrAppearance() {
   return getHerdrAppearance();
 }
 
-export async function detectSystemLocale() {
+export async function detectSystemLocale(): Promise<string> {
   if (typeof checking === "function" && checking()) return "en";
   const plat = hostWindow()?.platform || "macos";
   let raw = "";
@@ -1283,11 +1457,17 @@ export async function detectSystemLocale() {
       if (m) raw = m[1];
     }
   } else if (plat === "windows") {
-    const r = await exec("powershell", ["-NoProfile", "-Command", "[System.Globalization.CultureInfo]::CurrentUICulture.Name"], { timeout: 3000 }).catch(() => null);
+    const r = await exec(
+      "powershell",
+      ["-NoProfile", "-Command", "[System.Globalization.CultureInfo]::CurrentUICulture.Name"],
+      { timeout: 3000 }
+    ).catch(() => null);
     if (r?.code === 0 && r.stdout) raw = r.stdout.trim();
   }
   if (!raw) {
-    const rPosix = await exec("sh", ["-c", 'printf %s "${LC_ALL:-${LC_MESSAGES:-${LANGUAGE:-${LANG:-}}}}"'], { timeout: 3000 }).catch(() => null);
+    const rPosix = await exec("sh", ["-c", 'printf %s "${LC_ALL:-${LC_MESSAGES:-${LANGUAGE:-${LANG:-}}}}"'], {
+      timeout: 3000,
+    }).catch(() => null);
     if (rPosix?.code === 0 && rPosix.stdout) {
       raw = rPosix.stdout.trim().split(":")[0];
     }
@@ -1299,7 +1479,7 @@ export async function detectSystemLocale() {
   return detected;
 }
 
-export async function setHerdrAppearance(mode) {
+export async function setHerdrAppearance(mode: string): Promise<"dark" | "light" | "system"> {
   const normalized = mode === "dark" || mode === "light" ? mode : "system";
   setShared("keep.appearance", normalized);
   const path = herdrSettingsPath();
@@ -1313,7 +1493,7 @@ export async function setHerdrAppearance(mode) {
   return normalized;
 }
 
-async function saveLocalPrefsToDisk(next) {
+async function saveLocalPrefsToDisk(next: KeepSettings): Promise<void> {
   const path = localPrefsFilePath();
   const localOnly = pickKeys(next, LOCAL_ONLY_PREF_KEYS);
   const payload = `${JSON.stringify(localOnly, null, 2)}\n`;
@@ -1322,23 +1502,23 @@ async function saveLocalPrefsToDisk(next) {
     await writeTextFile(path, payload, cur ?? null);
   } catch {
     try {
-      await fs.writeFile(path, payload, "utf8");
+      await fs.writeFile(path, payload);
     } catch {}
   }
 }
 
-export async function loadSettingsFromDisk() {
+export async function loadSettingsFromDisk(): Promise<KeepSettings> {
   if (typeof checking === "function" && checking()) return getSettings();
   await readHerdrAppearance();
   await detectSystemLocale();
 
-  let localPrefs = null;
+  let localPrefs: Record<string, any> | null = null;
   try {
     const rawLocal = await readTextFile(localPrefsFilePath());
     if (rawLocal) localPrefs = JSON.parse(rawLocal);
   } catch {}
 
-  let syncedSeed = shared("keep.syncedSettings");
+  let syncedSeed = shared("keep.syncedSettings") as Record<string, any> | null;
   if (!localPrefs) {
     try {
       const rawLegacy = await readTextFile(settingsFilePath());
@@ -1365,8 +1545,12 @@ export async function loadSettingsFromDisk() {
   return merged;
 }
 
-function mergeProjectCleanupOverridesMap(curMap, patchMap, machineHint = "local") {
-  const out = {};
+function mergeProjectCleanupOverridesMap(
+  curMap: Record<string, any> | null | undefined,
+  patchMap: Record<string, any> | null | undefined,
+  machineHint = "local"
+): Record<string, any> {
+  const out: Record<string, any> = {};
   for (const [k, v] of Object.entries(curMap || {})) {
     if (!v || typeof v !== "object") continue;
     const ck = canonicalProjectOverrideKey(k, machineHint);
@@ -1386,7 +1570,7 @@ function mergeProjectCleanupOverridesMap(curMap, patchMap, machineHint = "local"
   return out;
 }
 
-export function updateSettings(patch) {
+export function updateSettings(patch: Partial<KeepSettings>): KeepSettings {
   const cur = getSettings();
   const next = mergeSettings({
     ...cur,
@@ -1399,12 +1583,17 @@ export function updateSettings(patch) {
   });
   setShared("keep.settings", next);
 
-  const localPatch = {};
-  const syncedPatch = {};
+  const localPatch: Record<string, any> = {};
+  const syncedPatch: Record<string, any> = {};
   for (const [k, v] of Object.entries(patch || {})) {
     if (v === undefined) continue;
     if (SYNCED_SETTINGS_KEYS.has(k)) {
-      syncedPatch[k] = k === "worktreeCleanup" ? next.worktreeCleanup : k === "projectCleanupOverrides" ? next.projectCleanupOverrides : v;
+      syncedPatch[k] =
+        k === "worktreeCleanup"
+          ? next.worktreeCleanup
+          : k === "projectCleanupOverrides"
+            ? next.projectCleanupOverrides
+            : v;
     } else if (LOCAL_ONLY_PREF_KEYS.has(k)) {
       localPatch[k] = v;
     } else {
@@ -1416,7 +1605,7 @@ export function updateSettings(patch) {
     saveLocalPrefsToDisk(next);
   }
   if (Object.keys(syncedPatch).length > 0) {
-    const prevSynced = shared("keep.syncedSettings") || {};
+    const prevSynced = (shared("keep.syncedSettings") as Record<string, any> | null) || {};
     setShared("keep.syncedSettings", { ...prevSynced, ...syncedPatch });
     enqueueDaemonMutation({
       method: "settings.update",
@@ -1426,14 +1615,17 @@ export function updateSettings(patch) {
   return next;
 }
 
-export function resetSettingKey(key) {
+export function resetSettingKey(key: string): KeepSettings {
   if (key === "worktreeCleanup") return updateSettings({ worktreeCleanup: { ...DEFAULT_WORKTREE_CLEANUP } });
   if (key === "projectCleanupOverrides") return updateSettings({ projectCleanupOverrides: {} });
   if (key === "snoozePresets") return updateSettings({ snoozePresets: DEFAULT_SNOOZE_PRESETS.map((p) => ({ ...p })) });
   return updateSettings({ [key]: DEFAULT_SETTINGS[key] });
 }
 
-export function updateMachineSettings(machine = null, patch = {}) {
+export function updateMachineSettings(
+  machine: string | null | undefined = null,
+  patch: Partial<KeepSettings> = {}
+): KeepSettings {
   const mk = normalizeMachineKey(machine);
   if (mk === "local") {
     const cur = getSettings();
@@ -1444,7 +1636,7 @@ export function updateMachineSettings(machine = null, patch = {}) {
   const cur = getSettings();
   const prevEff = getMachineSettings(mk);
   const prevOv = cur.machineSettings?.[mk] || {};
-  const nextOv = { ...prevOv, ...patch };
+  const nextOv: Record<string, any> = { ...prevOv, ...patch };
   if (patch.worktreeCleanup) {
     nextOv.worktreeCleanup = { ...(prevOv.worktreeCleanup || prevEff.worktreeCleanup), ...patch.worktreeCleanup };
   }
@@ -1455,7 +1647,7 @@ export function updateMachineSettings(machine = null, patch = {}) {
       mk
     );
   }
-  const effMap = { ...(shared("keep.remoteMachineEffective") || {}) };
+  const effMap = { ...((shared("keep.remoteMachineEffective") as Record<string, any> | null) || {}) };
   if (effMap[mk] && typeof effMap[mk] === "object") {
     effMap[mk] = {
       ...effMap[mk],
@@ -1484,16 +1676,19 @@ export function updateMachineSettings(machine = null, patch = {}) {
   return next;
 }
 
-export function resetMachineSettings(machine = null, key = null) {
+export function resetMachineSettings(
+  machine: string | null | undefined = null,
+  key: string | null = null
+): KeepSettings {
   const mk = normalizeMachineKey(machine);
-  const cloneDefault = (k) => {
+  const cloneDefault = (k: string): any => {
     if (k === "worktreeCleanup") return { ...DEFAULT_WORKTREE_CLEANUP };
     if (k === "projectCleanupOverrides") return {};
     if (k === "projectOrder") return [];
     return DEFAULT_SETTINGS[k];
   };
   if (mk === "local") {
-    const patch = {};
+    const patch: Record<string, any> = {};
     if (key) {
       patch[key] = cloneDefault(key);
     } else {
@@ -1520,7 +1715,7 @@ export function resetMachineSettings(machine = null, key = null) {
       else ms[mk] = nextOv;
     }
   }
-  const effMap = { ...(shared("keep.remoteMachineEffective") || {}) };
+  const effMap = { ...((shared("keep.remoteMachineEffective") as Record<string, any> | null) || {}) };
   if (effMap[mk] && typeof effMap[mk] === "object") {
     const iso = remoteMachineIsolatedDefaults();
     if (!key) {
@@ -1542,28 +1737,28 @@ export function resetMachineSettings(machine = null, key = null) {
 // Schema-Versioned herdr-keepd WebSocket SDK Integration & State Sync
 // =========================================================================
 
-let _daemonClient = null;
+let _daemonClient: KeepClient | null = null;
 let _daemonSyncOwner = false;
-let _syncUnsubStatus = null;
-let _syncUnsubEvent = null;
-let _daemonSnapshotPromise = null;
-let _lastSyncedLocalCoreId = null;
+let _syncUnsubStatus: (() => void) | null = null;
+let _syncUnsubEvent: (() => void) | null = null;
+let _daemonSnapshotPromise: Promise<void> | null = null;
+let _lastSyncedLocalCoreId: string | null = null;
 let _lastHandledReconnectTs = 0;
-let _cancelToastTimer = null;
-let _toastScheduledId = null;
-let _cancelOutboxRetryTimer = null;
-let _cancelTransientIdleTimer = null;
+let _cancelToastTimer: (() => void) | null = null;
+let _toastScheduledId: string | null = null;
+let _cancelOutboxRetryTimer: (() => void) | null = null;
+let _cancelTransientIdleTimer: (() => void) | null = null;
 let _outboxRetryBackoffMs = 1500;
 let _syncBuffering = false;
-let _bufferedSyncEvents = [];
-const _daemonHomeCache = new Map();
-const _daemonHomePending = new Map();
-const _lastSeqByCore = new Map();
+let _bufferedSyncEvents: KeepRpcEvent[] = [];
+const _daemonHomeCache = new Map<string, string>();
+const _daemonHomePending = new Map<string, Promise<string>>();
+const _lastSeqByCore = new Map<string, number>();
 const TRANSIENT_RPC_IDLE_MS = 30000;
-const _pendingDeletedTabs = new Set();
+const _pendingDeletedTabs = new Set<string>();
 
-function publishPendingDeletedTabs() {
-  const out = {};
+function publishPendingDeletedTabs(): void {
+  const out: Record<string, boolean> = {};
   for (const id of _pendingDeletedTabs) {
     if (id) out[id] = true;
   }
@@ -1577,7 +1772,7 @@ const USER_SELECT_GRACE_MS = 1500;
 const FOCUS_SELECT_THROTTLE_MS = 80;
 const FOCUS_MAX_ATTEMPTS = 8;
 
-function getPendingDeletedTabsSet() {
+function getPendingDeletedTabsSet(): Set<string> {
   const out = new Set(_pendingDeletedTabs);
   const sh = typeof shared === "function" ? shared("keep.pendingDeletedTabs") : null;
   if (Array.isArray(sh)) {
@@ -1592,7 +1787,7 @@ function getPendingDeletedTabsSet() {
   return out;
 }
 
-function paneTabHasDormant(allPanes, tabId) {
+function paneTabHasDormant(allPanes: any[], tabId: string | null | undefined): boolean {
   return Boolean(
     tabId &&
       Array.isArray(allPanes) &&
@@ -1600,13 +1795,13 @@ function paneTabHasDormant(allPanes, tabId) {
   );
 }
 
-function paneTabHasLiveTerm(allPanes, allTerms, tabId) {
+function paneTabHasLiveTerm(allPanes: any[], allTerms: any[], tabId: string | null | undefined): boolean {
   if (!tabId || !Array.isArray(allPanes)) return false;
   const termMap = new Map((Array.isArray(allTerms) ? allTerms : []).map((t) => [t.address, t]));
   return allPanes.some((p) => p.tab === tabId && Boolean(p.terminal) && termMap.get(p.terminal)?.state !== "finished");
 }
 
-function isRawThreadUnloaded(tabId, projectedExisting = null) {
+function isRawThreadUnloaded(tabId: string | null | undefined, projectedExisting: ThreadMeta | null = null): boolean {
   if (!tabId) return Boolean(projectedExisting?.unloaded);
   const rawMap = rawDomainState().threads;
   const rawRec = lookupThreadMeta(rawMap, tabId) || rawMap?.[tabId] || null;
@@ -1614,7 +1809,7 @@ function isRawThreadUnloaded(tabId, projectedExisting = null) {
   return Boolean(projectedExisting?.unloaded);
 }
 
-export function armFocusRetain(tabId, kind = "unload") {
+export function armFocusRetain(tabId: string | null | undefined, kind = "unload"): void {
   if (!tabId || (typeof checking === "function" && checking())) return;
   const now = Date.now();
   setShared("keep.focusRetain", {
@@ -1627,21 +1822,26 @@ export function armFocusRetain(tabId, kind = "unload") {
   });
 }
 
-export function clearFocusRetain(tabId = null) {
+export function clearFocusRetain(tabId: string | null = null): void {
   if (typeof checking === "function" && checking()) return;
-  const cur = shared("keep.focusRetain");
+  const cur = shared("keep.focusRetain") as Record<string, any> | null;
   if (!cur) return;
   if (!tabId || cur.tabId === tabId) {
     setShared("keep.focusRetain", null);
   }
 }
 
-export function trackObservedFocus(activeFocused, allSpaces, allPanes = null, allTerms = null) {
+export function trackObservedFocus(
+  activeFocused: any,
+  allSpaces: any[],
+  allPanes: any[] | null = null,
+  allTerms: any[] | null = null
+): Record<string, any> | null {
   if (typeof checking === "function" && checking()) return null;
   const curTab = activeFocused?.tab || null;
-  const curPanes = Array.isArray(allPanes) ? allPanes : (typeof panes === "function" ? panes() : []);
+  const curPanes = Array.isArray(allPanes) ? allPanes : typeof panes === "function" ? panes() : [];
   const curTabHasDormant = paneTabHasDormant(curPanes, curTab);
-  const prev = shared("keep.focusTrack") || null;
+  const prev = (shared("keep.focusTrack") as Record<string, any> | null) || null;
   const now = Date.now();
   if (prev && prev.currentTab === curTab) {
     const prevWasDormant = Boolean(prev.currentTabHasDormant);
@@ -1659,10 +1859,10 @@ export function trackObservedFocus(activeFocused, allSpaces, allPanes = null, al
   const prevTab = prev?.currentTab || null;
   const pendingDel = getPendingDeletedTabsSet();
   const prevTabStillInSpaces = Boolean(
-    prevTab && Array.isArray(allSpaces) && allSpaces.some((sp) => sp.tabs?.some((tb) => tb.id === prevTab))
+    prevTab && Array.isArray(allSpaces) && allSpaces.some((sp) => sp.tabs?.some((tb: any) => tb.id === prevTab))
   );
   const prevTabHasDormant = paneTabHasDormant(curPanes, prevTab);
-  const curTerms = Array.isArray(allTerms) ? allTerms : (typeof terminals === "function" ? terminals() : []);
+  const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const prevTabHasLiveTerm = paneTabHasLiveTerm(curPanes, curTerms, prevTab);
   const prevWasDormant = Boolean(prev?.currentTabHasDormant);
   const prevDormantSince = Number(prev?.currentTabDormantSince || 0);
@@ -1683,7 +1883,7 @@ export function trackObservedFocus(activeFocused, allSpaces, allPanes = null, al
       : prevTabBecameLive
         ? "resume"
         : "vanished";
-  let nextTrack;
+  let nextTrack: Record<string, any>;
   if (
     !prevTab &&
     prev?.prevTab &&
@@ -1718,7 +1918,12 @@ export function trackObservedFocus(activeFocused, allSpaces, allPanes = null, al
   return nextTrack;
 }
 
-function isUserSelectedTab(tabId, track, lastUserSel, now = Date.now()) {
+function isUserSelectedTab(
+  tabId: string | null | undefined,
+  track: Record<string, any> | null,
+  lastUserSel: Record<string, any> | null,
+  now = Date.now()
+): boolean {
   if (!tabId || !lastUserSel || lastUserSel.tabId !== tabId) return false;
   const selAt = Number(lastUserSel.at || 0);
   if (!selAt || now - selAt > 5000) return false;
@@ -1727,13 +1932,19 @@ function isUserSelectedTab(tabId, track, lastUserSel, now = Date.now()) {
   return selAt >= Math.max(prevEnteredAt, changedAt - USER_SELECT_GRACE_MS);
 }
 
-function shouldRetainFocusForTransition(tabId, activeFocused, allSpaces = null, allPanes = null, allTerms = null) {
+function shouldRetainFocusForTransition(
+  tabId: string | null | undefined,
+  activeFocused: any,
+  allSpaces: any[] | null = null,
+  allPanes: any[] | null = null,
+  allTerms: any[] | null = null
+): boolean {
   if (!tabId) return false;
-  const effSpaces = Array.isArray(allSpaces) ? allSpaces : (typeof spaces === "function" ? spaces() : []);
+  const effSpaces = Array.isArray(allSpaces) ? allSpaces : typeof spaces === "function" ? spaces() : [];
   trackObservedFocus(activeFocused, effSpaces, allPanes, allTerms);
   const now = Date.now();
-  const track = shared("keep.focusTrack");
-  const lastUserSel = shared("keep.lastUserSelect");
+  const track = shared("keep.focusTrack") as Record<string, any> | null;
+  const lastUserSel = shared("keep.lastUserSelect") as Record<string, any> | null;
   if (activeFocused?.tab === tabId) {
     if (
       lastUserSel &&
@@ -1745,11 +1956,7 @@ function shouldRetainFocusForTransition(tabId, activeFocused, allSpaces = null, 
     }
     return true;
   }
-  if (
-    track?.prevTab === tabId &&
-    track.prevTabVanished &&
-    now - (track.changedAt || 0) < FOCUS_VANISH_WINDOW_MS
-  ) {
+  if (track?.prevTab === tabId && track.prevTabVanished && now - (track.changedAt || 0) < FOCUS_VANISH_WINDOW_MS) {
     if (isUserSelectedTab(activeFocused?.tab, track, lastUserSel, now)) {
       return false;
     }
@@ -1766,17 +1973,23 @@ function shouldRetainFocusForTransition(tabId, activeFocused, allSpaces = null, 
   return false;
 }
 
-export function reconcileFocusRetain(nextState, activeFocused, allSpaces, allPanes = null, allTerms = null) {
+export function reconcileFocusRetain(
+  nextState: KeepState | null,
+  activeFocused: any,
+  allSpaces: any[],
+  allPanes: any[] | null = null,
+  allTerms: any[] | null = null
+): { active: boolean; restoring: boolean; suppressMarkSeen: boolean } {
   if (typeof checking === "function" && checking()) {
     return { active: false, restoring: false, suppressMarkSeen: false };
   }
-  const curPanes = Array.isArray(allPanes) ? allPanes : (typeof panes === "function" ? panes() : []);
-  const curTerms = Array.isArray(allTerms) ? allTerms : (typeof terminals === "function" ? terminals() : []);
+  const curPanes = Array.isArray(allPanes) ? allPanes : typeof panes === "function" ? panes() : [];
+  const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const track = trackObservedFocus(activeFocused, allSpaces, curPanes, curTerms);
   const now = Date.now();
   const pendingDel = getPendingDeletedTabsSet();
-  const lastUserSel = shared("keep.lastUserSelect");
-  let retain = shared("keep.focusRetain");
+  const lastUserSel = shared("keep.lastUserSelect") as Record<string, any> | null;
+  let retain = shared("keep.focusRetain") as Record<string, any> | null;
   if (!retain?.tabId) {
     const prevTab = track?.prevTab || null;
     const userSelectedCurrent = isUserSelectedTab(activeFocused?.tab, track, lastUserSel, now);
@@ -1793,7 +2006,7 @@ export function reconcileFocusRetain(nextState, activeFocused, allSpaces, allPan
         now - (track.changedAt || 0) < FOCUS_VANISH_WINDOW_MS
       ) {
         armFocusRetain(prevTab, track.prevTabTransitionKind);
-        retain = shared("keep.focusRetain");
+        retain = shared("keep.focusRetain") as Record<string, any> | null;
       } else if (now - (track.changedAt || 0) < FOCUS_VANISH_HOLD_MS) {
         return { active: true, restoring: false, suppressMarkSeen: true };
       }
@@ -1822,9 +2035,9 @@ export function reconcileFocusRetain(nextState, activeFocused, allSpaces, allPan
     return { active: false, restoring: false, suppressMarkSeen: false };
   }
 
-  const tabInSpaces = allSpaces.some((sp) => sp.tabs?.some((tb) => tb.id === retain.tabId));
+  const tabInSpaces = allSpaces.some((sp) => sp.tabs?.some((tb: any) => tb.id === retain!.tabId));
   const termMap = new Map(curTerms.map((t) => [t.address, t]));
-  const tabPanes = curPanes.filter((p) => p.tab === retain.tabId);
+  const tabPanes = curPanes.filter((p) => p.tab === retain!.tabId);
   const targetReady =
     retain.kind === "unload"
       ? tabPanes.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant")
@@ -1853,8 +2066,8 @@ export function reconcileFocusRetain(nextState, activeFocused, allSpaces, allPan
     suppressMarkSeen: Boolean(activeFocused?.tab && activeFocused.tab !== retain.tabId),
   };
 }
-const _resumingTabs = new Map();
-const _unloadingTabs = new Map();
+const _resumingTabs = new Map<string, number>();
+const _unloadingTabs = new Map<string, number>();
 const LOCAL_FLIGHT_TTL_MS = 30000;
 const ACTION_QUEUE_SHARED_KEY = "keep.rpcActions";
 const ACTION_QUEUE_MAX_ENTRIES = 50;
@@ -1862,7 +2075,7 @@ const ACTION_STALE_TTL_MS = 15000;
 const HEADER_OWNER_SHARED_KEY = "keep.headerOwnerAlive";
 let _actionSeq = 0;
 
-function hasLocalFlight(map, key) {
+function hasLocalFlight(map: Map<string, number>, key: string | null | undefined): boolean {
   if (!key || !map.has(key)) return false;
   const startedAt = map.get(key) || 0;
   if (Date.now() - startedAt >= LOCAL_FLIGHT_TTL_MS) {
@@ -1872,30 +2085,33 @@ function hasLocalFlight(map, key) {
   return true;
 }
 
-function markLocalFlight(map, key) {
+function markLocalFlight(map: Map<string, number>, key: string | null | undefined): void {
   if (key) map.set(key, Date.now());
 }
 
-function clearLocalFlight(map, key) {
+function clearLocalFlight(map: Map<string, number>, key: string | null | undefined): void {
   if (key) map.delete(key);
 }
 
-const hasLocalResuming = (key) => hasLocalFlight(_resumingTabs, key);
-const markLocalResuming = (key) => markLocalFlight(_resumingTabs, key);
-const clearLocalResuming = (key) => clearLocalFlight(_resumingTabs, key);
-const hasLocalUnloading = (key) => hasLocalFlight(_unloadingTabs, key);
-const markLocalUnloading = (key) => markLocalFlight(_unloadingTabs, key);
-const clearLocalUnloading = (key) => clearLocalFlight(_unloadingTabs, key);
+const hasLocalResuming = (key: string | null | undefined): boolean => hasLocalFlight(_resumingTabs, key);
+const markLocalResuming = (key: string | null | undefined): void => markLocalFlight(_resumingTabs, key);
+const clearLocalResuming = (key: string | null | undefined): void => clearLocalFlight(_resumingTabs, key);
+const hasLocalUnloading = (key: string | null | undefined): boolean => hasLocalFlight(_unloadingTabs, key);
+const markLocalUnloading = (key: string | null | undefined): void => markLocalFlight(_unloadingTabs, key);
+const clearLocalUnloading = (key: string | null | undefined): void => clearLocalFlight(_unloadingTabs, key);
 
-function snapshotUnloadedMap(threadsMap) {
-  const out = new Map();
+function snapshotUnloadedMap(threadsMap: Record<string, ThreadMeta> | null | undefined): Map<string, boolean> {
+  const out = new Map<string, boolean>();
   for (const [k, rec] of Object.entries(threadsMap || {})) {
     if (rec && typeof rec === "object") out.set(k, Boolean(rec.unloaded));
   }
   return out;
 }
 
-function retainFocusForUnloadedTransitions(prevUnloadedMap, nextThreadsMap) {
+function retainFocusForUnloadedTransitions(
+  prevUnloadedMap: Map<string, boolean>,
+  nextThreadsMap: Record<string, ThreadMeta>
+): void {
   if (!prevUnloadedMap || !nextThreadsMap) return;
   const curFocused = typeof focused === "function" ? focused() : null;
   const allSpaces = typeof spaces === "function" ? spaces() : [];
@@ -1999,7 +2215,7 @@ function clearOutboxRetryTimer() {
   }
 }
 
-function scheduleOutboxRetry(cx = null) {
+function scheduleOutboxRetry(cx: KeepCx | Record<string, any> | null = null): void {
   if (typeof checking === "function" && checking()) return;
   if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected() || _cancelOutboxRetryTimer) {
     return;
@@ -2014,13 +2230,15 @@ function scheduleOutboxRetry(cx = null) {
   });
 }
 
-function toRpcTargetParams(target) {
+function toRpcTargetParams(
+  target: string | { targetCore?: string; target_core?: string; machine?: string | null } | null | undefined
+): Record<string, any> {
   if (!target) return {};
   if (typeof target === "string") {
     return target === "local" ? {} : { machine: target };
   }
   if (typeof target === "object") {
-    const out = {};
+    const out: Record<string, any> = {};
     if (target.targetCore) out.target_core = target.targetCore;
     if (target.target_core) out.target_core = target.target_core;
     if (target.machine) out.machine = target.machine;
@@ -2029,7 +2247,20 @@ function toRpcTargetParams(target) {
   return {};
 }
 
-function readRpcOutbox() {
+interface OutboxEntry {
+  id: string;
+  createdAt: number;
+  method: string;
+  params: Record<string, any>;
+  threadKey: string | null;
+  patch: Record<string, any> | null;
+  projectKey: string | null;
+  projectPatch: Record<string, any> | null;
+  projectRemove: boolean;
+  dedupeKey: string | null;
+}
+
+function readRpcOutbox(): OutboxEntry[] {
   const raw = shared(OUTBOX_SHARED_KEY);
   return Array.isArray(raw) ? raw : [];
 }
@@ -2043,7 +2274,16 @@ function enqueueDaemonMutation({
   projectPatch = null,
   projectRemove = false,
   dedupeKey = null,
-}) {
+}: {
+  method: string;
+  params?: Record<string, any>;
+  threadKey?: string | null;
+  patch?: Record<string, any> | null;
+  projectKey?: string | null;
+  projectPatch?: Record<string, any> | null;
+  projectRemove?: boolean;
+  dedupeKey?: string | null;
+}): OutboxEntry | null {
   if (typeof checking === "function" && checking()) return null;
   if (!method) return null;
   const now = Date.now();
@@ -2052,7 +2292,7 @@ function enqueueDaemonMutation({
   if (next.length >= OUTBOX_MAX_ENTRIES) {
     next = next.slice(-(OUTBOX_MAX_ENTRIES - 1));
   }
-  const entry = {
+  const entry: OutboxEntry = {
     id: `${now}-${++_outboxSeq}-${Math.random().toString(36).slice(2, 7)}`,
     createdAt: now,
     method,
@@ -2070,7 +2310,7 @@ function enqueueDaemonMutation({
     method !== "thread.mark_unread" &&
     method !== "thread.dismiss_woke";
   if (docMutating) {
-    markKeepDocWrite({ machine: params?.machine ?? null });
+    markKeepDocWrite({ machine: (params?.machine as string | null) ?? null });
   }
   next.push(entry);
   setShared(OUTBOX_SHARED_KEY, next);
@@ -2084,7 +2324,7 @@ function enqueueDaemonMutation({
   return entry;
 }
 
-function removeOutboxMatching(predicate) {
+function removeOutboxMatching(predicate: (item: OutboxEntry) => boolean): void {
   if (typeof predicate !== "function") return;
   const prev = readRpcOutbox();
   if (prev.length === 0) return;
@@ -2094,7 +2334,7 @@ function removeOutboxMatching(predicate) {
   }
 }
 
-function removeOutboxEntryById(entryId) {
+function removeOutboxEntryById(entryId: string): void {
   const latest = readRpcOutbox();
   if (latest.length === 0) return;
   const filtered = latest.filter((item) => item?.id !== entryId);
@@ -2103,7 +2343,7 @@ function removeOutboxEntryById(entryId) {
   }
 }
 
-export async function flushDaemonRpcOutbox(cx = null) {
+export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | null = null): Promise<number> {
   if (typeof checking === "function" && checking()) return 0;
   if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected() || _outboxFlushRunning) {
     return 0;
@@ -2118,10 +2358,10 @@ export async function flushDaemonRpcOutbox(cx = null) {
   const startedAt = Date.now();
   _outboxFlushRunning = true;
   let flushed = 0;
-  let droppedUserFacingErr = null;
+  let droppedUserFacingErr: string | null = null;
   let hasTransientBlocked = false;
   try {
-    const blockedTargets = new Set();
+    const blockedTargets = new Set<string>();
     for (const entry of snapshot) {
       if (flushToken !== _outboxFlushToken) break;
       if (Date.now() - startedAt > OUTBOX_FLUSH_WALL_BUDGET_MS) {
@@ -2133,7 +2373,7 @@ export async function flushDaemonRpcOutbox(cx = null) {
         continue;
       }
       if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected()) break;
-      const targetKey = entry.params?.machine || "local";
+      const targetKey: string = entry.params?.machine || "local";
       if (blockedTargets.has(targetKey)) continue;
       try {
         if (
@@ -2142,15 +2382,16 @@ export async function flushDaemonRpcOutbox(cx = null) {
           entry.method !== "thread.mark_unread" &&
           entry.method !== "thread.dismiss_woke"
         ) {
-          markKeepDocWrite({ machine: entry.params?.machine ?? null });
+          markKeepDocWrite({ machine: (entry.params?.machine as string | null) ?? null });
         }
-        const reqOpts = FAST_MUTATION_OUTBOX_METHODS.has(entry.method)
-          ? { timeoutMs: FAST_OUTBOX_RPC_TIMEOUT_MS }
-          : {};
-        const rpcRes = await _daemonClient.request(entry.method, entry.params || {}, reqOpts);
+        const reqOpts = FAST_MUTATION_OUTBOX_METHODS.has(entry.method) ? { timeoutMs: FAST_OUTBOX_RPC_TIMEOUT_MS } : {};
+        const rpcRes = (await _daemonClient.request(entry.method, entry.params || {}, reqOpts)) as Record<
+          string,
+          any
+        > | null;
         if (flushToken !== _outboxFlushToken) break;
         if (rpcRes && typeof rpcRes === "object") {
-          const mAlias = entry.params?.machine || null;
+          const mAlias: string | null = entry.params?.machine || null;
           mutateState((d) => {
             if (rpcRes.thread && typeof rpcRes.thread === "object") {
               const rawId = rpcRes.thread.id || entry.threadKey;
@@ -2174,7 +2415,7 @@ export async function flushDaemonRpcOutbox(cx = null) {
         }
         removeOutboxEntryById(entry.id);
         flushed++;
-      } catch (err) {
+      } catch (err: any) {
         if (flushToken !== _outboxFlushToken) break;
         const code = typeof err?.code === "string" ? err.code : "";
         const isTransient = TRANSIENT_OUTBOX_ERR_CODES.has(code);
@@ -2185,7 +2426,8 @@ export async function flushDaemonRpcOutbox(cx = null) {
             !SILENT_OUTBOX_METHODS.has(entry.method) &&
             !droppedUserFacingErr
           ) {
-            droppedUserFacingErr = code === "thread_busy" ? t("error.threadBusy") : formatDaemonError(err, entry.params?.machine);
+            droppedUserFacingErr =
+              code === "thread_busy" ? t("error.threadBusy") : formatDaemonError(err, entry.params?.machine);
           }
         } else {
           hasTransientBlocked = true;
@@ -2222,19 +2464,20 @@ export async function flushDaemonRpcOutbox(cx = null) {
   return flushed;
 }
 
-function shouldDelegateLifecycleRpcToHeader() {
+function shouldDelegateLifecycleRpcToHeader(): boolean {
   if (_daemonSyncOwner) return false;
   if (!isDaemonConnected()) return false;
   if (!shared(HEADER_OWNER_SHARED_KEY)) return false;
-  return Boolean(findLayoutNode(layout()?.root || layout(), "header"));
+  const l = layout() as Record<string, any> | null | undefined;
+  return Boolean(findLayoutNode(l?.root || l, "header"));
 }
 
-function readRpcActions() {
+function readRpcActions(): Record<string, any>[] {
   const raw = shared(ACTION_QUEUE_SHARED_KEY);
   return Array.isArray(raw) ? raw : [];
 }
 
-function enqueueDaemonAction(action) {
+function enqueueDaemonAction(action: Record<string, any>): boolean {
   if (typeof checking === "function" && checking()) return false;
   if (!action?.kind) return false;
   const now = Date.now();
@@ -2255,7 +2498,7 @@ function enqueueDaemonAction(action) {
   return true;
 }
 
-export async function flushDaemonRpcActions(cx = null) {
+export async function flushDaemonRpcActions(cx: KeepCx | Record<string, any> | null = null): Promise<number> {
   if (typeof checking === "function" && checking()) return 0;
   if (!_daemonSyncOwner || !_daemonClient || !_daemonClient.isConnected()) return 0;
   const pending = readRpcActions();
@@ -2279,10 +2522,14 @@ export async function flushDaemonRpcActions(cx = null) {
       return deleteThread(entry.tabId, true, { _delegatedFromUi: true }).catch(() => false);
     }
     if (entry.kind === "compound_shelf") {
-      if (entry.action === "pin") return Promise.resolve(pinThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
-      if (entry.action === "unsettle") return Promise.resolve(unsettleThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
-      if (entry.action === "wake") return Promise.resolve(wakeThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
-      if (entry.action === "unarchive") return Promise.resolve(unarchiveThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
+      if (entry.action === "pin")
+        return Promise.resolve(pinThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
+      if (entry.action === "unsettle")
+        return Promise.resolve(unsettleThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
+      if (entry.action === "wake")
+        return Promise.resolve(wakeThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
+      if (entry.action === "unarchive")
+        return Promise.resolve(unarchiveThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
     }
     return Promise.resolve(false);
   });
@@ -2298,7 +2545,12 @@ export async function flushDaemonRpcActions(cx = null) {
  * Pure read-time projection of pending RPC outbox mutations + UI flight hints onto daemon state.
  * Never mutates shared("keep.state"); dropping an outbox item automatically rolls back UI state.
  */
-function projectWithOutbox(rawThreads, rawProjects, queue = [], ui = null) {
+function projectWithOutbox(
+  rawThreads: Record<string, ThreadMeta> | null | undefined,
+  rawProjects: Record<string, ProjectMeta> | null | undefined,
+  queue: OutboxEntry[] = [],
+  ui: KeepUiState | null = null
+): { threads: Record<string, ThreadMeta>; projects: Record<string, ProjectMeta> } {
   const hasQueue = Array.isArray(queue) && queue.length > 0;
   const hasFlight =
     (ui?.resumingByTab && Object.keys(ui.resumingByTab).length > 0) ||
@@ -2306,10 +2558,10 @@ function projectWithOutbox(rawThreads, rawProjects, queue = [], ui = null) {
   if (!hasQueue && !hasFlight) {
     return { threads: rawThreads || {}, projects: rawProjects || {} };
   }
-  const threadsMap = cloneThreadsMap(rawThreads);
-  const projectsMap = cloneShallowMap(rawProjects);
+  const threadsMap: Record<string, any> = cloneThreadsMap(rawThreads);
+  const projectsMap: Record<string, any> = cloneShallowMap(rawProjects);
 
-  for (const [tabKey, r] of Object.entries(ui?.resumingByTab || {})) {
+  for (const [tabKey, r] of Object.entries(ui?.resumingByTab || {}) as Array<[string, any]>) {
     if (!r) continue;
     const base = threadsMap[tabKey] || { id: tabKey, createdAt: r.startedAt || Date.now() };
     threadsMap[tabKey] = {
@@ -2373,23 +2625,23 @@ function projectWithOutbox(rawThreads, rawProjects, queue = [], ui = null) {
   return { threads: threadsMap, projects: projectsMap };
 }
 
-function resolveDaemonTarget(machine = null) {
+function resolveDaemonTarget(machine: string | null = null): { machine: string } | null {
   const m = typeof machine === "string" ? machine.trim() : "";
   if (!m || m === "local") return null;
   return { machine: m };
 }
 
-function remoteScopedTabKey(machine, rawTabId) {
+function remoteScopedTabKey(machine: string | null | undefined, rawTabId: string): string {
   if (!machine || !rawTabId || String(rawTabId).includes("/")) return rawTabId;
   return `${machine}/${rawTabId}`;
 }
 
-function wireTabIdForMachine(tabId, machine = null) {
+function wireTabIdForMachine(tabId: string, machine: string | null = null): string {
   if (!machine) return tabId;
   return normalizeTabId(tabId);
 }
 
-function ensureRpcClient() {
+function ensureRpcClient(): KeepClient | null {
   if (typeof checking === "function" && checking()) return null;
   if (_daemonClient && _daemonClient._closed && !_daemonSyncOwner) {
     _daemonClient = null;
@@ -2412,9 +2664,9 @@ function ensureRpcClient() {
 }
 
 let _activeRpcDispatchCount = 0;
-let _rpcIdleWaiters = [];
+let _rpcIdleWaiters: Array<(ok: boolean) => void> = [];
 
-function notifyRpcIdleWaiters() {
+function notifyRpcIdleWaiters(): void {
   if (_activeRpcDispatchCount > 0 || _rpcIdleWaiters.length === 0) return;
   const waiters = _rpcIdleWaiters.splice(0, _rpcIdleWaiters.length);
   for (const fn of waiters) {
@@ -2424,13 +2676,13 @@ function notifyRpcIdleWaiters() {
   }
 }
 
-function waitForActiveRpcDispatches(timeoutMs = 1500) {
+function waitForActiveRpcDispatches(timeoutMs = 1500): Promise<boolean> {
   if (_activeRpcDispatchCount <= 0) return Promise.resolve(true);
   if (!hasLiveTimerProvider()) return Promise.resolve(false);
   return new Promise((resolve) => {
     let done = false;
-    let cancelTimer = null;
-    const finish = (ok) => {
+    let cancelTimer: (() => void) | null = null;
+    const finish = (ok: boolean) => {
       if (done) return;
       done = true;
       cancelTimer?.();
@@ -2445,7 +2697,7 @@ function waitForActiveRpcDispatches(timeoutMs = 1500) {
   });
 }
 
-function forceResetTransientRpcState() {
+function forceResetTransientRpcState(): void {
   if (_daemonSyncOwner) return;
   clearTransientIdleTimer();
   _resumingTabs.clear();
@@ -2459,8 +2711,13 @@ function forceResetTransientRpcState() {
   }
 }
 
-export async function releaseTransientRpcClient() {
-  if (_daemonSyncOwner || (!_daemonClient && _resumingTabs.size === 0 && _unloadingTabs.size === 0) || hasActiveModTimerEntries()) return;
+export async function releaseTransientRpcClient(): Promise<void> {
+  if (
+    _daemonSyncOwner ||
+    (!_daemonClient && _resumingTabs.size === 0 && _unloadingTabs.size === 0) ||
+    hasActiveModTimerEntries()
+  )
+    return;
   const client = _daemonClient;
   if (client) {
     try {
@@ -2484,7 +2741,10 @@ registerTimerMountHook(() => {
   }
 });
 
-async function sendDaemonRpc(fn, opts = {}) {
+async function sendDaemonRpc<T = any>(
+  fn: (client: KeepClient) => Promise<T>,
+  opts: { _autoStartRetried?: boolean } = {}
+): Promise<T | null> {
   if (typeof checking === "function" && checking()) return null;
   const client = ensureRpcClient();
   if (!client) return null;
@@ -2494,7 +2754,7 @@ async function sendDaemonRpc(fn, opts = {}) {
     if (client !== _daemonClient || client._closed) return null;
     try {
       return await fn(client);
-    } catch (err) {
+    } catch (err: any) {
       if (
         !opts?._autoStartRetried &&
         (err?.code === "daemon_offline" || err?.code === "connect_failed") &&
@@ -2519,13 +2779,14 @@ async function sendDaemonRpc(fn, opts = {}) {
   }
 }
 
-export function getDaemonClient() {
+export function getDaemonClient(): KeepClient | null {
   return ensureRpcClient();
 }
 
-export function getDaemonStatus() {
+export function getDaemonStatus(): KeepClientStatusInfo {
   return (
-    shared("keep.daemonStatus") || {
+    (shared("keep.daemonStatus") as KeepClientStatusInfo | null) ||
+    ({
       status: "disconnected",
       errorCode: null,
       message: null,
@@ -2536,25 +2797,29 @@ export function getDaemonStatus() {
       localCoreId: null,
       session: "default",
       managedByApp: false,
-    }
+    } as KeepClientStatusInfo)
   );
 }
 
-export function isDaemonConnected() {
+export function isDaemonConnected(): boolean {
   return getDaemonStatus().status === "connected" || _daemonClient?.getStatus?.()?.status === "connected";
 }
 
-export function getDaemonPeers() {
+export function getDaemonPeers(): DaemonPeer[] {
   const p = shared("keep.daemonPeers");
   return Array.isArray(p) ? p : [];
 }
 
-function mergeSyncedSettingsIntoShared(localSynced, remoteMachineSettings = null, remoteEffective = null) {
+function mergeSyncedSettingsIntoShared(
+  localSynced: Record<string, any> | null,
+  remoteMachineSettings: Record<string, any> | null = null,
+  remoteEffective: Record<string, any> | null = null
+): void {
   const curSettings = getSettings();
   const localPrefs = pickKeys(curSettings, LOCAL_ONLY_PREF_KEYS);
   const baseSynced = pickKeys(localSynced || {}, SYNCED_SETTINGS_KEYS);
   if (remoteEffective && typeof remoteEffective === "object") {
-    const prevEff = shared("keep.remoteMachineEffective") || {};
+    const prevEff = (shared("keep.remoteMachineEffective") as Record<string, any> | null) || {};
     shared("keep.remoteMachineEffective");
     setShared("keep.remoteMachineEffective", { ...prevEff, ...remoteEffective });
   }
@@ -2573,9 +2838,9 @@ function mergeSyncedSettingsIntoShared(localSynced, remoteMachineSettings = null
   setShared("keep.settings", merged);
 }
 
-function syncPendingDeletedTabsForHost(mAlias, deletedTabsArr, liveKeys) {
+function syncPendingDeletedTabsForHost(mAlias: string | null, deletedTabsArr: unknown, liveKeys: Set<string>): void {
   const prefix = mAlias ? `${mAlias}/` : null;
-  const incoming = new Set();
+  const incoming = new Set<string>();
   for (const rawId of Array.isArray(deletedTabsArr) ? deletedTabsArr : []) {
     if (!rawId) continue;
     const tabKey = mAlias ? remoteScopedTabKey(mAlias, rawId) : rawId;
@@ -2593,12 +2858,13 @@ function syncPendingDeletedTabsForHost(mAlias, deletedTabsArr, liveKeys) {
   publishPendingDeletedTabs();
 }
 
-export function isTabPendingDeletion(tabId) {
-  return Boolean(tabId && (_pendingDeletedTabs.has(tabId) || shared("keep.pendingDeletedTabs")?.[tabId]));
+export function isTabPendingDeletion(tabId: string | null | undefined): boolean {
+  const rec = shared("keep.pendingDeletedTabs") as Record<string, boolean> | null | undefined;
+  return Boolean(tabId && (_pendingDeletedTabs.has(tabId) || rec?.[tabId]));
 }
 
-export function sweepUiFlightHints() {
-  const liveTabs = new Set();
+export function sweepUiFlightHints(): void {
+  const liveTabs = new Set<string>();
   for (const sp of spaces()) {
     for (const tb of sp.tabs || []) liveTabs.add(tb.id);
   }
@@ -2614,8 +2880,8 @@ export function sweepUiFlightHints() {
   if (uiResuming && typeof uiResuming === "object") {
     const allPanes = panes();
     const now = Date.now();
-    const staleKeys = [];
-    for (const [rKey, rVal] of Object.entries(uiResuming)) {
+    const staleKeys: string[] = [];
+    for (const [rKey, rVal] of Object.entries(uiResuming) as Array<[string, any]>) {
       if (!liveTabs.has(rKey)) {
         staleKeys.push(rKey);
         continue;
@@ -2638,11 +2904,11 @@ export function sweepUiFlightHints() {
   }
 }
 
-function isNonEmptySnapStr(v) {
+function isNonEmptySnapStr(v: unknown): v is string {
   return typeof v === "string" && v.trim().length > 0;
 }
 
-function isPlaceholderSnapTitle(title, spaceName = "") {
+function isPlaceholderSnapTitle(title: unknown, spaceName = ""): boolean {
   if (!isNonEmptySnapStr(title)) return true;
   const trimmed = title.trim();
   if (/^Thread(\s+\d+)?$/i.test(trimmed) || trimmed === "No project") return true;
@@ -2650,9 +2916,14 @@ function isPlaceholderSnapTitle(title, spaceName = "") {
   return false;
 }
 
-function mergeDormantSnapshots(primary, fallback, fallbackTitle = "Thread", spaceName = "") {
-  const p = primary && typeof primary === "object" ? primary : {};
-  const f = fallback && typeof fallback === "object" ? fallback : {};
+function mergeDormantSnapshots(
+  primary: Partial<DormantSnapshot> | null | undefined,
+  fallback: Partial<DormantSnapshot> | null | undefined,
+  fallbackTitle = "Thread",
+  spaceName = ""
+): DormantSnapshot {
+  const p: Record<string, any> = primary && typeof primary === "object" ? primary : {};
+  const f: Record<string, any> = fallback && typeof fallback === "object" ? fallback : {};
   const agent =
     (isNonEmptySnapStr(p.agent) && p.agent !== "shell" ? p.agent : null) ||
     (isNonEmptySnapStr(f.agent) && f.agent !== "shell" ? f.agent : null) ||
@@ -2663,10 +2934,8 @@ function mergeDormantSnapshots(primary, fallback, fallbackTitle = "Thread", spac
   const fLines = Array.isArray(f.previewLines) ? f.previewLines : [];
   const pTitle = isNonEmptySnapStr(p.title) ? p.title : "";
   const fTitle = isNonEmptySnapStr(f.title) ? f.title : "";
-  const pIsDowngradedShell =
-    (!isNonEmptySnapStr(p.agent) || p.agent === "shell") && !isNonEmptySnapStr(p.sessionId);
-  const fIsRichAgent =
-    (isNonEmptySnapStr(f.agent) && f.agent !== "shell") || isNonEmptySnapStr(f.sessionId);
+  const pIsDowngradedShell = (!isNonEmptySnapStr(p.agent) || p.agent === "shell") && !isNonEmptySnapStr(p.sessionId);
+  const fIsRichAgent = (isNonEmptySnapStr(f.agent) && f.agent !== "shell") || isNonEmptySnapStr(f.sessionId);
   const effectiveSpace = isNonEmptySnapStr(spaceName)
     ? spaceName
     : pIsDowngradedShell && fIsRichAgent && isNonEmptySnapStr(fallbackTitle)
@@ -2683,8 +2952,12 @@ function mergeDormantSnapshots(primary, fallback, fallbackTitle = "Thread", spac
     ...p,
     agent,
     machine: p.machine ?? f.machine ?? null,
-    sessionId: isNonEmptySnapStr(p.sessionId) ? p.sessionId : (isNonEmptySnapStr(f.sessionId) ? f.sessionId : ""),
-    sessionFile: isNonEmptySnapStr(p.sessionFile) ? p.sessionFile : (isNonEmptySnapStr(f.sessionFile) ? f.sessionFile : ""),
+    sessionId: isNonEmptySnapStr(p.sessionId) ? p.sessionId : isNonEmptySnapStr(f.sessionId) ? f.sessionId : "",
+    sessionFile: isNonEmptySnapStr(p.sessionFile)
+      ? p.sessionFile
+      : isNonEmptySnapStr(f.sessionFile)
+        ? f.sessionFile
+        : "",
     sessionFileExists: Boolean(
       isNonEmptySnapStr(p.sessionFile)
         ? p.sessionFileExists
@@ -2692,8 +2965,8 @@ function mergeDormantSnapshots(primary, fallback, fallbackTitle = "Thread", spac
           ? f.sessionFileExists
           : p.sessionFileExists || f.sessionFileExists
     ),
-    cwd: isNonEmptySnapStr(p.cwd) ? p.cwd : (isNonEmptySnapStr(f.cwd) ? f.cwd : ""),
-    branch: isNonEmptySnapStr(p.branch) ? p.branch : (isNonEmptySnapStr(f.branch) ? f.branch : null),
+    cwd: isNonEmptySnapStr(p.cwd) ? p.cwd : isNonEmptySnapStr(f.cwd) ? f.cwd : "",
+    branch: isNonEmptySnapStr(p.branch) ? p.branch : isNonEmptySnapStr(f.branch) ? f.branch : null,
     isScratch: Boolean(p.isScratch ?? f.isScratch),
     title,
     capturedAt: p.capturedAt || f.capturedAt || Date.now(),
@@ -2703,13 +2976,13 @@ function mergeDormantSnapshots(primary, fallback, fallbackTitle = "Thread", spac
   };
 }
 
-function normalizeDeletedProjectKey(rawKey, mAlias) {
+function normalizeDeletedProjectKey(rawKey: unknown, mAlias: string | null): string {
   const s = String(rawKey || "").trim();
   if (!s) return s;
   return mAlias && s.startsWith("local::") ? `${mAlias}::${s.slice(7)}` : s;
 }
 
-function applyServerFullSnapshot(snapRes) {
+function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined): void {
   if (!snapRes || typeof snapRes !== "object") return;
   if (Array.isArray(snapRes.peers)) {
     setShared("keep.daemonPeers", snapRes.peers);
@@ -2717,24 +2990,24 @@ function applyServerFullSnapshot(snapRes) {
   if (!snapRes.machines || typeof snapRes.machines !== "object") return;
   const localCoreId = snapRes.local_core_id || _daemonClient?.statusInfo?.localCoreId || null;
   if (localCoreId) _lastSyncedLocalCoreId = localCoreId;
-  const machinesMap = snapRes.machines || {};
-  const mergedProjects = {};
-  const mergedThreads = {};
-  const mergedGit = {};
-  const mergedPr = {};
-  const deletedProjectKeys = new Set();
-  let mergedMachines = null;
-  let mergedCleanup = null;
-  let syncedLocal = null;
-  const remoteMachineSettings = {};
-  const remoteMachineEffective = {};
+  const machinesMap = (snapRes.machines || {}) as Record<string, any>;
+  const mergedProjects: Record<string, ProjectMeta> = {};
+  const mergedThreads: Record<string, ThreadMeta> = {};
+  const mergedGit: Record<string, any> = {};
+  const mergedPr: Record<string, any> = {};
+  const deletedProjectKeys = new Set<string>();
+  let mergedMachines: any[] | null = null;
+  let mergedCleanup: Record<string, any> | null = null;
+  let syncedLocal: Record<string, any> | null = null;
+  const remoteMachineSettings: Record<string, any> = {};
+  const remoteMachineEffective: Record<string, any> = {};
 
-  const coveredRemoteAliases = new Set();
+  const coveredRemoteAliases = new Set<string>();
 
   for (const [cid, mSnap] of Object.entries(machinesMap)) {
     if (!mSnap || typeof mSnap !== "object") continue;
     const isLocal = cid === localCoreId || mSnap.machine == null;
-    const mAlias = isLocal ? null : mSnap.machine || null;
+    const mAlias: string | null = isLocal ? null : mSnap.machine || null;
     if (mAlias) coveredRemoteAliases.add(mAlias);
     if (Number.isFinite(mSnap.head_seq)) {
       _lastSeqByCore.set(cid, mSnap.head_seq);
@@ -2745,15 +3018,15 @@ function applyServerFullSnapshot(snapRes) {
       if (k) deletedProjectKeys.add(k);
     }
 
-    for (const pRec of Object.values(mSnap.projects || {})) {
+    for (const pRec of Object.values((mSnap.projects || {}) as Record<string, any>)) {
       if (!pRec?.folder) continue;
-      const pm = isLocal ? null : (pRec.machine || mAlias);
+      const pm = isLocal ? null : pRec.machine || mAlias;
       const pKey = projectStorageKey(pm, pRec.folder);
       mergedProjects[pKey] = { ...pRec, key: pKey, machine: pm };
     }
 
-    const hostThreadKeys = new Set();
-    for (const [rawId, tRec] of Object.entries(mSnap.threads || {})) {
+    const hostThreadKeys = new Set<string>();
+    for (const [rawId, tRec] of Object.entries((mSnap.threads || {}) as Record<string, any>)) {
       if (!tRec) continue;
       const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, tRec.id || rawId);
       const snapObj = tRec.snapshot
@@ -2764,13 +3037,13 @@ function applyServerFullSnapshot(snapRes) {
     }
     syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostThreadKeys);
 
-    for (const gRec of Object.values(mSnap.git_cache || {})) {
+    for (const gRec of Object.values((mSnap.git_cache || {}) as Record<string, any>)) {
       if (!gRec?.cwd) continue;
       const gm = isLocal ? null : (gRec.machine ?? mAlias);
       mergedGit[locKey(gm, gRec.cwd)] = { ...gRec, machine: gm };
     }
 
-    for (const prRec of Object.values(mSnap.pr_cache || {})) {
+    for (const prRec of Object.values((mSnap.pr_cache || {}) as Record<string, any>)) {
       if (!prRec?.root || !prRec?.branch) continue;
       const prm = isLocal ? null : (prRec.machine ?? mAlias);
       mergedPr[prCacheKey(prm, prRec.root, prRec.branch)] = { ...prRec, machine: prm };
@@ -2792,7 +3065,7 @@ function applyServerFullSnapshot(snapRes) {
     }
   }
 
-  const pendingRemoteAliases = new Set();
+  const pendingRemoteAliases = new Set<string>();
   if (Array.isArray(snapRes.peers)) {
     for (const peer of snapRes.peers) {
       const pName = typeof peer?.name === "string" ? peer.name.trim() : "";
@@ -2845,8 +3118,7 @@ function applyServerFullSnapshot(snapRes) {
   retainFocusForUnloadedTransitions(prevUnloadedMap, mergedThreads);
 
   const hasLocalEntry = Boolean(
-    (localCoreId && machinesMap[localCoreId]) ||
-      Object.values(machinesMap).some((m) => m && m.machine == null)
+    (localCoreId && machinesMap[localCoreId]) || Object.values(machinesMap).some((m) => m && m.machine == null)
   );
   if (hasLocalEntry) _syncedMachines.add("local");
   for (const alias of coveredRemoteAliases) _syncedMachines.add(alias);
@@ -2856,22 +3128,22 @@ function applyServerFullSnapshot(snapRes) {
   }
 }
 
-function applySingleMachineSnapshot(coreId, mSnap) {
+function applySingleMachineSnapshot(coreId: string, mSnap: Record<string, any> | null | undefined): void {
   if (!mSnap || typeof mSnap !== "object") return;
   const localCoreId = _daemonClient?.statusInfo?.localCoreId || null;
   const isLocal = coreId === localCoreId || mSnap.machine == null;
-  const mAlias = isLocal ? null : mSnap.machine || null;
+  const mAlias: string | null = isLocal ? null : mSnap.machine || null;
   if (Number.isFinite(mSnap.head_seq)) _lastSeqByCore.set(coreId, mSnap.head_seq);
   _syncedMachines.add(isLocal ? "local" : mAlias || "local");
 
-  const deletedProjectKeys = new Set();
+  const deletedProjectKeys = new Set<string>();
   for (const delK of Array.isArray(mSnap.deleted_projects) ? mSnap.deleted_projects : []) {
     const k = normalizeDeletedProjectKey(delK, mAlias);
     if (k) deletedProjectKeys.add(k);
   }
 
   const prevUnloadedMap = snapshotUnloadedMap(rawDomainState().threads);
-  let updatedHostThreads = {};
+  const updatedHostThreads: Record<string, ThreadMeta> = {};
   mutateState((d) => {
     for (const [k, v] of Object.entries(d.projects)) {
       if ((v?.machine ?? null) === mAlias || deletedProjectKeys.has(k)) delete d.projects[k];
@@ -2892,27 +3164,29 @@ function applySingleMachineSnapshot(coreId, mSnap) {
       }
     }
 
-    for (const pRec of Object.values(mSnap.projects || {})) {
+    for (const pRec of Object.values((mSnap.projects || {}) as Record<string, any>)) {
       if (!pRec?.folder) continue;
       const pKey = projectStorageKey(mAlias, pRec.folder);
       d.projects[pKey] = { ...pRec, key: pKey, machine: mAlias };
     }
-    const hostThreadKeys = new Set();
-    for (const [rawId, tRec] of Object.entries(mSnap.threads || {})) {
+    const hostThreadKeys = new Set<string>();
+    for (const [rawId, tRec] of Object.entries((mSnap.threads || {}) as Record<string, any>)) {
       if (!tRec) continue;
       const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, tRec.id || rawId);
-      const snapObj = tRec.snapshot ? { ...tRec.snapshot, machine: isLocal ? (tRec.snapshot.machine ?? null) : mAlias } : tRec.snapshot;
+      const snapObj = tRec.snapshot
+        ? { ...tRec.snapshot, machine: isLocal ? (tRec.snapshot.machine ?? null) : mAlias }
+        : tRec.snapshot;
       const mergedRec = { ...tRec, id: tabKey, snapshot: snapObj };
       d.threads[tabKey] = mergedRec;
       updatedHostThreads[tabKey] = mergedRec;
       hostThreadKeys.add(tabKey);
     }
     syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostThreadKeys);
-    for (const gRec of Object.values(mSnap.git_cache || {})) {
+    for (const gRec of Object.values((mSnap.git_cache || {}) as Record<string, any>)) {
       if (!gRec?.cwd) continue;
       d.gitCache[locKey(mAlias, gRec.cwd)] = { ...gRec, machine: mAlias };
     }
-    for (const prRec of Object.values(mSnap.pr_cache || {})) {
+    for (const prRec of Object.values((mSnap.pr_cache || {}) as Record<string, any>)) {
       if (!prRec?.root || !prRec?.branch) continue;
       d.prCache[prCacheKey(mAlias, prRec.root, prRec.branch)] = { ...prRec, machine: mAlias };
     }
@@ -2932,7 +3206,7 @@ function applySingleMachineSnapshot(coreId, mSnap) {
           ? aliasProjectKeysInSettingsObj(mSnap.settings_overrides, mk)
           : effAliased;
       mergeSyncedSettingsIntoShared(
-        shared("keep.syncedSettings") || {},
+        (shared("keep.syncedSettings") as Record<string, any> | null) || {},
         { [mk]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS) },
         { [mk]: effAliased }
       );
@@ -2940,10 +3214,10 @@ function applySingleMachineSnapshot(coreId, mSnap) {
   }
 }
 
-function applyStatePatchEvent(ev) {
+function applyStatePatchEvent(ev: Record<string, any>): void {
   const data = ev?.data || {};
   const cid = ev?.core_id || data.core_id || null;
-  const mAlias = data.machine ?? null;
+  const mAlias: string | null = data.machine ?? null;
   const kind = data.kind;
   const entityId = data.entity_id || "";
   const payload = data.payload;
@@ -2966,7 +3240,7 @@ function applyStatePatchEvent(ev) {
             ? aliasProjectKeysInSettingsObj(__settingsOverrides, mk)
             : effAliased;
         mergeSyncedSettingsIntoShared(
-          shared("keep.syncedSettings") || {},
+          (shared("keep.syncedSettings") as Record<string, any> | null) || {},
           { [mk]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS) },
           { [mk]: effAliased }
         );
@@ -2977,11 +3251,15 @@ function applyStatePatchEvent(ev) {
 
   const tabKey =
     kind === "upsert_thread" && payload
-      ? (mAlias ? remoteScopedTabKey(mAlias, payload.id || entityId) : (payload.id || entityId))
+      ? mAlias
+        ? remoteScopedTabKey(mAlias, payload.id || entityId)
+        : payload.id || entityId
       : kind === "delete_thread"
-        ? (mAlias ? remoteScopedTabKey(mAlias, entityId) : entityId)
+        ? mAlias
+          ? remoteScopedTabKey(mAlias, entityId)
+          : entityId
         : null;
-  const prevThreadMeta = tabKey ? (rawDomainState().threads?.[tabKey] || getState().threads?.[tabKey]) : null;
+  const prevThreadMeta = tabKey ? rawDomainState().threads?.[tabKey] || getState().threads?.[tabKey] : null;
 
   mutateState((d) => {
     if (kind === "upsert_project" && payload?.folder) {
@@ -3030,7 +3308,11 @@ function applyStatePatchEvent(ev) {
 
   if (tabKey && ((kind === "upsert_thread" && !payload?.unloaded) || kind === "delete_thread")) {
     const curUi = getUi();
-    if (curUi.resumingByTab?.[tabKey] || curUi.unloadingByTab?.[tabKey] || (kind === "delete_thread" && curUi.viewingSettledTab === tabKey)) {
+    if (
+      curUi.resumingByTab?.[tabKey] ||
+      curUi.unloadingByTab?.[tabKey] ||
+      (kind === "delete_thread" && curUi.viewingSettledTab === tabKey)
+    ) {
       mutateUi((u) => {
         if (u.resumingByTab) delete u.resumingByTab[tabKey];
         if (u.unloadingByTab) delete u.unloadingByTab[tabKey];
@@ -3040,7 +3322,10 @@ function applyStatePatchEvent(ev) {
   }
 }
 
-async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
+async function syncSnapshotFromDaemon(
+  cx: KeepCx | Record<string, any> | null = null,
+  { forceFull = false }: { forceFull?: boolean } = {}
+): Promise<void> {
   if (!_daemonClient || !_daemonClient.isConnected()) return;
   if (_daemonSnapshotPromise) return _daemonSnapshotPromise;
   _daemonSnapshotPromise = (async () => {
@@ -3051,9 +3336,15 @@ async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
       const lastSeq = localCid ? _lastSeqByCore.get(localCid) : undefined;
       let didDeltaLocal = false;
 
-      if (!forceFull && localCid && localCid === _lastSyncedLocalCoreId && Number.isFinite(lastSeq) && lastSeq > 0) {
+      if (
+        !forceFull &&
+        localCid &&
+        localCid === _lastSyncedLocalCoreId &&
+        Number.isFinite(lastSeq) &&
+        (lastSeq ?? 0) > 0
+      ) {
         try {
-          const deltaRes = await _daemonClient.syncSince(null, lastSeq);
+          const deltaRes = (await _daemonClient.syncSince(null, lastSeq)) as Record<string, any> | null;
           if (deltaRes?.mode === "delta" && Array.isArray(deltaRes.events)) {
             const evCid = deltaRes.core_id || localCid;
             for (const ev of deltaRes.events) {
@@ -3087,16 +3378,17 @@ async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
         const connectedPeers = getDaemonPeers().filter(
           (p) => p?.name && p.state === "connected" && !p.protocol_mismatch
         );
-        if (connectedPeers.length > 0) {
+        if (connectedPeers.length > 0 && _daemonClient) {
+          const client = _daemonClient;
           await Promise.all(
             connectedPeers.map((peer) =>
-              _daemonClient
+              client
                 .getSnapshot({ machine: peer.name })
-                .then((res) => {
+                .then((res: Record<string, any>) => {
                   if (res?.snapshot) {
                     applySingleMachineSnapshot(res.core_id || peer.core_id, res.snapshot);
                   } else if (res?.machines) {
-                    for (const [cid, ms] of Object.entries(res.machines)) {
+                    for (const [cid, ms] of Object.entries(res.machines as Record<string, any>)) {
                       if (ms && ms.machine) applySingleMachineSnapshot(cid, ms);
                     }
                   }
@@ -3107,7 +3399,7 @@ async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
         }
         refreshDaemonPeers().catch(() => {});
       } else {
-        const snapRes = await _daemonClient.getSnapshot(null);
+        const snapRes = (await _daemonClient.getSnapshot(null)) as Record<string, any> | null;
         applyServerFullSnapshot(snapRes);
         _syncedMachines.add("local");
       }
@@ -3156,7 +3448,7 @@ async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
         applyStatePatchEvent(ev);
       }
       if (gapDetected && _daemonClient && _daemonClient.isConnected()) {
-        const resyncSnap = await _daemonClient.getSnapshot(null).catch(() => null);
+        const resyncSnap = (await _daemonClient.getSnapshot(null).catch(() => null)) as Record<string, any> | null;
         if (resyncSnap) applyServerFullSnapshot(resyncSnap);
       }
 
@@ -3166,7 +3458,8 @@ async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
       sweepUiFlightHints();
       syncHostChrome();
       cx?.notify?.();
-    } catch {} finally {
+    } catch {
+    } finally {
       _syncBuffering = false;
       _bufferedSyncEvents = [];
       _daemonSnapshotPromise = null;
@@ -3175,7 +3468,7 @@ async function syncSnapshotFromDaemon(cx = null, { forceFull = false } = {}) {
   return _daemonSnapshotPromise;
 }
 
-export function markTabSeen(tabId, seenTurn = 0) {
+export function markTabSeen(tabId: string | null | undefined, seenTurn = 0): void {
   if (!tabId || (typeof checking === "function" && checking())) return;
   const meta = getState().threads?.[tabId];
   const nextSeen = Math.max(Number(seenTurn) || 0, meta?.lastTurn || 0);
@@ -3183,29 +3476,34 @@ export function markTabSeen(tabId, seenTurn = 0) {
   const m = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.mark_seen",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(m)), tab_id: wireTabIdForMachine(tabId, m), seen_turn: nextSeen },
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(m)),
+      tab_id: wireTabIdForMachine(tabId, m),
+      seen_turn: nextSeen,
+    },
     threadKey: tabId,
     patch: { unread: false, seenTurn: nextSeen },
     dedupeKey: `mark_seen:${tabId}`,
   });
 }
 
-export function checkPendingDaemonReconnect() {
+export function checkPendingDaemonReconnect(): void {
   if (!_daemonSyncOwner || !_daemonClient) return;
-  const reqTs = Number(shared("keep.daemonReconnectReq")?.ts) || 0;
+  const req = shared("keep.daemonReconnectReq") as { ts?: number } | null | undefined;
+  const reqTs = Number(req?.ts) || 0;
   if (reqTs > _lastHandledReconnectTs) {
     _lastHandledReconnectTs = reqTs;
     _daemonClient.reconnect().catch(() => {});
   }
 }
 
-let _localStartPromise = null;
+let _localStartPromise: Promise<boolean> | null = null;
 
-export function localDaemonExeCandidates() {
+export function localDaemonExeCandidates(): string[] {
   const h = typeof home === "function" ? String(home() || "").replace(/[\\/]+$/, "") : "";
   const appDir = typeof appHome === "function" ? String(appHome() || "").replace(/[\\/]+$/, "") : "";
   const plat = hostWindow()?.platform || "macos";
-  const raw = [];
+  const raw: string[] = [];
   if (plat === "windows") {
     if (appDir) raw.push(`${appDir}\\bin\\herdr-keepd.exe`, `${appDir}/bin/herdr-keepd.exe`);
     if (h) raw.push(`${h}\\.local\\bin\\herdr-keepd.exe`);
@@ -3233,7 +3531,13 @@ export function localDaemonExeCandidates() {
   return [...new Set(raw.filter(Boolean))];
 }
 
-export async function maybeAutoStartLocalDaemon({ force = false, session = null } = {}) {
+export async function maybeAutoStartLocalDaemon({
+  force = false,
+  session = null,
+}: {
+  force?: boolean;
+  session?: string | null;
+} = {}): Promise<boolean> {
   if (typeof checking === "function" && checking()) return false;
   if (_localStartPromise) return await _localStartPromise;
   const now = Date.now();
@@ -3246,7 +3550,7 @@ export async function maybeAutoStartLocalDaemon({ force = false, session = null 
       const args = ["serve", "--daemon", "--managed-by-app", "--session", sess];
       let started = false;
       for (const exe of localDaemonExeCandidates()) {
-        const res = await exec(exe, args, { timeout: 10000 }).catch(() => ({ code: -1 }));
+        const res = await exec(exe, args, { timeout: 10000 } as any).catch(() => ({ code: -1 }));
         if (res?.code === 0) {
           started = true;
           break;
@@ -3264,7 +3568,7 @@ export async function maybeAutoStartLocalDaemon({ force = false, session = null 
   return await _localStartPromise;
 }
 
-export function startDaemonSync(cx = null) {
+export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null): void {
   if (typeof checking === "function" && checking()) return;
   stopDaemonSync({ disconnect: true });
   _daemonSyncOwner = true;
@@ -3365,7 +3669,7 @@ export function startDaemonSync(cx = null) {
   _daemonClient.connect().catch(() => {});
 }
 
-export function stopDaemonSync({ disconnect = true } = {}) {
+export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } = {}): void {
   _daemonSyncOwner = false;
   setShared(HEADER_OWNER_SHARED_KEY, null);
   setShared(ACTION_QUEUE_SHARED_KEY, []);
@@ -3374,8 +3678,12 @@ export function stopDaemonSync({ disconnect = true } = {}) {
   clearOutboxRetryTimer();
   clearTransientIdleTimer();
   clearSyncTimerProvider();
-  try { _syncUnsubStatus?.(); } catch {}
-  try { _syncUnsubEvent?.(); } catch {}
+  try {
+    _syncUnsubStatus?.();
+  } catch {}
+  try {
+    _syncUnsubEvent?.();
+  } catch {}
   _syncUnsubStatus = null;
   _syncUnsubEvent = null;
   _syncBuffering = false;
@@ -3403,13 +3711,14 @@ export function stopDaemonSync({ disconnect = true } = {}) {
   }
 }
 
-export async function reconnectDaemon() {
+export async function reconnectDaemon(): Promise<KeepClientStatusInfo | null> {
   if (typeof checking === "function" && checking()) return null;
   const reqTs = Date.now();
   setShared("keep.daemonReconnectReq", { ts: reqTs });
   if (_daemonSyncOwner && _daemonClient) {
     _lastHandledReconnectTs = reqTs;
-    return _daemonClient.reconnect().catch(() => getDaemonStatus());
+    await _daemonClient.reconnect().catch(() => null);
+    return getDaemonStatus();
   }
   try {
     run("keep-header.reconnect_daemon");
@@ -3417,9 +3726,9 @@ export async function reconnectDaemon() {
   return getDaemonStatus();
 }
 
-export async function refreshDaemonPeers() {
+export async function refreshDaemonPeers(): Promise<DaemonPeer[]> {
   if (typeof checking === "function" && checking()) return [];
-  const res = await sendDaemonRpc((c) => c.refreshPeers()).catch(() => null);
+  const res = (await sendDaemonRpc((c) => c.refreshPeers()).catch(() => null)) as Record<string, any> | null;
   if (Array.isArray(res?.peers)) {
     setShared("keep.daemonPeers", res.peers);
     return res.peers;
@@ -3427,7 +3736,7 @@ export async function refreshDaemonPeers() {
   return getDaemonPeers();
 }
 
-const DEFAULT_UI_STATE = {
+const DEFAULT_UI_STATE: KeepUiState = {
   searchQuery: "",
   projectFilter: null,
   settledVisibleCount: 10,
@@ -3443,7 +3752,7 @@ const DEFAULT_UI_STATE = {
   unloadingByTab: {},
 };
 
-function normalizeUiState(rawUi) {
+function normalizeUiState(rawUi: any): KeepUiState {
   const src = rawUi && typeof rawUi === "object" ? rawUi : {};
   return {
     ...DEFAULT_UI_STATE,
@@ -3457,14 +3766,14 @@ function normalizeUiState(rawUi) {
   };
 }
 
-export function getUi() {
+export function getUi(): KeepUiState {
   const uiRaw = shared("keep.ui");
   if (uiRaw && typeof uiRaw === "object") return normalizeUiState(uiRaw);
-  const legacyUi = shared("keep.state")?.ui;
+  const legacyUi = (shared("keep.state") as Record<string, any> | null | undefined)?.ui;
   return normalizeUiState(legacyUi);
 }
 
-export function mutateUi(fn) {
+export function mutateUi(fn: (draft: KeepUiState) => KeepUiState | void): KeepUiState {
   const draft = getUi();
   const res = fn(draft);
   const next = normalizeUiState(res === undefined ? draft : res);
@@ -3472,8 +3781,15 @@ export function mutateUi(fn) {
   return next;
 }
 
-function rawDomainState() {
-  const raw = shared("keep.state");
+function rawDomainState(): {
+  threads: Record<string, ThreadMeta>;
+  projects: Record<string, ProjectMeta>;
+  cleanup: KeepState["cleanup"];
+  prCache: Record<string, any>;
+  gitCache: Record<string, any>;
+  machines: any[];
+} {
+  const raw = shared("keep.state") as Record<string, any> | null | undefined;
   if (raw && typeof raw === "object") {
     return {
       threads: raw.threads && typeof raw.threads === "object" ? raw.threads : {},
@@ -3494,7 +3810,7 @@ function rawDomainState() {
   };
 }
 
-export function getState() {
+export function getState(): KeepState {
   const raw = rawDomainState();
   const ui = getUi();
   const { threads, projects } = projectWithOutbox(raw.threads, raw.projects, readRpcOutbox(), ui);
@@ -3509,8 +3825,8 @@ export function getState() {
   };
 }
 
-function cloneThreadsMap(raw) {
-  const out = {};
+function cloneThreadsMap(raw: Record<string, ThreadMeta> | null | undefined): Record<string, ThreadMeta> {
+  const out: Record<string, ThreadMeta> = {};
   if (!raw || typeof raw !== "object") return out;
   for (const k of Object.keys(raw)) {
     const v = raw[k];
@@ -3523,8 +3839,8 @@ function cloneThreadsMap(raw) {
   return out;
 }
 
-function cloneShallowMap(raw) {
-  const out = {};
+function cloneShallowMap<T extends Record<string, any>>(raw: T | null | undefined): Record<string, any> {
+  const out: Record<string, any> = {};
   if (!raw || typeof raw !== "object") return out;
   for (const k of Object.keys(raw)) {
     const v = raw[k];
@@ -3533,11 +3849,11 @@ function cloneShallowMap(raw) {
   return out;
 }
 
-export function mutateState(fn) {
+export function mutateState(fn: (draft: KeepState) => KeepState | void): KeepState {
   const raw = rawDomainState();
   const startUi = getUi();
   const uiSnapshot = JSON.stringify(startUi);
-  const draft = {
+  const draft: KeepState = {
     threads: cloneThreadsMap(raw.threads),
     projects: cloneShallowMap(raw.projects),
     ui: normalizeUiState(startUi),
@@ -3563,21 +3879,31 @@ export function mutateState(fn) {
   return { ...cleanState, ui: getUi() };
 }
 
-export function batchMutateCache({ gitUpdates = null, prUpdates = null } = {}) {
+export function batchMutateCache({
+  gitUpdates = null,
+  prUpdates = null,
+}: {
+  gitUpdates?: Record<string, any> | null;
+  prUpdates?: Record<string, any> | null;
+} = {}): KeepState | null {
   const gitKeys = gitUpdates ? Object.keys(gitUpdates) : [];
   const prKeys = prUpdates ? Object.keys(prUpdates) : [];
   if (gitKeys.length === 0 && prKeys.length === 0) return null;
   return mutateState((d) => {
-    for (const k of gitKeys) d.gitCache[k] = gitUpdates[k];
-    for (const k of prKeys) d.prCache[k] = prUpdates[k];
+    if (gitUpdates) {
+      for (const k of gitKeys) d.gitCache[k] = gitUpdates[k];
+    }
+    if (prUpdates) {
+      for (const k of prKeys) d.prCache[k] = prUpdates[k];
+    }
   });
 }
 
-export function setUi(patch) {
+export function setUi(patch: Partial<KeepUiState> | null | undefined): KeepUiState {
   return mutateUi((ui) => ({ ...ui, ...(patch || {}) }));
 }
 
-export function syncToastTimer(cx = null) {
+export function syncToastTimer(cx: KeepCx | Record<string, any> | null = null): void {
   if (typeof checking === "function" && checking()) return;
   const toast = getUi().toast;
   if (!toast) {
@@ -3592,7 +3918,9 @@ export function syncToastTimer(cx = null) {
   const remaining = expiresAt - Date.now();
   if (remaining <= 0) {
     clearToast();
-    try { cx?.notify?.(); } catch {}
+    try {
+      cx?.notify?.();
+    } catch {}
     return;
   }
   if (_cancelToastTimer && _toastScheduledId === toast.id) return;
@@ -3609,14 +3937,16 @@ export function syncToastTimer(cx = null) {
       _toastScheduledId = null;
       if (getUi().toast?.id === tid) {
         clearToast();
-        try { cx?.notify?.(); } catch {}
+        try {
+          cx?.notify?.();
+        } catch {}
       }
     },
     cx ? makeTimerProviderFromCx(cx) : null
   );
 }
 
-export function showToast(message, undoAction = null) {
+export function showToast(message: string, undoAction: Record<string, any> | null = null): void {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   if (_cancelToastTimer) {
     _cancelToastTimer();
@@ -3628,7 +3958,7 @@ export function showToast(message, undoAction = null) {
   syncToastTimer(null);
 }
 
-export function clearToast() {
+export function clearToast(): void {
   if (_cancelToastTimer) {
     _cancelToastTimer();
     _cancelToastTimer = null;
@@ -3637,10 +3967,10 @@ export function clearToast() {
   setUi({ toast: null });
 }
 
-export function formatReasonCode(code) {
+export function formatReasonCode(code: string | null | undefined): string {
   const s = String(code || "").trim();
   if (!s) return "";
-  const map = {
+  const map: Record<string, string> = {
     manual: "reason.manual",
     pr_dialog: "reason.prDialog",
     pr_merged: "reason.prMerged",
@@ -3669,7 +3999,10 @@ export function formatReasonCode(code) {
   return s.replace(/_/g, " ");
 }
 
-export function formatDaemonError(err, machine = null) {
+export function formatDaemonError(
+  err: { code?: string; message?: string } | null | undefined,
+  machine: string | null = null
+): string {
   const code = typeof err?.code === "string" ? err.code : "";
   const host = machine || formatLocalMachineScope();
   if (code === "unauthorized") return t("banner.unauthorizedMsg");
@@ -3680,13 +4013,31 @@ export function formatDaemonError(err, machine = null) {
       reason: err?.message || code,
     });
   }
-  if (code === "peer_offline" || code === "target_offline" || code === "daemon_offline" || code === "connect_failed" || code === "disconnected") {
+  if (
+    code === "peer_offline" ||
+    code === "target_offline" ||
+    code === "daemon_offline" ||
+    code === "connect_failed" ||
+    code === "disconnected"
+  ) {
     return t("daemon.offlineOn", { host });
   }
   return err?.message || formatReasonCode(code) || t("daemon.offlineOn", { host });
 }
 
-export function resolveTabContext(tabId, { exactFirst = true, machine = null } = {}) {
+export interface TabContext {
+  tabId: string;
+  meta: ThreadMeta | null;
+  space: any | null;
+  tab: any | null;
+  machine: string | null;
+  panes: any[];
+}
+
+export function resolveTabContext(
+  tabId: string | null | undefined,
+  { exactFirst = true, machine = null }: { exactFirst?: boolean; machine?: string | null } = {}
+): TabContext {
   const st = getState();
   const allSpaces = spaces();
   const allPanes = panes();
@@ -3694,11 +4045,11 @@ export function resolveTabContext(tabId, { exactFirst = true, machine = null } =
   if (!sId) return { tabId: "", meta: null, space: null, tab: null, machine: machine || null, panes: [] };
   const norm = normalizeTabId(sId);
 
-  let space = null;
-  let tab = null;
+  let space: any | null = null;
+  let tab: any | null = null;
   if (exactFirst) {
     for (const sp of allSpaces) {
-      if (machine && (sp.machine ?? null) !== machine) continue;
+      if (machine && ((sp as any).machine ?? null) !== machine) continue;
       const foundTab = (sp.tabs || []).find((tb) => tb.id === sId);
       if (foundTab) {
         space = sp;
@@ -3709,7 +4060,7 @@ export function resolveTabContext(tabId, { exactFirst = true, machine = null } =
   }
   if (!tab) {
     for (const sp of allSpaces) {
-      if (machine && (sp.machine ?? null) !== machine) continue;
+      if (machine && ((sp as any).machine ?? null) !== machine) continue;
       const foundTab = (sp.tabs || []).find((tb) => tb.id === sId || normalizeTabId(tb.id) === norm);
       if (foundTab) {
         space = sp;
@@ -3718,7 +4069,9 @@ export function resolveTabContext(tabId, { exactFirst = true, machine = null } =
       }
     }
   }
-  const effMachine = space ? (space.machine ?? null) : (machine || (sId.includes("/") ? sId.slice(0, sId.indexOf("/")) : null));
+  const effMachine: string | null = space
+    ? (space.machine ?? null)
+    : machine || (sId.includes("/") ? sId.slice(0, sId.indexOf("/")) : null);
   let meta = st.threads?.[sId] || null;
   if (!meta && effMachine) {
     meta = st.threads?.[remoteScopedTabKey(effMachine, norm)] || null;
@@ -3737,7 +4090,11 @@ export function resolveTabContext(tabId, { exactFirst = true, machine = null } =
   }
   const tabKey = tab?.id || meta?.id || sId;
   const tabPanes = allPanes.filter(
-    (p) => p && (p.tab === tabKey || (p.tab === sId) || (normalizeTabId(p.tab) === norm && (!effMachine || !p.tab.includes("/") || p.tab.startsWith(`${effMachine}/`))))
+    (p) =>
+      p &&
+      (p.tab === tabKey ||
+        p.tab === sId ||
+        (normalizeTabId(p.tab) === norm && (!effMachine || !p.tab.includes("/") || p.tab.startsWith(`${effMachine}/`))))
   );
   return {
     tabId: tabKey,
@@ -3749,11 +4106,25 @@ export function resolveTabContext(tabId, { exactFirst = true, machine = null } =
   };
 }
 
-export function computeBannerModel(stArg = null, focusArg = null, spacesArg = null, panesArg = null) {
+export interface BannerModel {
+  visible: boolean;
+  kind: string | null;
+  daemonStatus: KeepClientStatusInfo;
+  problemPeer: DaemonPeer | null;
+  problemPeerAlertKey: string | null;
+  threadBanner: { kind: string; tabId: string; meta: ThreadMeta; isUnloaded?: boolean; until?: number } | null;
+}
+
+export function computeBannerModel(
+  stArg: KeepState | null = null,
+  focusArg: Record<string, any> | null = null,
+  spacesArg: any[] | null = null,
+  panesArg: any[] | null = null
+): BannerModel {
   const nextState = stArg || getState();
   const activeFocused = focusArg || focused();
   const allSpaces = spacesArg || spaces();
-  const allPanes = Array.isArray(panesArg) ? panesArg : (typeof panes === "function" ? panes() : []);
+  const allPanes = Array.isArray(panesArg) ? panesArg : typeof panes === "function" ? panes() : [];
   const now = Date.now();
   const dStatus = getDaemonStatus();
   const dPeers = getDaemonPeers();
@@ -3763,8 +4134,8 @@ export function computeBannerModel(stArg = null, focusArg = null, spacesArg = nu
   const curMeta = ctx?.meta || (activeFocused?.tab ? nextState.threads?.[activeFocused.tab] : null);
   const activeSpace =
     ctx?.space ||
-    (activeFocused?.tab ? allSpaces.find((sp) => sp.tabs?.some((tb) => tb.id === activeFocused.tab)) : null);
-  const activeMachine = activeSpace?.machine ?? curMeta?.snapshot?.machine ?? null;
+    (activeFocused?.tab ? allSpaces.find((sp) => sp.tabs?.some((tb: any) => tb.id === activeFocused.tab)) : null);
+  const activeMachine: string | null = activeSpace?.machine ?? curMeta?.snapshot?.machine ?? null;
 
   const isUnauthorized = dStatus.status === "error" && dStatus.errorCode === "unauthorized";
   const isIncompatible = dStatus.status === "incompatible";
@@ -3775,7 +4146,8 @@ export function computeBannerModel(stArg = null, focusArg = null, spacesArg = nu
     (dStatus.status === "disconnected" || (dStatus.status === "connecting" && Boolean(dStatus.lastFailure))) &&
     (activeFailCode === "daemon_offline" || activeFailCode === "connect_failed" || activeFailCode === "disconnected");
 
-  const peerAlertKey = (p) => `${p?.core_id || p?.name || "peer"}:${p?.state || ""}:${p?.error_code || ""}`;
+  const peerAlertKey = (p: DaemonPeer | null | undefined) =>
+    `${p?.core_id || p?.name || "peer"}:${p?.state || ""}:${p?.error_code || ""}`;
   const problemPeer =
     dPeers.find((p) => {
       if (p?.protocol_mismatch || p?.state === "not_installed" || p?.error_code === "not_installed") {
@@ -3792,7 +4164,7 @@ export function computeBannerModel(stArg = null, focusArg = null, spacesArg = nu
     }) || null;
 
   const tabHasDormantPane = Boolean(activeFocused?.tab && paneTabHasDormant(allPanes, activeFocused.tab));
-  let threadBanner = null;
+  let threadBanner: BannerModel["threadBanner"] = null;
   if (curMeta && activeFocused?.tab) {
     if (curMeta.wokeFromSnooze) {
       threadBanner = { kind: "woke", tabId: activeFocused.tab, meta: curMeta, isUnloaded: Boolean(curMeta.unloaded) };
@@ -3803,7 +4175,7 @@ export function computeBannerModel(stArg = null, focusArg = null, spacesArg = nu
     }
   }
 
-  let kind = null;
+  let kind: string | null = null;
   if (isUnauthorized) kind = "unauthorized";
   else if (isIncompatible) kind = "incompatible";
   else if (isDaemonDisconnected) kind = "disconnected";
@@ -3826,7 +4198,10 @@ export function computeBannerModel(stArg = null, focusArg = null, spacesArg = nu
 
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 
-export function computeSnoozePresetTimestamp(preset, nowMs = Date.now()) {
+export function computeSnoozePresetTimestamp(
+  preset: SnoozePreset | null | undefined,
+  nowMs = Date.now()
+): number | null {
   if (!preset || typeof preset !== "object") return null;
   if (preset.kind === "after") {
     const mins = Math.max(1, Math.min(43200, Number(preset.minutes) || 60));
@@ -3847,7 +4222,8 @@ export function computeSnoozePresetTimestamp(preset, nowMs = Date.now()) {
       target.setDate(target.getDate() + 1);
       return target.getTime();
     }
-    const wantDay = typeof preset.day === "number" ? preset.day : WEEKDAYS.indexOf(String(preset.day || "monday").toLowerCase());
+    const wantDay =
+      typeof preset.day === "number" ? preset.day : WEEKDAYS.indexOf(String(preset.day || "monday").toLowerCase());
     const dIdx = wantDay >= 0 ? wantDay : 1;
     let delta = (dIdx - base.getDay() + 7) % 7;
     if (delta === 0 && target.getTime() <= nowMs + 30000) delta = 7;
@@ -3857,7 +4233,7 @@ export function computeSnoozePresetTimestamp(preset, nowMs = Date.now()) {
   return null;
 }
 
-export function formatTimeClock(ts, fmt = "relative") {
+export function formatTimeClock(ts: number, fmt = "relative"): string {
   const d = new Date(ts);
   const hh = d.getHours();
   const mm = String(d.getMinutes()).padStart(2, "0");
@@ -3867,7 +4243,19 @@ export function formatTimeClock(ts, fmt = "relative") {
   return t("time.clock12", { ampm, h: h12, mm });
 }
 
-export function formatSnoozePresetItem(preset, nowMs = Date.now(), fmt = "relative") {
+export interface FormattedSnoozePresetItem {
+  preset: SnoozePreset;
+  until: number;
+  label: string;
+  sub: string;
+  minuteKey: number;
+}
+
+export function formatSnoozePresetItem(
+  preset: SnoozePreset,
+  nowMs = Date.now(),
+  fmt = "relative"
+): FormattedSnoozePresetItem | null {
   const until = computeSnoozePresetTimestamp(preset, nowMs);
   if (!until) return null;
   const target = new Date(until);
@@ -3903,14 +4291,19 @@ export function formatSnoozePresetItem(preset, nowMs = Date.now(), fmt = "relati
     label = t(`snooze.day${target.getDay()}`);
   }
 
-  const sub = dayDiff === 0 ? timeStr : t("snooze.subDayTime", { day: t(`snooze.short${target.getDay()}`), time: timeStr });
+  const sub =
+    dayDiff === 0 ? timeStr : t("snooze.subDayTime", { day: t(`snooze.short${target.getDay()}`), time: timeStr });
   return { preset, until, label, sub, minuteKey: Math.floor(until / 60000) };
 }
 
-export function buildSnoozePresetOptions(presets, nowMs = Date.now(), fmt = "relative") {
+export function buildSnoozePresetOptions(
+  presets: SnoozePreset[] | null | undefined,
+  nowMs = Date.now(),
+  fmt = "relative"
+): FormattedSnoozePresetItem[] {
   const list = Array.isArray(presets) ? presets : DEFAULT_SNOOZE_PRESETS;
-  const items = [];
-  const seen = new Set();
+  const items: FormattedSnoozePresetItem[] = [];
+  const seen = new Set<number>();
   for (const p of list.slice(0, 8)) {
     const item = formatSnoozePresetItem(p, nowMs, fmt);
     if (!item) continue;
@@ -3922,7 +4315,7 @@ export function buildSnoozePresetOptions(presets, nowMs = Date.now(), fmt = "rel
   return items;
 }
 
-export function formatRelativeAge(ts, fmt = "relative", nowMs = Date.now()) {
+export function formatRelativeAge(ts: number | null | undefined, fmt = "relative", nowMs = Date.now()): string {
   if (!ts) return "";
   if (fmt === "12h" || fmt === "24h" || fmt === "locale") {
     return formatTimeClock(ts, fmt === "locale" ? "12h" : fmt);
@@ -3938,7 +4331,7 @@ export function formatRelativeAge(ts, fmt = "relative", nowMs = Date.now()) {
   return t("time.month", { n: Math.floor(days / 30) });
 }
 
-export function formatTimeLeft(ms) {
+export function formatTimeLeft(ms: number): string {
   if (ms <= 0) return t("time.min", { n: 0 });
   const mins = Math.ceil(ms / 60000);
   if (mins < 60) return t("time.min", { n: mins });
@@ -3950,7 +4343,7 @@ export function formatTimeLeft(ms) {
   return remH > 0 ? t("time.dayHour", { d: days, h: remH }) : t("time.day", { n: days });
 }
 
-export function formatDurationCompact(ms) {
+export function formatDurationCompact(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   if (s < 60) return t("time.sec", { n: s });
   const m = Math.floor(s / 60);
@@ -3962,7 +4355,7 @@ export function formatDurationCompact(ms) {
 // Exact Herdr Keep State Machine: Status priority & Shelf classification
 // =========================================================================
 
-const STATUS_RANK = {
+const STATUS_RANK: Record<string, number> = {
   pending_approval: 9,
   awaiting_input: 8,
   working: 7,
@@ -3974,17 +4367,23 @@ const STATUS_RANK = {
   idle: 1,
 };
 
-export function readProgramMeta(raw) {
+export function readProgramMeta(raw: any): { key: string; name: string; shell: boolean; agent: boolean } {
   if (!raw) return { key: "", name: "", shell: false, agent: false };
   if (typeof raw === "object") {
     return {
-      key: String(raw.key || "").trim().toLowerCase(),
-      name: String(raw.name || "").trim().toLowerCase(),
+      key: String(raw.key || "")
+        .trim()
+        .toLowerCase(),
+      name: String(raw.name || "")
+        .trim()
+        .toLowerCase(),
       shell: Boolean(raw.shell),
       agent: Boolean(raw.agent),
     };
   }
-  const s = String(raw || "").trim().toLowerCase();
+  const s = String(raw || "")
+    .trim()
+    .toLowerCase();
   const base = s.split(/\s+/)[0]?.split(/[\\/]/).pop() || "";
   const isShell =
     s === "shell" ||
@@ -4000,10 +4399,15 @@ export function readProgramMeta(raw) {
   return { key: s, name: base || s, shell: isShell, agent: Boolean(detectAgentKind(s)) };
 }
 
-export function pickHighestStatus(panesOfTab, termMap, agentMap = null, tab = null) {
-  let best = null;
+export function pickHighestStatus(
+  panesOfTab: any[],
+  termMap: Map<string, any>,
+  agentMap: Map<string, any> | null = null,
+  tab: any = null
+): { status: string | null; agentKind: string | null; maxTurn: number } {
+  let best: string | null = null;
   let bestRank = 0;
-  let bestAgent = null;
+  let bestAgent: string | null = null;
   let bestAgentPriority = -1;
   let maxTurn = 0;
   for (const p of panesOfTab || []) {
@@ -4012,9 +4416,11 @@ export function pickHighestStatus(panesOfTab, termMap, agentMap = null, tab = nu
     if (term?.turn && term.turn > maxTurn) maxTurn = term.turn;
     const rawTermSt = typeof term?.status === "object" && term?.status !== null ? term.status.state : term?.status;
     const st = agent?.status ?? p?.status ?? rawTermSt ?? null;
-    const statusKindRaw = String(term?.status_kind ?? term?.status?.kind ?? agent?.status_kind ?? "").trim().toLowerCase();
+    const statusKindRaw = String(term?.status_kind ?? term?.status?.kind ?? agent?.status_kind ?? "")
+      .trim()
+      .toLowerCase();
     const state = term?.state || "live";
-    let norm = null;
+    let norm: string | null = null;
     if (
       (state === "finished" || (term?.exit_code != null && term.exit_code > 0) || term?.reason === "failed") &&
       term?.exit_code &&
@@ -4039,7 +4445,7 @@ export function pickHighestStatus(panesOfTab, termMap, agentMap = null, tab = nu
     const pProg = readProgramMeta(p?.program);
     const tProg = readProgramMeta(term?.program);
     const paneHasLiveAgentStatus = Boolean(agent) || (Boolean(st) && st !== "idle" && state !== "finished");
-    let detected = null;
+    let detected: string | null = null;
     if (!paneHasLiveAgentStatus && (pProg.shell || tProg.shell) && !pProg.agent && !tProg.agent) {
       detected = "shell";
     } else {
@@ -4080,28 +4486,32 @@ export function pickHighestStatus(panesOfTab, termMap, agentMap = null, tab = nu
 // Multi-Machine Helpers & Remote Path / Directory Discovery
 // =========================================================================
 
-export function locKey(machine, path) {
+export function locKey(machine: string | null | undefined, path: string | null | undefined): string {
   return `${machine || "local"}::${path || ""}`;
 }
 
-export function prCacheKey(machine, root, branch) {
+export function prCacheKey(
+  machine: string | null | undefined,
+  root: string | null | undefined,
+  branch: string | null | undefined
+): string {
   return `${machine || "local"}::${root || ""}:${branch || ""}`;
 }
 
-export function spaceMachine(spaceOrTabId) {
+export function spaceMachine(spaceOrTabId: any): string | null {
   if (!spaceOrTabId) return null;
   if (typeof spaceOrTabId === "object") return spaceOrTabId.machine ?? null;
-  const sp = spaces().find((x) => x.id === spaceOrTabId || (x.tabs || []).some((t) => t.id === spaceOrTabId));
+  const sp = spaces().find((x) => x.id === spaceOrTabId || (x.tabs || []).some((t) => t.id === spaceOrTabId)) as any;
   return sp?.machine ?? null;
 }
 
-export async function refreshMachinesList() {
+export async function refreshMachinesList(): Promise<any[]> {
   await refreshDaemonPeers().catch(() => []);
   try {
     const r = await hc(["machine", "ls", "--json"]);
     if (r?.code === 0 && r.stdout.trim()) {
       const parsed = JSON.parse(r.stdout.trim());
-      const list = (parsed.machines || []).filter((m) => !m.temporary);
+      const list = (parsed.machines || []).filter((m: any) => !m.temporary);
       mutateState((d) => {
         d.machines = list;
       });
@@ -4111,14 +4521,38 @@ export async function refreshMachinesList() {
   return getState().machines || [];
 }
 
-export function getMachineOptions() {
+export interface MachineOption {
+  name: string | null;
+  label: string;
+  state: string | null;
+  target: string;
+  version?: string | null;
+  via?: boolean;
+  keeps_running_after_logout?: boolean;
+  why?: string | null;
+  layout?: string;
+  daemonState?: string | null;
+  daemonVersion?: string | null;
+  protocolVersion?: number | null;
+  protocolMismatch?: boolean;
+  daemonErrorCode?: string | null;
+  daemonErrorMessage?: string | null;
+}
+
+export function getMachineOptions(): MachineOption[] {
   const st = getState();
   const hcList = Array.isArray(st.machines) ? st.machines : [];
   const docMachines = typeof machines === "function" ? machines() : [];
-  const spMachines = spaces().map((s) => s.machine).filter(Boolean);
-  const peersByName = new Map(getDaemonPeers().filter((p) => p?.name).map((p) => [p.name, p]));
+  const spMachines = spaces()
+    .map((s: any) => s.machine)
+    .filter(Boolean);
+  const peersByName = new Map(
+    getDaemonPeers()
+      .filter((p) => p?.name)
+      .map((p) => [p.name, p])
+  );
 
-  const byName = new Map();
+  const byName = new Map<string, MachineOption>();
   for (const m of hcList) {
     if (!m?.name) continue;
     byName.set(m.name, {
@@ -4133,13 +4567,16 @@ export function getMachineOptions() {
       layout: "loading",
     });
   }
-  for (const dm of docMachines) {
+  for (const dm of docMachines as any[]) {
     if (!dm?.name) continue;
-    const prev = byName.get(dm.name) || { name: dm.name, label: dm.name, state: null, target: "" };
+    const prev: MachineOption = byName.get(dm.name) || { name: dm.name, label: dm.name, state: null, target: "" };
     byName.set(dm.name, {
       ...prev,
       layout: dm.layout || prev.layout,
-      state: dm.layout === "ready" ? "connected" : prev.state || (dm.layout === "unavailable" ? "unreachable" : "connecting"),
+      state:
+        dm.layout === "ready"
+          ? "connected"
+          : prev.state || (dm.layout === "unavailable" ? "unreachable" : "connecting"),
     });
   }
   for (const sm of spMachines) {
@@ -4170,19 +4607,19 @@ export function getMachineOptions() {
       layout: "ready",
       target: "local",
     },
-    ...Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name)),
+    ...Array.from(byName.values()).sort((a, b) => (a.name || "").localeCompare(b.name || "")),
   ];
 }
 
-export function isWindowsDrivePath(p) {
+export function isWindowsDrivePath(p: string | null | undefined): boolean {
   return /^[a-zA-Z]:([\\/]|$)/.test(String(p || "").trim());
 }
 
-export function isWindowsDriveRoot(p) {
+export function isWindowsDriveRoot(p: string | null | undefined): boolean {
   return /^[a-zA-Z]:[\\/]?$/.test(String(p || "").trim());
 }
 
-export function parentDir(p) {
+export function parentDir(p: string | null | undefined): string {
   const clean = normalizeFolderPath(p);
   if (!clean || clean === "/") return "/";
   if (clean === "~") return "~";
@@ -4194,13 +4631,13 @@ export function parentDir(p) {
   return clean.slice(0, idx);
 }
 
-export async function resolveMachineHome(on = null) {
+export async function resolveMachineHome(on: string | null = null): Promise<string> {
   if (!on) return home();
-  if (_daemonHomeCache.has(on)) return _daemonHomeCache.get(on);
-  if (_daemonHomePending.has(on)) return _daemonHomePending.get(on);
+  if (_daemonHomeCache.has(on)) return _daemonHomeCache.get(on)!;
+  if (_daemonHomePending.has(on)) return _daemonHomePending.get(on)!;
   const pending = (async () => {
     try {
-      const res = await sendDaemonRpc((c) => c.fsStat("~", resolveDaemonTarget(on)));
+      const res = (await sendDaemonRpc((c) => c.fsStat("~", resolveDaemonTarget(on)))) as Record<string, any> | null;
       const h = String(res?.home || res?.expanded || "").trim();
       if (h) {
         _daemonHomeCache.set(on, h);
@@ -4219,8 +4656,10 @@ export async function resolveMachineHome(on = null) {
   }
 }
 
-export async function expandMachinePath(rawPath, on = null) {
-  const s = String(rawPath || "").trim().replace(/\\/g, "/");
+export async function expandMachinePath(rawPath: string | null | undefined, on: string | null = null): Promise<string> {
+  const s = String(rawPath || "")
+    .trim()
+    .replace(/\\/g, "/");
   if (!s) return "";
   if (s === "~" || s.startsWith("~/")) {
     const resolved = await resolveMachineHome(on);
@@ -4234,9 +4673,15 @@ export async function expandMachinePath(rawPath, on = null) {
   return normalizeFolderPath(s);
 }
 
-export function resolveConfiguredBaseDir(settingVal, fallbackRel, machine = null, machineHome = null, allowRemoteAbs = false) {
+export function resolveConfiguredBaseDir(
+  settingVal: string | null | undefined,
+  fallbackRel: string,
+  machine: string | null = null,
+  machineHome: string | null = null,
+  allowRemoteAbs = false
+): string {
   const baseHome = normalizeFolderPath(machineHome || (machine ? "~" : home() || "/"));
-  const homeJoin = (rel) => `${baseHome === "/" ? "" : baseHome}/${rel}`;
+  const homeJoin = (rel: string) => `${baseHome === "/" ? "" : baseHome}/${rel}`;
   const raw = normalizeFolderPath(settingVal || "");
   if (raw) {
     if (raw === "~") return baseHome;
@@ -4247,31 +4692,67 @@ export function resolveConfiguredBaseDir(settingVal, fallbackRel, machine = null
   return homeJoin(fallbackRel);
 }
 
-export function resolveWorktreeBaseDir(machine = null, machineHome = null, settings = null) {
+export function resolveWorktreeBaseDir(
+  machine: string | null = null,
+  machineHome: string | null = null,
+  settings: KeepSettings | null = null
+): string {
   const s = settings || getSettings();
   const ms = getMachineSettings(machine, s);
-  return resolveConfiguredBaseDir(ms?.worktreeBaseDir, ".keep-worktrees", machine, machineHome, hasMachineOverride(machine, "worktreeBaseDir", s));
+  return resolveConfiguredBaseDir(
+    ms?.worktreeBaseDir,
+    ".keep-worktrees",
+    machine,
+    machineHome,
+    hasMachineOverride(machine, "worktreeBaseDir", s)
+  );
 }
 
-export function resolveScratchBaseDir(machine = null, machineHome = null, settings = null) {
+export function resolveScratchBaseDir(
+  machine: string | null = null,
+  machineHome: string | null = null,
+  settings: KeepSettings | null = null
+): string {
   const s = settings || getSettings();
   const ms = getMachineSettings(machine, s);
-  return resolveConfiguredBaseDir(ms?.scratchBaseDir, ".herdr/scratch", machine, machineHome, hasMachineOverride(machine, "scratchBaseDir", s));
+  return resolveConfiguredBaseDir(
+    ms?.scratchBaseDir,
+    ".herdr/scratch",
+    machine,
+    machineHome,
+    hasMachineOverride(machine, "scratchBaseDir", s)
+  );
 }
 
-const SYSTEM_PARENT_DIRS = new Set(["/", "/Users", "/home", "/etc", "/tmp", "/private/tmp", "/var", "/private/var", "/Volumes"]);
+const SYSTEM_PARENT_DIRS = new Set([
+  "/",
+  "/Users",
+  "/home",
+  "/etc",
+  "/tmp",
+  "/private/tmp",
+  "/var",
+  "/private/var",
+  "/Volumes",
+]);
 
-export async function resolveProjectsBaseDir(machine = null, machineHome = null, settings = null) {
+export async function resolveProjectsBaseDir(
+  machine: string | null = null,
+  machineHome: string | null = null,
+  settings: KeepSettings | null = null
+): Promise<string> {
   const s = settings || getSettings();
   const ms = getMachineSettings(machine, s);
-  const baseHome = normalizeFolderPath(machineHome ?? (await resolveMachineHome(machine)) ?? (machine ? "~" : home() || "/"));
+  const baseHome = normalizeFolderPath(
+    machineHome ?? (await resolveMachineHome(machine)) ?? (machine ? "~" : home() || "/")
+  );
   const rawCfg = normalizeFolderPath(ms?.projectsBaseDir || "");
   if (rawCfg) {
     if (rawCfg === "~") return baseHome;
     if (rawCfg.startsWith("~/")) return `${baseHome === "/" ? "" : baseHome}/${rawCfg.slice(2)}`;
     if (!machine || hasMachineOverride(machine, "projectsBaseDir", s)) return rawCfg;
   }
-  const counts = new Map();
+  const counts = new Map<string, number>();
   const st = getState();
   for (const p of getAllProjects(st, spaces(), s)) {
     if (p.isScratch || (p.machine ?? null) !== (machine ?? null) || !p.folder) continue;
@@ -4280,7 +4761,7 @@ export async function resolveProjectsBaseDir(machine = null, machineHome = null,
     if (!par || par === baseHome || SYSTEM_PARENT_DIRS.has(par)) continue;
     counts.set(par, (counts.get(par) || 0) + 1);
   }
-  let best = null;
+  let best: string | null = null;
   let bestCount = 0;
   for (const [dir, cnt] of counts.entries()) {
     if (cnt > bestCount) {
@@ -4294,10 +4775,10 @@ export async function resolveProjectsBaseDir(machine = null, machineHome = null,
 const NON_CLONE_WEB_ROUTE_RE =
   /^(?:issues|pull|pulls|blob|tree|commit|commits|releases|actions|wiki|settings|merge_requests|src|compare)$/i;
 
-export function parseGitCloneUrl(raw) {
+export function parseGitCloneUrl(raw: string | null | undefined): { url: string; repoName: string } | null {
   const s = String(raw || "").trim();
   if (!s || s.startsWith("-") || /\s/.test(s)) return null;
-  let pathPart = null;
+  let pathPart: string | null = null;
   let isHttp = false;
   const protoMatch = /^(?:(https?)|(ssh|git)):\/\/([^/]+)\/(.+)$/i.exec(s);
   if (protoMatch) {
@@ -4331,34 +4812,48 @@ export function parseGitCloneUrl(raw) {
   return { url: s, repoName };
 }
 
-export async function cloneGitRepository({ url, destFolder, machine = null }) {
+export async function cloneGitRepository({
+  url,
+  destFolder,
+  machine = null,
+}: {
+  url: string;
+  destFolder: string;
+  machine?: string | null;
+}): Promise<{ ok: boolean; folder?: string; error?: string }> {
   if (typeof checking === "function" && checking()) {
     return { ok: false, error: t("newProject.cloneFailed") };
   }
   const expanded = await expandMachinePath(destFolder, machine);
   if (!expanded) return { ok: false, error: t("newProject.cloneFailed") };
   try {
-    const res = await sendDaemonRpc((c) => c.fsClone(url, expanded, resolveDaemonTarget(machine)));
+    const res = (await sendDaemonRpc((c) => c.fsClone(url, expanded, resolveDaemonTarget(machine)))) as Record<
+      string,
+      any
+    > | null;
     if (res?.ok) return { ok: true, folder: res.folder || expanded };
     return { ok: false, error: res?.error || t("newProject.cloneFailed") };
-  } catch (e) {
+  } catch (e: any) {
     return { ok: false, error: formatDaemonError(e, machine) };
   }
 }
 
-export async function statMachinePath(rawPath, on = null) {
+export async function statMachinePath(rawPath: string, on: string | null = null): Promise<Record<string, any>> {
   const target = String(rawPath || "").trim() || "~";
   if (typeof checking === "function" && checking()) {
     return { path: target, expanded: target, canonical: target, exists: false, isDir: false, home: "" };
   }
   try {
     const res = await sendDaemonRpc((c) => c.fsStat(target, resolveDaemonTarget(on)));
-    if (res && typeof res === "object") return res;
+    if (res && typeof res === "object") return res as Record<string, any>;
   } catch {}
   return { path: target, expanded: target, canonical: target, exists: false, isDir: false, home: "" };
 }
 
-export async function discoverMachineRepos(machine = null, { limit = 40, onError = null } = {}) {
+export async function discoverMachineRepos(
+  machine: string | null = null,
+  { limit = 40, onError = null }: { limit?: number; onError?: ((msg: string) => void) | null } = {}
+): Promise<any[]> {
   if (typeof checking === "function" && checking()) return [];
   const s = getSettings();
   const st = getState();
@@ -4367,8 +4862,8 @@ export async function discoverMachineRepos(machine = null, { limit = 40, onError
   const projects = getAllProjects(st, spaces(), s);
   const ms = getMachineSettings(machine, s);
 
-  const specMap = new Map();
-  const addSpec = (rawPath, depth) => {
+  const specMap = new Map<string, number>();
+  const addSpec = (rawPath: string, depth: number) => {
     const p = normalizeFolderPath(rawPath);
     if (!p) return;
     if (isManagedWorktreePath(p, ms, machine) || isScratchFolder(p, ms, machine)) return;
@@ -4377,8 +4872,16 @@ export async function discoverMachineRepos(machine = null, { limit = 40, onError
   };
 
   const cfgProjectsBase = normalizeFolderPath(ms?.projectsBaseDir || "");
-  if (cfgProjectsBase && (!machine || cfgProjectsBase.startsWith("~") || hasMachineOverride(machine, "projectsBaseDir", s))) {
-    const expandedCfg = cfgProjectsBase === "~" ? baseHome : cfgProjectsBase.startsWith("~/") ? `${baseHome === "/" ? "" : baseHome}/${cfgProjectsBase.slice(2)}` : cfgProjectsBase;
+  if (
+    cfgProjectsBase &&
+    (!machine || cfgProjectsBase.startsWith("~") || hasMachineOverride(machine, "projectsBaseDir", s))
+  ) {
+    const expandedCfg =
+      cfgProjectsBase === "~"
+        ? baseHome
+        : cfgProjectsBase.startsWith("~/")
+          ? `${baseHome === "/" ? "" : baseHome}/${cfgProjectsBase.slice(2)}`
+          : cfgProjectsBase;
     addSpec(expandedCfg, 2);
   }
 
@@ -4401,18 +4904,20 @@ export async function discoverMachineRepos(machine = null, { limit = 40, onError
   addSpec(baseHome, 1);
 
   const rootSpecs = Array.from(specMap.entries()).map(([p, d]) => `${d}:${p}`);
-  let rawRepos = [];
-  let rpcErr = null;
-  let warnings = [];
+  let rawRepos: any[] = [];
+  let rpcErr: string | null = null;
+  let warnings: string[] = [];
   try {
-    const res = await sendDaemonRpc((c) => c.fsRepos({ limit, rootSpecs, target: resolveDaemonTarget(machine) }));
+    const res = (await sendDaemonRpc((c) =>
+      c.fsRepos({ limit, rootSpecs, target: resolveDaemonTarget(machine) })
+    )) as Record<string, any> | null;
     if (Array.isArray(res?.repos)) rawRepos = res.repos;
     if (Array.isArray(res?.warnings)) warnings = res.warnings.filter(Boolean);
-  } catch (e) {
+  } catch (e: any) {
     rpcErr = formatDaemonError(e, machine);
   }
 
-  const excluded = new Set();
+  const excluded = new Set<string>();
   for (const p of projects) {
     if (p.isScratch || (p.machine ?? null) !== (machine ?? null)) continue;
     if (p.folder) excluded.add(canonicalComparePath(p.folder, machine));
@@ -4420,13 +4925,20 @@ export async function discoverMachineRepos(machine = null, { limit = 40, onError
     if (p.commonDir?.endsWith("/.git")) excluded.add(canonicalComparePath(p.commonDir.slice(0, -5), machine));
   }
 
-  const dedup = new Map();
+  const dedup = new Map<string, any>();
   const homePrefix = baseHome === "/" || baseHome === "~" ? "" : `${baseHome}/`;
   for (const r of rawRepos) {
     const canon = canonicalComparePath(r.path, machine);
-    if (!canon || excluded.has(canon) || isManagedWorktreePath(canon, ms, machine) || isScratchFolder(canon, ms, machine)) continue;
+    if (
+      !canon ||
+      excluded.has(canon) ||
+      isManagedWorktreePath(canon, ms, machine) ||
+      isScratchFolder(canon, ms, machine)
+    )
+      continue;
     if (dedup.has(canon)) continue;
-    const displayPath = homePrefix && canon.startsWith(homePrefix) ? `~/${canon.slice(homePrefix.length)}` : (r.displayPath || canon);
+    const displayPath =
+      homePrefix && canon.startsWith(homePrefix) ? `~/${canon.slice(homePrefix.length)}` : r.displayPath || canon;
     dedup.set(canon, { ...r, path: canon, displayPath });
   }
 
@@ -4440,18 +4952,43 @@ export async function discoverMachineRepos(machine = null, { limit = 40, onError
   return out;
 }
 
-export async function listMachineDirectories(dirPath, on = null, showHidden = false, opts = {}) {
+export interface MachineDirsResult {
+  cwd: string;
+  isGit: boolean;
+  dirs: Array<{ name: string; path: string; isGit?: boolean; [key: string]: any }>;
+  total: number;
+  hasMore: boolean;
+  truncated: boolean;
+  partial: boolean;
+  error: string | null;
+}
+
+export async function listMachineDirectories(
+  dirPath: string | null | undefined,
+  on: string | null = null,
+  showHidden = false,
+  opts: { offset?: number; limit?: number; query?: string } = {}
+): Promise<MachineDirsResult> {
   const target = dirPath && String(dirPath).trim() ? String(dirPath).trim() : "~";
   const offset = Math.max(0, Number(opts?.offset) || 0);
   const limit = Math.max(1, Math.min(1000, Number(opts?.limit) || 100));
   const query = String(opts?.query || "").trim();
   if (typeof checking === "function" && checking()) {
-    return { cwd: target, isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: null };
+    return {
+      cwd: target,
+      isGit: false,
+      dirs: [],
+      total: 0,
+      hasMore: false,
+      truncated: false,
+      partial: false,
+      error: null,
+    };
   }
   try {
-    const res = await sendDaemonRpc((c) =>
+    const res = (await sendDaemonRpc((c) =>
       c.fsDirs({ path: target, showHidden, offset, limit, query, target: resolveDaemonTarget(on) })
-    );
+    )) as Record<string, any> | null;
     if (res && typeof res === "object") {
       return {
         cwd: res.cwd || target,
@@ -4464,7 +5001,7 @@ export async function listMachineDirectories(dirPath, on = null, showHidden = fa
         error: res.error || null,
       };
     }
-  } catch (e) {
+  } catch (e: any) {
     return {
       cwd: target,
       isGit: false,
@@ -4488,7 +5025,20 @@ export async function listMachineDirectories(dirPath, on = null, showHidden = fa
   };
 }
 
-export async function listMachineFiles(dirPath, on = null, opts = {}) {
+export interface MachineFilesResult {
+  cwd: string;
+  entries: any[];
+  total: number;
+  hasMore: boolean;
+  partial: boolean;
+  error: string | null;
+}
+
+export async function listMachineFiles(
+  dirPath: string | null | undefined,
+  on: string | null = null,
+  opts: { offset?: number; limit?: number; query?: string } = {}
+): Promise<MachineFilesResult> {
   const target = dirPath && String(dirPath).trim() ? String(dirPath).trim() : "~";
   const offset = Math.max(0, Number(opts?.offset) || 0);
   const limit = Math.max(1, Math.min(2000, Number(opts?.limit) || 120));
@@ -4497,9 +5047,9 @@ export async function listMachineFiles(dirPath, on = null, opts = {}) {
     return { cwd: target, entries: [], total: 0, hasMore: false, partial: false, error: null };
   }
   try {
-    const res = await sendDaemonRpc((c) =>
+    const res = (await sendDaemonRpc((c) =>
       c.fsFiles({ path: target, offset, limit, query, target: resolveDaemonTarget(on) })
-    );
+    )) as Record<string, any> | null;
     if (res && typeof res === "object") {
       return {
         cwd: res.cwd || target,
@@ -4510,7 +5060,7 @@ export async function listMachineFiles(dirPath, on = null, opts = {}) {
         error: res.error || null,
       };
     }
-  } catch (e) {
+  } catch (e: any) {
     return {
       cwd: target,
       entries: [],
@@ -4530,13 +5080,23 @@ export async function listMachineFiles(dirPath, on = null, opts = {}) {
   };
 }
 
-export async function fetchGitDiff(cwd, on = null) {
+export async function fetchGitDiff(
+  cwd: string | null | undefined,
+  on: string | null = null
+): Promise<{
+  cwd: string;
+  repoRoot: string | null;
+  statusLines: any[];
+  diffLines: any[];
+  truncated: boolean;
+  error: string | null;
+}> {
   const target = String(cwd || "").trim();
   if (!target || (typeof checking === "function" && checking())) {
     return { cwd: target, repoRoot: null, statusLines: [], diffLines: [], truncated: false, error: null };
   }
   try {
-    const res = await sendDaemonRpc((c) => c.fsDiff(target, resolveDaemonTarget(on)));
+    const res = (await sendDaemonRpc((c) => c.fsDiff(target, resolveDaemonTarget(on)))) as Record<string, any> | null;
     if (res && typeof res === "object") {
       return {
         cwd: res.cwd || target,
@@ -4547,7 +5107,7 @@ export async function fetchGitDiff(cwd, on = null) {
         error: res.error || null,
       };
     }
-  } catch (e) {
+  } catch (e: any) {
     return {
       cwd: target,
       repoRoot: null,
@@ -4567,13 +5127,27 @@ export async function fetchGitDiff(cwd, on = null) {
   };
 }
 
-export async function listMachineBranches(folder, machine = null) {
+export async function listMachineBranches(
+  folder: string | null | undefined,
+  machine: string | null = null
+): Promise<{
+  ok: boolean;
+  isGit: boolean;
+  repoRoot: string | null;
+  current: string | null;
+  defaultBranch: string | null;
+  branches: any[];
+  error: string | null;
+}> {
   const targetFolder = String(folder || "").trim();
   if (!targetFolder || (typeof checking === "function" && checking())) {
     return { ok: false, isGit: false, repoRoot: null, current: null, defaultBranch: null, branches: [], error: null };
   }
   try {
-    const res = await sendDaemonRpc((c) => c.fsBranches(targetFolder, resolveDaemonTarget(machine)));
+    const res = (await sendDaemonRpc((c) => c.fsBranches(targetFolder, resolveDaemonTarget(machine)))) as Record<
+      string,
+      any
+    > | null;
     if (res && typeof res === "object") {
       return {
         ok: Boolean(res.ok),
@@ -4585,7 +5159,7 @@ export async function listMachineBranches(folder, machine = null) {
         error: res.error || null,
       };
     }
-  } catch (e) {
+  } catch (e: any) {
     return {
       ok: false,
       isGit: false,
@@ -4599,13 +5173,20 @@ export async function listMachineBranches(folder, machine = null) {
   return { ok: false, isGit: false, repoRoot: null, current: null, defaultBranch: null, branches: [], error: null };
 }
 
-export async function readMachineFile(rawPath, on = null, maxBytes = 524288) {
+export async function readMachineFile(
+  rawPath: string | null | undefined,
+  on: string | null = null,
+  maxBytes = 524288
+): Promise<Record<string, any> | null> {
   const target = String(rawPath || "").trim();
   if (!target || (typeof checking === "function" && checking())) {
     return null;
   }
   try {
-    const res = await sendDaemonRpc((c) => c.fsRead(target, maxBytes, resolveDaemonTarget(on)));
+    const res = (await sendDaemonRpc((c) => c.fsRead(target, maxBytes, resolveDaemonTarget(on)))) as Record<
+      string,
+      any
+    > | null;
     if (res && typeof res === "object") {
       return {
         ...res,
@@ -4615,18 +5196,18 @@ export async function readMachineFile(rawPath, on = null, maxBytes = 524288) {
         error: res.error || null,
       };
     }
-  } catch (e) {
+  } catch (e: any) {
     return { path: target, truncated: false, binary: false, error: formatDaemonError(e, on) };
   }
   return { path: target, truncated: false, binary: false, error: formatDaemonError(null, on) };
 }
 
-export async function probeMachineAgents(on = null) {
+export async function probeMachineAgents(on: string | null = null): Promise<{ agents: any[]; home: string }> {
   if (typeof checking === "function" && checking()) {
     return { agents: [], home: "" };
   }
   try {
-    const res = await sendDaemonRpc((c) => c.probeAgents(resolveDaemonTarget(on)));
+    const res = (await sendDaemonRpc((c) => c.probeAgents(resolveDaemonTarget(on)))) as Record<string, any> | null;
     if (res && typeof res === "object") {
       if (on && res.home) _daemonHomeCache.set(on, res.home);
       return {
@@ -4638,29 +5219,39 @@ export async function probeMachineAgents(on = null) {
   return { agents: [], home: "" };
 }
 
-export async function listMachinePrs(locs = []) {
+export type MachinePrListResult = any[] & { errors: Array<{ machine: string | null; message: string }> };
+
+export async function listMachinePrs(
+  locs: Array<{ dir?: string | null; machine?: string | null }> = []
+): Promise<MachinePrListResult> {
   if (typeof checking === "function" && checking()) {
-    const empty = [];
-    empty.errors = [];
+    const empty = Object.assign([] as any[], { errors: [] as Array<{ machine: string | null; message: string }> });
     return empty;
   }
-  const byMachine = new Map();
+  const byMachine = new Map<string | null, string[]>();
   for (const loc of locs || []) {
     if (!loc?.dir) continue;
     const mk = loc.machine || null;
     if (!byMachine.has(mk)) byMachine.set(mk, []);
-    byMachine.get(mk).push(loc.dir);
+    byMachine.get(mk)!.push(loc.dir);
   }
-  const found = [];
-  const errors = [];
-  const seenUrls = new Set();
+  const found: any[] = [];
+  const errors: Array<{ machine: string | null; message: string }> = [];
+  const seenUrls = new Set<string>();
   await Promise.all(
     Array.from(byMachine.entries()).map(async ([machine, folders]) => {
       try {
-        const res = await sendDaemonRpc((c) => c.prList(folders, resolveDaemonTarget(machine)));
+        const res = (await sendDaemonRpc((c) => c.prList(folders, resolveDaemonTarget(machine)))) as Record<
+          string,
+          any
+        > | null;
         if (Array.isArray(res?.errors)) {
           for (const errItem of res.errors) {
-            if (errItem) errors.push({ machine, message: typeof errItem === "string" ? errItem : errItem.message || String(errItem) });
+            if (errItem)
+              errors.push({
+                machine,
+                message: typeof errItem === "string" ? errItem : errItem.message || String(errItem),
+              });
           }
         } else if (res?.error) {
           errors.push({ machine, message: String(res.error) });
@@ -4670,23 +5261,24 @@ export async function listMachinePrs(locs = []) {
           seenUrls.add(pr.url);
           found.push({ ...pr, machine });
         }
-      } catch (e) {
+      } catch (e: any) {
         errors.push({ machine, message: formatDaemonError(e, machine) });
       }
     })
   );
-  found.errors = errors;
-  return found;
+  return Object.assign(found, { errors });
 }
 
-export function normalizeFolderPath(p) {
-  const s = String(p || "").trim().replace(/\\/g, "/");
+export function normalizeFolderPath(p: string | null | undefined): string {
+  const s = String(p || "")
+    .trim()
+    .replace(/\\/g, "/");
   if (!s) return "";
   if (/^[a-zA-Z]:\/?$/.test(s)) return `${s[0]}:/`;
   return s.length > 1 ? s.replace(/\/+$/, "") : s;
 }
 
-export function canonicalComparePath(p, machine = null) {
+export function canonicalComparePath(p: string | null | undefined, machine: string | null = null): string {
   let norm = normalizeFolderPath(p);
   if (!norm) return "";
   if (!machine && isMacPlatform()) {
@@ -4699,17 +5291,38 @@ export function canonicalComparePath(p, machine = null) {
   return norm;
 }
 
-export function projectStorageKey(machine, folder) {
+export function projectStorageKey(machine: string | null | undefined, folder: string | null | undefined): string {
   return `${machine || "local"}::${normalizeFolderPath(folder)}`;
 }
 
-function wireProjectKeyForMachine(pKey, machine = null) {
+function wireProjectKeyForMachine(
+  pKey: string | null | undefined,
+  machine: string | null = null
+): string | null | undefined {
   if (!machine || !pKey) return pKey;
   const prefix = `${machine}::`;
   return pKey.startsWith(prefix) ? `local::${pKey.slice(prefix.length)}` : pKey;
 }
 
-export function registerProject({ name, folder, machine = null, color = undefined, customColor = undefined, customName = undefined, faviconPath = undefined, allowHomeGit = false } = {}) {
+export function registerProject({
+  name,
+  folder,
+  machine = null,
+  color = undefined,
+  customColor = undefined,
+  customName = undefined,
+  faviconPath = undefined,
+  allowHomeGit = false,
+}: {
+  name?: string;
+  folder?: string;
+  machine?: string | null;
+  color?: string | null;
+  customColor?: boolean;
+  customName?: boolean;
+  faviconPath?: string;
+  allowHomeGit?: boolean;
+} = {}): ProjectMeta | null {
   const normFolder = normalizeFolderPath(folder);
   const targetMachine = machine || null;
   if (!normFolder || isScratchFolder(normFolder, null, targetMachine)) return null;
@@ -4726,12 +5339,12 @@ export function registerProject({ name, folder, machine = null, color = undefine
   const existingColors = Object.entries(stNow.projects || {})
     .filter(([k]) => k !== key)
     .map(([, v]) => v?.color)
-    .filter(Boolean);
+    .filter((c): c is string => Boolean(c));
   const resolvedColor =
     color !== undefined
       ? color || pickDistinctProjectColor(existingColors, normFolder)
       : prev?.color || pickDistinctProjectColor(existingColors, normFolder);
-  const saved = {
+  const saved: ProjectMeta = {
     ...(prev || {}),
     key,
     name: customName === true ? finalName : prev?.customName ? prev.name : finalName,
@@ -4762,20 +5375,22 @@ export function registerProject({ name, folder, machine = null, color = undefine
   return getState().projects[key] || saved;
 }
 
-function resolvePersistedProjectTarget(projectKey) {
+function resolvePersistedProjectTarget(
+  projectKey: string | null | undefined
+): { proj: ProjectMeta; pKey: string } | null {
   if (!projectKey) return null;
   const st = getState();
   const allSpaces = spaces();
   const s = getSettings();
-  const proj = getAllProjects(st, allSpaces, s).find(
-    (p) => p.key === projectKey || p.persistedKey === projectKey
-  );
+  const proj = getAllProjects(st, allSpaces, s).find((p) => p.key === projectKey || p.persistedKey === projectKey);
   if (!proj || proj.isScratch || !proj.folder) return null;
-  const pKey = proj.persistedKey || projectStorageKey(proj.machine ?? null, canonicalComparePath(proj.folder, proj.machine ?? null));
+  const pKey =
+    proj.persistedKey ||
+    projectStorageKey(proj.machine ?? null, canonicalComparePath(proj.folder, proj.machine ?? null));
   return { proj, pKey };
 }
 
-export function setProjectColor(projectKey, colorHexOrNull = null) {
+export function setProjectColor(projectKey: string, colorHexOrNull: string | null = null): ProjectMeta | null {
   const hit = resolvePersistedProjectTarget(projectKey);
   if (!hit) return null;
   const { proj, pKey } = hit;
@@ -4784,11 +5399,11 @@ export function setProjectColor(projectKey, colorHexOrNull = null) {
   const otherColors = Object.entries(st.projects || {})
     .filter(([k]) => k !== pKey)
     .map(([, v]) => v?.color)
-    .filter(Boolean);
+    .filter((c): c is string => Boolean(c));
   const nextColor = colorHexOrNull
     ? String(colorHexOrNull).trim()
     : pickDistinctProjectColor(otherColors, proj.folder || proj.name);
-  const updatedProj = {
+  const updatedProj: ProjectMeta = {
     key: pKey,
     name: existing?.name || proj.name || "Project",
     customName: Boolean(existing?.customName),
@@ -4813,7 +5428,7 @@ export function setProjectColor(projectKey, colorHexOrNull = null) {
   return getState().projects[pKey] || updatedProj;
 }
 
-export function renameProject(projectKey, newName) {
+export function renameProject(projectKey: string, newName: string): ProjectMeta | null {
   const cleanName = String(newName || "").trim();
   if (!cleanName) return null;
   const hit = resolvePersistedProjectTarget(projectKey);
@@ -4824,8 +5439,8 @@ export function renameProject(projectKey, newName) {
   const otherColors = Object.entries(st.projects || {})
     .filter(([k]) => k !== pKey)
     .map(([, v]) => v?.color)
-    .filter(Boolean);
-  const updatedProj = {
+    .filter((c): c is string => Boolean(c));
+  const updatedProj: ProjectMeta = {
     key: pKey,
     folder: existing?.folder || canonicalComparePath(proj.folder, proj.machine ?? null),
     machine: proj.machine ?? null,
@@ -4852,7 +5467,7 @@ export function renameProject(projectKey, newName) {
   return getState().projects[pKey] || updatedProj;
 }
 
-export function openLocalFolder(folder, machine = null) {
+export function openLocalFolder(folder: string | null | undefined, machine: string | null = null): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm || machine) return false;
   const plat = hostWindow()?.platform || "macos";
@@ -4886,7 +5501,10 @@ const FAVICON_CANDIDATES = [
   "apple-touch-icon.png",
 ];
 
-export async function detectProjectFavicon(folder, machine = null) {
+export async function detectProjectFavicon(
+  folder: string | null | undefined,
+  machine: string | null = null
+): Promise<string> {
   const norm = normalizeFolderPath(folder || "");
   if (!norm || machine || isScratchFolder(norm, null, machine) || isHomeFolder(norm)) return "";
   for (const relCand of FAVICON_CANDIDATES) {
@@ -4910,7 +5528,10 @@ export async function detectProjectFavicon(folder, machine = null) {
   return "";
 }
 
-export async function removeProject(projectKey, { closeSpaces = false } = {}) {
+export async function removeProject(
+  projectKey: string,
+  { closeSpaces = false }: { closeSpaces?: boolean } = {}
+): Promise<boolean> {
   if (!projectKey) return false;
   const st = getState();
   const s = getSettings();
@@ -4963,7 +5584,7 @@ export async function removeProject(projectKey, { closeSpaces = false } = {}) {
   return true;
 }
 
-export function resolveEffectiveProject(space, gitInfo, groupingMode) {
+export function resolveEffectiveProject(space: any, gitInfo: any, groupingMode: string): Record<string, any> {
   const machine = space?.machine ?? null;
   const mPrefix = machine || "local";
   const folder = space?.folder || "";
@@ -4991,23 +5612,51 @@ export function resolveEffectiveProject(space, gitInfo, groupingMode) {
     name = wtRepoName;
   }
   if (groupingMode === "separate") {
-    return { key: `space:${space?.id}`, machine, name, folder, root, commonDir: gitInfo?.commonDir || null, isScratch: false };
+    return {
+      key: `space:${space?.id}`,
+      machine,
+      name,
+      folder,
+      root,
+      commonDir: gitInfo?.commonDir || null,
+      isScratch: false,
+    };
   }
   if (groupingMode === "repository" && gitInfo?.commonDir) {
     const repoFolder = canonicalComparePath((gitInfo?.isWorktree && mainRepoDir) || root || folder, machine);
-    return { key: `repo:${mPrefix}:${canonicalComparePath(gitInfo.commonDir, machine)}`, machine, name, folder: repoFolder, root: canonicalComparePath(root, machine), commonDir: gitInfo.commonDir, isScratch: false };
+    return {
+      key: `repo:${mPrefix}:${canonicalComparePath(gitInfo.commonDir, machine)}`,
+      machine,
+      name,
+      folder: repoFolder,
+      root: canonicalComparePath(root, machine),
+      commonDir: gitInfo.commonDir,
+      isScratch: false,
+    };
   }
-  return { key: `path:${mPrefix}:${canonicalComparePath(root || space?.id, machine)}`, machine, name, folder: canonicalComparePath(root || folder, machine), root: canonicalComparePath(root, machine), commonDir: gitInfo?.commonDir || null, isScratch: false };
+  return {
+    key: `path:${mPrefix}:${canonicalComparePath(root || space?.id, machine)}`,
+    machine,
+    name,
+    folder: canonicalComparePath(root || folder, machine),
+    root: canonicalComparePath(root, machine),
+    commonDir: gitInfo?.commonDir || null,
+    isScratch: false,
+  };
 }
 
-export function getAllProjects(st = null, allSpaces = null, settings = null) {
+export function getAllProjects(
+  st: KeepState | null = null,
+  allSpaces: any[] | null = null,
+  settings: KeepSettings | null = null
+): ProjectMeta[] {
   const curSt = st || getState();
   const spaceList = allSpaces || spaces();
   const s = settings || getSettings();
   const groupingMode = s.sidebarProjectGroupingMode || "repository";
-  const map = new Map();
+  const map = new Map<string, ProjectMeta>();
 
-  for (const sp of spaceList) {
+  for (const sp of spaceList as any[]) {
     const gi = curSt.gitCache?.[locKey(sp.machine, sp.folder)] || curSt.gitCache?.[sp.folder] || null;
     const proj = resolveEffectiveProject(sp, gi, groupingMode);
     if (!map.has(proj.key)) {
@@ -5023,19 +5672,19 @@ export function getAllProjects(st = null, allSpaces = null, settings = null) {
         createdAt: Infinity,
       });
     } else {
-      map.get(proj.key).spaceIds.push(sp.id);
+      map.get(proj.key)!.spaceIds.push(sp.id);
     }
   }
 
   for (const p of Object.values(curSt.projects || {})) {
     if (!p?.folder) continue;
-    const pm = p.machine ?? null;
+    const pm: string | null = p.machine ?? null;
     const pf = normalizeFolderPath(p.folder);
     const gi = curSt.gitCache?.[locKey(pm, pf)] || curSt.gitCache?.[pf] || null;
     if (isScratchFolder(pf, s, pm) || (isHomeFolder(pf) && !gi?.isGit && !gi?.commonDir)) continue;
     const pfCanon = canonicalComparePath(pf, pm);
     const pIsWt = Boolean(gi?.isWorktree);
-    const matches = [];
+    const matches: ProjectMeta[] = [];
     for (const entry of map.values()) {
       if ((entry.machine ?? null) !== pm || entry.isScratch) continue;
       if (
@@ -5102,14 +5751,17 @@ export function getAllProjects(st = null, allSpaces = null, settings = null) {
   return Array.from(map.values());
 }
 
-export function normalizeTabId(tabId) {
+export function normalizeTabId(tabId: string | null | undefined): string {
   const s = String(tabId || "").trim();
   if (!s) return "";
   const idx = s.indexOf("/");
   return idx > 0 ? s.slice(idx + 1) : s;
 }
 
-export function lookupThreadMeta(threadsMap, tabId) {
+export function lookupThreadMeta(
+  threadsMap: Record<string, ThreadMeta> | null | undefined,
+  tabId: string | null | undefined
+): ThreadMeta | null {
   if (!threadsMap || !tabId) return null;
   if (threadsMap[tabId]) return threadsMap[tabId];
   const norm = normalizeTabId(tabId);
@@ -5120,21 +5772,28 @@ export function lookupThreadMeta(threadsMap, tabId) {
   return null;
 }
 
-const GENERIC_SHELL_OR_AGENT_TITLE_RE = /^(?:Thread\s+\d+|New thread|keep-dormant|Terminal|zsh|bash|sh|fish|tmux|login|Claude Code|OpenAI Codex|Codex|Antigravity|oh-my-pi|OmO)$/i;
+const GENERIC_SHELL_OR_AGENT_TITLE_RE =
+  /^(?:Thread\s+\d+|New thread|keep-dormant|Terminal|zsh|bash|sh|fish|tmux|login|Claude Code|OpenAI Codex|Codex|Antigravity|oh-my-pi|OmO)$/i;
 const USER_HOST_TITLE_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::.*)?$/;
 const HARNESS_PREFIX_RE = /^(?:π|claude|codex|omp|omo|agy|opencode)\s*[>:|·-]\s*/i;
+// biome-ignore lint/suspicious/noMisleadingCharacterClass: matches spinner symbols individually
 const SPINNER_PREFIX_RE = /^[\s\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]+/;
 const WORKTREE_SLUG_TITLE_RE = /^keep-[a-z0-9]{6,}$/i;
 
-function folderLeafName(p) {
+function folderLeafName(p: string | null | undefined): string {
   const norm = normalizeFolderPath(p || "").replace(/\/+$/, "");
   if (!norm) return "";
   const idx = norm.lastIndexOf("/");
   return idx >= 0 ? norm.slice(idx + 1) : norm;
 }
 
-export function cleanHarnessTitle(raw, { cwd = "", spaceFolder = "" } = {}) {
-  let s = String(raw || "").replace(/[\r\n\t]+/g, " ").trim();
+export function cleanHarnessTitle(
+  raw: string | null | undefined,
+  { cwd = "", spaceFolder = "" }: { cwd?: string; spaceFolder?: string } = {}
+): string {
+  let s = String(raw || "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
   if (!s) return "";
   for (let i = 0; i < 4; i++) {
     const next = s.replace(SPINNER_PREFIX_RE, "").replace(HARNESS_PREFIX_RE, "").trim();
@@ -5143,7 +5802,8 @@ export function cleanHarnessTitle(raw, { cwd = "", spaceFolder = "" } = {}) {
   }
   s = s.replace(SPINNER_PREFIX_RE, "").trim();
   if (!s || /^\d+$/.test(s)) return "";
-  if (GENERIC_SHELL_OR_AGENT_TITLE_RE.test(s) || USER_HOST_TITLE_RE.test(s) || WORKTREE_SLUG_TITLE_RE.test(s)) return "";
+  if (GENERIC_SHELL_OR_AGENT_TITLE_RE.test(s) || USER_HOST_TITLE_RE.test(s) || WORKTREE_SLUG_TITLE_RE.test(s))
+    return "";
   if (/^(?:~|\/)[^\s]*$/.test(s)) return "";
   const cwdLeaf = folderLeafName(cwd);
   const spaceLeaf = folderLeafName(spaceFolder);
@@ -5151,16 +5811,26 @@ export function cleanHarnessTitle(raw, { cwd = "", spaceFolder = "" } = {}) {
   return [...s].length > 84 ? `${codePointSlice(s, 0, 83)}…` : s;
 }
 
-function isAutoTabPlaceholder(tabName, spaceName = "") {
+function isAutoTabPlaceholder(tabName: string | null | undefined, spaceName = ""): boolean {
   const n = String(tabName || "").trim();
   if (!n) return true;
-  if (/^\d+$/.test(n) || /^(?:tab\s+\d+|Thread\s+\d+|New thread|keep-dormant)$/i.test(n) || WORKTREE_SLUG_TITLE_RE.test(n)) return true;
+  if (
+    /^\d+$/.test(n) ||
+    /^(?:tab\s+\d+|Thread\s+\d+|New thread|keep-dormant)$/i.test(n) ||
+    WORKTREE_SLUG_TITLE_RE.test(n)
+  )
+    return true;
+  // biome-ignore lint/suspicious/noMisleadingCharacterClass: matches spinner symbols individually
   if (/^[\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*/.test(n)) return true;
   if (spaceName && n === String(spaceName).trim()) return true;
   return false;
 }
 
-export function extractSessionTitleFromPane(panesOfTab = [], agentMap = null, { cwd = "", spaceFolder = "" } = {}) {
+export function extractSessionTitleFromPane(
+  panesOfTab: any[] = [],
+  agentMap: Map<string, any> | null = null,
+  { cwd = "", spaceFolder = "" }: { cwd?: string; spaceFolder?: string } = {}
+): string {
   for (const p of panesOfTab || []) {
     if (!p || p.mod || !p.terminal) continue;
     const effOpts = { cwd: p.cwd || cwd, spaceFolder };
@@ -5173,7 +5843,7 @@ export function extractSessionTitleFromPane(panesOfTab = [], agentMap = null, { 
   return "";
 }
 
-function extractTitleFromJsonlLines(lines) {
+function extractTitleFromJsonlLines(lines: string[]): string {
   let custom = "";
   let firstUser = "";
   for (const rawLine of lines) {
@@ -5186,8 +5856,8 @@ function extractTitleFromJsonlLines(lines) {
         if (ct) custom = ct;
       }
       if (obj.title && typeof obj.title === "string") {
-        const t = cleanHarnessTitle(obj.title);
-        if (t) custom = t;
+        const title = cleanHarnessTitle(obj.title);
+        if (title) custom = title;
       }
       if (obj.summary && typeof obj.summary === "string") {
         const sm = cleanHarnessTitle(obj.summary);
@@ -5195,11 +5865,12 @@ function extractTitleFromJsonlLines(lines) {
       }
       if (!firstUser && obj.type === "user") {
         const content = obj.message?.content ?? obj.content;
-        const txt = typeof content === "string"
-          ? content
-          : Array.isArray(content)
-            ? content.map((b) => b?.text || "").join(" ")
-            : "";
+        const txt =
+          typeof content === "string"
+            ? content
+            : Array.isArray(content)
+              ? content.map((b: any) => b?.text || "").join(" ")
+              : "";
         const cleaned = txt.replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, " ").trim();
         const cand = cleanHarnessTitle(cleaned);
         if (cand) firstUser = cand;
@@ -5213,7 +5884,11 @@ function extractTitleFromJsonlLines(lines) {
   return custom || firstUser || "";
 }
 
-export async function readSessionJsonlTitle(agentKind, sessionFile, machine = null) {
+export async function readSessionJsonlTitle(
+  agentKind: string | null | undefined,
+  sessionFile: string | null | undefined,
+  machine: string | null = null
+): Promise<string> {
   if (!sessionFile || agentKind === "shell") return "";
   try {
     let raw = "";
@@ -5221,7 +5896,10 @@ export async function readSessionJsonlTitle(agentKind, sessionFile, machine = nu
       const txt = await fs.readFile(sessionFile, "utf8");
       raw = txt.slice(-65536);
     } else {
-      const r = await exec("sh", ["-c", 'tail -n 60 -- "$1" 2>/dev/null', "sh", sessionFile], { on: machine, timeout: 3500 }).catch(() => null);
+      const r = await exec("sh", ["-c", 'tail -n 60 -- "$1" 2>/dev/null', "sh", sessionFile], {
+        on: machine,
+        timeout: 3500,
+      } as any).catch(() => null);
       if (r?.code === 0) raw = r.stdout || "";
     }
     if (!raw) return "";
@@ -5231,7 +5909,7 @@ export async function readSessionJsonlTitle(agentKind, sessionFile, machine = nu
   }
 }
 
-export function resetAutoTitle(tabId) {
+export function resetAutoTitle(tabId: string | null | undefined): ThreadMeta | null {
   if (!tabId) return null;
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId));
@@ -5247,14 +5925,18 @@ export function resetAutoTitle(tabId) {
     liveTitle ||
     existing?.jsonlTitle ||
     (sp?.name && sp.name !== "No project" ? sp.name : null) ||
-    (tabNameUsable ? tab.name : `Thread ${tab?.index || 1}`);
+    (tabNameUsable ? tab.name : `Thread ${(tab as any)?.index || 1}`);
   const machine = getTabMachine(tabId);
   if (!isDaemonConnected()) {
     run("tab.rename", { id: tabId, name: "" });
   }
   enqueueDaemonMutation({
     method: "thread.rename",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), title: null },
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(machine)),
+      tab_id: wireTabIdForMachine(tabId, machine),
+      title: null,
+    },
     threadKey: tabId,
     dedupeKey: `rename:${tabId}`,
     patch: {
@@ -5267,7 +5949,10 @@ export function resetAutoTitle(tabId) {
   return getState().threads[tabId] || null;
 }
 
-export async function renameThread(tabId, rawTitle) {
+export async function renameThread(
+  tabId: string | null | undefined,
+  rawTitle: string | null | undefined
+): Promise<ThreadMeta | null> {
   if (!tabId) return null;
   const clean = String(rawTitle || "").trim();
   if (!clean) {
@@ -5275,8 +5960,7 @@ export async function renameThread(tabId, rawTitle) {
   }
   const sp = spaces().find((x) => x.tabs?.some((tb) => tb.id === tabId));
   const title =
-    cleanHarnessTitle(clean, { cwd: sp?.folder || "", spaceFolder: sp?.folder || "" }) ||
-    codePointSlice(clean, 0, 84);
+    cleanHarnessTitle(clean, { cwd: sp?.folder || "", spaceFolder: sp?.folder || "" }) || codePointSlice(clean, 0, 84);
   const machine = getTabMachine(tabId);
   if (!isDaemonConnected()) {
     run("tab.rename", { id: tabId, name: title });
@@ -5296,7 +5980,18 @@ export async function renameThread(tabId, rawTitle) {
   return getState().threads[tabId] || null;
 }
 
-export function classifyThread(tab, space, meta, settings, st, panesOfTab, termMap, nowMs = Date.now(), agentMap = null, cArg = null) {
+export function classifyThread(
+  tab: any,
+  space: any,
+  meta: ThreadMeta | null | undefined,
+  settings: KeepSettings,
+  st: KeepState,
+  panesOfTab: any[],
+  termMap: Map<string, any>,
+  nowMs = Date.now(),
+  agentMap: Map<string, any> | null = null,
+  cArg: ThemePalette | null = null
+): ClassifiedThread {
   const c = cArg || C();
   const hasLiveTermPane = panesOfTab.some((p) => p.terminal && termMap?.get(p.terminal)?.state !== "finished");
   const hasDormantPane = panesOfTab.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
@@ -5382,16 +6077,28 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
     (justLeftWorking || (meta?.workingLeftAt != null && nowMs - meta.workingLeftAt < settings.workingHysteresisMs));
 
   const unread =
-    !effectiveSettled &&
-    (Boolean(meta?.unread) || (maxTurn > (meta?.seenTurn ?? 0) && !tab?.active && !isWorkingNow));
+    !effectiveSettled && (Boolean(meta?.unread) || (maxTurn > (meta?.seenTurn ?? 0) && !tab?.active && !isWorkingNow));
 
-  let badge = null;
+  let badge: Record<string, any> | null = null;
   if (liveStatus === "pending_approval") {
-    badge = { id: "pending_approval", label: t("badge.pendingApproval"), color: c.blocked, bg: c.blockedSurface, dot: true };
+    badge = {
+      id: "pending_approval",
+      label: t("badge.pendingApproval"),
+      color: c.blocked,
+      bg: c.blockedSurface,
+      dot: true,
+    };
   } else if (liveStatus === "awaiting_input") {
     badge = { id: "awaiting_input", label: t("badge.awaitingInput"), color: c.indigo, bg: c.indigoSurface, dot: true };
   } else if (isWorkingNow) {
-    badge = { id: "working", label: t("badge.working"), color: c.working, bg: c.workingSurface, dot: true, pulse: true };
+    badge = {
+      id: "working",
+      label: t("badge.working"),
+      color: c.working,
+      bg: c.workingSurface,
+      dot: true,
+      pulse: true,
+    };
   } else if (liveStatus === "failed") {
     badge = { id: "failed", label: t("badge.failed"), color: c.error, bg: c.errorSurface, dot: true };
   } else if (liveStatus === "plan_ready") {
@@ -5407,15 +6114,16 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
   else if (effectiveSnoozed) shelf = "snoozed";
   else if (effectiveSettled) shelf = "settled";
   else if (pinned) shelf = "pinned";
-  else if (!settings.boringSidebarEnabled && settings.sidebarWorkingShelfEnabled && (isWorkingNow || withinHysteresis)) shelf = "working";
+  else if (!settings.boringSidebarEnabled && settings.sidebarWorkingShelfEnabled && (isWorkingNow || withinHysteresis))
+    shelf = "working";
 
   const isScratch = Boolean(
     isScratchFolder(cwd, settings, machine) ||
-    isScratchFolder(space?.folder, settings, machine) ||
-    (isHomeFolder(cwd) && !gitInfo?.isGit && !gitInfo?.commonDir) ||
-    (isHomeFolder(space?.folder) && !gitInfo?.isGit && !gitInfo?.commonDir) ||
-    space?.name === "No project" ||
-    meta?.snapshot?.isScratch
+      isScratchFolder(space?.folder, settings, machine) ||
+      (isHomeFolder(cwd) && !gitInfo?.isGit && !gitInfo?.commonDir) ||
+      (isHomeFolder(space?.folder) && !gitInfo?.isGit && !gitInfo?.commonDir) ||
+      space?.name === "No project" ||
+      meta?.snapshot?.isScratch
   );
   const isWorktree = Boolean(gitInfo?.isWorktree);
   const machineLabel = machine || getLocalHostLabel();
@@ -5428,7 +6136,10 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
   const tabNameChangedFromHost = Boolean(tabNameUsable && rawTabName !== prevLastSeen);
   const liveSessionTitle = isManualTitle
     ? ""
-    : extractSessionTitleFromPane(panesOfTab, agentMap, { cwd: cwd || space?.folder || "", spaceFolder: space?.folder || "" });
+    : extractSessionTitleFromPane(panesOfTab, agentMap, {
+        cwd: cwd || space?.folder || "",
+        spaceFolder: space?.folder || "",
+      });
   const fallbackTabOrDefault =
     (tabNameUsable ? rawTabName : "") ||
     (space?.name && space.name !== "No project" ? `${space.name}` : "") ||
@@ -5451,7 +6162,7 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
         (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
         fallbackTabOrDefault;
 
-  const baseItem = {
+  const baseItem: ClassifiedThread = {
     tabId: tab?.id || meta?.id,
     spaceId: space?.id || meta?.spaceId,
     machine,
@@ -5502,8 +6213,8 @@ export function classifyThread(tab, space, meta, settings, st, panesOfTab, termM
 // Effective Worktree & Settled Cleanup Rules (Global + Project Override)
 // =========================================================================
 
-export function resolveCleanupRule(settings, projectKey) {
-  const globalRule = settings?.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
+export function resolveCleanupRule(settings: KeepSettings | null | undefined, projectKey: string): WorktreeCleanupRule {
+  const globalRule: WorktreeCleanupRule = settings?.worktreeCleanup || DEFAULT_WORKTREE_CLEANUP;
   const overrides = settings?.projectCleanupOverrides || {};
   const ck = projectOverrideKeyForProject(projectKey);
   const ov = overrides[projectKey] || (ck ? overrides[ck] : null);
@@ -5513,7 +6224,7 @@ export function resolveCleanupRule(settings, projectKey) {
   return { ...base, ...ov, mode: "custom" };
 }
 
-export function isCleanupRuleActive(rule) {
+export function isCleanupRuleActive(rule: WorktreeCleanupRule | null | undefined): boolean {
   if (!rule || rule.mode !== "custom") return false;
   return Boolean(
     rule.worktreeOnMerge ||
@@ -5523,13 +6234,13 @@ export function isCleanupRuleActive(rule) {
   );
 }
 
-export function anyCleanupRuleActive(settings) {
+export function anyCleanupRuleActive(settings: KeepSettings | null | undefined): boolean {
   if (!settings) return false;
   if (isCleanupRuleActive(settings.worktreeCleanup)) return true;
   const overrides = settings.projectCleanupOverrides;
   if (overrides && typeof overrides === "object") {
     for (const [key, ov] of Object.entries(overrides)) {
-      if (!ov || ov.mode === "inherit") continue;
+      if (!ov || (ov as any).mode === "inherit") continue;
       if (isCleanupRuleActive(resolveCleanupRule(settings, key))) return true;
     }
   }
@@ -5540,8 +6251,8 @@ export function anyCleanupRuleActive(settings) {
 // Thread State Machine Actions (Settle, Unsettle, Snooze, Pin, Archive, Delete)
 // =========================================================================
 
-function getTabMachine(tabId) {
-  const sp = spaces().find((s) => s.tabs?.some((t) => t.id === tabId));
+function getTabMachine(tabId: string): string | null {
+  const sp = spaces().find((s) => s.tabs?.some((t) => t.id === tabId)) as any;
   if (sp?.machine) return sp.machine;
   const st = getState();
   const fromMeta = lookupThreadMeta(st.threads, tabId)?.snapshot?.machine ?? sp?.machine ?? null;
@@ -5553,7 +6264,7 @@ function getTabMachine(tabId) {
   return null;
 }
 
-function clearResumingEntry(tabId, metaKey) {
+function clearResumingEntry(tabId: string | null | undefined, metaKey: string): void {
   mutateUi((u) => {
     if (!u.resumingByTab) return;
     delete u.resumingByTab[metaKey];
@@ -5571,7 +6282,17 @@ function dispatchCompoundShelfTransition({
   dedupeKey,
   actionName = null,
   delegatedFromUi = false,
-}) {
+}: {
+  tabId: string;
+  shouldResume?: boolean;
+  rpcCall: (client: KeepClient) => Promise<any>;
+  outboxMethod: string;
+  outboxParams: Record<string, any>;
+  patch: Record<string, any>;
+  dedupeKey: string;
+  actionName?: string | null;
+  delegatedFromUi?: boolean;
+}): boolean | Promise<boolean> {
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
@@ -5633,7 +6354,7 @@ function dispatchCompoundShelfTransition({
   markLocalResuming(metaKey);
   return (async () => {
     try {
-      const res = await sendDaemonRpc(rpcCall, { directAsync: true });
+      const res = (await sendDaemonRpc(rpcCall, { directAsync: true } as any)) as Record<string, any> | null;
       if (res && typeof res === "object") {
         markKeepDocWrite({ machine });
       }
@@ -5650,7 +6371,7 @@ function dispatchCompoundShelfTransition({
         clearResumingEntry(tabId, metaKey);
       }
       return Boolean(res?.resumed ?? true);
-    } catch (err) {
+    } catch (err: any) {
       clearFocusRetain(tabId);
       clearResumingEntry(tabId, metaKey);
       if (_daemonSyncOwner) syncSnapshotFromDaemon().catch(() => {});
@@ -5664,7 +6385,10 @@ function dispatchCompoundShelfTransition({
   })();
 }
 
-export function pinThread(tabId, opts = null) {
+export function pinThread(
+  tabId: string,
+  opts: { _delegatedFromUi?: boolean } | null = null
+): boolean | Promise<boolean> {
   const now = Date.now();
   const delegatedFromUi = Boolean(opts?._delegatedFromUi);
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
@@ -5697,7 +6421,7 @@ export function pinThread(tabId, opts = null) {
   });
 }
 
-export function unpinThread(tabId, skipConfirm = false) {
+export function unpinThread(tabId: string, skipConfirm = false): void {
   const s = getSettings();
   if (s.confirmThreadUnpin && !skipConfirm) {
     openConfirmDialog({
@@ -5711,14 +6435,18 @@ export function unpinThread(tabId, skipConfirm = false) {
   const machine = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.pin",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), pinned: false },
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(machine)),
+      tab_id: wireTabIdForMachine(tabId, machine),
+      pinned: false,
+    },
     threadKey: tabId,
     dedupeKey: `pin:${tabId}`,
     patch: { pinnedAt: null },
   });
 }
 
-export function settleThread(tabId, reason = "manual") {
+export function settleThread(tabId: string, reason = "manual"): void {
   const now = Date.now();
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const metaKey = existing?.id || tabId;
@@ -5736,7 +6464,12 @@ export function settleThread(tabId, reason = "manual") {
   }
   enqueueDaemonMutation({
     method: "thread.settle",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(metaKey, machine), settled: true, reason },
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(machine)),
+      tab_id: wireTabIdForMachine(metaKey, machine),
+      settled: true,
+      reason,
+    },
     threadKey: metaKey,
     dedupeKey: `settle:${metaKey}`,
     patch: {
@@ -5756,7 +6489,10 @@ export function settleThread(tabId, reason = "manual") {
   });
 }
 
-export function unsettleThread(tabId, { skipAutoResume = false, _delegatedFromUi = false } = {}) {
+export function unsettleThread(
+  tabId: string,
+  { skipAutoResume = false, _delegatedFromUi = false }: { skipAutoResume?: boolean; _delegatedFromUi?: boolean } = {}
+): boolean | Promise<boolean> {
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
@@ -5778,13 +6514,17 @@ export function unsettleThread(tabId, { skipAutoResume = false, _delegatedFromUi
   });
 }
 
-export function snoozeThread(tabId, untilMs) {
+export function snoozeThread(tabId: string, untilMs: number): void {
   const now = Date.now();
   const machine = getTabMachine(tabId);
   if (!isDaemonConnected()) run("tab.settle", { id: tabId });
   enqueueDaemonMutation({
     method: "thread.snooze",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), until_ms: untilMs },
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(machine)),
+      tab_id: wireTabIdForMachine(tabId, machine),
+      until_ms: untilMs,
+    },
     threadKey: tabId,
     dedupeKey: `snooze:${tabId}`,
     patch: {
@@ -5799,7 +6539,10 @@ export function snoozeThread(tabId, untilMs) {
   });
 }
 
-export function wakeThread(tabId, opts = null) {
+export function wakeThread(
+  tabId: string,
+  opts: { _delegatedFromUi?: boolean } | null = null
+): boolean | Promise<boolean> {
   const delegatedFromUi = Boolean(opts?._delegatedFromUi);
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const metaKey = existing?.id || tabId;
@@ -5830,7 +6573,7 @@ export function wakeThread(tabId, opts = null) {
   });
 }
 
-export function dismissWoke(tabId) {
+export function dismissWoke(tabId: string): void {
   const machine = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.dismiss_woke",
@@ -5841,7 +6584,7 @@ export function dismissWoke(tabId) {
   });
 }
 
-export function markUnread(tabId, unread = true) {
+export function markUnread(tabId: string, unread = true): void {
   const machine = getTabMachine(tabId);
   const existing = getState().threads[tabId];
   const nextSeenTurn = !unread ? existing?.lastTurn || 0 : undefined;
@@ -5850,11 +6593,13 @@ export function markUnread(tabId, unread = true) {
     params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), unread },
     threadKey: tabId,
     dedupeKey: `mark_unread:${tabId}`,
-    patch: unread ? { unread: true } : { unread: false, ...(nextSeenTurn !== undefined ? { seenTurn: nextSeenTurn } : {}) },
+    patch: unread
+      ? { unread: true }
+      : { unread: false, ...(nextSeenTurn !== undefined ? { seenTurn: nextSeenTurn } : {}) },
   });
 }
 
-export function archiveThread(tabId, skipConfirm = false) {
+export function archiveThread(tabId: string, skipConfirm = false): void {
   const s = getSettings();
   const liveWorking = panes().some((p) => p.tab === tabId && (p.status === "working" || p.status === "blocked"));
   if (liveWorking) {
@@ -5877,7 +6622,11 @@ export function archiveThread(tabId, skipConfirm = false) {
   const nextSeenTurn = Math.max(existing?.seenTurn || 0, existing?.lastTurn || 0);
   enqueueDaemonMutation({
     method: "thread.archive",
-    params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), archived: true },
+    params: {
+      ...toRpcTargetParams(resolveDaemonTarget(machine)),
+      tab_id: wireTabIdForMachine(tabId, machine),
+      archived: true,
+    },
     threadKey: tabId,
     dedupeKey: `archive:${tabId}`,
     patch: {
@@ -5892,7 +6641,10 @@ export function archiveThread(tabId, skipConfirm = false) {
   });
 }
 
-export function unarchiveThread(tabId, opts = null) {
+export function unarchiveThread(
+  tabId: string,
+  opts: { _delegatedFromUi?: boolean } | null = null
+): boolean | Promise<boolean> {
   const delegatedFromUi = Boolean(opts?._delegatedFromUi);
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const metaKey = existing?.id || tabId;
@@ -5916,7 +6668,11 @@ export function unarchiveThread(tabId, opts = null) {
   });
 }
 
-export async function deleteThread(tabId, skipConfirm = false, internalOpts = null) {
+export async function deleteThread(
+  tabId: string,
+  skipConfirm = false,
+  internalOpts: { _delegatedFromUi?: boolean } | null = null
+): Promise<boolean> {
   const s = getSettings();
   if (s.confirmThreadDelete && !skipConfirm) {
     openConfirmDialog({
@@ -5930,9 +6686,12 @@ export async function deleteThread(tabId, skipConfirm = false, internalOpts = nu
   }
   const st = getState();
   const m = lookupThreadMeta(st.threads, tabId) || st.threads[tabId];
-  const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId));
-  const machine = spaceObj?.machine ?? m?.snapshot?.machine ?? null;
-  const termIds = panes().filter((p) => p.tab === tabId && p.terminal).map((p) => p.terminal);
+  const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId)) as any;
+  const machine: string | null = spaceObj?.machine ?? m?.snapshot?.machine ?? null;
+  const termIds = panes()
+    .filter((p) => p.tab === tabId && p.terminal)
+    .map((p) => p.terminal)
+    .filter((id): id is string => Boolean(id));
   clearFocusRetain(tabId);
   if (m?.id && m.id !== tabId) clearFocusRetain(m.id);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
@@ -5943,12 +6702,15 @@ export async function deleteThread(tabId, skipConfirm = false, internalOpts = nu
   let daemonHandled = false;
   markKeepDocWrite({ machine });
   try {
-    const res = await sendDaemonRpc((c) => c.deleteThread(wireTabIdForMachine(tabId, machine), resolveDaemonTarget(machine)), { directAsync: true });
+    const res = (await sendDaemonRpc(
+      (c) => c.deleteThread(wireTabIdForMachine(tabId, machine), resolveDaemonTarget(machine)),
+      { directAsync: true } as any
+    )) as Record<string, any> | null;
     if (res && typeof res === "object") {
       markKeepDocWrite({ machine });
       daemonHandled = true;
     }
-  } catch (err) {
+  } catch (err: any) {
     const code = err?.code || "";
     const isOffline = !code || code === "daemon_offline" || code === "connect_failed" || code === "disconnected";
     if (!isOffline) {
@@ -5987,7 +6749,7 @@ export async function deleteThread(tabId, skipConfirm = false, internalOpts = nu
   return true;
 }
 
-export function selectThread(tabId) {
+export function selectThread(tabId: string): void {
   const st = getState();
   const meta = st.threads[tabId];
   const machine = getTabMachine(tabId);
@@ -5999,7 +6761,7 @@ export function selectThread(tabId) {
   }
   if (!(typeof checking === "function" && checking())) {
     setShared("keep.lastUserSelect", { tabId, at: Date.now() });
-    const curRetain = shared("keep.focusRetain");
+    const curRetain = shared("keep.focusRetain") as { tabId?: string } | null | undefined;
     if (curRetain?.tabId && curRetain.tabId !== tabId) {
       clearFocusRetain();
     }
@@ -6008,7 +6770,11 @@ export function selectThread(tabId) {
   if (needsMarkSeen) {
     enqueueDaemonMutation({
       method: "thread.mark_seen",
-      params: { ...toRpcTargetParams(resolveDaemonTarget(machine)), tab_id: wireTabIdForMachine(tabId, machine), seen_turn: seenTurn },
+      params: {
+        ...toRpcTargetParams(resolveDaemonTarget(machine)),
+        tab_id: wireTabIdForMachine(tabId, machine),
+        seen_turn: seenTurn,
+      },
       threadKey: tabId,
       patch: { unread: false, seenTurn },
       dedupeKey: `mark_seen:${tabId}`,
@@ -6020,7 +6786,11 @@ export function selectThread(tabId) {
 // Memory Unload & Exact Session Resume
 // =========================================================================
 
-export async function unloadThread(tabId, forceAllowActive = false, internalOpts = null) {
+export async function unloadThread(
+  tabId: string,
+  forceAllowActive = false,
+  internalOpts: { _delegatedFromUi?: boolean } | null = null
+): Promise<boolean> {
   const delegatedFromUi = Boolean(internalOpts?._delegatedFromUi);
   const st = getState();
   const meta = lookupThreadMeta(st.threads, tabId) || st.threads[tabId];
@@ -6051,8 +6821,8 @@ export async function unloadThread(tabId, forceAllowActive = false, internalOpts
     }
   }
 
-  const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId));
-  const machine = spaceObj?.machine ?? meta?.snapshot?.machine ?? null;
+  const spaceObj = spaces().find((sp) => sp.tabs?.some((t) => t.id === tabId)) as any;
+  const machine: string | null = spaceObj?.machine ?? meta?.snapshot?.machine ?? null;
   if (typeof checking === "function" && checking()) return false;
   if (!isDaemonConnected()) {
     if (delegatedFromUi && st.ui?.unloadingByTab?.[tabId]) {
@@ -6089,15 +6859,19 @@ export async function unloadThread(tabId, forceAllowActive = false, internalOpts
 
   markLocalUnloading(metaKey);
   try {
-    const res = await sendDaemonRpc(
+    const res = (await sendDaemonRpc(
       (c) => c.unloadThread(wireTabIdForMachine(metaKey, machine), forceAllowActive, resolveDaemonTarget(machine)),
-      { directAsync: true }
-    );
+      { directAsync: true } as any
+    )) as Record<string, any> | null;
     if (res && typeof res === "object" && "unloaded" in res) {
       markKeepDocWrite({ machine });
       mutateState((draft) => {
         const nextThread = res.thread
-          ? { ...res.thread, id: metaKey, snapshot: res.thread.snapshot ? { ...res.thread.snapshot, machine } : res.thread.snapshot }
+          ? {
+              ...res.thread,
+              id: metaKey,
+              snapshot: res.thread.snapshot ? { ...res.thread.snapshot, machine } : res.thread.snapshot,
+            }
           : draft.threads[metaKey];
         if (nextThread) {
           draft.threads[metaKey] = nextThread;
@@ -6112,7 +6886,7 @@ export async function unloadThread(tabId, forceAllowActive = false, internalOpts
     }
     clearFocusRetain(tabId);
     return false;
-  } catch (err) {
+  } catch (err: any) {
     clearFocusRetain(tabId);
     showToast(formatDaemonError(err, machine));
     return false;
@@ -6124,7 +6898,7 @@ export async function unloadThread(tabId, forceAllowActive = false, internalOpts
   }
 }
 
-export function buildResumeCommand(snapshot) {
+export function buildResumeCommand(snapshot: Partial<DormantSnapshot> | null | undefined): string[] {
   const agent = snapshot?.agent || "shell";
   const sid = snapshot?.sessionId || "";
   const sfile = snapshot?.sessionFile || "";
@@ -6132,7 +6906,8 @@ export function buildResumeCommand(snapshot) {
   const cwd = snapshot?.cwd || (isRemote ? "~" : home());
 
   if (isRemote) {
-    const prep = 'd="$1"; shift; case "$d" in ""|"~") d="$HOME" ;; "~"/*) d="$HOME/${d#?/}" ;; esac; cd -- "$d" 2>/dev/null || true';
+    const prep =
+      'd="$1"; shift; case "$d" in ""|"~") d="$HOME" ;; "~"/*) d="$HOME/${d#?/}" ;; esac; cd -- "$d" 2>/dev/null || true';
     if (agent === "claude") {
       const runClause = sid
         ? 'p="$HOME/.config/herdr-app/agent-hooks/claude-plugin"; if [ -d "$p" ]; then claude --plugin-dir "$p" --resume "$1"; else claude --resume "$1"; fi'
@@ -6140,10 +6915,11 @@ export function buildResumeCommand(snapshot) {
       const args = sid ? [cwd, sid] : [cwd];
       return ["sh", "-lc", `${prep}; ${runClause}; exec "\${SHELL:-/bin/sh}" -l`, "sh", ...args];
     }
-    let remoteArgv = null;
+    let remoteArgv: string[] | null = null;
     if (agent === "agy") remoteArgv = sid ? ["agy", "--conversation", sid] : ["agy", "--continue"];
     else if (agent === "codex") remoteArgv = sid ? ["codex", "--no-daemon", "resume", sid] : ["codex", "--no-daemon"];
-    else if (agent === "omp") remoteArgv = snapshot?.sessionFileExists && sfile ? ["omp", `--resume=${sfile}`] : ["omp"];
+    else if (agent === "omp")
+      remoteArgv = snapshot?.sessionFileExists && sfile ? ["omp", `--resume=${sfile}`] : ["omp"];
     else if (agent === "omo") remoteArgv = snapshot?.sessionFileExists && sfile ? ["omo", "--session", sfile] : ["omo"];
 
     if (remoteArgv) {
@@ -6152,14 +6928,12 @@ export function buildResumeCommand(snapshot) {
     return ["sh", "-lc", `${prep}; exec "\${SHELL:-/bin/sh}" -l`, "sh", cwd];
   }
 
-  let agentArgv = null;
+  let agentArgv: string[] | null = null;
   if (agent === "agy") {
     agentArgv = sid ? ["agy", "--conversation", sid] : ["agy", "--continue"];
   } else if (agent === "claude") {
     const pluginDir = getClaudePluginDir();
-    agentArgv = sid
-      ? ["claude", "--plugin-dir", pluginDir, "--resume", sid]
-      : ["claude", "--plugin-dir", pluginDir];
+    agentArgv = sid ? ["claude", "--plugin-dir", pluginDir, "--resume", sid] : ["claude", "--plugin-dir", pluginDir];
   } else if (agent === "codex") {
     agentArgv = sid ? ["codex", "--no-daemon", "resume", sid] : ["codex", "--no-daemon"];
   } else if (agent === "omp") {
@@ -6171,11 +6945,9 @@ export function buildResumeCommand(snapshot) {
   }
 
   if (hostWindow()?.platform === "windows") {
-    const psQuote = (v) => `'${String(v ?? "").replace(/'/g, "''")}'`;
+    const psQuote = (v: unknown) => `'${String(v ?? "").replace(/'/g, "''")}'`;
     const cdStmt = `Set-Location -LiteralPath ${psQuote(cwd)} -ErrorAction SilentlyContinue`;
-    const script = agentArgv && agentArgv.length > 0
-      ? `${cdStmt}; & ${agentArgv.map(psQuote).join(" ")}`
-      : cdStmt;
+    const script = agentArgv && agentArgv.length > 0 ? `${cdStmt}; & ${agentArgv.map(psQuote).join(" ")}` : cdStmt;
     return ["powershell.exe", "-NoLogo", "-NoExit", "-Command", script];
   }
 
@@ -6199,9 +6971,13 @@ export function buildResumeCommand(snapshot) {
   ];
 }
 
-export async function resumeThread(tabId, fallbackSnapshot = null, opts = null) {
+export async function resumeThread(
+  tabId: string,
+  fallbackSnapshot: Partial<DormantSnapshot> | null = null,
+  opts: Record<string, any> | null = null
+): Promise<boolean> {
   const delegatedFromUi = Boolean(opts?._delegatedFromUi);
-  let cleanWireOpts = null;
+  let cleanWireOpts: Record<string, any> | null = null;
   if (opts && typeof opts === "object") {
     const { _delegatedFromUi: _ignoredDelegated, ...restOpts } = opts;
     if (Object.keys(restOpts).length > 0) cleanWireOpts = restOpts;
@@ -6212,7 +6988,13 @@ export async function resumeThread(tabId, fallbackSnapshot = null, opts = null) 
   const tabPanes = panes().filter((p) => p.tab === tabId || normalizeTabId(p.tab) === normalizeTabId(tabId));
   const termMap = new Map(terminals().map((t) => [t.address, t]));
   const hasLiveTerm = tabPanes.some((p) => p.terminal && termMap.get(p.terminal)?.state !== "finished");
-  if (hasLiveTerm && !cleanWireOpts?.unsettle && !cleanWireOpts?.unarchive && !cleanWireOpts?.wake && !cleanWireOpts?.pin) {
+  if (
+    hasLiveTerm &&
+    !cleanWireOpts?.unsettle &&
+    !cleanWireOpts?.unarchive &&
+    !cleanWireOpts?.wake &&
+    !cleanWireOpts?.pin
+  ) {
     if (st.ui?.resumingByTab?.[metaKey] || (tabId && st.ui?.resumingByTab?.[tabId])) {
       clearResumingEntry(tabId, metaKey);
     }
@@ -6222,8 +7004,10 @@ export async function resumeThread(tabId, fallbackSnapshot = null, opts = null) 
   const existingResuming = st.ui?.resumingByTab?.[metaKey] || meta?.resuming;
   if (!delegatedFromUi && existingResuming && Date.now() - (existingResuming.startedAt || 0) < 4000) return false;
 
-  const spFallback = spaces().find((sp) => sp.tabs?.some((tb) => tb.id === tabId || normalizeTabId(tb.id) === normalizeTabId(tabId)));
-  const machine = meta?.snapshot?.machine ?? fallbackSnapshot?.machine ?? spFallback?.machine ?? null;
+  const spFallback = spaces().find((sp) =>
+    sp.tabs?.some((tb) => tb.id === tabId || normalizeTabId(tb.id) === normalizeTabId(tabId))
+  ) as any;
+  const machine: string | null = meta?.snapshot?.machine ?? fallbackSnapshot?.machine ?? spFallback?.machine ?? null;
   const mergedSnapshot = {
     ...(fallbackSnapshot || {}),
     ...(meta?.snapshot || {}),
@@ -6263,10 +7047,16 @@ export async function resumeThread(tabId, fallbackSnapshot = null, opts = null) 
 
   markLocalResuming(metaKey);
   try {
-    const res = await sendDaemonRpc(
-      (c) => c.resumeThread(wireTabIdForMachine(metaKey, machine), mergedSnapshot, resolveDaemonTarget(machine), cleanWireOpts),
-      { directAsync: true }
-    );
+    const res = (await sendDaemonRpc(
+      (c) =>
+        c.resumeThread(
+          wireTabIdForMachine(metaKey, machine),
+          mergedSnapshot,
+          resolveDaemonTarget(machine),
+          cleanWireOpts
+        ),
+      { directAsync: true } as any
+    )) as Record<string, any> | null;
     if (res?.thread && typeof res.thread === "object") {
       mutateState((d) => {
         const snapObj = res.thread.snapshot
@@ -6285,7 +7075,7 @@ export async function resumeThread(tabId, fallbackSnapshot = null, opts = null) 
     sweepUiFlightHints();
     syncHostChrome();
     return Boolean(res.resumed ?? true);
-  } catch (err) {
+  } catch (err: any) {
     clearFocusRetain(tabId);
     clearResumingEntry(tabId, metaKey);
     showToast(formatDaemonError(err, machine));
@@ -6295,27 +7085,38 @@ export async function resumeThread(tabId, fallbackSnapshot = null, opts = null) 
   }
 }
 
-export async function runStorageCleanup({ force = false, machine = null } = {}) {
+export async function runStorageCleanup({
+  force = false,
+  machine = null,
+}: {
+  force?: boolean;
+  machine?: string | null;
+} = {}): Promise<void> {
   if (typeof checking === "function" && checking()) return;
   const st = getState();
   if (st.cleanup?.running) return;
   const target = resolveDaemonTarget(machine);
   mutateState((draft) => {
-    draft.cleanup.running = true;
+    draft.cleanup = { ...(draft.cleanup || {}), running: true };
   });
   try {
-    const res = await sendDaemonRpc((c) => c.runCleanup(force, target));
+    const res = (await sendDaemonRpc((c) => c.runCleanup(force, target))) as Record<string, any> | null;
     mutateState((draft) => {
-      draft.cleanup = res && typeof res === "object" ? { ...res, running: false } : { ...draft.cleanup, running: false };
+      draft.cleanup =
+        res && typeof res === "object" ? { ...res, running: false } : { ...(draft.cleanup || {}), running: false };
     });
   } catch {
     mutateState((draft) => {
-      draft.cleanup.running = false;
+      draft.cleanup = { ...(draft.cleanup || {}), running: false };
     });
   }
 }
 
-export async function refreshGitInfo(folder, on = null, { force = false, deferCommit = false } = {}) {
+export async function refreshGitInfo(
+  folder: string | null | undefined,
+  on: string | null = null,
+  { force = false, deferCommit = false }: { force?: boolean; deferCommit?: boolean } = {}
+): Promise<Record<string, any> | null> {
   if (!folder || (typeof checking === "function" && checking())) return null;
   if (on && machines().find((m) => m.name === on)?.layout === "unavailable") return null;
   const k = locKey(on, folder);
@@ -6324,23 +7125,29 @@ export async function refreshGitInfo(folder, on = null, { force = false, deferCo
   if (!force && cached && now - cached.checkedAt < 15000) return cached;
   const beforeAt = cached?.checkedAt || 0;
   try {
-    const rpcRes = await sendDaemonRpc((c) => c.refreshGit([folder], force, resolveDaemonTarget(on)));
+    const rpcRes = (await sendDaemonRpc((c) => c.refreshGit([folder], force, resolveDaemonTarget(on)))) as Record<
+      string,
+      any
+    > | null;
     let fresh = getState().gitCache?.[k];
     if ((!fresh || (fresh.checkedAt || 0) <= beforeAt) && Array.isArray(rpcRes?.git)) {
-      const matched = rpcRes.git.find((rec) => rec?.cwd === folder);
+      const matched = rpcRes.git.find((rec: any) => rec?.cwd === folder);
       if (matched) {
         fresh = { ...matched, machine: on ?? matched.machine ?? null };
         if (!deferCommit) {
           mutateState((d) => {
+            if (!d.gitCache) d.gitCache = {};
             d.gitCache[k] = fresh;
           });
         }
       }
     }
     if (!fresh || (fresh.checkedAt || 0) <= beforeAt) {
-      const snapRes = await sendDaemonRpc((c) => c.getSnapshot(resolveDaemonTarget(on) || { targetCore: "local" })).catch(() => null);
+      const snapRes = (await sendDaemonRpc((c) =>
+        c.getSnapshot(resolveDaemonTarget(on) || { targetCore: "local" })
+      ).catch(() => null)) as Record<string, any> | null;
       const rawMap = snapRes?.snapshot?.git_cache || snapRes?.machines?.[snapRes?.local_core_id]?.git_cache || {};
-      for (const rec of Object.values(rawMap)) {
+      for (const rec of Object.values(rawMap as Record<string, any>)) {
         if (rec?.cwd === folder) {
           fresh = { ...rec, machine: on ?? rec.machine ?? null };
           break;
@@ -6348,6 +7155,7 @@ export async function refreshGitInfo(folder, on = null, { force = false, deferCo
       }
       if (fresh && !deferCommit) {
         mutateState((d) => {
+          if (!d.gitCache) d.gitCache = {};
           d.gitCache[k] = fresh;
         });
       }
@@ -6358,14 +7166,26 @@ export async function refreshGitInfo(folder, on = null, { force = false, deferCo
   }
 }
 
-export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null, panesArg = null, termsArg = null) {
+export function syncHostChrome(
+  stArg: KeepState | null = null,
+  focusArg: Record<string, any> | null = null,
+  spacesArg: any[] | null = null,
+  panesArg: any[] | null = null,
+  termsArg: any[] | null = null
+): {
+  workingCount: number;
+  blockedCount: number;
+  bannerNeeded: boolean;
+  suppressMarkSeen: boolean;
+  focusActive: boolean;
+} {
   const nextState = stArg || getState();
   const activeFocused = focusArg || focused();
   const allSpaces = spacesArg || spaces();
   const focusRes = reconcileFocusRetain(nextState, activeFocused, allSpaces, panesArg, termsArg);
   const bannerModel = computeBannerModel(nextState, activeFocused, allSpaces, panesArg);
   const bannerNeeded = Boolean(bannerModel.visible);
-  const lTree = layout();
+  const lTree = layout() as Record<string, any> | null | undefined;
   const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
   if (bannerNode) {
     if (bannerNeeded && bannerNode.hidden) run("layout.show", { id: "banner" });
@@ -6378,8 +7198,9 @@ export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null, 
     (m) => m?.lastStatus === "pending_approval" || m?.lastStatus === "awaiting_input"
   ).length;
   const nextBadge = blockedCount > 0 ? `${blockedCount}` : workingCount > 0 ? `${workingCount}` : null;
-  if (nextBadge !== globalThis.__keepLastBadge) {
-    globalThis.__keepLastBadge = nextBadge;
+  const g = globalThis as Record<string, any>;
+  if (nextBadge !== g.__keepLastBadge) {
+    g.__keepLastBadge = nextBadge;
     setBadge(nextBadge);
   }
 
@@ -6390,8 +7211,8 @@ export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null, 
     const spObj = ctx?.space || allSpaces.find((x) => x.id === curMeta.spaceId);
     nextTitle = `${curMeta.title} — ${spObj?.name || "Herdr Keep"}`;
   }
-  if (nextTitle !== globalThis.__keepLastWinTitle) {
-    globalThis.__keepLastWinTitle = nextTitle;
+  if (nextTitle !== g.__keepLastWinTitle) {
+    g.__keepLastWinTitle = nextTitle;
     setWindowTitle(nextTitle);
   }
   return {
@@ -6403,7 +7224,7 @@ export function syncHostChrome(stArg = null, focusArg = null, spacesArg = null, 
   };
 }
 
-export function findLayoutNode(node, id) {
+export function findLayoutNode(node: any, id: string): Record<string, any> | null {
   if (!node || typeof node !== "object") return null;
   if (node.id === id) return node;
   for (const child of node.children || []) {
@@ -6413,32 +7234,35 @@ export function findLayoutNode(node, id) {
   return null;
 }
 
-export function isSidebarHidden() {
-  const n = findLayoutNode(layout()?.root || layout(), "sidebar");
+export function isSidebarHidden(): boolean {
+  const l = layout() as Record<string, any> | null | undefined;
+  const n = findLayoutNode(l?.root || l, "sidebar");
   return Boolean(n?.hidden);
 }
 
-export function getSideAnim() {
-  return shared("keep.sideAnim") || "open";
+export function getSideAnim(): string {
+  return (shared("keep.sideAnim") as string | undefined) || "open";
 }
 
-export function getPanelAnim() {
-  return shared("keep.panelAnim") || "open";
+export function getPanelAnim(): string {
+  return (shared("keep.panelAnim") as string | undefined) || "open";
 }
 
-export function logicalWindowWidth() {
-  const win = hostWindow();
-  const zoom = Number(hostSettings()?.zoom) || 1;
+export function logicalWindowWidth(): number {
+  const win = hostWindow() as Record<string, any> | null | undefined;
+  const hs = hostSettings() as Record<string, any> | null | undefined;
+  const zoom = Number(hs?.zoom) || 1;
   const rawWinW = Number(win?.bounds?.width || win?.size?.width || win?.width || 0);
   if (rawWinW > 0) return Math.round(rawWinW / zoom);
   const hdrW = Number(shared("keep.hdrW")) || 0;
   if (hdrW <= 0) return 0;
   if (isSidebarHidden()) return hdrW;
-  const sideW = Number(shared("keep.sideW")) || Number(findLayoutNode(layout()?.root || layout(), "sidebar")?.px) || 312;
+  const l = layout() as Record<string, any> | null | undefined;
+  const sideW = Number(shared("keep.sideW")) || Number(findLayoutNode(l?.root || l, "sidebar")?.px) || 312;
   return hdrW + sideW;
 }
 
-export function closeLeftSidebar(cx = null) {
+export function closeLeftSidebar(cx: KeepCx | Record<string, any> | null = null): void {
   if (isSidebarHidden()) return;
   if (cx?.timer?.after && !checking()) {
     setShared("keep.sideAnim", "closing");
@@ -6454,7 +7278,7 @@ export function closeLeftSidebar(cx = null) {
   }
 }
 
-export function toggleLeftSidebar(cx = null) {
+export function toggleLeftSidebar(cx: KeepCx | Record<string, any> | null = null): void {
   const hidden = isSidebarHidden();
   if (hidden) {
     const winW = logicalWindowWidth();
@@ -6477,12 +7301,13 @@ export function toggleLeftSidebar(cx = null) {
   closeLeftSidebar(cx);
 }
 
-export function isPanelOpen(panelId = "panel") {
-  const n = findLayoutNode(layout()?.root || layout(), panelId);
+export function isPanelOpen(panelId = "panel"): boolean {
+  const l = layout() as Record<string, any> | null | undefined;
+  const n = findLayoutNode(l?.root || l, panelId);
   return Boolean(n && !n.hidden);
 }
 
-export function openRightPanel(tabName, cx = null) {
+export function openRightPanel(tabName: string, cx: KeepCx | Record<string, any> | null = null): void {
   const wasClosed = !isPanelOpen("panel");
   const isClosing = shared("keep.panelAnim") === "closing";
   if (wasClosed || isClosing) {
@@ -6509,7 +7334,7 @@ export function openRightPanel(tabName, cx = null) {
   }
 }
 
-export function closeRightPanel(cx = null) {
+export function closeRightPanel(cx: KeepCx | Record<string, any> | null = null): void {
   if (!isPanelOpen("panel")) return;
   if (cx?.timer?.after && !checking()) {
     setShared("keep.panelAnim", "closing");
@@ -6525,8 +7350,8 @@ export function closeRightPanel(cx = null) {
   }
 }
 
-export function toggleRightPanel(tabName, cx = null) {
-  const lTree = layout();
+export function toggleRightPanel(tabName: string, cx: KeepCx | Record<string, any> | null = null): void {
+  const lTree = layout() as Record<string, any> | null | undefined;
   const activeTab = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab;
   const open = isPanelOpen("panel");
   if (open && activeTab === tabName && getPanelAnim() !== "closing") {
@@ -6536,7 +7361,7 @@ export function toggleRightPanel(tabName, cx = null) {
   }
 }
 
-export function handleUndoToast() {
+export function handleUndoToast(): void {
   const toast = getState().ui.toast;
   if (!toast?.undoAction) return;
   const act = toast.undoAction;
@@ -6568,19 +7393,41 @@ export function handleUndoToast() {
   }
 }
 
-export async function createNewThread({ projectSpaceId, projectName = null, machine, folder, name, worktreeMode, branchName, agentKind, promptText, isScratch = false }) {
-  const matchedById = projectSpaceId ? spaces().find((sp) => sp.id === projectSpaceId) : null;
-  const targetMachine = machine !== undefined ? (machine || null) : (matchedById?.machine ?? null);
-  let targetFolder = folder ? await expandMachinePath(folder, targetMachine) : (targetMachine ? "" : home());
+export async function createNewThread({
+  projectSpaceId,
+  projectName = null,
+  machine,
+  folder,
+  name,
+  worktreeMode,
+  branchName,
+  agentKind,
+  promptText,
+  isScratch = false,
+}: {
+  projectSpaceId?: string | null;
+  projectName?: string | null;
+  machine?: string | null;
+  folder?: string | null;
+  name?: string | null;
+  worktreeMode?: string | null;
+  branchName?: string | null;
+  agentKind?: string | null;
+  promptText?: string | null;
+  isScratch?: boolean;
+}): Promise<{ ok: boolean; error?: string }> {
+  const matchedById = projectSpaceId ? (spaces().find((sp) => sp.id === projectSpaceId) as any) : null;
+  const targetMachine = machine !== undefined ? machine || null : (matchedById?.machine ?? null);
+  let targetFolder = folder ? await expandMachinePath(folder, targetMachine) : targetMachine ? "" : home();
   let baseProjectFolder = targetFolder;
   let targetSpaceId = projectSpaceId || null;
   let isWorktree = false;
-  let argv = null;
+  let argv: string[] | null = null;
 
   let daemonPrepared = false;
-  let daemonErr = null;
+  let daemonErr: unknown = null;
   try {
-    const prep = await sendDaemonRpc((c) =>
+    const prep = (await sendDaemonRpc((c) =>
       c.prepareThread(
         {
           folder: targetFolder,
@@ -6593,7 +7440,7 @@ export async function createNewThread({ projectSpaceId, projectName = null, mach
         },
         resolveDaemonTarget(targetMachine)
       )
-    );
+    )) as Record<string, any> | null;
     if (prep && prep.ok === false) {
       return { ok: false, error: prep.error || formatDaemonError(null, targetMachine) };
     }
@@ -6613,7 +7460,7 @@ export async function createNewThread({ projectSpaceId, projectName = null, mach
   }
 
   if (!daemonPrepared && !isScratch && worktreeMode === "worktree" && !(typeof checking === "function" && checking())) {
-    return { ok: false, error: formatDaemonError(daemonErr, targetMachine) };
+    return { ok: false, error: formatDaemonError(daemonErr as any, targetMachine) };
   }
 
   if (!daemonPrepared) {
@@ -6643,7 +7490,11 @@ export async function createNewThread({ projectSpaceId, projectName = null, mach
   if (agentKind) setUi({ lastAgent: agentKind });
 
   // Persist parent project in st.projects before opening/reusing its space
-  const fallbackBaseName = baseProjectFolder ? baseProjectFolder.split("/").filter(Boolean).pop() : targetMachine ? `${targetMachine} ~` : "Project";
+  const fallbackBaseName = baseProjectFolder
+    ? baseProjectFolder.split("/").filter(Boolean).pop()
+    : targetMachine
+      ? `${targetMachine} ~`
+      : "Project";
   const resolvedProjectName = isScratch
     ? "No project"
     : String(projectName || "").trim() || matchedById?.name || fallbackBaseName || "Project";
@@ -6656,9 +7507,11 @@ export async function createNewThread({ projectSpaceId, projectName = null, mach
   const matchedSpace = isScratch
     ? null
     : targetSpaceId
-      ? spaces().find((sp) => sp.id === targetSpaceId && (sp.machine ?? null) === targetMachine)
+      ? spaces().find((sp: any) => sp.id === targetSpaceId && (sp.machine ?? null) === targetMachine)
       : normTarget
-        ? spaces().find((sp) => (sp.machine ?? null) === targetMachine && normalizeFolderPath(sp.folder) === normTarget)
+        ? spaces().find(
+            (sp: any) => (sp.machine ?? null) === targetMachine && normalizeFolderPath(sp.folder) === normTarget
+          )
         : null;
 
   if (matchedSpace && !isWorktree) {

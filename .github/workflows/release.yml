@@ -33,16 +33,19 @@ jobs:
           workspaces: "server -> target"
           shared-key: "ci-linux"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
 
-      - name: Run linters, parity checks, Rust unit tests & Node core/UI suites
+      - name: Install Biome (lint & format only)
+        run: bun install --frozen-lockfile
+
+      - name: Run linters, parity checks, Rust unit tests & Bun core/UI suites
         run: |
           cargo fmt --manifest-path server/Cargo.toml -- --check
           cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
-          for f in src/*.js mods/*/main.js tests/*.mjs; do node --check "$f"; done
+          bun run check:biome
+          bun check
+          bun run build
           python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py
           for f in bin/*.sh; do sh -n "$f"; done
           python3 - <<'PY'
@@ -50,23 +53,25 @@ jobs:
           schema = json.loads(pathlib.Path("protocol/schema_version.json").read_text())
           manifest = json.loads(pathlib.Path("manifest.json").read_text())
           cargo = pathlib.Path("server/Cargo.toml").read_text()
-          js_ver = pathlib.Path("src/keep_schema_version.js").read_text()
+          ts_ver = pathlib.Path("src/keep_schema_version.ts").read_text()
+          js_ver = pathlib.Path("dist/src/keep_schema_version.js").read_text()
           v1_schema = json.loads(pathlib.Path("protocol/v1.schema.json").read_text())
           assert manifest["version"] == schema["client"]["release_version"], "manifest version mismatch"
           assert manifest["clientSchemaVersion"] == schema["client"]["schema_version"], "manifest clientSchemaVersion mismatch"
           m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
           assert m and m.group(1) == schema["server"]["release_version"], "Cargo.toml version mismatch"
-          assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]};' in js_ver
-          assert f'CLIENT_RELEASE_VERSION = "{schema["client"]["release_version"]}";' in js_ver
+          for src in (ts_ver, js_ver):
+              assert f'CLIENT_SCHEMA_VERSION = {schema["client"]["schema_version"]}' in src
+              assert f'CLIENT_RELEASE_VERSION = "{schema["client"]["release_version"]}"' in src
           assert v1_schema.get("$schema"), "protocol/v1.schema.json missing $schema"
           print("Version & schema parity OK:", schema)
           PY
           cargo test --manifest-path server/Cargo.toml --locked
           cargo build --manifest-path server/Cargo.toml --locked
-          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_keep_core.mjs
-          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_ui_interactions.mjs
-          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_e2e_daemon.mjs
-          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_install_fallback.mjs
+          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs
+          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_ui_interactions.mjs
+          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_e2e_daemon.mjs
+          HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_install_fallback.mjs
 
   build-daemon:
     name: Build herdr-keepd (${{ matrix.target }})
@@ -189,10 +194,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Build client tarball & smoke-test installer
         run: |
-          mkdir -p dist/herdr-keep
-          cp -R manifest.json protocol layouts themes mods src config agent-hooks bin scripts README.md RECIPE.md LICENSE dist/herdr-keep/
+          bun run build
+          mkdir -p dist/herdr-keep/src dist/herdr-keep/mods
+          cp -R manifest.json protocol layouts themes config agent-hooks bin scripts README.md RECIPE.md LICENSE dist/herdr-keep/
+          cp dist/src/*.js dist/herdr-keep/src/
+          cp -R src/icons dist/herdr-keep/src/
+          for m in dist/mods/*; do
+            name=$(basename "$m")
+            mkdir -p "dist/herdr-keep/mods/$name"
+            cp "$m/main.js" "dist/herdr-keep/mods/$name/main.js"
+          done
+          rm -f dist/herdr-keep/scripts/build.ts
           tar -C dist -czf dist/herdr-keep-client.tar.gz herdr-keep
           mkdir -p /tmp/client-smoke
           tar -xzf dist/herdr-keep-client.tar.gz -C /tmp/client-smoke

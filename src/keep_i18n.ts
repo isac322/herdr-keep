@@ -1,9 +1,10 @@
 // Zero-dependency localization dictionaries & lookup helpers shared by all keep-* mods.
 // Authoritative copy: src/keep_i18n.js (synced into each mods/keep-* folder by scripts/install.py).
 
-export const SUPPORTED_LOCALES = ["en", "ko"];
+export const SUPPORTED_LOCALES = ["en", "ko"] as const;
+export type Locale = (typeof SUPPORTED_LOCALES)[number];
 
-export function normalizeLocale(raw) {
+export function normalizeLocale(raw: unknown): Locale | null {
   if (raw == null) return null;
   const s = String(raw).trim().toLowerCase();
   if (!s) return null;
@@ -176,7 +177,7 @@ const EN = {
   "sidebar.settleUnreadTip": "Settle unread thread",
   "sidebar.sleepingTag": "sleeping",
   "sidebar.resultsCount": "RESULTS ({n})",
-  "sidebar.noSearchMatches": "No threads matching \"{q}\"",
+  "sidebar.noSearchMatches": 'No threads matching "{q}"',
   "sidebar.removeProj": "Remove project",
   "sidebar.newThreadIn": "New thread in {name}",
   "sidebar.emptyProj": "No active threads · click + to start",
@@ -225,7 +226,8 @@ const EN = {
   "dormant.stripSnoozed": "Snoozed until later",
   "dormant.stripSnoozedUntil": "Wakes in {left} ({until})",
   "dormant.emptyKicker": "Terminal paused · no output snapshot saved",
-  "dormant.emptyDesc": "This terminal is sleeping. Resume to restore your previous working directory and session context.",
+  "dormant.emptyDesc":
+    "This terminal is sleeping. Resume to restore your previous working directory and session context.",
   "dormant.specHost": "Host",
   "dormant.specPath": "Path",
   "dormant.specBranch": "Branch",
@@ -328,7 +330,7 @@ const EN = {
   "newThread.searchPlaceholder": "Search projects (↑/↓ · Enter to start)...",
   "newThread.branchPlaceholder": "Branch name (auto if empty: keep/...)",
   "newThread.addProjectRow": "Add new project...",
-  "newThread.noMatches": "No projects matching \"{q}\"",
+  "newThread.noMatches": 'No projects matching "{q}"',
   "newThread.scratchPill": "Scratch",
   "newThread.badgeScratch": "No project (Scratch)",
   "newThread.shell": "Shell",
@@ -371,7 +373,7 @@ const EN = {
   "browser.clearFilterTip": "Clear filter",
   "browser.loadingOn": "Loading folders on {host}...",
   "browser.back": "Back",
-  "browser.emptyFilter": "No subfolders matching \"{q}\".",
+  "browser.emptyFilter": 'No subfolders matching "{q}".',
   "browser.emptyDir": "No subfolders inside this directory.",
   "browser.gitPill": "git",
   "browser.gitRepoPill": "git repo",
@@ -460,7 +462,8 @@ const EN = {
   "settings.locProjectsDesc": "Default local folder for Git clones and repository discovery (empty: auto).",
   "settings.locProjectsPlaceholder": "Auto (e.g. ~/workspace or SSD)",
   "settings.locWorktreesTitle": "Worktree base folder",
-  "settings.locWorktreesDesc": "Where new Git worktrees are created locally (default: ~/.keep-worktrees; ~ paths also apply remotely).",
+  "settings.locWorktreesDesc":
+    "Where new Git worktrees are created locally (default: ~/.keep-worktrees; ~ paths also apply remotely).",
   "settings.locScratchTitle": "No-project (Scratch) folder",
   "settings.locScratchDesc": "Where temporary scratch folders are created (default: ~/.herdr/scratch).",
   "settings.locPickBtn": "Choose...",
@@ -501,16 +504,19 @@ const EN = {
   "settings.memGraceTitle": "Idle grace delay before unloading",
   "settings.memGraceDesc": "Wait this many seconds after settling while idle before terminating the terminal process.",
   "settings.memSnzTitle": "Unload snoozed threads when idle",
-  "settings.memSnzDesc": "Also free memory from snoozed threads after grace delay, and resume automatically when they wake.",
+  "settings.memSnzDesc":
+    "Also free memory from snoozed threads after grace delay, and resume automatically when they wake.",
   "settings.memResTitle": "Auto-resume on Un-settle / Wake",
-  "settings.memResDesc": "Automatically spawn the agent CLI resuming its captured session ID (agy, claude, codex, omp, omo) when unsettled.",
+  "settings.memResDesc":
+    "Automatically spawn the agent CLI resuming its captured session ID (agy, claude, codex, omp, omo) when unsettled.",
   "settings.secArchived": "ARCHIVED THREADS ({count})",
   "settings.noArchived": "No archived threads.",
   "settings.archivedAt": "Archived {age}",
   "settings.secMachines": "CONNECTED MACHINES (SSH / HERDR CORE)",
   "settings.connectedCore": "Connected · {ver}",
   "settings.online": "Online",
-  "settings.noRemoteMachines": "No remote machines connected yet. Add an SSH host to run workspaces, Git, Diff, Files, and Agents remotely.",
+  "settings.noRemoteMachines":
+    "No remote machines connected yet. Add an SSH host to run workspaces, Git, Diff, Files, and Agents remotely.",
   "settings.loginRequired": "Login required: {cmd}",
   "settings.removeMachineConfirm": "Remove {name}? Running terminals there stay alive.",
   "settings.confirmRemoveMachine": "Confirm remove",
@@ -563,15 +569,21 @@ const EN = {
   "daemon.connecting": "Connecting to herdr-keepd…",
   "daemon.offline": "Local herdr-keepd daemon is offline — state sync paused",
   "daemon.offlineOn": "{host} herdr-keepd daemon is offline — state sync paused",
-  "daemon.serverTooOld": "herdr-keepd server is too old (server supports schema v{min}–v{max}, client requires v{client}). Update herdr-keepd.",
-  "daemon.serverTooOldOn": "{host} herdr-keepd server is too old (server supports schema v{min}–v{max}, client requires v{client}). Update herdr-keepd.",
-  "daemon.clientTooOld": "herdr-keep client is too old (server supports schema v{min}–v{max}, client uses v{client}). Update client.",
-  "daemon.clientTooOldOn": "herdr-keep client is too old for {host} (server supports schema v{min}–v{max}, client uses v{client}). Update client.",
+  "daemon.serverTooOld":
+    "herdr-keepd server is too old (server supports schema v{min}–v{max}, client requires v{client}). Update herdr-keepd.",
+  "daemon.serverTooOldOn":
+    "{host} herdr-keepd server is too old (server supports schema v{min}–v{max}, client requires v{client}). Update herdr-keepd.",
+  "daemon.clientTooOld":
+    "herdr-keep client is too old (server supports schema v{min}–v{max}, client uses v{client}). Update client.",
+  "daemon.clientTooOldOn":
+    "herdr-keep client is too old for {host} (server supports schema v{min}–v{max}, client uses v{client}). Update client.",
   "daemon.peerIncompatible": "Remote machine {name} has incompatible herdr-keepd schema ({code})",
   "daemon.peerDisconnected": "Remote machine {name} herdr-keepd is disconnected ({state}) — remote sync paused",
-  "daemon.peerDisconnectedHint": "herdr-keepd on {name} is unreachable ({detail}). Check SSH connectivity or restart the remote daemon.",
+  "daemon.peerDisconnectedHint":
+    "herdr-keepd on {name} is unreachable ({detail}). Check SSH connectivity or restart the remote daemon.",
   "daemon.peerNotInstalled": "Remote machine {name} does not have herdr-keepd installed",
-  "daemon.peerNotInstalledHint": "Install herdr-keepd (--daemon-only) on {name} to enable state sync, diff, and PR tracking.",
+  "daemon.peerNotInstalledHint":
+    "Install herdr-keepd (--daemon-only) on {name} to enable state sync, diff, and PR tracking.",
   "daemon.openMachines": "Machines",
   "daemon.copyInstallPrompt": "Copy install prompt",
   "daemon.reconnect": "Reconnect",
@@ -586,7 +598,6 @@ const EN = {
   "toast.threadRenamed": "Renamed thread",
   "header.renameThread": "Rename thread",
   "header.renamePlaceholder": "Thread title...",
-  "header.threadMenuTip": "Thread menu",
   "header.moreActionsTip": "More actions",
   "sidebar.hostBadgeLocal": "Local",
   "sidebar.inAttentionLabel": "{n} Needs attention",
@@ -763,7 +774,7 @@ const KO = {
   "sidebar.settleUnreadTip": "읽지 않은 스레드 정리",
   "sidebar.sleepingTag": "절전 중",
   "sidebar.resultsCount": "검색 결과 ({n})",
-  "sidebar.noSearchMatches": "\"{q}\"에 맞는 스레드가 없습니다",
+  "sidebar.noSearchMatches": '"{q}"에 맞는 스레드가 없습니다',
   "sidebar.removeProj": "프로젝트 제거",
   "sidebar.newThreadIn": "{name}에서 새 스레드",
   "sidebar.emptyProj": "활성 스레드 없음 · +를 눌러 시작",
@@ -812,7 +823,8 @@ const KO = {
   "dormant.stripSnoozed": "다시 알림 대기 중",
   "dormant.stripSnoozedUntil": "{left} 후 깨어남 ({until})",
   "dormant.emptyKicker": "터미널 일시 중단됨 · 저장된 출력 스냅샷 없음",
-  "dormant.emptyDesc": "터미널이 절전 상태입니다. 세션을 재개하면 이전 작업 디렉터리와 세션 컨텍스트로 바로 복원됩니다.",
+  "dormant.emptyDesc":
+    "터미널이 절전 상태입니다. 세션을 재개하면 이전 작업 디렉터리와 세션 컨텍스트로 바로 복원됩니다.",
   "dormant.specHost": "호스트",
   "dormant.specPath": "작업 경로",
   "dormant.specBranch": "브랜치",
@@ -915,7 +927,7 @@ const KO = {
   "newThread.searchPlaceholder": "프로젝트 검색 (↑/↓ 이동 · Enter 시작)...",
   "newThread.branchPlaceholder": "브랜치명 (비우면 자동: keep/...)",
   "newThread.addProjectRow": "새 프로젝트 추가...",
-  "newThread.noMatches": "\"{q}\"와 일치하는 프로젝트가 없습니다",
+  "newThread.noMatches": '"{q}"와 일치하는 프로젝트가 없습니다',
   "newThread.scratchPill": "임시",
   "newThread.badgeScratch": "임시 (프로젝트 없음)",
   "newThread.shell": "셸",
@@ -958,7 +970,7 @@ const KO = {
   "browser.clearFilterTip": "필터 지우기",
   "browser.loadingOn": "{host}에서 폴더 목록 불러오는 중...",
   "browser.back": "뒤로",
-  "browser.emptyFilter": "\"{q}\"와 일치하는 하위 폴더가 없습니다.",
+  "browser.emptyFilter": '"{q}"와 일치하는 하위 폴더가 없습니다.',
   "browser.emptyDir": "이 디렉터리에 하위 폴더가 없습니다.",
   "browser.gitPill": "git",
   "browser.gitRepoPill": "git 저장소",
@@ -1047,7 +1059,8 @@ const KO = {
   "settings.locProjectsDesc": "Git 클론 대상 및 저장소 자동 탐색 기준 폴더 (비우면 자동 감지).",
   "settings.locProjectsPlaceholder": "예: ~/workspace (비우면 자동)",
   "settings.locWorktreesTitle": "워크트리 기본 위치",
-  "settings.locWorktreesDesc": "새 Git 워크트리가 생성되는 기본 폴더 (기본: ~/.keep-worktrees, ~ 경로는 원격에도 적용).",
+  "settings.locWorktreesDesc":
+    "새 Git 워크트리가 생성되는 기본 폴더 (기본: ~/.keep-worktrees, ~ 경로는 원격에도 적용).",
   "settings.locScratchTitle": "임시(프로젝트 없음) 기본 위치",
   "settings.locScratchDesc": "프로젝트 없는 임시 스레드 폴더 생성 위치 (기본: ~/.herdr/scratch).",
   "settings.locPickBtn": "선택...",
@@ -1090,14 +1103,16 @@ const KO = {
   "settings.memSnzTitle": "다시 알림 스레드도 메모리 해제",
   "settings.memSnzDesc": "다시 알림 상태인 유휴 스레드도 메모리를 해제하고 깨어날 때 자동으로 재개합니다.",
   "settings.memResTitle": "다시 열기/깨우기 시 자동 재개",
-  "settings.memResDesc": "정리를 해제하면 저장된 세션 ID로 에이전트 CLI(agy, claude, codex, omp, omo)를 자동 재실행합니다.",
+  "settings.memResDesc":
+    "정리를 해제하면 저장된 세션 ID로 에이전트 CLI(agy, claude, codex, omp, omo)를 자동 재실행합니다.",
   "settings.secArchived": "보관된 스레드 ({count})",
   "settings.noArchived": "보관된 스레드가 없습니다.",
   "settings.archivedAt": "{age} 전 보관",
   "settings.secMachines": "연결된 머신 (SSH / HERDR CORE)",
   "settings.connectedCore": "연결됨 · {ver}",
   "settings.online": "온라인",
-  "settings.noRemoteMachines": "아직 원격 머신이 없습니다. SSH 호스트를 추가해 원격에서 작업 공간, Git, Diff, 파일 및 에이전트를 실행하세요.",
+  "settings.noRemoteMachines":
+    "아직 원격 머신이 없습니다. SSH 호스트를 추가해 원격에서 작업 공간, Git, Diff, 파일 및 에이전트를 실행하세요.",
   "settings.loginRequired": "로그인 필요: {cmd}",
   "settings.removeMachineConfirm": "{name}을(를) 제거할까요? 원격 터미널은 계속 실행됩니다.",
   "settings.confirmRemoveMachine": "제거 확인",
@@ -1150,15 +1165,21 @@ const KO = {
   "daemon.connecting": "herdr-keepd 연결 중…",
   "daemon.offline": "로컬 herdr-keepd 데몬이 꺼져 있어 상태 동기화가 중단되었습니다",
   "daemon.offlineOn": "{host}의 herdr-keepd 데몬이 꺼져 있어 상태 동기화가 중단되었습니다",
-  "daemon.serverTooOld": "herdr-keepd 서버 버전이 낮습니다 (서버 지원 스키마 v{min}–v{max}, 클라이언트 요구 v{client}). herdr-keepd를 업데이트하세요.",
-  "daemon.serverTooOldOn": "{host}의 herdr-keepd 서버 버전이 낮습니다 (서버 지원 스키마 v{min}–v{max}, 클라이언트 요구 v{client}). herdr-keepd를 업데이트하세요.",
-  "daemon.clientTooOld": "herdr-keep 클라이언트 버전이 낮습니다 (서버 지원 스키마 v{min}–v{max}, 클라이언트 v{client}). 클라이언트를 업데이트하세요.",
-  "daemon.clientTooOldOn": "{host} 서버 대비 herdr-keep 클라이언트 버전이 낮습니다 (서버 지원 스키마 v{min}–v{max}, 클라이언트 v{client}). 클라이언트를 업데이트하세요.",
+  "daemon.serverTooOld":
+    "herdr-keepd 서버 버전이 낮습니다 (서버 지원 스키마 v{min}–v{max}, 클라이언트 요구 v{client}). herdr-keepd를 업데이트하세요.",
+  "daemon.serverTooOldOn":
+    "{host}의 herdr-keepd 서버 버전이 낮습니다 (서버 지원 스키마 v{min}–v{max}, 클라이언트 요구 v{client}). herdr-keepd를 업데이트하세요.",
+  "daemon.clientTooOld":
+    "herdr-keep 클라이언트 버전이 낮습니다 (서버 지원 스키마 v{min}–v{max}, 클라이언트 v{client}). 클라이언트를 업데이트하세요.",
+  "daemon.clientTooOldOn":
+    "{host} 서버 대비 herdr-keep 클라이언트 버전이 낮습니다 (서버 지원 스키마 v{min}–v{max}, 클라이언트 v{client}). 클라이언트를 업데이트하세요.",
   "daemon.peerIncompatible": "원격 머신 {name}의 herdr-keepd 스키마가 호환되지 않습니다 ({code})",
   "daemon.peerDisconnected": "원격 머신 {name}의 herdr-keepd 연결이 끊겼습니다 ({state}) — 원격 상태 동기화 중단",
-  "daemon.peerDisconnectedHint": "{name}의 herdr-keepd에 연결할 수 없습니다 ({detail}). SSH 연결이나 원격 herdr-keepd 상태를 확인하세요.",
+  "daemon.peerDisconnectedHint":
+    "{name}의 herdr-keepd에 연결할 수 없습니다 ({detail}). SSH 연결이나 원격 herdr-keepd 상태를 확인하세요.",
   "daemon.peerNotInstalled": "원격 머신 {name}에 herdr-keepd가 설치되어 있지 않습니다",
-  "daemon.peerNotInstalledHint": "{name}에 herdr-keepd(--daemon-only)를 설치하면 상태 동기화·diff·PR 추적이 활성화됩니다.",
+  "daemon.peerNotInstalledHint":
+    "{name}에 herdr-keepd(--daemon-only)를 설치하면 상태 동기화·diff·PR 추적이 활성화됩니다.",
   "daemon.openMachines": "머신 설정",
   "daemon.copyInstallPrompt": "설치 프롬프트 복사",
   "daemon.reconnect": "재연결",
@@ -1173,7 +1194,6 @@ const KO = {
   "toast.threadRenamed": "스레드 이름을 변경했습니다",
   "header.renameThread": "스레드 이름 변경",
   "header.renamePlaceholder": "스레드 제목...",
-  "header.threadMenuTip": "스레드 메뉴",
   "header.moreActionsTip": "더보기",
   "sidebar.hostBadgeLocal": "로컬",
   "sidebar.inAttentionLabel": "확인 필요 {n}개",
@@ -1190,11 +1210,11 @@ const KO = {
   "ctx.projectCleanupCustom": "개별 설정",
 };
 
-export const MESSAGES = { en: EN, ko: KO };
+export const MESSAGES: Record<Locale, Record<string, string>> = { en: EN, ko: KO };
 
-export function translate(locale, key, vars = null) {
-  const dict = MESSAGES[locale] || EN;
-  let str = dict[key] ?? EN[key] ?? key;
+export function translate(locale: string, key: string, vars: Record<string, unknown> | null = null): string {
+  const dict = (MESSAGES as Record<string, Record<string, string>>)[locale] || EN;
+  let str = dict[key] ?? (EN as Record<string, string>)[key] ?? key;
   if (vars && typeof vars === "object") {
     for (const [k, v] of Object.entries(vars)) {
       str = str.split(`{${k}}`).join(v == null ? "" : String(v));

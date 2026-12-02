@@ -169,9 +169,7 @@ function startMockCore(sockPath, state = {}) {
           result = { ok: true };
         }
         if (id !== null && id !== undefined) {
-          sock.write(
-            `${JSON.stringify(error ? { jsonrpc: "2.0", id, error } : { jsonrpc: "2.0", id, result })}\n`
-          );
+          sock.write(`${JSON.stringify(error ? { jsonrpc: "2.0", id, error } : { jsonrpc: "2.0", id, result })}\n`);
         }
       }
     });
@@ -258,20 +256,40 @@ function connectHerdrAdapter(url) {
   });
 }
 
+function resolveJsRoot() {
+  const distRoot = path.join(REPO_ROOT, "dist");
+  if (fs.existsSync(path.join(distRoot, "src", "keep_client.js"))) return distRoot;
+  if (fs.existsSync(path.join(REPO_ROOT, "src", "keep_client.js"))) return REPO_ROOT;
+  throw new Error("Built JS modules not found; run 'bun run build' first.");
+}
+
 function loadSdkClient(fakeHome, { noTimers = false } = {}) {
-  const schemaSrc = fs.readFileSync(path.join(REPO_ROOT, "src", "keep_schema_version.js"), "utf8");
-  const clientSrc = fs.readFileSync(path.join(REPO_ROOT, "src", "keep_client.js"), "utf8");
+  const jsRoot = resolveJsRoot();
+  const schemaSrc = fs.readFileSync(path.join(jsRoot, "src", "keep_schema_version.js"), "utf8");
+  const clientSrc = fs.readFileSync(path.join(jsRoot, "src", "keep_client.js"), "utf8");
 
   const runModule = (src, filePath, mods) => {
     const names = [];
     let code = src
-      .replace(/^import\s+\*\s+as\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm, (_m, n, mod) => `const ${n} = __import(${JSON.stringify(mod)});`)
+      .replace(
+        /^import\s+\*\s+as\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
+        (_m, n, mod) => `const ${n} = __import(${JSON.stringify(mod)});`
+      )
       .replace(/^import\s*\{([\s\S]*?)\}\s*from\s*["']([^"']+)["'];?/gm, (_m, specs, mod) => {
-        const mapped = specs.split(",").map((s) => s.trim()).filter(Boolean).map((s) => s.replace(/\s+as\s+/g, ": ")).join(", ");
+        const mapped = specs
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => s.replace(/\s+as\s+/g, ": "))
+          .join(", ");
         return `const { ${mapped} } = __import(${JSON.stringify(mod)});`;
       })
       .replace(/^export\s+\{([^}]+)\};?/gm, (_m, specs) => {
-        for (const s of specs.split(",").map((x) => x.trim()).filter(Boolean)) names.push(s);
+        for (const s of specs
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean))
+          names.push(s);
         return "";
       })
       .replace(/^export\s+(async\s+)?function\s+(\w+)/gm, (_m, a, n) => {
@@ -355,7 +373,9 @@ async function rawWsProbe(url, firstFrameObj) {
       if (!settled) reject(new Error("rawWsProbe socket error"));
     });
     setTimeout(() => {
-      try { ws.close(); } catch {}
+      try {
+        ws.close();
+      } catch {}
       finish(1006, "timeout");
     }, 3000);
   });
@@ -408,7 +428,9 @@ try {
   const verOut = execFileSync(DAEMON_BIN, ["version", "--json"], { env, encoding: "utf8" });
   const verJson = JSON.parse(verOut);
   assert.deepEqual(verJson.schema_range, { min: 1, max: 1 }, "version --json reports server schema range [1..=1]");
-  console.log(`PASS E2E-0: version --json (${verJson.version}, schema [${verJson.schema_range.min}..=${verJson.schema_range.max}])`);
+  console.log(
+    `PASS E2E-0: version --json (${verJson.version}, schema [${verJson.schema_range.min}..=${verJson.schema_range.max}])`
+  );
 
   mockCore = await startMockCore(coreSock, {
     coreId: "core-e2e-local",
@@ -503,7 +525,10 @@ try {
       };
     },
   });
-  await assert.rejects(() => badServerClient.connect(), (err) => err?.code === "server_too_old");
+  await assert.rejects(
+    () => badServerClient.connect(),
+    (err) => err?.code === "server_too_old"
+  );
   assert.equal(badServerClient.getStatus().status, "incompatible");
   await badServerClient.disconnect();
   console.log("PASS E2E-5: KeepClient defensively refuses welcome with lower server max");
@@ -572,7 +597,11 @@ try {
   // F-07: Mutating non-existent tab rejects fail-closed instead of hallucinating phantom row
   await assert.rejects(
     () => clientA.pinThread("tb-missing-404", true),
-    (err) => err?.code === "not_found" || String(err?.message || "").toLowerCase().includes("not found"),
+    (err) =>
+      err?.code === "not_found" ||
+      String(err?.message || "")
+        .toLowerCase()
+        .includes("not found"),
     "F-07: pinThread on non-existent tab rejects with not_found"
   );
   console.log("PASS E2E-6: valid handshake + protocol.describe + fs/diff/probe/prepare + F-07 NotFound RPCs");
@@ -587,18 +616,24 @@ try {
 
   const deadline = Date.now() + 2000;
   while (Date.now() < deadline) {
-    const hasPin = receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_thread" && e.data?.entity_id === "tb-sync-1");
+    const hasPin = receivedEvents.some(
+      (e) => e.event === "state.patch" && e.data?.kind === "upsert_thread" && e.data?.entity_id === "tb-sync-1"
+    );
     const hasProj = receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_project");
     if (hasPin && hasProj) break;
     await sleep(15);
   }
   const syncMs = Date.now() - t0;
   assert.ok(
-    receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_thread" && e.data?.payload?.pinnedAt != null),
+    receivedEvents.some(
+      (e) => e.event === "state.patch" && e.data?.kind === "upsert_thread" && e.data?.payload?.pinnedAt != null
+    ),
     "Client B receives state.patch for thread.pin"
   );
   assert.ok(
-    receivedEvents.some((e) => e.event === "state.patch" && e.data?.kind === "upsert_project" && e.data?.payload?.name === "Sync Repo"),
+    receivedEvents.some(
+      (e) => e.event === "state.patch" && e.data?.kind === "upsert_project" && e.data?.payload?.name === "Sync Repo"
+    ),
     "Client B receives state.patch for project.upsert"
   );
   console.log(`PASS E2E-7: real-time state.patch multi-client broadcast (${syncMs}ms)`);
@@ -620,7 +655,10 @@ try {
   const snapAfterRestart = await clientC.getSnapshot(null);
   const localSnap = snapAfterRestart.machines[snapAfterRestart.local_core_id];
   assert.ok(localSnap.threads["tb-sync-1"]?.pinnedAt != null, "Pinned thread persisted across restart");
-  assert.ok(Object.values(localSnap.projects).some((p) => p.name === "Sync Repo"), "Project persisted across restart");
+  assert.ok(
+    Object.values(localSnap.projects).some((p) => p.name === "Sync Repo"),
+    "Project persisted across restart"
+  );
 
   // 8b. Sparse settings_overrides + strict 17-key allowlist + reset_machine + thread.delete worktreeOnDelete & mode=off
   const patchEventsC = [];
@@ -637,31 +675,55 @@ try {
   const ovSnap = snapWithOverrides.machines[snapWithOverrides.local_core_id];
   assert.equal(ovSnap.settings.unloadGraceSeconds, 77);
   assert.equal(ovSnap.settings.prPollSeconds, 120);
-  assert.equal(ovSnap.settings_overrides?.unloadGraceSeconds, 77, "settings_overrides tracks explicitly customized keys");
-  assert.equal(ovSnap.settings_overrides?.worktreeBaseDir, undefined, "settings_overrides stays sparse (omits defaults)");
+  assert.equal(
+    ovSnap.settings_overrides?.unloadGraceSeconds,
+    77,
+    "settings_overrides tracks explicitly customized keys"
+  );
+  assert.equal(
+    ovSnap.settings_overrides?.worktreeBaseDir,
+    undefined,
+    "settings_overrides stays sparse (omits defaults)"
+  );
   assert.ok(
-    patchEventsC.some((e) => e.data?.kind === "update_settings" && e.data?.payload?.__settingsOverrides?.unloadGraceSeconds === 77),
+    patchEventsC.some(
+      (e) => e.data?.kind === "update_settings" && e.data?.payload?.__settingsOverrides?.unloadGraceSeconds === 77
+    ),
     "update_settings patch carries __settingsOverrides delta"
   );
 
   await clientC.resetMachineSettings();
   const snapAfterReset = await clientC.getSnapshot(null);
   const resetSnap = snapAfterReset.machines[snapAfterReset.local_core_id];
-  assert.equal(resetSnap.settings_overrides?.unloadGraceSeconds, undefined, "reset_machine clears machine-scoped override");
+  assert.equal(
+    resetSnap.settings_overrides?.unloadGraceSeconds,
+    undefined,
+    "reset_machine clears machine-scoped override"
+  );
   assert.equal(resetSnap.settings.unloadGraceSeconds, 10, "reset_machine restores default unloadGraceSeconds=10");
 
   await clientC.updateMachineSettings({ worktreeCleanup: { mode: "off", worktreeOnDelete: true } });
   await clientC.pinThread("tb-wt-off", true);
   await clientC.deleteThread("tb-wt-off");
-  assert.equal(fs.existsSync(wtCleanDir), true, "mode=off preserves linked git worktree even with worktreeOnDelete=true");
+  assert.equal(
+    fs.existsSync(wtCleanDir),
+    true,
+    "mode=off preserves linked git worktree even with worktreeOnDelete=true"
+  );
 
   await clientC.updateMachineSettings({ worktreeCleanup: { mode: "custom", worktreeOnDelete: true } });
   await clientC.pinThread("tb-wt-on", true);
   const delOnRes = await clientC.deleteThread("tb-wt-on");
-  assert.equal(fs.existsSync(wtCleanDir), false, `worktreeOnDelete=true with mode=custom removes clean linked worktree (delOnRes=${JSON.stringify(delOnRes)})`);
+  assert.equal(
+    fs.existsSync(wtCleanDir),
+    false,
+    `worktreeOnDelete=true with mode=custom removes clean linked worktree (delOnRes=${JSON.stringify(delOnRes)})`
+  );
 
   await clientC.disconnect();
-  console.log("PASS E2E-8: SQLite WAL persistence, sparse settings_overrides & worktreeOnDelete verified across restart");
+  console.log(
+    "PASS E2E-8: SQLite WAL persistence, sparse settings_overrides & worktreeOnDelete verified across restart"
+  );
 
   // 9. herdr-keepd connect --no-autostart stdio NDJSON peer tunnel & sync.since replay
   const runPeerDialog = (framesToSend) =>
@@ -670,7 +732,9 @@ try {
       const lines = [];
       let buf = "";
       let errText = "";
-      child.stderr.on("data", (d) => { errText += d.toString("utf8"); });
+      child.stderr.on("data", (d) => {
+        errText += d.toString("utf8");
+      });
       child.stdout.on("data", (d) => {
         buf += d.toString("utf8");
         for (;;) {
@@ -679,13 +743,17 @@ try {
           const raw = buf.slice(0, i).trim();
           buf = buf.slice(i + 1);
           if (raw) {
-            try { lines.push(JSON.parse(raw)); } catch {}
+            try {
+              lines.push(JSON.parse(raw));
+            } catch {}
           }
         }
       });
       child.once("error", reject);
       const watchdog = setTimeout(() => {
-        try { child.kill(); } catch {}
+        try {
+          child.kill();
+        } catch {}
         reject(new Error(`herdr-keepd connect timed out after 15s (stderr=${errText})`));
       }, 15000);
       for (const f of framesToSend) {
@@ -701,7 +769,13 @@ try {
     });
 
   const validPeer = await runPeerDialog([
-    { type: "peer_hello", id: "ph-1", peer_core_id: "remote-core", peer_version: "0.1.0", schema_range: { min: 1, max: 1 } },
+    {
+      type: "peer_hello",
+      id: "ph-1",
+      peer_core_id: "remote-core",
+      peer_version: "0.1.0",
+      schema_range: { min: 1, max: 1 },
+    },
     { type: "req", id: "sync-1", method: "sync.since", params: { after_seq: 0 } },
   ]);
   assert.equal(validPeer.lines[0]?.type, "peer_welcome");
@@ -713,7 +787,13 @@ try {
   assert.ok(syncResFrame.result.events.some((e) => e.entity_id === "tb-sync-1"));
 
   const badPeer = await runPeerDialog([
-    { type: "peer_hello", id: "ph-2", peer_core_id: "future-core", peer_version: "0.9.0", schema_range: { min: 2, max: 3 } },
+    {
+      type: "peer_hello",
+      id: "ph-2",
+      peer_core_id: "future-core",
+      peer_version: "0.9.0",
+      schema_range: { min: 2, max: 3 },
+    },
   ]);
   assert.equal(badPeer.lines[0]?.type, "peer_welcome");
   assert.equal(badPeer.lines[0]?.ok, false);
@@ -788,247 +868,327 @@ try {
   if (IS_WIN) {
     console.log("SKIP E2E-11: POSIX shell SSH/via mock requires POSIX /bin/sh");
   } else {
-  const multiRoot = path.join(rootTmp, "multi");
-  const remARoot = path.join(multiRoot, "remote-a");
-  const remBRoot = path.join(multiRoot, "remote-b");
-  const missRoot = path.join(multiRoot, "remote-missing");
-  const hubRoot = path.join(multiRoot, "hub");
-  const projLocal = path.join(multiRoot, "proj-local");
-  const projA = path.join(multiRoot, "proj-a");
-  const projB = path.join(multiRoot, "proj-b");
-  for (const d of [remARoot, remBRoot, missRoot, hubRoot, projLocal, projA, projB]) {
-    fs.mkdirSync(d, { recursive: true });
-  }
+    const multiRoot = path.join(rootTmp, "multi");
+    const remARoot = path.join(multiRoot, "remote-a");
+    const remBRoot = path.join(multiRoot, "remote-b");
+    const missRoot = path.join(multiRoot, "remote-missing");
+    const hubRoot = path.join(multiRoot, "hub");
+    const projLocal = path.join(multiRoot, "proj-local");
+    const projA = path.join(multiRoot, "proj-a");
+    const projB = path.join(multiRoot, "proj-b");
+    for (const d of [remARoot, remBRoot, missRoot, hubRoot, projLocal, projA, projB]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
 
-  const setupRemoteHost = async (dir, coreId, extraSpaces = []) => {
-    const rHome = path.join(dir, "home");
-    const rBinDir = path.join(rHome, ".local", "bin");
-    const rState = path.join(dir, "state");
-    const rApp = path.join(dir, "app");
-    const rSock = path.join(dir, "core.sock");
-    fs.mkdirSync(rBinDir, { recursive: true });
-    fs.mkdirSync(rState, { recursive: true });
-    fs.mkdirSync(rApp, { recursive: true });
-    fs.symlinkSync(DAEMON_BIN, path.join(rBinDir, BIN_NAME));
-    const viaScript = path.join(dir, "via.sh");
-    fs.writeFileSync(
-      viaScript,
-      [
-        "#!/bin/sh",
-        `export HOME=${JSON.stringify(rHome)}`,
-        'export USER="herdr-test-remote"',
-        `export HERDR_KEEPD_STATE_DIR=${JSON.stringify(rState)}`,
-        `export HERDR_CORE_SOCK=${JSON.stringify(rSock)}`,
-        `export HERDR_APP_HOME=${JSON.stringify(rApp)}`,
-        `export PATH=${JSON.stringify(`${rBinDir}:/usr/bin:/bin`)}`,
-        'eval "exec $1"',
-        "",
-      ].join("\n"),
-      { mode: 0o755 }
-    );
-    const rEnv = {
-      ...process.env,
-      HOME: rHome,
-      USER: "herdr-test-remote",
-      HERDR_KEEPD_STATE_DIR: rState,
-      HERDR_CORE_SOCK: rSock,
-      HERDR_APP_HOME: rApp,
+    const setupRemoteHost = async (dir, coreId, extraSpaces = []) => {
+      const rHome = path.join(dir, "home");
+      const rBinDir = path.join(rHome, ".local", "bin");
+      const rState = path.join(dir, "state");
+      const rApp = path.join(dir, "app");
+      const rSock = path.join(dir, "core.sock");
+      fs.mkdirSync(rBinDir, { recursive: true });
+      fs.mkdirSync(rState, { recursive: true });
+      fs.mkdirSync(rApp, { recursive: true });
+      fs.symlinkSync(DAEMON_BIN, path.join(rBinDir, BIN_NAME));
+      const viaScript = path.join(dir, "via.sh");
+      fs.writeFileSync(
+        viaScript,
+        [
+          "#!/bin/sh",
+          `export HOME=${JSON.stringify(rHome)}`,
+          'export USER="herdr-test-remote"',
+          `export HERDR_KEEPD_STATE_DIR=${JSON.stringify(rState)}`,
+          `export HERDR_CORE_SOCK=${JSON.stringify(rSock)}`,
+          `export HERDR_APP_HOME=${JSON.stringify(rApp)}`,
+          `export PATH=${JSON.stringify(`${rBinDir}:/usr/bin:/bin`)}`,
+          'eval "exec $1"',
+          "",
+        ].join("\n"),
+        { mode: 0o755 }
+      );
+      const rEnv = {
+        ...process.env,
+        HOME: rHome,
+        USER: "herdr-test-remote",
+        HERDR_KEEPD_STATE_DIR: rState,
+        HERDR_CORE_SOCK: rSock,
+        HERDR_APP_HOME: rApp,
+      };
+      const rMock = await startMockCore(rSock, { coreId, spaces: extraSpaces });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: rEnv });
+      await waitForFile(path.join(rState, "ws.json"));
+      return { rEnv, rMock, viaScript };
     };
-    const rMock = await startMockCore(rSock, { coreId, spaces: extraSpaces });
-    await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: rEnv });
-    await waitForFile(path.join(rState, "ws.json"));
-    return { rEnv, rMock, viaScript };
-  };
 
-  let remA = null;
-  let remB = null;
-  let mockHub = null;
-  let hubEnv = null;
-  let hubClient1 = null;
-  let hubClient2 = null;
+    let remA = null;
+    let remB = null;
+    let mockHub = null;
+    let hubEnv = null;
+    let hubClient1 = null;
+    let hubClient2 = null;
 
-  try {
-    remA = await setupRemoteHost(remARoot, "core-remote-a", [
-      { id: "sp-ra", name: "rem-a", folder: projA, tabs: [{ id: "tb-ra-1", name: "Remote A Thread", root: { id: "p-ra-1", type: "block", content: {} } }] },
-    ]);
-    remB = await setupRemoteHost(remBRoot, "core-remote-b");
+    try {
+      remA = await setupRemoteHost(remARoot, "core-remote-a", [
+        {
+          id: "sp-ra",
+          name: "rem-a",
+          folder: projA,
+          tabs: [{ id: "tb-ra-1", name: "Remote A Thread", root: { id: "p-ra-1", type: "block", content: {} } }],
+        },
+      ]);
+      remB = await setupRemoteHost(remBRoot, "core-remote-b");
 
-    const missHome = path.join(missRoot, "empty-home");
-    fs.mkdirSync(missHome, { recursive: true });
-    const missViaScript = path.join(missRoot, "via.sh");
-    fs.writeFileSync(
-      missViaScript,
-      [
-        "#!/bin/sh",
-        `export HOME=${JSON.stringify(missHome)}`,
-        'export USER="herdr-test-missing"',
-        'export PATH="/usr/bin:/bin"',
-        'eval "exec $1"',
-        "",
-      ].join("\n"),
-      { mode: 0o755 }
-    );
+      const missHome = path.join(missRoot, "empty-home");
+      fs.mkdirSync(missHome, { recursive: true });
+      const missViaScript = path.join(missRoot, "via.sh");
+      fs.writeFileSync(
+        missViaScript,
+        [
+          "#!/bin/sh",
+          `export HOME=${JSON.stringify(missHome)}`,
+          'export USER="herdr-test-missing"',
+          'export PATH="/usr/bin:/bin"',
+          'eval "exec $1"',
+          "",
+        ].join("\n"),
+        { mode: 0o755 }
+      );
 
-    const hubState = path.join(hubRoot, "state");
-    const hubApp = path.join(hubRoot, "app");
-    const hubSock = path.join(hubRoot, "core.sock");
-    fs.mkdirSync(hubState, { recursive: true });
-    fs.mkdirSync(hubApp, { recursive: true });
+      const hubState = path.join(hubRoot, "state");
+      const hubApp = path.join(hubRoot, "app");
+      const hubSock = path.join(hubRoot, "core.sock");
+      fs.mkdirSync(hubState, { recursive: true });
+      fs.mkdirSync(hubApp, { recursive: true });
 
-    mockHub = await startMockCore(hubSock, {
-      coreId: "core-multi-hub",
-      machines: [
-        { id: "core-remote-a", name: "remote-a", target: `/bin/sh ${remA.viaScript}`, via: true, state: "connected" },
-        { id: "core-remote-b", name: "remote-b", target: `/bin/sh ${remB.viaScript}`, via: true, state: "connected" },
-        { id: "core-remote-missing", name: "remote-missing", target: `/bin/sh ${missViaScript}`, via: true, state: "connected" },
-      ],
-    });
+      mockHub = await startMockCore(hubSock, {
+        coreId: "core-multi-hub",
+        machines: [
+          { id: "core-remote-a", name: "remote-a", target: `/bin/sh ${remA.viaScript}`, via: true, state: "connected" },
+          { id: "core-remote-b", name: "remote-b", target: `/bin/sh ${remB.viaScript}`, via: true, state: "connected" },
+          {
+            id: "core-remote-missing",
+            name: "remote-missing",
+            target: `/bin/sh ${missViaScript}`,
+            via: true,
+            state: "connected",
+          },
+        ],
+      });
 
-    hubEnv = {
-      ...process.env,
-      HOME: fakeHome,
-      HERDR_KEEPD_STATE_DIR: hubState,
-      HERDR_CORE_SOCK: hubSock,
-      HERDR_APP_HOME: hubApp,
-    };
-    await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: hubEnv });
-    const hubWsPath = path.join(hubState, "ws.json");
-    await waitForFile(hubWsPath);
+      hubEnv = {
+        ...process.env,
+        HOME: fakeHome,
+        HERDR_KEEPD_STATE_DIR: hubState,
+        HERDR_CORE_SOCK: hubSock,
+        HERDR_APP_HOME: hubApp,
+      };
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: hubEnv });
+      const hubWsPath = path.join(hubState, "ws.json");
+      await waitForFile(hubWsPath);
 
-    hubClient1 = new KeepClient({
-      autoReconnect: false,
-      readWsConfig: async () => JSON.parse(await fsp.readFile(hubWsPath, "utf8")),
-    });
-    await hubClient1.connect();
+      hubClient1 = new KeepClient({
+        autoReconnect: false,
+        readWsConfig: async () => JSON.parse(await fsp.readFile(hubWsPath, "utf8")),
+      });
+      await hubClient1.connect();
 
-    // Wait for both connected remotes + not_installed detection on remote-missing
-    let peers = [];
-    const peerDeadline = Date.now() + 8000;
-    while (Date.now() < peerDeadline) {
-      const snap = await hubClient1.getSnapshot(null);
-      peers = snap.peers || [];
-      const pA = peers.find((p) => p.name === "remote-a");
-      const pB = peers.find((p) => p.name === "remote-b");
-      const pM = peers.find((p) => p.name === "remote-missing");
-      if (pA?.state === "connected" && pB?.state === "connected" && pM?.state === "not_installed") {
-        break;
+      // Wait for both connected remotes + not_installed detection on remote-missing
+      let peers = [];
+      const peerDeadline = Date.now() + 8000;
+      while (Date.now() < peerDeadline) {
+        const snap = await hubClient1.getSnapshot(null);
+        peers = snap.peers || [];
+        const pA = peers.find((p) => p.name === "remote-a");
+        const pB = peers.find((p) => p.name === "remote-b");
+        const pM = peers.find((p) => p.name === "remote-missing");
+        if (pA?.state === "connected" && pB?.state === "connected" && pM?.state === "not_installed") {
+          break;
+        }
+        await sleep(80);
       }
-      await sleep(80);
+
+      const peerA = peers.find((p) => p.name === "remote-a");
+      const peerB = peers.find((p) => p.name === "remote-b");
+      const peerM = peers.find((p) => p.name === "remote-missing");
+      assert.equal(peerA?.state, "connected", "remote-a reaches connected state");
+      assert.equal(peerB?.state, "connected", "remote-b reaches connected state");
+      assert.equal(peerM?.state, "not_installed", "remote-missing reaches not_installed state");
+      assert.equal(peerM?.error_code, "not_installed", "remote-missing sets error_code=not_installed");
+      assert.equal(peerM?.protocol_mismatch, false, "remote-missing does not set protocol_mismatch=true");
+
+      await assert.rejects(
+        () =>
+          hubClient1.upsertProject(
+            { folder: projA, name: "Missing", custom_name: true },
+            { machine: "remote-missing" }
+          ),
+        (err) => err?.code === "peer_not_installed" || String(err?.message || "").includes("not_installed"),
+        "forwarding to not_installed peer fails fast with peer_not_installed"
+      );
+
+      // Listen for live state.patch events across local + multiple remotes
+      const multiPatches = [];
+      hubClient1.onEvent((ev) => {
+        if (ev?.event === "state.patch") multiPatches.push(ev);
+      });
+
+      // Issue concurrent RPCs to local, remote-a, and remote-b (verifies collision-free fwd IDs + routing)
+      await Promise.all([
+        hubClient1.upsertProject({ folder: projLocal, name: "Local Proj", custom_name: true }, null),
+        hubClient1.upsertProject({ folder: projA, name: "Remote A Proj", custom_name: true }, { machine: "remote-a" }),
+        hubClient1.pinThread("tb-ra-1", true, { machine: "remote-a" }),
+        hubClient1.upsertProject({ folder: projB, name: "Remote B Proj", custom_name: true }, { machine: "remote-b" }),
+      ]);
+
+      const patchDeadline = Date.now() + 3000;
+      while (Date.now() < patchDeadline) {
+        const hasLocal = multiPatches.some(
+          (e) => (e.data?.machine ?? null) === null && e.data?.kind === "upsert_project"
+        );
+        const hasRemAProj = multiPatches.some(
+          (e) => e.data?.machine === "remote-a" && e.data?.kind === "upsert_project"
+        );
+        const hasRemAThread = multiPatches.some(
+          (e) => e.data?.machine === "remote-a" && e.data?.kind === "upsert_thread" && e.data?.entity_id === "tb-ra-1"
+        );
+        const hasRemBProj = multiPatches.some(
+          (e) => e.data?.machine === "remote-b" && e.data?.kind === "upsert_project"
+        );
+        if (hasLocal && hasRemAProj && hasRemAThread && hasRemBProj) break;
+        await sleep(25);
+      }
+
+      assert.ok(
+        multiPatches.some((e) => (e.data?.machine ?? null) === null && e.data?.payload?.name === "Local Proj"),
+        "Hub receives state.patch for local machine"
+      );
+      assert.ok(
+        multiPatches.some((e) => e.data?.machine === "remote-a" && e.data?.payload?.name === "Remote A Proj"),
+        "Hub receives state.patch stamped with machine='remote-a'"
+      );
+      assert.ok(
+        multiPatches.some((e) => e.data?.machine === "remote-b" && e.data?.payload?.name === "Remote B Proj"),
+        "Hub receives state.patch stamped with machine='remote-b'"
+      );
+
+      // A fresh client joining later must get ALL 3 machines with updated remote snapshots intact
+      hubClient2 = new KeepClient({
+        autoReconnect: false,
+        readWsConfig: async () => JSON.parse(await fsp.readFile(hubWsPath, "utf8")),
+      });
+      await hubClient2.connect();
+      const freshSnap = await hubClient2.getSnapshot(null);
+
+      const locSnap = freshSnap.machines["core-multi-hub"];
+      const remASnap = freshSnap.machines["core-remote-a"];
+      const remBSnap = freshSnap.machines["core-remote-b"];
+      assert.ok(
+        locSnap && remASnap && remBSnap,
+        "Fresh getSnapshot returns local + remote-a + remote-b simultaneously"
+      );
+      assert.ok(
+        Object.values(locSnap.projects).some((p) => p.name === "Local Proj"),
+        "Local snapshot contains Local Proj"
+      );
+      assert.ok(
+        Object.values(remASnap.projects).some((p) => p.name === "Remote A Proj"),
+        "remote-a cached snapshot reflects Remote A Proj patch"
+      );
+      assert.ok(remASnap.threads["tb-ra-1"]?.pinnedAt != null, "remote-a cached snapshot reflects tb-ra-1 pin patch");
+      assert.ok(
+        Object.values(remBSnap.projects).some((p) => p.name === "Remote B Proj"),
+        "remote-b cached snapshot reflects Remote B Proj patch"
+      );
+
+      // Concurrent fs.stat / fs.repos / fs.dirs forwarded over SSH peer tunnels to remote-a & remote-b
+      const remARepoDir = path.join(remARoot, "home", "projects", "rem-a-repo");
+      const remBRepoDir = path.join(remBRoot, "home", "projects", "rem-b-repo");
+      fs.mkdirSync(path.join(remARepoDir, ".git"), { recursive: true });
+      fs.writeFileSync(path.join(remARepoDir, ".git", "HEAD"), "ref: refs/heads/feat/remote-scan\n");
+      fs.mkdirSync(path.join(remBRepoDir, ".git"), { recursive: true });
+      fs.writeFileSync(path.join(remBRepoDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+
+      const [statRemA, reposRemA, dirsRemA, reposRemB] = await Promise.all([
+        hubClient1.fsStat("~", { machine: "remote-a" }),
+        hubClient1.fsRepos({ limit: 20, rootSpecs: ["2:~/projects", "1:~"], target: { machine: "remote-a" } }),
+        hubClient1.fsDirs({
+          path: "~",
+          showHidden: false,
+          offset: 0,
+          limit: 50,
+          query: "",
+          target: { machine: "remote-a" },
+        }),
+        hubClient1.fsRepos({ limit: 20, rootSpecs: ["2:~/projects", "1:~"], target: { machine: "remote-b" } }),
+      ]);
+      assert.equal(
+        canonPath(statRemA.home),
+        canonPath(path.join(remARoot, "home")),
+        "Remote fs.stat '~' returns remote-a home"
+      );
+      assert.ok(
+        reposRemA.repos?.some((r) => r.name === "rem-a-repo" && r.branch === "feat/remote-scan"),
+        "Remote fs.repos discovers repo on remote-a"
+      );
+      assert.ok(
+        dirsRemA.dirs?.some((d) => d.name === "projects"),
+        "Remote fs.dirs lists directories on remote-a"
+      );
+      assert.ok(
+        reposRemB.repos?.some((r) => r.name === "rem-b-repo"),
+        "Remote fs.repos discovers repo on remote-b concurrently"
+      );
+
+      console.log(
+        "PASS E2E-11: multi-remote hub (1 local + 2 remotes + 1 not_installed) concurrent sync, fs RPC forwarding & snapshot verified"
+      );
+    } finally {
+      try {
+        await hubClient1?.disconnect();
+      } catch {}
+      try {
+        await hubClient2?.disconnect();
+      } catch {}
+      if (hubEnv)
+        try {
+          await execFileAsync(DAEMON_BIN, ["stop"], { env: hubEnv });
+        } catch {}
+      if (remA?.rEnv)
+        try {
+          await execFileAsync(DAEMON_BIN, ["stop"], { env: remA.rEnv });
+        } catch {}
+      if (remB?.rEnv)
+        try {
+          await execFileAsync(DAEMON_BIN, ["stop"], { env: remB.rEnv });
+        } catch {}
+      try {
+        await mockHub?.close();
+      } catch {}
+      try {
+        await remA?.rMock?.close();
+      } catch {}
+      try {
+        await remB?.rMock?.close();
+      } catch {}
     }
 
-    const peerA = peers.find((p) => p.name === "remote-a");
-    const peerB = peers.find((p) => p.name === "remote-b");
-    const peerM = peers.find((p) => p.name === "remote-missing");
-    assert.equal(peerA?.state, "connected", "remote-a reaches connected state");
-    assert.equal(peerB?.state, "connected", "remote-b reaches connected state");
-    assert.equal(peerM?.state, "not_installed", "remote-missing reaches not_installed state");
-    assert.equal(peerM?.error_code, "not_installed", "remote-missing sets error_code=not_installed");
-    assert.equal(peerM?.protocol_mismatch, false, "remote-missing does not set protocol_mismatch=true");
-
-    await assert.rejects(
-      () => hubClient1.upsertProject({ folder: projA, name: "Missing", custom_name: true }, { machine: "remote-missing" }),
-      (err) => err?.code === "peer_not_installed" || String(err?.message || "").includes("not_installed"),
-      "forwarding to not_installed peer fails fast with peer_not_installed"
-    );
-
-    // Listen for live state.patch events across local + multiple remotes
-    const multiPatches = [];
-    hubClient1.onEvent((ev) => {
-      if (ev?.event === "state.patch") multiPatches.push(ev);
-    });
-
-    // Issue concurrent RPCs to local, remote-a, and remote-b (verifies collision-free fwd IDs + routing)
-    await Promise.all([
-      hubClient1.upsertProject({ folder: projLocal, name: "Local Proj", custom_name: true }, null),
-      hubClient1.upsertProject({ folder: projA, name: "Remote A Proj", custom_name: true }, { machine: "remote-a" }),
-      hubClient1.pinThread("tb-ra-1", true, { machine: "remote-a" }),
-      hubClient1.upsertProject({ folder: projB, name: "Remote B Proj", custom_name: true }, { machine: "remote-b" }),
-    ]);
-
-    const patchDeadline = Date.now() + 3000;
-    while (Date.now() < patchDeadline) {
-      const hasLocal = multiPatches.some((e) => (e.data?.machine ?? null) === null && e.data?.kind === "upsert_project");
-      const hasRemAProj = multiPatches.some((e) => e.data?.machine === "remote-a" && e.data?.kind === "upsert_project");
-      const hasRemAThread = multiPatches.some((e) => e.data?.machine === "remote-a" && e.data?.kind === "upsert_thread" && e.data?.entity_id === "tb-ra-1");
-      const hasRemBProj = multiPatches.some((e) => e.data?.machine === "remote-b" && e.data?.kind === "upsert_project");
-      if (hasLocal && hasRemAProj && hasRemAThread && hasRemBProj) break;
-      await sleep(25);
+    // E2E-12: Unix stop uses daemon_shutdown over daemon.sock even when daemon.pid is missing and ws.json pid is stale
+    {
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env, timeout: 20000 });
+      await waitForFile(wsJsonPath);
+      fs.rmSync(path.join(stateBase, "daemon.pid"), { force: true });
+      const staleWs = JSON.parse(fs.readFileSync(wsJsonPath, "utf8"));
+      staleWs.pid = 999999999;
+      fs.writeFileSync(wsJsonPath, JSON.stringify(staleWs));
+      await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 });
+      const stAfterStop = JSON.parse(execFileSync(DAEMON_BIN, ["status", "--json"], { env, encoding: "utf8" }));
+      assert.equal(
+        stAfterStop.running,
+        false,
+        "Unix stop shuts down daemon over daemon.sock even without valid PID files"
+      );
+      console.log("PASS E2E-12: Unix stop sends daemon_shutdown over daemon.sock cleanly");
     }
-
-    assert.ok(
-      multiPatches.some((e) => (e.data?.machine ?? null) === null && e.data?.payload?.name === "Local Proj"),
-      "Hub receives state.patch for local machine"
-    );
-    assert.ok(
-      multiPatches.some((e) => e.data?.machine === "remote-a" && e.data?.payload?.name === "Remote A Proj"),
-      "Hub receives state.patch stamped with machine='remote-a'"
-    );
-    assert.ok(
-      multiPatches.some((e) => e.data?.machine === "remote-b" && e.data?.payload?.name === "Remote B Proj"),
-      "Hub receives state.patch stamped with machine='remote-b'"
-    );
-
-    // A fresh client joining later must get ALL 3 machines with updated remote snapshots intact
-    hubClient2 = new KeepClient({
-      autoReconnect: false,
-      readWsConfig: async () => JSON.parse(await fsp.readFile(hubWsPath, "utf8")),
-    });
-    await hubClient2.connect();
-    const freshSnap = await hubClient2.getSnapshot(null);
-
-    const locSnap = freshSnap.machines["core-multi-hub"];
-    const remASnap = freshSnap.machines["core-remote-a"];
-    const remBSnap = freshSnap.machines["core-remote-b"];
-    assert.ok(locSnap && remASnap && remBSnap, "Fresh getSnapshot returns local + remote-a + remote-b simultaneously");
-    assert.ok(Object.values(locSnap.projects).some((p) => p.name === "Local Proj"), "Local snapshot contains Local Proj");
-    assert.ok(Object.values(remASnap.projects).some((p) => p.name === "Remote A Proj"), "remote-a cached snapshot reflects Remote A Proj patch");
-    assert.ok(remASnap.threads["tb-ra-1"]?.pinnedAt != null, "remote-a cached snapshot reflects tb-ra-1 pin patch");
-    assert.ok(Object.values(remBSnap.projects).some((p) => p.name === "Remote B Proj"), "remote-b cached snapshot reflects Remote B Proj patch");
-
-    // Concurrent fs.stat / fs.repos / fs.dirs forwarded over SSH peer tunnels to remote-a & remote-b
-    const remARepoDir = path.join(remARoot, "home", "projects", "rem-a-repo");
-    const remBRepoDir = path.join(remBRoot, "home", "projects", "rem-b-repo");
-    fs.mkdirSync(path.join(remARepoDir, ".git"), { recursive: true });
-    fs.writeFileSync(path.join(remARepoDir, ".git", "HEAD"), "ref: refs/heads/feat/remote-scan\n");
-    fs.mkdirSync(path.join(remBRepoDir, ".git"), { recursive: true });
-    fs.writeFileSync(path.join(remBRepoDir, ".git", "HEAD"), "ref: refs/heads/main\n");
-
-    const [statRemA, reposRemA, dirsRemA, reposRemB] = await Promise.all([
-      hubClient1.fsStat("~", { machine: "remote-a" }),
-      hubClient1.fsRepos({ limit: 20, rootSpecs: ["2:~/projects", "1:~"], target: { machine: "remote-a" } }),
-      hubClient1.fsDirs({ path: "~", showHidden: false, offset: 0, limit: 50, query: "", target: { machine: "remote-a" } }),
-      hubClient1.fsRepos({ limit: 20, rootSpecs: ["2:~/projects", "1:~"], target: { machine: "remote-b" } }),
-    ]);
-    assert.equal(canonPath(statRemA.home), canonPath(path.join(remARoot, "home")), "Remote fs.stat '~' returns remote-a home");
-    assert.ok(reposRemA.repos?.some((r) => r.name === "rem-a-repo" && r.branch === "feat/remote-scan"), "Remote fs.repos discovers repo on remote-a");
-    assert.ok(dirsRemA.dirs?.some((d) => d.name === "projects"), "Remote fs.dirs lists directories on remote-a");
-    assert.ok(reposRemB.repos?.some((r) => r.name === "rem-b-repo"), "Remote fs.repos discovers repo on remote-b concurrently");
-
-    console.log("PASS E2E-11: multi-remote hub (1 local + 2 remotes + 1 not_installed) concurrent sync, fs RPC forwarding & snapshot verified");
-  } finally {
-    try { await hubClient1?.disconnect(); } catch {}
-    try { await hubClient2?.disconnect(); } catch {}
-    if (hubEnv) try { await execFileAsync(DAEMON_BIN, ["stop"], { env: hubEnv }); } catch {}
-    if (remA?.rEnv) try { await execFileAsync(DAEMON_BIN, ["stop"], { env: remA.rEnv }); } catch {}
-    if (remB?.rEnv) try { await execFileAsync(DAEMON_BIN, ["stop"], { env: remB.rEnv }); } catch {}
-    try { await mockHub?.close(); } catch {}
-    try { await remA?.rMock?.close(); } catch {}
-    try { await remB?.rMock?.close(); } catch {}
-  }
-
-  // E2E-12: Unix stop uses daemon_shutdown over daemon.sock even when daemon.pid is missing and ws.json pid is stale
-  {
-    await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env, timeout: 20000 });
-    await waitForFile(wsJsonPath);
-    fs.rmSync(path.join(stateBase, "daemon.pid"), { force: true });
-    const staleWs = JSON.parse(fs.readFileSync(wsJsonPath, "utf8"));
-    staleWs.pid = 999999999;
-    fs.writeFileSync(wsJsonPath, JSON.stringify(staleWs));
-    await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 });
-    const stAfterStop = JSON.parse(execFileSync(DAEMON_BIN, ["status", "--json"], { env, encoding: "utf8" }));
-    assert.equal(stAfterStop.running, false, "Unix stop shuts down daemon over daemon.sock even without valid PID files");
-    console.log("PASS E2E-12: Unix stop sends daemon_shutdown over daemon.sock cleanly");
-  }
   }
 
   // E2E-13: Single-instance daemon.lock prevents duplicate `herdr-keepd serve` from clobbering active socket
@@ -1052,7 +1212,10 @@ try {
       const wsBefore = await waitForFile(lockWsPath);
 
       const dupRes = await execFileAsync(DAEMON_BIN, ["serve"], { env: lockEnv, timeout: 10000 });
-      assert.equal(dupRes.stderr.includes("already running") || dupRes.stderr === "" || dupRes.stdout !== undefined, true);
+      assert.equal(
+        dupRes.stderr.includes("already running") || dupRes.stderr === "" || dupRes.stdout !== undefined,
+        true
+      );
       const wsAfter = fs.readFileSync(lockWsPath, "utf8").trim();
       assert.equal(wsAfter, wsBefore, "Duplicate herdr-keepd serve exits cleanly without overwriting ws.json");
 
@@ -1065,10 +1228,18 @@ try {
       assert.equal(snap.local_core_id, "core-lock");
       console.log("PASS E2E-13: Single-instance daemon.lock prevents duplicate serve instances");
     } finally {
-      try { await cLock?.disconnect(); } catch {}
-      try { await execFileAsync(DAEMON_BIN, ["stop"], { env: lockEnv, timeout: 20000 }); } catch {}
-      try { await lockCore?.close(); } catch {}
-      try { fs.rmSync(lockTmp, { recursive: true, force: true }); } catch {}
+      try {
+        await cLock?.disconnect();
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env: lockEnv, timeout: 20000 });
+      } catch {}
+      try {
+        await lockCore?.close();
+      } catch {}
+      try {
+        fs.rmSync(lockTmp, { recursive: true, force: true });
+      } catch {}
     }
   }
 
@@ -1092,28 +1263,34 @@ try {
       unlCore = await startMockCore(unlEnv.HERDR_CORE_SOCK, {
         coreId: "core-sleep",
         cwd: sleepProj,
-        spaces: [{
-          id: "sp-sleep",
-          name: "sleep-proj",
-          folder: sleepProj,
-          tabs: [{
-            id: "tb-sleep",
-            name: "Sleepy Thread",
-            named: true,
-            root: {
-              type: "row",
-              id: "tb-sleep",
-              children: [{ id: "p-sleep", type: "block", content: { terminal: "t-sleep-1" } }],
-            },
-          }],
-        }],
-        terminals: [{
-          address: "t-sleep-1",
-          cwd: sleepProj,
-          state: "live",
-          status: "idle",
-          agent: "claude",
-        }],
+        spaces: [
+          {
+            id: "sp-sleep",
+            name: "sleep-proj",
+            folder: sleepProj,
+            tabs: [
+              {
+                id: "tb-sleep",
+                name: "Sleepy Thread",
+                named: true,
+                root: {
+                  type: "row",
+                  id: "tb-sleep",
+                  children: [{ id: "p-sleep", type: "block", content: { terminal: "t-sleep-1" } }],
+                },
+              },
+            ],
+          },
+        ],
+        terminals: [
+          {
+            address: "t-sleep-1",
+            cwd: sleepProj,
+            state: "live",
+            status: "idle",
+            agent: "claude",
+          },
+        ],
       });
       await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: unlEnv, timeout: 20000 });
       const unlWsPath = path.join(unlEnv.HERDR_KEEPD_STATE_DIR, "ws.json");
@@ -1128,16 +1305,28 @@ try {
       const unlRes = await cUnl.unloadThread("tb-sleep", true);
       assert.equal(unlRes.unloaded, true, "unloadThread returns unloaded=true");
       assert.equal(unlRes.thread?.unloaded, true);
-      assert.equal(unlRes.thread?.dormantPaneSynced, true, "Server-owned doc.set CAS sets dormantPaneSynced=true atomically");
-      assert.equal((unlRes.thread?.pendingClosePanes || []).length, 0, "Server-owned unload leaves zero pendingClosePanes");
+      assert.equal(
+        unlRes.thread?.dormantPaneSynced,
+        true,
+        "Server-owned doc.set CAS sets dormantPaneSynced=true atomically"
+      );
+      assert.equal(
+        (unlRes.thread?.pendingClosePanes || []).length,
+        0,
+        "Server-owned unload leaves zero pendingClosePanes"
+      );
 
       const docAfterUnl = unlCore.getDoc();
       const unlTabRoot = docAfterUnl.value?.spaces?.[0]?.tabs?.[0]?.root;
       const unlDormantMod = unlTabRoot?.content?.mod || unlTabRoot?.children?.[0]?.content?.mod;
       assert.equal(unlDormantMod, "keep-dormant", "unload swaps keep-dormant into core doc via doc.set CAS");
 
-      const killsAfterUnload = unlCore.rpcCalls.filter((c) => c.method === "terminal.kill" && c.params?.terminal === "t-sleep-1");
-      const rmsAfterUnload = unlCore.rpcCalls.filter((c) => c.method === "terminal.rm" && c.params?.terminal === "t-sleep-1");
+      const killsAfterUnload = unlCore.rpcCalls.filter(
+        (c) => c.method === "terminal.kill" && c.params?.terminal === "t-sleep-1"
+      );
+      const rmsAfterUnload = unlCore.rpcCalls.filter(
+        (c) => c.method === "terminal.rm" && c.params?.terminal === "t-sleep-1"
+      );
       assert.ok(killsAfterUnload.length >= 1, "unload calls terminal.kill");
       assert.ok(rmsAfterUnload.length >= 1, "server-owned unload calls terminal.rm after doc.set CAS");
 
@@ -1146,13 +1335,24 @@ try {
       assert.equal(resBack.resumed, true, "compound thread.resume unsettle succeeds");
       assert.equal(resBack.thread?.settled, false);
       assert.equal(resBack.thread?.unloaded, false);
-      assert.ok(unlCore.rpcCalls.some((c) => c.method === "terminal.run"), "compound resume calls terminal.run");
+      assert.ok(
+        unlCore.rpcCalls.some((c) => c.method === "terminal.run"),
+        "compound resume calls terminal.run"
+      );
       console.log("PASS E2E-14: Server-owned atomic doc.set CAS unload + compound thread.resume verified");
     } finally {
-      try { await cUnl?.disconnect(); } catch {}
-      try { await execFileAsync(DAEMON_BIN, ["stop"], { env: unlEnv, timeout: 20000 }); } catch {}
-      try { await unlCore?.close(); } catch {}
-      try { fs.rmSync(unlTmp, { recursive: true, force: true }); } catch {}
+      try {
+        await cUnl?.disconnect();
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env: unlEnv, timeout: 20000 });
+      } catch {}
+      try {
+        await unlCore?.close();
+      } catch {}
+      try {
+        fs.rmSync(unlTmp, { recursive: true, force: true });
+      } catch {}
     }
   }
 
@@ -1210,18 +1410,27 @@ try {
 
       // Disconnect last herdr-app client -> should auto-exit after ~1s idle grace
       await cManaged.disconnect();
-      const waited = await Promise.race([
-        exitPromise,
-        sleep(6000).then(() => "timeout"),
-      ]);
+      const waited = await Promise.race([exitPromise, sleep(6000).then(() => "timeout")]);
       assert.notEqual(waited, "timeout", "managed daemon exits promptly after last herdr-app disconnects");
-      console.log("PASS E2E-15: --managed-by-app stays alive while connected and auto-exits on last herdr-app disconnect");
+      console.log(
+        "PASS E2E-15: --managed-by-app stays alive while connected and auto-exits on last herdr-app disconnect"
+      );
     } finally {
-      try { await cManaged?.disconnect(); } catch {}
-      try { child?.kill("SIGKILL"); } catch {}
-      try { await execFileAsync(DAEMON_BIN, ["stop"], { env: appEnv, timeout: 10000 }); } catch {}
-      try { await appCore?.close(); } catch {}
-      try { fs.rmSync(appTmp, { recursive: true, force: true }); } catch {}
+      try {
+        await cManaged?.disconnect();
+      } catch {}
+      try {
+        child?.kill("SIGKILL");
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env: appEnv, timeout: 10000 });
+      } catch {}
+      try {
+        await appCore?.close();
+      } catch {}
+      try {
+        fs.rmSync(appTmp, { recursive: true, force: true });
+      } catch {}
     }
   }
 
@@ -1246,28 +1455,34 @@ try {
       qjsCore = await startMockCore(qjsEnv.HERDR_CORE_SOCK, {
         coreId: "core-qjs",
         cwd: qjsProj,
-        spaces: [{
-          id: "sp-qjs",
-          name: "qjs-proj",
-          folder: qjsProj,
-          tabs: [{
-            id: "tb-qjs-settle",
-            name: "QJS Settle Tab",
-            named: true,
-            root: {
-              type: "row",
-              id: "tb-qjs-settle",
-              children: [{ id: "p-qjs", type: "block", content: { terminal: "t-qjs-1" } }],
-            },
-          }],
-        }],
-        terminals: [{
-          address: "t-qjs-1",
-          cwd: qjsProj,
-          state: "live",
-          status: "idle",
-          agent: "claude",
-        }],
+        spaces: [
+          {
+            id: "sp-qjs",
+            name: "qjs-proj",
+            folder: qjsProj,
+            tabs: [
+              {
+                id: "tb-qjs-settle",
+                name: "QJS Settle Tab",
+                named: true,
+                root: {
+                  type: "row",
+                  id: "tb-qjs-settle",
+                  children: [{ id: "p-qjs", type: "block", content: { terminal: "t-qjs-1" } }],
+                },
+              },
+            ],
+          },
+        ],
+        terminals: [
+          {
+            address: "t-qjs-1",
+            cwd: qjsProj,
+            state: "live",
+            status: "idle",
+            agent: "claude",
+          },
+        ],
       });
       await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: qjsEnv, timeout: 20000 });
       const qjsWsPath = path.join(qjsEnv.HERDR_KEEPD_STATE_DIR, "ws.json");
@@ -1294,7 +1509,11 @@ try {
 
       const snapImmediate = await cQjs.getSnapshot(null);
       const localImmediate = snapImmediate.machines[snapImmediate.local_core_id];
-      assert.equal(localImmediate.threads["tb-qjs-settle"]?.settled, true, "settleThread via no-timer KeepClient persists settled=true");
+      assert.equal(
+        localImmediate.threads["tb-qjs-settle"]?.settled,
+        true,
+        "settleThread via no-timer KeepClient persists settled=true"
+      );
 
       let sleptSnap = localImmediate.threads["tb-qjs-settle"];
       const dl = Date.now() + 8000;
@@ -1303,7 +1522,11 @@ try {
         const s = await cQjs.getSnapshot(null);
         sleptSnap = s.machines[s.local_core_id]?.threads?.["tb-qjs-settle"];
       }
-      assert.equal(sleptSnap?.unloaded, true, "Scheduler transitions settled idle thread to unloaded=true within grace");
+      assert.equal(
+        sleptSnap?.unloaded,
+        true,
+        "Scheduler transitions settled idle thread to unloaded=true within grace"
+      );
       assert.ok(
         qjsCore.rpcCalls.some((c) => c.method === "terminal.kill" && c.params?.terminal === "t-qjs-1"),
         "Scheduler calls terminal.kill when sleeping settled thread"
@@ -1332,24 +1555,43 @@ try {
       while (Date.now() < mDl && !qjsEvents.some((e) => e.event === "machines.updated")) {
         await sleep(25);
       }
-      assert.ok(qjsEvents.some((e) => e.event === "machines.updated"), "F-16: machines.changed triggers machines.updated WS broadcast");
+      assert.ok(
+        qjsEvents.some((e) => e.event === "machines.updated"),
+        "F-16: machines.changed triggers machines.updated WS broadcast"
+      );
       // F-37: ws.json exists and is valid non-empty JSON immediately when daemon serve --daemon returns
       assert.equal(fs.existsSync(qjsWsPath), true, "F-37: ws.json guaranteed ready before serve --daemon exits");
       assert.ok(JSON.parse(fs.readFileSync(qjsWsPath, "utf8")).token, "F-37: ws.json valid non-empty JSON");
-      console.log("PASS E2E-16: QuickJS no-timer KeepClient settles thread, scheduler sleeps after grace, F-16 machines.updated, F-37 readiness & restart persistence");
+      console.log(
+        "PASS E2E-16: QuickJS no-timer KeepClient settles thread, scheduler sleeps after grace, F-16 machines.updated, F-37 readiness & restart persistence"
+      );
     } finally {
-      try { await cQjs?.disconnect(); } catch {}
-      try { await execFileAsync(DAEMON_BIN, ["stop"], { env: qjsEnv, timeout: 20000 }); } catch {}
-      try { await qjsCore?.close(); } catch {}
-      try { fs.rmSync(qjsTmp, { recursive: true, force: true }); } catch {}
+      try {
+        await cQjs?.disconnect();
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env: qjsEnv, timeout: 20000 });
+      } catch {}
+      try {
+        await qjsCore?.close();
+      } catch {}
+      try {
+        fs.rmSync(qjsTmp, { recursive: true, force: true });
+      } catch {}
     }
   }
 
   console.log("\nALL E2E HERDR-KEEPD DAEMON TESTS PASSED!");
 } finally {
-  try { await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 }); } catch {}
-  try { await mockCore?.close(); } catch {}
-  try { await mockCoreLegacy?.close(); } catch {}
+  try {
+    await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 });
+  } catch {}
+  try {
+    await mockCore?.close();
+  } catch {}
+  try {
+    await mockCoreLegacy?.close();
+  } catch {}
   try {
     fs.rmSync(rootTmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   } catch {}

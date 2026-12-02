@@ -1,6 +1,7 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, type AsyncContext, type Color, type Context, type Element } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout } from "herdr";
+import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
@@ -27,20 +28,22 @@ import {
   openSettingsDialog,
   CLIENT_SCHEMA_VERSION,
   zedBtn,
-} from "./keep_core.js";
+} from "../../src/keep_core.ts";
 
 export default class KeepBanner extends View {
-  init(_props, cx) {
+  _scope!: ViewScope | null;
+
+  init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
   }
 
-  close() {
+  close(): void {
     this._scope?.close();
     this._scope = null;
   }
 
-  render(_cx) {
-    const lTree = layout();
+  render(_cx: Context): Element {
+    const lTree = layout() as Record<string, any> | null;
     const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
     if (bannerNode?.hidden) return div();
 
@@ -55,13 +58,13 @@ export default class KeepBanner extends View {
     const localHost = formatLocalMachineScope();
     const dStatus = model.daemonStatus || {};
     const fmt = s.timestampFormat;
-    let bg = c.chrome;
+    let bg: Color = c.chrome;
     let iconName = "moon";
-    let iconColor = c.muted;
-    let textColor = c.fg;
+    let iconColor: Color = c.muted;
+    let textColor: Color = c.fg;
     let msg = "";
-    let primaryBtn = null;
-    let secondaryBtn = null;
+    let primaryBtn: Element | null = null;
+    let secondaryBtn: Element | null = null;
 
     if (model.kind === "unauthorized") {
       bg = c.errorSurface || c.blockedSurface;
@@ -69,7 +72,14 @@ export default class KeepBanner extends View {
       iconColor = c.error || c.blocked;
       textColor = c.error || c.blocked;
       msg = t("daemon.unauthorizedOn", { host: localHost });
-      primaryBtn = zedBtn(c, { id: "banner-daemon-reconnect", label: t("daemon.reconnect"), variant: "warn", size: "sm", minW: 84, onClick: () => reconnectDaemon() });
+      primaryBtn = zedBtn(c, {
+        id: "banner-daemon-reconnect",
+        label: t("daemon.reconnect"),
+        variant: "warn",
+        size: "sm",
+        minW: 84,
+        onClick: () => reconnectDaemon(),
+      });
     } else if (model.kind === "incompatible") {
       bg = c.errorSurface || c.blockedSurface;
       iconName = "alert-triangle";
@@ -82,19 +92,37 @@ export default class KeepBanner extends View {
         max: rng.max,
         client: dStatus.clientSchema || CLIENT_SCHEMA_VERSION,
       };
-      msg = dStatus.errorCode === "client_too_old" ? t("daemon.clientTooOldOn", vars) : t("daemon.serverTooOldOn", vars);
-      primaryBtn = zedBtn(c, { id: "banner-daemon-reconnect", label: t("daemon.reconnect"), variant: "default", size: "sm", minW: 84, onClick: () => reconnectDaemon() });
+      msg =
+        dStatus.errorCode === "client_too_old" ? t("daemon.clientTooOldOn", vars) : t("daemon.serverTooOldOn", vars);
+      primaryBtn = zedBtn(c, {
+        id: "banner-daemon-reconnect",
+        label: t("daemon.reconnect"),
+        variant: "default",
+        size: "sm",
+        minW: 84,
+        onClick: () => reconnectDaemon(),
+      });
     } else if (model.kind === "disconnected") {
       bg = c.blockedSurface;
       iconName = "plug-zap";
       iconColor = c.blocked;
       textColor = c.blocked;
       msg = t("daemon.offlineOn", { host: localHost });
-      primaryBtn = zedBtn(c, { id: "banner-daemon-reconnect", label: t("daemon.reconnect"), variant: "warn", size: "sm", minW: 84, onClick: () => reconnectDaemon() });
+      primaryBtn = zedBtn(c, {
+        id: "banner-daemon-reconnect",
+        label: t("daemon.reconnect"),
+        variant: "warn",
+        size: "sm",
+        minW: 84,
+        onClick: () => reconnectDaemon(),
+      });
     } else if (model.kind === "peer_problem" && model.problemPeer) {
       const peer = model.problemPeer;
       bg = c.blockedSurface;
-      iconName = peer.protocol_mismatch || peer.state === "not_installed" || peer.error_code === "not_installed" ? "server" : "plug-zap";
+      iconName =
+        peer.protocol_mismatch || peer.state === "not_installed" || peer.error_code === "not_installed"
+          ? "server"
+          : "plug-zap";
       iconColor = c.blocked;
       textColor = c.blocked;
       if (peer.protocol_mismatch) {
@@ -124,7 +152,9 @@ export default class KeepBanner extends View {
             size: "sm",
             minW: 72,
             onClick: (_e, cx) => {
-              refreshDaemonPeers().then(() => cx?.notify?.()).catch(() => {});
+              refreshDaemonPeers()
+                .then(() => cx?.notify?.())
+                .catch(() => {});
             },
           })
         )
@@ -165,8 +195,18 @@ export default class KeepBanner extends View {
         iconName = "alarm-clock";
         iconColor = c.blocked;
         textColor = c.blocked;
-        msg = t("banner.snoozed", { left: formatTimeLeft((tb.until || meta.snoozedUntil) - now), until: formatTimeClock(tb.until || meta.snoozedUntil, fmt) });
-        primaryBtn = zedBtn(c, { id: "banner-primary-act", label: t("common.wakeNow"), variant: "warn", size: "sm", minW: 78, onClick: () => wakeThread(tabId) });
+        msg = t("banner.snoozed", {
+          left: formatTimeLeft((tb.until || meta.snoozedUntil) - now),
+          until: formatTimeClock(tb.until || meta.snoozedUntil, fmt),
+        });
+        primaryBtn = zedBtn(c, {
+          id: "banner-primary-act",
+          label: t("common.wakeNow"),
+          variant: "warn",
+          size: "sm",
+          minW: 78,
+          onClick: () => wakeThread(tabId),
+        });
       } else if (model.kind === "settled") {
         bg = c.workingSurface;
         iconName = "moon";
@@ -185,9 +225,23 @@ export default class KeepBanner extends View {
           else if (liveStatus === "awaiting_input") suffix = t("banner.settledSuffixInput");
         }
         msg = t("banner.settled", { age: settledAgo, suffix });
-        primaryBtn = zedBtn(c, { id: "banner-primary-act", label: t("common.unsettle"), variant: "primary", size: "sm", minW: 78, onClick: () => unsettleThread(tabId) });
+        primaryBtn = zedBtn(c, {
+          id: "banner-primary-act",
+          label: t("common.unsettle"),
+          variant: "primary",
+          size: "sm",
+          minW: 78,
+          onClick: () => unsettleThread(tabId),
+        });
         if (meta.unloaded) {
-          secondaryBtn = zedBtn(c, { id: "banner-resume-keep", label: t("common.resume"), variant: "default", size: "sm", minW: 72, onClick: () => resumeThread(tabId) });
+          secondaryBtn = zedBtn(c, {
+            id: "banner-resume-keep",
+            label: t("common.resume"),
+            variant: "default",
+            size: "sm",
+            minW: 72,
+            onClick: () => resumeThread(tabId),
+          });
         }
       } else if (model.kind === "woke") {
         bg = c.blockedSurface;
@@ -195,7 +249,14 @@ export default class KeepBanner extends View {
         iconColor = c.blocked;
         textColor = c.blocked;
         msg = t("banner.woke");
-        primaryBtn = zedBtn(c, { id: "banner-primary-act", label: t("common.dismiss"), variant: "default", size: "sm", minW: 72, onClick: () => dismissWoke(tabId) });
+        primaryBtn = zedBtn(c, {
+          id: "banner-primary-act",
+          label: t("common.dismiss"),
+          variant: "default",
+          size: "sm",
+          minW: 72,
+          onClick: () => dismissWoke(tabId),
+        });
       }
     }
 
@@ -222,8 +283,8 @@ export default class KeepBanner extends View {
           .flex_none()
           .gap(6)
           .items_center()
-          .when(Boolean(secondaryBtn), (el) => el.child(secondaryBtn))
-          .when(Boolean(primaryBtn), (el) => el.child(primaryBtn))
+          .when(Boolean(secondaryBtn), (el) => el.child(secondaryBtn!))
+          .when(Boolean(primaryBtn), (el) => el.child(primaryBtn!))
       );
   }
 }

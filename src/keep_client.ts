@@ -4,39 +4,65 @@
 import { WebSocket } from "websocket";
 import * as fs from "fs/promises";
 import { home } from "herdr";
-import { CLIENT_RELEASE_VERSION, CLIENT_SCHEMA_VERSION } from "./keep_schema_version.js";
+import { CLIENT_RELEASE_VERSION, CLIENT_SCHEMA_VERSION } from "./keep_schema_version.ts";
+import type {
+  KeepClientOpts,
+  KeepClientStatusInfo,
+  KeepFailureInfo,
+  KeepRpcEvent,
+  KeepSchemaRange,
+  KeepSocketLike,
+  KeepTarget,
+  KeepWsConfig,
+  ScheduleTimerOpts,
+  TimerProvider,
+} from "./keep_types.ts";
 
 export { CLIENT_SCHEMA_VERSION, CLIENT_RELEASE_VERSION };
+export type {
+  KeepClientOpts,
+  KeepClientStatusInfo,
+  KeepFailureInfo,
+  KeepRpcEvent,
+  KeepSchemaRange,
+  KeepSocketLike,
+  KeepTarget,
+  KeepWsConfig,
+  ScheduleTimerOpts,
+  TimerProvider,
+};
 
 const SLOW_RETRY_INCOMPATIBLE_MS = 15000;
 const MIN_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
 
-let _defaultTimerProvider = null;
-let _liveTimerResolver = null;
+type LiveTimerResolver = () => TimerProvider | Array<TimerProvider | null | undefined> | null | undefined;
+
+let _defaultTimerProvider: TimerProvider | null = null;
+let _liveTimerResolver: LiveTimerResolver | null = null;
 
 /**
  * Registers the active mod runtime timer provider ({ sleep, after }) for environments without global setTimeout.
  */
-export function setDefaultTimerProvider(provider) {
+export function setDefaultTimerProvider(provider: TimerProvider | null): void {
   _defaultTimerProvider = provider || null;
 }
 
 /**
  * Registers a callback returning active fallback timer providers from mounted mod scopes.
  */
-export function registerLiveTimerResolver(fn) {
+export function registerLiveTimerResolver(fn: LiveTimerResolver | null): void {
   _liveTimerResolver = typeof fn === "function" ? fn : null;
 }
 
-function isProviderDisposed(p) {
+function isProviderDisposed(p: TimerProvider | null | undefined): boolean {
   return Boolean(p && typeof p.isDisposed === "function" && p.isDisposed());
 }
 
-function collectLiveProviders(preferred = null) {
-  const out = [];
-  const add = (p) => {
+function collectLiveProviders(preferred: TimerProvider | null = null): TimerProvider[] {
+  const out: TimerProvider[] = [];
+  const add = (p: TimerProvider | null | undefined): void => {
     if (!p || isProviderDisposed(p)) return;
     if (typeof p.after !== "function" && typeof p.sleep !== "function") return;
     if (!out.includes(p)) out.push(p);
@@ -56,30 +82,35 @@ function collectLiveProviders(preferred = null) {
   return out;
 }
 
-export function hasLiveTimerProvider(provider = null) {
+export function hasLiveTimerProvider(provider: TimerProvider | null = null): boolean {
   if (collectLiveProviders(provider).length > 0) return true;
-  return typeof globalThis !== "undefined" && typeof globalThis.setTimeout === "function";
+  return typeof globalThis !== "undefined" && typeof (globalThis as Record<string, unknown>).setTimeout === "function";
 }
 
 /**
  * Schedules a cancellable one-shot timer without assuming global setTimeout/clearTimeout exist.
  * On p.sleep rejection (e.g. pane reload), falls back across remaining live providers without 0ms spin.
  */
-export function scheduleSafeTimer(delayMs, fn, optsOrProvider = null) {
+export function scheduleSafeTimer(
+  delayMs: number,
+  fn: () => void,
+  optsOrProvider: ScheduleTimerOpts | TimerProvider | null = null
+): () => void {
   const ms = Math.max(0, Number(delayMs) || 0);
   const isOpts = Boolean(
     optsOrProvider &&
       typeof optsOrProvider === "object" &&
       ("provider" in optsOrProvider || "onCancel" in optsOrProvider)
   );
-  const initialProvider = isOpts ? optsOrProvider.provider || null : optsOrProvider;
-  const onCancel = isOpts && typeof optsOrProvider.onCancel === "function" ? optsOrProvider.onCancel : null;
+  const optsObj = isOpts ? (optsOrProvider as ScheduleTimerOpts) : null;
+  const initialProvider = optsObj ? optsObj.provider || null : (optsOrProvider as TimerProvider | null);
+  const onCancel = optsObj && typeof optsObj.onCancel === "function" ? optsObj.onCancel : null;
 
   let cancelled = false;
-  let activeCancel = null;
-  const exhausted = new Set();
+  let activeCancel: (() => void) | null = null;
+  const exhausted = new Set<TimerProvider>();
 
-  const scheduleAttempt = (waitMs, preferred) => {
+  const scheduleAttempt = (waitMs: number, preferred: TimerProvider | null): boolean => {
     if (cancelled) return true;
     const delay = Math.max(0, Number(waitMs) || 0);
     const candidates = collectLiveProviders(preferred).filter((p) => !exhausted.has(p));
@@ -131,13 +162,14 @@ export function scheduleSafeTimer(delayMs, fn, optsOrProvider = null) {
       }
     }
 
-    if (typeof globalThis !== "undefined" && typeof globalThis.setTimeout === "function") {
-      const id = globalThis.setTimeout(() => {
+    const g = typeof globalThis !== "undefined" ? (globalThis as Record<string, any>) : null;
+    if (g && typeof g.setTimeout === "function") {
+      const id = g.setTimeout(() => {
         if (!cancelled) fn();
       }, delay);
       activeCancel = () => {
-        if (typeof globalThis.clearTimeout === "function") {
-          globalThis.clearTimeout(id);
+        if (typeof g.clearTimeout === "function") {
+          g.clearTimeout(id);
         }
       };
       return true;
@@ -160,39 +192,43 @@ export function scheduleSafeTimer(delayMs, fn, optsOrProvider = null) {
   };
 }
 
-export async function closeSocketWithTimeout(ws, timeoutMs = 500, provider = null) {
+export async function closeSocketWithTimeout(
+  ws: KeepSocketLike | null | undefined,
+  timeoutMs = 500,
+  provider: TimerProvider | null = null
+): Promise<void> {
   if (!ws || typeof ws.close !== "function") return;
   try {
     const p = ws.close();
-    if (!p || typeof p.then !== "function") return;
+    if (!p || typeof (p as Promise<unknown>).then !== "function") return;
     if (!hasLiveTimerProvider(provider)) {
-      await Promise.race([p.catch(() => {}), Promise.resolve()]);
+      await Promise.race([(p as Promise<unknown>).catch(() => {}), Promise.resolve()]);
       return;
     }
-    let cancelTimer = null;
+    let cancelTimer: (() => void) | null = null;
     await Promise.race([
-      p.catch(() => {}),
-      new Promise((resolve) => {
+      (p as Promise<unknown>).catch(() => {}),
+      new Promise<void>((resolve) => {
         cancelTimer = scheduleSafeTimer(timeoutMs, resolve, { provider, onCancel: resolve });
       }),
     ]);
-    cancelTimer?.();
+    (cancelTimer as (() => void) | null)?.();
   } catch {}
 }
 
-export function defaultWsJsonPath(session = "default") {
+export function defaultWsJsonPath(session = "default"): string {
   const h = typeof home === "function" ? String(home() || "").replace(/[\\/]+$/, "") : "";
   const sess = String(session || "default").trim() || "default";
   return `${h}/.local/state/herdr-keepd/${sess}/ws.json`;
 }
 
-export async function defaultReadWsConfig(session = "default") {
+export async function defaultReadWsConfig(session = "default"): Promise<KeepWsConfig> {
   const path = defaultWsJsonPath(session);
   const raw = await fs.readFile(path, "utf8");
-  return JSON.parse(raw);
+  return JSON.parse(raw) as KeepWsConfig;
 }
 
-function decodeUtf8BytesFallback(bytes) {
+function decodeUtf8BytesFallback(bytes: Uint8Array): string {
   let out = "";
   let i = 0;
   const len = bytes.length;
@@ -239,7 +275,7 @@ function decodeUtf8BytesFallback(bytes) {
   return out;
 }
 
-function decodeMessageText(raw) {
+function decodeMessageText(raw: string | Uint8Array | unknown): string {
   if (typeof raw === "string") return raw;
   if (raw instanceof Uint8Array) {
     if (typeof TextDecoder === "function") {
@@ -250,13 +286,13 @@ function decodeMessageText(raw) {
   return String(raw ?? "");
 }
 
-function toTargetParams(target) {
+function toTargetParams(target: KeepTarget): Record<string, string> {
   if (!target) return {};
   if (typeof target === "string") {
     return target === "local" ? {} : { machine: target };
   }
   if (typeof target === "object") {
-    const out = {};
+    const out: Record<string, string> = {};
     if (target.targetCore) out.target_core = target.targetCore;
     if (target.target_core) out.target_core = target.target_core;
     if (target.machine) out.machine = target.machine;
@@ -266,7 +302,10 @@ function toTargetParams(target) {
 }
 
 export class KeepClientError extends Error {
-  constructor(code, message, details = null) {
+  code: string;
+  details: any;
+
+  constructor(code: string, message?: string | null, details: any = null) {
     super(message || code);
     this.name = "KeepClientError";
     this.code = code || "client_error";
@@ -274,32 +313,75 @@ export class KeepClientError extends Error {
   }
 }
 
-function isClosedSocketError(err) {
+function isClosedSocketError(err: any): boolean {
   if (!err) return false;
   if (err.code === "disconnected") return true;
   const msg = String(err.message || err || "");
   return /websocket.*closed|connection.*closed|actor stopped/i.test(msg);
 }
 
-function wsUrlFromCfg(cfg) {
+function wsUrlFromCfg(cfg: KeepWsConfig | null | undefined): string {
   return cfg?.url || `ws://${cfg?.host || "127.0.0.1"}:${cfg?.port}/ws`;
 }
 
-function endpointKeyFromCfg(cfg) {
+function endpointKeyFromCfg(cfg: KeepWsConfig | null | undefined): string | null {
   if (!cfg || (!cfg.port && !cfg.url)) return null;
   return `${wsUrlFromCfg(cfg)}|${cfg.token || ""}`;
 }
 
+interface PendingRequestEntry {
+  resolve: (value: any) => void;
+  reject: (reason?: any) => void;
+  cancelTimer?: (() => void) | null;
+}
+
+interface ConnectWaiterEntry {
+  resolve: (value: KeepClientStatusInfo) => void;
+  reject: (reason?: any) => void;
+  cancelTimer?: (() => void) | null;
+}
+
 export class KeepClient {
-  constructor(opts = {}) {
+  session: string;
+  clientKind: string;
+  clientName: string;
+  clientVersion: string;
+  schemaVersion: number;
+  subscribeEvents: boolean;
+  readWsConfig: () => Promise<KeepWsConfig>;
+  connectSocket: (url: string) => Promise<KeepSocketLike>;
+  autoReconnect: boolean;
+  timerProvider: TimerProvider | null;
+  _ws: KeepSocketLike | null;
+  _closed: boolean;
+  _gen: number;
+  _nextId: number;
+  _writeChain: Promise<void>;
+  _pending: Map<string, PendingRequestEntry>;
+  _pendingWaiters: Array<(idle: boolean) => void>;
+  _activeRequestCount: number;
+  _eventListeners: Set<(ev: KeepRpcEvent) => void>;
+  _statusListeners: Set<(status: KeepClientStatusInfo) => void>;
+  _connectWaiters: ConnectWaiterEntry[];
+  _connectingGen: number | null;
+  _reconnectTimer: (() => void) | null;
+  _authProbeTimer: (() => void) | null;
+  _authFailureKey: string | null;
+  _backoffMs: number;
+  statusInfo: KeepClientStatusInfo;
+
+  constructor(opts: KeepClientOpts = {}) {
     this.session = opts.session || "default";
     this.clientKind = opts.clientKind || "herdr-app";
     this.clientName = opts.clientName || "herdr-keep";
     this.clientVersion = opts.clientVersion || CLIENT_RELEASE_VERSION;
-    this.schemaVersion = Number.isInteger(opts.schemaVersion) ? opts.schemaVersion : CLIENT_SCHEMA_VERSION;
+    this.schemaVersion =
+      typeof opts.schemaVersion === "number" && Number.isInteger(opts.schemaVersion)
+        ? opts.schemaVersion
+        : CLIENT_SCHEMA_VERSION;
     this.subscribeEvents = opts.subscribeEvents !== false;
     this.readWsConfig = opts.readWsConfig || (() => defaultReadWsConfig(this.session));
-    this.connectSocket = opts.connectSocket || ((url) => WebSocket.connect(url));
+    this.connectSocket = opts.connectSocket || ((url: string) => WebSocket.connect(url));
     this.autoReconnect = opts.autoReconnect !== false;
     this.timerProvider = opts.timerProvider || null;
 
@@ -335,25 +417,29 @@ export class KeepClient {
     };
   }
 
-  getStatus() {
+  getStatus(): KeepClientStatusInfo {
     return { ...this.statusInfo };
   }
 
-  isConnected() {
+  isConnected(): boolean {
     return this.statusInfo.status === "connected" && Boolean(this._ws);
   }
 
-  onEvent(fn) {
+  onEvent(fn: (ev: KeepRpcEvent) => void): () => void {
     this._eventListeners.add(fn);
-    return () => this._eventListeners.delete(fn);
+    return () => {
+      this._eventListeners.delete(fn);
+    };
   }
 
-  onStatus(fn) {
+  onStatus(fn: (status: KeepClientStatusInfo) => void): () => void {
     this._statusListeners.add(fn);
-    return () => this._statusListeners.delete(fn);
+    return () => {
+      this._statusListeners.delete(fn);
+    };
   }
 
-  _setStatus(patch) {
+  _setStatus(patch: Partial<KeepClientStatusInfo>): void {
     this.statusInfo = { ...this.statusInfo, ...patch };
     const snap = this.getStatus();
     for (const fn of this._statusListeners) {
@@ -363,7 +449,7 @@ export class KeepClient {
     }
   }
 
-  _resolveConnectWaiters(err = null) {
+  _resolveConnectWaiters(err: Error | null = null): void {
     this._connectingGen = null;
     const waiters = this._connectWaiters.splice(0, this._connectWaiters.length);
     for (const w of waiters) {
@@ -374,7 +460,7 @@ export class KeepClient {
     this._notifyPendingWaiters();
   }
 
-  isBusy() {
+  isBusy(): boolean {
     return (
       this._activeRequestCount > 0 ||
       this._pending.size > 0 ||
@@ -383,7 +469,7 @@ export class KeepClient {
     );
   }
 
-  _notifyPendingWaiters() {
+  _notifyPendingWaiters(): void {
     if (this.isBusy() || this._pendingWaiters.length === 0) return;
     const waiters = this._pendingWaiters.splice(0, this._pendingWaiters.length);
     for (const fn of waiters) {
@@ -393,17 +479,17 @@ export class KeepClient {
     }
   }
 
-  pendingCount() {
+  pendingCount(): number {
     return this._pending.size + (this._activeRequestCount > 0 && this._pending.size === 0 ? 1 : 0);
   }
 
-  waitForIdle(timeoutMs = 1500) {
+  waitForIdle(timeoutMs = 1500): Promise<boolean> {
     if (!this.isBusy()) return Promise.resolve(true);
     if (!hasLiveTimerProvider(this.timerProvider)) return Promise.resolve(false);
     return new Promise((resolve) => {
       let done = false;
-      let cancelTimer = null;
-      const finish = (ok) => {
+      let cancelTimer: (() => void) | null = null;
+      const finish = (ok: boolean): void => {
         if (done) return;
         done = true;
         cancelTimer?.();
@@ -419,14 +505,14 @@ export class KeepClient {
     });
   }
 
-  _cancelAuthProbe() {
+  _cancelAuthProbe(): void {
     if (this._authProbeTimer) {
       this._authProbeTimer();
       this._authProbeTimer = null;
     }
   }
 
-  _rejectAllPending(code, message) {
+  _rejectAllPending(code: string, message: string): void {
     for (const [, p] of this._pending) {
       p.cancelTimer?.();
       p.reject(new KeepClientError(code, message));
@@ -435,7 +521,7 @@ export class KeepClient {
     this._notifyPendingWaiters();
   }
 
-  _invalidateBrokenSocket(ws, err) {
+  _invalidateBrokenSocket(ws: KeepSocketLike | null, err: any): void {
     if (!ws || this._ws !== ws) return;
     this._gen++;
     this._ws = null;
@@ -455,43 +541,45 @@ export class KeepClient {
     }
   }
 
-  _enqueueWrite(ws, obj, writeTimeoutMs = 8000) {
+  _enqueueWrite(ws: KeepSocketLike, obj: string | Record<string, unknown>, writeTimeoutMs = 8000): Promise<void> {
     const line = typeof obj === "string" ? obj : JSON.stringify(obj);
-    const next = this._writeChain.catch(() => {}).then(async () => {
-      if (this._ws !== ws) throw new KeepClientError("disconnected", "WebSocket replaced");
-      const writePromise = Promise.resolve(ws.write(line));
-      if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
-        await writePromise;
-        return;
-      }
-      let cancelTimer = null;
-      try {
-        await Promise.race([
-          writePromise,
-          new Promise((_, reject) => {
-            cancelTimer = scheduleSafeTimer(
-              writeTimeoutMs,
-              () => reject(new KeepClientError("disconnected", "WebSocket write timed out")),
-              this.timerProvider
-            );
-          }),
-        ]);
-      } finally {
-        cancelTimer?.();
-      }
-    });
+    const next = this._writeChain
+      .catch(() => {})
+      .then(async () => {
+        if (this._ws !== ws) throw new KeepClientError("disconnected", "WebSocket replaced");
+        const writePromise = Promise.resolve(ws.write(line));
+        if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
+          await writePromise;
+          return;
+        }
+        let cancelTimer: (() => void) | null = null;
+        try {
+          await Promise.race([
+            writePromise,
+            new Promise<never>((_, reject) => {
+              cancelTimer = scheduleSafeTimer(
+                writeTimeoutMs,
+                () => reject(new KeepClientError("disconnected", "WebSocket write timed out")),
+                this.timerProvider
+              );
+            }),
+          ]);
+        } finally {
+          (cancelTimer as (() => void) | null)?.();
+        }
+      });
     this._writeChain = next;
     return next;
   }
 
-  async connect({ timeoutMs = 10000 } = {}) {
+  async connect({ timeoutMs = 10000 }: { timeoutMs?: number } = {}): Promise<KeepClientStatusInfo> {
     this._closed = false;
     if (this.statusInfo.status === "connected" && this._ws) {
       return this.getStatus();
     }
-    const addWaiter = () =>
+    const addWaiter = (): Promise<KeepClientStatusInfo> =>
       new Promise((resolve, reject) => {
-        const waiter = { resolve, reject, cancelTimer: null };
+        const waiter: ConnectWaiterEntry = { resolve, reject, cancelTimer: null };
         waiter.cancelTimer = scheduleSafeTimer(
           timeoutMs,
           () => {
@@ -530,7 +618,7 @@ export class KeepClient {
     return waitPromise;
   }
 
-  async reconnect() {
+  async reconnect(): Promise<KeepClientStatusInfo> {
     if (this._closed) return this.getStatus();
     this._backoffMs = MIN_RECONNECT_MS;
     this._cancelAuthProbe();
@@ -540,7 +628,7 @@ export class KeepClient {
     return this.connect();
   }
 
-  async disconnect({ keepReconnectFalse = true } = {}) {
+  async disconnect({ keepReconnectFalse = true }: { keepReconnectFalse?: boolean } = {}): Promise<void> {
     if (keepReconnectFalse) this._closed = true;
     this._gen++;
     if (this._reconnectTimer) {
@@ -570,19 +658,19 @@ export class KeepClient {
     }
   }
 
-  async _runLifecycle(gen) {
+  async _runLifecycle(gen: number): Promise<void> {
     if (this._closed || gen !== this._gen) return;
     this._connectingGen = gen;
     // Preserve sticky lastFailure/errorCode across reconnect attempts so banners don't flicker.
     this._setStatus({ status: "connecting" });
 
-    let cfg;
+    let cfg: KeepWsConfig;
     try {
       cfg = await this.readWsConfig();
-    } catch (e) {
+    } catch (e: any) {
       if (this._closed || gen !== this._gen) return;
       const msg = e?.message || "herdr-keepd ws.json not found (daemon offline)";
-      const failure = { status: "disconnected", errorCode: "daemon_offline", message: msg };
+      const failure: KeepFailureInfo = { status: "disconnected", errorCode: "daemon_offline", message: msg };
       this._setStatus({ ...failure, lastFailure: failure });
       this._resolveConnectWaiters(new KeepClientError("daemon_offline", msg));
       this._scheduleRetry(gen, this._backoffMs);
@@ -595,20 +683,20 @@ export class KeepClient {
     const endpointKey = endpointKeyFromCfg(cfg);
     if (!endpointKey) {
       const err = new KeepClientError("daemon_offline", "Invalid ws.json: missing port/url");
-      const failure = { status: "disconnected", errorCode: "daemon_offline", message: err.message };
+      const failure: KeepFailureInfo = { status: "disconnected", errorCode: "daemon_offline", message: err.message };
       this._setStatus({ ...failure, lastFailure: failure });
       this._resolveConnectWaiters(err);
       this._scheduleRetry(gen, this._backoffMs);
       return;
     }
 
-    let ws;
+    let ws: KeepSocketLike;
     try {
       ws = await this.connectSocket(url);
-    } catch (e) {
+    } catch (e: any) {
       if (this._closed || gen !== this._gen) return;
       const msg = e?.message || `Failed to connect to ${url}`;
-      const failure = { status: "disconnected", errorCode: "connect_failed", message: msg };
+      const failure: KeepFailureInfo = { status: "disconnected", errorCode: "connect_failed", message: msg };
       this._setStatus({ ...failure, lastFailure: failure });
       this._resolveConnectWaiters(new KeepClientError("connect_failed", msg));
       this._scheduleRetry(gen, this._backoffMs);
@@ -638,12 +726,12 @@ export class KeepClient {
           subscribe_events: this.subscribeEvents,
         },
       });
-    } catch (e) {
+    } catch (e: any) {
       this._ws = null;
       await closeSocketWithTimeout(ws, 500, this.timerProvider);
       if (this._closed || gen !== this._gen) return;
       const msg = e?.message || "Send failed";
-      const failure = { status: "disconnected", errorCode: "handshake_failed", message: msg };
+      const failure: KeepFailureInfo = { status: "disconnected", errorCode: "handshake_failed", message: msg };
       this._setStatus({ ...failure, lastFailure: failure });
       this._resolveConnectWaiters(new KeepClientError("handshake_failed", msg));
       this._scheduleRetry(gen, this._backoffMs);
@@ -660,7 +748,7 @@ export class KeepClient {
         if (raw === null || raw === undefined) break;
         const txt = decodeMessageText(raw).trim();
         if (!txt) continue;
-        let msg;
+        let msg: any;
         try {
           msg = JSON.parse(txt);
         } catch {
@@ -670,14 +758,22 @@ export class KeepClient {
         if (msg.type === "welcome") {
           const sRange = msg.server_schema_range || { min: 0, max: 0 };
           // Defensive client check: refuse lower server max schema
-          if (msg.negotiated_schema !== this.schemaVersion || sRange.max < this.schemaVersion || sRange.min > this.schemaVersion) {
+          if (
+            msg.negotiated_schema !== this.schemaVersion ||
+            sRange.max < this.schemaVersion ||
+            sRange.min > this.schemaVersion
+          ) {
             incompatible = true;
             const err = new KeepClientError(
               "server_too_old",
               `Incompatible schema: client=${this.schemaVersion}, server=[${sRange.min}..${sRange.max}]`,
               msg
             );
-            const failure = { status: "incompatible", errorCode: "server_too_old", message: err.message };
+            const failure: KeepFailureInfo = {
+              status: "incompatible",
+              errorCode: "server_too_old",
+              message: err.message,
+            };
             this._setStatus({
               ...failure,
               lastFailure: failure,
@@ -714,13 +810,13 @@ export class KeepClient {
           const isVersion = code === "server_too_old" || code === "client_too_old";
           if (isVersion) incompatible = true;
           const err = new KeepClientError(code, msg.message || code, msg);
-          const failure = {
+          const failure: KeepFailureInfo = {
             status: isVersion ? "incompatible" : "error",
             errorCode: code,
             message: msg.message || code,
           };
           if (code === "unauthorized") {
-            let freshCfg = null;
+            let freshCfg: KeepWsConfig | null = null;
             try {
               freshCfg = await this.readWsConfig();
             } catch {}
@@ -781,17 +877,22 @@ export class KeepClient {
         if (msg.type === "event") {
           for (const fn of this._eventListeners) {
             try {
-              fn(msg);
+              fn(msg as KeepRpcEvent);
             } catch {}
           }
         }
       }
-    } catch (e) {
+    } catch (e: any) {
       if (!this._closed && gen === this._gen && this.statusInfo.status === "connecting") {
-        this._resolveConnectWaiters(new KeepClientError("disconnected", e?.message || "Connection closed during handshake"));
+        this._resolveConnectWaiters(
+          new KeepClientError("disconnected", e?.message || "Connection closed during handshake")
+        );
       }
     } finally {
-      if (this._connectWaiters.length > 0 && (this._connectingGen === gen || (gen === this._gen && this.statusInfo.status === "connecting"))) {
+      if (
+        this._connectWaiters.length > 0 &&
+        (this._connectingGen === gen || (gen === this._gen && this.statusInfo.status === "connecting"))
+      ) {
         this._resolveConnectWaiters(new KeepClientError("disconnected", "Connection closed during handshake"));
       } else if (this._connectingGen === gen) {
         this._connectingGen = null;
@@ -817,7 +918,7 @@ export class KeepClient {
     }
   }
 
-  _scheduleAuthProbe(gen, staleKey) {
+  _scheduleAuthProbe(gen: number, staleKey: string): void {
     this._cancelAuthProbe();
     if (!this.autoReconnect || this._closed || gen !== this._gen) return;
     this._authProbeTimer = scheduleSafeTimer(
@@ -825,7 +926,7 @@ export class KeepClient {
       async () => {
         this._authProbeTimer = null;
         if (this._closed || gen !== this._gen) return;
-        let cfg = null;
+        let cfg: KeepWsConfig | null = null;
         try {
           cfg = await this.readWsConfig();
         } catch {}
@@ -843,7 +944,7 @@ export class KeepClient {
     );
   }
 
-  _scheduleRetry(gen, delayMs) {
+  _scheduleRetry(gen: number, delayMs: number): void {
     if (!this.autoReconnect || this._closed || gen !== this._gen) return;
     if (this._reconnectTimer) {
       this._reconnectTimer();
@@ -862,18 +963,25 @@ export class KeepClient {
     );
   }
 
-  async ping(timeoutMs = 2500) {
+  async ping(timeoutMs = 2500): Promise<any> {
     return await this.request("protocol.describe", {}, { timeoutMs, _retried: true });
   }
 
-  _rpcTimeout(targetOrParams = null, baseMs = DEFAULT_RPC_TIMEOUT_MS) {
-    const t = targetOrParams && typeof targetOrParams === "object"
-      ? (targetOrParams.machine || targetOrParams.targetCore || targetOrParams.target_core || null)
-      : (typeof targetOrParams === "string" && targetOrParams !== "local" ? targetOrParams : null);
+  _rpcTimeout(targetOrParams: KeepTarget = null, baseMs = DEFAULT_RPC_TIMEOUT_MS): number {
+    const t =
+      targetOrParams && typeof targetOrParams === "object"
+        ? targetOrParams.machine || targetOrParams.targetCore || targetOrParams.target_core || null
+        : typeof targetOrParams === "string" && targetOrParams !== "local"
+          ? targetOrParams
+          : null;
     return t ? Math.max(baseMs, 120000) : baseMs;
   }
 
-  async request(method, params = {}, opts = {}) {
+  async request(
+    method: string,
+    params: Record<string, any> = {},
+    opts: { timeoutMs?: number; _retried?: boolean } = {}
+  ): Promise<any> {
     const _retried = Boolean(opts?._retried);
     const timeoutMs = opts?.timeoutMs ?? this._rpcTimeout(params, DEFAULT_RPC_TIMEOUT_MS);
     if (this._closed) {
@@ -897,7 +1005,10 @@ export class KeepClient {
       }
       const ws = this._ws;
       if (!ws || !this.isConnected()) {
-        throw new KeepClientError(this.statusInfo.errorCode || "disconnected", this.statusInfo.message || "Not connected");
+        throw new KeepClientError(
+          this.statusInfo.errorCode || "disconnected",
+          this.statusInfo.message || "Not connected"
+        );
       }
       const id = `r-${this._nextId++}`;
       const writeTimeoutMs = Math.min(Math.max(timeoutMs, 1000), 8000);
@@ -952,83 +1063,165 @@ export class KeepClient {
 
   // ── Stable Domain RPC Convenience API (layout-agnostic) ──
 
-  describe() {
+  describe(): Promise<any> {
     return this.request("protocol.describe", {});
   }
 
-  getSnapshot(target = null) {
+  getSnapshot(target: KeepTarget = null): Promise<any> {
     const params = target === "local" ? { machine: "local" } : toTargetParams(target);
     return this.request("state.snapshot", params, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
   }
 
-  syncSince(target = null, afterSeq = 0) {
-    return this.request("sync.since", { ...toTargetParams(target), after_seq: afterSeq }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  syncSince(target: KeepTarget = null, afterSeq = 0): Promise<any> {
+    return this.request(
+      "sync.since",
+      { ...toTargetParams(target), after_seq: afterSeq },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  pinThread(tabId, pinned = true, target = null, opts = null) {
-    const extra = {};
+  pinThread(
+    tabId: string,
+    pinned = true,
+    target: KeepTarget = null,
+    opts: { resumeIfUnloaded?: boolean } | null = null
+  ): Promise<any> {
+    const extra: Record<string, boolean> = {};
     if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
     const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
-    return this.request("thread.pin", { ...toTargetParams(target), tab_id: tabId, pinned, ...extra }, { timeoutMs: this._rpcTimeout(target, base) });
+    return this.request(
+      "thread.pin",
+      { ...toTargetParams(target), tab_id: tabId, pinned, ...extra },
+      { timeoutMs: this._rpcTimeout(target, base) }
+    );
   }
 
-  settleThread(tabId, settled = true, reason = "manual", target = null, opts = null) {
-    const extra = {};
+  settleThread(
+    tabId: string,
+    settled = true,
+    reason: string | null = "manual",
+    target: KeepTarget = null,
+    opts: { resumeIfUnloaded?: boolean } | null = null
+  ): Promise<any> {
+    const extra: Record<string, boolean> = {};
     if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
     const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
-    return this.request("thread.settle", { ...toTargetParams(target), tab_id: tabId, settled, reason, ...extra }, { timeoutMs: this._rpcTimeout(target, base) });
+    return this.request(
+      "thread.settle",
+      { ...toTargetParams(target), tab_id: tabId, settled, reason, ...extra },
+      { timeoutMs: this._rpcTimeout(target, base) }
+    );
   }
 
-  snoozeThread(tabId, untilMs, target = null, opts = null) {
-    const extra = {};
+  snoozeThread(
+    tabId: string,
+    untilMs: number,
+    target: KeepTarget = null,
+    opts: { resumeIfUnloaded?: boolean } | null = null
+  ): Promise<any> {
+    const extra: Record<string, boolean> = {};
     if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
-    return this.request("thread.snooze", { ...toTargetParams(target), tab_id: tabId, until_ms: untilMs, ...extra }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+    return this.request(
+      "thread.snooze",
+      { ...toTargetParams(target), tab_id: tabId, until_ms: untilMs, ...extra },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  wakeThread(tabId, target = null, opts = null) {
-    const extra = {};
-    if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
-    const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
-    return this.request("thread.wake", { ...toTargetParams(target), tab_id: tabId, ...extra }, { timeoutMs: this._rpcTimeout(target, base) });
-  }
-
-  dismissWoke(tabId, target = null) {
-    return this.request("thread.dismiss_woke", { ...toTargetParams(target), tab_id: tabId }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
-  }
-
-  markUnread(tabId, unread = true, target = null) {
-    return this.request("thread.mark_unread", { ...toTargetParams(target), tab_id: tabId, unread }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
-  }
-
-  markSeen(tabId, seenTurn = 0, target = null) {
-    return this.request("thread.mark_seen", { ...toTargetParams(target), tab_id: tabId, seen_turn: seenTurn }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
-  }
-
-  renameThread(tabId, title = null, target = null) {
-    return this.request("thread.rename", { ...toTargetParams(target), tab_id: tabId, title }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
-  }
-
-  archiveThread(tabId, archived = true, target = null, opts = null) {
-    const extra = {};
+  wakeThread(
+    tabId: string,
+    target: KeepTarget = null,
+    opts: { resumeIfUnloaded?: boolean } | null = null
+  ): Promise<any> {
+    const extra: Record<string, boolean> = {};
     if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
     const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
-    return this.request("thread.archive", { ...toTargetParams(target), tab_id: tabId, archived, ...extra }, { timeoutMs: this._rpcTimeout(target, base) });
+    return this.request(
+      "thread.wake",
+      { ...toTargetParams(target), tab_id: tabId, ...extra },
+      { timeoutMs: this._rpcTimeout(target, base) }
+    );
   }
 
-  deleteThread(tabId, target = null) {
-    return this.request("thread.delete", { ...toTargetParams(target), tab_id: tabId }, { timeoutMs: this._rpcTimeout(target, 45000) });
+  dismissWoke(tabId: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "thread.dismiss_woke",
+      { ...toTargetParams(target), tab_id: tabId },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  unloadThread(tabId, force = false, target = null) {
-    return this.request("thread.unload", { ...toTargetParams(target), tab_id: tabId, force }, { timeoutMs: this._rpcTimeout(target, 45000) });
+  markUnread(tabId: string, unread = true, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "thread.mark_unread",
+      { ...toTargetParams(target), tab_id: tabId, unread },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  ackDormantPane(tabId, target = null) {
-    return this.request("thread.ack_dormant_pane", { ...toTargetParams(target), tab_id: tabId }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  markSeen(tabId: string, seenTurn = 0, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "thread.mark_seen",
+      { ...toTargetParams(target), tab_id: tabId, seen_turn: seenTurn },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  resumeThread(tabId, fallbackSnapshot = null, target = null, opts = null) {
-    const extra = {};
+  renameThread(tabId: string, title: string | null = null, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "thread.rename",
+      { ...toTargetParams(target), tab_id: tabId, title },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
+  archiveThread(
+    tabId: string,
+    archived = true,
+    target: KeepTarget = null,
+    opts: { resumeIfUnloaded?: boolean } | null = null
+  ): Promise<any> {
+    const extra: Record<string, boolean> = {};
+    if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
+    const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
+    return this.request(
+      "thread.archive",
+      { ...toTargetParams(target), tab_id: tabId, archived, ...extra },
+      { timeoutMs: this._rpcTimeout(target, base) }
+    );
+  }
+
+  deleteThread(tabId: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "thread.delete",
+      { ...toTargetParams(target), tab_id: tabId },
+      { timeoutMs: this._rpcTimeout(target, 45000) }
+    );
+  }
+
+  unloadThread(tabId: string, force = false, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "thread.unload",
+      { ...toTargetParams(target), tab_id: tabId, force },
+      { timeoutMs: this._rpcTimeout(target, 45000) }
+    );
+  }
+
+  ackDormantPane(tabId: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "thread.ack_dormant_pane",
+      { ...toTargetParams(target), tab_id: tabId },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
+  resumeThread(
+    tabId: string,
+    fallbackSnapshot: Record<string, any> | null = null,
+    target: KeepTarget = null,
+    opts: { unsettle?: boolean; unarchive?: boolean; wake?: boolean; pin?: boolean } | null = null
+  ): Promise<any> {
+    const extra: Record<string, boolean> = {};
     if (opts && typeof opts.unsettle === "boolean") extra.unsettle = opts.unsettle;
     if (opts && typeof opts.unarchive === "boolean") extra.unarchive = opts.unarchive;
     if (opts && typeof opts.wake === "boolean") extra.wake = opts.wake;
@@ -1040,87 +1233,193 @@ export class KeepClient {
     );
   }
 
-  upsertProject(proj, target = null) {
-    return this.request("project.upsert", { ...toTargetParams(target), ...proj }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  upsertProject(proj: Record<string, any>, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "project.upsert",
+      { ...toTargetParams(target), ...proj },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  renameProject(key, name, target = null) {
-    return this.request("project.rename", { ...toTargetParams(target), key, name }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  renameProject(key: string, name: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "project.rename",
+      { ...toTargetParams(target), key, name },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  setProjectColor(key, color = null, target = null) {
-    return this.request("project.set_color", { ...toTargetParams(target), key, color }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  setProjectColor(key: string, color: string | null = null, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "project.set_color",
+      { ...toTargetParams(target), key, color },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  reorderProjects(order, target = null) {
-    return this.request("project.reorder", { ...toTargetParams(target), order }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  reorderProjects(order: string[], target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "project.reorder",
+      { ...toTargetParams(target), order },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  removeProject(key, target = null) {
-    return this.request("project.remove", { ...toTargetParams(target), key }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  removeProject(key: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "project.remove",
+      { ...toTargetParams(target), key },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  updateMachineSettings(patch, target = null) {
-    return this.request("settings.update", { ...toTargetParams(target), patch }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  updateMachineSettings(patch: Record<string, any>, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "settings.update",
+      { ...toTargetParams(target), patch },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  resetMachineSettings(key = null, target = null) {
-    return this.request("settings.reset_machine", { ...toTargetParams(target), key }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  resetMachineSettings(key: string | null = null, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "settings.reset_machine",
+      { ...toTargetParams(target), key },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  fsDirs({ path = "~", showHidden = false, offset = 0, limit = 100, query = "", target = null } = {}) {
-    return this.request("fs.dirs", { ...toTargetParams(target), path, show_hidden: showHidden, offset, limit, query }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  fsDirs({
+    path = "~",
+    showHidden = false,
+    offset = 0,
+    limit = 100,
+    query = "",
+    target = null,
+  }: {
+    path?: string;
+    showHidden?: boolean;
+    offset?: number;
+    limit?: number;
+    query?: string;
+    target?: KeepTarget;
+  } = {}): Promise<any> {
+    return this.request(
+      "fs.dirs",
+      { ...toTargetParams(target), path, show_hidden: showHidden, offset, limit, query },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  fsFiles({ path = "~", offset = 0, limit = 120, query = "", target = null } = {}) {
-    return this.request("fs.files", { ...toTargetParams(target), path, offset, limit, query }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  fsFiles({
+    path = "~",
+    offset = 0,
+    limit = 120,
+    query = "",
+    target = null,
+  }: {
+    path?: string;
+    offset?: number;
+    limit?: number;
+    query?: string;
+    target?: KeepTarget;
+  } = {}): Promise<any> {
+    return this.request(
+      "fs.files",
+      { ...toTargetParams(target), path, offset, limit, query },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  fsRepos({ limit = 40, rootSpecs = [], target = null } = {}) {
-    return this.request("fs.repos", { ...toTargetParams(target), limit, root_specs: rootSpecs }, { timeoutMs: this._rpcTimeout(target, 45000) });
+  fsRepos({
+    limit = 40,
+    rootSpecs = [],
+    target = null,
+  }: {
+    limit?: number;
+    rootSpecs?: string[];
+    target?: KeepTarget;
+  } = {}): Promise<any> {
+    return this.request(
+      "fs.repos",
+      { ...toTargetParams(target), limit, root_specs: rootSpecs },
+      { timeoutMs: this._rpcTimeout(target, 45000) }
+    );
   }
 
-  fsStat(path, target = null) {
-    return this.request("fs.stat", { ...toTargetParams(target), path }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  fsStat(path: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "fs.stat",
+      { ...toTargetParams(target), path },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  fsClone(url, destFolder, target = null) {
-    return this.request("fs.clone", { ...toTargetParams(target), url, dest_folder: destFolder }, { timeoutMs: this._rpcTimeout(target, 120000) });
+  fsClone(url: string, destFolder: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "fs.clone",
+      { ...toTargetParams(target), url, dest_folder: destFolder },
+      { timeoutMs: this._rpcTimeout(target, 120000) }
+    );
   }
 
-  fsDiff(cwd, target = null) {
+  fsDiff(cwd: string, target: KeepTarget = null): Promise<any> {
     return this.request("fs.diff", { ...toTargetParams(target), cwd }, { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
-  fsRead(path, maxBytes = 524288, target = null) {
-    return this.request("fs.read", { ...toTargetParams(target), path, max_bytes: maxBytes }, { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) });
+  fsRead(path: string, maxBytes = 524288, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "fs.read",
+      { ...toTargetParams(target), path, max_bytes: maxBytes },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
   }
 
-  fsBranches(folder, target = null) {
-    return this.request("fs.branches", { ...toTargetParams(target), folder }, { timeoutMs: this._rpcTimeout(target, 45000) });
+  fsBranches(folder: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "fs.branches",
+      { ...toTargetParams(target), folder },
+      { timeoutMs: this._rpcTimeout(target, 45000) }
+    );
   }
 
-  probeAgents(target = null) {
+  probeAgents(target: KeepTarget = null): Promise<any> {
     return this.request("env.probe_agents", toTargetParams(target), { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
-  prepareThread(params, target = null) {
-    return this.request("workspace.prepare_thread", { ...toTargetParams(target), ...params }, { timeoutMs: this._rpcTimeout(target, 45000) });
+  prepareThread(params: Record<string, any>, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "workspace.prepare_thread",
+      { ...toTargetParams(target), ...params },
+      { timeoutMs: this._rpcTimeout(target, 45000) }
+    );
   }
 
-  refreshGit(folders = [], force = false, target = null) {
-    return this.request("git.refresh", { ...toTargetParams(target), folders, force }, { timeoutMs: this._rpcTimeout(target, 45000) });
+  refreshGit(folders: string[] = [], force = false, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "git.refresh",
+      { ...toTargetParams(target), folders, force },
+      { timeoutMs: this._rpcTimeout(target, 45000) }
+    );
   }
 
-  prList(folders = [], target = null) {
-    return this.request("pr.list", { ...toTargetParams(target), folders }, { timeoutMs: this._rpcTimeout(target, 45000) });
+  prList(folders: string[] = [], target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "pr.list",
+      { ...toTargetParams(target), folders },
+      { timeoutMs: this._rpcTimeout(target, 45000) }
+    );
   }
 
-  runCleanup(force = false, target = null) {
-    return this.request("cleanup.run", { ...toTargetParams(target), force }, { timeoutMs: this._rpcTimeout(target, 60000) });
+  runCleanup(force = false, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "cleanup.run",
+      { ...toTargetParams(target), force },
+      { timeoutMs: this._rpcTimeout(target, 60000) }
+    );
   }
 
-  refreshPeers() {
+  refreshPeers(): Promise<any> {
     return this.request("peer.refresh", {});
   }
 }

@@ -1,4 +1,5 @@
 import { View, div, svg } from "gpui-kit";
+import type { AsyncContext, ClickEvent, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, spaces } from "herdr";
 import {
@@ -24,10 +25,18 @@ import {
   createViewScope,
   normalizeKey,
   flexTruncateText,
-} from "./keep_core.js";
+} from "../../src/keep_core.ts";
+import type { ProjectMeta, ViewScope } from "../../src/keep_types.ts";
+
+type AnchorBounds = { x: number; y: number; width: number; height: number };
 
 export default class KeepProjectFilter extends View {
-  init(_props, cx) {
+  _scope!: ViewScope | null;
+  at!: number;
+  handle!: FocusHandle | null;
+  _menuBounds!: AnchorBounds | null;
+
+  init(_props: Record<string, any> | undefined, cx: AsyncContext) {
     this._scope = createViewScope(this, cx);
     bindPopupEscapeKey(cx);
     this.at = -1;
@@ -45,14 +54,14 @@ export default class KeepProjectFilter extends View {
     this.handle?.release();
   }
 
-  render(_cx) {
+  render(_cx: Context): Element {
     const c = C();
     const s = getSettings();
     const st = getState();
-    const active = st.ui.projectFilter || null;
-    const list = props()?.projects;
+    const active: string | null = st.ui.projectFilter || null;
+    const list = props()?.projects as ProjectMeta[] | undefined;
 
-    const projMap = new Map();
+    const projMap = new Map<string, ProjectMeta>();
     const sourceList = Array.isArray(list) ? list : getAllProjects(st, spaces(), s);
     for (const p of sourceList) {
       if (!projMap.has(p.key)) projMap.set(p.key, p);
@@ -63,13 +72,13 @@ export default class KeepProjectFilter extends View {
       const bS = Boolean(b.isScratch || b.key === SCRATCH_PROJECT_KEY);
       return aS === bS ? 0 : aS ? 1 : -1;
     });
-    const entries = [null, ...projects.map((p) => p.key)];
+    const entries: Array<string | null> = [null, ...projects.map((p) => p.key)];
     if (this.at < 0 || this.at >= entries.length) {
       const idx = entries.indexOf(active);
       this.at = idx >= 0 ? idx : 0;
     }
 
-    const selectFilter = (keyVal) => {
+    const selectFilter = (keyVal: string | null) => {
       setUi({ projectFilter: keyVal });
       closePopupAction(props());
     };
@@ -109,7 +118,13 @@ export default class KeepProjectFilter extends View {
             .items_center()
             .justify_between()
             .gap(6)
-            .child(flexTruncateText(String(t("filter.title") || "").toUpperCase(), { size: UI.fsMeta, weight: "semibold", color: c.dim }))
+            .child(
+              flexTruncateText(String(t("filter.title") || "").toUpperCase(), {
+                size: UI.fsMeta,
+                weight: "semibold",
+                color: c.dim,
+              })
+            )
             .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(`${projects.length}`))
         )
         .child(
@@ -132,7 +147,13 @@ export default class KeepProjectFilter extends View {
                   .w_full()
                   .items_center()
                   .justify_between()
-                  .child(div().text_size(UI.fsControl).font_medium().text_color(!active ? c.fg : c.muted).child(t("filter.allProjects")))
+                  .child(
+                    div()
+                      .text_size(UI.fsControl)
+                      .font_medium()
+                      .text_color(!active ? c.fg : c.muted)
+                      .child(t("filter.allProjects"))
+                  )
                   .when(!active, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.done))),
               })
             )
@@ -143,7 +164,10 @@ export default class KeepProjectFilter extends View {
                 const isScratchProj = Boolean(p.isScratch || p.key === SCRATCH_PROJECT_KEY);
                 const dispName = isScratchProj ? t("common.noProject") : p.name;
                 const menuTriggerId = `pf-menu-${p.key}`;
-                const openProjMenu = (ev, overrideBounds = null) => {
+                const openProjMenu = (
+                  ev: MouseButtonEvent | ClickEvent,
+                  overrideBounds: AnchorBounds | null = null
+                ) => {
                   const bounds = overrideBounds || captureAnchorBounds(ev);
                   toggleAnchoredPopup({
                     triggerId: menuTriggerId,
@@ -171,7 +195,7 @@ export default class KeepProjectFilter extends View {
                   bg: isSel ? c.selected : isKey ? c.hover : i % 2 === 1 ? c.rowAlt : "#00000000",
                   hoverBg: isSel ? c.selected : c.hover,
                   onClick: () => selectFilter(p.key),
-                  onRightClick: !isScratchProj ? openProjMenu : null,
+                  onRightClick: !isScratchProj ? (ev) => openProjMenu(ev) : null,
                   child: h_flex()
                     .w_full()
                     .items_center()
@@ -183,8 +207,22 @@ export default class KeepProjectFilter extends View {
                         .gap(6)
                         .items_center()
                         .min_w(0)
-                        .child(renderProjectIcon(dispName, { isScratch: isScratchProj, size: 14, c, color: p.color, faviconPath: p.faviconPath }))
-                        .child(flexTruncateText(p.machine ? `${dispName} @${p.machine}` : dispName, { size: UI.fsControl, weight: "medium", color: isSel ? c.fg : c.muted }))
+                        .child(
+                          renderProjectIcon(dispName, {
+                            isScratch: isScratchProj,
+                            size: 14,
+                            c,
+                            color: p.color,
+                            faviconPath: p.faviconPath,
+                          })
+                        )
+                        .child(
+                          flexTruncateText(p.machine ? `${dispName} @${p.machine}` : dispName, {
+                            size: UI.fsControl,
+                            weight: "medium",
+                            color: isSel ? c.fg : c.muted,
+                          })
+                        )
                     )
                     .child(
                       h_flex()

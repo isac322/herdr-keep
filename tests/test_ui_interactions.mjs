@@ -26,7 +26,9 @@ assert.deepEqual(modalMods, ["keep-confirm"], "ONLY keep-confirm may have overla
 const collectLayoutIds = (node, acc = {}) => {
   if (!node || typeof node !== "object") return acc;
   if (node.id) acc[node.id] = node;
-  if (Array.isArray(node.children)) node.children.forEach((c) => collectLayoutIds(c, acc));
+  if (Array.isArray(node.children)) {
+    for (const c of node.children) collectLayoutIds(c, acc);
+  }
   return acc;
 };
 const layoutStr = JSON.stringify(layoutJson);
@@ -40,17 +42,37 @@ assert.equal(lNodes["work-stack"], undefined, "work-body must NOT use full-windo
 assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block removed in favor of centered dialog");
 assert.equal(lNodes["active-tab"]?.content?.tab, "active", "active-tab renders directly inside work-body");
 const ntManifest = manifest.mods.find((m) => m.name === "keep-new-thread")?.manifest?.overlay;
-assert.deepEqual(ntManifest, { kind: "dialog", frame: "none", width: 1, height: 1 }, "keep-new-thread manifest uses frameless 1x1 overlay");
+assert.deepEqual(
+  ntManifest,
+  { kind: "dialog", frame: "none", width: 1, height: 1 },
+  "keep-new-thread manifest uses frameless 1x1 overlay"
+);
 const npManifest = manifest.mods.find((m) => m.name === "keep-new-project")?.manifest?.overlay;
-assert.deepEqual(npManifest, { kind: "dialog", frame: "none", width: 1, height: 1 }, "keep-new-project manifest uses frameless 1x1 overlay");
+assert.deepEqual(
+  npManifest,
+  { kind: "dialog", frame: "none", width: 1, height: 1 },
+  "keep-new-project manifest uses frameless 1x1 overlay"
+);
 const setModEntry = manifest.mods.find((m) => m.name === "keep-settings");
 const setManifest = setModEntry?.manifest?.overlay;
-assert.deepEqual(setManifest, { kind: "dialog", frame: "none", width: 1, height: 1 }, "keep-settings manifest uses frameless 1x1 overlay");
+assert.deepEqual(
+  setManifest,
+  { kind: "dialog", frame: "none", width: 1, height: 1 },
+  "keep-settings manifest uses frameless 1x1 overlay"
+);
 assert.equal(setModEntry?.folderBrowser, true, "keep-settings enables folderBrowser for remote location picking");
 const prsManifest = manifest.mods.find((m) => m.name === "keep-prs")?.manifest?.overlay;
-assert.deepEqual(prsManifest, { kind: "dialog", frame: "none", width: 1, height: 1 }, "keep-prs manifest uses frameless 1x1 overlay");
+assert.deepEqual(
+  prsManifest,
+  { kind: "dialog", frame: "none", width: 1, height: 1 },
+  "keep-prs manifest uses frameless 1x1 overlay"
+);
 const cfManifest = manifest.mods.find((m) => m.name === "keep-confirm")?.manifest?.overlay;
-assert.deepEqual(cfManifest, { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }, "keep-confirm manifest keeps modal: true with frameless 1x1 overlay");
+assert.deepEqual(
+  cfManifest,
+  { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 },
+  "keep-confirm manifest keeps modal: true with frameless 1x1 overlay"
+);
 
 const snzManifest = manifest.mods.find((m) => m.name === "keep-snooze")?.manifest?.overlay;
 assert.deepEqual(snzManifest, { kind: "popup", width: 264 }, "keep-snooze manifest uses compact native popup");
@@ -66,21 +88,39 @@ assert.equal(darkThemeJson.colors?.popover, "#141821", "Dark theme Monotone Step
 assert.equal(darkThemeJson.colors?.raised, "#1a202d", "Dark theme Monotone Step Bleed raised #1a202d");
 assert.equal(lNodes.panel?.background, "chrome", "Right panel matches sidebar chrome background");
 
-for (const iconName of ["harness-antigravity.png", "harness-omp.png", "harness-claude.svg", "harness-codex.svg", "omo-native.svg"]) {
-  assert.ok(fs.existsSync(path.join(REPO_ROOT, "src", "icons", iconName)), `Official harness icon src/icons/${iconName} must exist`);
+for (const iconName of [
+  "harness-antigravity.png",
+  "harness-omp.png",
+  "harness-claude.svg",
+  "harness-codex.svg",
+  "omo-native.svg",
+]) {
+  assert.ok(
+    fs.existsSync(path.join(REPO_ROOT, "src", "icons", iconName)),
+    `Official harness icon src/icons/${iconName} must exist`
+  );
 }
 const omoSvg = fs.readFileSync(path.join(REPO_ROOT, "src", "icons", "omo-native.svg"), "utf8");
-assert.ok(omoSvg.includes("<svg") && omoSvg.includes('fill-rule="evenodd"') && omoSvg.length > 1500, "src/icons/omo-native.svg must be valid detailed vector SVG");
+assert.ok(
+  omoSvg.includes("<svg") && omoSvg.includes('fill-rule="evenodd"') && omoSvg.length > 1500,
+  "src/icons/omo-native.svg must be valid detailed vector SVG"
+);
 assert.equal(programsJson.programs?.antigravity?.icon, "mods/keep-sidebar/icons/harness-antigravity.png");
 assert.equal(programsJson.programs?.claude?.icon, "mods/keep-sidebar/icons/harness-claude.svg");
 assert.equal(programsJson.programs?.codex?.icon, "mods/keep-sidebar/icons/harness-codex.svg");
 assert.equal(programsJson.programs?.omp?.icon, "mods/keep-sidebar/icons/harness-omp.png");
 assert.equal(programsJson.programs?.omo?.tint, true);
-assert.equal(programsJson.programs?.omo?.tile, undefined, "OmO program entry uses transparent vector SVG without tile box");
+assert.equal(
+  programsJson.programs?.omo?.tile,
+  undefined,
+  "OmO program entry uses transparent vector SVG without tile box"
+);
 assert.equal(programsJson.programs?.omo?.icon, "mods/keep-sidebar/icons/omo-native.svg");
 assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
 
-console.log("PASS UI-Struct: manifest (18 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, no keep-home), 5 harness assets");
+console.log(
+  "PASS UI-Struct: manifest (18 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, no keep-home), 5 harness assets"
+);
 
 // ---------------------------------------------------------------------------
 // 2. Recording GPUI + Herdr Harness
@@ -160,6 +200,7 @@ class MockElement {
         };
       },
     });
+    // biome-ignore lint/correctness/noConstructorReturn: MockElement returns a fluent method Proxy
     return proxy;
   }
 }
@@ -281,7 +322,15 @@ class MockScrollHandle {
 class MockView {}
 
 const themeMock = new Proxy(
-  { dark: true, ansi1: "#e06c75", ansi2: "#98c379", ansi3: "#e5c07b", ansi4: "#61afef", ansi5: "#c678dd", ansi6: "#56b6c2" },
+  {
+    dark: true,
+    ansi1: "#e06c75",
+    ansi2: "#98c379",
+    ansi3: "#e5c07b",
+    ansi4: "#61afef",
+    ansi5: "#c678dd",
+    ansi6: "#56b6c2",
+  },
   { get: (t, p) => (p in t ? t[p] : typeof p === "string" ? "#888888" : undefined) }
 );
 
@@ -308,7 +357,10 @@ const host = {
   terminals: [],
   agents: [],
   focused: { space: "sp1", tab: "tb1", pane: "p1" },
-  machines: [{ name: null, status: "connected" }, { name: "gpu-box", status: "connected", layout: "ready" }],
+  machines: [
+    { name: null, status: "connected" },
+    { name: "gpu-box", status: "connected", layout: "ready" },
+  ],
   layout: null,
   shared: new Map(),
   runs: [],
@@ -341,7 +393,12 @@ const resetLayout = ({ sideHidden = false, panelHidden = false, panelTab = "diff
       { id: "sidebar", hidden: sideHidden, anim: sideHidden ? "closed" : "open" },
       { id: "banner", hidden: bannerHidden },
       { id: "active-tab", children: [] },
-      { id: "panel", hidden: panelHidden, anim: panelHidden ? "closed" : "open", children: [{ id: "panel-body", active: panelTab, children: [] }] },
+      {
+        id: "panel",
+        hidden: panelHidden,
+        anim: panelHidden ? "closed" : "open",
+        children: [{ id: "panel-body", active: panelTab, children: [] }],
+      },
     ],
   };
 };
@@ -375,7 +432,9 @@ const makeCx = () => {
       stopped = false;
     },
     spawn(fn) {
-      const p = Promise.resolve().then(() => fn(cx)).catch(() => {});
+      const p = Promise.resolve()
+        .then(() => fn(cx))
+        .catch(() => {});
       host.asyncTasks.push(p);
     },
     timer: {
@@ -517,18 +576,15 @@ function loadModuleFile(filePath, extraImports = {}) {
       /^import\s+\*\s+as\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
       (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
     )
-    .replace(
-      /^import\s*\{([\s\S]*?)\}\s*from\s*["']([^"']+)["'];?/gm,
-      (_m, specs, mod) => {
-        const mapped = specs
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .map((s) => s.replace(/\s+as\s+/g, ": "))
-          .join(", ");
-        return `const { ${mapped} } = __import(${JSON.stringify(mod)});`;
-      }
-    )
+    .replace(/^import\s*\{([\s\S]*?)\}\s*from\s*["']([^"']+)["'];?/gm, (_m, specs, mod) => {
+      const mapped = specs
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => s.replace(/\s+as\s+/g, ": "))
+        .join(", ");
+      return `const { ${mapped} } = __import(${JSON.stringify(mod)});`;
+    })
     .replace(
       /^import\s+(\w+)\s+from\s*["']([^"']+)["'];?/gm,
       (_m, name, mod) => `const ${name} = __import(${JSON.stringify(mod)});`
@@ -563,7 +619,10 @@ function loadModuleFile(filePath, extraImports = {}) {
     })
     .replace(/^export\s*\{([^}]+)\};?/gm, (_m, specs) => {
       const binds = [];
-      for (const s of specs.split(",").map((x) => x.trim()).filter(Boolean)) {
+      for (const s of specs
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean)) {
         const m = s.match(/^(\w+)\s+as\s+(\w+)$/);
         if (m) {
           exportNames.push(m[2]);
@@ -708,23 +767,33 @@ function loadModuleFile(filePath, extraImports = {}) {
   return sandbox.__exports;
 }
 
-const schemaMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_schema_version.js"));
-const clientMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_client.js"), { "./keep_schema_version.js": schemaMod });
-const i18nMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_i18n.js"));
-const uiMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_ui.js"), {
+function resolveJsRoot() {
+  const distRoot = path.join(REPO_ROOT, "dist");
+  if (fs.existsSync(path.join(distRoot, "src", "keep_core.js"))) return distRoot;
+  if (fs.existsSync(path.join(REPO_ROOT, "src", "keep_core.js"))) return REPO_ROOT;
+  throw new Error("Built JS modules not found; run 'bun run build' first.");
+}
+const JS_ROOT = resolveJsRoot();
+
+const schemaMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_schema_version.js"));
+const clientMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_client.js"), {
+  "./keep_schema_version.js": schemaMod,
+});
+const i18nMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_i18n.js"));
+const uiMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
   "./keep_i18n.js": i18nMod,
   "./keep_client.js": clientMod,
 });
-const core = loadModuleFile(path.join(REPO_ROOT, "src", "keep_core.js"), {
+const core = loadModuleFile(path.join(JS_ROOT, "src", "keep_core.js"), {
   "./keep_i18n.js": i18nMod,
   "./keep_schema_version.js": schemaMod,
   "./keep_client.js": clientMod,
   "./keep_ui.js": uiMod,
 });
-const browserMod = loadModuleFile(path.join(REPO_ROOT, "src", "keep_folder_browser.js"), { "./keep_core.js": core });
+const browserMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_folder_browser.js"), { "./keep_core.js": core });
 const modClasses = {};
 for (const entry of manifest.mods) {
-  const loaded = loadModuleFile(path.join(REPO_ROOT, "mods", entry.name, "main.js"), {
+  const loaded = loadModuleFile(path.join(JS_ROOT, "mods", entry.name, "main.js"), {
     "./keep_core.js": core,
     "./keep_folder_browser.js": browserMod,
     "./keep_i18n.js": i18nMod,
@@ -837,10 +906,7 @@ function pressKey(tree, id, key, modifiers = {}) {
 async function flushAsync() {
   for (let i = 0; i < 6; i++) {
     const pending = host.asyncTasks.splice(0, host.asyncTasks.length);
-    await Promise.race([
-      Promise.all(pending),
-      new Promise((r) => setTimeout(r, 15)),
-    ]);
+    await Promise.race([Promise.all(pending), new Promise((r) => setTimeout(r, 15))]);
     await new Promise((r) => setTimeout(r, 2));
     if (host.asyncTasks.length === 0) break;
   }
@@ -891,22 +957,100 @@ function seedWorkspace() {
   core.mutateState((d) => {
     const now = Date.now();
     d.projects = {
-      "local::/tmp/alpha": { key: "local::/tmp/alpha", name: "alpha", folder: "/tmp/alpha", machine: null, createdAt: now - 10000, updatedAt: now },
-      "local::/tmp/idle-proj": { key: "local::/tmp/idle-proj", name: "idle-proj", folder: "/tmp/idle-proj", machine: null, createdAt: now - 20000, updatedAt: now - 5000 },
+      "local::/tmp/alpha": {
+        key: "local::/tmp/alpha",
+        name: "alpha",
+        folder: "/tmp/alpha",
+        machine: null,
+        createdAt: now - 10000,
+        updatedAt: now,
+      },
+      "local::/tmp/idle-proj": {
+        key: "local::/tmp/idle-proj",
+        name: "idle-proj",
+        folder: "/tmp/idle-proj",
+        machine: null,
+        createdAt: now - 20000,
+        updatedAt: now - 5000,
+      },
     };
     d.gitCache = {
-      "local::/tmp/alpha": { checkedAt: now, isGit: true, root: "/tmp/alpha", commonDir: "/tmp/alpha/.git", branch: "feat/ui", isWorktree: true, dirty: true, aheadCount: 1 },
+      "local::/tmp/alpha": {
+        checkedAt: now,
+        isGit: true,
+        root: "/tmp/alpha",
+        commonDir: "/tmp/alpha/.git",
+        branch: "feat/ui",
+        isWorktree: true,
+        dirty: true,
+        aheadCount: 1,
+      },
     };
     d.prCache = {
-      "local::/tmp/alpha:feat/ui": { checkedAt: now, number: 42, title: "Scale UI", url: "https://github.com/org/repo/pull/42", state: "OPEN", additions: 10, deletions: 2 },
+      "local::/tmp/alpha:feat/ui": {
+        checkedAt: now,
+        number: 42,
+        title: "Scale UI",
+        url: "https://github.com/org/repo/pull/42",
+        state: "OPEN",
+        additions: 10,
+        deletions: 2,
+      },
     };
     d.threads = {
-      tb1: { id: "tb1", spaceId: "sp1", title: "Active Thread", lastStatus: "idle", lastActivityAt: now, createdAt: now - 5000, updatedAt: now },
-      tb2: { id: "tb2", spaceId: "sp1", title: "Working Thread", lastStatus: "working", workingSince: now - 2000, lastActivityAt: now, createdAt: now - 4000, updatedAt: now },
-      tb3: { id: "tb3", spaceId: "sp1", title: "Settled Thread", settled: true, settledAt: now - 60000, unloaded: true, unloadedAt: now - 30000, lastActivityAt: now - 60000, snapshot: { agent: "claude", title: "Settled Thread", cwd: "/tmp/alpha", branch: "old", sessionId: "sid-old", previewLines: ["done"] } },
-      tb4: { id: "tb4", spaceId: "sp1", title: "Snoozed Thread", snoozedUntil: now + 3600000, snoozedAt: now - 1000, wokeFromSnooze: false, lastActivityAt: now - 1000 },
+      tb1: {
+        id: "tb1",
+        spaceId: "sp1",
+        title: "Active Thread",
+        lastStatus: "idle",
+        lastActivityAt: now,
+        createdAt: now - 5000,
+        updatedAt: now,
+      },
+      tb2: {
+        id: "tb2",
+        spaceId: "sp1",
+        title: "Working Thread",
+        lastStatus: "working",
+        workingSince: now - 2000,
+        lastActivityAt: now,
+        createdAt: now - 4000,
+        updatedAt: now,
+      },
+      tb3: {
+        id: "tb3",
+        spaceId: "sp1",
+        title: "Settled Thread",
+        settled: true,
+        settledAt: now - 60000,
+        unloaded: true,
+        unloadedAt: now - 30000,
+        lastActivityAt: now - 60000,
+        snapshot: {
+          agent: "claude",
+          title: "Settled Thread",
+          cwd: "/tmp/alpha",
+          branch: "old",
+          sessionId: "sid-old",
+          previewLines: ["done"],
+        },
+      },
+      tb4: {
+        id: "tb4",
+        spaceId: "sp1",
+        title: "Snoozed Thread",
+        snoozedUntil: now + 3600000,
+        snoozedAt: now - 1000,
+        wokeFromSnooze: false,
+        lastActivityAt: now - 1000,
+      },
     };
-    d.ui.toast = { id: "t1", message: "Settled 1 thread", undoAction: { type: "unsettle", tabId: "tb3" }, createdAt: now };
+    d.ui.toast = {
+      id: "t1",
+      message: "Settled 1 thread",
+      undoAction: { type: "unsettle", tabId: "tb3" },
+      createdAt: now,
+    };
   });
 }
 
@@ -939,7 +1083,7 @@ function mountView(name, propsObj = {}) {
 seedWorkspace();
 
 // Helper to test popup toggle in BOTH event orders
-function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts = {}) {
+function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   // Order A: open -> on_mouse_down fires BEFORE dismiss -> click closes & does not reopen
   const preOverlays = host.overlays.length;
   clickElement(renderTreeFn(), triggerId);
@@ -957,12 +1101,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   clickElement(renderTreeFn(), triggerId);
   assert.equal(host.overlays.length, preOverlays + 2, `${triggerId}: reopens cleanly after toggle close`);
   const openedId2 = host.overlays.at(-1).id;
-  core.markPopupClosed(opts.internalTriggerId || triggerId, openedId2, "dismiss");
+  core.markPopupClosed(triggerId, openedId2, "dismiss");
   clickElement(renderTreeFn(), triggerId);
-  assert.equal(host.overlays.length, preOverlays + 2, `${triggerId}: backdrop-dismiss-first click must NOT reopen popup (order B)`);
+  assert.equal(
+    host.overlays.length,
+    preOverlays + 2,
+    `${triggerId}: backdrop-dismiss-first click must NOT reopen popup (order B)`
+  );
 
   // Reset cooldown via closePopupAction so subsequent actions work
-  core.markPopupClosed(opts.internalTriggerId || triggerId, openedId2, "action");
+  core.markPopupClosed(triggerId, openedId2, "action");
 }
 
 // --- (1) keep-panel-head: no #ph-active-bar green flash + tab switching + close + hidden fast path ---
@@ -993,9 +1141,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   });
   assert.ok(hasJustifyStart, "keep-side-head left-aligns toggle button for 0.0px lock");
   const navOrder = collectIds(tree).filter((id) => ["side-toggle-btn", "side-nav-back", "side-nav-fwd"].includes(id));
-  assert.deepEqual(navOrder, ["side-toggle-btn", "side-nav-back", "side-nav-fwd"], "keep-side-head places toggle at left edge before back/fwd");
+  assert.deepEqual(
+    navOrder,
+    ["side-toggle-btn", "side-nav-back", "side-nav-fwd"],
+    "keep-side-head places toggle at left edge before back/fwd"
+  );
   const animNode = findById(tree, "side-head-anim").node;
-  assert.ok(!collectIds(animNode).includes("side-toggle-btn"), "side-toggle-btn stays outside side-head-anim slide container");
+  assert.ok(
+    !collectIds(animNode).includes("side-toggle-btn"),
+    "side-toggle-btn stays outside side-head-anim slide container"
+  );
   clickElement(tree, "side-nav-back");
   clickElement(tree, "side-nav-fwd");
   clickElement(tree, "side-toggle-btn");
@@ -1018,19 +1173,25 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.ok(tips.get("hdr-settle")?.includes("⇧⌘S"));
   assert.ok(tips.get("hdr-diff")?.includes("⇧⌘B"));
 
-  // Popup toggles on header buttons: hdr-more, hdr-snooze, hdr-thread-menu-btn (triggerId: hdr-title)
+  // Popup toggles on header buttons: hdr-more, hdr-snooze
   assertPopupToggleBothOrders(getTree, "hdr-more", "keep-context-menu");
   assertPopupToggleBothOrders(getTree, "hdr-snooze", "keep-snooze");
-  assertPopupToggleBothOrders(getTree, "hdr-thread-menu-btn", "keep-context-menu", { internalTriggerId: "hdr-title" });
 
   // Double-click title opens inline rename InputState & commits title into keep.state
   clickElement(getTree(), "hdr-thread-title-btn", { clickCount: 2 });
   const renIds = collectIds(getTree());
-  assert.ok(renIds.includes("hdr-rename-ok") && renIds.includes("hdr-rename-cancel"), "Double-clicking hdr-thread-title-btn opens inline rename controls");
+  assert.ok(
+    renIds.includes("hdr-rename-ok") && renIds.includes("hdr-rename-cancel"),
+    "Double-clicking hdr-thread-title-btn opens inline rename controls"
+  );
   assert.ok(view._renameInput, "Double-clicking hdr-thread-title-btn creates _renameInput");
   view._renameInput.set_value("Renamed Active Thread");
   view._renameInput.emit("submit", {}, cx);
-  assert.equal(core.getState().threads.tb1?.title, "Renamed Active Thread", "Submitting inline rename updates thread title");
+  assert.equal(
+    core.getState().threads.tb1?.title,
+    "Renamed Active Thread",
+    "Submitting inline rename updates thread title"
+  );
   assert.equal(core.getState().threads.tb1?.titleSource, "manual");
   assert.equal(view._renameInput, null, "Submitting inline rename releases InputState immediately");
 
@@ -1060,7 +1221,18 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.equal(view.headerBucket, "md", "width >= 680 restores headerBucket='md'");
   core.updateSettings({ uxGroupAttention: false });
 
-  for (const id of ["hdr-pin", "hdr-settle", "hdr-split-term", "hdr-diff", "hdr-files", "hdr-details", "hdr-pr-badge", "hdr-win-min", "hdr-win-max", "hdr-win-close"]) {
+  for (const id of [
+    "hdr-pin",
+    "hdr-settle",
+    "hdr-split-term",
+    "hdr-diff",
+    "hdr-files",
+    "hdr-details",
+    "hdr-pr-badge",
+    "hdr-win-min",
+    "hdr-win-max",
+    "hdr-win-close",
+  ]) {
     clickElement(getTree(), id);
   }
   resetLayout({ sideHidden: true });
@@ -1096,7 +1268,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   core.unsettleThread("tb1");
 
   // Canonical P4 × Herdr Keep Inbox: Headerless Pinned & Active, NO pinned-divider, bottom docked shelves, clean P4 row visuals
-  assert.equal(core.getSettings().uxHighlightNeedsYou, false, "Clean P4 preview default disables full-row attention tints");
+  assert.equal(
+    core.getSettings().uxHighlightNeedsYou,
+    false,
+    "Clean P4 preview default disables full-row attention tints"
+  );
   const initIds = collectIds(getTree());
   assert.ok(!initIds.includes("sec-hdr-pinned"), "Inbox mode has headerless Pinned (no sec-hdr-pinned)");
   assert.ok(!initIds.includes("sec-hdr-active"), "Inbox mode has headerless Active (no sec-hdr-active)");
@@ -1104,7 +1280,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.ok(!initIds.includes("pinned-divider"), "P4 Inbox removes 7px pinned-divider gap");
   assert.ok(initIds.includes("sb-bottom-shelves"), "Bottom shelves dock in sb-bottom-shelves container");
   assert.ok(initIds.includes("sb-footer-mode"), "ZU footer includes Inbox / By Project mode chip");
-  assert.ok(initIds.includes("sec-hdr-working") && initIds.includes("sec-hdr-snoozed") && initIds.includes("sec-hdr-settled"));
+  assert.ok(
+    initIds.includes("sec-hdr-working") && initIds.includes("sec-hdr-snoozed") && initIds.includes("sec-hdr-settled")
+  );
 
   // uxGroupAttention must NEVER hoist settled/snoozed threads out of their bottom shelves even when completed/unread
   const prevSettledMeta = { ...core.getState().threads.tb3 };
@@ -1130,9 +1308,18 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
       }
     });
     const attnIds = collectIds(getTree());
-    assert.ok(!attnIds.includes("th-item-tb3"), "uxGroupAttention keeps settled completed/unread thread off top Attention section");
-    assert.ok(!attnIds.includes("th-item-tb4"), "uxGroupAttention keeps actively snoozed completed/unread thread off top Attention section");
-    assert.ok(!attnIds.includes("sb-hdr-attn"), "Attention shelf omits settled/snoozed threads so empty header is hidden");
+    assert.ok(
+      !attnIds.includes("th-item-tb3"),
+      "uxGroupAttention keeps settled completed/unread thread off top Attention section"
+    );
+    assert.ok(
+      !attnIds.includes("th-item-tb4"),
+      "uxGroupAttention keeps actively snoozed completed/unread thread off top Attention section"
+    );
+    assert.ok(
+      !attnIds.includes("sb-hdr-attn"),
+      "Attention shelf omits settled/snoozed threads so empty header is hidden"
+    );
   } finally {
     core.updateSettings({ uxGroupAttention: false });
     host.spaces[0].tabs[2].status = prevTab3Status;
@@ -1167,9 +1354,20 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     active: false,
     tabs: [{ id: "tb-2l", index: 1, name: "Bare Non-Git Thread", named: true, active: false, settled: false }],
   });
-  host.panes.push({ pane: "p-2l", tab: "tb-2l", terminal: "term-2l", status: "idle", cwd: "/tmp/plain-notes", program: "claude" });
+  host.panes.push({
+    pane: "p-2l",
+    tab: "tb-2l",
+    terminal: "term-2l",
+    status: "idle",
+    cwd: "/tmp/plain-notes",
+    program: "claude",
+  });
   host.terminals.push({ address: "term-2l", status: "idle", turn: 1 });
-  assert.equal(findById(getTree(), "th-item-tb-2l").node._meta.props.h, 62, "Bare non-git/non-scratch thread auto-switches to 62px 2-line card");
+  assert.equal(
+    findById(getTree(), "th-item-tb-2l").node._meta.props.h,
+    62,
+    "Bare non-git/non-scratch thread auto-switches to 62px 2-line card"
+  );
   host.spaces = prevSpaces;
   host.panes = prevPanes;
   host.terminals = prevTerms;
@@ -1198,12 +1396,19 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   view.search.emit("submit", {}, cx);
   assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb1"));
   pressKey(sTree, "sb-search-wrap", "escape"); // closes open pg-menu popup first
-  assert.equal(Boolean(host.shared.get("keep.activePopup")?.open), false, "First Escape dismisses open popup before clearing search");
+  assert.equal(
+    Boolean(host.shared.get("keep.activePopup")?.open),
+    false,
+    "First Escape dismisses open popup before clearing search"
+  );
   pressKey(getTree(), "sb-search-wrap", "escape");
   assert.equal(view.searchQuery, "", "Escape clears sidebar search");
   host.runs.length = 0;
   pressKey(getTree(), "sb-search-wrap", "escape");
-  assert.ok(host.runs.some((r) => r.cmd === "pane.focus" && r.args?.pane === "p1"), "Escape in empty sidebar focuses active terminal pane");
+  assert.ok(
+    host.runs.some((r) => r.cmd === "pane.focus" && r.args?.pane === "p1"),
+    "Escape in empty sidebar focuses active terminal pane"
+  );
 
   // Project filter uses compact filter icon badge only (NO sb-filter-strip bar) & footer buttons + dialog assertions
   core.setUi({ projectFilter: alphaKey });
@@ -1218,11 +1423,23 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   core.showToast("Settled toast", { type: "restore_thread_meta", tabId: "tb1", prev: { settled: false } });
   clickElement(getTree(), "sb-toast-undo");
   core.showToast("Simple toast");
-  for (const id of ["sb-add-proj", "sb-toast-x", "sb-footer-settings", "sb-footer-machines", "sb-footer-prs", "sb-footer-keys"]) {
+  for (const id of [
+    "sb-add-proj",
+    "sb-toast-x",
+    "sb-footer-settings",
+    "sb-footer-machines",
+    "sb-footer-prs",
+    "sb-footer-keys",
+  ]) {
     clickElement(getTree(), id);
   }
-  const dlgOverlays = host.overlays.filter((o) => ["keep-new-thread", "keep-new-project", "keep-settings", "keep-prs"].includes(o.spec.mod));
-  assert.ok(dlgOverlays.length >= 4 && dlgOverlays.every((o) => o.spec.modal !== true), "Regular dialogs never set modal: true");
+  const dlgOverlays = host.overlays.filter((o) =>
+    ["keep-new-thread", "keep-new-project", "keep-settings", "keep-prs"].includes(o.spec.mod)
+  );
+  assert.ok(
+    dlgOverlays.length >= 4 && dlgOverlays.every((o) => o.spec.modal !== true),
+    "Regular dialogs never set modal: true"
+  );
 
   // Responsive uncapped bottom-shelf height & independent per-shelf scroll without shrinking top area
   const sbRoot = findById(getTree(), "keep-sidebar-root").node;
@@ -1232,14 +1449,30 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   const defBotTree = getTree();
   const defBot = findById(defBotTree, "sb-bottom-shelves").node;
   const defWorkBody = findById(defBotTree, "sb-shelf-body-working").node;
-  assert.equal(defBot?._meta?.props?.h, 182, "Default expanded Working shelf fills exact 182px (2 + 96 + 84) bottom shelf height");
+  assert.equal(
+    defBot?._meta?.props?.h,
+    182,
+    "Default expanded Working shelf fills exact 182px (2 + 96 + 84) bottom shelf height"
+  );
   assert.equal(defWorkBody?._meta?.props?.h, 84, "sb-shelf-body-working hugs exact 84px height");
-  assert.equal("overflow_y_scrollbar" in (defWorkBody?._meta?.props || {}), false, "Fitting sb-shelf-body-working omits overflow_y_scrollbar");
+  assert.equal(
+    "overflow_y_scrollbar" in (defWorkBody?._meta?.props || {}),
+    false,
+    "Fitting sb-shelf-body-working omits overflow_y_scrollbar"
+  );
   clickElement(getTree(), "sec-hdr-working");
   const snugTree = getTree();
   const snugBot = findById(snugTree, "sb-bottom-shelves").node;
-  assert.equal(snugBot?._meta?.props?.h, 98, "Collapsed Working/Snoozed/Settled shelves hug exact 98px height (no dead void)");
-  assert.equal("overflow_y_scrollbar" in (snugBot?._meta?.props || {}), false, "Fitting bottom shelves omit overflow_y_scrollbar");
+  assert.equal(
+    snugBot?._meta?.props?.h,
+    98,
+    "Collapsed Working/Snoozed/Settled shelves hug exact 98px height (no dead void)"
+  );
+  assert.equal(
+    "overflow_y_scrollbar" in (snugBot?._meta?.props || {}),
+    false,
+    "Fitting bottom shelves omit overflow_y_scrollbar"
+  );
   assert.equal(findById(snugTree, "sb-shelf-body-working").node, null, "Collapsed shelf omits sb-shelf-body-working");
 
   // Uncapped (>280px) expansion + water-filling + per-shelf independent scrollbars + top area never shrinks
@@ -1256,12 +1489,35 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
       const pid = `p-work-${i}`;
       const termId = `term-work-${i}`;
       addedThreadIds.push(tid);
-      host.spaces[0].tabs.push({ id: tid, index: 10 + i, name: `Working Thread ${i}`, named: true, active: false, settled: false });
-      host.panes.push({ pane: pid, tab: tid, terminal: termId, status: "working", cwd: "/tmp/alpha", program: "claude" });
+      host.spaces[0].tabs.push({
+        id: tid,
+        index: 10 + i,
+        name: `Working Thread ${i}`,
+        named: true,
+        active: false,
+        settled: false,
+      });
+      host.panes.push({
+        pane: pid,
+        tab: tid,
+        terminal: termId,
+        status: "working",
+        cwd: "/tmp/alpha",
+        program: "claude",
+      });
       host.terminals.push({ address: termId, status: "working", turn: 1 });
       host.agents.push({ address: termId, status: "working" });
       core.mutateState((d) => {
-        d.threads[tid] = { id: tid, spaceId: "sp1", title: `Working Thread ${i}`, lastStatus: "working", workingSince: now - i * 1000, lastActivityAt: now, createdAt: now - 2000, updatedAt: now };
+        d.threads[tid] = {
+          id: tid,
+          spaceId: "sp1",
+          title: `Working Thread ${i}`,
+          lastStatus: "working",
+          workingSince: now - i * 1000,
+          lastActivityAt: now,
+          createdAt: now - 2000,
+          updatedAt: now,
+        };
       });
     }
     // Add 11 more Settled threads (12 total -> 10 shown * 38 + 34 showMore = 414px)
@@ -1269,10 +1525,27 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
       const tid = `tb-set-${i}`;
       const pid = `p-set-${i}`;
       addedThreadIds.push(tid);
-      host.spaces[0].tabs.push({ id: tid, index: 30 + i, name: `Settled Thread ${i}`, named: true, active: false, settled: true });
+      host.spaces[0].tabs.push({
+        id: tid,
+        index: 30 + i,
+        name: `Settled Thread ${i}`,
+        named: true,
+        active: false,
+        settled: true,
+      });
       host.panes.push({ pane: pid, tab: tid, mod: "keep-dormant", cwd: "/tmp/alpha" });
       core.mutateState((d) => {
-        d.threads[tid] = { id: tid, spaceId: "sp1", title: `Settled Thread ${i}`, settled: true, settledAt: now - i * 1000, unloaded: true, unloadedAt: now - i * 500, lastActivityAt: now - i * 1000, snapshot: { agent: "claude", title: `Settled Thread ${i}`, cwd: "/tmp/alpha" } };
+        d.threads[tid] = {
+          id: tid,
+          spaceId: "sp1",
+          title: `Settled Thread ${i}`,
+          settled: true,
+          settledAt: now - i * 1000,
+          unloaded: true,
+          unloadedAt: now - i * 500,
+          lastActivityAt: now - i * 1000,
+          snapshot: { agent: "claude", title: `Settled Thread ${i}`, cwd: "/tmp/alpha" },
+        };
       });
     }
 
@@ -1285,14 +1558,36 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
     const expWorkBody = findById(expTree, "sb-shelf-body-working").node;
     const expSnzBody = findById(expTree, "sb-shelf-body-snoozed").node;
     const expSetBody = findById(expTree, "sb-shelf-body-settled").node;
-    assert.equal(expBot?._meta?.props?.h, 732, "Uncapped expanded bottom shelves expand beyond 280px into remaining spare space (732px at 900px viewport)");
-    assert.equal("overflow_y_scrollbar" in (expBot?._meta?.props || {}), false, "sb-bottom-shelves outer container has no shared scrollbar");
-    assert.equal(expSnzBody?._meta?.props?.h, 38, "Water-filling gives fitting Snoozed shelf exact 38px without scrollbar");
-    assert.equal("overflow_y_scrollbar" in (expSnzBody?._meta?.props || {}), false, "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar");
+    assert.equal(
+      expBot?._meta?.props?.h,
+      732,
+      "Uncapped expanded bottom shelves expand beyond 280px into remaining spare space (732px at 900px viewport)"
+    );
+    assert.equal(
+      "overflow_y_scrollbar" in (expBot?._meta?.props || {}),
+      false,
+      "sb-bottom-shelves outer container has no shared scrollbar"
+    );
+    assert.equal(
+      expSnzBody?._meta?.props?.h,
+      38,
+      "Water-filling gives fitting Snoozed shelf exact 38px without scrollbar"
+    );
+    assert.equal(
+      "overflow_y_scrollbar" in (expSnzBody?._meta?.props || {}),
+      false,
+      "Fitting sb-shelf-body-snoozed omits overflow_y_scrollbar"
+    );
     assert.equal(expWorkBody?._meta?.props?.h, 298, "Overflowing Working shelf receives fair share (298px)");
-    assert.ok("overflow_y_scrollbar" in (expWorkBody?._meta?.props || {}), "sb-shelf-body-working enables independent vertical scrollbar");
+    assert.ok(
+      "overflow_y_scrollbar" in (expWorkBody?._meta?.props || {}),
+      "sb-shelf-body-working enables independent vertical scrollbar"
+    );
     assert.equal(expSetBody?._meta?.props?.h, 298, "Overflowing Settled shelf receives fair share (298px)");
-    assert.ok("overflow_y_scrollbar" in (expSetBody?._meta?.props || {}), "sb-shelf-body-settled enables independent vertical scrollbar");
+    assert.ok(
+      "overflow_y_scrollbar" in (expSetBody?._meta?.props || {}),
+      "sb-shelf-body-settled enables independent vertical scrollbar"
+    );
 
     // When top area fills the viewport, expanded bottom shelves never steal height from top area
     sbRoot._meta.handlers.size_change({ width: 280, height: 600 }, cx);
@@ -1301,17 +1596,40 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
       const pid = `p-top-${i}`;
       const termId = `term-top-${i}`;
       addedThreadIds.push(tid);
-      host.spaces[0].tabs.push({ id: tid, index: 60 + i, name: `Active Top ${i}`, named: true, active: false, settled: false });
+      host.spaces[0].tabs.push({
+        id: tid,
+        index: 60 + i,
+        name: `Active Top ${i}`,
+        named: true,
+        active: false,
+        settled: false,
+      });
       host.panes.push({ pane: pid, tab: tid, terminal: termId, status: "idle", cwd: "/tmp/alpha", program: "claude" });
       host.terminals.push({ address: termId, status: "idle", turn: 1 });
       core.mutateState((d) => {
-        d.threads[tid] = { id: tid, spaceId: "sp1", title: `Active Top ${i}`, lastStatus: "idle", lastActivityAt: now - i * 1000, createdAt: now - 2000, updatedAt: now };
+        d.threads[tid] = {
+          id: tid,
+          spaceId: "sp1",
+          title: `Active Top ${i}`,
+          lastStatus: "idle",
+          lastActivityAt: now - i * 1000,
+          createdAt: now - 2000,
+          updatedAt: now,
+        };
       });
     }
     const fullTopTree = getTree();
     const fullTopBot = findById(fullTopTree, "sb-bottom-shelves").node;
-    assert.equal(fullTopBot?._meta?.props?.h, 98, "Expanded bottom shelves shrink to header-only 98px rather than shrinking top area");
-    assert.equal(findById(fullTopTree, "sb-shelf-body-working").node, null, "Zero free body budget hides expanded shelf bodies instead of shrinking top area");
+    assert.equal(
+      fullTopBot?._meta?.props?.h,
+      98,
+      "Expanded bottom shelves shrink to header-only 98px rather than shrinking top area"
+    );
+    assert.equal(
+      findById(fullTopTree, "sb-shelf-body-working").node,
+      null,
+      "Zero free body budget hides expanded shelf bodies instead of shrinking top area"
+    );
   } finally {
     host.spaces[0].tabs = prevSpWork;
     host.panes = prevPnWork;
@@ -1343,7 +1661,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   view.render(timerCx);
   assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
   assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
-  assert.ok(scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050, `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`);
+  assert.ok(
+    scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050,
+    `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`
+  );
   scheduledWorkTimers[0].fn(timerCx);
   assert.equal(view.workTickScheduled, false, "Timer callback clears workTickScheduled");
   assert.equal(workNotifyCount, 1, "Timer callback triggers notify() when window is visible");
@@ -1355,9 +1676,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   resetLayout({ sideHidden: false });
 
   const tb1Row = findById(getTree(), "th-item-tb1").node;
-  assert.equal(typeof tb1Row?._meta?.handlers?.mousedown_right, "function", "Sidebar row wires right-click context menu");
+  assert.equal(
+    typeof tb1Row?._meta?.handlers?.mousedown_right,
+    "function",
+    "Sidebar row wires right-click context menu"
+  );
   const preCmOv = host.overlays.length;
-  tb1Row._meta.handlers.mousedown_right({ position: { x: 120, y: 140 }, bounds: { x: 0, y: 120, width: 230, height: 74 } }, cx);
+  tb1Row._meta.handlers.mousedown_right(
+    { position: { x: 120, y: 140 }, bounds: { x: 0, y: 120, width: 230, height: 74 } },
+    cx
+  );
   assert.equal(host.overlays.length, preCmOv + 1, "Right-click opens sidebar context menu");
   assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
   assert.equal(host.overlays.at(-1).spec.frame, undefined, "Sidebar context menu uses compact native popup frame");
@@ -1378,12 +1706,23 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   try {
     // 5a) settled + unloaded with keep-dormant mounted suppresses keep-banner (single top bar only)
     host.focused = { space: "sp1", tab: "tb3", pane: "p3" };
-    assert.equal(core.computeBannerModel().visible, false, "keep-banner suppressed when keep-dormant renders settled thread");
-    assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner renders empty div when keep-dormant is active on settled tab");
+    assert.equal(
+      core.computeBannerModel().visible,
+      false,
+      "keep-banner suppressed when keep-dormant renders settled thread"
+    );
+    assert.deepEqual(
+      collectIds(view.render(cx)),
+      [],
+      "keep-banner renders empty div when keep-dormant is active on settled tab"
+    );
 
     // 5b) system/daemon alert STILL shows over dormant pane
     host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
-    assert.ok(collectIds(view.render(cx)).includes("banner-daemon-reconnect"), "System disconnected alert stays visible over keep-dormant");
+    assert.ok(
+      collectIds(view.render(cx)).includes("banner-daemon-reconnect"),
+      "System disconnected alert stays visible over keep-dormant"
+    );
     host.shared.set("keep.daemonStatus", savedDaemonSt5);
 
     // 5c) transient fallback when unloaded=true before keep-dormant mounts still shows banner-resume-keep & banner-primary-act
@@ -1406,17 +1745,31 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
         d.threads.tb4.settled = false;
       }
     });
-    host.panes = host.panes.map((p) => (p.tab === "tb4" ? { pane: "p4", tab: "tb4", mod: "keep-dormant", cwd: "/tmp/alpha" } : p));
+    host.panes = host.panes.map((p) =>
+      p.tab === "tb4" ? { pane: "p4", tab: "tb4", mod: "keep-dormant", cwd: "/tmp/alpha" } : p
+    );
     assert.equal(core.computeBannerModel().visible, false, "keep-banner suppressed on dormant snoozed thread");
     assert.deepEqual(collectIds(view.render(cx)), [], "keep-banner hides while keep-dormant handles snoozed state");
-    const { view: dmSnzView, cx: dmSnzCx } = mountView("keep-dormant", { overlay: "self-keep-dormant-snoozed", tabId: "tb4", snapshot: { agent: "codex", title: "Snoozed Thread", cwd: "/tmp/alpha" } });
+    const { view: dmSnzView, cx: dmSnzCx } = mountView("keep-dormant", {
+      overlay: "self-keep-dormant-snoozed",
+      tabId: "tb4",
+      snapshot: { agent: "codex", title: "Snoozed Thread", cwd: "/tmp/alpha" },
+    });
     const dmSnzTree = dmSnzView.render(dmSnzCx);
     const dmSnzIds = collectIds(dmSnzTree);
     const dmSnzTxt = collectText(dmSnzTree).join(" ");
     assert.ok(dmSnzIds.includes("dormant-resume-keep"), "Dormant snoozed bar renders Resume here secondary button");
-    assert.ok(collectText(findById(dmSnzTree, "dormant-resume-primary").node).join(" ").includes(core.t("dormant.wakeAndResume")), "Dormant snoozed primary button shows Wake & Resume");
+    assert.ok(
+      collectText(findById(dmSnzTree, "dormant-resume-primary").node)
+        .join(" ")
+        .includes(core.t("dormant.wakeAndResume")),
+      "Dormant snoozed primary button shows Wake & Resume"
+    );
     assert.ok(dmSnzTxt.includes(core.t("dormant.statusSnoozed")), "Dormant snoozed bar renders Snoozed status label");
-    assert.ok(dmSnzTxt.includes(core.t("dormant.footerHintSnoozed")), "Dormant snoozed footer shows wake & resume shortcut hint");
+    assert.ok(
+      dmSnzTxt.includes(core.t("dormant.footerHintSnoozed")),
+      "Dormant snoozed footer shows wake & resume shortcut hint"
+    );
     dmSnzView.close?.();
   } finally {
     host.panes = savedPanes5;
@@ -1436,10 +1789,25 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   const getTree = () => view.render(cx);
   const dtTree = getTree();
   const dtIds = collectIds(dtTree);
-  assert.ok(!dtIds.includes("dt-status-band") && !dtIds.includes("dt-primary"), "keep-details removes top status header band");
-  assert.ok(!dtIds.includes("dt-pin") && !dtIds.includes("dt-snz") && !dtIds.includes("dt-cln"), "keep-details removes bottom triage footer and global storage cleanup");
-  assert.ok(dtIds.includes("dt-mem") && dtIds.includes("dt-copy-ws") && dtIds.includes("dt-open-ws") && dtIds.includes("dt-copy-br"), "keep-details renders inline memory & copy/open buttons");
-  assert.ok(!collectText(dtTree).some((s) => s.includes("상단 헤더에서 바로 제어")), "keep-details must not render preview hint copy");
+  assert.ok(
+    !dtIds.includes("dt-status-band") && !dtIds.includes("dt-primary"),
+    "keep-details removes top status header band"
+  );
+  assert.ok(
+    !dtIds.includes("dt-pin") && !dtIds.includes("dt-snz") && !dtIds.includes("dt-cln"),
+    "keep-details removes bottom triage footer and global storage cleanup"
+  );
+  assert.ok(
+    dtIds.includes("dt-mem") &&
+      dtIds.includes("dt-copy-ws") &&
+      dtIds.includes("dt-open-ws") &&
+      dtIds.includes("dt-copy-br"),
+    "keep-details renders inline memory & copy/open buttons"
+  );
+  assert.ok(
+    !collectText(dtTree).some((s) => s.includes("상단 헤더에서 바로 제어")),
+    "keep-details must not render preview hint copy"
+  );
   for (const id of ["dt-hdr-state", "dt-hdr-workspace", "dt-mem", "dt-copy-ws"]) {
     clickElement(getTree(), id);
   }
@@ -1452,7 +1820,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
 {
   const diffCalls = [];
   core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+  core.clearToast();
   await flushAsync();
   host.wsMockActive = true;
   host.rpcHandler = async (method, params) => {
@@ -1476,7 +1844,10 @@ core.clearToast();
     const { view, cx } = mountView("keep-diff");
     let tree = view.render(cx);
     await flushAsync();
-    assert.ok(diffCalls.some((p) => p.cwd === "/tmp/alpha"), "keep-diff queries fs.diff RPC via herdr-keepd");
+    assert.ok(
+      diffCalls.some((p) => p.cwd === "/tmp/alpha"),
+      "keep-diff queries fs.diff RPC via herdr-keepd"
+    );
     tree = view.render(cx);
     assert.ok(collectIds(tree).includes("diff-hdr-files"));
     clickElement(tree, "diff-hdr-files");
@@ -1508,10 +1879,13 @@ core.clearToast();
     dfFbView.render(dfFbCx);
     await flushAsync();
     const dfFbText = collectText(dfFbView.render(dfFbCx)).join("\n");
-    assert.ok(dfFbText.includes("staged.ts") && dfFbText.includes("unstaged.ts"), "keep-diff renders staged + unstaged diffs from fs.diff RPC");
+    assert.ok(
+      dfFbText.includes("staged.ts") && dfFbText.includes("unstaged.ts"),
+      "keep-diff renders staged + unstaged diffs from fs.diff RPC"
+    );
   } finally {
     core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+    core.clearToast();
     host.wsMockActive = false;
     host.rpcHandler = async () => ({});
   }
@@ -1522,28 +1896,45 @@ core.clearToast();
   const tmpFilesDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-files-"));
   fs.mkdirSync(path.join(tmpFilesDir, "subdir"));
   fs.writeFileSync(path.join(tmpFilesDir, "subdir", "nested.txt"), "nested");
-  for (let i = 0; i < 130; i++) fs.writeFileSync(path.join(tmpFilesDir, `file-${String(i).padStart(3, "0")}.js`), `const x = ${i};\n`);
+  for (let i = 0; i < 130; i++)
+    fs.writeFileSync(path.join(tmpFilesDir, `file-${String(i).padStart(3, "0")}.js`), `const x = ${i};\n`);
   try {
     host.spaces[0].folder = tmpFilesDir;
     host.panes[0].cwd = tmpFilesDir;
     host.home = path.dirname(tmpFilesDir);
     host.readTextFileImpl = async (p) => (p.endsWith(".js") ? "const hello = 1;" : null);
     core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+    core.clearToast();
     await flushAsync();
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
       if (method === "fs.files") {
         const dir = params.path === "~" ? host.home : params.path;
-        if (!fs.existsSync(dir)) return { cwd: dir, entries: [], total: 0, hasMore: false, partial: false, error: "Not found" };
+        if (!fs.existsSync(dir))
+          return { cwd: dir, entries: [], total: 0, hasMore: false, partial: false, error: "Not found" };
         const ents = fs.readdirSync(dir, { withFileTypes: true });
-        const dirs = ents.filter((e) => e.isDirectory()).map((e) => `${e.name}/`).sort();
-        const files = ents.filter((e) => !e.isDirectory()).map((e) => e.name).sort();
-        const all = [...dirs, ...files].filter((name) => !params.query || name.toLowerCase().includes(String(params.query).toLowerCase()));
+        const dirs = ents
+          .filter((e) => e.isDirectory())
+          .map((e) => `${e.name}/`)
+          .sort();
+        const files = ents
+          .filter((e) => !e.isDirectory())
+          .map((e) => e.name)
+          .sort();
+        const all = [...dirs, ...files].filter(
+          (name) => !params.query || name.toLowerCase().includes(String(params.query).toLowerCase())
+        );
         const off = params.offset || 0;
         const lim = params.limit || 120;
         const slice = all.slice(off, off + lim);
-        return { cwd: fs.realpathSync(dir), entries: slice, total: all.length, hasMore: off + slice.length < all.length, partial: false, error: null };
+        return {
+          cwd: fs.realpathSync(dir),
+          entries: slice,
+          total: all.length,
+          hasMore: off + slice.length < all.length,
+          partial: false,
+          error: null,
+        };
       }
       return {};
     };
@@ -1572,7 +1963,10 @@ core.clearToast();
 
     // Closing keep-files while openPreview read is in flight must not create/leak EditorState
     let resolveLateRead;
-    host.readTextFileImpl = () => new Promise((res) => { resolveLateRead = res; });
+    host.readTextFileImpl = () =>
+      new Promise((res) => {
+        resolveLateRead = res;
+      });
     const { view: flClosedView, cx: flClosedCx } = mountView("keep-files");
     flClosedView.render(flClosedCx);
     await flushAsync();
@@ -1583,11 +1977,15 @@ core.clearToast();
     assert.equal(flClosedView._closed, true, "keep-files close() marks _closed=true");
     resolveLateRead?.("const late = 1;");
     await flushAsync();
-    assert.equal(stats.editorCreated, preEditorCreated, "Closed keep-files ignores late openPreview resolution without creating EditorState");
+    assert.equal(
+      stats.editorCreated,
+      preEditorCreated,
+      "Closed keep-files ignores late openPreview resolution without creating EditorState"
+    );
     assert.equal(flClosedView.editorState, null);
   } finally {
     core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+    core.clearToast();
     host.wsMockActive = false;
     host.rpcHandler = async () => ({});
     host.spaces[0].folder = "/tmp/alpha";
@@ -1600,7 +1998,11 @@ core.clearToast();
 
 // --- (9) keep-context-menu, keep-snooze, keep-project-filter popups ---
 {
-  const { view: cmView, cx: cmCx } = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1", triggerId: "hdr-more" });
+  const { view: cmView, cx: cmCx } = mountView("keep-context-menu", {
+    tabId: "tb1",
+    spaceId: "sp1",
+    triggerId: "hdr-more",
+  });
   const cmFlatTree = cmView.render(cmCx);
   clickElement(cmFlatTree, "cm-pin-0");
   // Opening right panel from context menu must transition panelAnim straight to 'open' (not stuck 'entering')
@@ -1624,7 +2026,18 @@ core.clearToast();
   host.rpcHandler = async (method, params) => {
     cmUnloadRpc.push({ method, params });
     if (method === "state.snapshot") {
-      return { local_core_id: "local-1", machines: { "local-1": { head_seq: 1, projects: {}, threads: { tb1: { id: "tb1", spaceId: "sp1", unloaded: false, settled: false } }, settings: {} } }, peers: [] };
+      return {
+        local_core_id: "local-1",
+        machines: {
+          "local-1": {
+            head_seq: 1,
+            projects: {},
+            threads: { tb1: { id: "tb1", spaceId: "sp1", unloaded: false, settled: false } },
+            settings: {},
+          },
+        },
+        peers: [],
+      };
     }
     if (method === "thread.unload") {
       return { unloaded: true, thread: { id: "tb1", spaceId: "sp1", unloaded: true, settled: false } };
@@ -1634,15 +2047,31 @@ core.clearToast();
   core.startDaemonSync();
   await flushAsync();
   await new Promise((r) => setTimeout(r, 30));
-  const { view: cmMemView, cx: cmMemCx, props: cmMemProps } = mountView("keep-context-menu", { overlay: "ov-cm-mem-async", tabId: "tb1", spaceId: "sp1", triggerId: "hdr-more" });
+  const {
+    view: cmMemView,
+    cx: cmMemCx,
+    props: cmMemProps,
+  } = mountView("keep-context-menu", {
+    overlay: "ov-cm-mem-async",
+    tabId: "tb1",
+    spaceId: "sp1",
+    triggerId: "hdr-more",
+  });
   const cmMemTree = cmMemView.render(cmMemCx);
   const cmMemId = collectIds(cmMemTree).find((id) => id.startsWith("cm-mem-"));
   assert.ok(cmMemId, "Context menu includes cm-mem-* action");
   clickElement(cmMemTree, cmMemId);
-  assert.equal(host.closedOverlays.includes(cmMemProps.overlay), false, "cm-mem-* awaits unloadThread before closing overlay");
+  assert.equal(
+    host.closedOverlays.includes(cmMemProps.overlay),
+    false,
+    "cm-mem-* awaits unloadThread before closing overlay"
+  );
   await flushAsync();
   await new Promise((r) => setTimeout(r, 20));
-  assert.ok(cmUnloadRpc.some((c) => c.method === "thread.unload" && c.params?.tab_id === "tb1"), "cm-mem-* dispatches thread.unload RPC");
+  assert.ok(
+    cmUnloadRpc.some((c) => c.method === "thread.unload" && c.params?.tab_id === "tb1"),
+    "cm-mem-* dispatches thread.unload RPC"
+  );
   assert.ok(host.closedOverlays.includes(cmMemProps.overlay), "cm-mem-* closes overlay after unloadThread resolves");
   cmMemView.close?.();
   core.stopDaemonSync({ disconnect: true });
@@ -1667,7 +2096,11 @@ core.clearToast();
   const { view: pfView, cx: pfCx } = mountView("keep-project-filter", { triggerId: "sb-filter-proj" });
   const pfTree = pfView.render(pfCx);
   const pfListProps = findById(pfTree, "pf-list").node?._meta?.props || {};
-  assert.equal("overflow_y_scrollbar" in pfListProps, false, "Small project filter list omits overflow_y_scrollbar (no empty void)");
+  assert.equal(
+    "overflow_y_scrollbar" in pfListProps,
+    false,
+    "Small project filter list omits overflow_y_scrollbar (no empty void)"
+  );
   assert.equal(pfListProps.h, undefined, "Small project filter list lets natural content size apply");
   const manyProjects = Array.from({ length: 15 }, (_, idx) => ({
     key: `local::/tmp/p-${idx}`,
@@ -1675,7 +2108,10 @@ core.clearToast();
     folder: `/tmp/p-${idx}`,
     machine: null,
   }));
-  const { view: pfBigView, cx: pfBigCx } = mountView("keep-project-filter", { triggerId: "sb-filter-proj", projects: manyProjects });
+  const { view: pfBigView, cx: pfBigCx } = mountView("keep-project-filter", {
+    triggerId: "sb-filter-proj",
+    projects: manyProjects,
+  });
   const pfBigProps = findById(pfBigView.render(pfBigCx), "pf-list").node?._meta?.props || {};
   assert.equal(pfBigProps.h, 340, "Large project filter list (>340px) caps height at 340");
   assert.ok("overflow_y_scrollbar" in pfBigProps, "Large project filter list (>340px) enables overflow_y_scrollbar");
@@ -1696,7 +2132,16 @@ core.clearToast();
     // Centered Command Launcher Dialog (Proposal A: zero promptInput/titleInput bloat)
     const prevNtGitCache = { ...(core.getState().gitCache || {}) };
     core.mutateState((d) => {
-      d.gitCache = { ...(d.gitCache || {}), [core.locKey(null, "/tmp/alpha")]: { checkedAt: Date.now(), isGit: true, commonDir: "/tmp/alpha/.git", branch: "main", root: "/tmp/alpha" } };
+      d.gitCache = {
+        ...(d.gitCache || {}),
+        [core.locKey(null, "/tmp/alpha")]: {
+          checkedAt: Date.now(),
+          isGit: true,
+          commonDir: "/tmp/alpha/.git",
+          branch: "main",
+          root: "/tmp/alpha",
+        },
+      };
     });
     const { view: ntView, cx: ntCx, props: ntProps } = mountView("keep-new-thread", {});
     await flushAsync();
@@ -1713,7 +2158,10 @@ core.clearToast();
     // Toggle floating agent selector menu & pick OmO (zero layout shift on parent bands)
     clickElement(ntTree, "nt-agent-toggle");
     ntTree = ntView.render(ntCx);
-    assert.ok(collectIds(ntTree).includes("nt-agent-popover"), "Clicking nt-agent-toggle mounts floating nt-agent-popover");
+    assert.ok(
+      collectIds(ntTree).includes("nt-agent-popover"),
+      "Clicking nt-agent-toggle mounts floating nt-agent-popover"
+    );
     assert.ok(collectIds(ntTree).includes("nt-ag-omo"), "Floating agent popover contains all 6 agent choices");
     clickElement(ntTree, "nt-ag-omo");
     assert.equal(ntView.agent, "omo");
@@ -1740,8 +2188,16 @@ core.clearToast();
       collectIds(ntTree).includes("nt-mode-local") && collectIds(ntTree).includes("nt-mode-worktree"),
       "Zero-Shift: mode buttons remain mounted in Scratch mode"
     );
-    assert.equal(findById(ntTree, "nt-mode-slot")?.node?._meta?.props?.opacity, 0.35, "Scratch mode dims Worktree slot in place");
-    assert.equal(findById(ntTree, "nt-mode-worktree")?.node?._meta?.handlers?.click, undefined, "Scratch mode disables nt-mode-worktree click");
+    assert.equal(
+      findById(ntTree, "nt-mode-slot")?.node?._meta?.props?.opacity,
+      0.35,
+      "Scratch mode dims Worktree slot in place"
+    );
+    assert.equal(
+      findById(ntTree, "nt-mode-worktree")?.node?._meta?.handlers?.click,
+      undefined,
+      "Scratch mode disables nt-mode-worktree click"
+    );
     clickElement(ntTree, alphaRowId);
 
     // Search filtering + no-match guard + clear + Escape clearing query before close
@@ -1758,8 +2214,16 @@ core.clearToast();
     ntView.searchInput.emit("change", {}, ntCx);
     ntTree = ntView.render(ntCx);
     assert.ok(collectIds(ntTree).includes("nt-mode-worktree"), "Zero-Shift: empty search keeps mode controls mounted");
-    assert.equal(findById(ntTree, "nt-mode-slot")?.node?._meta?.props?.opacity, 0.35, "Empty search dims mode slot in place");
-    assert.equal(findById(ntTree, "nt-mode-worktree")?.node?._meta?.handlers?.click, undefined, "Empty search disables worktree click");
+    assert.equal(
+      findById(ntTree, "nt-mode-slot")?.node?._meta?.props?.opacity,
+      0.35,
+      "Empty search dims mode slot in place"
+    );
+    assert.equal(
+      findById(ntTree, "nt-mode-worktree")?.node?._meta?.handlers?.click,
+      undefined,
+      "Empty search disables worktree click"
+    );
     await ntView.submit(ntCx);
     assert.equal(host.closedOverlays.length, ovBeforeEmptySubmit, "submit() is a no-op when search matches 0 targets");
 
@@ -1773,7 +2237,11 @@ core.clearToast();
     clickElement(ntView.render(ntCx), alphaRowId);
     const startIdx = targets.findIndex((x) => x.key === ntView.selectedProjKey);
     pressKey(ntView.render(ntCx), null, "down");
-    assert.equal(ntView.selectedProjKey, targets[(startIdx + 1) % targets.length].key, "Arrow Down moves to next target");
+    assert.equal(
+      ntView.selectedProjKey,
+      targets[(startIdx + 1) % targets.length].key,
+      "Arrow Down moves to next target"
+    );
     pressKey(ntView.render(ntCx), null, "up");
     assert.equal(ntView.selectedProjKey, targets[startIdx].key, "Arrow Up moves back to previous target");
 
@@ -1789,7 +2257,14 @@ core.clearToast();
     const prevGitCache = { ...(core.getState().gitCache || {}) };
     host.spaces = [
       ...prevSpaces,
-      { id: "sp-wt-only", name: "wt1", folder: "/Users/test/.keep-worktrees/repo-wt-only/wt1", machine: null, active: false, tabs: [] },
+      {
+        id: "sp-wt-only",
+        name: "wt1",
+        folder: "/Users/test/.keep-worktrees/repo-wt-only/wt1",
+        machine: null,
+        active: false,
+        tabs: [],
+      },
     ];
     core.mutateState((d) => {
       d.gitCache = {
@@ -1803,13 +2278,22 @@ core.clearToast();
         },
       };
     });
-    const { view: ntWtView, cx: ntWtCx, props: ntWtProps } = mountView("keep-new-thread", { projectKey: "repo:local:/tmp/repo-wt-only/.git" });
+    const {
+      view: ntWtView,
+      cx: ntWtCx,
+      props: ntWtProps,
+    } = mountView("keep-new-thread", { projectKey: "repo:local:/tmp/repo-wt-only/.git" });
     assert.equal(ntWtView.isGit, true, "commonDir marks worktree-backed project as isGit immediately on init");
-    assert.ok(collectIds(ntWtView.render(ntWtCx)).includes("nt-mode-worktree"), "nt-mode-worktree renders on frame 1 from commonDir");
+    assert.ok(
+      collectIds(ntWtView.render(ntWtCx)).includes("nt-mode-worktree"),
+      "nt-mode-worktree renders on frame 1 from commonDir"
+    );
     await flushAsync();
     clickElement(ntWtView.render(ntWtCx), "nt-close");
     host.spaces = prevSpaces;
-    core.mutateState((d) => { d.gitCache = prevGitCache; });
+    core.mutateState((d) => {
+      d.gitCache = prevGitCache;
+    });
 
     // Add project row & Close button
     clickElement(ntView.render(ntCx), "nt-add-proj-link");
@@ -1829,11 +2313,13 @@ core.clearToast();
     const nt2Creates = host.runs.slice(runsBeforeNt2).filter((r) => r.cmd === "space.new" || r.cmd === "tab.new");
     assert.equal(nt2Creates.length, 1, "KeepNewThread.submit guards against double-submit");
     assert.equal(core.getState().ui?.lastAgent, "omo", "Successful launch persists lastAgent");
-    core.mutateState((d) => { d.gitCache = prevNtGitCache; });
+    core.mutateState((d) => {
+      d.gitCache = prevNtGitCache;
+    });
 
     // KeepNewProject A2: FolderBrowserController pagination, filter, Escape, & immediate selection registration
     core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+    core.clearToast();
     await flushAsync();
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
@@ -1841,15 +2327,29 @@ core.clearToast();
         const raw = params.path || "~";
         const dir = raw === "~" ? host.home : raw;
         if (!fs.existsSync(dir)) {
-          return { cwd: dir, isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: "Not found" };
+          return {
+            cwd: dir,
+            isGit: false,
+            dirs: [],
+            total: 0,
+            hasMore: false,
+            truncated: false,
+            partial: false,
+            error: "Not found",
+          };
         }
         const q = String(params.query || "").toLowerCase();
         const showHid = Boolean(params.show_hidden);
         const realDir = fs.realpathSync(dir);
-        const all = fs.readdirSync(dir, { withFileTypes: true })
+        const all = fs
+          .readdirSync(dir, { withFileTypes: true })
           .filter((e) => e.isDirectory() && (showHid || !e.name.startsWith(".")))
           .filter((e) => !q || e.name.toLowerCase().includes(q))
-          .map((e) => ({ name: e.name, path: path.join(realDir, e.name), isGit: fs.existsSync(path.join(dir, e.name, ".git")) }))
+          .map((e) => ({
+            name: e.name,
+            path: path.join(realDir, e.name),
+            isGit: fs.existsSync(path.join(dir, e.name, ".git")),
+          }))
           .sort((a, b) => a.name.localeCompare(b.name));
         const off = params.offset || 0;
         const lim = params.limit || 100;
@@ -1900,20 +2400,45 @@ core.clearToast();
     const ovClosedBeforePick = host.closedOverlays.length;
     clickElement(npBrowseView.render(npBrowseCx), "fb-select");
     await flushAsync();
-    assert.equal(host.closedOverlays.length, ovClosedBeforePick + 1, "Remote FolderBrowser fb-select immediately registers and closes without bouncing to form");
+    assert.equal(
+      host.closedOverlays.length,
+      ovClosedBeforePick + 1,
+      "Remote FolderBrowser fb-select immediately registers and closes without bouncing to form"
+    );
 
     // KeepNewProject A2 Command Launcher: fixed top host strip, search/path/Git URL clone, zero confirmation Finder pick
     const { view: npView, cx: npCx, props: npProps } = mountView("keep-new-project", {});
     await flushAsync();
     npView.cloneBase = "/Users/tester/workspace";
     npView.discoveredRepos = [
-      { name: "fresh-alpha", path: "/Users/tester/workspace/fresh-alpha", displayPath: "~/workspace/fresh-alpha", branch: "main", mtimeMs: 200 },
-      { name: "fresh-beta", path: "/Users/tester/workspace/fresh-beta", displayPath: "~/workspace/fresh-beta", branch: "feat/x", mtimeMs: 100 },
+      {
+        name: "fresh-alpha",
+        path: "/Users/tester/workspace/fresh-alpha",
+        displayPath: "~/workspace/fresh-alpha",
+        branch: "main",
+        mtimeMs: 200,
+      },
+      {
+        name: "fresh-beta",
+        path: "/Users/tester/workspace/fresh-beta",
+        displayPath: "~/workspace/fresh-beta",
+        branch: "feat/x",
+        mtimeMs: 100,
+      },
     ];
     let a2Tree = npView.render(npCx);
     const a2Ids = collectIds(a2Tree);
-    assert.ok(a2Ids.includes("np-m-local") && a2Ids.includes("np-m-gpu-box") && a2Ids.includes("np-m-add"), "A2 renders fixed top host bar");
-    assert.ok(a2Ids.includes("np-repo-0") && a2Ids.includes("np-repo-1") && a2Ids.includes("np-browse") && a2Ids.includes("np-open-tab") && a2Ids.includes("np-submit"));
+    assert.ok(
+      a2Ids.includes("np-m-local") && a2Ids.includes("np-m-gpu-box") && a2Ids.includes("np-m-add"),
+      "A2 renders fixed top host bar"
+    );
+    assert.ok(
+      a2Ids.includes("np-repo-0") &&
+        a2Ids.includes("np-repo-1") &&
+        a2Ids.includes("np-browse") &&
+        a2Ids.includes("np-open-tab") &&
+        a2Ids.includes("np-submit")
+    );
 
     // Keyboard nav & search filtering
     pressKey(a2Tree, null, "down");
@@ -1939,8 +2464,16 @@ core.clearToast();
     const runsPrePick = host.runs.length;
     await npView.browse(npCx);
     const pickedProjKey = core.projectStorageKey(null, "/Users/tester/picked-immediate");
-    assert.ok(core.getState().projects[pickedProjKey], "Local Finder selection registers project immediately without confirm dialog");
-    assert.ok(host.runs.slice(runsPrePick).some((r) => r.cmd === "space.new" && r.args?.folder === "/Users/tester/picked-immediate"), "Open-after-add launches space immediately on Finder pick");
+    assert.ok(
+      core.getState().projects[pickedProjKey],
+      "Local Finder selection registers project immediately without confirm dialog"
+    );
+    assert.ok(
+      host.runs
+        .slice(runsPrePick)
+        .some((r) => r.cmd === "space.new" && r.args?.folder === "/Users/tester/picked-immediate"),
+      "Open-after-add launches space immediately on Finder pick"
+    );
     host.pickFolderResult = prevPick;
 
     // Git URL clone + double-submit guard
@@ -1953,21 +2486,44 @@ core.clearToast();
     assert.ok(collectIds(cloneTree).includes("np-item-clone"), "Git URL morphs list to clone action row");
     const cloneCmds = [];
     core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+    core.clearToast();
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
       if (method === "fs.stat") {
         if (String(params.path).includes("missing")) {
-          return { path: params.path, expanded: params.path, canonical: params.path, exists: false, isDir: false, home: "/Users/tester" };
+          return {
+            path: params.path,
+            expanded: params.path,
+            canonical: params.path,
+            exists: false,
+            isDir: false,
+            home: "/Users/tester",
+          };
         }
-        return { path: params.path, expanded: params.path, canonical: params.path, exists: false, isDir: false, home: "/Users/tester" };
+        return {
+          path: params.path,
+          expanded: params.path,
+          canonical: params.path,
+          exists: false,
+          isDir: false,
+          home: "/Users/tester",
+        };
       }
       if (method === "fs.clone") {
         cloneCmds.push(params);
         return { ok: true, folder: params.dest_folder };
       }
       if (method === "fs.dirs") {
-        return { cwd: params.path || "/Users/tester", isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: null };
+        return {
+          cwd: params.path || "/Users/tester",
+          isGit: false,
+          dirs: [],
+          total: 0,
+          hasMore: false,
+          truncated: false,
+          partial: false,
+          error: null,
+        };
       }
       return {};
     };
@@ -1998,16 +2554,41 @@ core.clearToast();
         core.updateSettings({ projectsBaseDir: "~/missing-workspace" });
         host.rpcHandler = async (method, params) => {
           if (method === "fs.stat") {
-            return { path: "~", expanded: "/home/remote", canonical: "/home/remote", exists: true, isDir: true, home: "/home/remote" };
+            return {
+              path: "~",
+              expanded: "/home/remote",
+              canonical: "/home/remote",
+              exists: true,
+              isDir: true,
+              home: "/home/remote",
+            };
           }
           if (method === "fs.repos") {
             return { repos: [], warnings: ["macOS blocked access to /data (Interrupted system call)"] };
           }
           if (method === "fs.dirs") {
             if (params.path === "~/missing-workspace") {
-              return { cwd: "/home/remote/missing-workspace", isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: "Not a directory: /home/remote/missing-workspace" };
+              return {
+                cwd: "/home/remote/missing-workspace",
+                isGit: false,
+                dirs: [],
+                total: 0,
+                hasMore: false,
+                truncated: false,
+                partial: false,
+                error: "Not a directory: /home/remote/missing-workspace",
+              };
             }
-            return { cwd: "/home/remote", isGit: false, dirs: [{ name: "remote-proj", path: "/home/remote/remote-proj", isGit: true }], total: 1, hasMore: false, truncated: false, partial: false, error: null };
+            return {
+              cwd: "/home/remote",
+              isGit: false,
+              dirs: [{ name: "remote-proj", path: "/home/remote/remote-proj", isGit: true }],
+              total: 1,
+              hasMore: false,
+              truncated: false,
+              partial: false,
+              error: null,
+            };
           }
           return {};
         };
@@ -2015,33 +2596,55 @@ core.clearToast();
         await flushAsync();
         await new Promise((r) => setTimeout(r, 20));
         await flushAsync();
-        assert.ok(String(npRemView.error).includes("macOS blocked access"), "KeepNewProject shows fs.repos warning when no repos found");
+        assert.ok(
+          String(npRemView.error).includes("macOS blocked access"),
+          "KeepNewProject shows fs.repos warning when no repos found"
+        );
         const remErrTexts = collectText(npRemView.render(npRemCx));
-        assert.ok(remErrTexts.some((txt) => txt.includes("macOS blocked access")), "Inline error banner renders discovery error text");
+        assert.ok(
+          remErrTexts.some((txt) => txt.includes("macOS blocked access")),
+          "Inline error banner renders discovery error text"
+        );
 
         clickElement(npRemView.render(npRemCx), "np-browse");
         await flushAsync();
         assert.equal(npRemView.browsing, true);
-        assert.equal(npRemView.browser.error, null, "Remote FolderBrowser falls back to '~' when inherited ~/missing-workspace does not exist");
+        assert.equal(
+          npRemView.browser.error,
+          null,
+          "Remote FolderBrowser falls back to '~' when inherited ~/missing-workspace does not exist"
+        );
         assert.equal(npRemView.browser.cwd, "/home/remote");
         assert.equal(npRemView.browser.dirs[0]?.name, "remote-proj");
 
         // Real permission error on '~' is NOT swallowed
         host.rpcHandler = async (method) => {
           if (method === "fs.dirs") {
-            return { cwd: "/home/remote", isGit: false, dirs: [], total: 0, hasMore: false, truncated: false, partial: false, error: "macOS blocked access to /home/remote" };
+            return {
+              cwd: "/home/remote",
+              isGit: false,
+              dirs: [],
+              total: 0,
+              hasMore: false,
+              truncated: false,
+              partial: false,
+              error: "macOS blocked access to /home/remote",
+            };
           }
           return {};
         };
         await npRemView.browser.navigate("~", npRemCx, { resetFilter: false, fallbackToHome: true });
-        assert.ok(String(npRemView.browser.error).includes("macOS blocked access"), "Remote FolderBrowser surfaces non-missing-dir errors");
+        assert.ok(
+          String(npRemView.browser.error).includes("macOS blocked access"),
+          "Remote FolderBrowser surfaces non-missing-dir errors"
+        );
         clickElement(npRemView.render(npRemCx), "fb-close");
         clickElement(npRemView.render(npRemCx), "np-close");
         core.updateSettings({ projectsBaseDir: prevProjectsBase || "" });
       }
     } finally {
       core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+      core.clearToast();
       host.wsMockActive = false;
       host.rpcHandler = async () => ({});
     }
@@ -2054,16 +2657,34 @@ core.clearToast();
   const prevPrGitCache = { ...(core.getState().gitCache || {}) };
   core.mutateState((d) => {
     const lk = core.locKey(null, "/tmp/alpha");
-    d.gitCache = { ...(d.gitCache || {}), [lk]: { ...(d.gitCache?.[lk] || {}), isGit: true, root: "/tmp/alpha", commonDir: "/tmp/alpha/.git", branch: "feat/ui" } };
+    d.gitCache = {
+      ...(d.gitCache || {}),
+      [lk]: {
+        ...(d.gitCache?.[lk] || {}),
+        isGit: true,
+        root: "/tmp/alpha",
+        commonDir: "/tmp/alpha/.git",
+        branch: "feat/ui",
+      },
+    };
   });
   core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+  core.clearToast();
   await flushAsync();
   host.wsMockActive = true;
   host.rpcHandler = async (method, _params) => {
     if (method === "pr.list") {
       return {
-        prs: [{ number: 7, title: "Fix", url: "https://example.com/7", state: "OPEN", headRefName: "feat/ui", updatedAt: new Date().toISOString() }],
+        prs: [
+          {
+            number: 7,
+            title: "Fix",
+            url: "https://example.com/7",
+            state: "OPEN",
+            headRefName: "feat/ui",
+            updatedAt: new Date().toISOString(),
+          },
+        ],
       };
     }
     return {};
@@ -2071,9 +2692,24 @@ core.clearToast();
   const { view: prView, cx: prCx } = mountView("keep-prs");
   await flushAsync();
   const prTree = prView.render(prCx);
-  assert.ok(collectIds(prTree).includes("pr-stl-7"), "keep-prs matches unsettled live space git branch and renders pr-stl-7");
-  assert.equal(collectTooltips(prTree).get("prs-close"), "Close", "zedDlgHead uses localized t('common.close') tooltip");
-  for (const id of ["prs-flt-OPEN", "prs-flt-MERGED", "prs-flt-CLOSED", "prs-flt-ALL", "pr-open-7", "prs-done", "prs-close"]) {
+  assert.ok(
+    collectIds(prTree).includes("pr-stl-7"),
+    "keep-prs matches unsettled live space git branch and renders pr-stl-7"
+  );
+  assert.equal(
+    collectTooltips(prTree).get("prs-close"),
+    "Close",
+    "zedDlgHead uses localized t('common.close') tooltip"
+  );
+  for (const id of [
+    "prs-flt-OPEN",
+    "prs-flt-MERGED",
+    "prs-flt-CLOSED",
+    "prs-flt-ALL",
+    "pr-open-7",
+    "prs-done",
+    "prs-close",
+  ]) {
     clickElement(prTree, id);
   }
 
@@ -2083,22 +2719,41 @@ core.clearToast();
   let resolvePrRpc;
   host.rpcHandler = (method, _params) =>
     method === "pr.list"
-      ? new Promise((res) => { resolvePrRpc = res; })
+      ? new Promise((res) => {
+          resolvePrRpc = res;
+        })
       : Promise.resolve({});
   const { view: prClosedView } = mountView("keep-prs");
   prClosedView.close();
   assert.equal(prClosedView._closed, true, "keep-prs close() sets _closed=true");
-  resolvePrRpc?.({ prs: [{ number: 99, title: "Late", url: "https://example.com/99", state: "OPEN", headRefName: "feat/ui", updatedAt: new Date().toISOString() }] });
+  resolvePrRpc?.({
+    prs: [
+      {
+        number: 99,
+        title: "Late",
+        url: "https://example.com/99",
+        state: "OPEN",
+        headRefName: "feat/ui",
+        updatedAt: new Date().toISOString(),
+      },
+    ],
+  });
   await flushAsync();
   assert.equal(prClosedView.prs.length, 0, "Closed keep-prs skips late pr.list RPC results");
   core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+  core.clearToast();
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
-  core.mutateState((d) => { d.gitCache = prevPrGitCache; });
+  core.mutateState((d) => {
+    d.gitCache = prevPrGitCache;
+  });
 
   // keep-confirm (the ONLY alert dialog)
-  const { view: cfView, cx: cfCx } = mountView("keep-confirm", { title: "Delete?", destructive: true, action: { type: "unpin", tabId: "tb1" } });
+  const { view: cfView, cx: cfCx } = mountView("keep-confirm", {
+    title: "Delete?",
+    destructive: true,
+    action: { type: "unpin", tabId: "tb1" },
+  });
   const cfTree = cfView.render(cfCx);
   clickElement(cfTree, "confirm-cancel");
   clickElement(cfTree, "confirm-ok");
@@ -2109,14 +2764,40 @@ core.clearToast();
   const prevDelPanes = [...host.panes];
   const prevDelTerms = [...host.terminals];
   try {
-    host.spaces[0].tabs.push({ id: "tb-del-qa", index: 6, name: "Delete QA", named: true, active: false, settled: false });
-    host.panes.push({ pane: "p-del-qa", tab: "tb-del-qa", terminal: "term-del-qa", status: "idle", cwd: "/tmp/alpha", program: "claude" });
+    host.spaces[0].tabs.push({
+      id: "tb-del-qa",
+      index: 6,
+      name: "Delete QA",
+      named: true,
+      active: false,
+      settled: false,
+    });
+    host.panes.push({
+      pane: "p-del-qa",
+      tab: "tb-del-qa",
+      terminal: "term-del-qa",
+      status: "idle",
+      cwd: "/tmp/alpha",
+      program: "claude",
+    });
     host.terminals.push({ address: "term-del-qa", status: "idle", turn: 1 });
     core.mutateState((d) => {
       const now = Date.now();
-      d.threads["tb-del-qa"] = { id: "tb-del-qa", spaceId: "sp1", title: "Delete QA", lastStatus: "idle", lastActivityAt: now, createdAt: now, updatedAt: now };
+      d.threads["tb-del-qa"] = {
+        id: "tb-del-qa",
+        spaceId: "sp1",
+        title: "Delete QA",
+        lastStatus: "idle",
+        lastActivityAt: now,
+        createdAt: now,
+        updatedAt: now,
+      };
     });
-    const { view: cfDelView, cx: cfDelCx, props: cfDelProps } = mountView("keep-confirm", {
+    const {
+      view: cfDelView,
+      cx: cfDelCx,
+      props: cfDelProps,
+    } = mountView("keep-confirm", {
       overlay: "ov-cf-del-async",
       title: "Delete?",
       destructive: true,
@@ -2124,10 +2805,20 @@ core.clearToast();
     });
     const cfDelTree = cfDelView.render(cfDelCx);
     clickElement(cfDelTree, "confirm-ok");
-    assert.equal(host.closedOverlays.includes(cfDelProps.overlay), false, "keep-confirm awaits deleteThread before closing");
+    assert.equal(
+      host.closedOverlays.includes(cfDelProps.overlay),
+      false,
+      "keep-confirm awaits deleteThread before closing"
+    );
     await flushAsync();
-    assert.ok(host.closedOverlays.includes(cfDelProps.overlay), "keep-confirm closes overlay after deleteThread completes");
-    assert.ok(host.runs.some((r) => r.cmd === "tab.close" && r.args?.id === "tb-del-qa"), "keep-confirm ran tab.close for deleted thread");
+    assert.ok(
+      host.closedOverlays.includes(cfDelProps.overlay),
+      "keep-confirm closes overlay after deleteThread completes"
+    );
+    assert.ok(
+      host.runs.some((r) => r.cmd === "tab.close" && r.args?.id === "tb-del-qa"),
+      "keep-confirm ran tab.close for deleted thread"
+    );
   } finally {
     host.spaces[0].tabs = prevDelTabs;
     host.panes = prevDelPanes;
@@ -2139,7 +2830,7 @@ core.clearToast();
 
   // keep-settings (all 7 tabs + controls + shortcut badge + daemon RPC agent probe & remote folder browser)
   core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+  core.clearToast();
   await flushAsync();
   host.wsMockActive = true;
   host.rpcHandler = async (method, params) => {
@@ -2170,14 +2861,19 @@ core.clearToast();
   clickElement(setView.render(setCx), "set-nav-storage");
   const stIds = collectIds(setView.render(setCx));
   assert.ok(
-    stIds.includes("set-loc-projects-pick") && stIds.includes("set-loc-worktrees-pick") && stIds.includes("set-loc-scratch-pick"),
+    stIds.includes("set-loc-projects-pick") &&
+      stIds.includes("set-loc-worktrees-pick") &&
+      stIds.includes("set-loc-scratch-pick"),
     "Storage tab renders pick buttons for projects, worktrees, and scratch locations"
   );
   setView.worktreeDirInput.set_value("/Volumes/FastSSD/wt");
   setView.worktreeDirInput.emit("change", {}, setCx);
   assert.equal(core.getSettings().worktreeBaseDir, "/Volumes/FastSSD/wt");
   const modifiedLocTree = setView.render(setCx);
-  assert.ok(collectIds(modifiedLocTree).includes("set-loc-worktrees-reset"), "Modified worktree location shows Reset button");
+  assert.ok(
+    collectIds(modifiedLocTree).includes("set-loc-worktrees-reset"),
+    "Modified worktree location shows Reset button"
+  );
   clickElement(modifiedLocTree, "set-loc-worktrees-reset");
   assert.equal(core.getSettings().worktreeBaseDir, "", "Resetting worktree location clears back to default");
   assert.equal(setView.worktreeDirInput.value(), "");
@@ -2186,7 +2882,10 @@ core.clearToast();
   await flushAsync();
   const agTabTree = setView.render(setCx);
   const agTexts = collectText(agTabTree);
-  assert.ok(agTexts.some((t) => t.toLowerCase().includes("omo")), "Agents tab lists OmO");
+  assert.ok(
+    agTexts.some((t) => t.toLowerCase().includes("omo")),
+    "Agents tab lists OmO"
+  );
   assert.ok(
     !agTexts.some((t) => t.includes("~/.gemini") || t.includes("--plugin-dir") || t.includes("Strategy A")),
     "Agents tab hides internal hook paths and jargon"
@@ -2195,7 +2894,10 @@ core.clearToast();
 
   // 2-group left rail + machine scope bar & override/reset + showRepoFavicons toggle
   const setTexts = collectText(agTabTree);
-  assert.ok(setTexts.includes("THIS APP (LOCAL)") && setTexts.includes("PER MACHINE (ENVIRONMENT)"), "Settings left rail shows Local vs Per-Machine groups");
+  assert.ok(
+    setTexts.includes("THIS APP (LOCAL)") && setTexts.includes("PER MACHINE (ENVIRONMENT)"),
+    "Settings left rail shows Local vs Per-Machine groups"
+  );
   host.machines = [{ name: "devbox", layout: "ready" }];
   clickElement(setView.render(setCx), "set-nav-storage");
   clickElement(setView.render(setCx), "set-scope-devbox");
@@ -2209,7 +2911,11 @@ core.clearToast();
   );
   clickElement(setView.render(setCx), "set-loc-worktrees-pick");
   await flushAsync();
-  assert.equal(setView.browsingLoc?.key, "worktreeBaseDir", "Clicking remote worktree pick opens remote FolderBrowserController");
+  assert.equal(
+    setView.browsingLoc?.key,
+    "worktreeBaseDir",
+    "Clicking remote worktree pick opens remote FolderBrowserController"
+  );
   const fbSettingsTree = setView.render(setCx);
   assert.ok(collectIds(fbSettingsTree).includes("fb-select"), "Remote settings folder browser renders fb-select");
   pressKey(fbSettingsTree, "keep-settings-card-wrap", "escape");
@@ -2220,9 +2926,13 @@ core.clearToast();
   assert.ok(Boolean(pickedRemotePath), "Remote folder browser resolves cwd on devbox");
   clickElement(setView.render(setCx), "fb-select");
   assert.equal(setView.browsingLoc, null, "fb-select closes folder browser");
-  assert.equal(core.getMachineSettings("devbox").worktreeBaseDir, pickedRemotePath, "Remote fb-select saves chosen path to machine settings");
+  assert.equal(
+    core.getMachineSettings("devbox").worktreeBaseDir,
+    pickedRemotePath,
+    "Remote fb-select saves chosen path to machine settings"
+  );
   core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+  core.clearToast();
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
 
@@ -2242,8 +2952,14 @@ core.clearToast();
       serverSchemaRange: { min: 0, max: 0 },
     });
     const incompTree = dBnView.render(dBnCx);
-    assert.ok(collectIds(incompTree).includes("banner-daemon-reconnect"), "keep-banner renders reconnect button on incompatible schema");
-    assert.ok(collectText(incompTree).join(" ").includes("Local (test-air)"), "keep-banner names local host on incompatible schema");
+    assert.ok(
+      collectIds(incompTree).includes("banner-daemon-reconnect"),
+      "keep-banner renders reconnect button on incompatible schema"
+    );
+    assert.ok(
+      collectText(incompTree).join(" ").includes("Local (test-air)"),
+      "keep-banner names local host on incompatible schema"
+    );
 
     host.shared.set("keep.daemonStatus", {
       status: "disconnected",
@@ -2252,13 +2968,22 @@ core.clearToast();
       serverSchemaRange: null,
     });
     const offlineTree = dBnView.render(dBnCx);
-    assert.ok(collectIds(offlineTree).includes("banner-daemon-reconnect"), "keep-banner renders reconnect button when daemon is offline");
-    assert.ok(collectText(offlineTree).join(" ").includes("Local (test-air)"), "keep-banner names local host when local daemon is offline");
+    assert.ok(
+      collectIds(offlineTree).includes("banner-daemon-reconnect"),
+      "keep-banner renders reconnect button when daemon is offline"
+    );
+    assert.ok(
+      collectText(offlineTree).join(" ").includes("Local (test-air)"),
+      "keep-banner names local host when local daemon is offline"
+    );
 
     // Settings (machines tab) must reflect local disconnected state cleanly (never hardcoded Online)
     const { view: setOffView, cx: setOffCx } = mountView("keep-settings", { tab: "machines" });
     const setOffText = collectText(setOffView.render(setOffCx)).join(" ");
-    assert.ok(setOffText.includes("This computer (test-air)"), "keep-settings shows local hostname on local machine row");
+    assert.ok(
+      setOffText.includes("This computer (test-air)"),
+      "keep-settings shows local hostname on local machine row"
+    );
     assert.ok(
       setOffText.includes(core.t("settings.machineStateOffline")) && !setOffText.includes(core.t("settings.online")),
       "keep-settings shows offline pill instead of hardcoded Online when daemon is disconnected"
@@ -2275,17 +3000,39 @@ core.clearToast();
       machine: "mbp",
       tabs: [{ id: "mbp/tb-rem1", index: 1, name: "Rem", named: true, active: false, settled: false }],
     });
-    host.machines = [{ name: null, status: "connected" }, { name: "mbp", state: "connected", target: "ssh://mbp" }];
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "mbp", state: "connected", target: "ssh://mbp" },
+    ];
     host.focused = { space: "sp-rem-mbp", tab: "mbp/tb-rem1", pane: "p-rem" };
     host.shared.set("keep.daemonPeers", [
-      { core_id: "c-mbp", name: "mbp", target: "mbp", via: false, state: "unreachable", error_code: "ssh_failed", message: "timed out", protocol_mismatch: false },
+      {
+        core_id: "c-mbp",
+        name: "mbp",
+        target: "mbp",
+        via: false,
+        state: "unreachable",
+        error_code: "ssh_failed",
+        message: "timed out",
+        protocol_mismatch: false,
+      },
     ]);
-    assert.equal(core.syncHostChrome().bannerNeeded, true, "syncHostChrome unhides banner when focused remote tab peer is unreachable");
+    assert.equal(
+      core.syncHostChrome().bannerNeeded,
+      true,
+      "syncHostChrome unhides banner when focused remote tab peer is unreachable"
+    );
     const remDiscText = collectText(dBnView.render(dBnCx)).join(" ");
-    assert.ok(remDiscText.includes("Remote machine mbp") && remDiscText.includes("ssh_failed"), "keep-banner names disconnected remote machine on active remote tab");
+    assert.ok(
+      remDiscText.includes("Remote machine mbp") && remDiscText.includes("ssh_failed"),
+      "keep-banner names disconnected remote machine on active remote tab"
+    );
     const { view: setRemView, cx: setRemCx } = mountView("keep-settings", { tab: "machines" });
     const setRemText = collectText(setRemView.render(setRemCx)).join(" ");
-    assert.ok(setRemText.includes(core.t("settings.machineStateUnreachable")), "keep-settings shows unreachable pill when remote peer is unreachable");
+    assert.ok(
+      setRemText.includes(core.t("settings.machineStateUnreachable")),
+      "keep-settings shows unreachable pill when remote peer is unreachable"
+    );
     assert.ok(setRemText.includes("timed out"), "keep-settings shows remote peer unreachable hint");
     setRemView.close?.();
     host.focused = prevFocusedBn;
@@ -2293,14 +3040,31 @@ core.clearToast();
 
     host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
     host.shared.set("keep.daemonPeers", [
-      { core_id: "c-miss1", name: "vps1", target: "vps1", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
+      {
+        core_id: "c-miss1",
+        name: "vps1",
+        target: "vps1",
+        via: false,
+        state: "not_installed",
+        error_code: "not_installed",
+        protocol_mismatch: false,
+      },
     ]);
     const notInstSingleTree = dBnView.render(dBnCx);
     const notInstSingleIds = collectIds(notInstSingleTree);
     const notInstSingleText = collectText(notInstSingleTree).join(" ");
-    assert.ok(notInstSingleIds.includes("banner-open-machines"), "keep-banner renders Machines button on not_installed peer");
-    assert.ok(notInstSingleIds.includes("banner-refresh-peers"), "keep-banner renders Refresh button on not_installed peer");
-    assert.ok(notInstSingleText.includes("vps1") && notInstSingleText.includes("herdr-keepd"), "keep-banner names not_installed peer");
+    assert.ok(
+      notInstSingleIds.includes("banner-open-machines"),
+      "keep-banner renders Machines button on not_installed peer"
+    );
+    assert.ok(
+      notInstSingleIds.includes("banner-refresh-peers"),
+      "keep-banner renders Refresh button on not_installed peer"
+    );
+    assert.ok(
+      notInstSingleText.includes("vps1") && notInstSingleText.includes("herdr-keepd"),
+      "keep-banner names not_installed peer"
+    );
     const prevOvLen = host.overlays.length;
     clickElement(notInstSingleTree, "banner-open-machines");
     assert.equal(host.overlays.length, prevOvLen + 1);
@@ -2308,8 +3072,24 @@ core.clearToast();
     assert.equal(host.overlays.at(-1)?.spec?.props?.tab, "machines");
 
     host.shared.set("keep.daemonPeers", [
-      { core_id: "c-miss1", name: "vps1", target: "vps1", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
-      { core_id: "c-miss2", name: "vps2", target: "vps2", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
+      {
+        core_id: "c-miss1",
+        name: "vps1",
+        target: "vps1",
+        via: false,
+        state: "not_installed",
+        error_code: "not_installed",
+        protocol_mismatch: false,
+      },
+      {
+        core_id: "c-miss2",
+        name: "vps2",
+        target: "vps2",
+        via: false,
+        state: "not_installed",
+        error_code: "not_installed",
+        protocol_mismatch: false,
+      },
     ]);
     const notInstMultiTree = dBnView.render(dBnCx);
     const notInstMultiText = collectText(notInstMultiTree).join(" ");
@@ -2322,15 +3102,27 @@ core.clearToast();
     });
 
     // keep-settings (tab: machines): not_installed pill + hint + copy-install-prompt button
-    host.machines = [{ name: null, status: "connected" }, { name: "vps1", state: "connected", target: "ssh://vps1" }];
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "vps1", state: "connected", target: "ssh://vps1" },
+    ];
     const { view: setMissView, cx: setMissCx } = mountView("keep-settings", { tab: "machines" });
     const setMissTree = setMissView.render(setMissCx);
     const setMissText = collectText(setMissTree).join(" ");
     assert.ok(setMissText.includes("keepd not installed"), "keep-settings renders keepd not installed status pill");
-    assert.ok(setMissText.includes("Install herdr-keepd (--daemon-only) on vps1"), "keep-settings renders not_installed hint");
-    assert.ok(collectIds(setMissTree).includes("set-m-copy-keepd-vps1"), "keep-settings renders copy install prompt button");
+    assert.ok(
+      setMissText.includes("Install herdr-keepd (--daemon-only) on vps1"),
+      "keep-settings renders not_installed hint"
+    );
+    assert.ok(
+      collectIds(setMissTree).includes("set-m-copy-keepd-vps1"),
+      "keep-settings renders copy install prompt button"
+    );
     clickElement(setMissTree, "set-m-copy-keepd-vps1");
-    assert.ok(host.clipboard.at(-1)?.includes("--daemon-only") && host.clipboard.at(-1)?.includes("RECIPE.md"), "Copy install prompt puts RECIPE.md --daemon-only prompt onto clipboard");
+    assert.ok(
+      host.clipboard.at(-1)?.includes("--daemon-only") && host.clipboard.at(-1)?.includes("RECIPE.md"),
+      "Copy install prompt puts RECIPE.md --daemon-only prompt onto clipboard"
+    );
     const setMissCopiedText = collectText(setMissView.render(setMissCx)).join(" ");
     assert.ok(setMissCopiedText.includes("Copied"), "Copy install prompt button transitions to Copied state");
 
@@ -2350,7 +3142,10 @@ core.clearToast();
       "keep-sidebar sb-footer-machines shows attention dot when remote peer is not_installed"
     );
     const sbMissTip = collectTooltips(sbMissTree).get("sb-footer-machines") || "";
-    assert.ok(sbMissTip.includes("vps1") && sbMissTip.includes("vps2"), "sb-footer-machines tooltip names affected remote machines");
+    assert.ok(
+      sbMissTip.includes("vps1") && sbMissTip.includes("vps2"),
+      "sb-footer-machines tooltip names affected remote machines"
+    );
 
     if (prevDaemonStatus === undefined) host.shared.delete("keep.daemonStatus");
     else host.shared.set("keep.daemonStatus", prevDaemonStatus);
@@ -2386,7 +3181,10 @@ core.clearToast();
 
   clickElement(setView.render(setCx), "set-ux-attn");
   const modifiedGeneralTree = setView.render(setCx);
-  assert.ok(collectIds(modifiedGeneralTree).includes("set-ux-attn-reset"), "Modified General setting shows Reset button even when uxHighlightNeedsYou=false");
+  assert.ok(
+    collectIds(modifiedGeneralTree).includes("set-ux-attn-reset"),
+    "Modified General setting shows Reset button even when uxHighlightNeedsYou=false"
+  );
 
   // zedDialogFrame: scrim closes non-modal dialogs, does NOT close modal keep-confirm
   const preScrimClosed = host.closedOverlays.length;
@@ -2399,8 +3197,14 @@ core.clearToast();
   // keep-project-filter renders pf-menu-* only on non-scratch rows
   const { view: pfOnlyView, cx: pfOnlyCx } = mountView("keep-project-filter", { projects: core.getAllProjects() });
   const pfIds = collectIds(pfOnlyView.render(pfOnlyCx));
-  assert.ok(pfIds.some((id) => id.startsWith("pf-menu-")), "keep-project-filter renders single overflow menu button on projects");
-  assert.ok(!pfIds.includes(`pf-menu-${core.SCRATCH_PROJECT_KEY}`), "keep-project-filter omits overflow menu on No project");
+  assert.ok(
+    pfIds.some((id) => id.startsWith("pf-menu-")),
+    "keep-project-filter renders single overflow menu button on projects"
+  );
+  assert.ok(
+    !pfIds.includes(`pf-menu-${core.SCRATCH_PROJECT_KEY}`),
+    "keep-project-filter omits overflow menu on No project"
+  );
 
   // keep-context-menu mode:'project' (palette swatch, inline rename, open, copy) + cm-reset-title
   const alphaProj = core.getAllProjects().find((p) => p.name === "alpha");
@@ -2426,15 +3230,27 @@ core.clearToast();
     d.threads.tb1 = { ...(d.threads.tb1 || { id: "tb1" }), titleSource: "manual", title: "Locked" };
   });
   const { view: cmManualView, cx: cmManualCx } = mountView("keep-context-menu", { tabId: "tb1", spaceId: "sp1" });
-  assert.ok(collectIds(cmManualView.render(cmManualCx)).some((id) => id.startsWith("cm-reset-title")), "Context menu shows Restore auto title when manual");
+  assert.ok(
+    collectIds(cmManualView.render(cmManualCx)).some((id) => id.startsWith("cm-reset-title")),
+    "Context menu shows Restore auto title when manual"
+  );
 
   // keep-dormant recovers remote cwd/branch/title from props().snapshot & space fallback even when st.threads lacks prefixed key
   const { view: dmRemView, cx: dmRemCx } = mountView("keep-dormant", {
     tabId: "devbox/tb-remote-missing",
-    snapshot: { cwd: "/srv/my-remote-repo", branch: "feat/remote-dormant", title: "Remote Dormant Task", machine: "devbox", agent: "claude" },
+    snapshot: {
+      cwd: "/srv/my-remote-repo",
+      branch: "feat/remote-dormant",
+      title: "Remote Dormant Task",
+      machine: "devbox",
+      agent: "claude",
+    },
   });
   const dmRemText = collectText(dmRemView.render(dmRemCx)).join(" ");
-  assert.ok(dmRemText.includes("/srv/my-remote-repo") && dmRemText.includes("Remote Dormant Task"), "keep-dormant displays embedded snapshot folder and title");
+  assert.ok(
+    dmRemText.includes("/srv/my-remote-repo") && dmRemText.includes("Remote Dormant Task"),
+    "keep-dormant displays embedded snapshot folder and title"
+  );
 
   // keep-header hides duplicate hdr-settle icon when uxGroupAttention promotes hdr-primary-act (Settle/Un-settle)
   core.wakeThread("tb1");
@@ -2478,7 +3294,14 @@ core.clearToast();
       };
     }
     if (method === "fs.stat") {
-      return { path: "~", expanded: "/home/remote", canonical: "/home/remote", exists: true, isDir: true, home: "/home/remote" };
+      return {
+        path: "~",
+        expanded: "/home/remote",
+        canonical: "/home/remote",
+        exists: true,
+        isDir: true,
+        home: "/home/remote",
+      };
     }
     if (method === "pr.list") {
       return { prs: [] };
@@ -2492,7 +3315,11 @@ core.clearToast();
     await flushAsync();
     await new Promise((r) => setTimeout(r, 20));
     await flushAsync();
-    assert.equal(npCompactView.discoveredRepos.length, 1, "keep-new-project discovers remote repos without global setTimeout");
+    assert.equal(
+      npCompactView.discoveredRepos.length,
+      1,
+      "keep-new-project discovers remote repos without global setTimeout"
+    );
     const npCard = findCardProps(npCompactView.render(npCompactCx), "keep-new-project-card");
     assert.equal(npCard?.w, 520, "keep-new-project compact width === 520");
     assert.equal(npCard?.h, 400, "keep-new-project compact height === 400");
@@ -2500,7 +3327,11 @@ core.clearToast();
     clickElement(npCompactView.render(npCompactCx), "np-browse");
     await flushAsync();
     assert.equal(npCompactView.browsing, true, "keep-new-project opens remote folder browser");
-    assert.equal(npCompactView.browser.dirs.length, 1, "FolderBrowserController loads remote dirs without global setTimeout");
+    assert.equal(
+      npCompactView.browser.dirs.length,
+      1,
+      "FolderBrowserController loads remote dirs without global setTimeout"
+    );
     const npBrowserTree = npCompactView.render(npCompactCx);
     const npBrowserCard = findCardProps(npBrowserTree, "keep-new-project-card");
     assert.equal(npBrowserCard?.w, 600, "keep-new-project folder browser width === 600");
@@ -2508,21 +3339,39 @@ core.clearToast();
     const remHostHeader = findById(npBrowserTree, "fb-host-header")?.node;
     assert.ok(remHostHeader, "Remote FolderBrowser renders fb-host-header bar");
     const remHeaderTexts = collectText(remHostHeader).join(" ");
-    assert.ok(remHeaderTexts.includes("🌐 gpu-box"), `Remote FolderBrowser header shows emoji + lowercase host name, got: ${remHeaderTexts}`);
+    assert.ok(
+      remHeaderTexts.includes("🌐 gpu-box"),
+      `Remote FolderBrowser header shows emoji + lowercase host name, got: ${remHeaderTexts}`
+    );
     const remHostTextNode = remHostHeader?._meta?.children?.[0]?._meta?.children?.[1];
-    assert.ok(remHostTextNode && "flex_1" in remHostTextNode._meta.props && "min_w" in remHostTextNode._meta.props, "FolderBrowser host label uses flex_1 + min_w(0) so GPUI never collapses it to 0px");
+    assert.ok(
+      remHostTextNode && "flex_1" in remHostTextNode._meta.props && "min_w" in remHostTextNode._meta.props,
+      "FolderBrowser host label uses flex_1 + min_w(0) so GPUI never collapses it to 0px"
+    );
     const remBrowserTexts = collectText(npBrowserTree).join("\n");
-    assert.ok(!remBrowserTexts.includes("Remote · @") && !remBrowserTexts.includes("원격 · @"), "Remote FolderBrowser omits duplicate footer host label");
+    assert.ok(
+      !remBrowserTexts.includes("Remote · @") && !remBrowserTexts.includes("원격 · @"),
+      "Remote FolderBrowser omits duplicate footer host label"
+    );
     clickElement(npBrowserTree, "fb-close");
     npCompactView.close?.();
 
-    const { view: npLocalBrowserView, cx: npLocalBrowserCx } = mountView("keep-new-project", { machine: null, openBrowser: true });
+    const { view: npLocalBrowserView, cx: npLocalBrowserCx } = mountView("keep-new-project", {
+      machine: null,
+      openBrowser: true,
+    });
     await flushAsync();
     const locBrowserTree = npLocalBrowserView.render(npLocalBrowserCx);
     const locHeaderTexts = collectText(findById(locBrowserTree, "fb-host-header")?.node).join(" ");
-    assert.ok(locHeaderTexts.includes("💻 Local") || locHeaderTexts.includes("💻 로컬"), `Local FolderBrowser header shows laptop emoji + Local/로컬, got: ${locHeaderTexts}`);
+    assert.ok(
+      locHeaderTexts.includes("💻 Local") || locHeaderTexts.includes("💻 로컬"),
+      `Local FolderBrowser header shows laptop emoji + Local/로컬, got: ${locHeaderTexts}`
+    );
     const locBrowserTexts = collectText(locBrowserTree).join("\n");
-    assert.ok(!locBrowserTexts.includes("Local filesystem") && !locBrowserTexts.includes("로컬 파일 시스템"), "Local FolderBrowser omits duplicate footer host label");
+    assert.ok(
+      !locBrowserTexts.includes("Local filesystem") && !locBrowserTexts.includes("로컬 파일 시스템"),
+      "Local FolderBrowser omits duplicate footer host label"
+    );
     clickElement(locBrowserTree, "fb-close");
     npLocalBrowserView.close?.();
 
@@ -2593,7 +3442,10 @@ core.clearToast();
 
     sbToastView.render(sbToastCx);
     const expiryTimer = scheduledToastTimers.find((t) => t.ms >= 4800 && t.ms <= 5200);
-    assert.ok(expiryTimer, `Expected ~5s toast expiry timer via keep-header timer provider, got ${JSON.stringify(scheduledToastTimers.map((t) => t.ms))}`);
+    assert.ok(
+      expiryTimer,
+      `Expected ~5s toast expiry timer via keep-header timer provider, got ${JSON.stringify(scheduledToastTimers.map((t) => t.ms))}`
+    );
     assert.ok(core.getState().ui.toast, "Toast remains visible until timer fires");
     expiryTimer.fn();
     assert.equal(core.getState().ui.toast, null, "syncToastTimer clears toast when 5s timer fires");
@@ -2617,17 +3469,24 @@ core.clearToast();
     const prevAgentsUi = host.agents;
     const prevActUi = core.getState().ui.viewingSettledTab;
     try {
-      host.spaces = [{
-        id: "sp-sleep-ui",
-        name: "SleepProj",
-        folder: "/tmp/sleep-proj",
-        tabs: [
-          { id: "tb-inbox-sleep", index: 1, name: "Sleepy Active", named: true, active: false },
-          { id: "tb-deleted-ui", index: 2, name: "Deleted Ghost", named: true, active: false },
-        ],
-      }];
+      host.spaces = [
+        {
+          id: "sp-sleep-ui",
+          name: "SleepProj",
+          folder: "/tmp/sleep-proj",
+          tabs: [
+            { id: "tb-inbox-sleep", index: 1, name: "Sleepy Active", named: true, active: false },
+            { id: "tb-deleted-ui", index: 2, name: "Deleted Ghost", named: true, active: false },
+          ],
+        },
+      ];
       host.panes = [
-        { pane: "p-is", tab: "tb-inbox-sleep", mod: "keep-dormant", props: { snapshot: { agent: "claude", title: "Sleepy Active", cwd: "/tmp/sleep-proj" } } },
+        {
+          pane: "p-is",
+          tab: "tb-inbox-sleep",
+          mod: "keep-dormant",
+          props: { snapshot: { agent: "claude", title: "Sleepy Active", cwd: "/tmp/sleep-proj" } },
+        },
         { pane: "p-du", tab: "tb-deleted-ui", mod: "keep-dormant" },
       ];
       host.terminals = [];
@@ -2666,8 +3525,15 @@ core.clearToast();
       const inboxRow = findById(sbSleepTree, "th-item-tb-inbox-sleep")?.node;
       assert.ok(inboxRow, "Active inbox renders unsettled unloaded row");
       const inboxRowTexts = collectText(inboxRow).join(" ");
-      assert.ok(inboxRowTexts.includes("Sleeping") || inboxRowTexts.includes("절전 중"), `Expected sleeping label on unsettled sleeping inbox card, got: ${inboxRowTexts}`);
-      assert.equal(findById(sbSleepTree, "th-item-tb-deleted-ui")?.node ?? null, null, "Deleted tombstone tab is hidden from keep-sidebar");
+      assert.ok(
+        inboxRowTexts.includes("Sleeping") || inboxRowTexts.includes("절전 중"),
+        `Expected sleeping label on unsettled sleeping inbox card, got: ${inboxRowTexts}`
+      );
+      assert.equal(
+        findById(sbSleepTree, "th-item-tb-deleted-ui")?.node ?? null,
+        null,
+        "Deleted tombstone tab is hidden from keep-sidebar"
+      );
     } finally {
       core.stopDaemonSync({ disconnect: true });
       host.spaces = prevSpacesUi;
@@ -2714,7 +3580,7 @@ core.clearToast();
   const dmM = mountView("keep-dormant", { tabId: "tb3" });
   await flushAsync();
   core.stopDaemonSync({ disconnect: true });
-core.clearToast();
+  core.clearToast();
 
   const textStr = (m) => {
     host.props = m.props;
@@ -2736,7 +3602,10 @@ core.clearToast();
 
   const ntKoM = mountView("keep-new-thread", { isScratch: true });
   const ntKo = textStr(ntKoM);
-  assert.ok(ntKo.includes("프로젝트 없음") && ntKo.includes("새 프로젝트 추가...") && ntKo.includes("시작"), "keep-new-thread launcher renders Korean");
+  assert.ok(
+    ntKo.includes("프로젝트 없음") && ntKo.includes("새 프로젝트 추가...") && ntKo.includes("시작"),
+    "keep-new-thread launcher renders Korean"
+  );
   assert.equal(ntKoM.view.searchInput.placeholder, "프로젝트 검색 (↑/↓ 이동 · Enter 시작)...");
   await flushAsync();
   assert.equal(sbM.view.search.placeholder, "검색", "keep-sidebar search InputState placeholder switches to Korean");
@@ -2745,14 +3614,20 @@ core.clearToast();
   assert.ok(textStr(phM).includes("변경 사항") && textStr(phM).includes("세부 정보"), "keep-panel-head renders Korean");
   resetLayout({ panelTab: "details" });
   const dtKoTxt = textStr(dtM);
-  assert.ok(dtKoTxt.includes("스레드 상태") && !dtKoTxt.includes("상태 머신") && !dtKoTxt.includes("상단 헤더에서 바로 제어"), "keep-details renders clean Korean without jargon or hint");
+  assert.ok(
+    dtKoTxt.includes("스레드 상태") && !dtKoTxt.includes("상태 머신") && !dtKoTxt.includes("상단 헤더에서 바로 제어"),
+    "keep-details renders clean Korean without jargon or hint"
+  );
   resetLayout({ panelTab: "diff" });
   assert.ok(textStr(dfM).includes("작업 트리가 깨끗합니다"), "keep-diff renders Korean");
   resetLayout({ panelTab: "files" });
   host.props = flM.props;
   const flTreeKo = flM.view.render(flM.cx);
   const flTxtKo = collectText(flTreeKo).join("\n");
-  assert.ok(flTxtKo.includes("작업 공간 없음") || flTxtKo.includes("파일") || flTxtKo.includes("폴더"), "keep-files renders Korean");
+  assert.ok(
+    flTxtKo.includes("작업 공간 없음") || flTxtKo.includes("파일") || flTxtKo.includes("폴더"),
+    "keep-files renders Korean"
+  );
   assert.equal(collectTooltips(flTreeKo).get("files-refresh"), "새로고침");
   resetLayout({ panelTab: "diff" });
 
@@ -2760,9 +3635,20 @@ core.clearToast();
   assert.ok(textStr(bnM).includes("데몬"), "keep-banner renders Korean daemon offline alert");
   host.shared.set("keep.daemonStatus", { status: "connected", errorCode: null });
   host.shared.set("keep.daemonPeers", [
-    { core_id: "c-ko-miss", name: "vps1", target: "vps1", via: false, state: "not_installed", error_code: "not_installed", protocol_mismatch: false },
+    {
+      core_id: "c-ko-miss",
+      name: "vps1",
+      target: "vps1",
+      via: false,
+      state: "not_installed",
+      error_code: "not_installed",
+      protocol_mismatch: false,
+    },
   ]);
-  assert.ok(textStr(bnM).includes("원격 머신 vps1에 herdr-keepd가 설치되어 있지 않습니다"), "keep-banner renders Korean not_installed peer alert");
+  assert.ok(
+    textStr(bnM).includes("원격 머신 vps1에 herdr-keepd가 설치되어 있지 않습니다"),
+    "keep-banner renders Korean not_installed peer alert"
+  );
   host.shared.delete("keep.daemonPeers");
   assert.equal(textStr(bnM), "", "keep-banner hides settled duplicate over keep-dormant pane");
   const prevPanesKo = host.panes;
@@ -2773,18 +3659,34 @@ core.clearToast();
 
   const snKo = textStr(snM);
   assert.ok(snKo.includes("다시 알림 옵션 편집...") && snKo.includes("설정"), "keep-snooze renders Korean");
-  assert.ok(textStr(pfM).includes("프로젝트 필터") && textStr(pfM).includes("모든 프로젝트"), "keep-project-filter renders Korean");
-  assert.ok(textStr(cmM).includes("스레드 고정") && textStr(cmM).includes("스레드 삭제"), "keep-context-menu renders Korean");
+  assert.ok(
+    textStr(pfM).includes("프로젝트 필터") && textStr(pfM).includes("모든 프로젝트"),
+    "keep-project-filter renders Korean"
+  );
+  assert.ok(
+    textStr(cmM).includes("스레드 고정") && textStr(cmM).includes("스레드 삭제"),
+    "keep-context-menu renders Korean"
+  );
   assert.ok(textStr(cfM).includes("취소"), "keep-confirm renders Korean");
   assert.ok(textStr(prM).includes("Pull Request") && textStr(prM).includes("닫기"), "keep-prs renders Korean");
   host.props = prM.props;
-  assert.equal(collectTooltips(prM.view.render(prM.cx)).get("prs-close"), "닫기", "zedDlgHead close tooltip renders Korean '닫기'");
+  assert.equal(
+    collectTooltips(prM.view.render(prM.cx)).get("prs-close"),
+    "닫기",
+    "zedDlgHead close tooltip renders Korean '닫기'"
+  );
   const npKoTxt = textStr(npM);
-  assert.ok(npKoTxt.includes("추가 후 바로 열기") && npKoTxt.includes("호스트") && !npKoTxt.includes("newProject."), "keep-new-project A2 renders Korean without raw i18n keys");
+  assert.ok(
+    npKoTxt.includes("추가 후 바로 열기") && npKoTxt.includes("호스트") && !npKoTxt.includes("newProject."),
+    "keep-new-project A2 renders Korean without raw i18n keys"
+  );
   const dmKo = textStr(dmM);
   assert.ok(dmKo.includes("다시 열기 및 재개") && dmKo.includes("여기서 재개"), "keep-dormant renders Korean");
   host.props = shM.props;
-  assert.ok(collectTooltips(shM.view.render(shM.cx)).get("side-toggle-btn")?.includes("사이드바 토글"), "keep-side-head tooltip renders Korean");
+  assert.ok(
+    collectTooltips(shM.view.render(shM.cx)).get("side-toggle-btn")?.includes("사이드바 토글"),
+    "keep-side-head tooltip renders Korean"
+  );
 
   // Switch back to English via Settings segmented button
   host.props = setM.props;
@@ -2797,7 +3699,10 @@ core.clearToast();
   await flushAsync();
   assert.equal(sbM.view.search.placeholder, "Search");
   assert.equal(ntEnM.view.searchInput.placeholder, "Search projects (↑/↓ · Enter to start)...");
-  assert.ok(ntEn.includes("No project") && ntEn.includes("Add new project...") && ntEn.includes("Start"), "keep-new-thread launcher renders English");
+  assert.ok(
+    ntEn.includes("No project") && ntEn.includes("Add new project...") && ntEn.includes("Start"),
+    "keep-new-thread launcher renders English"
+  );
   assert.ok(textStr(sbM).includes("Inbox"), "keep-sidebar renders cleanly after English InputState sync");
   assert.ok(textStr(phM).includes("Changes") && textStr(phM).includes("Details"));
 
@@ -2823,16 +3728,34 @@ core.clearToast();
     fs.mkdirSync(shimDir, { recursive: true });
     fs.writeFileSync(
       stateFile,
-      JSON.stringify({ id: "root", children: [{ id: "dup-1", content: { mod: "keep-sidebar" } }, { id: "dup-2", content: { mod: "keep-sidebar" } }] })
+      JSON.stringify({
+        id: "root",
+        children: [
+          { id: "dup-1", content: { mod: "keep-sidebar" } },
+          { id: "dup-2", content: { mod: "keep-sidebar" } },
+        ],
+      })
     );
     fs.writeFileSync(staleShim, "// stale shim");
 
     execFileSync(
       "python3",
-      [path.join(REPO_ROOT, "scripts", "install.py"), "--app-home", tmpInstallHome, "--no-native", "--no-check", "--no-keys", "--no-programs"],
+      [
+        path.join(REPO_ROOT, "scripts", "install.py"),
+        "--app-home",
+        tmpInstallHome,
+        "--no-native",
+        "--no-check",
+        "--no-keys",
+        "--no-programs",
+      ],
       { cwd: REPO_ROOT }
     );
-    assert.equal(fs.existsSync(stateFile), false, "install.py removes corrupted layouts/.state/keep.json with duplicate mods");
+    assert.equal(
+      fs.existsSync(stateFile),
+      false,
+      "install.py removes corrupted layouts/.state/keep.json with duplicate mods"
+    );
     assert.equal(fs.existsSync(staleShim), false, "install.py removes leftover qa_shim.js");
     for (const m of manifest.mods) {
       const modJson = JSON.parse(fs.readFileSync(path.join(tmpInstallHome, "mods", m.name, "mod.json"), "utf8"));
@@ -2843,10 +3766,23 @@ core.clearToast();
     fs.writeFileSync(stateFile, JSON.stringify({ id: "root", children: [] }));
     execFileSync(
       "python3",
-      [path.join(REPO_ROOT, "scripts", "install.py"), "--app-home", tmpInstallHome, "--no-native", "--no-check", "--no-keys", "--no-programs", "--reset-layout-state"],
+      [
+        path.join(REPO_ROOT, "scripts", "install.py"),
+        "--app-home",
+        tmpInstallHome,
+        "--no-native",
+        "--no-check",
+        "--no-keys",
+        "--no-programs",
+        "--reset-layout-state",
+      ],
       { cwd: REPO_ROOT }
     );
-    assert.equal(fs.existsSync(stateFile), false, "install.py --reset-layout-state removes existing layouts/.state/keep.json");
+    assert.equal(
+      fs.existsSync(stateFile),
+      false,
+      "install.py --reset-layout-state removes existing layouts/.state/keep.json"
+    );
   } finally {
     fs.rmSync(tmpInstallHome, { recursive: true, force: true });
   }
@@ -2859,10 +3795,22 @@ core.clearToast();
   const { view: sbBpView, cx: sbBpCx } = mountView("keep-sidebar");
   const bpTree = sbBpView.render(sbBpCx);
   const bpIds = collectIds(bpTree);
-  assert.ok(bpIds.some((id) => id.startsWith("pg-grp-")), "By-Project sidebar wraps each project group in normal-flow pg-grp-*");
-  assert.ok(bpIds.some((id) => id.startsWith("pg-hdr-")), "By-Project sidebar renders project group headers");
-  assert.ok(!bpIds.some((id) => id.startsWith("sb-hdr-proj-")), "By-Project sidebar eliminates absolute sb-hdr-proj-* collision wrappers");
-  assert.ok(!bpIds.some((id) => id.startsWith("sb-pos-")), "By-Project sidebar renders rows in sequential flow without sb-pos-* absolute nodes");
+  assert.ok(
+    bpIds.some((id) => id.startsWith("pg-grp-")),
+    "By-Project sidebar wraps each project group in normal-flow pg-grp-*"
+  );
+  assert.ok(
+    bpIds.some((id) => id.startsWith("pg-hdr-")),
+    "By-Project sidebar renders project group headers"
+  );
+  assert.ok(
+    !bpIds.some((id) => id.startsWith("sb-hdr-proj-")),
+    "By-Project sidebar eliminates absolute sb-hdr-proj-* collision wrappers"
+  );
+  assert.ok(
+    !bpIds.some((id) => id.startsWith("sb-pos-")),
+    "By-Project sidebar renders rows in sequential flow without sb-pos-* absolute nodes"
+  );
   core.updateSettings({ boringSidebarEnabled: Boolean(prevBoring) });
 
   const assertUnclippedShadows = (tree, label, expectedElevation = "dialog") => {
@@ -2874,7 +3822,10 @@ core.clearToast();
         "shadow_2xl" in p || "shadow_xl" in p || "shadow_lg" in p || "shadow_md" in p || "shadow_sm" in p;
       if ("shadow_2xl" in p) shadow2xlCount++;
       if ("shadow_md" in p) shadowMdCount++;
-      assert.ok(!(hasShadow && "overflow_hidden" in p), `${label}: shadow_* must never share a div with overflow_hidden`);
+      assert.ok(
+        !(hasShadow && "overflow_hidden" in p),
+        `${label}: shadow_* must never share a div with overflow_hidden`
+      );
     });
     if (expectedElevation === "popup") {
       assert.equal(shadow2xlCount, 0, `${label}: compact native popup should not render oversized 3-tier shadow_2xl`);
@@ -2928,7 +3879,10 @@ core.clearToast();
     const { view: hView, cx: hCx } = mountView("keep-header");
     const hIds = collectIds(hView.render(hCx));
     assert.ok(hIds.includes("hdr-state-track"), "keep-header wraps state controls inside hdr-state-track");
-    assert.ok(hIds.includes("hdr-state-divider"), "keep-header separates state controls from tool buttons via hdr-state-divider");
+    assert.ok(
+      hIds.includes("hdr-state-divider"),
+      "keep-header separates state controls from tool buttons via hdr-state-divider"
+    );
     hView.close?.();
   }
 
@@ -2953,7 +3907,13 @@ core.clearToast();
                 settled: true,
                 unloaded: true,
                 settledAt: Date.now() - 5000,
-                snapshot: { tabId: "tb3", title: "Settled Tab", cwd: "/tmp/alpha", agent: "claude", sessionId: "sess-tb3" },
+                snapshot: {
+                  tabId: "tb3",
+                  title: "Settled Tab",
+                  cwd: "/tmp/alpha",
+                  agent: "claude",
+                  sessionId: "sess-tb3",
+                },
               },
             },
             settings: {},
@@ -2979,14 +3939,25 @@ core.clearToast();
   const dmTree = dmView.render(dmCx);
   const dmIds = collectIds(dmTree);
   const dmTxt = collectText(dmTree).join(" ");
-  assert.ok(dmIds.includes("keep-dormant-pane") && !dmIds.includes("keep-dormant-card"), "keep-dormant renders full-pane layout without floating dialog card");
-  assert.ok(dmIds.includes("dormant-status-strip") && dmIds.includes("dormant-statusline"), "keep-dormant renders top status strip and bottom terminal statusline");
+  assert.ok(
+    dmIds.includes("keep-dormant-pane") && !dmIds.includes("keep-dormant-card"),
+    "keep-dormant renders full-pane layout without floating dialog card"
+  );
+  assert.ok(
+    dmIds.includes("dormant-status-strip") && dmIds.includes("dormant-statusline"),
+    "keep-dormant renders top status strip and bottom terminal statusline"
+  );
   let dormantShadow2xl = 0;
   walkTree(dmTree, (n) => {
     if ("shadow_2xl" in (n._meta?.props || {})) dormantShadow2xl++;
   });
   assert.equal(dormantShadow2xl, 0, "keep-dormant Proposal A renders zero dialog shadow layers");
-  assert.ok(dmIds.includes("dormant-delete") && dmIds.includes("dormant-resume-primary") && dmIds.includes("dormant-resume-keep"), "keep-dormant settled status strip renders all 3 actions");
+  assert.ok(
+    dmIds.includes("dormant-delete") &&
+      dmIds.includes("dormant-resume-primary") &&
+      dmIds.includes("dormant-resume-keep"),
+    "keep-dormant settled status strip renders all 3 actions"
+  );
   assert.ok(dmTxt.includes(core.t("dormant.footerHintSettled")), "keep-dormant renders shortcut resume hint");
   clickElement(dmTree, "dormant-resume-primary");
   await flushAsync();
@@ -2995,7 +3966,11 @@ core.clearToast();
     dmResumeRpc.some((c) => c.method === "thread.resume" && c.params?.tab_id === "tb3" && c.params?.unsettle === true),
     "dormant-resume-primary dispatches single compound thread.resume { unsettle: true }"
   );
-  assert.equal(host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new").length, 0, "compound dormant resume delegates terminal creation to daemon doc.set");
+  assert.equal(
+    host.runs.filter((r) => r.cmd === "pane.split" || r.cmd === "tab.new").length,
+    0,
+    "compound dormant resume delegates terminal creation to daemon doc.set"
+  );
   dmView.close?.();
   core.stopDaemonSync({ disconnect: true });
   host.wsMockActive = prevWsDm;
@@ -3055,13 +4030,20 @@ core.clearToast();
           createdAt: baseNow - 180_000,
         };
       });
-      core.updateSettings({ uxGroupAttention: false, sidebarProjectGroupingMode: "flat", sidebarThreadSortOrder: "updated_at" });
+      core.updateSettings({
+        uxGroupAttention: false,
+        sidebarProjectGroupingMode: "flat",
+        sidebarThreadSortOrder: "updated_at",
+      });
       const { view: sbOrdView, cx: sbOrdCx } = mountView("keep-sidebar");
       sbOrdView._modelCache = null;
       const ordTree1 = sbOrdView.render(sbOrdCx);
       const topNew1 = findById(ordTree1, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
       const topOld1 = findById(ordTree1, "sb-pos-tb-older-act")?.node?._meta?.props?.top;
-      assert.ok(typeof topNew1 === "number" && typeof topOld1 === "number" && topNew1 < topOld1, "Sidebar sorts unsettled awake threads by lastActivityAt desc");
+      assert.ok(
+        typeof topNew1 === "number" && typeof topOld1 === "number" && topNew1 < topOld1,
+        "Sidebar sorts unsettled awake threads by lastActivityAt desc"
+      );
       clickElement(ordTree1, "th-item-tb-older-act");
       await flushAsync();
       sbOrdView._modelCache = null;
@@ -3079,7 +4061,10 @@ core.clearToast();
       const ordTreeUnread = sbOrdView.render(sbOrdCx);
       const topNewUnread = findById(ordTreeUnread, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
       const topOldUnread = findById(ordTreeUnread, "sb-pos-tb-older-act")?.node?._meta?.props?.top;
-      assert.ok(topNewUnread < topOldUnread, "#1A (F-25): unread/completed must NOT jump older thread above newer active thread in Inbox");
+      assert.ok(
+        topNewUnread < topOldUnread,
+        "#1A (F-25): unread/completed must NOT jump older thread above newer active thread in Inbox"
+      );
 
       // By Project mode must apply the exact same urgency + lastActivityAt sort
       core.updateSettings({ sidebarProjectGroupingMode: "by_project" });
@@ -3087,7 +4072,10 @@ core.clearToast();
       const ordTreeProj = sbOrdView.render(sbOrdCx);
       const topNewProj = findById(ordTreeProj, "sb-pos-tb-newer-act")?.node?._meta?.props?.top;
       const topOldProj = findById(ordTreeProj, "sb-pos-tb-older-act")?.node?._meta?.props?.top;
-      assert.ok(topNewProj < topOldProj, "#1A (F-25): By Project keeps lastActivityAt order without promoting unread/completed");
+      assert.ok(
+        topNewProj < topOldProj,
+        "#1A (F-25): By Project keeps lastActivityAt order without promoting unread/completed"
+      );
 
       // pending_approval (herdr terminal status 'blocked') DOES pin older urgent thread above newer idle in By Project
       host.panes[1].status = "blocked";
@@ -3123,11 +4111,19 @@ core.clearToast();
       unloadedAt: Date.now() - 2_000,
     };
   });
-  host.panes = host.panes.map((p) => (p.tab === "tb3" ? { pane: "p3", tab: "tb3", terminal: "t3", cwd: "/tmp/alpha" } : p));
-  host.terminals = [...host.terminals.filter((tObj) => tObj.address !== "t3"), { address: "t3", state: "finished", status: "idle" }];
+  host.panes = host.panes.map((p) =>
+    p.tab === "tb3" ? { pane: "p3", tab: "tb3", terminal: "t3", cwd: "/tmp/alpha" } : p
+  );
+  host.terminals = [
+    ...host.terminals.filter((tObj) => tObj.address !== "t3"),
+    { address: "t3", state: "finished", status: "idle" },
+  ];
   const { view: sbSleepView, cx: sbSleepCx } = mountView("keep-sidebar");
   const sbSleepTree = sbSleepView.render(sbSleepCx);
-  assert.ok(collectIds(sbSleepTree).includes("th-item-tb3"), "Settled sleeping tb3 renders cleanly in expanded settled shelf");
+  assert.ok(
+    collectIds(sbSleepTree).includes("th-item-tb3"),
+    "Settled sleeping tb3 renders cleanly in expanded settled shelf"
+  );
   const { view: cmSleepView, cx: cmSleepCx } = mountView("keep-context-menu", { tabId: "tb3", spaceId: "sp2" });
   const cmSleepTxt = collectText(cmSleepView.render(cmSleepCx)).join(" ");
   assert.ok(
@@ -3143,7 +4139,11 @@ core.clearToast();
   host.wsMockActive = true;
   host.rpcHandler = async (method) => {
     if (method === "state.snapshot") {
-      return { local_core_id: "local-1", machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } }, peers: [] };
+      return {
+        local_core_id: "local-1",
+        machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } },
+        peers: [],
+      };
     }
     return {};
   };
@@ -3170,11 +4170,23 @@ core.clearToast();
   const { view: sbScopeView } = mountView("keep-sidebar", {}, scopeCx);
   let firedClosed = false;
   let firedCompleted = false;
-  sbScopeView._scope.after(20, () => { firedCompleted = true; }, scopeCx);
+  sbScopeView._scope.after(
+    20,
+    () => {
+      firedCompleted = true;
+    },
+    scopeCx
+  );
   scopeTimers.pop().fn();
   assert.equal(firedCompleted, true);
   assert.equal(sbScopeView._scope.cleanupCount, 0, "Fired one-shot timer prunes itself from view scope cleanups");
-  sbScopeView._scope.after(50, () => { firedClosed = true; }, scopeCx);
+  sbScopeView._scope.after(
+    50,
+    () => {
+      firedClosed = true;
+    },
+    scopeCx
+  );
   assert.equal(sbScopeView._scope.cleanupCount, 1);
   sbScopeView.close?.();
   scopeTimers.pop().fn();
@@ -3184,25 +4196,56 @@ core.clearToast();
   seedWorkspace();
   const { view: sbNarrowView, cx: sbNarrowCx } = mountView("keep-sidebar");
   sbNarrowView.viewW = 252;
-  assert.ok(!collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"), "Narrow 252px sidebar hides sb-footer-keys");
+  assert.ok(
+    !collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"),
+    "Narrow 252px sidebar hides sb-footer-keys"
+  );
   sbNarrowView.viewW = 320;
-  assert.ok(collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"), "Wide 320px sidebar renders sb-footer-keys");
-  assert.equal(sbNarrowView.cardRowHeight({ branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] }, core.getSettings()), 84, "Local scratch card keeps 3-line 84px height");
+  assert.ok(
+    collectIds(sbNarrowView.render(sbNarrowCx)).includes("sb-footer-keys"),
+    "Wide 320px sidebar renders sb-footer-keys"
+  );
+  assert.equal(
+    sbNarrowView.cardRowHeight(
+      { branch: null, isScratch: true, machineLabel: "MacBook Pro", pr: null, panes: [] },
+      core.getSettings()
+    ),
+    84,
+    "Local scratch card keeps 3-line 84px height"
+  );
 
   core.updateSettings({ boringSidebarEnabled: true, uxGroupAttention: true });
   host.panes = host.panes.map((p) => (p.tab === "tb1" || p.tab === "tb2" ? { ...p, status: "blocked" } : p));
-  host.terminals = host.terminals.map((tm) => (tm.address === "term1" || tm.address === "term2" ? { ...tm, status: "blocked" } : tm));
-  host.agents = host.agents.map((ag) => (ag.address === "term1" || ag.address === "term2" ? { ...ag, status: "blocked" } : ag));
+  host.terminals = host.terminals.map((tm) =>
+    tm.address === "term1" || tm.address === "term2" ? { ...tm, status: "blocked" } : tm
+  );
+  host.agents = host.agents.map((ag) =>
+    ag.address === "term1" || ag.address === "term2" ? { ...ag, status: "blocked" } : ag
+  );
   core.mutateState((d) => {
-    d.threads.tb1 = { ...(d.threads.tb1 || { id: "tb1", spaceId: "sp1" }), lastStatus: "pending_approval", settled: false };
-    d.threads.tb2 = { ...(d.threads.tb2 || { id: "tb2", spaceId: "sp1" }), lastStatus: "pending_approval", settled: false };
+    d.threads.tb1 = {
+      ...(d.threads.tb1 || { id: "tb1", spaceId: "sp1" }),
+      lastStatus: "pending_approval",
+      settled: false,
+    };
+    d.threads.tb2 = {
+      ...(d.threads.tb2 || { id: "tb2", spaceId: "sp1" }),
+      lastStatus: "pending_approval",
+      settled: false,
+    };
     d.ui.projectFilter = "repo:local:/tmp/alpha/.git";
   });
   sbNarrowView._modelCache = null;
   const byProjTree = sbNarrowView.render(sbNarrowCx);
   const byProjText = collectText(byProjTree).join(" ");
-  assert.ok(collectIds(byProjTree).includes("pg-grp-repo:local:/tmp/alpha/.git"), "By-Project shows filtered project group");
-  assert.ok(!collectIds(byProjTree).includes("pg-grp-local::/tmp/idle-proj"), "projectFilter hides unrelated project groups");
+  assert.ok(
+    collectIds(byProjTree).includes("pg-grp-repo:local:/tmp/alpha/.git"),
+    "By-Project shows filtered project group"
+  );
+  assert.ok(
+    !collectIds(byProjTree).includes("pg-grp-local::/tmp/idle-proj"),
+    "projectFilter hides unrelated project groups"
+  );
   assert.ok(
     byProjText.includes(core.t("sidebar.inAttentionCount", { n: 2 })),
     `By-Project with uxGroupAttention shows inAttentionCount, got: ${byProjText}`
@@ -3213,15 +4256,32 @@ core.clearToast();
   // 4) keep-dormant disables resume button while keep.ui.resumingByTab is active
   seedWorkspace();
   host.spaces[0].tabs[0].id = "tb-dorm-busy";
-  host.panes = [{ pane: "p-dorm-busy", tab: "tb-dorm-busy", mod: "keep-dormant", props: { tabId: "tb-dorm-busy", snapshot: { agent: "claude", title: "Sleeping", cwd: "/tmp/alpha" } } }];
+  host.panes = [
+    {
+      pane: "p-dorm-busy",
+      tab: "tb-dorm-busy",
+      mod: "keep-dormant",
+      props: { tabId: "tb-dorm-busy", snapshot: { agent: "claude", title: "Sleeping", cwd: "/tmp/alpha" } },
+    },
+  ];
   core.mutateUi((u) => {
     u.resumingByTab = { "tb-dorm-busy": { dormantPane: "p-dorm-busy", startedAt: Date.now() } };
   });
-  const { view: dormBusyView, cx: dormBusyCx } = mountView("keep-dormant", { tabId: "tb-dorm-busy", snapshot: { agent: "claude", title: "Sleeping", cwd: "/tmp/alpha" } });
+  const { view: dormBusyView, cx: dormBusyCx } = mountView("keep-dormant", {
+    tabId: "tb-dorm-busy",
+    snapshot: { agent: "claude", title: "Sleeping", cwd: "/tmp/alpha" },
+  });
   const dormBusyTree = dormBusyView.render(dormBusyCx);
   const resumeBtn = findById(dormBusyTree, "dormant-resume-primary").node;
-  assert.equal(resumeBtn?._meta?.handlers?.click, undefined, "keep-dormant disables resume click while resumingByTab is active");
-  assert.ok(collectText(resumeBtn).join(" ").includes(core.t("common.loading")), "keep-dormant shows loading label while resuming");
+  assert.equal(
+    resumeBtn?._meta?.handlers?.click,
+    undefined,
+    "keep-dormant disables resume click while resumingByTab is active"
+  );
+  assert.ok(
+    collectText(resumeBtn).join(" ").includes(core.t("common.loading")),
+    "keep-dormant shows loading label while resuming"
+  );
   dormBusyView.close?.();
 
   // 5) keep-new-thread renders error notice & stays open when createNewThread fails closed
@@ -3232,7 +4292,10 @@ core.clearToast();
     return {};
   };
   core.mutateState((d) => {
-    d.gitCache = { ...(d.gitCache || {}), [core.locKey(null, "/tmp/alpha")]: { isGit: true, commonDir: "/tmp/alpha/.git", root: "/tmp/alpha" } };
+    d.gitCache = {
+      ...(d.gitCache || {}),
+      [core.locKey(null, "/tmp/alpha")]: { isGit: true, commonDir: "/tmp/alpha/.git", root: "/tmp/alpha" },
+    };
   });
   const { view: ntFailView, cx: ntFailCx } = mountView("keep-new-thread", {});
   await flushAsync();
@@ -3241,7 +4304,11 @@ core.clearToast();
   const closedBeforeFail = host.closedOverlays.length;
   await ntFailView.submit(ntFailCx);
   const ntFailTxt = collectText(ntFailView.render(ntFailCx)).join(" ");
-  assert.equal(host.closedOverlays.length, closedBeforeFail, "Failed createNewThread keeps keep-new-thread dialog open");
+  assert.equal(
+    host.closedOverlays.length,
+    closedBeforeFail,
+    "Failed createNewThread keeps keep-new-thread dialog open"
+  );
   assert.ok(ntFailTxt.includes("Worktree branch conflict"), "keep-new-thread displays backend error text");
   ntFailView.close?.();
   sbOnlyView.close?.();
@@ -3255,7 +4322,15 @@ core.clearToast();
     if (method === "fs.files") {
       filesCallIdx++;
       if (filesCallIdx === 1) {
-        return { cwd: "/tmp/alpha", entries: ["src/", "README.md"], total: 4, hasMore: true, truncated: false, partial: false, error: null };
+        return {
+          cwd: "/tmp/alpha",
+          entries: ["src/", "README.md"],
+          total: 4,
+          hasMore: true,
+          truncated: false,
+          partial: false,
+          error: null,
+        };
       }
       if (filesCallIdx === 2) {
         return { cwd: "/tmp/alpha", entries: [], total: 4, hasMore: true, error: "Page 2 timed out" };
@@ -3272,13 +4347,20 @@ core.clearToast();
   await flushAsync();
   await filesErrView.loadMore(filesErrCx);
   const filesErrTree = filesErrView.render(filesErrCx);
-  assert.ok(findById(filesErrTree, "keep-files-list").node, "KeepFiles keeps already-loaded virtual list visible on loadMore failure");
+  assert.ok(
+    findById(filesErrTree, "keep-files-list").node,
+    "KeepFiles keeps already-loaded virtual list visible on loadMore failure"
+  );
   assert.ok(findById(filesErrTree, "files-retry").node, "KeepFiles shows retry button when loadMore fails");
   clickElement(filesErrTree, "files-retry");
   await flushAsync();
   assert.equal(filesErrView.entries.includes("Cargo.toml"), true, "files-retry resumes append pagination cleanly");
   assert.equal(filesErrView.loadError, null, "files-retry clears loadError after append succeeds");
-  assert.equal(findById(filesErrView.render(filesErrCx), "files-retry").node, null, "files-retry removes error banner after append succeeds");
+  assert.equal(
+    findById(filesErrView.render(filesErrCx), "files-retry").node,
+    null,
+    "files-retry removes error banner after append succeeds"
+  );
   await filesErrView.openPreview("huge.bin", filesErrCx);
   assert.equal(filesErrView.fileTruncated, false, "Binary preview rejection must not stamp fileTruncated=true");
   filesErrView.close?.();
@@ -3289,7 +4371,9 @@ core.clearToast();
   host.wsMockActive = true;
   let releaseCtxResume;
   let signalCtxResumeStarted;
-  const ctxResumeStartedP = new Promise((r) => { signalCtxResumeStarted = r; });
+  const ctxResumeStartedP = new Promise((r) => {
+    signalCtxResumeStarted = r;
+  });
   host.rpcHandler = async (method) => {
     if (method === "state.snapshot") {
       return {
@@ -3297,7 +4381,16 @@ core.clearToast();
         machines: {
           "local-1": {
             projects: {},
-            threads: { tb3: { id: "tb3", spaceId: "sp1", title: "Settled Thread", settled: true, unloaded: true, unloadedAt: Date.now() - 30000 } },
+            threads: {
+              tb3: {
+                id: "tb3",
+                spaceId: "sp1",
+                title: "Settled Thread",
+                settled: true,
+                unloaded: true,
+                unloadedAt: Date.now() - 30000,
+              },
+            },
             settings: {},
           },
         },
@@ -3306,7 +4399,9 @@ core.clearToast();
     }
     if (method === "thread.resume") {
       signalCtxResumeStarted?.();
-      await new Promise((res) => { releaseCtxResume = res; });
+      await new Promise((res) => {
+        releaseCtxResume = res;
+      });
       return { argv: ["claude", "--resume", "s-ctx"], secondary_commands: [] };
     }
     return {};
@@ -3314,14 +4409,31 @@ core.clearToast();
   core.startDaemonSync();
   await flushAsync();
   await new Promise((r) => setTimeout(r, 25));
-  const { view: cmResView, cx: cmResCx, props: cmResProps } = mountView("keep-context-menu", { overlay: "ov-cm-resume-async", tabId: "tb3", spaceId: "sp1", triggerId: "hdr-more" });
+  const {
+    view: cmResView,
+    cx: cmResCx,
+    props: cmResProps,
+  } = mountView("keep-context-menu", {
+    overlay: "ov-cm-resume-async",
+    tabId: "tb3",
+    spaceId: "sp1",
+    triggerId: "hdr-more",
+  });
   const cmResTree = cmResView.render(cmResCx);
   const cmResId = collectIds(cmResTree).find((id) => id.startsWith("cm-mem-"));
   assert.ok(cmResId);
   clickElement(cmResTree, cmResId);
-  assert.equal(host.closedOverlays.includes(cmResProps.overlay), false, "cm-mem-* awaits async resumeThread before closing overlay");
+  assert.equal(
+    host.closedOverlays.includes(cmResProps.overlay),
+    false,
+    "cm-mem-* awaits async resumeThread before closing overlay"
+  );
   await ctxResumeStartedP;
-  assert.equal(host.closedOverlays.includes(cmResProps.overlay), false, "cm-mem-* stays open while thread.resume RPC is in flight");
+  assert.equal(
+    host.closedOverlays.includes(cmResProps.overlay),
+    false,
+    "cm-mem-* stays open while thread.resume RPC is in flight"
+  );
   releaseCtxResume?.();
   await flushAsync();
   await new Promise((r) => setTimeout(r, 20));
@@ -3334,7 +4446,12 @@ core.clearToast();
   seedWorkspace();
   host.wsMockActive = true;
   host.rpcHandler = async (method) => {
-    if (method === "state.snapshot") return { local_core_id: "local-1", machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } }, peers: [] };
+    if (method === "state.snapshot")
+      return {
+        local_core_id: "local-1",
+        machines: { "local-1": { snapshot: { projects: {}, threads: {}, settings: {} } } },
+        peers: [],
+      };
     return {};
   };
   const hdrSyncCx = makeCx();
@@ -3343,7 +4460,11 @@ core.clearToast();
       sleep: hdrSyncCx.sleep,
       notify() {},
     };
-    host.asyncTasks.push(Promise.resolve().then(() => fn(cAsyncNoTimer)).catch(() => {}));
+    host.asyncTasks.push(
+      Promise.resolve()
+        .then(() => fn(cAsyncNoTimer))
+        .catch(() => {})
+    );
   };
   const { view: hdrAsyncView } = (() => {
     host.props = { overlay: "self-keep-header-async-timer" };
@@ -3353,7 +4474,11 @@ core.clearToast();
   })();
   await flushAsync();
   await new Promise((r) => setTimeout(r, 25));
-  assert.equal(typeof uiMod.syncDefaultTimerProvider()?.after, "function", "startDaemonSync(cAsync) without timer.after preserves sync View timer.after");
+  assert.equal(
+    typeof uiMod.syncDefaultTimerProvider()?.after,
+    "function",
+    "startDaemonSync(cAsync) without timer.after preserves sync View timer.after"
+  );
   hdrAsyncView.close?.();
 
   // 9) Dismissing keep-context-menu while async directAsync item is in-flight prevents delayed closePopupAction + cm-pin awaits autoResume
@@ -3362,7 +4487,9 @@ core.clearToast();
   host.wsMockActive = true;
   let releasePinResume;
   let sigPinResume;
-  const pinResumeP = new Promise((r) => { sigPinResume = r; });
+  const pinResumeP = new Promise((r) => {
+    sigPinResume = r;
+  });
   host.rpcHandler = async (method) => {
     if (method === "state.snapshot") {
       return {
@@ -3370,7 +4497,16 @@ core.clearToast();
         machines: {
           "local-1": {
             projects: {},
-            threads: { tb3: { id: "tb3", spaceId: "sp1", title: "Settled Thread", settled: true, unloaded: true, unloadedAt: Date.now() - 30000 } },
+            threads: {
+              tb3: {
+                id: "tb3",
+                spaceId: "sp1",
+                title: "Settled Thread",
+                settled: true,
+                unloaded: true,
+                unloadedAt: Date.now() - 30000,
+              },
+            },
             settings: { autoResumeOnUnsettle: true },
           },
         },
@@ -3379,8 +4515,21 @@ core.clearToast();
     }
     if (method === "thread.pin") {
       sigPinResume?.();
-      await new Promise((res) => { releasePinResume = res; });
-      return { ok: true, resumed: true, thread: { id: "tb3", spaceId: "sp1", title: "Settled Thread", settled: false, unloaded: false, pinnedAt: Date.now() } };
+      await new Promise((res) => {
+        releasePinResume = res;
+      });
+      return {
+        ok: true,
+        resumed: true,
+        thread: {
+          id: "tb3",
+          spaceId: "sp1",
+          title: "Settled Thread",
+          settled: false,
+          unloaded: false,
+          pinnedAt: Date.now(),
+        },
+      };
     }
     return {};
   };
@@ -3390,20 +4539,41 @@ core.clearToast();
   core.mutateState((d) => {
     d.settings = { ...core.getSettings(), autoResumeOnUnsettle: true };
   });
-  const { view: cmPinView, cx: cmPinCx, props: cmPinProps } = mountView("keep-context-menu", { overlay: "ov-cm-dismissed", tabId: "tb3", spaceId: "sp1", triggerId: "hdr-more" });
+  const {
+    view: cmPinView,
+    cx: cmPinCx,
+    props: cmPinProps,
+  } = mountView("keep-context-menu", {
+    overlay: "ov-cm-dismissed",
+    tabId: "tb3",
+    spaceId: "sp1",
+    triggerId: "hdr-more",
+  });
   const cmPinTree = cmPinView.render(cmPinCx);
   const cmPinId = collectIds(cmPinTree).find((id) => id.startsWith("cm-pin-"));
   assert.ok(cmPinId);
   clickElement(cmPinTree, cmPinId);
   await pinResumeP;
-  assert.equal(host.closedOverlays.includes(cmPinProps.overlay), false, "cm-pin awaits async resumeThread when autoResumeOnUnsettle=true");
+  assert.equal(
+    host.closedOverlays.includes(cmPinProps.overlay),
+    false,
+    "cm-pin awaits async resumeThread when autoResumeOnUnsettle=true"
+  );
   cmPinView.close?.();
   host.props = { overlay: "ov-cm-newer" };
   releasePinResume?.();
   await flushAsync();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(host.closedOverlays.includes(cmPinProps.overlay), false, "Closed keep-context-menu ignores deferred finally closePopupAction");
-  assert.equal(host.closedOverlays.includes("ov-cm-newer"), false, "Closed keep-context-menu never closes newer overlay");
+  assert.equal(
+    host.closedOverlays.includes(cmPinProps.overlay),
+    false,
+    "Closed keep-context-menu ignores deferred finally closePopupAction"
+  );
+  assert.equal(
+    host.closedOverlays.includes("ov-cm-newer"),
+    false,
+    "Closed keep-context-menu never closes newer overlay"
+  );
   core.stopDaemonSync({ disconnect: true });
 
   host.wsMockActive = false;
@@ -3428,7 +4598,9 @@ core.clearToast();
   const bnTxt = collectText(bnView.render(bnCx)).join(" ");
   assert.ok(bnTxt.includes("Pending Approval"), `F-10: Settled banner renders live status suffix (got: ${bnTxt})`);
   bnView.close?.();
-  core.mutateState((d) => { d.threads.tb1.settled = false; });
+  core.mutateState((d) => {
+    d.threads.tb1.settled = false;
+  });
   host.panes[0].status = "idle";
   host.terminals[0].status = "idle";
   if (host.agents[0]) host.agents[0].status = "idle";
@@ -3437,32 +4609,70 @@ core.clearToast();
   const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "storage" });
   core.updateSettings({
     unloadGraceSeconds: 33,
-    worktreeCleanup: { mode: "off", worktreeOnDelete: false, worktreeOnMerge: false, worktreeSettledAfterDays: null, worktreeAfterDays: null, worktreeUnchanged: false, worktreeKeepWhen: "never" },
+    worktreeCleanup: {
+      mode: "off",
+      worktreeOnDelete: false,
+      worktreeOnMerge: false,
+      worktreeSettledAfterDays: null,
+      worktreeAfterDays: null,
+      worktreeUnchanged: false,
+      worktreeKeepWhen: "never",
+    },
   });
   const setOffTree = setView.render(setCx);
-  assert.equal(findById(setOffTree, "set-delete-now")?.node?._meta?.handlers?.click, undefined, "F-21: set-delete-now disabled (no click handler) when global=off and no overrides active");
+  assert.equal(
+    findById(setOffTree, "set-delete-now")?.node?._meta?.handlers?.click,
+    undefined,
+    "F-21: set-delete-now disabled (no click handler) when global=off and no overrides active"
+  );
   core.updateSettings({
-    worktreeCleanup: { mode: "custom", worktreeOnDelete: false, worktreeOnMerge: false, worktreeSettledAfterDays: 7, worktreeAfterDays: null, worktreeUnchanged: false, worktreeKeepWhen: "never" },
+    worktreeCleanup: {
+      mode: "custom",
+      worktreeOnDelete: false,
+      worktreeOnMerge: false,
+      worktreeSettledAfterDays: 7,
+      worktreeAfterDays: null,
+      worktreeUnchanged: false,
+      worktreeKeepWhen: "never",
+    },
   });
   const setStTree = setView.render(setCx);
   const setStIds = collectIds(setStTree);
   const setStTxt = collectText(setStTree).join(" ");
-  assert.ok(setStIds.includes("wc-keep-safe-reset"), "#3A (F-19): worktreeKeepWhen='never' renders safe reset button instead of casual segmented option");
-  assert.ok(setStTxt.includes(core.t("settings.pcSection")), "#3A (F-19): Settings -> Storage renders per-project cleanup overrides section");
+  assert.ok(
+    setStIds.includes("wc-keep-safe-reset"),
+    "#3A (F-19): worktreeKeepWhen='never' renders safe reset button instead of casual segmented option"
+  );
+  assert.ok(
+    setStTxt.includes(core.t("settings.pcSection")),
+    "#3A (F-19): Settings -> Storage renders per-project cleanup overrides section"
+  );
 
   // @peer settings baseline compares against DEFAULT_SETTINGS (10), never local (33)
   setView.targetMachine = "gpu-box";
   setView.tab = "memory";
   const setRemMemTree = setView.render(setCx);
   assert.ok(collectIds(setRemMemTree).includes("mem-unload"), "F-22: settings switched to memory tab for @peer");
-  assert.equal(findById(setRemMemTree, "reset-mem-grace")?.node ?? null, null, "F-22: unmodified @peer does NOT mark mem-grace modified when only local changed");
+  assert.equal(
+    findById(setRemMemTree, "reset-mem-grace")?.node ?? null,
+    null,
+    "F-22: unmodified @peer does NOT mark mem-grace modified when only local changed"
+  );
   setView.close?.();
   core.updateSettings({ ...core.DEFAULT_SETTINGS });
 
   // F-26: Archived count excludes pending deletion tombstones across isolates (sidebar & settings)
   const prevWsArch = host.wsMockActive;
   const prevHandlerArch = host.rpcHandler;
-  host.spaces[0].tabs.push({ id: "tb-arch-del", index: 9, name: "Deleted Arch", named: true, archived: true, active: false, settled: true });
+  host.spaces[0].tabs.push({
+    id: "tb-arch-del",
+    index: 9,
+    name: "Deleted Arch",
+    named: true,
+    archived: true,
+    active: false,
+    settled: true,
+  });
   host.wsMockActive = true;
   host.rpcHandler = async (method) => {
     if (method === "state.snapshot") {
@@ -3473,7 +4683,12 @@ core.clearToast();
             head_seq: 99,
             projects: {},
             threads: {
-              "tb-arch-keep": { id: "tb-arch-keep", spaceId: "sp-x", title: "Kept Arch", archivedAt: Date.now() - 1000 },
+              "tb-arch-keep": {
+                id: "tb-arch-keep",
+                spaceId: "sp-x",
+                title: "Kept Arch",
+                archivedAt: Date.now() - 1000,
+              },
             },
             deleted_tabs: ["tb-arch-del"],
             settings: {},
@@ -3489,21 +4704,40 @@ core.clearToast();
     await flushAsync();
     await new Promise((r) => setTimeout(r, 15));
   }
-  assert.equal(Boolean(host.shared.get("keep.pendingDeletedTabs")?.["tb-arch-del"]), true, "F-26: deleted_tabs mirrored into shared keep.pendingDeletedTabs across isolates");
+  assert.equal(
+    Boolean(host.shared.get("keep.pendingDeletedTabs")?.["tb-arch-del"]),
+    true,
+    "F-26: deleted_tabs mirrored into shared keep.pendingDeletedTabs across isolates"
+  );
   core.mutateState((d) => {
-    d.threads["tb-arch-del"] = { id: "tb-arch-del", spaceId: "sp-x", title: "Deleted Arch", archivedAt: Date.now() - 1000 };
+    d.threads["tb-arch-del"] = {
+      id: "tb-arch-del",
+      spaceId: "sp-x",
+      title: "Deleted Arch",
+      archivedAt: Date.now() - 1000,
+    };
   });
   const { view: setArchView, cx: setArchCx } = mountView("keep-settings", { tab: "archived" });
   const setArchTree = setArchView.render(setArchCx);
   const setArchIds = collectIds(setArchTree);
   const setArchTxt = collectText(setArchTree).join(" ");
-  assert.ok(setArchIds.includes("arch-rest-tb-arch-keep") && !setArchIds.includes("arch-rest-tb-arch-del"), "F-26: keep-settings archived hides pending deletion tombstone");
-  assert.ok(setArchTxt.includes("Kept Arch") && !setArchTxt.includes("Deleted Arch"), "F-26: keep-settings archived renders only Kept Arch");
+  assert.ok(
+    setArchIds.includes("arch-rest-tb-arch-keep") && !setArchIds.includes("arch-rest-tb-arch-del"),
+    "F-26: keep-settings archived hides pending deletion tombstone"
+  );
+  assert.ok(
+    setArchTxt.includes("Kept Arch") && !setArchTxt.includes("Deleted Arch"),
+    "F-26: keep-settings archived renders only Kept Arch"
+  );
   const { view: sbArchView, cx: sbArchCx } = mountView("keep-sidebar");
   sbArchView._modelCache = null;
   const sbArchTree = sbArchView.render(sbArchCx);
   const sbArchTip = collectText(findById(sbArchTree, "sb-footer-arch")?.node || {}).join(" ");
-  assert.equal(sbArchTip.trim(), "1", `F-26: keep-sidebar archived badge excludes pending deletion tombstone (got: ${sbArchTip})`);
+  assert.equal(
+    sbArchTip.trim(),
+    "1",
+    `F-26: keep-sidebar archived badge excludes pending deletion tombstone (got: ${sbArchTip})`
+  );
   sbArchView.close?.();
   setArchView.close?.();
   core.mutateState((d) => {
@@ -3519,7 +4753,9 @@ core.clearToast();
   let resolveDiff;
   host.rpcHandler = async (method) => {
     if (method === "git.diff") {
-      return await new Promise((r) => { resolveDiff = r; });
+      return await new Promise((r) => {
+        resolveDiff = r;
+      });
     }
     return {};
   };
@@ -3527,7 +4763,10 @@ core.clearToast();
   const { view: dfView, cx: dfCx } = mountView("keep-diff");
   dfView.refresh(dfCx);
   const dfLoadingTxt = collectText(dfView.render(dfCx)).join(" ");
-  assert.ok(dfLoadingTxt.includes(core.t("diff.loading")), "F-29: keep-diff shows diff.loading while initial RPC is in flight");
+  assert.ok(
+    dfLoadingTxt.includes(core.t("diff.loading")),
+    "F-29: keep-diff shows diff.loading while initial RPC is in flight"
+  );
   clickElement(dfView.render(dfCx), "diff-refresh"); // must re-issue without dropping!
   resolveDiff?.({ isGit: true, branch: "main", stat: "1 file changed", diff: "+a", files: ["a.js"], truncated: false });
   await flushAsync();
@@ -3547,21 +4786,55 @@ core.clearToast();
 
   const keysLinux = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.linux.json"), "utf8"));
   const keysMac = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "keys.macos.json"), "utf8"));
-  assert.equal(keysLinux["layout:keep"]["alt-,"], "mod.open:keep-settings", "#2A (F-31): Linux binds alt-, to keep-settings");
-  assert.equal(keysLinux["layout:keep"]["f2"], "keep-header.rename_thread", "#2A (F-34): Linux binds F2 to keep-header.rename_thread");
-  assert.equal(keysMac["layout:keep"]["cmd-shift-r"], "keep-header.rename_thread", "#2A (F-34): macOS binds cmd-shift-r to keep-header.rename_thread");
+  assert.equal(
+    keysLinux["layout:keep"]["alt-,"],
+    "mod.open:keep-settings",
+    "#2A (F-31): Linux binds alt-, to keep-settings"
+  );
+  assert.equal(
+    keysLinux["layout:keep"]["f2"],
+    "keep-header.rename_thread",
+    "#2A (F-34): Linux binds F2 to keep-header.rename_thread"
+  );
+  assert.equal(
+    keysMac["layout:keep"]["cmd-shift-r"],
+    "keep-header.rename_thread",
+    "#2A (F-34): macOS binds cmd-shift-r to keep-header.rename_thread"
+  );
 
   // F-33: keep-new-thread populates branch quick-picks when worktree mode is active
   host.wsMockActive = true;
   host.rpcHandler = async (method) => {
-    if (method === "fs.stat") return { path: "/tmp/alpha", expanded: "/tmp/alpha", canonical: "/tmp/alpha", exists: true, isDir: true, home: "/Users/tester" };
-    if (method === "git.refresh") return { git: [{ cwd: "/tmp/alpha", isGit: true, branch: "main", root: "/tmp/alpha" }] };
-    if (method === "fs.branches") return { ok: true, isGit: true, current: "main", defaultBranch: "main", branches: [{ name: "main", kind: "local", isCurrent: true }, { name: "upstream/feature", kind: "remote", remote: "upstream" }] };
+    if (method === "fs.stat")
+      return {
+        path: "/tmp/alpha",
+        expanded: "/tmp/alpha",
+        canonical: "/tmp/alpha",
+        exists: true,
+        isDir: true,
+        home: "/Users/tester",
+      };
+    if (method === "git.refresh")
+      return { git: [{ cwd: "/tmp/alpha", isGit: true, branch: "main", root: "/tmp/alpha" }] };
+    if (method === "fs.branches")
+      return {
+        ok: true,
+        isGit: true,
+        current: "main",
+        defaultBranch: "main",
+        branches: [
+          { name: "main", kind: "local", isCurrent: true },
+          { name: "upstream/feature", kind: "remote", remote: "upstream" },
+        ],
+      };
     return {};
   };
   core.registerProject({ name: "alpha", folder: "/tmp/alpha", machine: null });
   core.mutateState((d) => {
-    d.gitCache = { ...(d.gitCache || {}), "local::/tmp/alpha": { cwd: "/tmp/alpha", isGit: true, branch: "main", checkedAt: Date.now() } };
+    d.gitCache = {
+      ...(d.gitCache || {}),
+      "local::/tmp/alpha": { cwd: "/tmp/alpha", isGit: true, branch: "main", checkedAt: Date.now() },
+    };
   });
   const { view: ntView, cx: ntCx } = mountView("keep-new-thread", { projectSpaceId: "sp1", folder: "/tmp/alpha" });
   ntView.isScratch = false;
@@ -3571,25 +4844,48 @@ core.clearToast();
   await flushAsync();
   clickElement(ntView.render(ntCx), "nt-mode-worktree");
   const ntTree = ntView.render(ntCx);
-  assert.ok(collectIds(ntTree).includes("nt-branch-opt-1"), `F-33: keep-new-thread renders branch quick-pick options (got branches=${JSON.stringify(ntView.branches)}, isScratch=${ntView.isScratch}, isGit=${ntView.isGit})`);
+  assert.ok(
+    collectIds(ntTree).includes("nt-branch-opt-1"),
+    `F-33: keep-new-thread renders branch quick-pick options (got branches=${JSON.stringify(ntView.branches)}, isScratch=${ntView.isScratch}, isGit=${ntView.isGit})`
+  );
   clickElement(ntTree, "nt-branch-opt-1");
-  assert.equal(ntView.branchInput.value(), "upstream/feature", "F-33: clicking remote branch pick populates branchInput");
+  assert.equal(
+    ntView.branchInput.value(),
+    "upstream/feature",
+    "F-33: clicking remote branch pick populates branchInput"
+  );
   ntView.close?.();
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
 
   // F-34: keep-context-menu inline rename for both active and inactive threads (releases FocusHandle/InputState cleanly)
-  const { view: cmRenView, cx: cmRenCx } = mountView("keep-context-menu", { overlay: "ov-cm-ren", tabId: "tb3", spaceId: "sp1", triggerId: "hdr-more" });
+  const { view: cmRenView, cx: cmRenCx } = mountView("keep-context-menu", {
+    overlay: "ov-cm-ren",
+    tabId: "tb3",
+    spaceId: "sp1",
+    triggerId: "hdr-more",
+  });
   const cmRenTree1 = cmRenView.render(cmRenCx);
   const cmRenBtnId = collectIds(cmRenTree1).find((id) => id.startsWith("cm-rename-"));
   assert.ok(cmRenBtnId, "F-34: keep-context-menu includes rename button for inactive tab tb3");
   clickElement(cmRenTree1, cmRenBtnId);
-  assert.equal(host.closedOverlays.includes("ov-cm-ren"), false, "F-34: keepOpen inline rename keeps context menu open");
-  assert.ok(collectIds(cmRenView.render(cmRenCx)).includes("cm-thread-rename-ok"), "F-34: keep-context-menu shows inline cm-thread-rename-ok control");
+  assert.equal(
+    host.closedOverlays.includes("ov-cm-ren"),
+    false,
+    "F-34: keepOpen inline rename keeps context menu open"
+  );
+  assert.ok(
+    collectIds(cmRenView.render(cmRenCx)).includes("cm-thread-rename-ok"),
+    "F-34: keep-context-menu shows inline cm-thread-rename-ok control"
+  );
   assert.ok(cmRenView.renameInput, "F-34: startThreadRename creates renameInput");
   cmRenView.renameInput.set_value("Inactive Renamed Title");
   cmRenView.renameInput.emit("submit", {}, cmRenCx);
-  assert.equal(core.getState().threads.tb3?.title, "Inactive Renamed Title", "F-34: context menu inline rename updates inactive thread title");
+  assert.equal(
+    core.getState().threads.tb3?.title,
+    "Inactive Renamed Title",
+    "F-34: context menu inline rename updates inactive thread title"
+  );
   cmRenView.close?.();
 
   // F-36: keep-new-project unchecked 14x14 open-after-add square
@@ -3649,8 +4945,15 @@ core.clearToast();
       title: "Layout changed elsewhere",
       body: "The other screen's layout is shown.",
     });
-    assert.ok(host.closedOverlays.includes("ov-toast-sup"), "keep-toast immediately closes Keep-authored 'Layout changed elsewhere' toast");
-    assert.equal(collectIds(ktSupView.render(ktSupCx)).includes("keep-toast"), false, "suppressed keep-toast renders empty");
+    assert.ok(
+      host.closedOverlays.includes("ov-toast-sup"),
+      "keep-toast immediately closes Keep-authored 'Layout changed elsewhere' toast"
+    );
+    assert.equal(
+      collectIds(ktSupView.render(ktSupCx)).includes("keep-toast"),
+      false,
+      "suppressed keep-toast renders empty"
+    );
     ktSupView.close?.();
 
     const { view: ktNormView, cx: ktNormCx } = mountView("keep-toast", {
@@ -3659,7 +4962,10 @@ core.clearToast();
       body: "What changed",
     });
     const ktNormTree = ktNormView.render(ktNormCx);
-    assert.ok(collectText(ktNormTree).join(" ").includes("Updated to 0.1.18"), "keep-toast renders non-suppressed toast title");
+    assert.ok(
+      collectText(ktNormTree).join(" ").includes("Updated to 0.1.18"),
+      "keep-toast renders non-suppressed toast title"
+    );
     clickElement(ktNormTree, "keep-toast");
     assert.ok(host.closedOverlays.includes("ov-toast-norm"), "clicking keep-toast closes overlay");
     ktNormView.close?.();
@@ -3671,7 +4977,10 @@ core.clearToast();
     });
     const ktLoginTree = ktLoginView.render(ktLoginCx);
     clickElement(ktLoginTree, "toast-login-copy");
-    assert.ok(host.clipboard.includes("hc machine login gpu-box"), "keep-toast login copy button copies hc machine login cmd");
+    assert.ok(
+      host.clipboard.includes("hc machine login gpu-box"),
+      "keep-toast login copy button copies hc machine login cmd"
+    );
     ktLoginView.close?.();
 
     host.shared.set("keep.lastDocWrite", null);
@@ -3680,11 +4989,22 @@ core.clearToast();
       title: "Layout changed elsewhere",
       body: "The other screen's layout is shown.",
     });
-    assert.equal(collectIds(ktGenView.render(ktGenCx)).includes("keep-toast"), false, "keep-toast waits quietly during 180ms grace check");
+    assert.equal(
+      collectIds(ktGenView.render(ktGenCx)).includes("keep-toast"),
+      false,
+      "keep-toast waits quietly during 180ms grace check"
+    );
     await new Promise((r) => setTimeout(r, 230));
     await flushAsync();
-    assert.equal(host.closedOverlays.includes("ov-toast-gen"), false, "genuine 'Layout changed elsewhere' toast is NOT suppressed after grace");
-    assert.ok(collectIds(ktGenView.render(ktGenCx)).includes("keep-toast"), "genuine 'Layout changed elsewhere' toast renders after grace");
+    assert.equal(
+      host.closedOverlays.includes("ov-toast-gen"),
+      false,
+      "genuine 'Layout changed elsewhere' toast is NOT suppressed after grace"
+    );
+    assert.ok(
+      collectIds(ktGenView.render(ktGenCx)).includes("keep-toast"),
+      "genuine 'Layout changed elsewhere' toast renders after grace"
+    );
     ktGenView.close?.();
 
     // F-33 keep_popup_escape action across keep-project-filter, keep-snooze, keep-context-menu
@@ -3696,14 +5016,19 @@ core.clearToast();
       triggerId: "sb-filter-proj",
     });
     assert.ok(
-      host.boundKeys.some((k) => k.keystroke === "escape" && k.action === "keep_popup_escape" && k.context === "KeepPopup"),
+      host.boundKeys.some(
+        (k) => k.keystroke === "escape" && k.action === "keep_popup_escape" && k.context === "KeepPopup"
+      ),
       "F-33: popup binds escape -> keep_popup_escape in KeepPopup context"
     );
     const pfEscTree = pfEscView.render(pfEscCx);
     assert.equal(pfEscTree._meta?.props?.keyContext, "KeepPopup");
     pfEscTree._meta.handlers.action_keep_popup_escape({}, pfEscCx);
     assert.ok(host.closedOverlays.includes("ov-pf-esc"), "F-33: keep_popup_escape closes keep-project-filter");
-    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"), "F-33: keep_popup_escape on project-filter restores search focus");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"),
+      "F-33: keep_popup_escape on project-filter restores search focus"
+    );
     pfEscView.close?.();
 
     host.runs.length = 0;
@@ -3714,7 +5039,10 @@ core.clearToast();
     });
     snzEscView.render(snzEscCx)._meta.handlers.action_keep_popup_escape({}, snzEscCx);
     assert.ok(host.closedOverlays.includes("ov-snz-esc"), "F-33: keep_popup_escape closes keep-snooze");
-    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"), "F-33: keep_popup_escape on keep-snooze restores search focus");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"),
+      "F-33: keep_popup_escape on keep-snooze restores search focus"
+    );
     snzEscView.close?.();
 
     host.runs.length = 0;
@@ -3728,7 +5056,10 @@ core.clearToast();
     });
     cmProjEscView.render(cmProjEscCx)._meta.handlers.action_keep_popup_escape({}, cmProjEscCx);
     assert.ok(host.closedOverlays.includes("ov-cm-proj-esc"), "F-33: keep_popup_escape closes project context menu");
-    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"), "F-33: keep_popup_escape on project menu restores search focus");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"),
+      "F-33: keep_popup_escape on project menu restores search focus"
+    );
     cmProjEscView.close?.();
 
     core.setUi({ searchQuery: "beta" });
@@ -3741,16 +5072,30 @@ core.clearToast();
     });
     const cmRenIdEsc = collectIds(cmThreadEscView.render(cmThreadEscCx)).find((id) => id.startsWith("cm-rename-"));
     clickElement(cmThreadEscView.render(cmThreadEscCx), cmRenIdEsc);
-    assert.ok(cmThreadEscView._threadRenameActive && cmThreadEscView.renameInput, "inline rename active before Escape #1");
-    assert.equal(typeof cmThreadEscView.renameInput.is_focused, "undefined", "MockInputState matches gpui-kit.d.ts without is_focused()");
+    assert.ok(
+      cmThreadEscView._threadRenameActive && cmThreadEscView.renameInput,
+      "inline rename active before Escape #1"
+    );
+    assert.equal(
+      typeof cmThreadEscView.renameInput.is_focused,
+      "undefined",
+      "MockInputState matches gpui-kit.d.ts without is_focused()"
+    );
     cmThreadEscView.render(cmThreadEscCx)._meta.handlers.keydown({ key: "down", modifiers: {} }, cmThreadEscCx);
     assert.equal(cmThreadEscView.at, 0, "ArrowDown while inline rename InputState focused does not move menu cursor");
     cmThreadEscView.render(cmThreadEscCx)._meta.handlers.action_keep_popup_escape({}, cmThreadEscCx);
     assert.equal(cmThreadEscView._threadRenameActive, false, "Escape during inline rename cancels rename cleanly");
-    assert.equal(host.closedOverlays.includes("ov-cm-thread-esc"), false, "Escape cancelling inline rename keeps context menu open");
+    assert.equal(
+      host.closedOverlays.includes("ov-cm-thread-esc"),
+      false,
+      "Escape cancelling inline rename keeps context menu open"
+    );
     cmThreadEscView.render(cmThreadEscCx)._meta.handlers.action_keep_popup_escape({}, cmThreadEscCx);
     assert.ok(host.closedOverlays.includes("ov-cm-thread-esc"), "F-33: second Escape closes thread context menu");
-    assert.ok(host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"), "F-33: closing thread context menu restores search focus");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "keep-sidebar.focus_search"),
+      "F-33: closing thread context menu restores search focus"
+    );
     cmThreadEscView.close?.();
     core.setUi({ searchQuery: "" });
 
@@ -3897,7 +5242,11 @@ core.clearToast();
       };
       core.stopDaemonSync({ disconnect: true });
       const { view: khRetView, cx: khRetCx } = mountView("keep-header");
-      for (let i = 0; i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap); i++) {
+      for (
+        let i = 0;
+        i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap);
+        i++
+      ) {
         await flushAsync();
         await new Promise((r) => setTimeout(r, 10));
       }
@@ -3906,7 +5255,11 @@ core.clearToast();
 
       const unloadRes = await core.unloadThread("qa-peer/tb-r", true);
       assert.equal(unloadRes, true, "explicit unloadThread succeeds cleanly");
-      assert.equal(host.shared.get("keep.focusRetain")?.tabId, "qa-peer/tb-r", "explicit unload arms cross-isolate focusRetain");
+      assert.equal(
+        host.shared.get("keep.focusRetain")?.tabId,
+        "qa-peer/tb-r",
+        "explicit unload arms cross-isolate focusRetain"
+      );
 
       // Simulate herdr-app terminal_ended bounce to local unread alpha BEFORE mirror_sync pulls keep-dormant
       host.spaces = [localAlphaUnread];
@@ -3916,7 +5269,11 @@ core.clearToast();
       host.runs.length = 0;
       khRetView.render(khRetCx);
       await flushAsync();
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "keep-header preserves alpha unread during transient unload bounce");
+      assert.equal(
+        core.getState().threads["tb-alpha-unr"]?.unread,
+        true,
+        "keep-header preserves alpha unread during transient unload bounce"
+      );
 
       // Simulate mirror_sync restoring qa-peer/tb-r with keep-dormant -> keep-header syncHostChrome restores focus
       host.spaces = [localAlphaUnread, peerSpace];
@@ -3955,13 +5312,21 @@ core.clearToast();
         },
       });
       await flushAsync();
-      assert.equal(host.shared.get("keep.focusRetain")?.tabId, "qa-peer/tb-r", "Ordering 2A: state.patch arms focusRetain while tab focused");
+      assert.equal(
+        host.shared.get("keep.focusRetain")?.tabId,
+        "qa-peer/tb-r",
+        "Ordering 2A: state.patch arms focusRetain while tab focused"
+      );
       host.spaces = [localAlphaUnread];
       host.panes = [liveAlphaPane];
       host.focused = { space: "sp-alpha-unr", tab: "tb-alpha-unr", pane: "p-alpha-unr" };
       khRetView.render(khRetCx);
       await flushAsync();
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "Ordering 2A preserves alpha unread during bounce");
+      assert.equal(
+        core.getState().threads["tb-alpha-unr"]?.unread,
+        true,
+        "Ordering 2A preserves alpha unread during bounce"
+      );
       host.spaces = [localAlphaUnread, peerSpace];
       host.panes = [liveAlphaPane, dormantPeerPane];
       host.runs.length = 0;
@@ -4027,7 +5392,11 @@ core.clearToast();
       host.shared.set("keep.focusTrack", null);
       host.shared.set("keep.lastUserSelect", null);
       const { view: khRetryView, cx: khRetryCx } = mountView("keep-header");
-      for (let i = 0; i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap); i++) {
+      for (
+        let i = 0;
+        i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap);
+        i++
+      ) {
         await flushAsync();
         await new Promise((r) => setTimeout(r, 10));
       }
@@ -4067,7 +5436,11 @@ core.clearToast();
       host.shared.set("keep.focusTrack", null);
       core.stopDaemonSync({ disconnect: true });
       const { view: khCasView, cx: khCasCx } = mountView("keep-header");
-      for (let i = 0; i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap); i++) {
+      for (
+        let i = 0;
+        i < 40 && (!core.isDaemonConnected() || !core.getState().threads["qa-peer/tb-r"]?.fromSnap);
+        i++
+      ) {
         await flushAsync();
         await new Promise((r) => setTimeout(r, 10));
       }
@@ -4185,7 +5558,12 @@ core.clearToast();
 
     const seedDualFocusSpaces = ({ peerDormant = false, peerPresent = true } = {}) => {
       host.spaces = [
-        { id: "sp-alpha", name: "Alpha", active: false, tabs: [{ id: "tb-alpha-unr", active: false, title: "Alpha Unread" }] },
+        {
+          id: "sp-alpha",
+          name: "Alpha",
+          active: false,
+          tabs: [{ id: "tb-alpha-unr", active: false, title: "Alpha Unread" }],
+        },
         {
           id: "sp-peer",
           name: "qa-peer",
@@ -4197,7 +5575,11 @@ core.clearToast();
       host.panes = [
         { pane: "p-a", tab: "tb-alpha-unr", terminal: "term-a" },
         ...(peerPresent
-          ? [peerDormant ? { pane: "p-dorm-r", tab: "qa-peer/tb-r", mod: "keep-dormant" } : { pane: "p-r", tab: "qa-peer/tb-r", terminal: "term-r" }]
+          ? [
+              peerDormant
+                ? { pane: "p-dorm-r", tab: "qa-peer/tb-r", mod: "keep-dormant" }
+                : { pane: "p-r", tab: "qa-peer/tb-r", terminal: "term-r" },
+            ]
           : []),
       ];
       host.terminals = [
@@ -4277,14 +5659,28 @@ core.clearToast();
           machine: "qa-peer",
           kind: "upsert_thread",
           entity_id: "tb-r",
-          payload: { id: "tb-r", spaceId: "sp-peer", title: "Remote Peer", unloaded: true, settled: false, snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" } },
+          payload: {
+            id: "tb-r",
+            spaceId: "sp-peer",
+            title: "Remote Peer",
+            unloaded: true,
+            settled: false,
+            snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" },
+          },
         },
       });
       await flushAsync();
       kh4.render(cx4);
       await flushAsync();
-      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), "1B-4: focus restored to qa-peer/tb-r");
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-4: alpha.unread stays true across focus bounce");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        "1B-4: focus restored to qa-peer/tb-r"
+      );
+      assert.equal(
+        core.getState().threads["tb-alpha-unr"]?.unread,
+        true,
+        "1B-4: alpha.unread stays true across focus bounce"
+      );
       kh4.close?.();
 
       // 1B-5: Cycle 2 race — bounce + state.patch(unloaded: true) arrive BEFORE KeepHeader.render()
@@ -4314,14 +5710,28 @@ core.clearToast();
           machine: "qa-peer",
           kind: "upsert_thread",
           entity_id: "tb-r",
-          payload: { id: "tb-r", spaceId: "sp-peer", title: "Remote Peer", unloaded: true, settled: false, snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" } },
+          payload: {
+            id: "tb-r",
+            spaceId: "sp-peer",
+            title: "Remote Peer",
+            unloaded: true,
+            settled: false,
+            snapshot: { machine: "qa-peer", agent: "claude", title: "Remote Peer" },
+          },
         },
       });
       await flushAsync();
-      assert.equal(host.shared.get("keep.focusRetain")?.tabId, "qa-peer/tb-r", "1B-5: applyStatePatchEvent arms focusRetain even when bounce happened before render");
+      assert.equal(
+        host.shared.get("keep.focusRetain")?.tabId,
+        "qa-peer/tb-r",
+        "1B-5: applyStatePatchEvent arms focusRetain even when bounce happened before render"
+      );
       kh5.render(cx5);
       await flushAsync();
-      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), "1B-5: Cycle 2 race restores qa-peer/tb-r");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        "1B-5: Cycle 2 race restores qa-peer/tb-r"
+      );
       assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-5: Cycle 2 race preserves alpha.unread");
       kh5.close?.();
 
@@ -4344,8 +5754,15 @@ core.clearToast();
       // NOTE: threads["qa-peer/tb-r"].unloaded is STILL false (state.patch hasn't arrived yet)
       kh6a.render(cx6a);
       await flushAsync();
-      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), "1B-6A: pre-patch keep-dormant bounce auto-arms and restores focus");
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-6A: pre-patch bounce protects alpha.unread");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        "1B-6A: pre-patch keep-dormant bounce auto-arms and restores focus"
+      );
+      assert.equal(
+        core.getState().threads["tb-alpha-unr"]?.unread,
+        true,
+        "1B-6A: pre-patch bounce protects alpha.unread"
+      );
       kh6a.close?.();
 
       // 1B-6B: Temporary vanish hold + 100ms retry timer preserved across identical syncSig + notify() fires
@@ -4381,13 +5798,23 @@ core.clearToast();
       host.focused = { space: "sp-alpha", tab: "tb-alpha-unr", pane: "p-a" };
       kh6b.render(cx6b);
       await flushAsync();
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-6B: vanish hold suppresses markTabSeen on alpha");
+      assert.equal(
+        core.getState().threads["tb-alpha-unr"]?.unread,
+        true,
+        "1B-6B: vanish hold suppresses markTabSeen on alpha"
+      );
       assert.equal(kh6b._focusHoldActive, true, "1B-6B: _focusHoldActive set during vanish hold");
-      assert.ok(kh6b._cancelFocusRetainTimer && vanishTimers.length === 1 && vanishTimers[0].ms === 100, "1B-6B: 100ms retry timer scheduled");
+      assert.ok(
+        kh6b._cancelFocusRetainTimer && vanishTimers.length === 1 && vanishTimers[0].ms === 100,
+        "1B-6B: 100ms retry timer scheduled"
+      );
       // Second render with identical syncSig must NOT cancel the hold timer
       kh6b.render(cx6b);
       await flushAsync();
-      assert.ok(kh6b._cancelFocusRetainTimer, "1B-6B: identical syncSig preserves _cancelFocusRetainTimer while _focusHoldActive");
+      assert.ok(
+        kh6b._cancelFocusRetainTimer,
+        "1B-6B: identical syncSig preserves _cancelFocusRetainTimer while _focusHoldActive"
+      );
       const prevNotify6b = notifyCount6b;
       vanishTimers.pop().fn();
       assert.equal(kh6b._cancelFocusRetainTimer, null, "1B-6B: firing 100ms timer clears handle");
@@ -4419,9 +5846,20 @@ core.clearToast();
       kh6c.render(cx6c);
       await flushAsync();
       await new Promise((r) => setTimeout(r, 20));
-      assert.equal(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), false, "1B-6C Part 1: manual selectThread never snaps back to dormant peer");
-      assert.ok(markSeenCalls1b.some((c) => c.tab_id === "tb-alpha-unr"), "1B-6C Part 1: manual switch sent mark_seen RPC");
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, false, "1B-6C Part 1: manual switch clears alpha.unread");
+      assert.equal(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        false,
+        "1B-6C Part 1: manual selectThread never snaps back to dormant peer"
+      );
+      assert.ok(
+        markSeenCalls1b.some((c) => c.tab_id === "tb-alpha-unr"),
+        "1B-6C Part 1: manual switch sent mark_seen RPC"
+      );
+      assert.equal(
+        core.getState().threads["tb-alpha-unr"]?.unread,
+        false,
+        "1B-6C Part 1: manual switch clears alpha.unread"
+      );
 
       // Part 2: Native pane switch without lastUserSelect once already settled on dormant tab
       mockAlphaUnread1b = true;
@@ -4445,9 +5883,20 @@ core.clearToast();
       kh6c.render(cx6c);
       await flushAsync();
       await new Promise((r) => setTimeout(r, 20));
-      assert.equal(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), false, "1B-6C Part 2: native switch from dormant tab does not snap back");
-      assert.ok(markSeenCalls1b.some((c) => c.tab_id === "tb-alpha-unr"), "1B-6C Part 2: native switch sent mark_seen RPC");
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, false, "1B-6C Part 2: native switch clears alpha.unread");
+      assert.equal(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        false,
+        "1B-6C Part 2: native switch from dormant tab does not snap back"
+      );
+      assert.ok(
+        markSeenCalls1b.some((c) => c.tab_id === "tb-alpha-unr"),
+        "1B-6C Part 2: native switch sent mark_seen RPC"
+      );
+      assert.equal(
+        core.getState().threads["tb-alpha-unr"]?.unread,
+        false,
+        "1B-6C Part 2: native switch clears alpha.unread"
+      );
       kh6c.close?.();
 
       // 1B-7: state.snapshot transition unloaded false -> true retains focus & protects alpha.unread
@@ -4480,15 +5929,28 @@ core.clearToast();
         },
       });
       await flushAsync();
-      assert.equal(host.shared.get("keep.focusRetain")?.tabId, "qa-peer/tb-r", "1B-7: applySingleMachineSnapshot arms focusRetain on state.snapshot unload");
+      assert.equal(
+        host.shared.get("keep.focusRetain")?.tabId,
+        "qa-peer/tb-r",
+        "1B-7: applySingleMachineSnapshot arms focusRetain on state.snapshot unload"
+      );
       kh7.render(cx7);
       await flushAsync();
-      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"), "1B-7: state.snapshot unload restores focus to qa-peer/tb-r");
-      assert.equal(core.getState().threads["tb-alpha-unr"]?.unread, true, "1B-7: state.snapshot unload preserves alpha.unread");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-r"),
+        "1B-7: state.snapshot unload restores focus to qa-peer/tb-r"
+      );
+      assert.equal(
+        core.getState().threads["tb-alpha-unr"]?.unread,
+        true,
+        "1B-7: state.snapshot unload preserves alpha.unread"
+      );
       assert.equal(markSeenCalls1b.length, 0, "1B-7: zero mark_seen RPCs on snapshot unload bounce");
       kh7.close?.();
 
-      console.log("PASS 1B-4..1B-7: alpha.unread protection, Cycle 2 race, pre-patch/vanish hold, manual switch, state.snapshot unload focus retention");
+      console.log(
+        "PASS 1B-4..1B-7: alpha.unread protection, Cycle 2 race, pre-patch/vanish hold, manual switch, state.snapshot unload focus retention"
+      );
     } finally {
       core.stopDaemonSync({ disconnect: true });
       host.wsMockActive = savedWsActive;
@@ -4521,11 +5983,32 @@ core.clearToast();
     const savedOutbox = host.shared.get("keep.rpcOutbox");
 
     const seed1eThreads = () => ({
-      "tb-1e-dorm": { id: "tb-1e-dorm", spaceId: "sp-1e", title: "Dormant", settled: false, unloaded: true, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" } },
-      "tb-1e-stl": { id: "tb-1e-stl", spaceId: "sp-1e", title: "Settled Unloaded", settled: true, unloaded: true, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Settled Unloaded" } },
+      "tb-1e-dorm": {
+        id: "tb-1e-dorm",
+        spaceId: "sp-1e",
+        title: "Dormant",
+        settled: false,
+        unloaded: true,
+        snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" },
+      },
+      "tb-1e-stl": {
+        id: "tb-1e-stl",
+        spaceId: "sp-1e",
+        title: "Settled Unloaded",
+        settled: true,
+        unloaded: true,
+        snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Settled Unloaded" },
+      },
       "tb-1e-live": { id: "tb-1e-live", spaceId: "sp-1e", title: "Live Idle", settled: false, unloaded: false },
       "tb-1e-del": { id: "tb-1e-del", spaceId: "sp-1e", title: "To Delete", settled: false, unloaded: true },
-      "tb-1e-err": { id: "tb-1e-err", spaceId: "sp-1e", title: "Error Rollback", settled: true, unloaded: true, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Error Rollback" } },
+      "tb-1e-err": {
+        id: "tb-1e-err",
+        spaceId: "sp-1e",
+        title: "Error Rollback",
+        settled: true,
+        unloaded: true,
+        snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Error Rollback" },
+      },
     });
 
     const reset1eWorkspace = () => {
@@ -4586,15 +6069,30 @@ core.clearToast();
       assert.equal(u1, true);
       assert.equal(un1, true);
       assert.equal(del1, true);
-      assert.equal(directRpcs.length, 0, "1E-a: transient caller executes ZERO direct daemon RPCs when keep-header owns daemon sync");
-      assert.ok(host.runs.filter((r) => r.cmd === "keep-header.flush_actions").length >= 4, "1E-a: wakes keep-header.flush_actions");
+      assert.equal(
+        directRpcs.length,
+        0,
+        "1E-a: transient caller executes ZERO direct daemon RPCs when keep-header owns daemon sync"
+      );
+      assert.ok(
+        host.runs.filter((r) => r.cmd === "keep-header.flush_actions").length >= 4,
+        "1E-a: wakes keep-header.flush_actions"
+      );
       // Projection makes tb-1e-stl look unloaded=false in getState(), while raw state preserves unloaded=true
       assert.equal(core.getState().threads["tb-1e-stl"]?.unloaded, false);
-      assert.equal(host.shared.get("keep.state")?.threads["tb-1e-stl"]?.unloaded, true, "1E-a: rawDomainState retains unloaded=true despite resumingByTab projection");
+      assert.equal(
+        host.shared.get("keep.state")?.threads["tb-1e-stl"]?.unloaded,
+        true,
+        "1E-a: rawDomainState retains unloaded=true despite resumingByTab projection"
+      );
 
       const queuedActions = [...(host.shared.get("keep.rpcActions") || [])];
       assert.equal(queuedActions.length, 4, "1E-a: all 4 lifecycle actions queued in keep.rpcActions");
-      assert.equal("_delegatedFromUi" in (queuedActions.find((a) => a.kind === "resume")?.opts || {}), false, "1E-a: queued resume opts exclude _delegatedFromUi");
+      assert.equal(
+        "_delegatedFromUi" in (queuedActions.find((a) => a.kind === "resume")?.opts || {}),
+        false,
+        "1E-a: queued resume opts exclude _delegatedFromUi"
+      );
 
       // 1E-b: Owner KeepHeader flushes delegated actions, strips _delegatedFromUi, honors rawDomainState, and rolls back errors
       const ownerRpcs = [];
@@ -4625,7 +6123,11 @@ core.clearToast();
             throw err;
           }
           if (params?.tab_id === "tb-1e-stl") {
-            return { ok: true, resumed: true, thread: { ...seed1eThreads()["tb-1e-stl"], settled: false, unloaded: false } };
+            return {
+              ok: true,
+              resumed: true,
+              thread: { ...seed1eThreads()["tb-1e-stl"], settled: false, unloaded: false },
+            };
           }
           return {};
         }
@@ -4646,7 +6148,11 @@ core.clearToast();
         if (d.threads["tb-1e-stl"]) d.threads["tb-1e-stl"].settled = false;
       });
       core.mutateUi((u) => {
-        u.resumingByTab = { ...(u.resumingByTab || {}), "tb-1e-stl": { dormantPane: "p-1e-stl", startedAt: Date.now() }, "tb-1e-dorm": { dormantPane: "p-1e-dorm", startedAt: Date.now() } };
+        u.resumingByTab = {
+          ...(u.resumingByTab || {}),
+          "tb-1e-stl": { dormantPane: "p-1e-stl", startedAt: Date.now() },
+          "tb-1e-dorm": { dormantPane: "p-1e-dorm", startedAt: Date.now() },
+        };
         u.unloadingByTab = { ...(u.unloadingByTab || {}), "tb-1e-live": { startedAt: Date.now() } };
       });
       host.shared.set("keep.rpcActions", queuedActions);
@@ -4656,12 +6162,25 @@ core.clearToast();
 
       const resumeCall = ownerRpcs.find((c) => c.method === "thread.resume");
       assert.ok(resumeCall, "1E-b: KeepHeader executed delegated thread.resume");
-      assert.equal("_delegatedFromUi" in (resumeCall.params || {}), false, "1E-b: _delegatedFromUi stripped from wire thread.resume params");
+      assert.equal(
+        "_delegatedFromUi" in (resumeCall.params || {}),
+        false,
+        "1E-b: _delegatedFromUi stripped from wire thread.resume params"
+      );
       assert.equal(resumeCall.params?.unsettle, true, "1E-b: real opts preserved");
       const stlCall = ownerRpcs.find((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-1e-stl");
-      assert.ok(stlCall && stlCall.params?.resume_if_unloaded === true, "1E-b: KeepHeader read rawDomainState so compound unsettle kept resume_if_unloaded=true");
-      assert.ok(ownerRpcs.some((c) => c.method === "thread.unload" && c.params?.tab_id === "tb-1e-live"), "1E-b: KeepHeader executed delegated thread.unload");
-      assert.ok(ownerRpcs.some((c) => c.method === "thread.delete" && c.params?.tab_id === "tb-1e-del"), "1E-b: KeepHeader executed delegated thread.delete");
+      assert.ok(
+        stlCall && stlCall.params?.resume_if_unloaded === true,
+        "1E-b: KeepHeader read rawDomainState so compound unsettle kept resume_if_unloaded=true"
+      );
+      assert.ok(
+        ownerRpcs.some((c) => c.method === "thread.unload" && c.params?.tab_id === "tb-1e-live"),
+        "1E-b: KeepHeader executed delegated thread.unload"
+      );
+      assert.ok(
+        ownerRpcs.some((c) => c.method === "thread.delete" && c.params?.tab_id === "tb-1e-del"),
+        "1E-b: KeepHeader executed delegated thread.delete"
+      );
       assert.equal(host.shared.get("keep.rpcActions").length, 0, "1E-b: queue drained");
 
       // Command wakeup path (keep-header.flush_actions) + RPC failure rollback
@@ -4670,17 +6189,39 @@ core.clearToast();
         if (d.threads["tb-1e-err"]) d.threads["tb-1e-err"].settled = false;
       });
       core.mutateUi((u) => {
-        u.resumingByTab = { ...(u.resumingByTab || {}), "tb-1e-err": { dormantPane: "p-1e-err", startedAt: Date.now() } };
+        u.resumingByTab = {
+          ...(u.resumingByTab || {}),
+          "tb-1e-err": { dormantPane: "p-1e-err", startedAt: Date.now() },
+        };
       });
-      host.shared.set("keep.rpcActions", [{ kind: "compound_shelf", action: "unsettle", dedupeKey: "shelf:unsettle:tb-1e-err", tabId: "tb-1e-err", createdAt: Date.now(), id: "act-err" }]);
+      host.shared.set("keep.rpcActions", [
+        {
+          kind: "compound_shelf",
+          action: "unsettle",
+          dedupeKey: "shelf:unsettle:tb-1e-err",
+          tabId: "tb-1e-err",
+          createdAt: Date.now(),
+          id: "act-err",
+        },
+      ]);
       await core.flushDaemonRpcActions(cx1e);
       await flushAsync();
       await new Promise((r) => setTimeout(r, 25));
-      assert.equal(Boolean(core.getState().ui?.resumingByTab?.["tb-1e-err"]), false, "1E-b: error clears resumingByTab");
-      assert.equal(host.shared.get("keep.state")?.threads?.["tb-1e-err"]?.settled, true, "1E-b: owner error triggers syncSnapshotFromDaemon rolling back settled:true");
+      assert.equal(
+        Boolean(core.getState().ui?.resumingByTab?.["tb-1e-err"]),
+        false,
+        "1E-b: error clears resumingByTab"
+      );
+      assert.equal(
+        host.shared.get("keep.state")?.threads?.["tb-1e-err"]?.settled,
+        true,
+        "1E-b: owner error triggers syncSnapshotFromDaemon rolling back settled:true"
+      );
       kh1e.close?.();
 
-      console.log("PASS 1E-ab: lifecycle RPC delegation to keep-header, rawDomainState projection check, error rollback");
+      console.log(
+        "PASS 1E-ab: lifecycle RPC delegation to keep-header, rawDomainState projection check, error rollback"
+      );
     } finally {
       core.stopDaemonSync({ disconnect: true });
       await core.releaseTransientRpcClient().catch(() => {});
@@ -4718,14 +6259,27 @@ core.clearToast();
   const hdrWTree = hdrWView.render(hdrWCx);
   const titleBtn = findById(hdrWTree, "hdr-thread-title-btn").node;
   assert.ok(titleBtn, "hdr-thread-title-btn exists");
-  assert.equal("flex_initial" in titleBtn._meta.props, true, "hdr-thread-title-btn uses flex_initial so short title hugs text");
+  assert.equal(
+    "flex_initial" in titleBtn._meta.props,
+    true,
+    "hdr-thread-title-btn uses flex_initial so short title hugs text"
+  );
   assert.equal("flex_1" in titleBtn._meta.props, false, "hdr-thread-title-btn must NOT use flex_1");
   const titleWrap = titleBtn._meta.children[0];
-  assert.ok(titleWrap && !("flex_1" in titleWrap._meta.props), "hdr-thread-title-btn inner text wrap must NOT use flex_1");
+  assert.ok(
+    titleWrap && !("flex_1" in titleWrap._meta.props),
+    "hdr-thread-title-btn inner text wrap must NOT use flex_1"
+  );
   const projCrumb = findById(hdrWTree, "hdr-project-crumb").node;
-  assert.ok(projCrumb && "flex_none" in projCrumb._meta.props, "hdr-project-crumb uses flex_none in md so long titles never collapse it");
+  assert.ok(
+    projCrumb && "flex_none" in projCrumb._meta.props,
+    "hdr-project-crumb uses flex_none in md so long titles never collapse it"
+  );
   const projTextWrap = projCrumb._meta.children.find((ch) => ch?._meta?.props?.max_w != null);
-  assert.ok(projTextWrap && !("flex_1" in projTextWrap._meta.props), "hdr-project-crumb inner text wrap sets flex:false");
+  assert.ok(
+    projTextWrap && !("flex_1" in projTextWrap._meta.props),
+    "hdr-project-crumb inner text wrap sets flex:false"
+  );
   assert.ok(collectText(hdrWTree).includes("feat/ui"), "Branch pill renders in md width");
 
   // Narrow sm width (< 680): hdr-project-crumb becomes flex_initial and branch pill is omitted so thread title stays readable
@@ -4736,7 +6290,11 @@ core.clearToast();
   const projCrumbSm = findById(hdrSmTree, "hdr-project-crumb").node;
   assert.equal("flex_initial" in projCrumbSm._meta.props, true, "hdr-project-crumb uses flex_initial in sm width");
   assert.equal("flex_none" in projCrumbSm._meta.props, false, "hdr-project-crumb omits flex_none in sm width");
-  assert.equal(collectText(hdrSmTree).includes("feat/ui"), false, "Branch pill is omitted in sm width to preserve thread title");
+  assert.equal(
+    collectText(hdrSmTree).includes("feat/ui"),
+    false,
+    "Branch pill is omitted in sm width to preserve thread title"
+  );
   hdrRootNode._meta.handlers.size_change({ width: 800, height: 42 }, hdrWCx);
   hdrWView.close?.();
 
@@ -4746,12 +6304,18 @@ core.clearToast();
     await flushAsync();
     const genTree1 = stAView.render(stACx);
     const navScrollNode = findById(genTree1, "set-nav-scroll").node;
-    assert.ok(navScrollNode && navScrollNode._meta.props.track_scroll === stAView.navScroll, "set-nav-scroll attaches ScrollHandle");
+    assert.ok(
+      navScrollNode && navScrollNode._meta.props.track_scroll === stAView.navScroll,
+      "set-nav-scroll attaches ScrollHandle"
+    );
     assert.ok(stAView.navScroll instanceof MockScrollHandle);
 
     const genScrollNode1 = findById(genTree1, "set-body-scroll-general").node;
     const genHandle = stAView.tabScrolls.general;
-    assert.ok(genScrollNode1 && genScrollNode1._meta.props.track_scroll === genHandle, "set-body-scroll-general attaches dedicated ScrollHandle");
+    assert.ok(
+      genScrollNode1 && genScrollNode1._meta.props.track_scroll === genHandle,
+      "set-body-scroll-general attaches dedicated ScrollHandle"
+    );
     assert.equal("overflow_y_scrollbar" in genScrollNode1._meta.props, true);
 
     const resetSlotOff = findById(genTree1, "set-ux-attn-reset-slot").node;
@@ -4761,13 +6325,23 @@ core.clearToast();
       true,
       "Row reset-slot carries opacity transition"
     );
-    assert.equal(collectIds(genTree1).includes("set-ux-attn-reset"), false, "Unmodified row mounts no clickable *-reset id");
+    assert.equal(
+      collectIds(genTree1).includes("set-ux-attn-reset"),
+      false,
+      "Unmodified row mounts no clickable *-reset id"
+    );
 
     const sumRev1 = findById(genTree1, "set-summary-reveal").node;
     assert.equal(sumRev1?._meta?.props?.h, 0, "Closed set-summary-reveal collapses to h=0");
     assert.equal(sumRev1?._meta?.props?.opacity, 0, "Closed set-summary-reveal fades to opacity=0");
-    assert.equal(sumRev1?._meta?.props?.transitions?.some((tr) => tr[0] === "height"), true);
-    assert.equal(sumRev1?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"), true);
+    assert.equal(
+      sumRev1?._meta?.props?.transitions?.some((tr) => tr[0] === "height"),
+      true
+    );
+    assert.equal(
+      sumRev1?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
+      true
+    );
 
     const sumInner = findById(genTree1, "set-summary-reveal-inner").node;
     sumInner._meta.handlers.size_change({ width: 560, height: 38 }, stACx);
@@ -4783,7 +6357,11 @@ core.clearToast();
     );
     const resetSlotOn = findById(genTree2, "set-ux-attn-reset-slot").node;
     assert.equal(resetSlotOn?._meta?.props?.opacity, 1, "Modified row reset-slot animates to opacity 1");
-    assert.equal(collectIds(genTree2).includes("set-ux-attn-reset"), true, "Modified row renders clickable set-ux-attn-reset");
+    assert.equal(
+      collectIds(genTree2).includes("set-ux-attn-reset"),
+      true,
+      "Modified row renders clickable set-ux-attn-reset"
+    );
     const sumRev2 = findById(genTree2, "set-summary-reveal").node;
     assert.equal(sumRev2?._meta?.props?.h, 38, "Open set-summary-reveal animates to measured h=38");
     assert.equal(sumRev2?._meta?.props?.opacity, 1, "Open set-summary-reveal animates to opacity=1");
@@ -4807,24 +6385,43 @@ core.clearToast();
     assert.ok(pcRevId, "Storage tab mounts per-project animatedReveal");
     findById(stTree2, `${pcRevId}-inner`).node._meta.handlers.size_change({ width: 560, height: 270 }, stACx);
     const stTree3 = stAView.render(stACx);
-    assert.equal(findById(stTree3, pcRevId).node?._meta?.props?.h, 0, "Inherited project override starts collapsed (h=0)");
+    assert.equal(
+      findById(stTree3, pcRevId).node?._meta?.props?.h,
+      0,
+      "Inherited project override starts collapsed (h=0)"
+    );
     clickElement(stTree3, "pcmode-0-custom");
     const stTree4 = stAView.render(stACx);
-    assert.equal(findById(stTree4, pcRevId).node?._meta?.props?.h, 270, "Switching project override to custom reveals to measured height");
+    assert.equal(
+      findById(stTree4, pcRevId).node?._meta?.props?.h,
+      270,
+      "Switching project override to custom reveals to measured height"
+    );
     assert.equal(findById(stTree4, pcRevId).node?._meta?.props?.opacity, 1);
-    assert.equal(findById(stTree4, "set-body-scroll-storage").node?._meta?.props?.track_scroll, stHandle, "Toggling project override keeps Storage ScrollHandle");
+    assert.equal(
+      findById(stTree4, "set-body-scroll-storage").node?._meta?.props?.track_scroll,
+      stHandle,
+      "Toggling project override keeps Storage ScrollHandle"
+    );
 
     clickElement(stTree4, "wcmode-off");
     const stTree5 = stAView.render(stACx);
     const wcClosed = findById(stTree5, "set-wc-custom-reveal").node;
     assert.equal(wcClosed?._meta?.props?.h, 0, "Switching wc.mode to off collapses set-wc-custom-reveal to h=0");
     assert.equal(wcClosed?._meta?.props?.opacity, 0);
-    assert.equal(findById(stTree5, "set-body-scroll-storage").node?._meta?.props?.track_scroll, stHandle, "Toggling wc.mode keeps Storage ScrollHandle");
+    assert.equal(
+      findById(stTree5, "set-body-scroll-storage").node?._meta?.props?.track_scroll,
+      stHandle,
+      "Toggling wc.mode keeps Storage ScrollHandle"
+    );
 
     // Threads tab: set-snz-quick-reveal animation
     clickElement(stTree5, "set-nav-threads");
     const thTree1 = stAView.render(stACx);
-    assert.equal(findById(thTree1, "set-body-scroll-threads").node?._meta?.props?.track_scroll, stAView.tabScrolls.threads);
+    assert.equal(
+      findById(thTree1, "set-body-scroll-threads").node?._meta?.props?.track_scroll,
+      stAView.tabScrolls.threads
+    );
     const snzQuickInner = findById(thTree1, "set-snz-quick-reveal-inner").node;
     snzQuickInner._meta.handlers.size_change({ width: 560, height: 44 }, stACx);
     const snzQuick = findById(stAView.render(stACx), "set-snz-quick-reveal").node;
@@ -4857,12 +6454,27 @@ for (const { view, props: p } of activeViews) {
   try {
     core.stopDaemonSync({ disconnect: true });
     await core.releaseTransientRpcClient().catch(() => {});
-    host.spaces = [{ id: "sp-1e", name: "Alpha", active: true, folder: "/tmp/alpha", tabs: [{ id: "tb-1e-dorm", active: true, title: "Dormant" }] }];
+    host.spaces = [
+      {
+        id: "sp-1e",
+        name: "Alpha",
+        active: true,
+        folder: "/tmp/alpha",
+        tabs: [{ id: "tb-1e-dorm", active: true, title: "Dormant" }],
+      },
+    ];
     host.panes = [{ pane: "p-1e-dorm", tab: "tb-1e-dorm", mod: "keep-dormant" }];
     host.terminals = [];
     host.focused = { space: "sp-1e", tab: "tb-1e-dorm", pane: "p-1e-dorm" };
     core.mutateState((d) => {
-      d.threads["tb-1e-dorm"] = { id: "tb-1e-dorm", spaceId: "sp-1e", title: "Dormant", settled: false, unloaded: true, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" } };
+      d.threads["tb-1e-dorm"] = {
+        id: "tb-1e-dorm",
+        spaceId: "sp-1e",
+        title: "Dormant",
+        settled: false,
+        unloaded: true,
+        snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" },
+      };
     });
     host.shared.set("keep.headerOwnerAlive", null);
     host.shared.set("keep.daemonStatus", { status: "connected" });
@@ -4874,7 +6486,14 @@ for (const { view, props: p } of activeViews) {
     let stalledMode = true;
     host.rpcHandler = (method) => {
       if (method === "thread.resume") {
-        const dormThread = { id: "tb-1e-dorm", spaceId: "sp-1e", title: "Dormant", settled: false, unloaded: false, snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" } };
+        const dormThread = {
+          id: "tb-1e-dorm",
+          spaceId: "sp-1e",
+          title: "Dormant",
+          settled: false,
+          unloaded: false,
+          snapshot: { agent: "claude", cwd: "/tmp/alpha", title: "Dormant" },
+        };
         if (stalledMode) {
           return new Promise((res) => {
             resolveStalledResume = () => res({ resumed: true, thread: dormThread });
@@ -4888,7 +6507,11 @@ for (const { view, props: p } of activeViews) {
     const scope1 = uiMod.createViewScope({ _closed: false }, transientCx1);
     const pendingP = core.resumeThread("tb-1e-dorm", null, null);
     await flushAsync();
-    assert.equal(await core.resumeThread("tb-1e-dorm", null, null), false, "1E-c: duplicate resume blocked while in-flight");
+    assert.equal(
+      await core.resumeThread("tb-1e-dorm", null, null),
+      false,
+      "1E-c: duplicate resume blocked while in-flight"
+    );
     // Simulate pane closing mid-RPC then a fresh dormant view mounting in the same QuickJS isolate
     scope1.close();
     stalledMode = false;
@@ -4898,7 +6521,11 @@ for (const { view, props: p } of activeViews) {
     const transientCx2 = makeCx();
     const scope2 = uiMod.createViewScope({ _closed: false }, transientCx2);
     const retryOk = await core.resumeThread("tb-1e-dorm", null, null);
-    assert.equal(retryOk, true, "1E-c: remounting transient ViewScope resets stranded _resumingTabs so resume works again");
+    assert.equal(
+      retryOk,
+      true,
+      "1E-c: remounting transient ViewScope resets stranded _resumingTabs so resume works again"
+    );
     resolveStalledResume?.();
     await pendingP.catch(() => {});
     scope2.close();
@@ -4927,11 +6554,31 @@ core.stopDaemonSync({ disconnect: true });
 core.clearToast();
 host.wsMockActive = false;
 
-assert.equal(stats.inputReleased, stats.inputCreated, `Leaked InputState handles: created=${stats.inputCreated} released=${stats.inputReleased}`);
-assert.equal(stats.editorReleased, stats.editorCreated, `Leaked EditorState handles: created=${stats.editorCreated} released=${stats.editorReleased}`);
-assert.equal(stats.focusReleased, stats.focusCreated, `Leaked FocusHandle handles: created=${stats.focusCreated} released=${stats.focusReleased}`);
-assert.equal(stats.watchCanceled, stats.watchCreated, `Leaked watchFolder handles: created=${stats.watchCreated} canceled=${stats.watchCanceled}`);
-assert.equal(stats.scrollReleased, stats.scrollCreated, `Leaked ScrollHandle handles: created=${stats.scrollCreated} released=${stats.scrollReleased}`);
+assert.equal(
+  stats.inputReleased,
+  stats.inputCreated,
+  `Leaked InputState handles: created=${stats.inputCreated} released=${stats.inputReleased}`
+);
+assert.equal(
+  stats.editorReleased,
+  stats.editorCreated,
+  `Leaked EditorState handles: created=${stats.editorCreated} released=${stats.editorReleased}`
+);
+assert.equal(
+  stats.focusReleased,
+  stats.focusCreated,
+  `Leaked FocusHandle handles: created=${stats.focusCreated} released=${stats.focusReleased}`
+);
+assert.equal(
+  stats.watchCanceled,
+  stats.watchCreated,
+  `Leaked watchFolder handles: created=${stats.watchCreated} canceled=${stats.watchCanceled}`
+);
+assert.equal(
+  stats.scrollReleased,
+  stats.scrollCreated,
+  `Leaked ScrollHandle handles: created=${stats.scrollCreated} released=${stats.scrollReleased}`
+);
 
 console.log(
   `PASS UI-All-18-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled}, scrolls=${stats.scrollReleased})`

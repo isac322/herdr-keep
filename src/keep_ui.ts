@@ -2,31 +2,28 @@
 // Authoritative copy: src/keep_ui.js (synced into each mods/keep-* folder by scripts/install.py).
 
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
-import {
-  settings as hostSettings,
-  theme,
-  shared,
-  checking,
-} from "herdr";
-import { normalizeLocale, translate } from "./keep_i18n.js";
-import { scheduleSafeTimer, setDefaultTimerProvider, registerLiveTimerResolver } from "./keep_client.js";
+import type { ClickEvent, Color, Context, Element, FocusHandle, KeyEvent, MouseButtonEvent } from "gpui-kit";
+import { h_flex, v_flex, type InputState } from "gpui-base";
+import { settings as hostSettings, theme, shared, checking } from "herdr";
+import { normalizeLocale, translate, type Locale } from "./keep_i18n.ts";
+import { scheduleSafeTimer, setDefaultTimerProvider, registerLiveTimerResolver } from "./keep_client.ts";
+import type { KeepCx, NormalizedKey, ThemePalette, TimerProvider, ViewScope } from "./keep_types.ts";
 
-export function I(name) {
+export function I(name: string): string {
   const s = String(name || "");
   return /\.[a-z0-9]+$/i.test(s) ? `mods/keep-sidebar/icons/${s}` : `mods/keep-sidebar/icons/${s}.svg`;
 }
 
-export function hostUiFontSize() {
-  const v = Number(hostSettings?.()?.ui_font_size);
+export function hostUiFontSize(): number {
+  const v = Number((hostSettings?.() as Record<string, any> | null)?.ui_font_size);
   return Number.isFinite(v) && v >= 9 && v <= 24 ? v : 13;
 }
 
-export function hostCodeFont() {
-  const hs = typeof hostSettings === "function" ? hostSettings() : null;
+export function hostCodeFont(): { family: string | null; size: number } {
+  const hs = typeof hostSettings === "function" ? (hostSettings() as Record<string, any> | null) : null;
   const v = Number(hs?.font_size);
   return {
-    family: hs?.font_family || null,
+    family: (hs?.font_family as string | null) || null,
     size: Number.isFinite(v) && v >= 9 && v <= 28 ? v : 14,
   };
 }
@@ -66,25 +63,25 @@ export const UI = {
   popupFilterW: 244,
 };
 
-export function getHerdrHostLanguage() {
-  const hs = typeof hostSettings === "function" ? hostSettings() : null;
+export function getHerdrHostLanguage(): Locale | null {
+  const hs = typeof hostSettings === "function" ? (hostSettings() as Record<string, any> | null) : null;
   const fromHost = normalizeLocale(hs?.language || hs?.locale || hs?.ui_language);
   if (fromHost) return fromHost;
   return normalizeLocale(shared("keep.herdrLanguage"));
 }
 
-export function getLanguageSetting() {
-  const lang = shared("keep.settings")?.language;
+export function getLanguageSetting(): Locale | "system" {
+  const lang = (shared("keep.settings") as Record<string, any> | null)?.language;
   return lang === "en" || lang === "ko" ? lang : "system";
 }
 
-export function getActiveLocale() {
+export function getActiveLocale(): Locale {
   const pref = getLanguageSetting();
   if (pref === "en" || pref === "ko") return pref;
   return getHerdrHostLanguage() || normalizeLocale(shared("keep.systemLocale")) || "en";
 }
 
-export function t(key, vars = null) {
+export function t(key: string, vars: Record<string, unknown> | null = null): string {
   return translate(getActiveLocale(), key, vars);
 }
 
@@ -92,14 +89,22 @@ export function t(key, vars = null) {
 // Timer Context Binding & Managed View Scope
 // ---------------------------------------------------------------------------
 
-let _syncTimerProvider = null;
-const _modTimerEntries = [];
-const _timerDisposeHooks = new Set();
-const _timerMountHooks = new Set();
+interface ModTimerEntry {
+  disposed: boolean;
+  provider: TimerProvider | null;
+}
+
+let _syncTimerProvider: TimerProvider | null = null;
+const _modTimerEntries: ModTimerEntry[] = [];
+const _timerDisposeHooks = new Set<() => void>();
+const _timerMountHooks = new Set<() => void>();
 
 registerLiveTimerResolver(() => {
-  const live = [];
-  if (_syncTimerProvider && (typeof _syncTimerProvider.after === "function" || typeof _syncTimerProvider.sleep === "function")) {
+  const live: TimerProvider[] = [];
+  if (
+    _syncTimerProvider &&
+    (typeof _syncTimerProvider.after === "function" || typeof _syncTimerProvider.sleep === "function")
+  ) {
     live.push(_syncTimerProvider);
   }
   for (let i = _modTimerEntries.length - 1; i >= 0; i--) {
@@ -111,32 +116,37 @@ registerLiveTimerResolver(() => {
   return live;
 });
 
-export function registerTimerDisposeHook(fn) {
+export function registerTimerDisposeHook(fn: () => void): () => void {
   if (typeof fn === "function") {
     _timerDisposeHooks.add(fn);
   }
-  return () => _timerDisposeHooks.delete(fn);
-}
-
-export function registerTimerMountHook(fn) {
-  if (typeof fn === "function") {
-    _timerMountHooks.add(fn);
-  }
-  return () => _timerMountHooks.delete(fn);
-}
-
-export function makeTimerProviderFromCx(cx) {
-  if (!cx) return null;
-  const hasSleep = typeof cx.sleep === "function";
-  const hasAfter = typeof cx.timer?.after === "function";
-  if (!hasSleep && !hasAfter) return null;
-  return {
-    sleep: hasSleep ? (ms) => cx.sleep(ms) : null,
-    after: hasAfter ? (ms, cb) => cx.timer.after(ms, cb) : null,
+  return () => {
+    _timerDisposeHooks.delete(fn);
   };
 }
 
-export function syncDefaultTimerProvider() {
+export function registerTimerMountHook(fn: () => void): () => void {
+  if (typeof fn === "function") {
+    _timerMountHooks.add(fn);
+  }
+  return () => {
+    _timerMountHooks.delete(fn);
+  };
+}
+
+export function makeTimerProviderFromCx(cx: KeepCx | Record<string, any> | null | undefined): TimerProvider | null {
+  if (!cx) return null;
+  const cxAny = cx as Record<string, any>;
+  const hasSleep = typeof cxAny.sleep === "function";
+  const hasAfter = typeof cxAny.timer?.after === "function";
+  if (!hasSleep && !hasAfter) return null;
+  return {
+    sleep: hasSleep ? (ms: number) => cxAny.sleep(ms) : null,
+    after: hasAfter ? (ms: number, cb: () => void) => cxAny.timer.after(ms, cb) : null,
+  };
+}
+
+export function syncDefaultTimerProvider(): TimerProvider | null {
   if (typeof _syncTimerProvider?.after === "function") {
     setDefaultTimerProvider(_syncTimerProvider);
     return _syncTimerProvider;
@@ -170,7 +180,7 @@ export function syncDefaultTimerProvider() {
   return _syncTimerProvider;
 }
 
-export function setSyncTimerProviderFromCx(cx) {
+export function setSyncTimerProviderFromCx(cx: KeepCx | Record<string, any> | null | undefined): TimerProvider | null {
   const next = makeTimerProviderFromCx(cx);
   if (next) {
     _syncTimerProvider = {
@@ -183,35 +193,35 @@ export function setSyncTimerProviderFromCx(cx) {
   return syncDefaultTimerProvider();
 }
 
-export function clearSyncTimerProvider() {
+export function clearSyncTimerProvider(): void {
   _syncTimerProvider = null;
   syncDefaultTimerProvider();
 }
 
-export function hasActiveModTimerEntries() {
+export function hasActiveModTimerEntries(): boolean {
   return _modTimerEntries.some((e) => !e?.disposed);
 }
 
 /**
  * Binds a GPUI mod view context so KeepClient timers work without global setTimeout.
  */
-export function bindModTimerContext(cx) {
+export function bindModTimerContext(cx: KeepCx | Record<string, any> | null | undefined): () => void {
   if ((typeof checking === "function" && checking()) || !cx) {
     return () => {};
   }
-  const entry = {
+  const entry: ModTimerEntry = {
     disposed: false,
     provider: null,
   };
   const baseProv = makeTimerProviderFromCx(cx);
   if (baseProv) {
+    const sleepFn = baseProv.sleep;
+    const afterFn = baseProv.after;
     entry.provider = {
-      sleep: baseProv.sleep
-        ? (ms) => (entry.disposed ? Promise.reject(new Error("View timer disposed")) : baseProv.sleep(ms))
+      sleep: sleepFn
+        ? (ms: number) => (entry.disposed ? Promise.reject(new Error("View timer disposed")) : sleepFn(ms))
         : null,
-      after: baseProv.after
-        ? (ms, cb) => (entry.disposed ? null : baseProv.after(ms, cb))
-        : null,
+      after: afterFn ? (ms: number, cb: () => void) => (entry.disposed ? null : afterFn(ms, cb)) : null,
       isDisposed: () => entry.disposed,
     };
   }
@@ -226,17 +236,19 @@ export function bindModTimerContext(cx) {
     }
   }
 
-  if (typeof cx.spawn === "function" && !entry.provider?.sleep) {
+  const cxAny = cx as Record<string, any>;
+  if (typeof cxAny.spawn === "function" && !entry.provider?.sleep) {
     try {
-      cx.spawn(async (cAsync) => {
+      cxAny.spawn(async (cAsync: any) => {
         if (entry.disposed) return;
         const asyncProv = makeTimerProviderFromCx(cAsync);
         if (asyncProv) {
+          const asyncSleep = asyncProv.sleep;
           entry.provider = {
-            sleep: asyncProv.sleep
-              ? (ms) => {
+            sleep: asyncSleep
+              ? (ms: number) => {
                   if (entry.disposed) return Promise.reject(new Error("View timer disposed"));
-                  return asyncProv.sleep(ms);
+                  return asyncSleep(ms);
                 }
               : null,
             after: asyncProv.after || entry.provider?.after || null,
@@ -264,29 +276,33 @@ export function bindModTimerContext(cx) {
 /**
  * Manages timer binding, safe async spawn, closure-token delayed callbacks, and teardown for a view.
  */
-export function createViewScope(view, cx) {
+export function createViewScope(
+  view: Record<string, any> | null | undefined,
+  cx: KeepCx | Record<string, any> | null | undefined
+): ViewScope {
   if (view && typeof view === "object") {
     view._closed = false;
   }
-  const cleanups = new Set();
+  const cleanups = new Set<() => void>();
   const unbindTimers = bindModTimerContext(cx);
   let closed = false;
   let gen = 0;
+  const cxAny = cx as Record<string, any> | null | undefined;
 
-  const scope = {
+  const scope: ViewScope = {
     get closed() {
       return closed || Boolean(view?._closed);
     },
     get cleanupCount() {
       return cleanups.size;
     },
-    track(fn) {
+    track<T extends () => void>(fn: T): T {
       if (typeof fn === "function") cleanups.add(fn);
       return fn;
     },
     spawn(fn, onError = null) {
-      if (scope.closed || !cx || typeof cx.spawn !== "function") return null;
-      return cx.spawn(async (cAsync) => {
+      if (scope.closed || !cxAny || typeof cxAny.spawn !== "function") return null;
+      return cxAny.spawn(async (cAsync: any) => {
         if (scope.closed) return;
         try {
           await fn(cAsync, () => scope.closed);
@@ -336,7 +352,7 @@ export function createViewScope(view, cx) {
     notify(targetCx = cx) {
       if (scope.closed) return;
       try {
-        targetCx?.notify?.();
+        (targetCx as Record<string, any> | null | undefined)?.notify?.();
       } catch {}
     },
     close() {
@@ -364,16 +380,43 @@ export function createViewScope(view, cx) {
 /**
  * Latest-wins & paginated async state loader with optional delayed loading indicator and view property sync.
  */
+export interface AsyncLoaderFields {
+  loading?: string;
+  loadingMore?: string;
+  showLoading?: string;
+  error?: string;
+}
+
+export interface AsyncLoaderOpts {
+  view?: Record<string, any> | null;
+  onUpdate?: ((loader: AsyncLoader, cx: KeepCx | null) => void) | null;
+  fields?: AsyncLoaderFields | null;
+}
+
 export class AsyncLoader {
-  constructor(opts = {}) {
+  _view: Record<string, any> | null;
+  _onUpdate: ((loader: AsyncLoader, cx: KeepCx | null) => void) | null;
+  _fields: AsyncLoaderFields | null;
+  _gen: number;
+  _cancelDelay: (() => void) | null;
+  loading: boolean;
+  loadingMore: boolean;
+  showLoading: boolean;
+  error: string | null;
+
+  constructor(opts: AsyncLoaderOpts = {}) {
     this._view = opts.view || null;
     this._onUpdate = typeof opts.onUpdate === "function" ? opts.onUpdate : null;
-    this._fields = opts.fields || (this._view ? {
-      loading: "loading",
-      loadingMore: "loadingMore",
-      showLoading: "showLoading",
-      error: "error",
-    } : null);
+    this._fields =
+      opts.fields ||
+      (this._view
+        ? {
+            loading: "loading",
+            loadingMore: "loadingMore",
+            showLoading: "showLoading",
+            error: "error",
+          }
+        : null);
     this._gen = 0;
     this._cancelDelay = null;
     this.loading = false;
@@ -382,7 +425,7 @@ export class AsyncLoader {
     this.error = null;
   }
 
-  _sync(cx = null) {
+  _sync(cx: KeepCx | null = null): void {
     if (this._view && this._fields) {
       if (this._fields.loading) this._view[this._fields.loading] = this.loading;
       if (this._fields.loadingMore) this._view[this._fields.loadingMore] = this.loadingMore;
@@ -401,7 +444,7 @@ export class AsyncLoader {
     }
   }
 
-  cancel() {
+  cancel(): void {
     this._gen++;
     if (this._cancelDelay) {
       this._cancelDelay();
@@ -413,11 +456,18 @@ export class AsyncLoader {
     this._sync(null);
   }
 
-  isStale(gen) {
+  isStale(gen: number): boolean {
     return this._gen !== gen || Boolean(this._view?._closed);
   }
 
-  async run(fn, { cx = null, showLoadingDelayMs = 0, keepErrorUntilSettled = false } = {}) {
+  async run<T = any>(
+    fn: (isStale: () => boolean) => Promise<T>,
+    {
+      cx = null,
+      showLoadingDelayMs = 0,
+      keepErrorUntilSettled = false,
+    }: { cx?: KeepCx | null; showLoadingDelayMs?: number; keepErrorUntilSettled?: boolean } = {}
+  ): Promise<{ stale: boolean; value?: T; error?: unknown }> {
     const gen = ++this._gen;
     if (this._cancelDelay) {
       this._cancelDelay();
@@ -450,10 +500,13 @@ export class AsyncLoader {
       }
       this.loading = false;
       this.showLoading = false;
-      this.error = val && typeof val === "object" && val.error ? String(val.error) : null;
+      this.error =
+        val && typeof val === "object" && (val as Record<string, any>).error
+          ? String((val as Record<string, any>).error)
+          : null;
       this._sync(cx);
       return { stale: false, value: val };
-    } catch (err) {
+    } catch (err: any) {
       if (this.isStale(gen)) return { stale: true, error: err };
       if (this._cancelDelay) {
         this._cancelDelay();
@@ -467,7 +520,10 @@ export class AsyncLoader {
     }
   }
 
-  async runAppend(fn, { cx = null } = {}) {
+  async runAppend<T = any>(
+    fn: (isStale: () => boolean) => Promise<T>,
+    { cx = null }: { cx?: KeepCx | null } = {}
+  ): Promise<{ skipped?: boolean; stale?: boolean; value?: T; error?: unknown }> {
     if (this.loading || this.loadingMore) return { skipped: true };
     const gen = this._gen;
     this.loadingMore = true;
@@ -477,10 +533,13 @@ export class AsyncLoader {
       const val = await fn(() => this.isStale(gen));
       if (this.isStale(gen)) return { stale: true, value: val };
       this.loadingMore = false;
-      this.error = val && typeof val === "object" && val.error ? String(val.error) : null;
+      this.error =
+        val && typeof val === "object" && (val as Record<string, any>).error
+          ? String((val as Record<string, any>).error)
+          : null;
       this._sync(cx);
       return { stale: false, value: val };
-    } catch (err) {
+    } catch (err: any) {
       if (this.isStale(gen)) return { stale: true, error: err };
       this.loadingMore = false;
       this.error = err?.message || String(err || "Error");
@@ -490,7 +549,7 @@ export class AsyncLoader {
   }
 }
 
-export function normalizeKey(ev) {
+export function normalizeKey(ev: any): NormalizedKey {
   const ks = ev?.keystroke || ev || {};
   const mods = ks.modifiers || ev?.modifiers || {};
   const key = String(ks.key || ev?.key || "").toLowerCase();
@@ -502,25 +561,37 @@ export function normalizeKey(ev) {
   return { key, control, alt, shift, platform, hasModifier, unmodified: !hasModifier };
 }
 
-const _inputFocusState = new WeakMap();
+const _inputFocusState = new WeakMap<object, boolean>();
 
 /**
  * Tracks live InputState focus via gpui-base focus/blur events since
  * gpui-kit InputState exposes no is_focused()/focused() method.
  */
-export function trackInputFocus(input, { initialFocused = false, onFocus = null, onBlur = null } = {}) {
+export function trackInputFocus<T extends InputState | null | undefined>(
+  input: T,
+  {
+    initialFocused = false,
+    onFocus = null,
+    onBlur = null,
+  }: {
+    initialFocused?: boolean;
+    onFocus?: ((ev: any, cx: Context) => void) | null;
+    onBlur?: ((ev: any, cx: Context) => void) | null;
+  } = {}
+): T {
   if (!input || typeof input !== "object") return input;
+  const inpAny = input as Record<string, any>;
   if (!_inputFocusState.has(input)) {
     _inputFocusState.set(input, Boolean(initialFocused));
-    if (typeof input.on === "function") {
+    if (typeof inpAny.on === "function") {
       try {
-        input.on("focus", (ev, cx) => {
+        inpAny.on("focus", (ev: any, cx: Context) => {
           _inputFocusState.set(input, true);
           onFocus?.(ev, cx);
         });
       } catch {}
       try {
-        input.on("blur", (ev, cx) => {
+        inpAny.on("blur", (ev: any, cx: Context) => {
           _inputFocusState.set(input, false);
           onBlur?.(ev, cx);
         });
@@ -532,24 +603,25 @@ export function trackInputFocus(input, { initialFocused = false, onFocus = null,
   return input;
 }
 
-export function setInputFocusTracked(input, focused) {
+export function setInputFocusTracked(input: InputState | null | undefined, focused: boolean): boolean {
   if (!input || typeof input !== "object") return false;
   const val = Boolean(focused);
   _inputFocusState.set(input, val);
   return val;
 }
 
-export function isInputFocused(input, cx = null) {
+export function isInputFocused(input: InputState | null | undefined, cx: KeepCx | null = null): boolean {
   if (!input || typeof input !== "object") return false;
   if (_inputFocusState.has(input)) return Boolean(_inputFocusState.get(input));
+  const inpAny = input as Record<string, any>;
   try {
-    if (typeof input.is_focused === "function" && input.is_focused(cx)) return true;
-    if (typeof input.focused === "function" && input.focused(cx)) return true;
+    if (typeof inpAny.is_focused === "function" && inpAny.is_focused(cx)) return true;
+    if (typeof inpAny.focused === "function" && inpAny.focused(cx)) return true;
   } catch {}
   return false;
 }
 
-export function anyInputFocused(inputs, cx = null) {
+export function anyInputFocused(inputs: Array<InputState | null | undefined>, cx: KeepCx | null = null): boolean {
   if (!Array.isArray(inputs)) return false;
   for (const inp of inputs) {
     if (isInputFocused(inp, cx)) return true;
@@ -561,7 +633,7 @@ export function anyInputFocused(inputs, cx = null) {
 // Palette & Theme Tokens (WCAG AA >= 4.5:1 Verified)
 // ---------------------------------------------------------------------------
 
-function isHexDark(hex) {
+function isHexDark(hex: unknown): boolean {
   if (typeof hex !== "string") return true;
   const h = hex.replace("#", "");
   if (h.length < 6) return true;
@@ -569,15 +641,15 @@ function isHexDark(hex) {
   const g = parseInt(h.slice(2, 4), 16);
   const b = parseInt(h.slice(4, 6), 16);
   if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return true;
-  return (0.299 * r + 0.587 * g + 0.114 * b) < 128;
+  return 0.299 * r + 0.587 * g + 0.114 * b < 128;
 }
 
 let _paletteCacheKey = "";
-let _paletteCacheObj = null;
+let _paletteCacheObj: ThemePalette | null = null;
 
-export function C() {
-  const tTok = theme() || {};
-  const hs = typeof hostSettings === "function" ? hostSettings() : null;
+export function C(): ThemePalette {
+  const tTok = (theme() || {}) as Record<string, Color | undefined>;
+  const hs = typeof hostSettings === "function" ? (hostSettings() as Record<string, any> | null) : null;
   const isDark = typeof hs?.dark === "boolean" ? hs.dark : isHexDark(tTok.background || "#09090b");
   const key = [
     isDark ? 1 : 0,
@@ -607,9 +679,9 @@ export function C() {
     return _paletteCacheObj;
   }
 
-  let out;
+  let out: ThemePalette;
   if (isDark) {
-    const accent = tTok.accent || "#2563eb";
+    const accent: Color = tTok.accent || "#2563eb";
     out = {
       isDark: true,
       canvas: tTok.canvas || "#08090b",
@@ -672,7 +744,7 @@ export function C() {
       switchKnobOff: "#9ca3af",
     };
   } else {
-    const accent = tTok.accent || "#1d4ed8";
+    const accent: Color = tTok.accent || "#1d4ed8";
     out = {
       isDark: false,
       canvas: tTok.canvas || "#ffffff",
@@ -746,11 +818,34 @@ export function C() {
 // ---------------------------------------------------------------------------
 
 export function flexTruncateText(
-  text,
-  { size = UI.fsBody, color = null, weight = null, fontWeight = null, align = "left", flex = true, maxW = null, childEl = null } = {}
-) {
+  text: unknown,
+  {
+    size = UI.fsBody,
+    color = null,
+    weight = null,
+    fontWeight = null,
+    align = "left",
+    flex = true,
+    maxW = null,
+    childEl = null,
+  }: {
+    size?: number;
+    color?: Color | null;
+    weight?: string | null;
+    fontWeight?: string | null;
+    align?: "left" | "right" | string;
+    flex?: boolean;
+    maxW?: number | null;
+    childEl?: Element | null;
+  } = {}
+): Element {
   const effWeight = fontWeight || weight;
-  let inner = childEl || div().text_size(size).truncate().child(String(text ?? ""));
+  let inner =
+    childEl ||
+    div()
+      .text_size(size)
+      .truncate()
+      .child(String(text ?? ""));
   if (!childEl && color) inner = inner.text_color(color);
   if (!childEl && effWeight === "semibold") inner = inner.font_semibold();
   else if (!childEl && effWeight === "medium") inner = inner.font_medium();
@@ -761,7 +856,25 @@ export function flexTruncateText(
   return wrap.child(inner);
 }
 
-export function flexRowClipped({ id = null, gap = 6, itemsCenter = true, px = null, py = null, bg = null, h = null, children = [] } = {}) {
+export function flexRowClipped({
+  id = null,
+  gap = 6,
+  itemsCenter = true,
+  px = null,
+  py = null,
+  bg = null,
+  h = null,
+  children = [],
+}: {
+  id?: string | null;
+  gap?: number;
+  itemsCenter?: boolean;
+  px?: number | null;
+  py?: number | null;
+  bg?: Color | null;
+  h?: number | null;
+  children?: Element[];
+} = {}): Element {
   let row = h_flex().w_full().min_w(0).overflow_hidden().gap(gap);
   if (itemsCenter) row = row.items_center();
   if (id) row = row.id(id);
@@ -778,11 +891,41 @@ export function flexRowClipped({ id = null, gap = 6, itemsCenter = true, px = nu
 // ---------------------------------------------------------------------------
 
 export function zedIconBtn(
-  c,
-  { id, icon, tip = "", active = false, bordered = false, flush = false, bg = null, onClick, onMouseDown = null, activeColor = null, size = UI.iconBtn, iconSize = UI.icon, quiet = false }
-) {
+  c: ThemePalette,
+  {
+    id,
+    icon,
+    tip = "",
+    active = false,
+    bordered = false,
+    flush = false,
+    bg = null,
+    onClick,
+    onMouseDown = null,
+    activeColor = null,
+    size = UI.iconBtn,
+    iconSize = UI.icon,
+    quiet = false,
+    disabled = false,
+  }: {
+    id?: string | null;
+    icon: string;
+    tip?: string;
+    active?: boolean;
+    bordered?: boolean;
+    flush?: boolean;
+    bg?: Color | null;
+    onClick?: (ev: ClickEvent, cx: Context) => void;
+    onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+    activeColor?: Color | null;
+    size?: number;
+    iconSize?: number;
+    quiet?: boolean;
+    disabled?: boolean;
+  }
+): Element {
   const fg = active ? activeColor || c.fg : c.muted;
-  const idleBg = bg || (active ? c.selected : bordered ? c.btnBg : "#00000000");
+  const idleBg: Color = bg || (active ? c.selected : bordered ? c.btnBg : "#00000000");
   let el = div()
     .flex_none()
     .rounded(0)
@@ -809,14 +952,40 @@ export function zedIconBtn(
 }
 
 export function zedBtn(
-  c,
-  { id, label, icon = null, kbd = null, variant = "default", size = "sm", flush = false, minW = null, onClick, onMouseDown = null, tooltip = null, disabled = false }
-) {
+  c: ThemePalette,
+  {
+    id,
+    label,
+    icon = null,
+    kbd = null,
+    variant = "default",
+    size = "sm",
+    flush = false,
+    minW = null,
+    onClick,
+    onMouseDown = null,
+    tooltip = null,
+    disabled = false,
+  }: {
+    id?: string | null;
+    label?: string | null;
+    icon?: string | null;
+    kbd?: string | null;
+    variant?: "default" | "primary" | "danger" | "dangerGhost" | "warn" | "ghost" | string;
+    size?: "sm" | "xs" | string;
+    flush?: boolean;
+    minW?: number | null;
+    onClick?: (ev: ClickEvent, cx: Context) => void;
+    onMouseDown?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+    tooltip?: string | null;
+    disabled?: boolean;
+  }
+): Element {
   const h = size === "xs" ? UI.btnSmH : UI.btnH;
   const px = flush ? 12 : size === "xs" ? 9 : 11;
-  let bg = c.raised;
-  let fg = c.fg;
-  let hovBg = c.hover;
+  let bg: Color = c.raised;
+  let fg: Color = c.fg;
+  let hovBg: Color = c.hover;
 
   if (variant === "primary") {
     bg = c.solid;
@@ -845,14 +1014,7 @@ export function zedBtn(
     fg = c.dim;
   }
 
-  let el = h_flex()
-    .flex_none()
-    .px(px)
-    .rounded(0)
-    .bg(bg)
-    .gap(5)
-    .items_center()
-    .justify_center();
+  let el = h_flex().flex_none().px(px).rounded(0).bg(bg).gap(5).items_center().justify_center();
 
   if (id) el = el.id(id);
   el = flush ? el.h_full() : el.h(h);
@@ -875,7 +1037,13 @@ export function zedBtn(
     el = el.opacity(0.55);
   }
 
-  if (icon) el = el.child(svg(I(icon)).w(size === "xs" ? UI.iconSm : 14).h(size === "xs" ? UI.iconSm : 14).text_color(fg));
+  if (icon)
+    el = el.child(
+      svg(I(icon))
+        .w(size === "xs" ? UI.iconSm : 14)
+        .h(size === "xs" ? UI.iconSm : 14)
+        .text_color(fg)
+    );
   if (label != null && label !== "") {
     let lbl = div()
       .text_size(size === "xs" ? UI.fsSub : UI.fsControl)
@@ -891,7 +1059,7 @@ export function zedBtn(
 }
 
 export function zedRailRow(
-  c,
+  c: ThemePalette,
   {
     id = null,
     railW = 0,
@@ -912,8 +1080,28 @@ export function zedRailRow(
     tooltip = null,
     child = null,
     children = null,
+  }: {
+    id?: string | null;
+    railW?: number;
+    railColor?: Color;
+    bg?: Color;
+    hoverBg?: Color | null;
+    borderBottomColor?: Color | null;
+    borderTopColor?: Color | null;
+    h?: number | null;
+    minH?: number | null;
+    px?: number;
+    py?: number;
+    col?: boolean;
+    gap?: number;
+    onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
+    onRightClick?: ((ev: MouseButtonEvent, cx: Context) => void) | null;
+    onHover?: ((hovered: boolean, cx: Context) => void) | null;
+    tooltip?: string | null;
+    child?: Element | string | null;
+    children?: Element[] | null;
   }
-) {
+): Element {
   let content = col
     ? v_flex().flex_1().min_w(0).px(px).py(py).gap(gap).justify_center()
     : h_flex().flex_1().min_w(0).px(px).py(py).gap(gap).items_center().justify_between();
@@ -926,7 +1114,8 @@ export function zedRailRow(
   if (minH != null) row = row.min_h(minH);
   if (borderTopColor) row = row.border_t(1);
   if (borderBottomColor) row = row.border_b(1);
-  if (borderTopColor || borderBottomColor) row = row.border_color(borderTopColor || borderBottomColor);
+  const edgeBorderColor = borderTopColor || borderBottomColor;
+  if (edgeBorderColor) row = row.border_color(edgeBorderColor);
 
   if (onClick || onHover || onRightClick) {
     row = row.cursor_pointer();
@@ -948,8 +1137,31 @@ export function zedRailRow(
   return row.child(content);
 }
 
-export function zedPill(c, { id = null, label, tone = "neutral", dot = false, pulseDot = false, icon = null, spin = false, onClick = null, tooltip = null }) {
-  const tones = {
+export function zedPill(
+  c: ThemePalette,
+  {
+    id = null,
+    label,
+    tone = "neutral",
+    dot = false,
+    pulseDot = false,
+    icon = null,
+    spin = false,
+    onClick = null,
+    tooltip = null,
+  }: {
+    id?: string | null;
+    label: string;
+    tone?: "neutral" | "done" | "working" | "blocked" | "indigo" | "error" | "accent" | "violet" | string;
+    dot?: boolean;
+    pulseDot?: boolean;
+    icon?: string | null;
+    spin?: boolean;
+    onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
+    tooltip?: string | null;
+  }
+): Element {
+  const tones: Record<string, { bg: Color; fg: Color }> = {
     neutral: { bg: c.raised, fg: c.muted },
     done: { bg: c.doneSurface, fg: c.done },
     working: { bg: c.workingSurface, fg: c.working },
@@ -983,11 +1195,16 @@ export function zedPill(c, { id = null, label, tone = "neutral", dot = false, pu
   return el.child(div().text_size(UI.fsSub).font_medium().text_color(toneStyle.fg).child(label));
 }
 
-export function zedKbd(c, text) {
+export function zedKbd(c: ThemePalette, text: string): Element {
   return div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(text);
 }
 
-export function zedColHead(c, leftLabel, rightEl = null, borderTop = false) {
+export function zedColHead(
+  c: ThemePalette,
+  leftLabel: string,
+  rightEl: Element | string | number | null = null,
+  borderTop = false
+): Element {
   let el = h_flex()
     .flex_none()
     .w_full()
@@ -1016,7 +1233,24 @@ export function zedColHead(c, leftLabel, rightEl = null, borderTop = false) {
   return el;
 }
 
-export function zedDlgHead(c, { icon = null, iconColor = null, title, rightEl = null, onClose = null, closeId = "dlg-close" }) {
+export function zedDlgHead(
+  c: ThemePalette,
+  {
+    icon = null,
+    iconColor = null,
+    title,
+    rightEl = null,
+    onClose = null,
+    closeId = "dlg-close",
+  }: {
+    icon?: string | null;
+    iconColor?: Color | null;
+    title: string;
+    rightEl?: Element | null;
+    onClose?: ((ev: ClickEvent, cx: Context) => void) | null;
+    closeId?: string;
+  }
+): Element {
   return h_flex()
     .flex_none()
     .w_full()
@@ -1035,7 +1269,15 @@ export function zedDlgHead(c, { icon = null, iconColor = null, title, rightEl = 
         .overflow_hidden()
         .gap(7)
         .items_center()
-        .when(Boolean(icon), (el) => el.child(svg(I(icon)).w(UI.icon).h(UI.icon).flex_none().text_color(iconColor || c.muted)))
+        .when(Boolean(icon), (el) =>
+          el.child(
+            svg(I(icon!))
+              .w(UI.icon)
+              .h(UI.icon)
+              .flex_none()
+              .text_color(iconColor || c.muted)
+          )
+        )
         .child(flexTruncateText(title || "", { size: UI.fsTitle, color: c.fg, fontWeight: "semibold" }))
     )
     .child(
@@ -1044,14 +1286,28 @@ export function zedDlgHead(c, { icon = null, iconColor = null, title, rightEl = 
         .h_full()
         .gap(0)
         .items_stretch()
-        .when(Boolean(rightEl), (el) => el.child(h_flex().h_full().items_center().child(rightEl)))
+        .when(Boolean(rightEl), (el) => el.child(h_flex().h_full().items_center().child(rightEl!)))
         .when(Boolean(onClose), (el) =>
-          el.child(zedIconBtn(c, { id: closeId, icon: "x", tip: t("common.close"), size: UI.dlgHeadH, iconSize: 14, flush: true, bg: c.raised, onClick: onClose }))
+          el.child(
+            zedIconBtn(c, {
+              id: closeId,
+              icon: "x",
+              tip: t("common.close"),
+              size: UI.dlgHeadH,
+              iconSize: 14,
+              flush: true,
+              bg: c.raised,
+              onClick: onClose!,
+            })
+          )
         )
     );
 }
 
-export function zedDlgFoot(c, { leftEl = null, rightEl = null }) {
+export function zedDlgFoot(
+  c: ThemePalette,
+  { leftEl = null, rightEl = null }: { leftEl?: Element | null; rightEl?: Element | null }
+): Element {
   return h_flex()
     .flex_none()
     .w_full()
@@ -1063,15 +1319,47 @@ export function zedDlgFoot(c, { leftEl = null, rightEl = null }) {
     .items_stretch()
     .justify_between()
     .gap(8)
-    .child(div().flex_1().min_w(0).flex().items_center().when(Boolean(leftEl), (el) => el.child(leftEl)))
-    .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().h_full().gap(0).items_stretch().child(rightEl)));
+    .child(
+      div()
+        .flex_1()
+        .min_w(0)
+        .flex()
+        .items_center()
+        .when(Boolean(leftEl), (el) => el.child(leftEl!))
+    )
+    .when(Boolean(rightEl), (el) => el.child(h_flex().flex_none().h_full().gap(0).items_stretch().child(rightEl!)));
 }
 
 /**
  * Multi-layer unclipped elevation shadow card: NEVER places overflow_hidden on the same div as shadow_*.
  */
-export function zedFloatCard(c, { id = null, width = null, height = null, maxW = null, maxH = null, radius = 8, bg = null, elevation = "dialog", stopProp = true, child }) {
-  const fill = (el) => (height != null ? el.size_full() : el.w_full());
+export function zedFloatCard(
+  c: ThemePalette,
+  {
+    id = null,
+    width = null,
+    height = null,
+    maxW = null,
+    maxH = null,
+    radius = 8,
+    bg = null,
+    elevation = "dialog",
+    stopProp = true,
+    child,
+  }: {
+    id?: string | null;
+    width?: number | `${number}%` | null;
+    height?: number | `${number}%` | null;
+    maxW?: number | `${number}%` | null;
+    maxH?: number | `${number}%` | null;
+    radius?: number;
+    bg?: Color | null;
+    elevation?: "dialog" | "popup" | string;
+    stopProp?: boolean;
+    child: Element;
+  }
+): Element {
+  const fill = (el: Element): Element => (height != null ? el.size_full() : el.w_full());
   let inner = v_flex()
     .relative()
     .bg(bg || c.popover)
@@ -1099,7 +1387,30 @@ export function zedFloatCard(c, { id = null, width = null, height = null, maxW =
   return layer1;
 }
 
-export function zedDialogFrame(c, { id = "dlg-frame", width = 560, height = null, maxH = "92%", modal = false, onClose = null, focusHandle = null, onKeyDown = null, child }) {
+export function zedDialogFrame(
+  c: ThemePalette,
+  {
+    id = "dlg-frame",
+    width = 560,
+    height = null,
+    maxH = "92%",
+    modal = false,
+    onClose = null,
+    focusHandle = null,
+    onKeyDown = null,
+    child,
+  }: {
+    id?: string;
+    width?: number;
+    height?: number | `${number}%` | null;
+    maxH?: number | `${number}%` | null;
+    modal?: boolean;
+    onClose?: ((cx: Context) => void) | null;
+    focusHandle?: FocusHandle | null;
+    onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+    child: Element;
+  }
+): Element {
   return div()
     .id(`${id}-wrap`)
     .relative()
@@ -1108,8 +1419,8 @@ export function zedDialogFrame(c, { id = "dlg-frame", width = 560, height = null
     .items_center()
     .justify_center()
     .p(24)
-    .when(Boolean(focusHandle), (el) => el.track_focus(focusHandle))
-    .when(Boolean(onKeyDown), (el) => el.on_key_down(onKeyDown))
+    .when(Boolean(focusHandle), (el) => el.track_focus(focusHandle!))
+    .when(Boolean(onKeyDown), (el) => el.on_key_down(onKeyDown!))
     .child(
       div()
         .id(`${id}-scrim`)
@@ -1124,25 +1435,47 @@ export function zedDialogFrame(c, { id = "dlg-frame", width = 560, height = null
     .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 8, bg: c.popover, stopProp: true, child }));
 }
 
-export function bindPopupEscapeKey(cx) {
+export function bindPopupEscapeKey(cx: KeepCx | null | undefined): void {
   try {
     cx?.bind_keys?.([{ keystroke: "escape", action: "keep_popup_escape", context: "KeepPopup" }]);
   } catch {}
 }
 
-export function zedPopupFrame(c, { id = "popup-frame", width = null, focusHandle = null, onKeyDown = null, onEscape = null, child }) {
+export function zedPopupFrame(
+  c: ThemePalette,
+  {
+    id = "popup-frame",
+    width = null,
+    focusHandle = null,
+    onKeyDown = null,
+    onEscape = null,
+    child,
+  }: {
+    id?: string;
+    width?: number | null;
+    focusHandle?: FocusHandle | null;
+    onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+    onEscape?: ((cx: Context) => void) | null;
+    child: Element;
+  }
+): Element {
   let el = div().id(id).bg(c.popover);
   el = width != null ? el.w(width) : el.w_full();
   return el
     .when(Boolean(onEscape), (x) =>
-      x.key_context("KeepPopup").on_action("keep_popup_escape", (_ev, c2) => onEscape(c2))
+      x.key_context("KeepPopup").on_action("keep_popup_escape", (_ev, c2) => onEscape!(c2))
     )
-    .when(Boolean(focusHandle), (x) => x.track_focus(focusHandle))
-    .when(Boolean(onKeyDown), (x) => x.on_key_down(onKeyDown))
+    .when(Boolean(focusHandle), (x) => x.track_focus(focusHandle!))
+    .when(Boolean(onKeyDown), (x) => x.on_key_down(onKeyDown!))
     .child(child);
 }
 
-export function zedSwitch(c, id, checked, onClick) {
+export function zedSwitch(
+  c: ThemePalette,
+  id: string,
+  checked: boolean,
+  onClick: (ev: ClickEvent, cx: Context) => void
+): Element {
   return div()
     .id(id)
     .relative()
@@ -1168,13 +1501,15 @@ export function zedSwitch(c, id, checked, onClick) {
     );
 }
 
-export function zedSeg(c, idPrefix, options, value, onSelect, { flush = false, h = 32 } = {}) {
-  let box = h_flex()
-    .flex_none()
-    .rounded(0)
-    .bg(c.raised)
-    .overflow_hidden()
-    .items_stretch();
+export function zedSeg<T extends string = string>(
+  c: ThemePalette,
+  idPrefix: string,
+  options: Array<{ value: T; label: string }>,
+  value: T,
+  onSelect: (value: T, cx: Context) => void,
+  { flush = false, h = 32 }: { flush?: boolean; h?: number } = {}
+): Element {
+  let box = h_flex().flex_none().rounded(0).bg(c.raised).overflow_hidden().items_stretch();
   box = flush ? box.h_full() : box.h(h);
   return box.children(
     options.map((opt) => {
@@ -1200,7 +1535,14 @@ export function zedSeg(c, idPrefix, options, value, onSelect, { flush = false, h
   );
 }
 
-export function zedStepper(c, idPrefix, label, onMinus, onPlus, valueW = 84) {
+export function zedStepper(
+  c: ThemePalette,
+  idPrefix: string,
+  label: string,
+  onMinus: (ev: ClickEvent, cx: Context) => void,
+  onPlus: (ev: ClickEvent, cx: Context) => void,
+  valueW = 84
+): Element {
   return h_flex()
     .flex_none()
     .h(32)
@@ -1222,7 +1564,17 @@ export function zedStepper(c, idPrefix, label, onMinus, onPlus, valueW = 84) {
         .on_click(onMinus)
         .child("−")
     )
-    .child(div().w(valueW).text_size(UI.fsControl).font_medium().text_color(c.fg).flex().items_center().justify_center().child(label))
+    .child(
+      div()
+        .w(valueW)
+        .text_size(UI.fsControl)
+        .font_medium()
+        .text_color(c.fg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(label)
+    )
     .child(
       div()
         .id(`${idPrefix}-plus`)

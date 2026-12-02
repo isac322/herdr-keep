@@ -1,23 +1,43 @@
 import { View, div } from "gpui-kit";
+import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay } from "herdr";
-import { C, UI, t, createViewScope, normalizeKey, unpinThread, archiveThread, deleteThread, removeProject, zedBtn, zedDlgHead, zedDlgFoot, zedDialogFrame } from "./keep_core.js";
+import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
+import {
+  C,
+  UI,
+  t,
+  createViewScope,
+  normalizeKey,
+  unpinThread,
+  archiveThread,
+  deleteThread,
+  removeProject,
+  zedBtn,
+  zedDlgHead,
+  zedDlgFoot,
+  zedDialogFrame,
+} from "../../src/keep_core.ts";
 
 export default class KeepConfirm extends View {
-  init(_props, cx) {
+  _scope!: ViewScope | null;
+  _submitting!: boolean;
+  handle!: FocusHandle;
+
+  init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this._submitting = false;
     this.handle = cx.focus_handle();
     this.handle.focus();
   }
 
-  close() {
+  close(): void {
     this._scope?.close();
     this._scope = null;
     this.handle?.release();
   }
 
-  async confirm(cx = null) {
+  async confirm(cx: KeepCx | null = null): Promise<void> {
     if (this._submitting) return;
     const p = props() || {};
     const act = p.action || {};
@@ -48,12 +68,12 @@ export default class KeepConfirm extends View {
     else if (act.type === "archive" && act.tabId) archiveThread(act.tabId, true);
   }
 
-  render(_cx) {
+  render(_cx: Context): Element {
     const c = C();
     const p = props() || {};
-    const triggerConfirm = (c2) => {
+    const triggerConfirm = (c2: Context): void => {
       if (this._submitting) return;
-      if (c2?.spawn) c2.spawn((c3) => this.confirm(c3));
+      if (c2?.spawn) c2.spawn((c3: AsyncContext) => this.confirm(c3));
       else this.confirm(c2);
     };
     return zedDialogFrame(c, {
@@ -92,7 +112,12 @@ export default class KeepConfirm extends View {
             .py(12)
             .bg(c.popover)
             .justify_center()
-            .child(div().text_size(UI.fsBody).text_color(c.muted).child(p.message || t("confirm.defaultMsg")))
+            .child(
+              div()
+                .text_size(UI.fsBody)
+                .text_color(c.muted)
+                .child(p.message || t("confirm.defaultMsg"))
+            )
         )
         .child(
           zedDlgFoot(c, {
