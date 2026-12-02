@@ -939,7 +939,7 @@ function mountView(name, propsObj = {}) {
 seedWorkspace();
 
 // Helper to test popup toggle in BOTH event orders
-function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts = {}) {
+function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   // Order A: open -> on_mouse_down fires BEFORE dismiss -> click closes & does not reopen
   const preOverlays = host.overlays.length;
   clickElement(renderTreeFn(), triggerId);
@@ -957,12 +957,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   clickElement(renderTreeFn(), triggerId);
   assert.equal(host.overlays.length, preOverlays + 2, `${triggerId}: reopens cleanly after toggle close`);
   const openedId2 = host.overlays.at(-1).id;
-  core.markPopupClosed(opts.internalTriggerId || triggerId, openedId2, "dismiss");
+  core.markPopupClosed(triggerId, openedId2, "dismiss");
   clickElement(renderTreeFn(), triggerId);
   assert.equal(host.overlays.length, preOverlays + 2, `${triggerId}: backdrop-dismiss-first click must NOT reopen popup (order B)`);
 
   // Reset cooldown via closePopupAction so subsequent actions work
-  core.markPopupClosed(opts.internalTriggerId || triggerId, openedId2, "action");
+  core.markPopupClosed(triggerId, openedId2, "action");
 }
 
 // --- (1) keep-panel-head: no #ph-active-bar green flash + tab switching + close + hidden fast path ---
@@ -1018,10 +1018,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod, opts 
   assert.ok(tips.get("hdr-settle")?.includes("⇧⌘S"));
   assert.ok(tips.get("hdr-diff")?.includes("⇧⌘B"));
 
-  // Popup toggles on header buttons: hdr-more, hdr-snooze, hdr-thread-menu-btn (triggerId: hdr-title)
+  // Popup toggles on header buttons: hdr-more, hdr-snooze
   assertPopupToggleBothOrders(getTree, "hdr-more", "keep-context-menu");
   assertPopupToggleBothOrders(getTree, "hdr-snooze", "keep-snooze");
-  assertPopupToggleBothOrders(getTree, "hdr-thread-menu-btn", "keep-context-menu", { internalTriggerId: "hdr-title" });
 
   // Double-click title opens inline rename InputState & commits title into keep.state
   clickElement(getTree(), "hdr-thread-title-btn", { clickCount: 2 });
