@@ -679,8 +679,9 @@ export default class KeepSidebar extends View {
 
   /**
    * Departing copies of rows that left their place. A copy from a shelf that is still open is
-   * drawn inside that shelf's content (`place.shelf`), so the shelf body as GPUI animates it
-   * clips the copy and the shelf header always stays above it, even mid-resize. Copies from
+   * drawn in a non-scrolling layer over that shelf's body (`place.shelf`), at the row's old
+   * viewport offset. GPUI clips the layer to the body as it resizes, so the shelf header always
+   * stays above the copy and a scroll change does not move it. Copies from
    * the top list or from a shelf that closed sit in the motion layer above the sidebar body
    * (top at `place.layerTop`), clipped to the part of the area they left that their container
    * still holds in this layout.
@@ -723,7 +724,10 @@ export default class KeepSidebar extends View {
         .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true));
       const drift = leaving ? shift : 0;
       if ("shelf" in place) {
-        out.push(ghost.top(from.y + drift));
+        // Where the row showed in the shelf's viewport, so the copy stays put if the shelf
+        // stops scrolling or its scroll offset changes as the row leaves.
+        const viewY = from.viewLo === undefined ? from.y : from.absY - from.viewLo;
+        out.push(ghost.top(viewY + drift));
         continue;
       }
       const { layerTop } = place;
@@ -2442,8 +2446,7 @@ export default class KeepSidebar extends View {
                   })
             ).child(x.node);
           })
-        )
-        .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }));
+        );
 
     const topListNode = useFlowTop
       ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
@@ -2696,18 +2699,37 @@ export default class KeepSidebar extends View {
                       .child(sh.headerNode)
                       .when(!sh.collapsed && sh.allocH > 0, (sEl) =>
                         sEl.child(
-                          v_flex()
-                            .id(`sb-shelf-body-${sh.key}`)
+                          // The body scrolls; departing copies sit in a non-scrolling layer over it
+                          // that GPUI clips to the body as it resizes, below the shelf header.
+                          div()
+                            .relative()
                             .flex_none()
                             .w_full()
-                            .h(sh.allocH)
-                            .transition("height", shelfResize)
-                            .overflow_hidden()
-                            .when(sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
-                              scEl.overflow_y_scrollbar().track_scroll(this.shelfScrolls[sh.key])
+                            .child(
+                              v_flex()
+                                .id(`sb-shelf-body-${sh.key}`)
+                                .flex_none()
+                                .w_full()
+                                .h(sh.allocH)
+                                .transition("height", shelfResize)
+                                .overflow_hidden()
+                                .when(sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
+                                  scEl.overflow_y_scrollbar().track_scroll(this.shelfScrolls[sh.key])
+                                )
+                                .gap(0)
+                                .child(buildShelfBody(sh))
                             )
-                            .gap(0)
-                            .child(buildShelfBody(sh))
+                            .child(
+                              div()
+                                .id(`sb-shelf-ghosts-${sh.key}`)
+                                .absolute()
+                                .top(0)
+                                .bottom(0)
+                                .left(0)
+                                .right(0)
+                                .overflow_hidden()
+                                .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }))
+                            )
                         )
                       )
                   )

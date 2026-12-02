@@ -1858,17 +1858,17 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       d.threads.tb2 = { ...d.threads.tb2, settled: false, settledAt: null, settledWhileWorking: false };
     });
     tree = getTree();
-    // The copy lives in the Settled shelf body, which clips it as GPUI resizes the shelf, so the
-    // header never sits under it; nothing is drawn for it in the overlay layer.
+    // The copy sits in a non-scrolling layer over the Settled body, which GPUI clips as the
+    // shelf resizes, so the header never sits under it; nothing is drawn for it in the overlay.
     assert.deepEqual(idsWith(tree, "sb-ghost-clip-tb2-"), [], "Open-shelf copy is not in the overlay layer");
-    const settledBodyNode = findById(tree, "sb-shelf-body-settled").node;
-    const leaveIds = idsWith(settledBodyNode, "sb-ghost-tb2-");
-    assert.equal(leaveIds.length, 1, "Row leaving the open Settled shelf fades out inside that shelf");
+    const settledGhosts = findById(tree, "sb-shelf-ghosts-settled").node;
+    const leaveIds = idsWith(settledGhosts, "sb-ghost-tb2-");
+    assert.equal(leaveIds.length, 1, "Row leaving the open Settled shelf fades out over that shelf's body");
     const leaving = view._moves.get("tb2");
     assert.equal(
-      findById(settledBodyNode, leaveIds[0]).node?._meta?.props?.top,
-      leaving.from.y,
-      "Copy starts at the row's place in the shelf content"
+      findById(settledGhosts, leaveIds[0]).node?._meta?.props?.top,
+      leaving.from.absY - leaving.from.viewLo,
+      "Copy starts where the row showed in the shelf's viewport"
     );
     fireUpTo(2000);
 
