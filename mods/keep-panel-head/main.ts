@@ -1,7 +1,20 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, type AsyncContext, type Context, type Element, type Size } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { layout, settings as hostSettings } from "herdr";
-import { C, I, UI, t, flexTruncateText, getState, openRightPanel, closeRightPanel, isPanelOpen, getPanelAnim, findLayoutNode, zedIconBtn } from "./keep_core.js";
+import {
+  C,
+  I,
+  UI,
+  t,
+  flexTruncateText,
+  getState,
+  openRightPanel,
+  closeRightPanel,
+  isPanelOpen,
+  getPanelAnim,
+  findLayoutNode,
+  zedIconBtn,
+} from "../../src/keep_core.ts";
 
 const TABS = [
   { id: "diff", labelKey: "panelHead.changes", icon: "file-diff" },
@@ -10,19 +23,21 @@ const TABS = [
 ];
 
 export default class KeepPanelHead extends View {
-  init(_props, _cx) {
+  compact!: boolean;
+
+  init(_props: Record<string, any> | undefined, _cx: AsyncContext): void {
     this.compact = false;
   }
 
-  render(_cx) {
+  render(_cx: Context): Element {
     if (!isPanelOpen("panel")) return div();
 
     const c = C();
-    const lTree = layout();
+    const lTree = layout() as Record<string, any> | null;
     const stackActive = findLayoutNode(lTree?.root || lTree, "panel-body")?.active;
     const activeTab = stackActive || getState().ui.rightPanelTab || "diff";
     const panelOut = getPanelAnim() !== "open";
-    const onHeadSize = (sz, c2) => {
+    const onHeadSize = (sz: Size, c2: Context): void => {
       if (!sz || sz.width <= 0) return;
       const zoom = Number(hostSettings?.()?.zoom) || 1;
       const wLog = sz.width / zoom;
@@ -76,9 +91,22 @@ export default class KeepPanelHead extends View {
                   if (!on) sh.bg(c.hover);
                 })
                 .on_click((_e, cx) => openRightPanel(tItem.id, cx))
-                .child(svg(I(tItem.icon)).w(15).h(15).flex_none().text_color(on ? c.fg : c.muted))
+                .child(
+                  svg(I(tItem.icon))
+                    .w(15)
+                    .h(15)
+                    .flex_none()
+                    .text_color(on ? c.fg : c.muted)
+                )
                 .when(!this.compact, (el) =>
-                  el.child(flexTruncateText(t(tItem.labelKey), { size: UI.fsControl, weight: "medium", color: on ? c.fg : c.muted, flex: false }))
+                  el.child(
+                    flexTruncateText(t(tItem.labelKey), {
+                      size: UI.fsControl,
+                      weight: "medium",
+                      color: on ? c.fg : c.muted,
+                      flex: false,
+                    })
+                  )
                 );
             })
           )

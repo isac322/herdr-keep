@@ -1,7 +1,36 @@
-import { View, div, svg } from "gpui-kit";
+import {
+  View,
+  div,
+  svg,
+  type AsyncContext,
+  type ClickEvent,
+  type Color,
+  type Context,
+  type Element,
+  type FocusHandle,
+} from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { props, closeOverlay, knownAgents, pickFolder, run, hc, updates, checking, settings as hostSettings } from "herdr";
-import { FolderBrowserController } from "./keep_folder_browser.js";
+import {
+  props,
+  closeOverlay,
+  knownAgents,
+  pickFolder,
+  run,
+  hc,
+  updates,
+  checking,
+  settings as hostSettings,
+} from "herdr";
+import type { Locale } from "../../src/keep_i18n.ts";
+import type {
+  KeepCx,
+  KeepSettings as KeepSettingsData,
+  SnoozePreset,
+  ThemePalette,
+  ViewScope,
+} from "../../src/keep_types.ts";
+import type { MachineOption } from "../../src/keep_core.ts";
+import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
 import {
   C,
   I,
@@ -64,7 +93,7 @@ import {
   getActiveLocale,
   getLanguageSetting,
   detectSystemLocale,
-} from "./keep_core.js";
+} from "../../src/keep_core.ts";
 
 const LOCAL_NAV_ITEMS = [
   { id: "general", labelKey: "settings.navGeneral", icon: "sidebar" },
@@ -81,8 +110,41 @@ const MACHINE_NAV_ITEMS = [
 
 const NAV_ITEMS = [...LOCAL_NAV_ITEMS, ...MACHINE_NAV_ITEMS];
 
+interface BrowsingLocMeta {
+  key: string;
+  inputRef: InputState;
+  title: string;
+}
+
 export default class KeepSettings extends View {
-  init(_props, cx) {
+  _closed!: boolean;
+  _locSyncPending!: boolean;
+  _locLocale!: Locale;
+  tab!: string;
+  agentsInfo!: Array<{ installed?: boolean } & Record<string, any>>;
+  agentsLoaded!: boolean;
+  cliAgentSet!: Set<string>;
+  targetMachine!: string | null;
+  agentMachine!: string | null;
+  machineNotice!: string | null;
+  machineBusy!: Record<string, boolean>;
+  confirmRmMachine!: string | null;
+  copiedLogin!: string | null;
+  copiedKeepdPrompt!: string | null;
+  _syncingLocInputs!: boolean;
+  _mkLocInput!: (key: string, placeholder: string, val?: string) => InputState;
+  projectsDirInput!: InputState;
+  worktreeDirInput!: InputState;
+  scratchDirInput!: InputState;
+  _scope!: ViewScope | null;
+  browsingLoc!: BrowsingLocMeta | null;
+  browser!: FolderBrowserController;
+  handle!: FocusHandle;
+  _revealH!: Record<string, number>;
+  navScroll!: ScrollHandle | null;
+  tabScrolls!: Record<string, ScrollHandle>;
+
+  init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
     this._locSyncPending = false;
     this._locLocale = getActiveLocale();
@@ -90,7 +152,7 @@ export default class KeepSettings extends View {
     this.tab = p.tab || "general";
     this.agentsInfo = [];
     this.agentsLoaded = false;
-    this.cliAgentSet = new Set();
+    this.cliAgentSet = new Set<string>();
     this.targetMachine = p.machine ?? null;
     this.agentMachine = this.targetMachine;
     this.machineNotice = null;
@@ -100,7 +162,7 @@ export default class KeepSettings extends View {
     this.copiedKeepdPrompt = null;
     this._syncingLocInputs = false;
     const initMs = getMachineSettings(this.targetMachine);
-    const mkLocInput = (key, placeholder, val = initMs[key] || "") => {
+    const mkLocInput = (key: string, placeholder: string, val: string = initMs[key] || ""): InputState => {
       const inp = trackInputFocus(InputState.new({ value: val, placeholder }));
       inp.on("change", (_e, c2) => {
         if (this._syncingLocInputs) return;
@@ -120,7 +182,7 @@ export default class KeepSettings extends View {
     this._revealH = {};
     this.navScroll = ScrollHandle.new();
     this.tabScrolls = Object.fromEntries(NAV_ITEMS.map((item) => [item.id, ScrollHandle.new()]));
-    this.browser.pathInput.on("submit", (_e, c2) => {
+    this.browser.pathInput.on("submit", (_e, _c2) => {
       const target = this.browser.pathInput.value().trim() || "~";
       this._scope?.spawn(async (c3) => this.browser.navigate(target, c3));
     });
@@ -136,14 +198,14 @@ export default class KeepSettings extends View {
     }
   }
 
-  syncLocationLocale() {
+  syncLocationLocale(): void {
     if (this._closed) return;
     const loc = getActiveLocale();
     if (loc === this._locLocale) return;
     const old = this.projectsDirInput;
     const prevVal = old?.value?.() ?? getMachineSettings(this.targetMachine)?.projectsBaseDir ?? "";
     const wasFocused = isInputFocused(old);
-    let next = null;
+    let next: InputState | null = null;
     try {
       next = this._mkLocInput("projectsBaseDir", t("settings.locProjectsPlaceholder"), prevVal);
     } catch {
@@ -156,7 +218,7 @@ export default class KeepSettings extends View {
     old?.release();
   }
 
-  syncLocationInputsForMachine() {
+  syncLocationInputsForMachine(): void {
     const ms = getMachineSettings(this.targetMachine);
     this._syncingLocInputs = true;
     try {
@@ -168,7 +230,7 @@ export default class KeepSettings extends View {
     }
   }
 
-  selectTargetMachine(machineName, cx = null) {
+  selectTargetMachine(machineName: string | null, cx: KeepCx | null = null): void {
     this.targetMachine = machineName || null;
     this.browsingLoc = null;
     this.syncLocationInputsForMachine();
@@ -182,7 +244,7 @@ export default class KeepSettings extends View {
     cx?.notify?.();
   }
 
-  async refreshAgentsCheck() {
+  async refreshAgentsCheck(): Promise<void> {
     const reqMachine = this.targetMachine ?? null;
     this.agentsLoaded = false;
     const [ka, probeRes] = await Promise.all([
@@ -191,9 +253,11 @@ export default class KeepSettings extends View {
     ]);
     if (this._closed || (this.targetMachine ?? null) !== reqMachine) return;
     this.agentsInfo = Array.isArray(ka) ? ka : [];
-    const nextCli = new Set();
+    const nextCli = new Set<string>();
     for (const k of probeRes?.agents || []) {
-      const clean = String(k || "").trim().toLowerCase();
+      const clean = String(k || "")
+        .trim()
+        .toLowerCase();
       if (clean) nextCli.add(clean);
     }
     this.cliAgentSet = nextCli;
@@ -201,7 +265,7 @@ export default class KeepSettings extends View {
     this.agentsLoaded = true;
   }
 
-  close() {
+  close(): void {
     this._closed = true;
     this._scope?.close();
     this._scope = null;
@@ -221,7 +285,12 @@ export default class KeepSettings extends View {
   /**
    * Auto-measures natural inner height via on_size_change and natively transitions height & opacity.
    */
-  animatedReveal(id, open, contentEl, { duration = 200, opacityDuration = 160 } = {}) {
+  animatedReveal(
+    id: string,
+    open: unknown,
+    contentEl: Element,
+    { duration = 200, opacityDuration = 160 }: { duration?: number; opacityDuration?: number } = {}
+  ): Element {
     const isOpen = Boolean(open);
     const measured = Number(this._revealH?.[id] || 0);
     const inner = v_flex()
@@ -255,7 +324,12 @@ export default class KeepSettings extends View {
     return outer;
   }
 
-  setLocationSetting(key, inputRef, val, cx = null) {
+  setLocationSetting(
+    key: string,
+    inputRef: InputState | null | undefined,
+    val: string | null | undefined,
+    cx: KeepCx | null = null
+  ): void {
     const clean = String(val || "").trim();
     updateMachineSettings(this.targetMachine, { [key]: clean });
     this._syncingLocInputs = true;
@@ -264,7 +338,11 @@ export default class KeepSettings extends View {
     cx?.notify?.();
   }
 
-  renderMachineScopeBar(c, s, { showOverrideBadge = true } = {}) {
+  renderMachineScopeBar(
+    c: ThemePalette,
+    s: KeepSettingsData,
+    { showOverrideBadge = true }: { showOverrideBadge?: boolean } = {}
+  ): Element {
     const machineOpts = getMachineOptions();
     const isRemote = Boolean(this.targetMachine);
     const hasCustom = isRemote && hasMachineOverride(this.targetMachine, null, s);
@@ -285,7 +363,9 @@ export default class KeepSettings extends View {
           .h_full()
           .gap(10)
           .items_center()
-          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.dim).flex_none().child(t("settings.machineTarget")))
+          .child(
+            div().text_size(UI.fsSub).font_semibold().text_color(c.dim).flex_none().child(t("settings.machineTarget"))
+          )
           .child(
             h_flex()
               .h_full()
@@ -309,8 +389,19 @@ export default class KeepSettings extends View {
                       if (!on) sh.bg(c.hover);
                     })
                     .on_click((_e, c2) => this.selectTargetMachine(m.name, c2))
-                    .child(svg(I(m.name ? "server" : "monitor")).w(13).h(13).text_color(on ? c.accentText : c.muted))
-                    .child(div().text_size(UI.fsControl).font_medium().text_color(on ? c.fg : c.muted).child(m.label));
+                    .child(
+                      svg(I(m.name ? "server" : "monitor"))
+                        .w(13)
+                        .h(13)
+                        .text_color(on ? c.accentText : c.muted)
+                    )
+                    .child(
+                      div()
+                        .text_size(UI.fsControl)
+                        .font_medium()
+                        .text_color(on ? c.fg : c.muted)
+                        .child(m.label)
+                    );
                 })
               )
           )
@@ -347,9 +438,28 @@ export default class KeepSettings extends View {
       );
   }
 
-  row(c, idPrefix, title, desc, control, { resetAction = null, modified = false, dimOff = false, highlightNeeds = true, bg = null } = {}) {
+  row(
+    c: ThemePalette,
+    idPrefix: string,
+    title: string,
+    desc: string | null | undefined,
+    control: Element,
+    {
+      resetAction = null,
+      modified = false,
+      dimOff = false,
+      highlightNeeds = true,
+      bg = null,
+    }: {
+      resetAction?: ((ev: ClickEvent, cx: Context) => void) | null;
+      modified?: boolean;
+      dimOff?: boolean;
+      highlightNeeds?: boolean;
+      bg?: Color | null;
+    } = {}
+  ): Element {
     const showReset = Boolean(resetAction);
-    const railColor = modified || showReset ? c.selRail : "#00000000";
+    const railColor: Color = modified || showReset ? c.selRail : "#00000000";
 
     return div()
       .id(`${idPrefix}-row`)
@@ -374,7 +484,7 @@ export default class KeepSettings extends View {
                 .overflow_hidden()
                 .gap(3)
                 .child(flexTruncateText(title, { size: UI.fsBody, weight: "medium", color: c.fg, flex: false }))
-                .when(Boolean(desc), (el) => el.child(div().text_size(UI.fsSub).text_color(c.dim).child(desc)))
+                .when(Boolean(desc), (el) => el.child(div().text_size(UI.fsSub).text_color(c.dim).child(desc!)))
             )
             .child(
               h_flex()
@@ -400,7 +510,7 @@ export default class KeepSettings extends View {
                             tip: t("common.resetToDefault"),
                             size: 26,
                             iconSize: 13,
-                            onClick: resetAction,
+                            onClick: resetAction!,
                           })
                         : svg(I("rotate-ccw")).w(13).h(13).text_color(c.muted)
                     )
@@ -411,7 +521,7 @@ export default class KeepSettings extends View {
       );
   }
 
-  renderGeneral(c, s, _cx) {
+  renderGeneral(c: ThemePalette, s: KeepSettingsData, _cx: Context): Element {
     const hl = s.uxHighlightNeedsYou !== false;
     const appearance = getHerdrAppearance();
 
@@ -486,12 +596,17 @@ export default class KeepSettings extends View {
           "set-ux-attn",
           t("settings.attnTitle"),
           t("settings.attnDesc"),
-          zedSwitch(c, "set-ux-attn", s.uxGroupAttention, () => updateSettings({ uxGroupAttention: !s.uxGroupAttention })),
+          zedSwitch(c, "set-ux-attn", s.uxGroupAttention, () =>
+            updateSettings({ uxGroupAttention: !s.uxGroupAttention })
+          ),
           {
             modified: s.uxGroupAttention !== DEFAULT_SETTINGS.uxGroupAttention,
             dimOff: !s.uxGroupAttention,
             highlightNeeds: hl,
-            resetAction: s.uxGroupAttention !== DEFAULT_SETTINGS.uxGroupAttention ? () => resetSettingKey("uxGroupAttention") : null,
+            resetAction:
+              s.uxGroupAttention !== DEFAULT_SETTINGS.uxGroupAttention
+                ? () => resetSettingKey("uxGroupAttention")
+                : null,
           }
         )
       )
@@ -501,12 +616,17 @@ export default class KeepSettings extends View {
           "set-ux-hl",
           t("settings.hlTitle"),
           t("settings.hlDesc"),
-          zedSwitch(c, "set-ux-hl", s.uxHighlightNeedsYou, () => updateSettings({ uxHighlightNeedsYou: !s.uxHighlightNeedsYou })),
+          zedSwitch(c, "set-ux-hl", s.uxHighlightNeedsYou, () =>
+            updateSettings({ uxHighlightNeedsYou: !s.uxHighlightNeedsYou })
+          ),
           {
             modified: s.uxHighlightNeedsYou !== DEFAULT_SETTINGS.uxHighlightNeedsYou,
             dimOff: !s.uxHighlightNeedsYou,
             highlightNeeds: hl,
-            resetAction: s.uxHighlightNeedsYou !== DEFAULT_SETTINGS.uxHighlightNeedsYou ? () => resetSettingKey("uxHighlightNeedsYou") : null,
+            resetAction:
+              s.uxHighlightNeedsYou !== DEFAULT_SETTINGS.uxHighlightNeedsYou
+                ? () => resetSettingKey("uxHighlightNeedsYou")
+                : null,
           }
         )
       )
@@ -530,7 +650,10 @@ export default class KeepSettings extends View {
           {
             modified: s.uxSelectionStyle !== DEFAULT_SETTINGS.uxSelectionStyle,
             highlightNeeds: hl,
-            resetAction: s.uxSelectionStyle !== DEFAULT_SETTINGS.uxSelectionStyle ? () => resetSettingKey("uxSelectionStyle") : null,
+            resetAction:
+              s.uxSelectionStyle !== DEFAULT_SETTINGS.uxSelectionStyle
+                ? () => resetSettingKey("uxSelectionStyle")
+                : null,
           }
         )
       )
@@ -545,7 +668,8 @@ export default class KeepSettings extends View {
             modified: s.uxCompactRows !== DEFAULT_SETTINGS.uxCompactRows,
             dimOff: !s.uxCompactRows,
             highlightNeeds: hl,
-            resetAction: s.uxCompactRows !== DEFAULT_SETTINGS.uxCompactRows ? () => resetSettingKey("uxCompactRows") : null,
+            resetAction:
+              s.uxCompactRows !== DEFAULT_SETTINGS.uxCompactRows ? () => resetSettingKey("uxCompactRows") : null,
           }
         )
       )
@@ -560,7 +684,8 @@ export default class KeepSettings extends View {
             modified: s.uxQuietChrome !== DEFAULT_SETTINGS.uxQuietChrome,
             dimOff: !s.uxQuietChrome,
             highlightNeeds: hl,
-            resetAction: s.uxQuietChrome !== DEFAULT_SETTINGS.uxQuietChrome ? () => resetSettingKey("uxQuietChrome") : null,
+            resetAction:
+              s.uxQuietChrome !== DEFAULT_SETTINGS.uxQuietChrome ? () => resetSettingKey("uxQuietChrome") : null,
           }
         )
       )
@@ -570,12 +695,17 @@ export default class KeepSettings extends View {
           "set-fav",
           t("settings.favTitle"),
           t("settings.favDesc"),
-          zedSwitch(c, "set-fav", s.showRepoFavicons !== false, () => updateSettings({ showRepoFavicons: !(s.showRepoFavicons !== false) })),
+          zedSwitch(c, "set-fav", s.showRepoFavicons !== false, () =>
+            updateSettings({ showRepoFavicons: !(s.showRepoFavicons !== false) })
+          ),
           {
             modified: (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons,
             dimOff: s.showRepoFavicons === false,
             highlightNeeds: hl,
-            resetAction: (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons ? () => resetSettingKey("showRepoFavicons") : null,
+            resetAction:
+              (s.showRepoFavicons !== false) !== DEFAULT_SETTINGS.showRepoFavicons
+                ? () => resetSettingKey("showRepoFavicons")
+                : null,
           }
         )
       )
@@ -586,12 +716,17 @@ export default class KeepSettings extends View {
           "set-wshelf",
           t("settings.wshelfTitle"),
           t("settings.wshelfDesc"),
-          zedSwitch(c, "set-wshelf", s.sidebarWorkingShelfEnabled, () => updateSettings({ sidebarWorkingShelfEnabled: !s.sidebarWorkingShelfEnabled })),
+          zedSwitch(c, "set-wshelf", s.sidebarWorkingShelfEnabled, () =>
+            updateSettings({ sidebarWorkingShelfEnabled: !s.sidebarWorkingShelfEnabled })
+          ),
           {
             modified: s.sidebarWorkingShelfEnabled !== DEFAULT_SETTINGS.sidebarWorkingShelfEnabled,
             dimOff: !s.sidebarWorkingShelfEnabled,
             highlightNeeds: hl,
-            resetAction: s.sidebarWorkingShelfEnabled !== DEFAULT_SETTINGS.sidebarWorkingShelfEnabled ? () => resetSettingKey("sidebarWorkingShelfEnabled") : null,
+            resetAction:
+              s.sidebarWorkingShelfEnabled !== DEFAULT_SETTINGS.sidebarWorkingShelfEnabled
+                ? () => resetSettingKey("sidebarWorkingShelfEnabled")
+                : null,
           }
         )
       )
@@ -601,12 +736,17 @@ export default class KeepSettings extends View {
           "set-boring",
           t("settings.boringTitle"),
           t("settings.boringDesc"),
-          zedSwitch(c, "set-boring", s.boringSidebarEnabled, () => updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled })),
+          zedSwitch(c, "set-boring", s.boringSidebarEnabled, () =>
+            updateSettings({ boringSidebarEnabled: !s.boringSidebarEnabled })
+          ),
           {
             modified: s.boringSidebarEnabled !== DEFAULT_SETTINGS.boringSidebarEnabled,
             dimOff: !s.boringSidebarEnabled,
             highlightNeeds: hl,
-            resetAction: s.boringSidebarEnabled !== DEFAULT_SETTINGS.boringSidebarEnabled ? () => resetSettingKey("boringSidebarEnabled") : null,
+            resetAction:
+              s.boringSidebarEnabled !== DEFAULT_SETTINGS.boringSidebarEnabled
+                ? () => resetSettingKey("boringSidebarEnabled")
+                : null,
           }
         )
       )
@@ -616,12 +756,17 @@ export default class KeepSettings extends View {
           "set-ml",
           t("settings.mlTitle"),
           t("settings.mlDesc"),
-          zedSwitch(c, "set-ml", s.boringSidebarMultilineRows, () => updateSettings({ boringSidebarMultilineRows: !s.boringSidebarMultilineRows })),
+          zedSwitch(c, "set-ml", s.boringSidebarMultilineRows, () =>
+            updateSettings({ boringSidebarMultilineRows: !s.boringSidebarMultilineRows })
+          ),
           {
             modified: s.boringSidebarMultilineRows !== DEFAULT_SETTINGS.boringSidebarMultilineRows,
             dimOff: !s.boringSidebarMultilineRows,
             highlightNeeds: hl,
-            resetAction: s.boringSidebarMultilineRows !== DEFAULT_SETTINGS.boringSidebarMultilineRows ? () => resetSettingKey("boringSidebarMultilineRows") : null,
+            resetAction:
+              s.boringSidebarMultilineRows !== DEFAULT_SETTINGS.boringSidebarMultilineRows
+                ? () => resetSettingKey("boringSidebarMultilineRows")
+                : null,
           }
         )
       )
@@ -645,7 +790,10 @@ export default class KeepSettings extends View {
           {
             modified: s.sidebarProjectGroupingMode !== DEFAULT_SETTINGS.sidebarProjectGroupingMode,
             highlightNeeds: hl,
-            resetAction: s.sidebarProjectGroupingMode !== DEFAULT_SETTINGS.sidebarProjectGroupingMode ? () => resetSettingKey("sidebarProjectGroupingMode") : null,
+            resetAction:
+              s.sidebarProjectGroupingMode !== DEFAULT_SETTINGS.sidebarProjectGroupingMode
+                ? () => resetSettingKey("sidebarProjectGroupingMode")
+                : null,
           }
         )
       )
@@ -668,7 +816,10 @@ export default class KeepSettings extends View {
           {
             modified: s.sidebarThreadSortOrder !== DEFAULT_SETTINGS.sidebarThreadSortOrder,
             highlightNeeds: hl,
-            resetAction: s.sidebarThreadSortOrder !== DEFAULT_SETTINGS.sidebarThreadSortOrder ? () => resetSettingKey("sidebarThreadSortOrder") : null,
+            resetAction:
+              s.sidebarThreadSortOrder !== DEFAULT_SETTINGS.sidebarThreadSortOrder
+                ? () => resetSettingKey("sidebarThreadSortOrder")
+                : null,
           }
         )
       )
@@ -692,7 +843,8 @@ export default class KeepSettings extends View {
           {
             modified: s.timestampFormat !== DEFAULT_SETTINGS.timestampFormat,
             highlightNeeds: hl,
-            resetAction: s.timestampFormat !== DEFAULT_SETTINGS.timestampFormat ? () => resetSettingKey("timestampFormat") : null,
+            resetAction:
+              s.timestampFormat !== DEFAULT_SETTINGS.timestampFormat ? () => resetSettingKey("timestampFormat") : null,
           }
         )
       )
@@ -703,12 +855,17 @@ export default class KeepSettings extends View {
           "set-cunpin",
           t("settings.cunpinTitle"),
           t("settings.cunpinDesc"),
-          zedSwitch(c, "set-cunpin", s.confirmThreadUnpin, () => updateSettings({ confirmThreadUnpin: !s.confirmThreadUnpin })),
+          zedSwitch(c, "set-cunpin", s.confirmThreadUnpin, () =>
+            updateSettings({ confirmThreadUnpin: !s.confirmThreadUnpin })
+          ),
           {
             modified: s.confirmThreadUnpin !== DEFAULT_SETTINGS.confirmThreadUnpin,
             dimOff: !s.confirmThreadUnpin,
             highlightNeeds: hl,
-            resetAction: s.confirmThreadUnpin !== DEFAULT_SETTINGS.confirmThreadUnpin ? () => resetSettingKey("confirmThreadUnpin") : null,
+            resetAction:
+              s.confirmThreadUnpin !== DEFAULT_SETTINGS.confirmThreadUnpin
+                ? () => resetSettingKey("confirmThreadUnpin")
+                : null,
           }
         )
       )
@@ -718,12 +875,17 @@ export default class KeepSettings extends View {
           "set-carch",
           t("settings.carchTitle"),
           t("settings.carchDesc"),
-          zedSwitch(c, "set-carch", s.confirmThreadArchive, () => updateSettings({ confirmThreadArchive: !s.confirmThreadArchive })),
+          zedSwitch(c, "set-carch", s.confirmThreadArchive, () =>
+            updateSettings({ confirmThreadArchive: !s.confirmThreadArchive })
+          ),
           {
             modified: s.confirmThreadArchive !== DEFAULT_SETTINGS.confirmThreadArchive,
             dimOff: !s.confirmThreadArchive,
             highlightNeeds: hl,
-            resetAction: s.confirmThreadArchive !== DEFAULT_SETTINGS.confirmThreadArchive ? () => resetSettingKey("confirmThreadArchive") : null,
+            resetAction:
+              s.confirmThreadArchive !== DEFAULT_SETTINGS.confirmThreadArchive
+                ? () => resetSettingKey("confirmThreadArchive")
+                : null,
           }
         )
       )
@@ -733,37 +895,43 @@ export default class KeepSettings extends View {
           "set-cdel",
           t("settings.cdelTitle"),
           t("settings.cdelDesc"),
-          zedSwitch(c, "set-cdel", s.confirmThreadDelete, () => updateSettings({ confirmThreadDelete: !s.confirmThreadDelete })),
+          zedSwitch(c, "set-cdel", s.confirmThreadDelete, () =>
+            updateSettings({ confirmThreadDelete: !s.confirmThreadDelete })
+          ),
           {
             modified: s.confirmThreadDelete !== DEFAULT_SETTINGS.confirmThreadDelete,
             dimOff: !s.confirmThreadDelete,
             highlightNeeds: hl,
-            resetAction: s.confirmThreadDelete !== DEFAULT_SETTINGS.confirmThreadDelete ? () => resetSettingKey("confirmThreadDelete") : null,
+            resetAction:
+              s.confirmThreadDelete !== DEFAULT_SETTINGS.confirmThreadDelete
+                ? () => resetSettingKey("confirmThreadDelete")
+                : null,
           }
         )
       );
   }
 
-  renderThreads(c, s) {
+  renderThreads(c: ThemePalette, s: KeepSettingsData): Element {
     const hl = s.uxHighlightNeedsYou !== false;
     const ms = getMachineSettings(this.targetMachine, s);
     const isRemote = Boolean(this.targetMachine);
     const baseRef = DEFAULT_SETTINGS;
-    const isAutoMod = (k) => (isRemote ? hasMachineOverride(this.targetMachine, k, s) || ms[k] !== baseRef[k] : ms[k] !== DEFAULT_SETTINGS[k]);
-    const autoSteps = [null, 1, 3, 7, 14, 30, 60, 90];
+    const isAutoMod = (k: string): boolean =>
+      isRemote ? hasMachineOverride(this.targetMachine, k, s) || ms[k] !== baseRef[k] : ms[k] !== DEFAULT_SETTINGS[k];
+    const autoSteps: Array<number | null> = [null, 1, 3, 7, 14, 30, 60, 90];
     const autoIdx = autoSteps.indexOf(ms.sidebarAutoSettleAfterDays);
-    const stepDays = (dir) => {
+    const stepDays = (dir: number): void => {
       const cur = autoIdx === -1 ? 3 : autoIdx;
       const next = autoSteps[Math.max(0, Math.min(autoSteps.length - 1, cur + dir))];
       updateMachineSettings(this.targetMachine, { sidebarAutoSettleAfterDays: next });
     };
 
-    const presets = s.snoozePresets || [];
-    const addQuickPreset = (preset) => {
+    const presets: SnoozePreset[] = s.snoozePresets || [];
+    const addQuickPreset = (preset: SnoozePreset): void => {
       if (presets.length >= 8) return;
       updateSettings({ snoozePresets: [...presets, preset] });
     };
-    const removePreset = (idx) => {
+    const removePreset = (idx: number): void => {
       updateSettings({ snoozePresets: presets.filter((_, i) => i !== idx) });
     };
 
@@ -800,7 +968,9 @@ export default class KeepSettings extends View {
           zedStepper(
             c,
             "set-as",
-            ms.sidebarAutoSettleAfterDays == null ? t("common.off") : t("time.daysCount", { n: ms.sidebarAutoSettleAfterDays }),
+            ms.sidebarAutoSettleAfterDays == null
+              ? t("common.off")
+              : t("time.daysCount", { n: ms.sidebarAutoSettleAfterDays }),
             () => stepDays(-1),
             () => stepDays(1)
           ),
@@ -820,7 +990,9 @@ export default class KeepSettings extends View {
           t("settings.keepPrTitle"),
           t("settings.keepPrDesc"),
           zedSwitch(c, "set-keeppr", ms.sidebarAutoSettleKeepPullRequests, () =>
-            updateMachineSettings(this.targetMachine, { sidebarAutoSettleKeepPullRequests: !ms.sidebarAutoSettleKeepPullRequests })
+            updateMachineSettings(this.targetMachine, {
+              sidebarAutoSettleKeepPullRequests: !ms.sidebarAutoSettleKeepPullRequests,
+            })
           ),
           {
             modified: isAutoMod("sidebarAutoSettleKeepPullRequests"),
@@ -850,7 +1022,10 @@ export default class KeepSettings extends View {
       .children(
         presets.map((p, idx) => {
           const item = formatSnoozePresetItem(p, Date.now(), s.timestampFormat);
-          const desc = p.kind === "after" ? t("snooze.afterMin", { n: p.minutes }) : t("snooze.atDayTime", { day: p.day, time: p.time });
+          const desc =
+            p.kind === "after"
+              ? t("snooze.afterMin", { n: p.minutes })
+              : t("snooze.atDayTime", { day: p.day, time: p.time });
           return h_flex()
             .w_full()
             .h(36)
@@ -863,9 +1038,23 @@ export default class KeepSettings extends View {
                 .gap(8)
                 .items_center()
                 .child(svg(I("clock")).w(14).h(14).text_color(c.muted))
-                .child(div().text_size(UI.fsBody).text_color(c.fg).child(item ? `${item.label} (${item.sub})` : desc))
+                .child(
+                  div()
+                    .text_size(UI.fsBody)
+                    .text_color(c.fg)
+                    .child(item ? `${item.label} (${item.sub})` : desc)
+                )
             )
-            .child(zedIconBtn(c, { id: `snz-del-${idx}`, icon: "x", tip: t("snooze.removePreset"), size: 24, iconSize: 13, onClick: () => removePreset(idx) }));
+            .child(
+              zedIconBtn(c, {
+                id: `snz-del-${idx}`,
+                icon: "x",
+                tip: t("snooze.removePreset"),
+                size: 24,
+                iconSize: 13,
+                onClick: () => removePreset(idx),
+              })
+            );
         })
       )
       .child(
@@ -879,21 +1068,25 @@ export default class KeepSettings extends View {
             .flex_wrap()
             .gap(6)
             .bg(c.chrome)
-            .children([
-              [t("snooze.quick15m"), { kind: "after", minutes: 15 }],
-              [t("snooze.quick30m"), { kind: "after", minutes: 30 }],
-              [t("snooze.quick2h"), { kind: "after", minutes: 120 }],
-              [t("snooze.quickToday21"), { kind: "at", day: "today", time: "21:00" }],
-              [t("snooze.quickTomorrow09"), { kind: "at", day: "tomorrow", time: "09:00" }],
-            ].map(([lbl, preset], i) =>
-              zedBtn(c, { id: `snz-add-${i}`, label: lbl, size: "xs", onClick: () => addQuickPreset(preset) })
-            )),
+            .children(
+              (
+                [
+                  [t("snooze.quick15m"), { kind: "after", minutes: 15 }],
+                  [t("snooze.quick30m"), { kind: "after", minutes: 30 }],
+                  [t("snooze.quick2h"), { kind: "after", minutes: 120 }],
+                  [t("snooze.quickToday21"), { kind: "at", day: "today", time: "21:00" }],
+                  [t("snooze.quickTomorrow09"), { kind: "at", day: "tomorrow", time: "09:00" }],
+                ] as Array<[string, SnoozePreset]>
+              ).map(([lbl, preset], i) =>
+                zedBtn(c, { id: `snz-add-${i}`, label: lbl, size: "xs", onClick: () => addQuickPreset(preset) })
+              )
+            ),
           { duration: 180, opacityDuration: 150 }
         )
       );
   }
 
-  renderStorage(c, s, cx) {
+  renderStorage(c: ThemePalette, s: KeepSettingsData, cx: Context): Element {
     const hl = s.uxHighlightNeedsYou !== false;
     const isRemote = Boolean(this.targetMachine);
     const ms = getMachineSettings(this.targetMachine, s);
@@ -904,17 +1097,30 @@ export default class KeepSettings extends View {
     const lastRun = isRemote ? null : st.cleanup?.lastRun;
     const running = Boolean(st.cleanup?.running);
     const canCleanupNow = anyCleanupRuleActive(ms);
-    const updateWc = (patch) => updateMachineSettings(this.targetMachine, { worktreeCleanup: { ...wc, ...patch } });
+    const updateWc = (patch: Record<string, any>): KeepSettingsData =>
+      updateMachineSettings(this.targetMachine, { worktreeCleanup: { ...wc, ...patch } });
 
-    const settledDayOpts = [null, 0, 1, 3, 7, 14, 30];
-    const afterDayOpts = [null, 1, 3, 7, 14, 30, 90];
-    const stepList = (list, cur, dir) => {
+    const settledDayOpts: Array<number | null> = [null, 0, 1, 3, 7, 14, 30];
+    const afterDayOpts: Array<number | null> = [null, 1, 3, 7, 14, 30, 90];
+    const stepList = <T>(list: T[], cur: T, dir: number): T => {
       const i = list.indexOf(cur);
       const idx = i === -1 ? 0 : i;
       return list[Math.max(0, Math.min(list.length - 1, idx + dir))];
     };
 
-    const renderLocRow = ({ idPrefix, key, title, desc, inputRef }) => {
+    const renderLocRow = ({
+      idPrefix,
+      key,
+      title,
+      desc,
+      inputRef,
+    }: {
+      idPrefix: string;
+      key: string;
+      title: string;
+      desc: string;
+      inputRef: InputState;
+    }): Element => {
       const curVal = String(ms[key] || "");
       const isMod = this.targetMachine ? hasMachineOverride(this.targetMachine, key, s) : Boolean(curVal);
       return this.row(
@@ -927,15 +1133,7 @@ export default class KeepSettings extends View {
           .p(0)
           .gap(0)
           .items_center()
-          .child(
-            Input.new(inputRef)
-              .w(196)
-              .h_full()
-              .px(9)
-              .bg(c.raised)
-              .text_size(UI.fsSub)
-              .text_color(c.fg)
-          )
+          .child(Input.new(inputRef).w(196).h_full().px(9).bg(c.raised).text_size(UI.fsSub).text_color(c.fg))
           .child(
             zedBtn(c, {
               id: `${idPrefix}-pick`,
@@ -1050,7 +1248,10 @@ export default class KeepSettings extends View {
                   modified: wc.worktreeOnDelete !== baseWc.worktreeOnDelete,
                   dimOff: !wc.worktreeOnDelete,
                   highlightNeeds: hl,
-                  resetAction: wc.worktreeOnDelete !== baseWc.worktreeOnDelete ? () => updateWc({ worktreeOnDelete: baseWc.worktreeOnDelete }) : null,
+                  resetAction:
+                    wc.worktreeOnDelete !== baseWc.worktreeOnDelete
+                      ? () => updateWc({ worktreeOnDelete: baseWc.worktreeOnDelete })
+                      : null,
                 }
               )
             )
@@ -1065,7 +1266,10 @@ export default class KeepSettings extends View {
                   modified: wc.worktreeOnMerge !== baseWc.worktreeOnMerge,
                   dimOff: !wc.worktreeOnMerge,
                   highlightNeeds: hl,
-                  resetAction: wc.worktreeOnMerge !== baseWc.worktreeOnMerge ? () => updateWc({ worktreeOnMerge: baseWc.worktreeOnMerge }) : null,
+                  resetAction:
+                    wc.worktreeOnMerge !== baseWc.worktreeOnMerge
+                      ? () => updateWc({ worktreeOnMerge: baseWc.worktreeOnMerge })
+                      : null,
                 }
               )
             )
@@ -1078,9 +1282,15 @@ export default class KeepSettings extends View {
                 zedStepper(
                   c,
                   "wc-stld",
-                  wc.worktreeSettledAfterDays == null ? t("common.off") : wc.worktreeSettledAfterDays === 0 ? t("time.zeroDaysNow") : t("time.daysCount", { n: wc.worktreeSettledAfterDays }),
-                  () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, -1) }),
-                  () => updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, 1) }),
+                  wc.worktreeSettledAfterDays == null
+                    ? t("common.off")
+                    : wc.worktreeSettledAfterDays === 0
+                      ? t("time.zeroDaysNow")
+                      : t("time.daysCount", { n: wc.worktreeSettledAfterDays }),
+                  () =>
+                    updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, -1) }),
+                  () =>
+                    updateWc({ worktreeSettledAfterDays: stepList(settledDayOpts, wc.worktreeSettledAfterDays, 1) }),
                   76
                 ),
                 {
@@ -1123,7 +1333,9 @@ export default class KeepSettings extends View {
                 "wc-unch",
                 t("settings.wcUnchTitle"),
                 t("settings.wcUnchDesc"),
-                zedSwitch(c, "wc-unch", wc.worktreeUnchanged, () => updateWc({ worktreeUnchanged: !wc.worktreeUnchanged })),
+                zedSwitch(c, "wc-unch", wc.worktreeUnchanged, () =>
+                  updateWc({ worktreeUnchanged: !wc.worktreeUnchanged })
+                ),
                 {
                   modified: wc.worktreeUnchanged !== baseWc.worktreeUnchanged,
                   dimOff: !wc.worktreeUnchanged,
@@ -1198,10 +1410,13 @@ export default class KeepSettings extends View {
                   (v) => updateMachineSettings(this.targetMachine, { settledThreadCleanupAction: v })
                 ),
                 {
-                  modified: (ms.settledThreadCleanupAction || "delete_thread") !== baseAction || (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s)),
+                  modified:
+                    (ms.settledThreadCleanupAction || "delete_thread") !== baseAction ||
+                    (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s)),
                   highlightNeeds: hl,
                   resetAction:
-                    (ms.settledThreadCleanupAction || "delete_thread") !== baseAction || (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s))
+                    (ms.settledThreadCleanupAction || "delete_thread") !== baseAction ||
+                    (isRemote && hasMachineOverride(this.targetMachine, "settledThreadCleanupAction", s))
                       ? () => resetMachineSettings(this.targetMachine, "settledThreadCleanupAction")
                       : null,
                 }
@@ -1210,192 +1425,226 @@ export default class KeepSettings extends View {
           { duration: 220, opacityDuration: 170 }
         )
       )
-      .child((() => {
-        const mkTarget = normalizeMachineKey(this.targetMachine);
-        const rawOverrides = ms.projectCleanupOverrides || {};
-        const projItems = [];
-        const seenOv = new Set();
-        for (const pr of getAllProjects(st)) {
-          if (pr.isScratch || (pr.machine ?? null) !== (this.targetMachine ?? null) || !pr.folder) continue;
-          const ovKey = projectOverrideKeyForProject(pr);
-          if (!ovKey || seenOv.has(ovKey)) continue;
-          seenOv.add(ovKey);
-          projItems.push({ ovKey, name: pr.name || ovKey, folder: pr.folder });
-        }
-        for (const [k, v] of Object.entries(rawOverrides)) {
-          if (seenOv.has(k) || !v || typeof v !== "object") continue;
-          if (k.startsWith(`${mkTarget}::`)) {
-            seenOv.add(k);
-            const folderPart = k.slice(mkTarget.length + 2);
-            const label = folderPart.split("/").filter(Boolean).pop() || folderPart;
-            projItems.push({ ovKey: k, name: label, folder: folderPart });
+      .child(
+        (() => {
+          const mkTarget = normalizeMachineKey(this.targetMachine);
+          const rawOverrides = ms.projectCleanupOverrides || {};
+          const projItems: Array<{ ovKey: string; name: string; folder: string }> = [];
+          const seenOv = new Set<string>();
+          for (const pr of getAllProjects(st)) {
+            if (pr.isScratch || (pr.machine ?? null) !== (this.targetMachine ?? null) || !pr.folder) continue;
+            const ovKey = projectOverrideKeyForProject(pr);
+            if (!ovKey || seenOv.has(ovKey)) continue;
+            seenOv.add(ovKey);
+            projItems.push({ ovKey, name: pr.name || ovKey, folder: pr.folder });
           }
-        }
-        const setPcRule = (ovKey, nextRule) =>
-          updateMachineSettings(this.targetMachine, { projectCleanupOverrides: { [ovKey]: nextRule } });
+          for (const [k, v] of Object.entries(rawOverrides)) {
+            if (seenOv.has(k) || !v || typeof v !== "object") continue;
+            if (k.startsWith(`${mkTarget}::`)) {
+              seenOv.add(k);
+              const folderPart = k.slice(mkTarget.length + 2);
+              const label = folderPart.split("/").filter(Boolean).pop() || folderPart;
+              projItems.push({ ovKey: k, name: label, folder: folderPart });
+            }
+          }
+          const setPcRule = (ovKey: string, nextRule: Record<string, any> | null): KeepSettingsData =>
+            updateMachineSettings(this.targetMachine, { projectCleanupOverrides: { [ovKey]: nextRule } });
 
-        return v_flex()
-          .w_full()
-          .gap(0)
-          .child(zedColHead(c, t("settings.pcSection")))
-          .when(projItems.length === 0, (el) =>
-            el.child(div().px(12).py(10).text_size(UI.fsSub).text_color(c.dim).child(t("settings.pcEmpty")))
-          )
-          .children(
-            projItems.map((proj, idx) => {
-              const rawRule = rawOverrides[proj.ovKey];
-              const ovMode = !rawRule || rawRule.mode === "inherit" ? "inherit" : rawRule.mode === "off" ? "off" : "custom";
-              const effRule =
-                ovMode === "custom"
-                  ? resolveCleanupRule({ ...ms, projectCleanupOverrides: { [proj.ovKey]: rawRule } }, proj.ovKey)
-                  : { ...OFF_WORKTREE_CLEANUP_DEFAULTS, ...wc, mode: "custom" };
-              const patchPc = (patch) => setPcRule(proj.ovKey, { ...effRule, ...patch, mode: "custom" });
-              return v_flex()
-                .w_full()
-                .gap(0)
-                .child(
-                  this.row(
-                    c,
-                    `pc-mode-${idx}`,
-                    proj.name,
-                    proj.folder,
-                    zedSeg(
+          return v_flex()
+            .w_full()
+            .gap(0)
+            .child(zedColHead(c, t("settings.pcSection")))
+            .when(projItems.length === 0, (el) =>
+              el.child(div().px(12).py(10).text_size(UI.fsSub).text_color(c.dim).child(t("settings.pcEmpty")))
+            )
+            .children(
+              projItems.map((proj, idx) => {
+                const rawRule = rawOverrides[proj.ovKey];
+                const ovMode =
+                  !rawRule || rawRule.mode === "inherit" ? "inherit" : rawRule.mode === "off" ? "off" : "custom";
+                const effRule =
+                  ovMode === "custom"
+                    ? resolveCleanupRule({ ...ms, projectCleanupOverrides: { [proj.ovKey]: rawRule } }, proj.ovKey)
+                    : { ...OFF_WORKTREE_CLEANUP_DEFAULTS, ...wc, mode: "custom" };
+                const patchPc = (patch: Record<string, any>): KeepSettingsData =>
+                  setPcRule(proj.ovKey, { ...effRule, ...patch, mode: "custom" });
+                return v_flex()
+                  .w_full()
+                  .gap(0)
+                  .child(
+                    this.row(
                       c,
-                      `pcmode-${idx}`,
-                      [
-                        { value: "inherit", label: t("settings.pcInherit") },
-                        { value: "off", label: t("settings.pcOff") },
-                        { value: "custom", label: t("settings.pcCustom") },
-                      ],
-                      ovMode,
-                      (v) => {
-                        if (v === "inherit") setPcRule(proj.ovKey, null);
-                        else if (v === "off") setPcRule(proj.ovKey, { mode: "off" });
-                        else {
-                          const safeKeep = wc.worktreeKeepWhen === "never" ? "uncommitted-changes" : wc.worktreeKeepWhen;
-                          setPcRule(proj.ovKey, { ...OFF_WORKTREE_CLEANUP_DEFAULTS, ...wc, mode: "custom", worktreeKeepWhen: safeKeep });
+                      `pc-mode-${idx}`,
+                      proj.name,
+                      proj.folder,
+                      zedSeg(
+                        c,
+                        `pcmode-${idx}`,
+                        [
+                          { value: "inherit", label: t("settings.pcInherit") },
+                          { value: "off", label: t("settings.pcOff") },
+                          { value: "custom", label: t("settings.pcCustom") },
+                        ],
+                        ovMode,
+                        (v) => {
+                          if (v === "inherit") setPcRule(proj.ovKey, null);
+                          else if (v === "off") setPcRule(proj.ovKey, { mode: "off" });
+                          else {
+                            const safeKeep =
+                              wc.worktreeKeepWhen === "never" ? "uncommitted-changes" : wc.worktreeKeepWhen;
+                            setPcRule(proj.ovKey, {
+                              ...OFF_WORKTREE_CLEANUP_DEFAULTS,
+                              ...wc,
+                              mode: "custom",
+                              worktreeKeepWhen: safeKeep,
+                            });
+                          }
                         }
+                      ),
+                      {
+                        modified: ovMode !== "inherit",
+                        highlightNeeds: hl,
+                        resetAction: ovMode !== "inherit" ? () => setPcRule(proj.ovKey, null) : null,
                       }
-                    ),
-                    {
-                      modified: ovMode !== "inherit",
-                      highlightNeeds: hl,
-                      resetAction: ovMode !== "inherit" ? () => setPcRule(proj.ovKey, null) : null,
-                    }
+                    )
                   )
-                )
-                .child(
-                  this.animatedReveal(
-                    `set-pc-reveal-${proj.ovKey}`,
-                    ovMode === "custom",
-                    v_flex()
-                      .w_full()
-                      .gap(0)
-                      .child(
-                        this.row(
-                          c,
-                          `pc-del-${idx}`,
-                          t("settings.wcDelTitle"),
-                          t("settings.wcDelDesc"),
-                          zedSwitch(c, `pc-del-${idx}`, effRule.worktreeOnDelete, () => patchPc({ worktreeOnDelete: !effRule.worktreeOnDelete })),
-                          { dimOff: !effRule.worktreeOnDelete }
+                  .child(
+                    this.animatedReveal(
+                      `set-pc-reveal-${proj.ovKey}`,
+                      ovMode === "custom",
+                      v_flex()
+                        .w_full()
+                        .gap(0)
+                        .child(
+                          this.row(
+                            c,
+                            `pc-del-${idx}`,
+                            t("settings.wcDelTitle"),
+                            t("settings.wcDelDesc"),
+                            zedSwitch(c, `pc-del-${idx}`, effRule.worktreeOnDelete, () =>
+                              patchPc({ worktreeOnDelete: !effRule.worktreeOnDelete })
+                            ),
+                            { dimOff: !effRule.worktreeOnDelete }
+                          )
                         )
-                      )
-                      .child(
-                        this.row(
-                          c,
-                          `pc-mrg-${idx}`,
-                          t("settings.wcMrgTitle"),
-                          t("settings.wcMrgDesc"),
-                          zedSwitch(c, `pc-mrg-${idx}`, effRule.worktreeOnMerge, () => patchPc({ worktreeOnMerge: !effRule.worktreeOnMerge })),
-                          { dimOff: !effRule.worktreeOnMerge }
+                        .child(
+                          this.row(
+                            c,
+                            `pc-mrg-${idx}`,
+                            t("settings.wcMrgTitle"),
+                            t("settings.wcMrgDesc"),
+                            zedSwitch(c, `pc-mrg-${idx}`, effRule.worktreeOnMerge, () =>
+                              patchPc({ worktreeOnMerge: !effRule.worktreeOnMerge })
+                            ),
+                            { dimOff: !effRule.worktreeOnMerge }
+                          )
                         )
-                      )
-                      .child(
-                        this.row(
-                          c,
-                          `pc-stld-${idx}`,
-                          t("settings.wcStldTitle"),
-                          t("settings.wcStldDesc"),
-                          zedStepper(
+                        .child(
+                          this.row(
                             c,
                             `pc-stld-${idx}`,
-                            effRule.worktreeSettledAfterDays == null
-                              ? t("common.off")
-                              : effRule.worktreeSettledAfterDays === 0
-                                ? t("time.zeroDaysNow")
-                                : t("time.daysCount", { n: effRule.worktreeSettledAfterDays }),
-                            () => patchPc({ worktreeSettledAfterDays: stepList(settledDayOpts, effRule.worktreeSettledAfterDays, -1) }),
-                            () => patchPc({ worktreeSettledAfterDays: stepList(settledDayOpts, effRule.worktreeSettledAfterDays, 1) }),
-                            76
+                            t("settings.wcStldTitle"),
+                            t("settings.wcStldDesc"),
+                            zedStepper(
+                              c,
+                              `pc-stld-${idx}`,
+                              effRule.worktreeSettledAfterDays == null
+                                ? t("common.off")
+                                : effRule.worktreeSettledAfterDays === 0
+                                  ? t("time.zeroDaysNow")
+                                  : t("time.daysCount", { n: effRule.worktreeSettledAfterDays }),
+                              () =>
+                                patchPc({
+                                  worktreeSettledAfterDays: stepList(
+                                    settledDayOpts,
+                                    effRule.worktreeSettledAfterDays,
+                                    -1
+                                  ),
+                                }),
+                              () =>
+                                patchPc({
+                                  worktreeSettledAfterDays: stepList(
+                                    settledDayOpts,
+                                    effRule.worktreeSettledAfterDays,
+                                    1
+                                  ),
+                                }),
+                              76
+                            )
                           )
                         )
-                      )
-                      .child(
-                        this.row(
-                          c,
-                          `pc-inact-${idx}`,
-                          t("settings.wcInactTitle"),
-                          t("settings.wcInactDesc"),
-                          zedStepper(
+                        .child(
+                          this.row(
                             c,
                             `pc-inact-${idx}`,
-                            effRule.worktreeAfterDays == null ? t("common.off") : t("time.daysCount", { n: effRule.worktreeAfterDays }),
-                            () => patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, -1) }),
-                            () => patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, 1) }),
-                            76
+                            t("settings.wcInactTitle"),
+                            t("settings.wcInactDesc"),
+                            zedStepper(
+                              c,
+                              `pc-inact-${idx}`,
+                              effRule.worktreeAfterDays == null
+                                ? t("common.off")
+                                : t("time.daysCount", { n: effRule.worktreeAfterDays }),
+                              () =>
+                                patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, -1) }),
+                              () =>
+                                patchPc({ worktreeAfterDays: stepList(afterDayOpts, effRule.worktreeAfterDays, 1) }),
+                              76
+                            )
                           )
                         )
-                      )
-                      .child(
-                        this.row(
-                          c,
-                          `pc-unch-${idx}`,
-                          t("settings.wcUnchTitle"),
-                          t("settings.wcUnchDesc"),
-                          zedSwitch(c, `pc-unch-${idx}`, effRule.worktreeUnchanged, () => patchPc({ worktreeUnchanged: !effRule.worktreeUnchanged })),
-                          { dimOff: !effRule.worktreeUnchanged }
+                        .child(
+                          this.row(
+                            c,
+                            `pc-unch-${idx}`,
+                            t("settings.wcUnchTitle"),
+                            t("settings.wcUnchDesc"),
+                            zedSwitch(c, `pc-unch-${idx}`, effRule.worktreeUnchanged, () =>
+                              patchPc({ worktreeUnchanged: !effRule.worktreeUnchanged })
+                            ),
+                            { dimOff: !effRule.worktreeUnchanged }
+                          )
                         )
-                      )
-                      .child(
-                        effRule.worktreeKeepWhen === "never"
-                          ? this.row(
-                              c,
-                              `pc-keep-${idx}`,
-                              t("settings.wcKeepTitle"),
-                              t("settings.wcKeepNeverReadOnly"),
-                              zedBtn(c, {
-                                id: `pc-keep-safe-${idx}`,
-                                label: t("settings.wcKeepUncomm"),
-                                size: "xs",
-                                onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
-                              }),
-                              { modified: true, highlightNeeds: hl }
-                            )
-                          : this.row(
-                              c,
-                              `pc-keep-${idx}`,
-                              t("settings.wcKeepTitle"),
-                              t("settings.wcKeepDesc"),
-                              zedSeg(
+                        .child(
+                          effRule.worktreeKeepWhen === "never"
+                            ? this.row(
                                 c,
-                                `pckeep-${idx}`,
-                                [
-                                  { value: "any-local-files", label: t("settings.wcKeepAny") },
-                                  { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
-                                  { value: "tracked-changes", label: t("settings.wcKeepTracked") },
-                                ],
-                                effRule.worktreeKeepWhen,
-                                (v) => patchPc({ worktreeKeepWhen: v })
+                                `pc-keep-${idx}`,
+                                t("settings.wcKeepTitle"),
+                                t("settings.wcKeepNeverReadOnly"),
+                                zedBtn(c, {
+                                  id: `pc-keep-safe-${idx}`,
+                                  label: t("settings.wcKeepUncomm"),
+                                  size: "xs",
+                                  onClick: () => patchPc({ worktreeKeepWhen: "uncommitted-changes" }),
+                                }),
+                                { modified: true, highlightNeeds: hl }
                               )
-                            )
-                      ),
-                    { duration: 220, opacityDuration: 170 }
-                  )
-                );
-            })
-          );
-      })())
+                            : this.row(
+                                c,
+                                `pc-keep-${idx}`,
+                                t("settings.wcKeepTitle"),
+                                t("settings.wcKeepDesc"),
+                                zedSeg(
+                                  c,
+                                  `pckeep-${idx}`,
+                                  [
+                                    { value: "any-local-files", label: t("settings.wcKeepAny") },
+                                    { value: "uncommitted-changes", label: t("settings.wcKeepUncomm") },
+                                    { value: "tracked-changes", label: t("settings.wcKeepTracked") },
+                                  ],
+                                  effRule.worktreeKeepWhen,
+                                  (v) => patchPc({ worktreeKeepWhen: v })
+                                )
+                              )
+                        ),
+                      { duration: 220, opacityDuration: 170 }
+                    )
+                  );
+              })
+            );
+        })()
+      )
       .child(
         h_flex()
           .w_full()
@@ -1453,7 +1702,7 @@ export default class KeepSettings extends View {
                 .gap(0)
                 .child(zedColHead(c, t("settings.secLastCleanup")))
                 .children(
-                  lastRun.entries.slice(0, 8).map((en, idx) => {
+                  lastRun.entries.slice(0, 8).map((en: Record<string, any>, idx: number) => {
                     const outLabel =
                       en.outcome === "kept"
                         ? t("settings.outcomeKept")
@@ -1481,17 +1730,20 @@ export default class KeepSettings extends View {
       );
   }
 
-  renderMemory(c, s) {
+  renderMemory(c: ThemePalette, s: KeepSettingsData): Element {
     const hl = s.uxHighlightNeedsYou !== false;
     const isRemote = Boolean(this.targetMachine);
     const ms = getMachineSettings(this.targetMachine, s);
     const baseRef = DEFAULT_SETTINGS;
-    const isMemMod = (k) => (isRemote ? hasMachineOverride(this.targetMachine, k, s) || ms[k] !== baseRef[k] : ms[k] !== DEFAULT_SETTINGS[k]);
+    const isMemMod = (k: string): boolean =>
+      isRemote ? hasMachineOverride(this.targetMachine, k, s) || ms[k] !== baseRef[k] : ms[k] !== DEFAULT_SETTINGS[k];
     const graceOpts = [1, 2, 3, 5, 10, 30, 60];
-    const stepGrace = (dir) => {
+    const stepGrace = (dir: number): void => {
       const i = graceOpts.indexOf(ms.unloadGraceSeconds);
       const idx = i === -1 ? 4 : i;
-      updateMachineSettings(this.targetMachine, { unloadGraceSeconds: graceOpts[Math.max(0, Math.min(graceOpts.length - 1, idx + dir))] });
+      updateMachineSettings(this.targetMachine, {
+        unloadGraceSeconds: graceOpts[Math.max(0, Math.min(graceOpts.length - 1, idx + dir))],
+      });
     };
 
     return v_flex()
@@ -1505,12 +1757,16 @@ export default class KeepSettings extends View {
           "mem-unload",
           t("settings.memUnloadTitle"),
           t("settings.memUnloadDesc"),
-          zedSwitch(c, "mem-unload", ms.unloadSettledWhenIdle, () => updateMachineSettings(this.targetMachine, { unloadSettledWhenIdle: !ms.unloadSettledWhenIdle })),
+          zedSwitch(c, "mem-unload", ms.unloadSettledWhenIdle, () =>
+            updateMachineSettings(this.targetMachine, { unloadSettledWhenIdle: !ms.unloadSettledWhenIdle })
+          ),
           {
             modified: isMemMod("unloadSettledWhenIdle"),
             dimOff: !ms.unloadSettledWhenIdle,
             highlightNeeds: hl,
-            resetAction: isMemMod("unloadSettledWhenIdle") ? () => resetMachineSettings(this.targetMachine, "unloadSettledWhenIdle") : null,
+            resetAction: isMemMod("unloadSettledWhenIdle")
+              ? () => resetMachineSettings(this.targetMachine, "unloadSettledWhenIdle")
+              : null,
           }
         )
       )
@@ -1520,11 +1776,20 @@ export default class KeepSettings extends View {
           "mem-grace",
           t("settings.memGraceTitle"),
           t("settings.memGraceDesc"),
-          zedStepper(c, "mem-g", t("time.secondsShort", { n: ms.unloadGraceSeconds }), () => stepGrace(-1), () => stepGrace(1), 58),
+          zedStepper(
+            c,
+            "mem-g",
+            t("time.secondsShort", { n: ms.unloadGraceSeconds }),
+            () => stepGrace(-1),
+            () => stepGrace(1),
+            58
+          ),
           {
             modified: isMemMod("unloadGraceSeconds"),
             highlightNeeds: hl,
-            resetAction: isMemMod("unloadGraceSeconds") ? () => resetMachineSettings(this.targetMachine, "unloadGraceSeconds") : null,
+            resetAction: isMemMod("unloadGraceSeconds")
+              ? () => resetMachineSettings(this.targetMachine, "unloadGraceSeconds")
+              : null,
           }
         )
       )
@@ -1534,12 +1799,16 @@ export default class KeepSettings extends View {
           "mem-snz",
           t("settings.memSnzTitle"),
           t("settings.memSnzDesc"),
-          zedSwitch(c, "mem-snz", ms.unloadSnoozedWhenIdle, () => updateMachineSettings(this.targetMachine, { unloadSnoozedWhenIdle: !ms.unloadSnoozedWhenIdle })),
+          zedSwitch(c, "mem-snz", ms.unloadSnoozedWhenIdle, () =>
+            updateMachineSettings(this.targetMachine, { unloadSnoozedWhenIdle: !ms.unloadSnoozedWhenIdle })
+          ),
           {
             modified: isMemMod("unloadSnoozedWhenIdle"),
             dimOff: !ms.unloadSnoozedWhenIdle,
             highlightNeeds: hl,
-            resetAction: isMemMod("unloadSnoozedWhenIdle") ? () => resetMachineSettings(this.targetMachine, "unloadSnoozedWhenIdle") : null,
+            resetAction: isMemMod("unloadSnoozedWhenIdle")
+              ? () => resetMachineSettings(this.targetMachine, "unloadSnoozedWhenIdle")
+              : null,
           }
         )
       )
@@ -1549,18 +1818,22 @@ export default class KeepSettings extends View {
           "mem-res",
           t("settings.memResTitle"),
           t("settings.memResDesc"),
-          zedSwitch(c, "mem-res", ms.autoResumeOnUnsettle, () => updateMachineSettings(this.targetMachine, { autoResumeOnUnsettle: !ms.autoResumeOnUnsettle })),
+          zedSwitch(c, "mem-res", ms.autoResumeOnUnsettle, () =>
+            updateMachineSettings(this.targetMachine, { autoResumeOnUnsettle: !ms.autoResumeOnUnsettle })
+          ),
           {
             modified: isMemMod("autoResumeOnUnsettle"),
             dimOff: !ms.autoResumeOnUnsettle,
             highlightNeeds: hl,
-            resetAction: isMemMod("autoResumeOnUnsettle") ? () => resetMachineSettings(this.targetMachine, "autoResumeOnUnsettle") : null,
+            resetAction: isMemMod("autoResumeOnUnsettle")
+              ? () => resetMachineSettings(this.targetMachine, "autoResumeOnUnsettle")
+              : null,
           }
         )
       );
   }
 
-  renderArchived(c) {
+  renderArchived(c: ThemePalette): Element {
     const st = getState();
     const list = Object.values(st.threads || {})
       .filter((m) => m.archivedAt != null && !isTabPendingDeletion(m.id))
@@ -1589,10 +1862,16 @@ export default class KeepSettings extends View {
                 .min_w(0)
                 .overflow_hidden()
                 .gap(3)
-                .child(flexTruncateText(m.title || m.id, { size: UI.fsBody, weight: "medium", color: c.fg, flex: false }))
+                .child(
+                  flexTruncateText(m.title || m.id, { size: UI.fsBody, weight: "medium", color: c.fg, flex: false })
+                )
                 .child(
                   flexTruncateText(
-                    [m.snapshot?.agent || "shell", m.snapshot?.cwd, t("settings.archivedAt", { age: formatRelativeAge(m.archivedAt) })]
+                    [
+                      m.snapshot?.agent || "shell",
+                      m.snapshot?.cwd,
+                      t("settings.archivedAt", { age: formatRelativeAge(m.archivedAt) }),
+                    ]
                       .filter(Boolean)
                       .join(" · "),
                     { size: UI.fsSub, color: c.dim, flex: false }
@@ -1603,17 +1882,34 @@ export default class KeepSettings extends View {
               h_flex()
                 .flex_none()
                 .gap(8)
-                .child(zedBtn(c, { id: `arch-rest-${m.id}`, label: t("common.restore"), size: "xs", minW: 72, onClick: () => unarchiveThread(m.id) }))
-                .child(zedBtn(c, { id: `arch-del-${m.id}`, label: t("common.delete"), variant: "dangerGhost", size: "xs", minW: 68, onClick: () => deleteThread(m.id, true) }))
+                .child(
+                  zedBtn(c, {
+                    id: `arch-rest-${m.id}`,
+                    label: t("common.restore"),
+                    size: "xs",
+                    minW: 72,
+                    onClick: () => unarchiveThread(m.id),
+                  })
+                )
+                .child(
+                  zedBtn(c, {
+                    id: `arch-del-${m.id}`,
+                    label: t("common.delete"),
+                    variant: "dangerGhost",
+                    size: "xs",
+                    minW: 68,
+                    onClick: () => deleteThread(m.id, true),
+                  })
+                )
             )
         )
       );
   }
 
-  renderMachines(c) {
+  renderMachines(c: ThemePalette): Element {
     const coreVer = updates()?.core?.version;
     const opts = getMachineOptions();
-    const remotes = opts.filter((m) => m.name !== null);
+    const remotes = opts.filter((m): m is MachineOption & { name: string } => m.name !== null);
     const dStatus = getDaemonStatus();
     const dPeers = getDaemonPeers();
     const rng = dStatus.serverSchemaRange;
@@ -1638,7 +1934,8 @@ export default class KeepSettings extends View {
                   client: dStatus.clientSchema || CLIENT_SCHEMA_VERSION,
                 })
             : t("daemon.offline");
-    const daemonTone = dStatus.status === "connected" ? "done" : dStatus.status === "connecting" ? "working" : "blocked";
+    const daemonTone =
+      dStatus.status === "connected" ? "done" : dStatus.status === "connecting" ? "working" : "blocked";
     const localHostLabel = getLocalHostLabel();
     const localRowTitle =
       localHostLabel && localHostLabel !== t("common.thisComputer")
@@ -1654,7 +1951,7 @@ export default class KeepSettings extends View {
             : t("settings.machineStateOffline");
     const peerByName = new Map(dPeers.filter((p) => p?.name).map((p) => [p.name, p]));
 
-    const stateLabel = (st) => {
+    const stateLabel = (st: string): string => {
       if (st === "connected") return t("settings.machineStateConnected");
       if (st === "connecting") return t("settings.machineStateConnecting");
       if (st === "needs_login") return t("settings.machineStateNeedsLogin");
@@ -1664,375 +1961,422 @@ export default class KeepSettings extends View {
       return String(st || "").replace(/_/g, " ");
     };
 
-    return v_flex()
-      .w_full()
-      .gap(0)
-      .child(
-        zedColHead(
-          c,
-          t("settings.secMachines"),
-          zedBtn(c, {
-            id: "set-m-refresh",
-            label: t("common.refresh"),
-            icon: "refresh-cw",
-            size: "xs",
-            onClick: (_e, cx) => {
-              cx.spawn(async (c2) => {
-                await refreshMachinesList();
-                c2.notify();
-              });
-            },
-          })
-        )
-      )
-      // Local computer & herdr-keepd daemon status row
-      .child(
-        h_flex()
-          .w_full()
-          .px(12)
-          .py(9)
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            h_flex()
-              .gap(8)
-              .items_center()
-              .min_w(0)
-              .child(svg(I("monitor")).w(15).h(15).flex_none().text_color(c.muted))
-              .child(
-                v_flex()
-                  .flex_1()
-                  .gap(2)
-                  .min_w(0)
-                  .overflow_hidden()
-                  .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).child(localRowTitle))
-                  .child(
-                    flexTruncateText(
-                      `${t("settings.connectedCore", { ver: coreVer ? `hc ${coreVer}` : "local" })} · ${t("daemon.statusLabel")}: ${daemonStatusText}`,
-                      { size: UI.fsSub, color: dStatus.status === "incompatible" ? c.error || c.blocked : c.dim, flex: false }
-                    )
-                  )
-              )
+    return (
+      v_flex()
+        .w_full()
+        .gap(0)
+        .child(
+          zedColHead(
+            c,
+            t("settings.secMachines"),
+            zedBtn(c, {
+              id: "set-m-refresh",
+              label: t("common.refresh"),
+              icon: "refresh-cw",
+              size: "xs",
+              onClick: (_e, cx) => {
+                cx.spawn(async (c2) => {
+                  await refreshMachinesList();
+                  c2.notify();
+                });
+              },
+            })
           )
-          .child(
-            h_flex()
-              .flex_none()
-              .gap(6)
-              .items_center()
-              .when(dStatus.status !== "connected", (el) =>
-                el.child(
-                  zedBtn(c, {
-                    id: "set-daemon-reconnect",
-                    label: t("daemon.reconnect"),
-                    size: "xs",
-                    minW: 78,
-                    onClick: (_e, cx) => {
-                      cx.spawn(async (c2) => {
-                        await reconnectDaemon();
-                        c2.notify();
-                      });
-                    },
-                  })
-                )
-              )
-              .child(zedPill(c, { label: localPillLabel, tone: daemonTone, dot: true }))
-          )
-      )
-      .when(remotes.length === 0, (el) =>
-        el.child(
-          div()
-            .px(12)
-            .py(10)
-            .bg(c.rowAlt)
-            .text_size(UI.fsControl)
-            .text_color(c.dim)
-            .child(t("settings.noRemoteMachines"))
         )
-      )
-      .children(
-        remotes.map((m, idx) => {
-          const peer = peerByName.get(m.name);
-          const protoMismatch = Boolean(m.protocolMismatch || peer?.protocol_mismatch);
-          const notInstalled = Boolean(
-            m.daemonState === "not_installed" ||
-              m.daemonErrorCode === "not_installed" ||
-              peer?.state === "not_installed" ||
-              peer?.error_code === "not_installed"
-          );
-          const peerState = peer?.state || m.daemonState || null;
-          const peerUnreachable = Boolean(
-            !protoMismatch &&
-              !notInstalled &&
-              peer &&
-              (peerState === "unreachable" || peerState === "reconnecting" || peerState === "offline")
-          );
-          const daemonVer = m.daemonVersion || peer?.daemon_version || null;
-          const protoVer = m.protocolVersion ?? peer?.protocol_version ?? null;
-          const errCode = m.daemonErrorCode || peer?.error_code || "incompatible";
-          const isOnline = !protoMismatch && !notInstalled && !peerUnreachable && (m.state === "connected" || m.layout === "ready");
-          const tone =
-            protoMismatch || notInstalled || peerUnreachable
-              ? peerState === "reconnecting"
-                ? "working"
-                : "blocked"
-              : isOnline
-                ? "done"
-                : m.state === "connecting"
-                  ? "working"
-                  : "blocked";
-          const pillLabel = protoMismatch
-            ? errCode
-            : notInstalled
-              ? t("settings.machineStateNotInstalled")
-              : peerUnreachable
-                ? peerState === "reconnecting"
-                  ? t("settings.machineStateConnecting")
-                  : t("settings.machineStateUnreachable")
-                : isOnline
-                  ? t("settings.machineStateConnected")
-                  : stateLabel(m.state || "offline");
-          const busy = Boolean(this.machineBusy[m.name]);
-          const needsLogin = m.state === "needs_login";
-          const loginCmd = `hc machine login ${m.name}`;
-          const installPrompt = `Read https://raw.githubusercontent.com/isac322/herdr-keep/main/RECIPE.md and install herdr-keepd (--daemon-only) on remote machine ${m.name} (${m.target || m.name}), then verify with herdr-keepd status --json.`;
-          const askRm = this.confirmRmMachine === m.name;
-          const daemonSuffix = daemonVer ? ` · keepd ${daemonVer} (v${protoVer ?? "?"})` : "";
-
-          return v_flex()
+        // Local computer & herdr-keepd daemon status row
+        .child(
+          h_flex()
             .w_full()
             .px(12)
             .py(9)
-            .bg(idx % 2 === 0 ? c.rowAlt : "#00000000")
-            .gap(6)
+            .items_center()
+            .justify_between()
+            .gap(8)
             .child(
               h_flex()
+                .gap(8)
                 .items_center()
-                .justify_between()
-                .gap(10)
+                .min_w(0)
+                .child(svg(I("monitor")).w(15).h(15).flex_none().text_color(c.muted))
                 .child(
-                  h_flex()
-                    .gap(10)
-                    .items_center()
+                  v_flex()
+                    .flex_1()
+                    .gap(2)
                     .min_w(0)
-                    .child(svg(I("server")).w(16).h(16).text_color(isOnline ? c.accentText : c.muted))
+                    .overflow_hidden()
+                    .child(div().text_size(UI.fsControl).font_medium().text_color(c.fg).child(localRowTitle))
                     .child(
-                      v_flex()
-                        .flex_1()
-                        .gap(2)
-                        .min_w(0)
-                        .overflow_hidden()
-                        .child(flexTruncateText(m.name, { size: UI.fsControl, weight: "medium", color: c.fg, flex: false }))
-                        .child(
-                          flexTruncateText(
-                            `${m.target || "ssh"} · ${stateLabel(m.state || "offline")}${m.version ? ` · hc ${m.version}` : ""}${daemonSuffix}`,
-                            { size: UI.fsSub, color: c.dim, flex: false }
+                      flexTruncateText(
+                        `${t("settings.connectedCore", { ver: coreVer ? `hc ${coreVer}` : "local" })} · ${t("daemon.statusLabel")}: ${daemonStatusText}`,
+                        {
+                          size: UI.fsSub,
+                          color: dStatus.status === "incompatible" ? c.error || c.blocked : c.dim,
+                          flex: false,
+                        }
+                      )
+                    )
+                )
+            )
+            .child(
+              h_flex()
+                .flex_none()
+                .gap(6)
+                .items_center()
+                .when(dStatus.status !== "connected", (el) =>
+                  el.child(
+                    zedBtn(c, {
+                      id: "set-daemon-reconnect",
+                      label: t("daemon.reconnect"),
+                      size: "xs",
+                      minW: 78,
+                      onClick: (_e, cx) => {
+                        cx.spawn(async (c2) => {
+                          await reconnectDaemon();
+                          c2.notify();
+                        });
+                      },
+                    })
+                  )
+                )
+                .child(zedPill(c, { label: localPillLabel, tone: daemonTone, dot: true }))
+            )
+        )
+        .when(remotes.length === 0, (el) =>
+          el.child(
+            div()
+              .px(12)
+              .py(10)
+              .bg(c.rowAlt)
+              .text_size(UI.fsControl)
+              .text_color(c.dim)
+              .child(t("settings.noRemoteMachines"))
+          )
+        )
+        .children(
+          remotes.map((m, idx) => {
+            const peer = peerByName.get(m.name);
+            const protoMismatch = Boolean(m.protocolMismatch || peer?.protocol_mismatch);
+            const notInstalled = Boolean(
+              m.daemonState === "not_installed" ||
+                m.daemonErrorCode === "not_installed" ||
+                peer?.state === "not_installed" ||
+                peer?.error_code === "not_installed"
+            );
+            const peerState = peer?.state || m.daemonState || null;
+            const peerUnreachable = Boolean(
+              !protoMismatch &&
+                !notInstalled &&
+                peer &&
+                (peerState === "unreachable" || peerState === "reconnecting" || peerState === "offline")
+            );
+            const daemonVer = m.daemonVersion || peer?.daemon_version || null;
+            const protoVer = m.protocolVersion ?? peer?.protocol_version ?? null;
+            const errCode = m.daemonErrorCode || peer?.error_code || "incompatible";
+            const isOnline =
+              !protoMismatch && !notInstalled && !peerUnreachable && (m.state === "connected" || m.layout === "ready");
+            const tone =
+              protoMismatch || notInstalled || peerUnreachable
+                ? peerState === "reconnecting"
+                  ? "working"
+                  : "blocked"
+                : isOnline
+                  ? "done"
+                  : m.state === "connecting"
+                    ? "working"
+                    : "blocked";
+            const pillLabel = protoMismatch
+              ? errCode
+              : notInstalled
+                ? t("settings.machineStateNotInstalled")
+                : peerUnreachable
+                  ? peerState === "reconnecting"
+                    ? t("settings.machineStateConnecting")
+                    : t("settings.machineStateUnreachable")
+                  : isOnline
+                    ? t("settings.machineStateConnected")
+                    : stateLabel(m.state || "offline");
+            const busy = Boolean(this.machineBusy[m.name]);
+            const needsLogin = m.state === "needs_login";
+            const loginCmd = `hc machine login ${m.name}`;
+            const installPrompt = `Read https://raw.githubusercontent.com/isac322/herdr-keep/main/RECIPE.md and install herdr-keepd (--daemon-only) on remote machine ${m.name} (${m.target || m.name}), then verify with herdr-keepd status --json.`;
+            const askRm = this.confirmRmMachine === m.name;
+            const daemonSuffix = daemonVer ? ` · keepd ${daemonVer} (v${protoVer ?? "?"})` : "";
+
+            return v_flex()
+              .w_full()
+              .px(12)
+              .py(9)
+              .bg(idx % 2 === 0 ? c.rowAlt : "#00000000")
+              .gap(6)
+              .child(
+                h_flex()
+                  .items_center()
+                  .justify_between()
+                  .gap(10)
+                  .child(
+                    h_flex()
+                      .gap(10)
+                      .items_center()
+                      .min_w(0)
+                      .child(
+                        svg(I("server"))
+                          .w(16)
+                          .h(16)
+                          .text_color(isOnline ? c.accentText : c.muted)
+                      )
+                      .child(
+                        v_flex()
+                          .flex_1()
+                          .gap(2)
+                          .min_w(0)
+                          .overflow_hidden()
+                          .child(
+                            flexTruncateText(m.name, { size: UI.fsControl, weight: "medium", color: c.fg, flex: false })
                           )
+                          .child(
+                            flexTruncateText(
+                              `${m.target || "ssh"} · ${stateLabel(m.state || "offline")}${m.version ? ` · hc ${m.version}` : ""}${daemonSuffix}`,
+                              { size: UI.fsSub, color: c.dim, flex: false }
+                            )
+                          )
+                      )
+                  )
+                  .child(
+                    h_flex()
+                      .flex_none()
+                      .gap(6)
+                      .items_center()
+                      .child(
+                        zedPill(c, {
+                          label: pillLabel,
+                          tone,
+                          dot: true,
+                        })
+                      )
+                      .when(!askRm && !busy, (el) =>
+                        el.child(
+                          zedBtn(c, {
+                            id: `set-m-rm-${m.name}`,
+                            label: t("common.remove"),
+                            size: "xs",
+                            minW: 66,
+                            onClick: (_e, cx) => {
+                              this.confirmRmMachine = m.name;
+                              cx.notify();
+                            },
+                          })
+                        )
+                      )
+                      .when(busy, (el) =>
+                        el.child(div().text_size(UI.fsMeta).text_color(c.muted).child(t("settings.agentWorking")))
+                      )
+                  )
+              )
+              .when(protoMismatch, (el) =>
+                el.child(
+                  h_flex()
+                    .px(10)
+                    .py(8)
+                    .bg(c.blockedSurface)
+                    .items_center()
+                    .gap(8)
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .text_size(UI.fsSub)
+                        .text_color(c.blocked)
+                        .child(t("daemon.peerIncompatible", { name: m.name, code: errCode }))
+                    )
+                )
+              )
+              .when(notInstalled && !protoMismatch, (el) =>
+                el.child(
+                  h_flex()
+                    .px(10)
+                    .py(8)
+                    .bg(c.blockedSurface)
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .text_size(UI.fsSub)
+                        .text_color(c.blocked)
+                        .child(t("daemon.peerNotInstalledHint", { name: m.name }))
+                    )
+                    .child(
+                      zedBtn(c, {
+                        id: `set-m-copy-keepd-${m.name}`,
+                        label: this.copiedKeepdPrompt === m.name ? t("common.copied") : t("daemon.copyInstallPrompt"),
+                        size: "xs",
+                        minW: 96,
+                        onClick: (_e, cx) => {
+                          copyToClipboard(installPrompt, cx);
+                          this.copiedKeepdPrompt = m.name;
+                          cx.notify();
+                        },
+                      })
+                    )
+                )
+              )
+              .when(peerUnreachable && !protoMismatch && !notInstalled, (el) =>
+                el.child(
+                  h_flex()
+                    .px(10)
+                    .py(8)
+                    .bg(c.blockedSurface)
+                    .items_center()
+                    .gap(8)
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .text_size(UI.fsSub)
+                        .text_color(c.blocked)
+                        .child(
+                          t("daemon.peerDisconnectedHint", {
+                            name: m.name,
+                            detail: peer?.message || peer?.error_code || peerState || "unreachable",
+                          })
                         )
                     )
                 )
-                .child(
+              )
+              .when(needsLogin, (el) =>
+                el.child(
                   h_flex()
-                    .flex_none()
-                    .gap(6)
+                    .px(10)
+                    .py(8)
+                    .bg(c.blockedSurface)
                     .items_center()
+                    .justify_between()
+                    .gap(8)
                     .child(
-                      zedPill(c, {
-                        label: pillLabel,
-                        tone,
-                        dot: true,
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .text_size(UI.fsSub)
+                        .text_color(c.blocked)
+                        .child(t("settings.loginRequired", { cmd: loginCmd }))
+                    )
+                    .child(
+                      zedBtn(c, {
+                        id: `set-m-copy-${m.name}`,
+                        label: this.copiedLogin === loginCmd ? t("common.copied") : t("common.copy"),
+                        size: "xs",
+                        minW: 58,
+                        onClick: (_e, cx) => {
+                          copyToClipboard(loginCmd, cx);
+                          this.copiedLogin = loginCmd;
+                          cx.notify();
+                        },
                       })
                     )
-                    .when(!askRm && !busy, (el) =>
-                      el.child(
-                        zedBtn(c, {
-                          id: `set-m-rm-${m.name}`,
-                          label: t("common.remove"),
-                          size: "xs",
-                          minW: 66,
-                          onClick: (_e, cx) => {
-                            this.confirmRmMachine = m.name;
-                            cx.notify();
-                          },
-                        })
-                      )
-                    )
-                    .when(busy, (el) => el.child(div().text_size(UI.fsMeta).text_color(c.muted).child(t("settings.agentWorking"))))
                 )
-            )
-            .when(protoMismatch, (el) =>
-              el.child(
-                h_flex()
-                  .px(10)
-                  .py(8)
-                  .bg(c.blockedSurface)
-                  .items_center()
-                  .gap(8)
-                  .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.blocked).child(t("daemon.peerIncompatible", { name: m.name, code: errCode })))
               )
-            )
-            .when(notInstalled && !protoMismatch, (el) =>
-              el.child(
-                h_flex()
-                  .px(10)
-                  .py(8)
-                  .bg(c.blockedSurface)
-                  .items_center()
-                  .justify_between()
-                  .gap(8)
-                  .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.blocked).child(t("daemon.peerNotInstalledHint", { name: m.name })))
-                  .child(
-                    zedBtn(c, {
-                      id: `set-m-copy-keepd-${m.name}`,
-                      label: this.copiedKeepdPrompt === m.name ? t("common.copied") : t("daemon.copyInstallPrompt"),
-                      size: "xs",
-                      minW: 96,
-                      onClick: (_e, cx) => {
-                        copyToClipboard(installPrompt, cx);
-                        this.copiedKeepdPrompt = m.name;
-                        cx.notify();
-                      },
-                    })
-                  )
-              )
-            )
-            .when(peerUnreachable && !protoMismatch && !notInstalled, (el) =>
-              el.child(
-                h_flex()
-                  .px(10)
-                  .py(8)
-                  .bg(c.blockedSurface)
-                  .items_center()
-                  .gap(8)
-                  .child(
-                    div()
-                      .flex_1()
-                      .min_w(0)
-                      .text_size(UI.fsSub)
-                      .text_color(c.blocked)
-                      .child(
-                        t("daemon.peerDisconnectedHint", {
-                          name: m.name,
-                          detail: peer?.message || peer?.error_code || peerState || "unreachable",
-                        })
-                      )
-                  )
-              )
-            )
-            .when(needsLogin, (el) =>
-              el.child(
-                h_flex()
-                  .px(10)
-                  .py(8)
-                  .bg(c.blockedSurface)
-                  .items_center()
-                  .justify_between()
-                  .gap(8)
-                  .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.blocked).child(t("settings.loginRequired", { cmd: loginCmd })))
-                  .child(
-                    zedBtn(c, {
-                      id: `set-m-copy-${m.name}`,
-                      label: this.copiedLogin === loginCmd ? t("common.copied") : t("common.copy"),
-                      size: "xs",
-                      minW: 58,
-                      onClick: (_e, cx) => {
-                        copyToClipboard(loginCmd, cx);
-                        this.copiedLogin = loginCmd;
-                        cx.notify();
-                      },
-                    })
-                  )
-              )
+              .child(
+                this.animatedReveal(
+                  `set-m-rm-confirm-${m.name}`,
+                  askRm && !busy,
+                  h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .pt(2)
+                    .child(
+                      div()
+                        .text_size(UI.fsMeta)
+                        .text_color(c.muted)
+                        .child(t("settings.removeMachineConfirm", { name: m.name }))
+                    )
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .child(
+                          zedBtn(c, {
+                            id: `set-m-rm-cancel-${m.name}`,
+                            label: t("common.cancel"),
+                            size: "xs",
+                            onClick: (_e, cx) => {
+                              this.confirmRmMachine = null;
+                              cx.notify();
+                            },
+                          })
+                        )
+                        .child(
+                          zedBtn(c, {
+                            id: `set-m-rm-ok-${m.name}`,
+                            label: t("settings.confirmRemoveMachine"),
+                            variant: "dangerGhost",
+                            size: "xs",
+                            onClick: (_e, cx) => {
+                              this.machineBusy[m.name] = true;
+                              this.confirmRmMachine = null;
+                              cx.notify();
+                              cx.spawn(async (c2) => {
+                                await hc(["machine", "rm", m.name]).catch(() => {});
+                                delete this.machineBusy[m.name];
+                                this.machineNotice = t("settings.removedMachineNotice", { name: m.name });
+                                await refreshMachinesList();
+                                c2.notify();
+                              });
+                            },
+                          })
+                        )
+                    ),
+                  { duration: 180, opacityDuration: 150 }
+                )
+              );
+          })
+        )
+        .child(
+          this.animatedReveal(
+            "set-m-notice-reveal",
+            Boolean(this.machineNotice),
+            div()
+              .px(12)
+              .py(6)
+              .text_size(UI.fsMeta)
+              .text_color(c.done)
+              .child(this.machineNotice || ""),
+            { duration: 180, opacityDuration: 150 }
+          )
+        )
+        .child(
+          h_flex()
+            .px(12)
+            .py(10)
+            .gap(8)
+            .child(
+              zedBtn(c, {
+                id: "set-m-add",
+                label: t("settings.addMachine"),
+                icon: "plus",
+                variant: "primary",
+                onClick: () => {
+                  closeOverlay(props()?.overlay);
+                  run("mod.open", { name: "machine-add" });
+                },
+              })
             )
             .child(
-              this.animatedReveal(
-                `set-m-rm-confirm-${m.name}`,
-                askRm && !busy,
-                h_flex()
-                  .w_full()
-                  .justify_between()
-                  .items_center()
-                  .pt(2)
-                  .child(div().text_size(UI.fsMeta).text_color(c.muted).child(t("settings.removeMachineConfirm", { name: m.name })))
-                  .child(
-                    h_flex()
-                      .gap(6)
-                      .child(
-                        zedBtn(c, {
-                          id: `set-m-rm-cancel-${m.name}`,
-                          label: t("common.cancel"),
-                          size: "xs",
-                          onClick: (_e, cx) => {
-                            this.confirmRmMachine = null;
-                            cx.notify();
-                          },
-                        })
-                      )
-                      .child(
-                        zedBtn(c, {
-                          id: `set-m-rm-ok-${m.name}`,
-                          label: t("settings.confirmRemoveMachine"),
-                          variant: "dangerGhost",
-                          size: "xs",
-                          onClick: (_e, cx) => {
-                            this.machineBusy[m.name] = true;
-                            this.confirmRmMachine = null;
-                            cx.notify();
-                            cx.spawn(async (c2) => {
-                              await hc(["machine", "rm", m.name]).catch(() => {});
-                              delete this.machineBusy[m.name];
-                              this.machineNotice = t("settings.removedMachineNotice", { name: m.name });
-                              await refreshMachinesList();
-                              c2.notify();
-                            });
-                          },
-                        })
-                      )
-                  ),
-                { duration: 180, opacityDuration: 150 }
-              )
-            );
-        })
-      )
-      .child(
-        this.animatedReveal(
-          "set-m-notice-reveal",
-          Boolean(this.machineNotice),
-          div().px(12).py(6).text_size(UI.fsMeta).text_color(c.done).child(this.machineNotice || ""),
-          { duration: 180, opacityDuration: 150 }
+              zedBtn(c, {
+                id: "set-m-manage-native",
+                label: t("settings.manageHerdr"),
+                onClick: () => {
+                  closeOverlay(props()?.overlay);
+                  run("app.settings", { section: "machines" });
+                },
+              })
+            )
         )
-      )
-      .child(
-        h_flex()
-          .px(12)
-          .py(10)
-          .gap(8)
-          .child(
-            zedBtn(c, {
-              id: "set-m-add",
-              label: t("settings.addMachine"),
-              icon: "plus",
-              variant: "primary",
-              onClick: () => {
-                closeOverlay(props()?.overlay);
-                run("mod.open", { name: "machine-add" });
-              },
-            })
-          )
-          .child(
-            zedBtn(c, {
-              id: "set-m-manage-native",
-              label: t("settings.manageHerdr"),
-              onClick: () => {
-                closeOverlay(props()?.overlay);
-                run("app.settings", { section: "machines" });
-              },
-            })
-          )
-      );
+    );
   }
 
-  renderAgents(c, s) {
+  renderAgents(c: ThemePalette, s: KeepSettingsData): Element {
     const syncDesc = t("settings.agentSessionSync");
     const agentRows = [
       { key: "agy", name: "Antigravity", desc: syncDesc },
@@ -2054,7 +2398,11 @@ export default class KeepSettings extends View {
           });
           const ok = Boolean((found && found.installed) || this.cliAgentSet?.has(h.key));
           const def = AGENT_DEFS[h.key];
-          const statusLabel = !this.agentsLoaded ? t("settings.agentChecking") : ok ? t("settings.agentReady") : t("settings.agentNotFound");
+          const statusLabel = !this.agentsLoaded
+            ? t("settings.agentChecking")
+            : ok
+              ? t("settings.agentReady")
+              : t("settings.agentNotFound");
           const statusTone = !this.agentsLoaded ? "neutral" : ok ? "done" : "error";
           return h_flex()
             .w_full()
@@ -2097,7 +2445,7 @@ export default class KeepSettings extends View {
       );
   }
 
-  render(cx) {
+  render(cx: Context): Element {
     const c = C();
     const s = getSettings();
     const shortcut = buildShortcutMap();
@@ -2113,7 +2461,7 @@ export default class KeepSettings extends View {
       });
     }
 
-    let body = null;
+    let body: Element;
     if (this.tab === "general") body = this.renderGeneral(c, s, cx);
     else if (this.tab === "threads") body = this.renderThreads(c, s);
     else if (this.tab === "storage") body = this.renderStorage(c, s, cx);
@@ -2122,7 +2470,7 @@ export default class KeepSettings extends View {
     else if (this.tab === "archived") body = this.renderArchived(c);
     else body = this.renderAgents(c, s);
 
-    const nativeLink = (id, icon, label, section) =>
+    const nativeLink = (id: string, icon: string, label: string, section: string | null): Element =>
       zedRailRow(c, {
         id,
         h: 28,
@@ -2139,7 +2487,7 @@ export default class KeepSettings extends View {
           .child(div().text_size(UI.fsSub).text_color(c.muted).child(label)),
       });
 
-    const tabSummaryKeys = {
+    const tabSummaryKeys: Record<string, string> = {
       general: "settings.summaryGeneral",
       threads: "settings.summaryThreads",
       storage: "settings.summaryStorage",
@@ -2151,7 +2499,7 @@ export default class KeepSettings extends View {
     const showSummary = Boolean(s.uxGroupAttention);
     const activeNav = NAV_ITEMS.find((x) => x.id === this.tab);
 
-    const renderNavRow = (item) => {
+    const renderNavRow = (item: { id: string; labelKey: string; icon: string }): Element => {
       const on = this.tab === item.id;
       return zedRailRow(c, {
         id: `set-nav-${item.id}`,
@@ -2167,7 +2515,10 @@ export default class KeepSettings extends View {
               await refreshMachinesList();
               c3.notify();
             });
-          } else if (item.id === "agents" && (!this.agentsLoaded || this.agentMachine !== (this.targetMachine ?? null))) {
+          } else if (
+            item.id === "agents" &&
+            (!this.agentsLoaded || this.agentMachine !== (this.targetMachine ?? null))
+          ) {
             c2.spawn(async (c3) => {
               await this.refreshAgentsCheck();
               c3.notify();
@@ -2180,8 +2531,16 @@ export default class KeepSettings extends View {
           .w_full()
           .gap(10)
           .items_center()
-          .child(svg(I(item.icon)).w(16).h(16).flex_none().text_color(on ? c.fg : c.muted))
-          .child(flexTruncateText(t(item.labelKey), { size: UI.fsControl, weight: "medium", color: on ? c.fg : c.muted })),
+          .child(
+            svg(I(item.icon))
+              .w(16)
+              .h(16)
+              .flex_none()
+              .text_color(on ? c.fg : c.muted)
+          )
+          .child(
+            flexTruncateText(t(item.labelKey), { size: UI.fsControl, weight: "medium", color: on ? c.fg : c.muted })
+          ),
       });
     };
 
@@ -2244,7 +2603,11 @@ export default class KeepSettings extends View {
           zedDlgHead(c, {
             icon: "settings",
             title: activeNav ? t(activeNav.labelKey) : t("sidebar.settings"),
-            rightEl: shortcut("mod.open:keep-settings") ? div().px(12).child(zedKbd(c, shortcut("mod.open:keep-settings"))) : null,
+            rightEl: shortcut("mod.open:keep-settings")
+              ? div()
+                  .px(12)
+                  .child(zedKbd(c, shortcut("mod.open:keep-settings")))
+              : null,
             onClose: () => closeOverlay(props()?.overlay),
             closeId: "set-close-btn",
           })
@@ -2269,10 +2632,19 @@ export default class KeepSettings extends View {
                     .flex_1()
                     .min_h(0)
                     .overflow_y_scrollbar()
-                    .when(Boolean(this.navScroll), (el) => el.track_scroll(this.navScroll))
+                    .when(Boolean(this.navScroll), (el) => el.track_scroll(this.navScroll!))
                     .py(8)
                     .gap(0)
-                    .child(div().px(14).pt(4).pb(6).text_size(UI.fsMeta).font_semibold().text_color(c.dim).child(t("settings.groupLocal")))
+                    .child(
+                      div()
+                        .px(14)
+                        .pt(4)
+                        .pb(6)
+                        .text_size(UI.fsMeta)
+                        .font_semibold()
+                        .text_color(c.dim)
+                        .child(t("settings.groupLocal"))
+                    )
                     .children(LOCAL_NAV_ITEMS.map(renderNavRow))
                     .child(
                       div()
@@ -2293,14 +2665,24 @@ export default class KeepSettings extends View {
                     .bg(c.chrome)
                     .py(8)
                     .gap(0)
-                    .child(div().px(14).py(6).text_size(UI.fsMeta).font_semibold().text_color(c.dim).child(t("settings.herdrApp")))
+                    .child(
+                      div()
+                        .px(14)
+                        .py(6)
+                        .text_size(UI.fsMeta)
+                        .font_semibold()
+                        .text_color(c.dim)
+                        .child(t("settings.herdrApp"))
+                    )
                     .child(nativeLink("set-herdr-look", "palette", t("settings.herdrLook"), "look"))
                     .child(nativeLink("set-herdr-alerts", "bell", t("settings.herdrAlerts"), "alerts"))
                     .child(
                       nativeLink(
                         "set-herdr-all",
                         "sliders",
-                        shortcut("app.settings") ? t("settings.herdrAllWithKey", { key: shortcut("app.settings") }) : t("settings.herdrAll"),
+                        shortcut("app.settings")
+                          ? t("settings.herdrAllWithKey", { key: shortcut("app.settings") })
+                          : t("settings.herdrAll"),
                         null
                       )
                     )
@@ -2333,7 +2715,12 @@ export default class KeepSettings extends View {
                         .items_center()
                         .bg(c.indigoSoft)
                         .child(svg(I("sparkles")).w(15).h(15).flex_none().text_color(c.indigo))
-                        .child(flexTruncateText(t(tabSummaryKeys[this.tab] || "settings.summaryGeneral"), { size: UI.fsSub, color: c.fg })),
+                        .child(
+                          flexTruncateText(t(tabSummaryKeys[this.tab] || "settings.summaryGeneral"), {
+                            size: UI.fsSub,
+                            color: c.fg,
+                          })
+                        ),
                       { duration: 180, opacityDuration: 150 }
                     )
                   )

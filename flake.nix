@@ -85,10 +85,13 @@
               ./LICENSE
               ./README.md
               ./RECIPE.md
+              ./package.json
+              ./tsconfig.json
               ./manifest.json
               ./protocol
               ./layouts
               ./themes
+              ./types
               ./mods
               ./src
               ./config
@@ -98,13 +101,29 @@
             ];
           };
 
-          nativeBuildInputs = [ pkgs.makeWrapper ];
-          dontBuild = true;
+          nativeBuildInputs = [
+            pkgs.makeWrapper
+            pkgs.bun
+          ];
+
+          buildPhase = ''
+            runHook preBuild
+            HOME="$TMPDIR" bun scripts/build.ts
+            runHook postBuild
+          '';
 
           installPhase = ''
             runHook preInstall
-            mkdir -p "$out/share/herdr-keep" "$out/bin"
-            cp -R . "$out/share/herdr-keep/"
+            mkdir -p "$out/share/herdr-keep/src" "$out/share/herdr-keep/mods" "$out/bin"
+            cp -R manifest.json protocol layouts themes config agent-hooks bin scripts README.md RECIPE.md LICENSE "$out/share/herdr-keep/"
+            cp dist/src/*.js "$out/share/herdr-keep/src/"
+            cp -R src/icons "$out/share/herdr-keep/src/"
+            for m in dist/mods/*; do
+              name=$(basename "$m")
+              mkdir -p "$out/share/herdr-keep/mods/$name"
+              cp "$m/main.js" "$out/share/herdr-keep/mods/$name/main.js"
+            done
+            rm -f "$out/share/herdr-keep/scripts/build.ts"
 
             cat > "$out/bin/herdr-keep-install" <<EOF
             #!/bin/sh
@@ -281,7 +300,8 @@
             packages = [
               pkgs.cargo
               pkgs.rustc
-              pkgs.nodejs_22
+              pkgs.bun
+              pkgs.biome
               pkgs.python3
             ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];

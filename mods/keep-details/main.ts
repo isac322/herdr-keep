@@ -1,6 +1,8 @@
 import { View, div, svg } from "gpui-kit";
+import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout } from "herdr";
+import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
@@ -25,20 +27,24 @@ import {
   flexTruncateText,
   createViewScope,
   t,
-} from "./keep_core.js";
+} from "../../src/keep_core.ts";
 
 export default class KeepDetails extends View {
-  init(_props, cx) {
+  _scope!: ViewScope | null;
+  _closed!: boolean;
+  collapsed!: { state: boolean; workspace: boolean };
+
+  init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this.collapsed = { state: false, workspace: false };
   }
 
-  close() {
+  close(): void {
     this._scope?.close();
     this._scope = null;
   }
 
-  sectionHead(c, key, label, _borderTop) {
+  sectionHead(c: ThemePalette, key: "state" | "workspace", label: string, _borderTop: boolean): Element {
     const col = Boolean(this.collapsed[key]);
     return h_flex()
       .id(`dt-hdr-${key}`)
@@ -56,10 +62,25 @@ export default class KeepDetails extends View {
         c2.notify();
       })
       .child(flexTruncateText(label, { size: UI.fsMeta, weight: "semibold", color: c.dim }))
-      .child(svg(I(col ? "chevron-right" : "chevron-down")).w(13).h(13).flex_none().text_color(c.dim));
+      .child(
+        svg(I(col ? "chevron-right" : "chevron-down"))
+          .w(13)
+          .h(13)
+          .flex_none()
+          .text_color(c.dim)
+      );
   }
 
-  kv(c, k, v, { valColor = null, actions = null, alt = false } = {}) {
+  kv(
+    c: ThemePalette,
+    k: string,
+    v: string,
+    {
+      valColor = null,
+      actions = null,
+      alt = false,
+    }: { valColor?: Color | null; actions?: Element | null; alt?: boolean } = {}
+  ): Element {
     return h_flex()
       .w_full()
       .h(UI.rowH)
@@ -77,13 +98,16 @@ export default class KeepDetails extends View {
           .items_center()
           .gap(6)
           .child(flexTruncateText(v, { size: UI.fsControl, color: valColor || c.fg, align: "right", flex: false }))
-          .when(Boolean(actions), (el) => el.child(h_flex().flex_none().items_center().gap(4).child(actions)))
+          .when(Boolean(actions), (el) =>
+            actions ? el.child(h_flex().flex_none().items_center().gap(4).child(actions)) : el
+          )
       );
   }
 
-  render(_cx) {
-    const lTree = layout();
-    const panelActive = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
+  render(_cx: Context): Element {
+    const lTree = layout() as { root?: unknown } | null;
+    const panelActive =
+      findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
     if (!isPanelOpen("panel") || panelActive !== "details") {
       return div();
     }
@@ -105,49 +129,78 @@ export default class KeepDetails extends View {
     const info = classifyThread(tab, sp, st.threads[tab.id], s, st, tabPanes, termMap, Date.now(), agentMap, c);
     const snap = info.meta?.snapshot;
     const liveTerm = tabPanes.find((p) => p.terminal);
-    const termObj = liveTerm ? termMap.get(liveTerm.terminal) : null;
+    const termObj = liveTerm?.terminal ? termMap.get(liveTerm.terminal) : null;
     const sid = snap?.sessionId || termObj?.labels?.["keep.session_id"] || termObj?.labels?.["t3.session_id"] || "";
 
-    const stateRows = [];
+    const stateRows: Array<(alt: boolean) => Element> = [];
     if (info.badge?.label) {
       stateRows.push((alt) => this.kv(c, t("details.badge"), info.badge.label, { valColor: info.badge.color, alt }));
     }
     if (info.settled) {
-      stateRows.push((alt) => this.kv(c, t("details.settled"), t("details.settledYes", { age: formatRelativeAge(info.settledAt, s.timestampFormat) }), { alt }));
+      stateRows.push((alt) =>
+        this.kv(
+          c,
+          t("details.settled"),
+          t("details.settledYes", { age: formatRelativeAge(info.settledAt, s.timestampFormat) }),
+          { alt }
+        )
+      );
       if (info.meta?.settledReason) {
         stateRows.push((alt) => this.kv(c, t("details.settledReason"), info.meta.settledReason, { alt }));
       }
     }
     if (info.snoozedActive) {
       stateRows.push((alt) =>
-        this.kv(c, t("details.snoozed"), t("details.snoozedUntil", { time: formatTimeClock(info.snoozedUntil, s.timestampFormat) }), {
-          valColor: c.blocked,
-          alt,
-        })
+        this.kv(
+          c,
+          t("details.snoozed"),
+          t("details.snoozedUntil", { time: formatTimeClock(info.snoozedUntil, s.timestampFormat) }),
+          {
+            valColor: c.blocked,
+            alt,
+          }
+        )
       );
     }
     if (info.pinned) {
-      stateRows.push((alt) => this.kv(c, t("details.pinned"), t("details.pinnedYes", { age: formatRelativeAge(info.pinnedAt, s.timestampFormat) }), { alt }));
+      stateRows.push((alt) =>
+        this.kv(
+          c,
+          t("details.pinned"),
+          t("details.pinnedYes", { age: formatRelativeAge(info.pinnedAt, s.timestampFormat) }),
+          { alt }
+        )
+      );
     }
     const livePaneCount = tabPanes.filter((p) => p.terminal).length || tabPanes.length;
     stateRows.push((alt) =>
-      this.kv(c, t("details.memory"), info.isUnloaded ? t("details.memUnloaded") : t("details.memLive", { n: livePaneCount }), {
-        valColor: info.isUnloaded ? c.done : c.working,
-        alt,
-        actions: zedBtn(c, {
-          id: "dt-mem",
-          label: info.isUnloaded ? t("common.resume") : t("common.unload"),
-          size: "xs",
-          onClick: () => {
-            if (info.isUnloaded) resumeThread(tab.id, snap);
-            else unloadThread(tab.id, true);
-          },
-        }),
-      })
+      this.kv(
+        c,
+        t("details.memory"),
+        info.isUnloaded ? t("details.memUnloaded") : t("details.memLive", { n: livePaneCount }),
+        {
+          valColor: info.isUnloaded ? c.done : c.working,
+          alt,
+          actions: zedBtn(c, {
+            id: "dt-mem",
+            label: info.isUnloaded ? t("common.resume") : t("common.unload"),
+            size: "xs",
+            onClick: () => {
+              if (info.isUnloaded) resumeThread(tab.id, snap);
+              else unloadThread(tab.id, true);
+            },
+          }),
+        }
+      )
     );
 
-    const wsRows = [];
-    wsRows.push((alt) => this.kv(c, t("details.machine"), sp.machine ? `@${sp.machine}` : t("common.thisComputer"), { valColor: sp.machine ? c.accentText : c.fg, alt }));
+    const wsRows: Array<(alt: boolean) => Element> = [];
+    wsRows.push((alt) =>
+      this.kv(c, t("details.machine"), sp.machine ? `@${sp.machine}` : t("common.thisComputer"), {
+        valColor: sp.machine ? c.accentText : c.fg,
+        alt,
+      })
+    );
     wsRows.push((alt) => this.kv(c, t("details.agent"), info.agent.name, { alt }));
     if (sid) {
       wsRows.push((alt) =>
@@ -196,7 +249,9 @@ export default class KeepDetails extends View {
             },
           })
         );
-      wsRows.push((alt) => this.kv(c, t("details.workspace"), middleTruncate(info.cwd, 24), { actions: wsActions, alt }));
+      wsRows.push((alt) =>
+        this.kv(c, t("details.workspace"), middleTruncate(info.cwd, 24), { actions: wsActions, alt })
+      );
     }
     if (info.branch) {
       wsRows.push((alt) =>
@@ -217,7 +272,11 @@ export default class KeepDetails extends View {
       );
     }
     if (info.gitInfo?.isGit) {
-      wsRows.push((alt) => this.kv(c, t("details.gitWorktree"), info.gitInfo?.isWorktree ? t("details.wtLinked") : t("details.wtMain"), { alt }));
+      wsRows.push((alt) =>
+        this.kv(c, t("details.gitWorktree"), info.gitInfo?.isWorktree ? t("details.wtLinked") : t("details.wtMain"), {
+          alt,
+        })
+      );
     }
     if (info.pr && !info.pr.none) {
       wsRows.push((alt) =>

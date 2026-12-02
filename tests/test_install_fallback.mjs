@@ -22,7 +22,8 @@ const DAEMON_BIN = path.resolve(
 assert.ok(fs.existsSync(DAEMON_BIN), `Missing herdr-keepd binary: ${DAEMON_BIN}`);
 
 function detectAssetName() {
-  const osPart = process.platform === "darwin" ? "macos" : process.platform === "linux" ? "linux" : IS_WIN ? "windows" : null;
+  const osPart =
+    process.platform === "darwin" ? "macos" : process.platform === "linux" ? "linux" : IS_WIN ? "windows" : null;
   const archPart = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : null;
   if (!osPart || !archPart) return null;
   return `herdr-keepd-${osPart}-${archPart}.tar.gz`;
@@ -42,16 +43,13 @@ function buildTarGzWithBinary(tmpDir, name, binarySourceOrBytes) {
   }
   if (!IS_WIN) fs.chmodSync(binPath, 0o755);
   const archive = path.join(tmpDir, `${name}.tar.gz`);
-  execFileSync(
-    PYTHON,
-    [
-      "-c",
-      "import sys, tarfile; tf = tarfile.open(sys.argv[1], 'w:gz'); tf.add(sys.argv[2], arcname=sys.argv[3]); tf.close()",
-      archive,
-      binPath,
-      BIN_NAME,
-    ]
-  );
+  execFileSync(PYTHON, [
+    "-c",
+    "import sys, tarfile; tf = tarfile.open(sys.argv[1], 'w:gz'); tf.add(sys.argv[2], arcname=sys.argv[3]); tf.close()",
+    archive,
+    binPath,
+    BIN_NAME,
+  ]);
   const buf = fs.readFileSync(archive);
   const sha = crypto.createHash("sha256").update(buf).digest("hex");
   return { buf, sha };
@@ -72,7 +70,7 @@ function buildPathWithoutCargo(tmpDir) {
       continue;
     }
     if (IS_WIN) {
-      // Symlinks often require elevated privileges on Windows; omitting the dir keeps python/node if separate,
+      // Symlinks often require elevated privileges on Windows; omitting the dir keeps python/bun if separate,
       // and cargo check explicitly tests absence of cargo.
       continue;
     }
@@ -127,7 +125,7 @@ function setTreeWritable(rootDir, writable) {
         fs.chmodSync(entryPath, lst.mode & ~0o222);
       }
     } else {
-      fs.chmodSync(entryPath, writable ? (lst.mode | 0o200) : (lst.mode & ~0o222));
+      fs.chmodSync(entryPath, writable ? lst.mode | 0o200 : lst.mode & ~0o222);
     }
   };
   walk(rootDir);
@@ -197,7 +195,10 @@ try {
     const installedBin = path.join(appHome, "bin", BIN_NAME);
     assert.equal(fs.existsSync(installedBin), true, "Tier 1 installs herdr-keepd binary");
     const verJson = JSON.parse(execFileSync(installedBin, ["version", "--json"], { encoding: "utf8" }));
-    assert.ok(verJson.schema_range && typeof verJson.schema_range.min === "number", "Downloaded herdr-keepd executes version --json");
+    assert.ok(
+      verJson.schema_range && typeof verJson.schema_range.min === "number",
+      "Downloaded herdr-keepd executes version --json"
+    );
     assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(installedBin, "hook claude"));
     console.log("PASS Install-1: Tier 1 GitHub Release prebuilt download + SHA256 + binary verification");
   }
@@ -213,8 +214,15 @@ try {
     );
     const ledger = readLedger(appHome);
     assert.equal(ledger.daemonSource, "script-fallback", "Bad checksum without cargo falls back to script-fallback");
-    assert.equal(fs.existsSync(path.join(appHome, "bin", BIN_NAME)), false, "Corrupt/failed download must not install daemon binary");
-    assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(path.join(appHome, "bin", "herdr-hook-json.sh"), "claude"));
+    assert.equal(
+      fs.existsSync(path.join(appHome, "bin", BIN_NAME)),
+      false,
+      "Corrupt/failed download must not install daemon binary"
+    );
+    assert.equal(
+      readClaudeHookCommand(appHome),
+      expectedHookCmd(path.join(appHome, "bin", "herdr-hook-json.sh"), "claude")
+    );
     console.log("PASS Install-2: Tier 1 checksum mismatch cleanly falls back to POSIX herdr-hook-json.sh");
   }
 
@@ -223,7 +231,18 @@ try {
     mode = "not-found";
     const fakeRepo = path.join(tmpRoot, "fake-repo");
     fs.mkdirSync(fakeRepo, { recursive: true });
-    for (const item of ["manifest.json", "protocol", "layouts", "themes", "mods", "src", "config", "agent-hooks", "bin"]) {
+    for (const item of [
+      "manifest.json",
+      "protocol",
+      "layouts",
+      "themes",
+      "mods",
+      "src",
+      "config",
+      "agent-hooks",
+      "bin",
+      ...(fs.existsSync(path.join(REPO_ROOT, "dist")) ? ["dist"] : []),
+    ]) {
       const srcItem = path.join(REPO_ROOT, item);
       const dstItem = path.join(fakeRepo, item);
       if (IS_WIN) {
@@ -235,7 +254,10 @@ try {
     fs.mkdirSync(path.join(fakeRepo, "scripts"), { recursive: true });
     fs.copyFileSync(installScript, path.join(fakeRepo, "scripts", "install.py"));
     fs.mkdirSync(path.join(fakeRepo, "server"), { recursive: true });
-    fs.writeFileSync(path.join(fakeRepo, "server", "Cargo.toml"), "[package]\nname = \"herdr-keepd\"\nversion = \"0.1.0\"\n");
+    fs.writeFileSync(
+      path.join(fakeRepo, "server", "Cargo.toml"),
+      '[package]\nname = "herdr-keepd"\nversion = "0.1.0"\n'
+    );
 
     const fakeCargoDir = path.join(tmpRoot, "fake-cargo-bin");
     fs.mkdirSync(fakeCargoDir, { recursive: true });
@@ -263,7 +285,14 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
     const appHome = path.join(tmpRoot, "app-tier2-cargo");
     await execFileAsync(
       PYTHON,
-      [path.join(fakeRepo, "scripts", "install.py"), "--app-home", appHome, "--daemon-only", "--release-base-url", baseUrl],
+      [
+        path.join(fakeRepo, "scripts", "install.py"),
+        "--app-home",
+        appHome,
+        "--daemon-only",
+        "--release-base-url",
+        baseUrl,
+      ],
       { cwd: fakeRepo, env: { ...baseTestEnv, PATH: `${fakeCargoDir}${path.delimiter}${noCargoPath}` } }
     );
     const ledger = readLedger(appHome);
@@ -284,9 +313,20 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
       { cwd: REPO_ROOT, env: baseTestEnv }
     );
     const ledger = readLedger(appHome);
-    assert.equal(ledger.daemonSource, "script-fallback", "Incompatible/corrupt binary rejected by smoke check falls back to script-fallback");
-    assert.equal(fs.existsSync(path.join(appHome, "bin", BIN_NAME)), false, "Rejected binary must not be copied to <app-home>/bin");
-    assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(path.join(appHome, "bin", "herdr-hook-json.sh"), "claude"));
+    assert.equal(
+      ledger.daemonSource,
+      "script-fallback",
+      "Incompatible/corrupt binary rejected by smoke check falls back to script-fallback"
+    );
+    assert.equal(
+      fs.existsSync(path.join(appHome, "bin", BIN_NAME)),
+      false,
+      "Rejected binary must not be copied to <app-home>/bin"
+    );
+    assert.equal(
+      readClaudeHookCommand(appHome),
+      expectedHookCmd(path.join(appHome, "bin", "herdr-hook-json.sh"), "claude")
+    );
     console.log("PASS Install-4: Corrupt prebuilt binary fails smoke check -> Tier 3 POSIX script fallback");
   }
 
@@ -294,7 +334,19 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
   {
     const roRepo = path.join(tmpRoot, "ro-repo");
     fs.mkdirSync(roRepo, { recursive: true });
-    for (const item of ["manifest.json", "protocol", "layouts", "themes", "mods", "src", "config", "agent-hooks", "bin", "scripts"]) {
+    for (const item of [
+      "manifest.json",
+      "protocol",
+      "layouts",
+      "themes",
+      "mods",
+      "src",
+      "config",
+      "agent-hooks",
+      "bin",
+      "scripts",
+      ...(fs.existsSync(path.join(REPO_ROOT, "dist")) ? ["dist"] : []),
+    ]) {
       fs.cpSync(path.join(REPO_ROOT, item), path.join(roRepo, item), { recursive: true });
     }
     setTreeWritable(roRepo, false);
@@ -306,7 +358,16 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
     for (const pass of [1, 2]) {
       await execFileAsync(
         PYTHON,
-        [roInstallScript, "--app-home", appHome, "--prebuilt-bin", DAEMON_BIN, "--no-check", "--no-keys", "--no-programs"],
+        [
+          roInstallScript,
+          "--app-home",
+          appHome,
+          "--prebuilt-bin",
+          DAEMON_BIN,
+          "--no-check",
+          "--no-keys",
+          "--no-programs",
+        ],
         { cwd: roRepo, env: baseTestEnv }
       );
       for (const rel of [
@@ -365,7 +426,17 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
     try {
       await execFileAsync(
         PYTHON,
-        [installScript, "--app-home", appHome, "--prebuilt-bin", DAEMON_BIN, "--no-check", "--no-keys", "--no-programs", "--start-daemon"],
+        [
+          installScript,
+          "--app-home",
+          appHome,
+          "--prebuilt-bin",
+          DAEMON_BIN,
+          "--no-check",
+          "--no-keys",
+          "--no-programs",
+          "--start-daemon",
+        ],
         { cwd: REPO_ROOT, env: isoEnv }
       );
       const stBefore = JSON.parse(execFileSync(installedBin, ["status", "--json"], { env: isoEnv, encoding: "utf8" }));
@@ -374,23 +445,53 @@ chmod 755 "${path.join(targetReleaseDir, BIN_NAME)}"
       // Reinstall WITHOUT --start-daemon while daemon is running
       await execFileAsync(
         PYTHON,
-        [installScript, "--app-home", appHome, "--prebuilt-bin", DAEMON_BIN, "--no-check", "--no-keys", "--no-programs"],
+        [
+          installScript,
+          "--app-home",
+          appHome,
+          "--prebuilt-bin",
+          DAEMON_BIN,
+          "--no-check",
+          "--no-keys",
+          "--no-programs",
+        ],
         { cwd: REPO_ROOT, env: isoEnv }
       );
       const stAfter = JSON.parse(execFileSync(installedBin, ["status", "--json"], { env: isoEnv, encoding: "utf8" }));
-      assert.equal(stAfter.running, true, "Reinstall automatically restarts previously running daemon even without --start-daemon");
+      assert.equal(
+        stAfter.running,
+        true,
+        "Reinstall automatically restarts previously running daemon even without --start-daemon"
+      );
       assert.notEqual(stAfter.pid, stBefore.pid, "Daemon was replaced and restarted under a fresh PID");
 
       // Reinstall with HERDR_KEEP_NO_RESTART_DAEMON=1 leaves service-managed daemon PID untouched
       await execFileAsync(
         PYTHON,
-        [installScript, "--app-home", appHome, "--prebuilt-bin", DAEMON_BIN, "--no-check", "--no-keys", "--no-programs"],
+        [
+          installScript,
+          "--app-home",
+          appHome,
+          "--prebuilt-bin",
+          DAEMON_BIN,
+          "--no-check",
+          "--no-keys",
+          "--no-programs",
+        ],
         { cwd: REPO_ROOT, env: { ...isoEnv, HERDR_KEEP_NO_RESTART_DAEMON: "1" } }
       );
-      const stNoRestart = JSON.parse(execFileSync(installedBin, ["status", "--json"], { env: isoEnv, encoding: "utf8" }));
+      const stNoRestart = JSON.parse(
+        execFileSync(installedBin, ["status", "--json"], { env: isoEnv, encoding: "utf8" })
+      );
       assert.equal(stNoRestart.running, true);
-      assert.equal(stNoRestart.pid, stAfter.pid, "HERDR_KEEP_NO_RESTART_DAEMON=1 keeps service-managed daemon running without restart");
-      console.log("PASS Install-6: Reinstall auto-restarts standalone daemon and honors HERDR_KEEP_NO_RESTART_DAEMON=1");
+      assert.equal(
+        stNoRestart.pid,
+        stAfter.pid,
+        "HERDR_KEEP_NO_RESTART_DAEMON=1 keeps service-managed daemon running without restart"
+      );
+      console.log(
+        "PASS Install-6: Reinstall auto-restarts standalone daemon and honors HERDR_KEEP_NO_RESTART_DAEMON=1"
+      );
     } finally {
       if (fs.existsSync(installedBin)) {
         try {

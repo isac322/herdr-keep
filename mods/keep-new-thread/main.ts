@@ -1,6 +1,9 @@
 import { View, div, svg } from "gpui-kit";
+import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, spaces, focused, knownAgents, home, checking } from "herdr";
+import type { SpaceInfo } from "herdr";
+import type { KeepCx, ProjectMeta, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
@@ -33,12 +36,43 @@ import {
   anyInputFocused,
   flexTruncateText,
   t,
-} from "./keep_core.js";
+} from "../../src/keep_core.ts";
 
 const AGENT_CHOICES = ["claude", "codex", "omp", "omo", "agy", "shell"];
 
+type NewThreadTargetItem = ProjectMeta & {
+  key: string;
+  name: string;
+  isScratch: boolean;
+  machine?: string | null;
+  folder?: string;
+};
+
 export default class KeepNewThread extends View {
-  init(_props, cx) {
+  _closed!: boolean;
+  _scope!: ViewScope | null;
+  _submitting!: boolean;
+  _seedGen!: number;
+  _branchGen!: number;
+  branches!: Array<Record<string, any>>;
+  branchesLoading!: boolean;
+  error!: string | null;
+  query!: string;
+  showAgents!: boolean;
+  installedMap!: Record<string, boolean>;
+  agent!: string;
+  worktreeMode!: string;
+  isScratch!: boolean;
+  selectedProjKey!: string;
+  spaceId!: string | null;
+  machine!: string | null;
+  folder!: string;
+  isGit!: boolean;
+  searchInput!: InputState;
+  branchInput!: InputState;
+  handle!: FocusHandle;
+
+  init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this._submitting = false;
     this._seedGen = 0;
@@ -58,7 +92,8 @@ export default class KeepNewThread extends View {
 
     const projects = getAllProjects().filter((pr) => !pr.isScratch && pr.key !== SCRATCH_PROJECT_KEY);
     const curFocus = focused();
-    const curSpace = spaces().find((s) => s.id === (p.projectSpaceId || curFocus?.space)) || spaces().find((s) => s.active) || null;
+    const curSpace =
+      spaces().find((s) => s.id === (p.projectSpaceId || curFocus?.space)) || spaces().find((s) => s.active) || null;
     const matchedProj = p.isScratch
       ? null
       : (p.projectKey ? projects.find((pr) => pr.key === p.projectKey) : null) ||
@@ -106,7 +141,7 @@ export default class KeepNewThread extends View {
     }
   }
 
-  close() {
+  close(): void {
     this._scope?.close();
     this._scope = null;
     this.searchInput?.release();
@@ -114,31 +149,48 @@ export default class KeepNewThread extends View {
     this.handle?.release();
   }
 
-  applyTarget(proj, { forceScratch = false, spaceId = undefined, machine = undefined, folder = undefined, curSpace = null } = {}) {
+  applyTarget(
+    proj: ProjectMeta | null,
+    {
+      forceScratch = false,
+      spaceId = undefined,
+      machine = undefined,
+      folder = undefined,
+      curSpace = null,
+    }: {
+      forceScratch?: boolean;
+      spaceId?: string | null;
+      machine?: string | null;
+      folder?: string;
+      curSpace?: SpaceInfo | null;
+    } = {}
+  ): void {
     const isScr = Boolean(forceScratch || !proj || proj.isScratch || proj.key === SCRATCH_PROJECT_KEY);
     this.isScratch = isScr;
-    this.selectedProjKey = isScr ? SCRATCH_PROJECT_KEY : proj.key;
-    this.spaceId = isScr ? null : (spaceId || proj.spaceIds?.[0] || null);
-    this.machine = machine !== undefined ? (machine || null) : (isScr ? null : (proj.machine ?? curSpace?.machine ?? null));
-    this.folder = isScr ? "" : (folder || proj.folder || curSpace?.folder || (this.machine ? "~" : home()));
+    this.selectedProjKey = isScr || !proj ? SCRATCH_PROJECT_KEY : proj.key;
+    this.spaceId = isScr || !proj ? null : spaceId || proj.spaceIds?.[0] || null;
+    this.machine =
+      machine !== undefined ? machine || null : isScr || !proj ? null : (proj.machine ?? curSpace?.machine ?? null);
+    this.folder = isScr || !proj ? "" : folder || proj.folder || curSpace?.folder || (this.machine ? "~" : home());
     this.worktreeMode = "local";
     this.branches = [];
     this.branchesLoading = false;
 
     const st = getState();
-    const cachedGit = !isScr && this.folder
-      ? (st.gitCache?.[locKey(this.machine, this.folder)] ||
+    const cachedGit =
+      !isScr && this.folder
+        ? st.gitCache?.[locKey(this.machine, this.folder)] ||
           st.gitCache?.[this.folder] ||
           (proj?.root ? st.gitCache?.[locKey(this.machine, proj.root)] || st.gitCache?.[proj.root] : null) ||
-          null)
-      : null;
+          null
+        : null;
     this.isGit = Boolean(cachedGit?.isGit || proj?.commonDir);
   }
 
-  refreshAsync(cx) {
+  refreshAsync(cx: KeepCx | null): void {
     if (checking()) return;
     const gen = ++this._seedGen;
-    cx?.spawn?.(async (c2) => {
+    cx?.spawn?.(async (c2: AsyncContext) => {
       if (!this.isScratch) {
         await this.checkFolderGit();
         if (this._closed || gen !== this._seedGen) return;
@@ -163,8 +215,8 @@ export default class KeepNewThread extends View {
     });
   }
 
-  async refreshAgents() {
-    const nextMap = {};
+  async refreshAgents(): Promise<void> {
+    const nextMap: Record<string, boolean> = {};
     const [ka, probeRes] = await Promise.all([
       knownAgents({ on: this.machine }).catch(() => []),
       probeMachineAgents(this.machine).catch(() => null),
@@ -177,7 +229,9 @@ export default class KeepNewThread extends View {
       }
     }
     for (const k of probeRes?.agents || []) {
-      const clean = String(k || "").trim().toLowerCase();
+      const clean = String(k || "")
+        .trim()
+        .toLowerCase();
       if (clean && AGENT_CHOICES.includes(clean)) {
         nextMap[clean] = true;
       }
@@ -185,7 +239,7 @@ export default class KeepNewThread extends View {
     this.installedMap = nextMap;
   }
 
-  async checkFolderGit() {
+  async checkFolderGit(): Promise<void> {
     if (this.isScratch) {
       this.isGit = false;
       this.branches = [];
@@ -216,11 +270,11 @@ export default class KeepNewThread extends View {
     this.branches = Array.isArray(brRes?.branches) ? brRes.branches : [];
   }
 
-  getTargetItems() {
+  getTargetItems(): NewThreadTargetItem[] {
     const all = getAllProjects();
     const repos = all.filter((pr) => !pr.isScratch && pr.key !== SCRATCH_PROJECT_KEY);
-    const items = [
-      ...repos.map((pr) => ({ ...pr, isScratch: false })),
+    const items: NewThreadTargetItem[] = [
+      ...repos.map((pr) => ({ ...pr, key: String(pr.key), name: String(pr.name || ""), isScratch: false })),
       { key: SCRATCH_PROJECT_KEY, name: "No project", isScratch: true, machine: null, folder: "" },
     ];
     const q = this.query.trim().toLowerCase();
@@ -238,14 +292,18 @@ export default class KeepNewThread extends View {
     });
   }
 
-  ensureValidSelection(cx = null) {
+  ensureValidSelection(cx: KeepCx | null = null): void {
     const filtered = this.getTargetItems();
     if (filtered.length > 0 && !filtered.some((it) => it.key === this.selectedProjKey)) {
       this.selectItem(filtered[0], cx, { skipNotify: true });
     }
   }
 
-  selectItem(item, cx, { skipNotify = false } = {}) {
+  selectItem(
+    item: NewThreadTargetItem | null | undefined,
+    cx: KeepCx | null,
+    { skipNotify = false }: { skipNotify?: boolean } = {}
+  ): void {
     if (!item || item.key === this.selectedProjKey) return;
     if (item.isScratch) {
       this.isScratch = true;
@@ -263,7 +321,7 @@ export default class KeepNewThread extends View {
     this.refreshAsync(cx);
   }
 
-  selectMachine(name, cx) {
+  selectMachine(name: string | null, cx: KeepCx): void {
     this.machine = name || null;
     this.isScratch = true;
     this.selectedProjKey = SCRATCH_PROJECT_KEY;
@@ -277,14 +335,14 @@ export default class KeepNewThread extends View {
     this.refreshAsync(cx);
   }
 
-  cycleAgent(dir = 1) {
+  cycleAgent(dir = 1): void {
     const idx = AGENT_CHOICES.indexOf(this.agent);
     const cur = idx === -1 ? 0 : idx;
     const next = (cur + dir + AGENT_CHOICES.length) % AGENT_CHOICES.length;
     this.agent = AGENT_CHOICES[next];
   }
 
-  triggerSubmit(cx = null) {
+  triggerSubmit(cx: KeepCx | null = null): void {
     if (this._submitting || this._closed) return;
     if (this._scope) {
       this._scope.spawn((c2) => this.submit(c2));
@@ -293,7 +351,7 @@ export default class KeepNewThread extends View {
     }
   }
 
-  async submit(cx = null) {
+  async submit(cx: KeepCx | null = null): Promise<void> {
     if (this._submitting) return;
     const filtered = this.getTargetItems();
     if (filtered.length === 0) return;
@@ -306,10 +364,10 @@ export default class KeepNewThread extends View {
     const ov = props()?.overlay;
     try {
       const res = await createNewThread({
-        projectSpaceId: isScr ? null : (this.spaceId || matched?.spaceIds?.[0] || null),
-        projectName: isScr ? "No project" : (matched?.name || null),
+        projectSpaceId: isScr ? null : this.spaceId || matched?.spaceIds?.[0] || null,
+        projectName: isScr ? "No project" : matched?.name || null,
         machine: isScr ? this.machine : (matched?.machine ?? this.machine),
-        folder: isScr ? "" : (matched?.folder || this.folder),
+        folder: isScr ? "" : matched?.folder || this.folder,
         name: "",
         worktreeMode: !isScr && this.isGit ? this.worktreeMode : "local",
         branchName: this.branchInput.value().trim(),
@@ -321,7 +379,7 @@ export default class KeepNewThread extends View {
         return;
       }
       closeOverlay(ov);
-    } catch (err) {
+    } catch (err: any) {
       this.error = err?.message || t("daemon.offline");
     } finally {
       this._submitting = false;
@@ -329,14 +387,20 @@ export default class KeepNewThread extends View {
     }
   }
 
-  render(_cx) {
+  render(_cx: Context): Element {
     const c = C();
     const st = getState();
     const filtered = this.getTargetItems();
     const noMatches = filtered.length === 0;
     const machineOpts = getMachineOptions();
-    const curDef = AGENT_DEFS[this.agent] || { id: this.agent, name: t("newThread.shell"), icon: I("terminal"), tint: true, color: c.muted };
-    const selectedItem = !noMatches ? (filtered.find((it) => it.key === this.selectedProjKey) || filtered[0]) : null;
+    const curDef = AGENT_DEFS[this.agent] || {
+      id: this.agent,
+      name: t("newThread.shell"),
+      icon: I("terminal"),
+      tint: true,
+      color: c.muted,
+    };
+    const selectedItem = !noMatches ? filtered.find((it) => it.key === this.selectedProjKey) || filtered[0] : null;
     const isScratch = Boolean(this.isScratch || selectedItem?.isScratch);
     const worktreeAllowed = Boolean(!noMatches && !isScratch && this.isGit);
     const activeWorktreeMode = worktreeAllowed ? this.worktreeMode : "local";
@@ -350,10 +414,8 @@ export default class KeepNewThread extends View {
             })
             .slice(0, 5)
         : [];
-    const worktreeDisabledReason = isScratch
-      ? t("newThread.scratchHint")
-      : t("newThread.modeLocal");
-    const targetPath = !isScratch ? (this.folder || selectedItem?.folder || selectedItem?.root || "") : "";
+    const worktreeDisabledReason = isScratch ? t("newThread.scratchHint") : t("newThread.modeLocal");
+    const targetPath = !isScratch ? this.folder || selectedItem?.folder || selectedItem?.root || "" : "";
     const curGi =
       !isScratch && targetPath
         ? st.gitCache?.[locKey(this.machine ?? null, targetPath)] || st.gitCache?.[targetPath] || null
@@ -386,13 +448,19 @@ export default class KeepNewThread extends View {
         } else if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified && filtered.length > 0) {
           if (activeWorktreeMode === "worktree" && anyInputFocused([this.branchInput], c2)) return;
           c2?.stop_propagation?.();
-          const idx = Math.max(0, filtered.findIndex((it) => it.key === this.selectedProjKey));
+          const idx = Math.max(
+            0,
+            filtered.findIndex((it) => it.key === this.selectedProjKey)
+          );
           const next = (idx + 1) % filtered.length;
           this.selectItem(filtered[next], c2);
         } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified && filtered.length > 0) {
           if (activeWorktreeMode === "worktree" && anyInputFocused([this.branchInput], c2)) return;
           c2?.stop_propagation?.();
-          const idx = Math.max(0, filtered.findIndex((it) => it.key === this.selectedProjKey));
+          const idx = Math.max(
+            0,
+            filtered.findIndex((it) => it.key === this.selectedProjKey)
+          );
           const prev = (idx - 1 + filtered.length) % filtered.length;
           this.selectItem(filtered[prev], c2);
         } else if (nk.key === "tab" && !nk.hasModifier) {
@@ -491,7 +559,9 @@ export default class KeepNewThread extends View {
                       !item.isScratch && item.folder
                         ? st.gitCache?.[locKey(item.machine ?? null, item.folder)] ||
                           st.gitCache?.[item.folder] ||
-                          (item.root ? st.gitCache?.[locKey(item.machine ?? null, item.root)] || st.gitCache?.[item.root] : null) ||
+                          (item.root
+                            ? st.gitCache?.[locKey(item.machine ?? null, item.root)] || st.gitCache?.[item.root]
+                            : null) ||
                           null
                         : null;
                     const branchTxt = gi?.isGit && gi?.branch ? gi.branch : null;
@@ -524,10 +594,22 @@ export default class KeepNewThread extends View {
                           .min_w(0)
                           .gap(8)
                           .items_center()
-                          .child(renderProjectIcon(item.name, { isScratch: item.isScratch, size: 16, c, color: item.color, faviconPath: item.faviconPath }))
-                          .child(flexTruncateText(label, { size: UI.fsBody, weight: "medium", color: on ? c.fg : c.muted }))
+                          .child(
+                            renderProjectIcon(item.name, {
+                              isScratch: item.isScratch,
+                              size: 16,
+                              c,
+                              color: item.color,
+                              faviconPath: item.faviconPath,
+                            })
+                          )
+                          .child(
+                            flexTruncateText(label, { size: UI.fsBody, weight: "medium", color: on ? c.fg : c.muted })
+                          )
                           .when(Boolean(item.machine), (e2) =>
-                            e2.child(div().text_size(UI.fsMeta).text_color(c.accentText).flex_none().child(`@${item.machine}`))
+                            e2.child(
+                              div().text_size(UI.fsMeta).text_color(c.accentText).flex_none().child(`@${item.machine}`)
+                            )
                           )
                       )
                       .child(
@@ -590,7 +672,13 @@ export default class KeepNewThread extends View {
                       openNewProjectDialog({});
                     })
                     .child(svg(I("plus")).w(14).h(14).text_color(c.dim))
-                    .child(div().text_size(UI.fsControl).font_medium().text_color(c.muted).child(t("newThread.addProjectRow")))
+                    .child(
+                      div()
+                        .text_size(UI.fsControl)
+                        .font_medium()
+                        .text_color(c.muted)
+                        .child(t("newThread.addProjectRow"))
+                    )
                 )
             )
             // 3. Zero-Shift Locked 2-Band Bottom Dock (Fixed 32px Band 1 + Fixed 36px Band 2)
@@ -637,7 +725,12 @@ export default class KeepNewThread extends View {
                               this.error = null;
                               c2?.notify?.();
                             })
-                            .child(div().text_size(UI.fsMeta).text_color(activePick ? c.fg : isRemote ? c.accentText : c.muted).child(bName));
+                            .child(
+                              div()
+                                .text_size(UI.fsMeta)
+                                .text_color(activePick ? c.fg : isRemote ? c.accentText : c.muted)
+                                .child(bName)
+                            );
                         })
                       )
                   )
@@ -662,13 +755,25 @@ export default class KeepNewThread extends View {
                           .gap(6)
                           .items_center()
                           .child(svg(I("search")).w(12).h(12).flex_none().text_color(c.dim))
-                          .child(flexTruncateText(t("newThread.noMatches", { q: this.query }), { size: UI.fsSub, color: c.dim }))
+                          .child(
+                            flexTruncateText(t("newThread.noMatches", { q: this.query }), {
+                              size: UI.fsSub,
+                              color: c.dim,
+                            })
+                          )
                       )
                     )
                     .when(!noMatches && worktreeAllowed && activeWorktreeMode === "worktree", (el) =>
                       el
                         .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.accentText))
-                        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.muted).flex_none().child(t("details.branch")))
+                        .child(
+                          div()
+                            .text_size(UI.fsMeta)
+                            .font_medium()
+                            .text_color(c.muted)
+                            .flex_none()
+                            .child(t("details.branch"))
+                        )
                         .child(
                           Input.new(this.branchInput)
                             .flex_1()
@@ -708,7 +813,12 @@ export default class KeepNewThread extends View {
                                     this.selectMachine(m.name, c2);
                                     this.searchInput.focus();
                                   })
-                                  .child(svg(I(icon)).w(11).h(11).text_color(on ? c.accentText : c.muted))
+                                  .child(
+                                    svg(I(icon))
+                                      .w(11)
+                                      .h(11)
+                                      .text_color(on ? c.accentText : c.muted)
+                                  )
                                   .child(
                                     div()
                                       .text_size(UI.fsMeta)
@@ -719,26 +829,47 @@ export default class KeepNewThread extends View {
                               })
                             )
                         )
-                        .child(div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(t("newThread.scratchHint")))
+                        .child(
+                          div().text_size(UI.fsMeta).text_color(c.dim).flex_none().child(t("newThread.scratchHint"))
+                        )
                     )
-                    .when(!noMatches && !(worktreeAllowed && activeWorktreeMode === "worktree") && !(isScratch && machineOpts.length > 1), (el) =>
-                      el
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .gap(6)
-                            .items_center()
-                            .child(svg(I(isScratch ? "terminal" : worktreeAllowed ? "git-branch" : "folder")).w(12).h(12).flex_none().text_color(c.dim))
-                            .child(flexTruncateText(isScratch ? `${this.machine ? `@${this.machine}` : t("common.thisComputer")} · ${t("newThread.badgeScratch")}` : targetPath || selectedItem?.name || "", { size: UI.fsMeta, color: c.dim }))
-                        )
-                        .child(
-                          div()
-                            .text_size(UI.fsMeta)
-                            .text_color(c.dim)
-                            .flex_none()
-                            .child(curGi?.branch || (isScratch ? t("newThread.scratchHint") : t("newThread.modeLocal")))
-                        )
+                    .when(
+                      !noMatches &&
+                        !(worktreeAllowed && activeWorktreeMode === "worktree") &&
+                        !(isScratch && machineOpts.length > 1),
+                      (el) =>
+                        el
+                          .child(
+                            h_flex()
+                              .flex_1()
+                              .min_w(0)
+                              .gap(6)
+                              .items_center()
+                              .child(
+                                svg(I(isScratch ? "terminal" : worktreeAllowed ? "git-branch" : "folder"))
+                                  .w(12)
+                                  .h(12)
+                                  .flex_none()
+                                  .text_color(c.dim)
+                              )
+                              .child(
+                                flexTruncateText(
+                                  isScratch
+                                    ? `${this.machine ? `@${this.machine}` : t("common.thisComputer")} · ${t("newThread.badgeScratch")}`
+                                    : targetPath || selectedItem?.name || "",
+                                  { size: UI.fsMeta, color: c.dim }
+                                )
+                              )
+                          )
+                          .child(
+                            div()
+                              .text_size(UI.fsMeta)
+                              .text_color(c.dim)
+                              .flex_none()
+                              .child(
+                                curGi?.branch || (isScratch ? t("newThread.scratchHint") : t("newThread.modeLocal"))
+                              )
+                          )
                     )
                 )
                 .when(Boolean(this.error), (el) =>
@@ -752,7 +883,7 @@ export default class KeepNewThread extends View {
                       .bg(c.errorSurface)
                       .items_center()
                       .child(svg(I("alert-circle")).w(13).h(13).flex_none().text_color(c.error))
-                      .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.error).child(this.error))
+                      .child(div().flex_1().min_w(0).text_size(UI.fsSub).text_color(c.error).child(this.error!))
                   )
                 )
                 // Band 2: Fixed 36px flush action bar with locked horizontal slot widths
@@ -795,7 +926,13 @@ export default class KeepNewThread extends View {
                             .child(renderAgentIcon(curDef, 14, { c }))
                             .child(flexTruncateText(curDef.name, { size: UI.fsControl, weight: "medium", color: c.fg }))
                         )
-                        .child(svg(I(this.showAgents ? "chevron-up" : "chevron-down")).w(11).h(11).flex_none().text_color(c.dim))
+                        .child(
+                          svg(I(this.showAgents ? "chevron-up" : "chevron-down"))
+                            .w(11)
+                            .h(11)
+                            .flex_none()
+                            .text_color(c.dim)
+                        )
                     )
                     // Slot 2: Fixed 136px Local | Worktree Toggle (always mounted, disabled in place when !worktreeAllowed)
                     .child(
@@ -906,7 +1043,13 @@ export default class KeepNewThread extends View {
                         AGENT_CHOICES.map((k, idx) => {
                           const on = this.agent === k;
                           const notInstalled = this.installedMap[k] === false;
-                          const def = AGENT_DEFS[k] || { id: k, name: t("newThread.shell"), icon: I("terminal"), tint: true, color: c.muted };
+                          const def = AGENT_DEFS[k] || {
+                            id: k,
+                            name: t("newThread.shell"),
+                            icon: I("terminal"),
+                            tint: true,
+                            color: c.muted,
+                          };
                           return h_flex()
                             .id(`nt-ag-${k}`)
                             .w_full()
@@ -920,7 +1063,11 @@ export default class KeepNewThread extends View {
                             .bg(on ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
                             .opacity(notInstalled && !on ? 0.5 : 1)
                             .cursor_pointer()
-                            .tooltip(notInstalled ? t("newThread.notDetectedOn", { host: this.machine || t("common.thisComputer") }) : def.name)
+                            .tooltip(
+                              notInstalled
+                                ? t("newThread.notDetectedOn", { host: this.machine || t("common.thisComputer") })
+                                : def.name
+                            )
                             .hover((sh) => {
                               if (!on) sh.bg(c.hover);
                             })
@@ -937,9 +1084,17 @@ export default class KeepNewThread extends View {
                                 .gap(6)
                                 .items_center()
                                 .child(renderAgentIcon(def, 14, { c }))
-                                .child(flexTruncateText(def.name, { size: UI.fsControl, weight: "medium", color: on ? c.fg : c.muted }))
+                                .child(
+                                  flexTruncateText(def.name, {
+                                    size: UI.fsControl,
+                                    weight: "medium",
+                                    color: on ? c.fg : c.muted,
+                                  })
+                                )
                             )
-                            .when(on, (e2) => e2.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText)));
+                            .when(on, (e2) =>
+                              e2.child(svg(I("check")).w(13).h(13).flex_none().text_color(c.accentText))
+                            );
                         })
                       ),
                   })

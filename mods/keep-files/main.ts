@@ -1,17 +1,87 @@
 import { View, div, svg } from "gpui-kit";
+import type { AsyncContext, Context, Element } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, Editor, EditorState } from "gpui-base";
-import { focused, spaces, panes, layout, watchFolder, home, checking, readTextFile, theme, settings as hostSettings } from "herdr";
-import { C, I, UI, hostCodeFont, createViewScope, AsyncLoader, flexTruncateText, getState, getPanelAnim, isPanelOpen, findLayoutNode, parentDir, listMachineFiles, readMachineFile, isWindowsDriveRoot, zedIconBtn, zedBtn, zedColHead, t } from "./keep_core.js";
+import {
+  focused,
+  spaces,
+  panes,
+  layout,
+  watchFolder,
+  home,
+  checking,
+  readTextFile,
+  theme,
+  settings as hostSettings,
+} from "herdr";
+import type { FolderWatch } from "herdr";
+import {
+  C,
+  I,
+  UI,
+  hostCodeFont,
+  createViewScope,
+  AsyncLoader,
+  flexTruncateText,
+  getState,
+  getPanelAnim,
+  isPanelOpen,
+  findLayoutNode,
+  parentDir,
+  listMachineFiles,
+  readMachineFile,
+  isWindowsDriveRoot,
+  zedIconBtn,
+  zedBtn,
+  zedColHead,
+  t,
+} from "../../src/keep_core.ts";
+import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 
-const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
+const LANG: Record<string, string> = {
+  ts: "js",
+  tsx: "js",
+  mts: "js",
+  cts: "js",
+  jsx: "js",
+  mjs: "js",
+  cjs: "js",
+  toml: "yaml",
+  jsonc: "json",
+  svelte: "html",
+  vue: "html",
+};
 const FILES_PAGE_LIMIT = 120;
 
 export default class KeepFiles extends View {
-  init(_props, cx) {
+  _scope!: ViewScope | null;
+  _loader!: AsyncLoader;
+  _closed!: boolean;
+  _queuedDirOverride?: string | null;
+  rootKey!: string;
+  cwd!: string | null;
+  machine!: string | null;
+  entries!: string[];
+  total!: number;
+  hasMore!: boolean;
+  partial!: boolean;
+  loadError!: string | null;
+  selectedFile!: string | null;
+  fileError!: string | null;
+  fileTruncated!: boolean;
+  editorState!: EditorState | null;
+  loading!: boolean;
+  loadingMore!: boolean;
+  loadQueued!: boolean;
+  wasVisible!: boolean;
+  watchedDir!: string | null;
+  watcher!: FolderWatch | null;
+  watchGen!: number;
+
+  init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this._loader = new AsyncLoader({
       view: this,
-      fields: { loading: "loading", loadingMore: "loadingMore", showLoading: null, error: "loadError" },
+      fields: { loading: "loading", loadingMore: "loadingMore", showLoading: undefined, error: "loadError" },
     });
     this.rootKey = "";
     this.cwd = null;
@@ -34,7 +104,7 @@ export default class KeepFiles extends View {
     this.watchGen = 0;
   }
 
-  close() {
+  close(): void {
     this._loader?.cancel();
     this._scope?.close();
     this._scope = null;
@@ -42,21 +112,21 @@ export default class KeepFiles extends View {
     this.releasePreview();
   }
 
-  releasePreview() {
+  releasePreview(): void {
     this.editorState?.release();
     this.editorState = null;
     this.fileError = null;
     this.fileTruncated = false;
   }
 
-  stopWatch() {
+  stopWatch(): void {
     this.watchGen++;
     this.watcher?.cancel();
     this.watcher = null;
     this.watchedDir = null;
   }
 
-  ensureWatch(dir, on, cx) {
+  ensureWatch(dir: string, on: string | null, cx: KeepCx): void {
     const localHome = home();
     if (checking() || on || !dir || dir === localHome || dir === "/") {
       this.stopWatch();
@@ -84,18 +154,20 @@ export default class KeepFiles extends View {
     });
   }
 
-  activeLoc() {
+  activeLoc(): { cwd: string | null; on: string | null } {
     const f = focused();
     const tabId = f?.tab;
     const p = panes().find((x) => x.tab === tabId && x.cwd);
     const m = tabId ? getState().threads[tabId] : null;
-    const sp = spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((t) => t.id === tabId))) || spaces().find((x) => x.active);
+    const sp =
+      spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((t) => t.id === tabId))) ||
+      spaces().find((x) => x.active);
     const cwd = p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
     const on = sp?.machine ?? m?.snapshot?.machine ?? null;
     return { cwd, on };
   }
 
-  async loadFiles(dirOverride = null, cx = null) {
+  async loadFiles(dirOverride: string | null = null, cx: KeepCx | null = null): Promise<void> {
     if (this._loader.loading) {
       this.loadQueued = true;
       this._queuedDirOverride = dirOverride;
@@ -148,7 +220,7 @@ export default class KeepFiles extends View {
     }
   }
 
-  async loadMore(cx = null) {
+  async loadMore(cx: KeepCx | null = null): Promise<void> {
     if (!this.hasMore || !this.cwd) return;
     await this._loader.runAppend(
       async (isStale) => {
@@ -179,7 +251,7 @@ export default class KeepFiles extends View {
     );
   }
 
-  async openPreview(name, cx) {
+  async openPreview(name: string, cx: KeepCx): Promise<void> {
     if (!this.cwd || !name || name.endsWith("/")) return;
     const base = this.cwd === "/" ? "" : this.cwd.replace(/[\\/]+$/, "");
     const full = `${base}/${name}`;
@@ -187,15 +259,15 @@ export default class KeepFiles extends View {
     this.releasePreview();
     cx.notify();
 
-    let raw = null;
+    let raw: string | null = null;
     let isBinary = false;
-    let daemonErr = null;
+    let daemonErr: string | null = null;
     const daemonRes = await readMachineFile(full, this.machine).catch(() => null);
     if (this._closed || this.selectedFile !== name) return;
     if (daemonRes && daemonRes.ok) {
       isBinary = Boolean(daemonRes.binary);
       this.fileTruncated = isBinary ? false : Boolean(daemonRes.truncated);
-      raw = isBinary ? "" : (typeof daemonRes.text === "string" ? daemonRes.text : null);
+      raw = isBinary ? "" : typeof daemonRes.text === "string" ? daemonRes.text : null;
     } else {
       this.fileTruncated = false;
       daemonErr = daemonRes?.error || null;
@@ -218,11 +290,12 @@ export default class KeepFiles extends View {
       return;
     }
     const th = theme() || {};
-    const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "txt";
+    const ext = name.includes(".") ? (name.split(".").pop() || "txt").toLowerCase() : "txt";
     const clipped = raw.length > 400000;
     if (clipped) this.fileTruncated = true;
     const value = clipped ? raw.slice(0, 400000) : raw;
-    const hsFont = hostSettings()?.font_family;
+    const rawHsFont = hostSettings()?.font_family;
+    const hsFont = typeof rawHsFont === "string" ? rawHsFont : "";
     this.editorState = EditorState.new({
       language: LANG[ext] ?? ext,
       readonly: true,
@@ -241,9 +314,10 @@ export default class KeepFiles extends View {
     cx.notify();
   }
 
-  render(cx) {
-    const lTree = layout();
-    const panelActive = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
+  render(cx: Context): Element {
+    const lTree = layout() as { root?: unknown } | null;
+    const panelActive =
+      findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
     const panelVisible = isPanelOpen("panel") && panelActive === "files";
 
     if (!panelVisible) {
@@ -265,9 +339,13 @@ export default class KeepFiles extends View {
     }
 
     const c = C();
-    const hs = typeof hostSettings === "function" ? hostSettings() : null;
+    const hs = (typeof hostSettings === "function" ? hostSettings() : null) as { font_family?: string } | null;
     const cf = hostCodeFont();
-    const headerTitle = this.cwd ? (this.machine ? `${this.machine}:${this.cwd}` : `${this.cwd}`) : t("files.noWorkspace");
+    const headerTitle = this.cwd
+      ? this.machine
+        ? `${this.machine}:${this.cwd}`
+        : `${this.cwd}`
+      : t("files.noWorkspace");
     const panelOut = getPanelAnim() !== "open";
     const hasPreview = Boolean(this.selectedFile);
     const displayEntries = this.hasMore ? [...this.entries, "__LOAD_MORE__"] : this.entries;
@@ -369,7 +447,19 @@ export default class KeepFiles extends View {
               .min_h(0)
               .w_full()
               .when(!this.loadError && this.entries.length === 0, (el) =>
-                el.child(div().p(16).text_size(UI.fsControl).text_color(c.dim).child(this.loading ? t("files.loadingFiles") : this.cwd ? t("files.emptyFolder") : t("files.noWorkspace")))
+                el.child(
+                  div()
+                    .p(16)
+                    .text_size(UI.fsControl)
+                    .text_color(c.dim)
+                    .child(
+                      this.loading
+                        ? t("files.loadingFiles")
+                        : this.cwd
+                          ? t("files.emptyFolder")
+                          : t("files.noWorkspace")
+                    )
+                )
               )
               .when(this.entries.length > 0, (el) =>
                 el
@@ -392,7 +482,13 @@ export default class KeepFiles extends View {
                               .justify_center()
                               .cursor_pointer()
                               .hover((sh) => sh.bg(c.hover))
-                              .child(div().text_size(UI.fsSub).font_medium().text_color(c.accentText).child(this.loadingMore ? t("files.loadingMoreEntries") : t("files.loadMoreEntries")));
+                              .child(
+                                div()
+                                  .text_size(UI.fsSub)
+                                  .font_medium()
+                                  .text_color(c.accentText)
+                                  .child(this.loadingMore ? t("files.loadingMoreEntries") : t("files.loadMoreEntries"))
+                              );
                           }
                           const isDir = entry.endsWith("/");
                           const sel = this.selectedFile === entry;
@@ -405,8 +501,21 @@ export default class KeepFiles extends View {
                             .bg(sel ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
                             .cursor_pointer()
                             .hover((sh) => sh.bg(sel ? c.selected : c.hover))
-                            .child(div().w(3).h_full().flex_none().mr(2).bg(sel ? c.selRail : "#00000000"))
-                            .child(svg(I(isDir ? "folder" : "files")).w(15).h(15).flex_none().text_color(isDir ? c.accentText : sel ? c.fg : c.muted))
+                            .child(
+                              div()
+                                .w(3)
+                                .h_full()
+                                .flex_none()
+                                .mr(2)
+                                .bg(sel ? c.selRail : "#00000000")
+                            )
+                            .child(
+                              svg(I(isDir ? "folder" : "files"))
+                                .w(15)
+                                .h(15)
+                                .flex_none()
+                                .text_color(isDir ? c.accentText : sel ? c.fg : c.muted)
+                            )
                             .child(flexTruncateText(entry, { size: UI.fsControl, color: sel ? c.fg : c.muted }));
                         })
                     )
@@ -443,7 +552,12 @@ export default class KeepFiles extends View {
                   div()
                     .text_size(UI.fsSub)
                     .text_color(c.dim)
-                    .child(t("files.showingOf", { shown: this.entries.length, total: this.partial ? `${this.total}+` : this.total }))
+                    .child(
+                      t("files.showingOf", {
+                        shown: this.entries.length,
+                        total: this.partial ? `${this.total}+` : this.total,
+                      })
+                    )
                 )
                 .child(
                   zedBtn(c, {
@@ -478,16 +592,22 @@ export default class KeepFiles extends View {
                   .gap(8)
                   .child(
                     flexTruncateText(
-                      this.fileTruncated ? `${this.selectedFile || t("common.preview")} (${t("files.truncatedSuffix")})` : (this.selectedFile || t("common.preview")),
+                      this.fileTruncated
+                        ? `${this.selectedFile || t("common.preview")} (${t("files.truncatedSuffix")})`
+                        : this.selectedFile || t("common.preview"),
                       {
                         childEl: div()
-                          .when(Boolean(hs?.font_family), (el) => el.font_family(hs.font_family))
+                          .when(Boolean(hs?.font_family), (el) =>
+                            hs?.font_family ? el.font_family(hs.font_family) : el
+                          )
                           .text_size(UI.fsSub)
                           .font_semibold()
                           .text_color(this.fileTruncated ? c.blocked : c.fg)
                           .truncate()
                           .child(
-                            this.fileTruncated ? `${this.selectedFile || t("common.preview")} (${t("files.truncatedSuffix")})` : (this.selectedFile || t("common.preview"))
+                            this.fileTruncated
+                              ? `${this.selectedFile || t("common.preview")} (${t("files.truncatedSuffix")})`
+                              : this.selectedFile || t("common.preview")
                           ),
                       }
                     )
@@ -517,11 +637,15 @@ export default class KeepFiles extends View {
                     .child(
                       this.editorState
                         ? Editor.new(this.editorState)
-                            .when(Boolean(cf.family), (el) => el.font_family(cf.family))
+                            .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
                             .text_size(cf.size)
                             .flex_1()
                             .min_h(0)
-                        : div().p(14).text_size(UI.fsSub).text_color(c.dim).child(this.fileError || t("files.loadingFile"))
+                        : div()
+                            .p(14)
+                            .text_size(UI.fsSub)
+                            .text_color(c.dim)
+                            .child(this.fileError || t("files.loadingFile"))
                     )
                 )
               )

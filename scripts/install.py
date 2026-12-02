@@ -384,6 +384,15 @@ def write_text_tracked(path: Path, text: str, rollback: RollbackManager | None =
     write_text_atomic(path, text)
 
 
+def resolve_js_root(root: Path) -> Path:
+    if (root / "src" / "keep_core.js").is_file():
+        return root
+    dist_root = root / "dist"
+    if (dist_root / "src" / "keep_core.js").is_file():
+        return dist_root
+    return root
+
+
 def preflight_install(
     root: Path,
     app_home: Path,
@@ -397,20 +406,23 @@ def preflight_install(
         return ["manifest.json must be a JSON object"]
 
     mods = manifest.get("mods")
+    js_root = resolve_js_root(root)
     if not args.daemon_only:
         if not isinstance(mods, list) or len(mods) == 0:
             errors.append("manifest.json missing non-empty 'mods' list")
+        elif (root / "src" / "keep_core.ts").is_file() and not (js_root / "src" / "keep_core.js").is_file():
+            errors.append("built JS modules not found; run 'bun run build' first")
         else:
             needs_fb = any(isinstance(m, dict) and m.get("folderBrowser") for m in mods)
             req_sources = [
-                root / "src" / "keep_schema_version.js",
-                root / "src" / "keep_client.js",
-                root / "src" / "keep_ui.js",
-                root / "src" / "keep_core.js",
-                root / "src" / "keep_i18n.js",
+                js_root / "src" / "keep_schema_version.js",
+                js_root / "src" / "keep_client.js",
+                js_root / "src" / "keep_ui.js",
+                js_root / "src" / "keep_core.js",
+                js_root / "src" / "keep_i18n.js",
             ]
             if needs_fb:
-                req_sources.append(root / "src" / "keep_folder_browser.js")
+                req_sources.append(js_root / "src" / "keep_folder_browser.js")
             for src_f in req_sources:
                 if not src_f.is_file():
                     errors.append(f"missing required helper file: {src_f}")
@@ -420,7 +432,7 @@ def preflight_install(
                 if not isinstance(entry, dict) or not entry.get("name") or not isinstance(entry.get("manifest"), dict):
                     errors.append(f"invalid mod entry in manifest.json: {entry!r}")
                     continue
-                main_js = root / "mods" / entry["name"] / "main.js"
+                main_js = js_root / "mods" / entry["name"] / "main.js"
                 if not main_js.is_file():
                     errors.append(f"missing mod entrypoint: {main_js}")
 
@@ -732,9 +744,6 @@ def merge_programs(app_home: Path, root: Path, ledger: dict, rollback: RollbackM
 
 
 def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
-    target = root / "src" / "keep_schema_version.js"
-    if not os.access(target.parent, os.W_OK):
-        return
     client_cfg = schema_cfg.get("client") or {}
     schema_v = int(client_cfg.get("schema_version", 1))
     rel_v = str(client_cfg.get("release_version") or "0.1.13")
@@ -744,9 +753,19 @@ def sync_client_schema_version(root: Path, schema_cfg: dict) -> None:
         f"export const CLIENT_SCHEMA_VERSION = {schema_v};\n"
         f'export const CLIENT_RELEASE_VERSION = "{rel_v}";\n'
     )
-    target = root / "src" / "keep_schema_version.js"
-    if not target.is_file() or target.read_text(encoding="utf-8") != content:
-        write_text_atomic(target, content)
+    targets: list[Path] = []
+    ts_target = root / "src" / "keep_schema_version.ts"
+    js_target = root / "src" / "keep_schema_version.js"
+    dist_js_target = root / "dist" / "src" / "keep_schema_version.js"
+    if ts_target.is_file():
+        targets.append(ts_target)
+    if js_target.is_file() or not ts_target.is_file():
+        targets.append(js_target)
+    if dist_js_target.parent.is_dir():
+        targets.append(dist_js_target)
+    for target in targets:
+        if os.access(target.parent, os.W_OK) and (not target.is_file() or target.read_text(encoding="utf-8") != content):
+            write_text_atomic(target, content)
 
 
 def main() -> int:
@@ -882,12 +901,13 @@ def main() -> int:
                         existing_icon.unlink(missing_ok=True)
 
             # 2. All mods: mod.json FIRST atomically, then SDK/helpers (incl keep_ui.js), main.js LAST, plus set-diff prune stale *.js
-            schema_src = root / "src" / "keep_schema_version.js"
-            client_src = root / "src" / "keep_client.js"
-            ui_src = root / "src" / "keep_ui.js"
-            core_src = root / "src" / "keep_core.js"
-            i18n_src = root / "src" / "keep_i18n.js"
-            browser_src = root / "src" / "keep_folder_browser.js"
+            js_root = resolve_js_root(root)
+            schema_src = js_root / "src" / "keep_schema_version.js"
+            client_src = js_root / "src" / "keep_client.js"
+            ui_src = js_root / "src" / "keep_ui.js"
+            core_src = js_root / "src" / "keep_core.js"
+            i18n_src = js_root / "src" / "keep_i18n.js"
+            browser_src = js_root / "src" / "keep_folder_browser.js"
             rollback.track_dir(mods_dir)
             mods_dir.mkdir(parents=True, exist_ok=True)
 
@@ -917,7 +937,7 @@ def main() -> int:
                     copy_file_tracked(i18n_src, mod_dest / "keep_i18n.js", rollback)
                 if entry.get("folderBrowser") and browser_src.is_file():
                     copy_file_tracked(browser_src, mod_dest / "keep_folder_browser.js", rollback)
-                copy_file_tracked(root / "mods" / mod_name / "main.js", mod_dest / "main.js", rollback)
+                copy_file_tracked(js_root / "mods" / mod_name / "main.js", mod_dest / "main.js", rollback)
 
             # 3. Themes, layout, and cached layout state validation AFTER all mods are installed
             rollback.track_dir(themes_dir)

@@ -7,11 +7,11 @@ Read [RECIPE.md](RECIPE.md) for layout assembly and installer behavior, and [doc
 ## Repository Map
 
 - `server/` — Standalone Rust daemon (`herdr-keepd`): SQLite WAL state (`store.rs`), domain state machine (`server/src/domain/`), Per-tab lock registry (`tab_locks.rs`), Herdr Core client (`core_client.rs`), Hub/RPC (`hub.rs`), background workers (`server/src/workers/{reconciler,scheduler,git_pr,fs_api,sessions}.rs`).
-- `src/` — Shared QuickJS runtime SDK (`keep_client.js`, `keep_core.js`, `keep_i18n.js`, `keep_schema_version.js`, `keep_folder_browser.js`, `keep_ui.js`, `icons/`).
-- `mods/keep-*` — 18 Herdr layout and popup mods. **Never copy `mods/keep-*` manually**; shared SDK modules, `mod.json`, and icons live outside `mods/` and are assembled atomically by `scripts/install.py`.
+- `src/` — Shared TypeScript QuickJS runtime SDK (`keep_client.ts`, `keep_core.ts`, `keep_i18n.ts`, `keep_schema_version.ts`, `keep_folder_browser.ts`, `keep_ui.ts`, `keep_types.ts`, `icons/`), compiled to `dist/` via `bun run build`.
+- `mods/keep-*` — 18 Herdr layout and popup mods (`main.ts` -> compiled `dist/mods/*/main.js`). **Never copy `mods/keep-*` manually**; shared SDK modules, `mod.json`, and icons live outside `mods/` and are assembled atomically by `scripts/install.py` after `bun run build`.
 - `protocol/` — Schema manifests (`schema_version.json`, `v1.schema.json`).
 - `layouts/`, `themes/`, `config/` — `layouts/keep.json`, dark/light themes, keybinds (`keys.{macos,linux,windows}.json`), agent program hooks.
-- `scripts/` & `tests/` — Installer/uninstaller, Rust/Node/Python verification suites.
+- `scripts/` & `tests/` — Transpiler build (`scripts/build.ts`), installer/uninstaller, Rust/Bun/Python verification suites.
 
 ## Scoped Rules & Project Skills (Read Before Editing)
 
@@ -38,14 +38,16 @@ All code changes must pass syntax/lint checks, full unit/integration tests, zero
 ```bash
 cargo fmt --manifest-path server/Cargo.toml -- --check
 cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
-for f in src/*.js mods/*/main.js tests/*.mjs; do node --check "$f"; done
+bun run check:biome
+bun check
+bun run build
 python3 -m py_compile scripts/install.py scripts/uninstall.py src/generate_icons.py
 for f in bin/*.sh; do sh -n "$f"; done
 cargo test --manifest-path server/Cargo.toml --locked
 cargo build --manifest-path server/Cargo.toml --locked
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_keep_core.mjs
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_ui_interactions.mjs
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_e2e_daemon.mjs
-HERDR_KEEPD_BIN=server/target/debug/herdr-keepd node tests/test_install_fallback.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_keep_core.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_ui_interactions.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_e2e_daemon.mjs
+HERDR_KEEPD_BIN=server/target/debug/herdr-keepd bun tests/test_install_fallback.mjs
 python3 -m unittest tests/test_install_py.py
 ```
