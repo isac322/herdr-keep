@@ -1651,8 +1651,9 @@ export interface SidebarMovePlan {
 
 /**
  * Diffs two sidebar layouts into row motions.
- * - Changing container (top list ↔ shelf, shelf ↔ shelf): `glide` when the user moved the
- *   thread within `userMoveWindowMs`, otherwise `land`.
+ * - Changing container (top list ↔ shelf, shelf ↔ shelf), or becoming shown or hidden inside
+ *   one (a collapsed section): `glide` when the user moved the thread within
+ *   `userMoveWindowMs`, otherwise `land`.
  * - Changing section inside one container: `tint` (the existing spring moves the row).
  * - New and removed rows: `enter` and `exit`.
  * A burst larger than `maxMovesPerFrame` (reconnect, bulk sync) plans nothing.
@@ -1671,7 +1672,7 @@ export function planSidebarMotion(
       if (!to.hidden) plans.push({ tabId, kind: "enter", from: null, to, dir: 1 });
       continue;
     }
-    if (from.container !== to.container) {
+    if (from.container !== to.container || from.hidden !== to.hidden) {
       if (from.hidden && to.hidden) continue;
       const at = Number(userMoves?.[tabId] || 0);
       const byUser = at > 0 && now >= at && now - at <= SIDEBAR_MOTION.userMoveWindowMs;

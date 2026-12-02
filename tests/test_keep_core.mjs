@@ -4761,6 +4761,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     ["tint"]
   );
 
+  // Moving into or out of a collapsed section in the same container is a move, not a tint.
+  const toCollapsedAttn = new Map([...prev, ["a1", slot("top", "attn", 0, 46, { hidden: true })]]);
+  assert.deepEqual(
+    plan(prev, toCollapsedAttn, { a1: now }, now).map((p) => p.kind),
+    ["glide"]
+  );
+  assert.deepEqual(
+    plan(prev, toCollapsedAttn, null, now).map((p) => p.kind),
+    ["land"]
+  );
+
   // Hidden -> hidden is invisible; a hidden destination still plans a move that ends on landing.
   const hiddenMove = new Map([...prev, ["s1", slot("shelf:snoozed", "snoozed", 0, 700, { hidden: true })]]);
   assert.deepEqual(plan(prev, hiddenMove, null, now), []);

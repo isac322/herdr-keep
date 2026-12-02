@@ -1745,6 +1745,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       landingStart?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
       "Arrival declares its fade on the first frame"
     );
+    assert.equal(
+      findById(landingStart, "th-item-tb4").node?._meta?.handlers?.click,
+      undefined,
+      "Row is not clickable while it is still invisible"
+    );
     const startTint = idsWith(tree, "sb-tint-tb4-");
     assert.ok(
       findById(tree, startTint[0]).node?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
@@ -1794,6 +1799,19 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(findById(getTree(), ghostIds[0]).node?._meta?.props?.opacity, 0, "Copy fades out");
     fireUpTo(2000);
     assert.deepEqual(idsWith(getTree(), "sb-ghost-"), [], "Copy is removed after fading");
+
+    // By Project keeps the shelves static: rows have no spring.
+    core.mutateState((d) => {
+      d.ui.collapsedSections = { working: false, snoozed: true, settled: false };
+    });
+    core.updateSettings({ boringSidebarEnabled: true });
+    const byProject = getTree();
+    const settledRowIds = idsWith(byProject, "sb-spos-settled-");
+    assert.ok(settledRowIds.length > 0, "By Project shows the expanded Settled shelf");
+    for (const id of settledRowIds) {
+      assert.equal("spring" in findById(byProject, id).node._meta.props, false, `${id} has no spring in By Project`);
+    }
+    core.updateSettings({ boringSidebarEnabled: false });
 
     // Search mode keeps flow layout and plans no motion.
     view.search.set_value("Thread");
