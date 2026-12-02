@@ -678,10 +678,21 @@ export default class KeepSidebar extends View {
   }
 
   /**
-   * Departing copies of rows that left their place. They sit in the motion layer above the
-   * sidebar body (top at `layerTop`), so they survive their container shrinking or unmounting.
+   * Departing copies of rows that left their place. A copy from a shelf that is still open is
+   * drawn in a non-scrolling layer over that shelf's body (`place.shelf`), at the row's old
+   * viewport offset. GPUI clips the layer to the body as it resizes, so the shelf header always
+   * stays above the copy and a scroll change does not move it. Copies from
+   * the top list or from a shelf that closed sit in the motion layer above the sidebar body
+   * (top at `place.layerTop`), clipped to the part of the area they left that their container
+   * still holds in this layout.
    */
-  motionGhosts(c: ThemePalette, s: KeepSettings, activeTabId: string | null, now: number, layerTop: number): Element[] {
+  motionGhosts(
+    c: ThemePalette,
+    s: KeepSettings,
+    activeTabId: string | null,
+    now: number,
+    place: { shelf: string } | { layerTop: number }
+  ): Element[] {
     const M = SIDEBAR_MOTION;
     const out: Element[] = [];
     for (const move of this._moves.values()) {
@@ -696,31 +707,57 @@ export default class KeepSidebar extends View {
       } else if (move.kind !== "exit") {
         continue;
       }
+      const inOpenShelf = from.container !== "top" && this._motionGeom.has(from.container);
+      if ("shelf" in place ? from.container !== place.shelf || !inOpenShelf : inOpenShelf) continue;
       const leaving = move.step >= 1;
+      const ghost = div()
+        .id(`sb-ghost-${move.tabId}-${move.seq}`)
+        .absolute()
+        .left(0)
+        .right(0)
+        .h(from.h)
+        .overflow_hidden()
+        .bg(c.chrome)
+        .opacity(leaving ? 0 : 1)
+        .transition("top", { duration: ms, easing: "ease-in" })
+        .transition("opacity", { duration: ms, easing: "ease-in" })
+        .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true));
+      // Every copy animates in its old viewport's coordinates (origin `vLo`), so its animation
+      // target stays the same when it changes parent (its shelf closes mid-fade), when the shelf
+      // stops scrolling, or when its clip moves. The clip keeps the old viewport's crop. If the
+      // shelf has already shifted on screen before the copy moves to the overlay, the copy shifts
+      // by that much once.
+      const drift = leaving ? shift : 0;
+      const vLo = from.viewLo ?? from.absY - from.y;
+      const vHi = from.viewHi ?? from.absY + from.h;
+      const placed = ghost.top(from.absY - vLo + drift);
+      let clipLo = vLo;
+      let clipHi = vHi;
+      let clipTop = 0;
+      if (!("shelf" in place)) {
+        // Also off any space its container gave up in this layout.
+        const cur = this._motionGeom.get(from.container);
+        clipLo = Math.max(vLo, cur?.lo ?? Number.NEGATIVE_INFINITY);
+        clipHi = Math.min(vHi, cur?.hi ?? Number.POSITIVE_INFINITY);
+        clipTop = clipLo - place.layerTop;
+      }
       out.push(
-        // Clipped to the visible area it left, so a partly visible row stays off its neighbors.
         div()
           .id(`sb-ghost-clip-${move.tabId}-${move.seq}`)
           .absolute()
           .left(0)
           .right(0)
-          .top((from.viewLo ?? layerTop) - layerTop)
-          .h(Math.max(0, (from.viewHi ?? from.absY + from.h) - (from.viewLo ?? layerTop)))
+          .top(clipTop)
+          .h(Math.max(0, clipHi - clipLo))
           .overflow_hidden()
+          // Unanimated offset from the clip to the old viewport's origin.
           .child(
             div()
-              .id(`sb-ghost-${move.tabId}-${move.seq}`)
               .absolute()
               .left(0)
               .right(0)
-              .top((leaving ? from.absY + shift : from.absY) - (from.viewLo ?? layerTop))
-              .h(from.h)
-              .overflow_hidden()
-              .bg(c.chrome)
-              .opacity(leaving ? 0 : 1)
-              .transition("top", { duration: ms, easing: "ease-in" })
-              .transition("opacity", { duration: ms, easing: "ease-in" })
-              .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now, true))
+              .top(vLo - clipLo)
+              .child(placed)
           )
       );
     }
@@ -2668,18 +2705,37 @@ export default class KeepSidebar extends View {
                       .child(sh.headerNode)
                       .when(!sh.collapsed && sh.allocH > 0, (sEl) =>
                         sEl.child(
-                          v_flex()
-                            .id(`sb-shelf-body-${sh.key}`)
+                          // The body scrolls; departing copies sit in a non-scrolling layer over it
+                          // that GPUI clips to the body as it resizes, below the shelf header.
+                          div()
+                            .relative()
                             .flex_none()
                             .w_full()
-                            .h(sh.allocH)
-                            .transition("height", shelfResize)
-                            .overflow_hidden()
-                            .when(sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
-                              scEl.overflow_y_scrollbar().track_scroll(this.shelfScrolls[sh.key])
+                            .child(
+                              v_flex()
+                                .id(`sb-shelf-body-${sh.key}`)
+                                .flex_none()
+                                .w_full()
+                                .h(sh.allocH)
+                                .transition("height", shelfResize)
+                                .overflow_hidden()
+                                .when(sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
+                                  scEl.overflow_y_scrollbar().track_scroll(this.shelfScrolls[sh.key])
+                                )
+                                .gap(0)
+                                .child(buildShelfBody(sh))
                             )
-                            .gap(0)
-                            .child(buildShelfBody(sh))
+                            .child(
+                              div()
+                                .id(`sb-shelf-ghosts-${sh.key}`)
+                                .absolute()
+                                .top(0)
+                                .bottom(0)
+                                .left(0)
+                                .right(0)
+                                .overflow_hidden()
+                                .children(this.motionGhosts(c, s, activeTabId, now, { shelf: `shelf:${sh.key}` }))
+                            )
                         )
                       )
                   )
@@ -2885,7 +2941,7 @@ export default class KeepSidebar extends View {
                 .top(46)
                 .h(availH)
                 .overflow_hidden()
-                .children(this.motionGhosts(c, s, activeTabId, now, 46))
+                .children(this.motionGhosts(c, s, activeTabId, now, { layerTop: 46 }))
                 .children(this.motionFlights(c, s, activeTabId, now, 46))
             )
           )
