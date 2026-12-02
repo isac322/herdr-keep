@@ -4759,6 +4759,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "land",
     "A move into a section the action does not lead to is a background move"
   );
+  assert.equal(
+    plan(prev, done, { w1: { at: now - 500, secs: ["attn"], from: ["active"] } }, now)[0].kind,
+    "land",
+    "A mark for moves out of another section does not claim this move"
+  );
+  assert.equal(
+    plan(prev, done, { w1: { at: now - 500, secs: ["attn"], from: ["working"] } }, now)[0].kind,
+    "glide",
+    "A mark for moves out of this section glides"
+  );
   const unmeasuredTo = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { unmeasured: true })]]);
   assert.equal(
     plan(prev, unmeasuredTo, { w1: mark(now - 500) }, now)[0].kind,

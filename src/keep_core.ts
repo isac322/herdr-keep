@@ -6410,17 +6410,19 @@ const USER_SHELF_MOVE_TTL_MS = SIDEBAR_MOTION.userMoveWindowMs;
 const LIVE_SECS = ["attn", "pinned", "active", "working"] as const;
 
 /**
- * Records that the user just acted on a thread and the sections that action can send it to,
- * so the sidebar animates that move as a user action (the row travels) rather than a
- * background change. A move to any other section stays a background move.
+ * Records that the user just acted on a thread: the sections that action can send it to
+ * and, for an action that only moves a thread out of certain sections, those sections. The
+ * sidebar animates a matching move as a user action (the row travels) rather than a
+ * background change; any other move stays a background move.
  */
-export function noteUserShelfMove(tabId: string, secs: readonly string[]): void {
+export function noteUserShelfMove(tabId: string, secs: readonly string[], from?: readonly string[]): void {
   if (!tabId) return;
   const now = Date.now();
   const prev = (shared("keep.userShelfMoves") as Record<string, SidebarUserMove> | null) || {};
-  const next: Record<string, SidebarUserMove> = { [tabId]: { at: now, secs: [...secs] } };
-  for (const [key, mark] of Object.entries(prev)) {
-    if (key !== tabId && now - Number(mark?.at) < USER_SHELF_MOVE_TTL_MS) next[key] = mark;
+  const mark: SidebarUserMove = from ? { at: now, secs: [...secs], from: [...from] } : { at: now, secs: [...secs] };
+  const next: Record<string, SidebarUserMove> = { [tabId]: mark };
+  for (const [key, prevMark] of Object.entries(prev)) {
+    if (key !== tabId && now - Number(prevMark?.at) < USER_SHELF_MOVE_TTL_MS) next[key] = prevMark;
   }
   setShared("keep.userShelfMoves", next);
 }
@@ -6429,7 +6431,8 @@ export function pinThread(
   tabId: string,
   opts: { _delegatedFromUi?: boolean } | null = null
 ): boolean | Promise<boolean> {
-  noteUserShelfMove(tabId, ["pinned"]);
+  // An unread or blocked row that is pinned can stand in Needs attention ahead of Pinned.
+  noteUserShelfMove(tabId, ["pinned", "attn"]);
   const now = Date.now();
   const delegatedFromUi = Boolean(opts?._delegatedFromUi);
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
@@ -6473,7 +6476,7 @@ export function unpinThread(tabId: string, skipConfirm = false): void {
     });
     return;
   }
-  noteUserShelfMove(tabId, ["attn", "active", "working", "snoozed", "settled"]);
+  noteUserShelfMove(tabId, ["attn", "active", "working", "snoozed", "settled"], ["pinned"]);
   const machine = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.pin",
@@ -6536,7 +6539,7 @@ export function unsettleThread(
   tabId: string,
   { skipAutoResume = false, _delegatedFromUi = false }: { skipAutoResume?: boolean; _delegatedFromUi?: boolean } = {}
 ): boolean | Promise<boolean> {
-  noteUserShelfMove(tabId, LIVE_SECS);
+  noteUserShelfMove(tabId, LIVE_SECS, ["settled"]);
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
@@ -6588,7 +6591,7 @@ export function wakeThread(
   tabId: string,
   opts: { _delegatedFromUi?: boolean } | null = null
 ): boolean | Promise<boolean> {
-  noteUserShelfMove(tabId, LIVE_SECS);
+  noteUserShelfMove(tabId, LIVE_SECS, ["snoozed"]);
   const delegatedFromUi = Boolean(opts?._delegatedFromUi);
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const metaKey = existing?.id || tabId;
@@ -6620,7 +6623,7 @@ export function wakeThread(
 }
 
 export function dismissWoke(tabId: string): void {
-  noteUserShelfMove(tabId, ["pinned", "active", "working"]);
+  noteUserShelfMove(tabId, ["pinned", "active", "working"], ["attn"]);
   const machine = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.dismiss_woke",
@@ -6632,7 +6635,8 @@ export function dismissWoke(tabId: string): void {
 }
 
 export function markUnread(tabId: string, unread = true): void {
-  noteUserShelfMove(tabId, unread ? ["attn"] : ["pinned", "active", "working"]);
+  if (unread) noteUserShelfMove(tabId, ["attn"]);
+  else noteUserShelfMove(tabId, ["pinned", "active", "working"], ["attn"]);
   const machine = getTabMachine(tabId);
   const existing = getState().threads[tabId];
   const nextSeenTurn = !unread ? existing?.lastTurn || 0 : undefined;

@@ -113,6 +113,10 @@ interface SidebarMove extends SidebarMovePlan {
   fromItem: ClassifiedThread | null;
   /** The row as it is now, drawn in flight. */
   toItem: ClassifiedThread | null;
+  /** When a glide lands (its landing step), so a late fade-out still finishes before it. */
+  landAt: number | null;
+  /** The flight's opacity target and the fade duration chosen when that target was set. */
+  fade: { visible: boolean; ms: number } | null;
 }
 
 /** Where one row container (top list or a shelf body) sits in the sidebar body this frame. */
@@ -592,7 +596,8 @@ export default class KeepSidebar extends View {
   armMove(plan: SidebarMovePlan, fromItem: ClassifiedThread | null, toItem: ClassifiedThread | null, cx: Context) {
     const seq = ++this._moveSeq;
     const marks = sidebarMoveMarks(plan);
-    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem });
+    const landAt = plan.kind === "glide" ? Date.now() + marks[2] : null;
+    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem, landAt, fade: null });
     marks.forEach((at, idx) => {
       this._scope?.after(
         at,
@@ -735,9 +740,14 @@ export default class KeepSidebar extends View {
       if (move.kind !== "glide" || !from || !to || !toItem || move.step >= 3) continue;
       const flying = move.step >= 1;
       // A flight from out of view fades in as it starts; one whose destination is out of view
-      // fades out over the last `flightFadeMs` (step 2). One fixed policy and no native delay,
-      // so a destination that leaves or re-enters view only reverses the fade.
+      // fades out over the last `flightFadeMs` (step 2). No native delay and one easing, so a
+      // destination that leaves or re-enters view only reverses the fade. A fade-out that starts
+      // late is shortened to the time left; the duration is chosen once per target change.
       const visible = flying ? !(move.step >= 2 && (to.hidden || to.offscreen)) : !(from.hidden || from.offscreen);
+      if (move.fade?.visible !== visible) {
+        const left = move.landAt === null ? M.flightFadeMs : move.landAt - now;
+        move.fade = { visible, ms: visible ? M.flightFadeMs : Math.max(16, Math.min(M.flightFadeMs, left)) };
+      }
       const el = div()
         .id(`sb-fly-${move.tabId}-${move.seq}`)
         .absolute()
@@ -749,7 +759,7 @@ export default class KeepSidebar extends View {
         .transition("height", { duration: M.flightResizeMs, easing: "ease-out" })
         .shadow_lg()
         .opacity(visible ? 1 : 0)
-        .transition("opacity", { duration: M.flightFadeMs, easing: "ease-in-out" });
+        .transition("opacity", { duration: move.fade.ms, easing: "ease-in-out" });
       out.push(
         el.child(
           div()

@@ -1658,10 +1658,14 @@ export interface SidebarMovePlan {
   dir: 1 | -1;
 }
 
-/** A user action on a thread, and the sections it can send the thread to. */
+/**
+ * A user action on a thread: the sections it can send the thread to and, when it only
+ * moves a thread out of certain sections, those sections.
+ */
 export interface SidebarUserMove {
   at: number;
   secs: readonly string[];
+  from?: readonly string[];
 }
 
 /**
@@ -1696,6 +1700,7 @@ export function planSidebarMotion(
         now >= mark.at &&
         now - mark.at <= SIDEBAR_MOTION.userMoveWindowMs &&
         mark.secs.includes(to.sec) &&
+        (!mark.from || mark.from.includes(from.sec)) &&
         !from.unmeasured &&
         !to.unmeasured;
       plans.push({ tabId, kind: byUser ? "glide" : "land", from, to, dir: to.absY >= from.absY ? 1 : -1 });
