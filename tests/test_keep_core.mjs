@@ -4721,3 +4721,95 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "PASS Part N: WCAG AA contrast, zero unused assets/keys, parseGitCloneUrl hardening, fail-closed createNewThread & truncation propagation"
   );
 }
+
+// ---------------------------------------------------------------------------
+// Part O: Sidebar row motion planner (status changes that move a row)
+// ---------------------------------------------------------------------------
+{
+  const slot = (container, sec, y, absY, extra = {}) => ({ container, sec, y, h: 62, absY, hidden: false, ...extra });
+  const now = 1_000_000;
+  const prev = new Map([
+    ["w1", slot("shelf:working", "working", 0, 600)],
+    ["a1", slot("top", "active", 62, 108)],
+    ["x1", slot("top", "attn", 0, 46)],
+    ["s1", slot("shelf:settled", "settled", 0, 760, { hidden: true })],
+  ]);
+
+  // The planner runs inside the vm realm; spread its arrays before deepEqual.
+  const plan = (...args) => [...core.planSidebarMotion(...args)];
+  assert.deepEqual(plan(null, prev, null, now), [], "First frame or context change plans nothing");
+
+  // Working shelf -> Needs attention: background lands, a fresh user move glides, a stale one lands.
+  const done = new Map([...prev, ["w1", slot("top", "attn", 62, 108)]]);
+  const bgPlans = plan(prev, done, null, now);
+  assert.deepEqual(
+    bgPlans.map((p) => [p.tabId, p.kind, p.dir]),
+    [["w1", "land", -1]],
+    "Background move up the sidebar lands with dir -1"
+  );
+  assert.equal(core.planSidebarMotion(prev, done, { w1: now - 500 }, now)[0].kind, "glide", "Recent user move glides");
+  assert.equal(
+    core.planSidebarMotion(prev, done, { w1: now - core.SIDEBAR_MOTION.userMoveWindowMs - 1 }, now)[0].kind,
+    "land",
+    "Expired user mark falls back to land"
+  );
+
+  // Section change inside one container only tints: the existing spring moves the row.
+  const toAttn = new Map([...prev, ["a1", slot("top", "attn", 62, 108)]]);
+  assert.deepEqual(
+    plan(prev, toAttn, null, now).map((p) => p.kind),
+    ["tint"]
+  );
+
+  // Hidden -> hidden is invisible; a hidden destination still plans a move that ends on landing.
+  const hiddenMove = new Map([...prev, ["s1", slot("shelf:snoozed", "snoozed", 0, 700, { hidden: true })]]);
+  assert.deepEqual(plan(prev, hiddenMove, null, now), []);
+  const toCollapsed = new Map([...prev, ["a1", slot("shelf:settled", "settled", 0, 760, { hidden: true })]]);
+  const collapsedPlan = core.planSidebarMotion(prev, toCollapsed, { a1: now }, now)[0];
+  assert.deepEqual([collapsedPlan.kind, collapsedPlan.dir], ["glide", 1]);
+  assert.deepEqual(
+    [...core.sidebarMoveMarks(collapsedPlan)],
+    [core.SIDEBAR_MOTION.armMs, core.SIDEBAR_MOTION.armMs + core.SIDEBAR_MOTION.flightMs],
+    "Flight into a collapsed shelf ends when it lands"
+  );
+
+  // New and removed rows.
+  const enterExit = new Map(prev);
+  enterExit.delete("a1");
+  enterExit.set("n1", slot("top", "active", 62, 108));
+  assert.deepEqual(
+    plan(prev, enterExit, null, now)
+      .map((p) => `${p.kind}:${p.tabId}`)
+      .sort(),
+    ["enter:n1", "exit:a1"]
+  );
+
+  // A burst (reconnect, bulk sync) plans nothing instead of animating everything at once.
+  const burst = new Map(prev);
+  for (let i = 0; i <= core.SIDEBAR_MOTION.maxMovesPerFrame; i++) burst.set(`b${i}`, slot("top", "active", 200, 300));
+  assert.deepEqual(plan(prev, burst, null, now), []);
+
+  // Step boundaries always move forward in time.
+  for (const kind of ["glide", "land", "tint", "enter", "exit"]) {
+    const marks = core.sidebarMoveMarks({
+      tabId: "t",
+      kind,
+      from: slot("top", "active", 0, 46),
+      to: slot("top", "attn", 0, 46),
+      dir: 1,
+    });
+    assert.ok(
+      marks.every((m, i) => i === 0 || m > marks[i - 1]),
+      `${kind} step boundaries increase`
+    );
+  }
+
+  // User actions record which thread moved; old marks expire.
+  host.shared.set("keep.userShelfMoves", { stale: Date.now() - 60_000 });
+  core.noteUserShelfMove("tb-motion");
+  core.noteUserShelfMove("tb-other");
+  assert.deepEqual(Object.keys(host.shared.get("keep.userShelfMoves")).sort(), ["tb-motion", "tb-other"]);
+  host.shared.delete("keep.userShelfMoves");
+
+  console.log("PASS Part O: sidebar row motion planner and user-move marks");
+}

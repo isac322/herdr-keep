@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Color, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import {
   spaces,
   panes,
@@ -88,6 +88,9 @@ import {
   zedBtn,
   t,
   getActiveLocale,
+  SIDEBAR_MOTION,
+  planSidebarMotion,
+  sidebarMoveMarks,
 } from "../../src/keep_core.ts";
 import type {
   ActivePopupState,
@@ -98,6 +101,19 @@ import type {
   ThemePalette,
   ViewScope,
 } from "../../src/keep_types.ts";
+import type { SidebarMovePlan, SidebarRowSlot } from "../../src/keep_ui.ts";
+
+const BOTTOM_SHELF_KEYS = ["working", "snoozed", "settled"] as const;
+
+/** A planned row motion while it plays; `step` advances on the boundaries from `sidebarMoveMarks`. */
+interface SidebarMove extends SidebarMovePlan {
+  seq: number;
+  step: number;
+  /** The row as it looked where it left from, drawn as the departing ghost. */
+  fromItem: ClassifiedThread | null;
+  /** The row as it is now, drawn in flight. */
+  toItem: ClassifiedThread | null;
+}
 
 const DEFAULT_COLLAPSED_SHELVES = new Set(["snoozed", "settled"]);
 
@@ -158,6 +174,13 @@ export default class KeepSidebar extends View {
   viewH!: number;
   viewW!: number;
   handle!: FocusHandle | null;
+  topScroll!: ScrollHandle | null;
+  shelfScrolls!: Record<string, ScrollHandle>;
+  _motionPrev!: Map<string, SidebarRowSlot> | null;
+  _motionItems!: Map<string, ClassifiedThread>;
+  _motionCtx!: string;
+  _moves!: Map<string, SidebarMove>;
+  _moveSeq!: number;
 
   createSearchInput() {
     this._searchLocale = getActiveLocale();
@@ -220,6 +243,13 @@ export default class KeepSidebar extends View {
     this.viewH = 0;
     this.viewW = 0;
     this.handle = cx.focus_handle();
+    this.topScroll = ScrollHandle.new();
+    this.shelfScrolls = Object.fromEntries(BOTTOM_SHELF_KEYS.map((key) => [key, ScrollHandle.new()]));
+    this._motionPrev = null;
+    this._motionItems = new Map();
+    this._motionCtx = "";
+    this._moves = new Map();
+    this._moveSeq = 0;
 
     this.createSearchInput();
 
@@ -345,6 +375,12 @@ export default class KeepSidebar extends View {
     this.search?.release();
     this.handle?.release?.();
     this.handle = null;
+    this.topScroll?.release();
+    this.topScroll = null;
+    for (const handle of Object.values(this.shelfScrolls || {})) handle?.release?.();
+    this.shelfScrolls = {};
+    this._moves?.clear();
+    this._motionPrev = null;
   }
 
   syncWorkingTimer(workingItems: ClassifiedThread[], now: number, cx: Context) {
@@ -468,6 +504,202 @@ export default class KeepSidebar extends View {
       s.boringSidebarMultilineRows &&
       (Boolean(item.branch) || Boolean(item.pr && !item.pr.none) || item.isUnloaded);
     return hasSub ? 58 : 38;
+  }
+
+  rowNodeFor(
+    c: ThemePalette,
+    item: ClassifiedThread,
+    sec: string,
+    s: KeepSettings,
+    activeTabId: string | null,
+    now: number
+  ): Element {
+    if (sec === "snoozed" || sec === "settled") return this.slimRow(c, item, s, activeTabId, sec, now);
+    return this.cardRow(c, item, s, activeTabId, sec === "attn", now);
+  }
+
+  motionTintColor(c: ThemePalette, item: ClassifiedThread | null, sec: string): Color {
+    if (sec === "attn") {
+      if (item?.liveStatus === "awaiting_input") return c.indigo;
+      if (item?.liveStatus === "pending_approval" || item?.wokeFromSnooze) return c.blocked;
+      if (item?.liveStatus === "failed") return c.error;
+      if (item?.liveStatus === "plan_ready") return c.violet;
+      return c.done;
+    }
+    if (sec === "working") return c.working;
+    if (sec === "settled") return c.done;
+    if (sec === "snoozed") return c.dim;
+    return c.accent;
+  }
+
+  /**
+   * Starts a planned motion: step 0 renders now, later steps follow its marks.
+   * The render `cx` only schedules the timers; it is stale once render returns,
+   * so each step redraws through the view scope's async context.
+   */
+  armMove(plan: SidebarMovePlan, fromItem: ClassifiedThread | null, toItem: ClassifiedThread | null, cx: Context) {
+    const seq = ++this._moveSeq;
+    this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem });
+    const marks = sidebarMoveMarks(plan);
+    marks.forEach((at, idx) => {
+      this._scope?.after(
+        at,
+        () => {
+          const cur = this._moves.get(plan.tabId);
+          if (!cur || cur.seq !== seq) return;
+          if (idx === marks.length - 1) this._moves.delete(plan.tabId);
+          else cur.step = idx + 1;
+          this._scope?.notify();
+        },
+        cx
+      );
+    });
+  }
+
+  /**
+   * Positions one row inside its container, applying the arrival half of a motion.
+   * Every animated property declares its transition from step 0: GPUI creates a motion's
+   * state on the first frame that declares it and adopts that frame's value without animating.
+   */
+  motionRowWrap(
+    id: string,
+    y: number,
+    h: number,
+    node: Element,
+    move: SidebarMove | null,
+    c: ThemePalette,
+    item: ClassifiedThread
+  ): Element {
+    const M = SIDEBAR_MOTION;
+    let top = y;
+    let opacity: number | null = null;
+    let fade: { duration: number; delay: number } | null = null;
+    if (move?.to && !move.to.hidden) {
+      if (move.kind === "land") {
+        fade = { duration: M.landFadeMs, delay: M.landFadeDelayMs };
+        opacity = move.step === 0 ? 0 : 1;
+        if (move.step === 0) top = y - M.landShiftPx * move.dir;
+      } else if (move.kind === "glide") {
+        opacity = move.step < 2 ? 0 : 1;
+      } else if (move.kind === "enter") {
+        fade = { duration: M.enterFadeMs, delay: M.enterFadeDelayMs };
+        opacity = move.step === 0 ? 0 : 1;
+        if (move.step === 0) top = y - M.enterShiftPx;
+      }
+    }
+    let el = div()
+      .id(id)
+      .absolute()
+      .left(0)
+      .right(0)
+      .top(top)
+      .h(h)
+      .overflow_hidden()
+      .spring("top", { response: M.springResponse, damping: M.springDamping });
+    if (opacity !== null) el = el.opacity(opacity);
+    if (fade) el = el.transition("opacity", { duration: fade.duration, delay: fade.delay, easing: "ease-out" });
+    el = el.child(node);
+
+    if (move?.to && !move.to.hidden && (move.kind === "tint" || move.kind === "land" || move.kind === "glide")) {
+      const shown = move.kind !== "glide" || move.step >= 2;
+      const fading = move.kind === "glide" ? move.step >= 3 : move.step >= 1;
+      const delay = move.kind === "land" ? M.landTintDelayMs : move.kind === "tint" ? M.tintDelayMs : 0;
+      if (shown) {
+        el = el.child(
+          div()
+            .id(`sb-tint-${move.tabId}-${move.seq}`)
+            .absolute()
+            .left(0)
+            .right(0)
+            .top(0)
+            .h(h)
+            .bg(this.motionTintColor(c, item, move.to.sec))
+            .opacity(fading ? 0 : M.tintAlpha)
+            .transition("opacity", { duration: M.tintFadeMs, delay, easing: "ease-out" })
+        );
+      }
+    }
+    return el;
+  }
+
+  /** The departing copy of a row that left `container`, fading where it was. */
+  motionGhosts(
+    container: string,
+    c: ThemePalette,
+    s: KeepSettings,
+    activeTabId: string | null,
+    now: number
+  ): Element[] {
+    const M = SIDEBAR_MOTION;
+    const out: Element[] = [];
+    for (const move of this._moves.values()) {
+      const from = move.from;
+      if (!from || from.hidden || from.container !== container || !move.fromItem) continue;
+      let shift = 0;
+      let ms: number = M.exitFadeMs;
+      if (move.kind === "land") {
+        if (move.step >= 2) continue;
+        shift = M.landShiftPx * move.dir;
+        ms = M.ghostMs;
+      } else if (move.kind !== "exit") {
+        continue;
+      }
+      const leaving = move.step >= 1;
+      out.push(
+        div()
+          .id(`sb-ghost-${move.tabId}-${move.seq}`)
+          .absolute()
+          .left(0)
+          .right(0)
+          .top(leaving ? from.y + shift : from.y)
+          .h(from.h)
+          .overflow_hidden()
+          .bg(c.chrome)
+          .opacity(leaving ? 0 : 1)
+          .transition("top", { duration: ms, easing: "ease-in" })
+          .transition("opacity", { duration: ms, easing: "ease-in" })
+          .child(this.rowNodeFor(c, move.fromItem, from.sec, s, activeTabId, now))
+      );
+    }
+    return out;
+  }
+
+  /** Rows the user moved, drawn above the whole sidebar body while they travel. */
+  motionFlights(c: ThemePalette, s: KeepSettings, activeTabId: string | null, now: number): Element[] {
+    const M = SIDEBAR_MOTION;
+    const out: Element[] = [];
+    for (const move of this._moves.values()) {
+      const { from, to, toItem } = move;
+      if (move.kind !== "glide" || !from || !to || !toItem || move.step >= 2) continue;
+      const flying = move.step >= 1;
+      let el = div()
+        .id(`sb-fly-${move.tabId}-${move.seq}`)
+        .absolute()
+        .left(0)
+        .right(0)
+        .top(flying ? to.absY : from.absY)
+        .h(flying ? to.h : from.h)
+        .transition("top", { duration: M.flightMs, easing: "ease-out" })
+        .transition("height", { duration: M.flightResizeMs, easing: "ease-out" })
+        .shadow_lg();
+      if (to.hidden) {
+        el = el
+          .opacity(flying ? 0 : 1)
+          .transition("opacity", { duration: M.flightFadeMs, delay: M.flightMs - M.flightFadeMs, easing: "ease-in" });
+      } else if (from.hidden) {
+        el = el.opacity(flying ? 1 : 0).transition("opacity", { duration: M.flightFadeMs, easing: "ease-out" });
+      }
+      out.push(
+        el.child(
+          div()
+            .size_full()
+            .overflow_hidden()
+            .bg(c.chrome)
+            .child(this.rowNodeFor(c, toItem, to.sec, s, activeTabId, now))
+        )
+      );
+    }
+    return out;
   }
 
   attnShelfHeader(c: ThemePalette, count: number): Element {
@@ -1179,6 +1411,7 @@ export default class KeepSidebar extends View {
 
     if (isSidebarHidden()) {
       this.syncWorkingTimer([], now, cx);
+      this._motionPrev = null;
       return div();
     }
 
@@ -1454,16 +1687,24 @@ export default class KeepSidebar extends View {
     const topFlowNodes: Element[] = [];
     let topCursorY = 0;
     const topHdrEntries: Array<{ key: string; y: number; h: number; node: Element }> = [];
-    const topRowEntries: Array<{ tabId: string; y: number; h: number; node: Element }> = [];
+    const topRowEntries: Array<{
+      tabId: string;
+      y: number;
+      h: number;
+      node: Element;
+      item: ClassifiedThread;
+      sec: string;
+    }> = [];
+    const topHiddenRows: Array<{ item: ClassifiedThread; y: number; h: number }> = [];
     const seenTopTabs = new Set<string>();
     const pushTopHdr = (key: string, h: number, node: Element) => {
       topHdrEntries.push({ key, y: topCursorY, h, node });
       topCursorY += h;
     };
-    const pushTopRow = (item: ClassifiedThread, h: number, node: Element) => {
+    const pushTopRow = (item: ClassifiedThread, h: number, node: Element, sec: string) => {
       if (seenTopTabs.has(item.tabId)) return;
       seenTopTabs.add(item.tabId);
-      topRowEntries.push({ tabId: item.tabId, y: topCursorY, h, node });
+      topRowEntries.push({ tabId: item.tabId, y: topCursorY, h, node, item, sec });
       topCursorY += h;
     };
 
@@ -1675,29 +1916,40 @@ export default class KeepSidebar extends View {
     } else {
       if (s.uxGroupAttention && attnRows.length > 0) {
         const colAttn = secCollapsed("attn");
+        const attnHdrY = topCursorY;
         pushTopHdr("attn", 32, this.attnShelfHeader(c, attnRows.length));
-        if (!colAttn) {
-          for (const item of attnRows) {
-            pushTopRow(item, this.cardRowHeight(item, s), this.cardRow(c, item, s, activeTabId, true, now));
+        for (const item of attnRows) {
+          if (colAttn) {
+            topHiddenRows.push({ item, y: attnHdrY, h: this.cardRowHeight(item, s) });
+          } else {
+            pushTopRow(item, this.cardRowHeight(item, s), this.cardRow(c, item, s, activeTabId, true, now), "attn");
           }
         }
       }
 
       // Canonical Inbox: Headerless Pinned -> Headerless Active
       for (const item of pinnedRows) {
-        pushTopRow(item, this.cardRowHeight(item, s), this.cardRow(c, item, s, activeTabId, false, now));
+        pushTopRow(item, this.cardRowHeight(item, s), this.cardRow(c, item, s, activeTabId, false, now), "pinned");
       }
       for (const item of activeRows) {
-        pushTopRow(item, this.cardRowHeight(item, s), this.cardRow(c, item, s, activeTabId, false, now));
+        pushTopRow(item, this.cardRowHeight(item, s), this.cardRow(c, item, s, activeTabId, false, now), "active");
       }
     }
 
+    interface ShelfRow {
+      item: ClassifiedThread;
+      y: number;
+      h: number;
+      /** null when the row is not drawn (collapsed shelf, past "show more"). */
+      node: Element | null;
+    }
     interface BottomShelf {
       key: string;
       hdrH: number;
       headerNode: Element;
       collapsed: boolean;
-      bodyNodes: Element[];
+      rows: ShelfRow[];
+      extras: Array<{ key: string; y: number; h: number; node: Element }>;
       contentH: number;
       allocH: number;
       needsScroll: boolean;
@@ -1708,20 +1960,24 @@ export default class KeepSidebar extends View {
         const colWork = secCollapsed("working");
         const firstSince = workingRows.find((r) => r.workingSince)?.workingSince || null;
         const workTelemetry = firstSince ? formatDurationCompact(Math.max(0, now - firstSince)) : "";
-        const bodyNodes: Element[] = [];
+        const rows: ShelfRow[] = [];
         let contentH = 0;
-        if (!colWork) {
-          for (const item of workingRows) {
-            contentH += this.cardRowHeight(item, s);
-            bodyNodes.push(this.cardRow(c, item, s, activeTabId, false, now));
+        for (const item of workingRows) {
+          const h = this.cardRowHeight(item, s);
+          if (colWork) {
+            rows.push({ item, y: 0, h, node: null });
+            continue;
           }
+          rows.push({ item, y: contentH, h, node: this.cardRow(c, item, s, activeTabId, false, now) });
+          contentH += h;
         }
         bottomShelves.push({
           key: "working",
           hdrH: 32,
           headerNode: this.shelfHeader(c, "working", t("shelf.titleWorking"), workingRows.length, workTelemetry),
           collapsed: colWork,
-          bodyNodes,
+          rows,
+          extras: [],
           contentH,
           allocH: 0,
           needsScroll: false,
@@ -1731,20 +1987,24 @@ export default class KeepSidebar extends View {
       if (snoozedRows.length > 0) {
         const colSnz = secCollapsed("snoozed");
         const nextWake = snoozedRows[0]?.snoozedUntil ? formatTimeLeft(snoozedRows[0].snoozedUntil - now) : "";
-        const bodyNodes: Element[] = [];
+        const rows: ShelfRow[] = [];
         let contentH = 0;
-        if (!colSnz) {
-          for (const item of snoozedRows) {
-            contentH += this.slimRowHeight(item, s, "snoozed");
-            bodyNodes.push(this.slimRow(c, item, s, activeTabId, "snoozed", now));
+        for (const item of snoozedRows) {
+          const h = this.slimRowHeight(item, s, "snoozed");
+          if (colSnz) {
+            rows.push({ item, y: 0, h, node: null });
+            continue;
           }
+          rows.push({ item, y: contentH, h, node: this.slimRow(c, item, s, activeTabId, "snoozed", now) });
+          contentH += h;
         }
         bottomShelves.push({
           key: "snoozed",
           hdrH: 32,
           headerNode: this.shelfHeader(c, "snoozed", t("shelf.titleSnoozed"), snoozedRows.length, nextWake),
           collapsed: colSnz,
-          bodyNodes,
+          rows,
+          extras: [],
           contentH,
           allocH: 0,
           needsScroll: false,
@@ -1753,64 +2013,76 @@ export default class KeepSidebar extends View {
 
       if (settledRows.length > 0) {
         const colSet = secCollapsed("settled");
-        const bodyNodes: Element[] = [];
+        const shownIds = new Set(colSet ? [] : shownSettled.map((i) => i.tabId));
+        const rows: ShelfRow[] = [];
+        const extras: BottomShelf["extras"] = [];
         let contentH = 0;
-        if (!colSet) {
-          for (const item of shownSettled) {
-            contentH += this.slimRowHeight(item, s, "settled");
-            bodyNodes.push(this.slimRow(c, item, s, activeTabId, "settled", now));
+        for (const item of settledRows) {
+          const h = this.slimRowHeight(item, s, "settled");
+          if (!shownIds.has(item.tabId)) {
+            rows.push({ item, y: 0, h, node: null });
+            continue;
           }
-          if (hasMoreSettled) {
-            contentH += 34;
-            bodyNodes.push(
-              h_flex()
-                .id("sb-show-more-settled")
-                .w_full()
-                .h(34)
-                .px(12)
-                .bg(c.rowAlt)
-                .gap(6)
-                .items_center()
-                .cursor_pointer()
-                .hover((sh) => sh.bg(c.hover))
-                .on_click(() => {
-                  if (settledLimit + 5 >= settledRows.length) {
-                    setUi({ expandedOlderSettled: true });
-                  } else {
-                    setUi({ settledVisibleCount: settledLimit + 5 });
-                  }
-                })
-                .child(svg(I("chevron-down")).w(12).h(12).text_color(c.dim))
-                .child(
-                  div()
-                    .text_size(UI.fsMeta)
-                    .text_color(c.muted)
-                    .child(t("sidebar.showMore", { n: Math.min(25, settledRows.length - shownSettled.length) }))
-                )
-            );
-          }
-          if (expandedSettled && settledRows.length > 10) {
-            contentH += 32;
-            bodyNodes.push(
-              h_flex()
-                .id("sb-collapse-settled")
-                .w_full()
-                .h(32)
-                .px(12)
-                .items_center()
-                .cursor_pointer()
-                .hover((sh) => sh.bg(c.hover))
-                .on_click(() => setUi({ expandedOlderSettled: false, settledVisibleCount: 10 }))
-                .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("sidebar.showLess")))
-            );
-          }
+          rows.push({ item, y: contentH, h, node: this.slimRow(c, item, s, activeTabId, "settled", now) });
+          contentH += h;
+        }
+        if (!colSet && hasMoreSettled) {
+          extras.push({
+            key: "more",
+            y: contentH,
+            h: 34,
+            node: h_flex()
+              .id("sb-show-more-settled")
+              .w_full()
+              .h(34)
+              .px(12)
+              .bg(c.rowAlt)
+              .gap(6)
+              .items_center()
+              .cursor_pointer()
+              .hover((sh) => sh.bg(c.hover))
+              .on_click(() => {
+                if (settledLimit + 5 >= settledRows.length) {
+                  setUi({ expandedOlderSettled: true });
+                } else {
+                  setUi({ settledVisibleCount: settledLimit + 5 });
+                }
+              })
+              .child(svg(I("chevron-down")).w(12).h(12).text_color(c.dim))
+              .child(
+                div()
+                  .text_size(UI.fsMeta)
+                  .text_color(c.muted)
+                  .child(t("sidebar.showMore", { n: Math.min(25, settledRows.length - shownSettled.length) }))
+              ),
+          });
+          contentH += 34;
+        }
+        if (!colSet && expandedSettled && settledRows.length > 10) {
+          extras.push({
+            key: "less",
+            y: contentH,
+            h: 32,
+            node: h_flex()
+              .id("sb-collapse-settled")
+              .w_full()
+              .h(32)
+              .px(12)
+              .items_center()
+              .cursor_pointer()
+              .hover((sh) => sh.bg(c.hover))
+              .on_click(() => setUi({ expandedOlderSettled: false, settledVisibleCount: 10 }))
+              .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("sidebar.showLess"))),
+          });
+          contentH += 32;
         }
         bottomShelves.push({
           key: "settled",
           hdrH: 32,
           headerNode: this.shelfHeader(c, "settled", t("shelf.titleSettled"), settledRows.length),
           collapsed: colSet,
-          bodyNodes,
+          rows,
+          extras,
           contentH,
           allocH: 0,
           needsScroll: false,
@@ -1819,44 +2091,6 @@ export default class KeepSidebar extends View {
     }
 
     topRowEntries.sort((a, b) => a.tabId.localeCompare(b.tabId));
-
-    const buildHdrNodes = (entries: typeof topHdrEntries) =>
-      entries.map((hItem) =>
-        div()
-          .id(`sb-hdr-${hItem.key}`)
-          .absolute()
-          .left(0)
-          .right(0)
-          .top(hItem.y)
-          .h(hItem.h)
-          .overflow_hidden()
-          .spring("top", { response: 220, damping: 0.92 })
-          .child(hItem.node)
-      );
-    const buildRowNodes = (entries: typeof topRowEntries) =>
-      entries.map((rItem) =>
-        div()
-          .id(`sb-pos-${rItem.tabId}`)
-          .absolute()
-          .left(0)
-          .right(0)
-          .top(rItem.y)
-          .h(rItem.h)
-          .overflow_hidden()
-          .spring("top", { response: 220, damping: 0.92 })
-          .child(rItem.node)
-      );
-
-    const topListNode = useFlowTop
-      ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
-      : div()
-          .relative()
-          .w_full()
-          .flex_none()
-          .h(Math.max(topCursorY, 1))
-          .overflow_hidden()
-          .children(buildHdrNodes(topHdrEntries))
-          .children(buildRowNodes(topRowEntries));
 
     const topContentH = topCursorY;
     const sideOut = getSideAnim() !== "open";
@@ -1889,6 +2123,145 @@ export default class KeepSidebar extends View {
       pendingShelves = pendingShelves.filter((sh) => sh.contentH > fair);
     }
     const botBoxH = botPadTop + headersTotalH + bottomShelves.reduce((acc, sh) => acc + sh.allocH, 0);
+
+    // Row motion (Inbox mode only): diff this frame's row slots against the last frame's.
+    const motionCtx = [
+      projFilter || "",
+      s.uxGroupAttention ? 1 : 0,
+      s.sidebarWorkingShelfEnabled ? 1 : 0,
+      s.uxCompactRows ? 1 : 0,
+      JSON.stringify(st.ui.collapsedSections || {}),
+      settledLimit,
+      expandedSettled ? 1 : 0,
+      activeLocale,
+    ].join("|");
+    if (useFlowTop || checking()) {
+      this._motionPrev = null;
+      this._moves.clear();
+    } else {
+      const topAreaTop = 46;
+      const topAreaBottom = topAreaTop + Math.max(0, availH - botBoxH);
+      const clampAbs = (raw: number, h: number, lo: number, hi: number) => Math.min(Math.max(raw, lo - h), hi);
+      const slots = new Map<string, SidebarRowSlot>();
+      const slotItems = new Map<string, ClassifiedThread>();
+      const topScrollY = Number(this.topScroll?.offset?.().y) || 0;
+      for (const r of topRowEntries) {
+        const absY = clampAbs(topAreaTop + r.y - topScrollY, r.h, topAreaTop, topAreaBottom);
+        slots.set(r.tabId, { container: "top", sec: r.sec, y: r.y, h: r.h, absY, hidden: false });
+        slotItems.set(r.tabId, r.item);
+      }
+      for (const r of topHiddenRows) {
+        if (slots.has(r.item.tabId)) continue;
+        const absY = clampAbs(topAreaTop + r.y - topScrollY, 32, topAreaTop, topAreaBottom);
+        slots.set(r.item.tabId, { container: "top", sec: "attn", y: r.y, h: r.h, absY, hidden: true });
+        slotItems.set(r.item.tabId, r.item);
+      }
+      let shelfY = topAreaBottom + botPadTop;
+      for (const sh of bottomShelves) {
+        const bodyTop = shelfY + sh.hdrH;
+        const bodyShown = !sh.collapsed && sh.allocH > 0;
+        const scrollY = bodyShown && sh.needsScroll ? Number(this.shelfScrolls[sh.key]?.offset?.().y) || 0 : 0;
+        for (const r of sh.rows) {
+          const drawn = bodyShown && r.node !== null;
+          const absY = drawn ? clampAbs(bodyTop + r.y - scrollY, r.h, bodyTop, bodyTop + sh.allocH) : shelfY;
+          slots.set(r.item.tabId, { container: `shelf:${sh.key}`, sec: sh.key, y: r.y, h: r.h, absY, hidden: !drawn });
+          slotItems.set(r.item.tabId, r.item);
+        }
+        shelfY = bodyTop + sh.allocH;
+      }
+      const prevSlots = motionCtx === this._motionCtx ? this._motionPrev : null;
+      if (!prevSlots) this._moves.clear();
+      const userMoves = shared("keep.userShelfMoves") as Record<string, number> | null;
+      for (const plan of planSidebarMotion(prevSlots, slots, userMoves, now)) {
+        this.armMove(plan, this._motionItems.get(plan.tabId) ?? null, slotItems.get(plan.tabId) ?? null, cx);
+      }
+      this._motionPrev = slots;
+      this._motionItems = slotItems;
+    }
+    this._motionCtx = motionCtx;
+    const moveIn = (tabId: string, container: string): SidebarMove | null => {
+      const move = this._moves.get(tabId);
+      return move?.to?.container === container ? move : null;
+    };
+    // Shelf heights follow row moves but snap on window resize. The transition is always
+    // declared so its state exists before a move changes the height (duration 0 = snap).
+    const shelfResize = {
+      duration: this._moves.size > 0 ? SIDEBAR_MOTION.shelfResizeMs : 0,
+      easing: "ease-out" as const,
+    };
+
+    const buildHdrNodes = (entries: typeof topHdrEntries) =>
+      entries.map((hItem) =>
+        div()
+          .id(`sb-hdr-${hItem.key}`)
+          .absolute()
+          .left(0)
+          .right(0)
+          .top(hItem.y)
+          .h(hItem.h)
+          .overflow_hidden()
+          .spring("top", { response: SIDEBAR_MOTION.springResponse, damping: SIDEBAR_MOTION.springDamping })
+          .child(hItem.node)
+      );
+    const buildRowNodes = (entries: typeof topRowEntries) =>
+      entries.map((rItem) =>
+        this.motionRowWrap(
+          `sb-pos-${rItem.tabId}`,
+          rItem.y,
+          rItem.h,
+          rItem.node,
+          moveIn(rItem.tabId, "top"),
+          c,
+          rItem.item
+        )
+      );
+    const buildShelfBody = (sh: BottomShelf) =>
+      div()
+        .relative()
+        .w_full()
+        .flex_none()
+        .h(Math.max(sh.contentH, 1))
+        .children(
+          sh.rows
+            .filter((r) => r.node !== null)
+            .map((r) =>
+              this.motionRowWrap(
+                `sb-spos-${sh.key}-${r.item.tabId}`,
+                r.y,
+                r.h,
+                r.node!,
+                moveIn(r.item.tabId, `shelf:${sh.key}`),
+                c,
+                r.item
+              )
+            )
+        )
+        .children(
+          sh.extras.map((x) =>
+            div()
+              .id(`sb-sx-${sh.key}-${x.key}`)
+              .absolute()
+              .left(0)
+              .right(0)
+              .top(x.y)
+              .h(x.h)
+              .spring("top", { response: SIDEBAR_MOTION.springResponse, damping: SIDEBAR_MOTION.springDamping })
+              .child(x.node)
+          )
+        )
+        .children(this.motionGhosts(`shelf:${sh.key}`, c, s, activeTabId, now));
+
+    const topListNode = useFlowTop
+      ? v_flex().w_full().flex_none().gap(0).children(topFlowNodes)
+      : div()
+          .relative()
+          .w_full()
+          .flex_none()
+          .h(Math.max(topCursorY, 1))
+          .overflow_hidden()
+          .children(buildHdrNodes(topHdrEntries))
+          .children(buildRowNodes(topRowEntries))
+          .children(this.motionGhosts("top", c, s, activeTabId, now));
 
     const focusActiveTerminal = () => {
       const curTabId = curFocused?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
@@ -2096,7 +2469,17 @@ export default class KeepSidebar extends View {
           )
           // Scrollable top thread list + bottom-docked Working/Snoozed/Settled shelves
           .child(
-            v_flex().w_full().flex_1().min_h(0).overflow_hidden().overflow_y_scrollbar().p(0).gap(0).child(topListNode)
+            v_flex()
+              .id("sb-top-scroll")
+              .w_full()
+              .flex_1()
+              .min_h(0)
+              .overflow_hidden()
+              .overflow_y_scrollbar()
+              .when(Boolean(this.topScroll), (el) => el.track_scroll(this.topScroll!))
+              .p(0)
+              .gap(0)
+              .child(topListNode)
           )
           .when(q.length === 0 && hasBottomShelves && bottomShelves.length > 0, (el) =>
             el.child(
@@ -2105,6 +2488,7 @@ export default class KeepSidebar extends View {
                 .flex_none()
                 .w_full()
                 .h(botBoxH)
+                .transition("height", shelfResize)
                 .overflow_hidden()
                 .bg(c.chrome)
                 .pt(2)
@@ -2124,10 +2508,13 @@ export default class KeepSidebar extends View {
                             .flex_none()
                             .w_full()
                             .h(sh.allocH)
+                            .transition("height", shelfResize)
                             .overflow_hidden()
-                            .when(sh.needsScroll, (scEl) => scEl.overflow_y_scrollbar())
+                            .when(sh.needsScroll && Boolean(this.shelfScrolls[sh.key]), (scEl) =>
+                              scEl.overflow_y_scrollbar().track_scroll(this.shelfScrolls[sh.key])
+                            )
                             .gap(0)
-                            .child(v_flex().w_full().flex_none().gap(0).children(sh.bodyNodes))
+                            .child(buildShelfBody(sh))
                         )
                       )
                   )
@@ -2321,6 +2708,7 @@ export default class KeepSidebar extends View {
                 );
             })()
           )
+          .children(this.motionFlights(c, s, activeTabId, now))
       );
   }
 }

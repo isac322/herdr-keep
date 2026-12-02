@@ -1665,10 +1665,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050,
     `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`
   );
+  const cleanupsBeforeTick = view._scope?.cleanupCount;
   scheduledWorkTimers[0].fn(timerCx);
   assert.equal(view.workTickScheduled, false, "Timer callback clears workTickScheduled");
   assert.equal(workNotifyCount, 1, "Timer callback triggers notify() when window is visible");
-  assert.equal(view._scope?.cleanupCount, 0, "Fired one-shot timer removes itself from view scope cleanups");
+  assert.equal(
+    view._scope?.cleanupCount,
+    cleanupsBeforeTick - 1,
+    "Fired one-shot timer removes itself from view scope cleanups"
+  );
 
   resetLayout({ sideHidden: true });
   view.render(timerCx);
@@ -1696,6 +1701,104 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   resetLayout({ sideHidden: true });
   assert.deepEqual(collectIds(view.render(cx)), [], "keep-sidebar hidden fast-path returns empty div");
   resetLayout({ sideHidden: false });
+}
+
+// --- (4b) keep-sidebar row motion: a background change lands in place, a user action travels ---
+{
+  const { view, cx } = mountView("keep-sidebar");
+  const pending = [];
+  const motionCx = {
+    ...cx,
+    timer: {
+      after(ms, fn) {
+        pending.push({ ms, fn });
+      },
+    },
+  };
+  const getTree = () => view.render(motionCx);
+  const fireUpTo = (ms) => {
+    pending.sort((a, b) => a.ms - b.ms);
+    while (pending.length > 0 && pending[0].ms <= ms) pending.shift().fn(motionCx);
+  };
+  const idsWith = (tree, prefix) => collectIds(tree).filter((id) => id.startsWith(prefix));
+  const prevThreads = JSON.parse(JSON.stringify(core.getState().threads));
+  const prevCollapsed = { ...(core.getState().ui.collapsedSections || {}) };
+  try {
+    core.mutateState((d) => {
+      d.ui.collapsedSections = { working: false, snoozed: true, settled: true };
+      d.threads.tb1 = { ...d.threads.tb1, settled: false, settledAt: null, pinnedAt: null, snoozedUntil: null };
+      d.threads.tb4 = { ...d.threads.tb4, snoozedUntil: Date.now() + 3600000, wokeFromSnooze: false };
+    });
+    getTree();
+    getTree();
+    assert.equal(view._moves.size, 0, "Steady renders plan no row motion");
+
+    // Background: the snooze ends on its own -> the row arrives in Needs attention without flying.
+    core.mutateState((d) => {
+      d.threads.tb4 = { ...d.threads.tb4, snoozedUntil: null, wokeFromSnooze: true };
+    });
+    let tree = getTree();
+    const landingStart = findById(tree, "sb-pos-tb4").node;
+    assert.equal(landingStart?._meta?.props?.opacity, 0, "Woken row starts transparent");
+    // GPUI adopts the first value of a newly declared transition, so the fade must exist from step 0.
+    assert.ok(
+      landingStart?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
+      "Arrival declares its fade on the first frame"
+    );
+    const startTint = idsWith(tree, "sb-tint-tb4-");
+    assert.ok(
+      findById(tree, startTint[0]).node?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
+      "Tint declares its fade on the first frame"
+    );
+    assert.deepEqual(idsWith(tree, "sb-fly-"), [], "Background change does not fly the row");
+    fireUpTo(40);
+    tree = getTree();
+    const arrived = findById(tree, "sb-pos-tb4").node;
+    assert.equal(arrived?._meta?.props?.opacity, 1, "Woken row fades in at its new place");
+    assert.ok(
+      arrived?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
+      "Arrival fades in natively"
+    );
+    const tintIds = idsWith(tree, "sb-tint-tb4-");
+    assert.equal(tintIds.length, 1, "Arrival tints the row in its new state color");
+    assert.equal(findById(tree, tintIds[0]).node?._meta?.props?.opacity, 0, "Tint fades out");
+    fireUpTo(2000);
+    pending.length = 0;
+
+    // User: Settle moves the row from the top list into the collapsed Settled shelf -> it flies there.
+    core.settleThread("tb1", "manual");
+    assert.equal(typeof host.shared.get("keep.userShelfMoves")?.tb1, "number", "Settle records a user move");
+    tree = getTree();
+    const flyIds = idsWith(tree, "sb-fly-tb1-");
+    assert.equal(flyIds.length, 1, "User settle flies the row");
+    const flyStartTop = findById(tree, flyIds[0]).node?._meta?.props?.top;
+    fireUpTo(40);
+    tree = getTree();
+    const flying = findById(tree, flyIds[0]).node;
+    assert.ok(flying?._meta?.props?.top > flyStartTop, "Row flies down toward the Settled shelf header");
+    assert.equal(flying?._meta?.props?.opacity, 0, "Flight into a collapsed shelf fades out on arrival");
+    fireUpTo(2000);
+    assert.deepEqual(idsWith(getTree(), "sb-fly-"), [], "Flight ends after landing");
+
+    // Search mode keeps flow layout and plans no motion.
+    view.search.set_value("Thread");
+    view.search.emit("change", {}, motionCx);
+    getTree();
+    core.unsettleThread("tb1");
+    getTree();
+    assert.equal(view._moves.size, 0, "Search results never animate row moves");
+    view.search.set_value("");
+    view.search.emit("change", {}, motionCx);
+  } finally {
+    pending.length = 0;
+    core.mutateState((d) => {
+      d.threads = prevThreads;
+      d.ui.collapsedSections = prevCollapsed;
+      d.ui.searchQuery = "";
+    });
+    host.shared.delete("keep.userShelfMoves");
+  }
+  console.log("PASS (4b): keep-sidebar row motion (background land, user flight, search stays static)");
 }
 
 // --- (5) keep-banner: single-bar dormant suppression, snoozed/settled/woke fallback & system alerts ---
