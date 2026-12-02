@@ -58,14 +58,18 @@ pub struct GitPrWorker {
     _watcher: Mutex<Option<notify::RecommendedWatcher>>,
     git_mem: RwLock<HashMap<String, GitInfoRecord>>,
     pr_mem: RwLock<HashMap<(String, String), PrInfoRecord>>,
-    /// Entries (new sha, time) of each remote-tracking reflog (canonical path) already seen, so only entries git
-    /// adds afterwards count as new pushes. Comparing entries rather than offsets or raw lines survives
-    /// `git reflog expire` (with or without `--rewrite`) and a deleted and recreated branch log.
-    reflog_seen: std::sync::Mutex<HashMap<String, HashSet<(String, i64)>>>,
+    /// Entries (new sha, time) of each remote-tracking reflog (canonical path) already seen, with how often each
+    /// occurs, so only entries git adds afterwards count as new pushes. Comparing entries rather than offsets or
+    /// raw lines survives `git reflog expire` (with or without `--rewrite`) and a deleted and recreated branch
+    /// log; counting them keeps a repeated push within one second (A, B, A again) from being taken as seen.
+    reflog_seen: std::sync::Mutex<HashMap<String, ReflogEntryCounts>>,
     observed_pushes: std::sync::Mutex<Vec<ObservedPush>>,
     /// Notified whenever a push lands in `observed_pushes`, so the scheduler attributes it right away.
     pub push_notify: Arc<Notify>,
 }
+
+/// How often each reflog entry (new sha, time in ms) occurs in one reflog.
+type ReflogEntryCounts = HashMap<(String, i64), usize>;
 
 /// Reflog entries older than this are history, not new pushes.
 pub const PUSH_REFLOG_MAX_AGE_MS: i64 = 10 * 60 * 1000;
@@ -307,9 +311,13 @@ impl GitPrWorker {
                     stack.push(p);
                 } else if let (Some(key), Ok(bytes)) = (reflog_key(&p), std::fs::read(&p)) {
                     seen.entry(key).or_insert_with(|| {
-                        complete_reflog_lines(&bytes)
-                            .filter_map(|l| reflog_line_identity(&l))
-                            .collect()
+                        let mut counts = HashMap::new();
+                        for id in
+                            complete_reflog_lines(&bytes).filter_map(|l| reflog_line_identity(&l))
+                        {
+                            *counts.entry(id).or_insert(0) += 1;
+                        }
+                        counts
                     });
                 }
             }
@@ -330,16 +338,19 @@ impl GitPrWorker {
             }
         };
         let before = seen.entry(key.to_string()).or_default();
-        let mut now_seen = HashSet::new();
+        let mut now_seen: HashMap<(String, i64), usize> = HashMap::new();
         let mut pushes = Vec::new();
         for line in complete_reflog_lines(&bytes) {
             let Some(id) = reflog_line_identity(&line) else {
                 continue;
             };
-            if !before.contains(&id) {
+            let already = before.get(&id).copied().unwrap_or(0);
+            let n = now_seen.entry(id).or_insert(0);
+            // Occurrences beyond those already seen are new (entries are appended, so the later ones).
+            if *n >= already {
                 pushes.extend(parse_push_reflog_line(&line));
             }
-            now_seen.insert(id);
+            *n += 1;
         }
         *before = now_seen;
         pushes
@@ -1301,6 +1312,29 @@ mod tests {
         assert_eq!(
             worker.read_new_pushes(&key),
             vec![("f".repeat(40), 500_000)]
+        );
+
+        // A push of 9, then 8, then 9 again within one second: the second 9 is new too.
+        let entry = |old: char, new: char| {
+            format!(
+                "{} {} A <a@b.c> 600 +0000\tupdate by push\n",
+                old.to_string().repeat(40),
+                new.to_string().repeat(40)
+            )
+        };
+        let mut log = std::fs::read(&file).unwrap();
+        log.extend_from_slice(entry('f', '9').as_bytes());
+        std::fs::write(&file, &log).unwrap();
+        assert_eq!(
+            worker.read_new_pushes(&key),
+            vec![("9".repeat(40), 600_000)]
+        );
+        log.extend_from_slice(entry('9', '8').as_bytes());
+        log.extend_from_slice(entry('8', '9').as_bytes());
+        std::fs::write(&file, &log).unwrap();
+        assert_eq!(
+            worker.read_new_pushes(&key),
+            vec![("8".repeat(40), 600_000), ("9".repeat(40), 600_000)]
         );
     }
 }

@@ -156,9 +156,9 @@ async fn attribute_observed_pushes(
     }
     let threads = store.list_threads().unwrap_or_default();
     let recorded = store.list_pending_prs().unwrap_or_default();
-    // Per tab, its panes with a live terminal: (directory, busy, push-command window). A pane without a running
-    // terminal (dormant) cannot have pushed.
-    type PaneEvidence = (String, bool, Option<(i64, i64)>);
+    // Per tab, its panes with a live terminal: (directory, busy since, push-command window). A pane without a
+    // running terminal (dormant) cannot have pushed. `busy since` is `i64::MIN` when the core gave no start.
+    type PaneEvidence = (String, Option<i64>, Option<(i64, i64)>);
     let mut tabs: Vec<(String, i64, Vec<PaneEvidence>)> = Vec::new();
     let mut managed_terms = Vec::new();
     for sp in snap.spaces.iter().filter(|sp| sp.machine.is_none()) {
@@ -194,7 +194,9 @@ async fn attribute_observed_pushes(
                         end.unwrap_or_else(|| now.min(start + PUSH_COMMAND_MAX_MS)),
                     )
                 });
-                panes.push((cwd, is_pane_busy(p, &snap.terminals), window));
+                let busy_since = is_pane_busy(p, &snap.terminals)
+                    .then(|| term.working_since.unwrap_or(i64::MIN));
+                panes.push((cwd, busy_since, window));
             }
             if !panes.is_empty() {
                 tabs.push((tab.id.clone(), thread.created_at, panes));
@@ -264,7 +266,7 @@ async fn attribute_observed_pushes(
                         busy: false,
                         push_command: None,
                     };
-                    for (cwd, busy, window) in panes {
+                    for (cwd, busy_since, window) in panes {
                         if !cwd_repos.contains_key(cwd) {
                             cwd_repos.insert(cwd.clone(), git_common_dir(cwd).await);
                         }
@@ -272,7 +274,9 @@ async fn attribute_observed_pushes(
                             continue;
                         }
                         cand.cwds.push(cwd.clone());
-                        cand.busy |= busy;
+                        // Only an agent already working when the push happened (reflog time is floored to the
+                        // second) can have made it; one that started afterwards did not.
+                        cand.busy |= busy_since.is_some_and(|s| s <= push.at + 1_000);
                         cand.push_command = cand.push_command.max(*window);
                     }
                     if !cand.cwds.is_empty() {

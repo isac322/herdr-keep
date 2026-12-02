@@ -344,12 +344,14 @@ impl CoreClient {
 
     fn note_push_command(&self, addr: &str, kind: &str, data: Option<&Value>) {
         let words: Vec<String> = match kind {
+            // An argv holds no shell syntax: a literal `;` argument (`echo ; git push`) separates nothing.
             "foreground" => data
                 .and_then(|d| d.get("argv"))
                 .and_then(|v| v.as_array())
                 .map(|a| {
                     a.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .filter_map(|x| x.as_str())
+                        .map(|s| if s == ";" { "\\;" } else { s }.to_string())
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -1004,6 +1006,12 @@ async fn run_terminal_subscription(
         snap.connected = true;
         if let Some(term_map) = parsed_terminals {
             snap.terminals = term_map;
+            // A (re)connect may have missed events and replays the current titles: rebaseline.
+            client.close_push_commands(
+                snap.terminals
+                    .values()
+                    .map(|t| (t.address.as_str(), t.title.as_str())),
+            );
         }
         if snap.machines != machines {
             snap.machines = machines.clone();
@@ -2787,6 +2795,20 @@ mod tests {
         let snap1 = client.snapshot().await;
         assert_eq!(snap1.doc_version, Some(6));
         assert!(snap1.spaces[0].tabs[0].settled);
+    }
+
+    #[test]
+    fn a_literal_semicolon_argument_is_not_a_command_separator() {
+        let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+        let argv = |a: &[&str]| json!({ "argv": a });
+        client.note_push_command(
+            "t1",
+            "foreground",
+            Some(&argv(&["echo", ";", "git", "push"])),
+        );
+        assert_eq!(client.last_push_command("t1"), None);
+        client.note_push_command("t1", "foreground", Some(&argv(&["git", "push", "-q"])));
+        assert!(client.last_push_command("t1").is_some());
     }
 
     #[test]
