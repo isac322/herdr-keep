@@ -4769,6 +4769,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "glide",
     "A mark for moves out of this section glides"
   );
+  const statusPrev = new Map([...prev, ["w1", slot("shelf:working", "working", 0, 600, { status: "idle" })]]);
+  const statusNext = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { status: "pending_approval" })]]);
+  assert.equal(
+    plan(statusPrev, statusNext, { w1: mark(now - 500) }, now)[0].kind,
+    "land",
+    "A move that coincides with a live status change is the agent's, even with a matching mark"
+  );
   const unmeasuredTo = new Map([...prev, ["w1", slot("top", "attn", 62, 108, { unmeasured: true })]]);
   assert.equal(
     plan(prev, unmeasuredTo, { w1: mark(now - 500) }, now)[0].kind,

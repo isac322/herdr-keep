@@ -6476,7 +6476,7 @@ export function unpinThread(tabId: string, skipConfirm = false): void {
     });
     return;
   }
-  noteUserShelfMove(tabId, ["attn", "active", "working", "snoozed", "settled"], ["pinned"]);
+  noteUserShelfMove(tabId, ["active", "working"], ["pinned"]);
   const machine = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.pin",

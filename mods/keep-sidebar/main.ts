@@ -2282,7 +2282,7 @@ export default class KeepSidebar extends View {
         h: number,
         hidden: boolean
       ) => {
-        const slot: SidebarRowSlot = { container, sec, y, h, hidden, absY: 0 };
+        const slot: SidebarRowSlot = { container, sec, y, h, hidden, absY: 0, status: item.liveStatus };
         slots.set(item.tabId, { ...slot, ...this.motionPlace(slot, geom.get(container)!) });
         slotItems.set(item.tabId, item);
       };

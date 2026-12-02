@@ -1645,6 +1645,8 @@ export interface SidebarRowSlot {
   /** Visible body range of the row's container, for clipping its departing copy. */
   viewLo?: number;
   viewHi?: number;
+  /** The thread's live agent status when the row was placed. */
+  status?: string;
 }
 
 export type SidebarMoveKind = "glide" | "land" | "tint" | "enter" | "exit";
@@ -1672,8 +1674,10 @@ export interface SidebarUserMove {
  * Diffs two sidebar layouts into row motions.
  * - Changing container (top list ↔ shelf, shelf ↔ shelf), or becoming shown or hidden inside
  *   one (a collapsed section): `glide` when the user moved the thread within
- *   `userMoveWindowMs` toward one of the sections that action leads to and both ends have
- *   measured positions; otherwise `land`.
+ *   `userMoveWindowMs` toward one of the sections that action leads to, the thread's live
+ *   status did not change across the move (a status change means the agent moved it, even
+ *   when it reached the same render as the action), and both ends have measured positions;
+ *   otherwise `land`.
  * - Changing section inside one container: `tint` (the existing spring moves the row).
  * - New and removed rows: `enter` and `exit`.
  * A burst larger than `maxMovesPerFrame` (reconnect, bulk sync) plans nothing.
@@ -1701,6 +1705,7 @@ export function planSidebarMotion(
         now - mark.at <= SIDEBAR_MOTION.userMoveWindowMs &&
         mark.secs.includes(to.sec) &&
         (!mark.from || mark.from.includes(from.sec)) &&
+        from.status === to.status &&
         !from.unmeasured &&
         !to.unmeasured;
       plans.push({ tabId, kind: byUser ? "glide" : "land", from, to, dir: to.absY >= from.absY ? 1 : -1 });
