@@ -245,13 +245,12 @@ pub fn parse_gh_pr_list(raw: &[u8]) -> Option<Vec<PrCandidate>> {
     )
 }
 
-/// Picks the PR for a tracked push: the already-resolved number if still listed, else a PR whose head is one of
-/// the pushed SHAs, else a PR opened after the first push. Older PRs that merely reuse the branch name never match.
+/// Picks the PR for a tracked push: the already-resolved number, else a PR whose head is one of the pushed SHAs,
+/// else a PR opened after the first push. Older PRs that merely reuse the branch name never match. A resolved
+/// number that is missing from the (newest-first, truncated) list is never rebound to another PR.
 pub fn select_pr<'a>(cands: &'a [PrCandidate], row: &PendingPrRow) -> Option<&'a PrCandidate> {
     if let Some(n) = row.pr_number {
-        if let Some(c) = cands.iter().find(|c| c.number == n) {
-            return Some(c);
-        }
+        return cands.iter().find(|c| c.number == n);
     }
     let newest = |it: Vec<&'a PrCandidate>| it.into_iter().max_by_key(|c| c.number);
     newest(
@@ -475,6 +474,13 @@ mod tests {
         let a = cand(7, "MERGED", "s9", 0);
         let b = cand(8, "OPEN", "s1", 10);
         assert_eq!(select_pr(&[a.clone(), b], &tracked), Some(&a));
+    }
+
+    #[test]
+    fn select_pr_never_rebinds_a_resolved_number_missing_from_the_list() {
+        let mut tracked = row("t", &["s1"], 0);
+        tracked.pr_number = Some(7);
+        assert_eq!(select_pr(&[cand(8, "OPEN", "s1", 10)], &tracked), None);
     }
 
     #[test]
