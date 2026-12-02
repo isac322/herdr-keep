@@ -1985,7 +1985,7 @@ pub(crate) mod test_mock {
             initial_doc: Value,
             terminals: Vec<Value>,
         ) -> (Arc<Self>, Arc<CoreClient>) {
-            let sock_path = dir.join("mock-core.sock");
+            let sock_path = crate::platform::test_local_endpoint(dir, "mock-core.sock");
             let mut listener = LocalListener::bind(&sock_path).expect("bind mock core listener");
             let mut tmap = BTreeMap::new();
             for t in terminals {

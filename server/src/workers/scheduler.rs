@@ -1348,6 +1348,7 @@ mod tests {
             store
                 .upsert_git_cache_if_changed(&GitInfoRecord {
                     cwd: cwd.to_string_lossy().into(),
+                    canonical_cwd: None,
                     machine: None,
                     checked_at: now,
                     is_git: true,
@@ -1529,6 +1530,7 @@ mod tests {
         store
             .upsert_git_cache_if_changed(&GitInfoRecord {
                 cwd: wt_active.to_string_lossy().into(),
+                canonical_cwd: None,
                 machine: None,
                 checked_at: now,
                 is_git: true,
@@ -1642,6 +1644,7 @@ mod tests {
         store
             .upsert_git_cache_if_changed(&GitInfoRecord {
                 cwd: sp_dir.to_string_lossy().into(),
+                canonical_cwd: None,
                 machine: None,
                 checked_at: now,
                 is_git: true,
@@ -1886,6 +1889,7 @@ mod tests {
             store
                 .upsert_git_cache_if_changed(&GitInfoRecord {
                     cwd: cwd_p.to_string_lossy().into(),
+                    canonical_cwd: None,
                     machine: None,
                     checked_at: now,
                     is_git: true,

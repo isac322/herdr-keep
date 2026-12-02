@@ -926,6 +926,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const list3 = core.getAllProjects();
   assert.equal(list3.length, 1);
   assert.ok(!list3.some((x) => x.name === "my-repo"));
+  assert.equal(await core.removeProject(p.key, { closeSpaces: true }), false, "a retired key cannot confirm removal");
 
   // D2: Button-anchored popup placement across resolutions (1280, 1920, 3840)
   assert.equal(core.popupAnchor(null, 256, "right"), undefined);
@@ -1662,6 +1663,29 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   });
   const allProjs = core.getAllProjects().filter((p) => !p.isScratch);
   assert.equal(allProjs.length, 1, "getAllProjects merges /private/tmp and worktree onto canonical repo entry");
+
+  const oldFolder = "/tmp/workspace/old";
+  const newFolder = "/tmp/workspace/new";
+  for (const groupingMode of ["separate", "repository"]) {
+    const aliasProjects = core.getAllProjects(
+      {
+        projects: { [`local::${newFolder}`]: { key: `local::${newFolder}`, folder: newFolder } },
+        gitCache: {
+          [`local::${oldFolder}`]: {
+            root: "/tmp/workspace",
+            canonicalCwd: newFolder,
+            commonDir: "/tmp/workspace/.git",
+            isGit: true,
+          },
+        },
+      },
+      [{ id: "alias-space", name: "Nested workspace", folder: oldFolder }],
+      { ...core.getSettings(), sidebarProjectGroupingMode: groupingMode }
+    );
+    assert.equal(aliasProjects.length, 1, groupingMode);
+    assert.equal(aliasProjects[0].persistedKey, `local::${newFolder}`);
+    assert.deepEqual([...aliasProjects[0].spaceIds], ["alias-space"]);
+  }
 
   // createNewThread in worktree mode keeps parent repo name instead of branch leaf name
   host.runs.length = 0;

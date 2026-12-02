@@ -5364,9 +5364,9 @@ export function registerProject({
       ...toRpcTargetParams(resolveDaemonTarget(targetMachine)),
       folder: normFolder,
       name: saved.name || finalName,
-      custom_name: saved.customName,
-      color: saved.color,
-      custom_color: saved.customColor,
+      custom_name: customName,
+      color,
+      custom_color: customColor,
       allow_home_git: Boolean(allowHomeGit),
     },
     projectKey: key,
@@ -5539,6 +5539,7 @@ export async function removeProject(
   const proj = getAllProjects(st, allSpaces, s).find((p) => p.key === projectKey || p.persistedKey === projectKey);
   const targetSpaces = proj ? proj.spaceIds || [] : [];
   const pKey = proj?.persistedKey || (proj?.folder ? projectStorageKey(proj.machine, proj.folder) : projectKey);
+  if (closeSpaces && !proj) return false;
 
   if (targetSpaces.length > 0 && !closeSpaces) {
     openConfirmDialog({
@@ -5564,6 +5565,7 @@ export async function removeProject(
       }
     }
   }
+  if (targetSpaces.length > 0 && proj?.persistedKey && !getState().projects[pKey]) return false;
 
   mutateUi((u) => {
     if (u.projectFilter === projectKey || u.projectFilter === pKey) {
@@ -5616,7 +5618,7 @@ export function resolveEffectiveProject(space: any, gitInfo: any, groupingMode: 
       key: `space:${space?.id}`,
       machine,
       name,
-      folder,
+      folder: gitInfo?.canonicalCwd || folder,
       root,
       commonDir: gitInfo?.commonDir || null,
       isScratch: false,
@@ -5655,10 +5657,20 @@ export function getAllProjects(
   const s = settings || getSettings();
   const groupingMode = s.sidebarProjectGroupingMode || "repository";
   const map = new Map<string, ProjectMeta>();
+  const workspaceAliases = new Map<string, Set<string>>();
 
   for (const sp of spaceList as any[]) {
     const gi = curSt.gitCache?.[locKey(sp.machine, sp.folder)] || curSt.gitCache?.[sp.folder] || null;
     const proj = resolveEffectiveProject(sp, gi, groupingMode);
+    if (gi?.canonicalCwd) {
+      const canonicalFolder = canonicalComparePath(gi.canonicalCwd, sp.machine);
+      let aliases = workspaceAliases.get(proj.key);
+      if (!aliases) {
+        aliases = new Set();
+        workspaceAliases.set(proj.key, aliases);
+      }
+      aliases.add(canonicalFolder);
+    }
     if (!map.has(proj.key)) {
       map.set(proj.key, {
         ...proj,
@@ -5690,7 +5702,8 @@ export function getAllProjects(
       if (
         entry.key === p.key ||
         canonicalComparePath(entry.folder, pm) === pfCanon ||
-        canonicalComparePath(entry.root, pm) === pfCanon
+        canonicalComparePath(entry.root, pm) === pfCanon ||
+        workspaceAliases.get(entry.key)?.has(pfCanon)
       ) {
         matches.push(entry);
       } else if (

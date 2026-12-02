@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import filecmp
 import hashlib
 import json
 import os
@@ -1018,10 +1019,19 @@ def main() -> int:
             )
             if not ok:
                 raise RuntimeError(f"--prebuilt-bin failed verification: {reason}")
-            rollback.snapshot_file(daemon_dest)
+            # Windows cannot replace a running executable, even with identical bytes.
+            same_windows_binary = (
+                platform == "windows"
+                and daemon_dest.is_file()
+                and not daemon_dest.is_symlink()
+                and filecmp.cmp(pb, daemon_dest, shallow=False)
+            )
+            if not same_windows_binary:
+                rollback.snapshot_file(daemon_dest)
             if not skip_restart and daemon_dest.is_file():
                 stop_daemon_best_effort(daemon_dest, daemon_env)
-            copy_file_atomic(pb, daemon_dest)
+            if not same_windows_binary:
+                copy_file_atomic(pb, daemon_dest)
             if platform != "windows":
                 set_exec_bit(daemon_dest)
             run_daemon_bin = daemon_dest

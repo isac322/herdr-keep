@@ -1798,6 +1798,27 @@ impl Hub {
                 if is_home_folder(&norm) && !allow_home_git && !is_home_git {
                     return Ok(json!({ "skipped": true }));
                 }
+                let alias_store = Arc::clone(&self.store);
+                let alias_core = core_id.clone();
+                let alias_key = key.clone();
+                let alias_events = self.events.clone();
+                let legacy_defaults = custom_name == Some(false) && custom_color == Some(false);
+                // A compatibility link replaces the workspace directory itself.
+                // Symlinked ancestors such as macOS /var also occur in explicit upserts.
+                let legacy_alias = legacy_defaults
+                    && normalize_folder(&folder) != norm
+                    && std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_symlink())
+                    && crate::domain::path::verified_folder_key(&folder).as_deref() == Some(&norm);
+                let migrated_alias = tokio::task::spawn_blocking(move || {
+                    alias_store.reconcile_project_aliases(
+                        &alias_core,
+                        Some(&alias_key),
+                        Some(&alias_events),
+                    )
+                })
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 let existing_favicon = self
                     .store
                     .get_project(&key)
@@ -1846,6 +1867,17 @@ impl Hub {
                         |pctx| {
                             let mut spec_tx = spec.clone();
                             spec_tx.default_sort_order = pctx.next_sort_order;
+                            if legacy_defaults && (migrated_alias || legacy_alias) {
+                                spec_tx.custom_name = None;
+                                if pctx
+                                    .existing
+                                    .as_ref()
+                                    .is_some_and(|project| project.custom_color)
+                                {
+                                    spec_tx.color = None;
+                                    spec_tx.custom_color = None;
+                                }
+                            }
                             let Some(next) = apply_project_upsert(
                                 pctx.existing.as_ref(),
                                 pctx.is_deleted,
@@ -4160,6 +4192,135 @@ mod tests {
             .await
             .expect("re-upsert ok");
         assert!(!store.list_deleted_projects().unwrap().contains(&pkey));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_upsert_reconciles_paths_that_become_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let hub = make_test_hub(
+            Arc::clone(&store),
+            CoreClient::new(root.join("no-core.sock")),
+            EventBus::new(64),
+            &root,
+        );
+        let codec = codec_for(1).unwrap();
+
+        for (case, register_first, create_first, old_client) in [
+            ("existing-link", false, false, false),
+            ("moved-folder", true, true, false),
+            ("missing-folder", true, false, false),
+            ("old-client", true, true, true),
+        ] {
+            let parent = root.join(case);
+            std::fs::create_dir(&parent).unwrap();
+            let old = parent.join("old");
+            let new = parent.join("new");
+            let register = |path: &std::path::Path, name: Option<&str>, legacy_defaults| {
+                hub.execute_local_json(
+                    codec.as_ref(),
+                    "core-local".into(),
+                    DomainRequest::ProjectUpsert {
+                        target: TargetSpec::default(),
+                        folder: path.to_string_lossy().into_owned(),
+                        name: name.map(str::to_string),
+                        custom_name: name.map(|_| true).or(legacy_defaults),
+                        color: name
+                            .map(|_| "#abcdef".into())
+                            .or_else(|| legacy_defaults.map(|_| "#123456".into())),
+                        custom_color: name.map(|_| true).or(legacy_defaults),
+                        allow_home_git: false,
+                    },
+                )
+            };
+            if create_first {
+                std::fs::create_dir(&old).unwrap();
+            }
+            if register_first {
+                register(&old, Some("Saved name"), None).await.unwrap();
+            }
+            if create_first {
+                std::fs::rename(&old, &new).unwrap();
+            } else {
+                std::fs::create_dir(&new).unwrap();
+            }
+            std::os::unix::fs::symlink(&new, &old).unwrap();
+            assert_eq!(old.canonicalize().unwrap(), new);
+            let registered = register(&new, None, old_client.then_some(false))
+                .await
+                .unwrap();
+            register(&old, None, old_client.then_some(false))
+                .await
+                .unwrap();
+
+            let projects = store.list_projects().unwrap();
+            let project_key = registered["project"]["key"].as_str().unwrap();
+            assert_eq!(projects[project_key].folder, new.to_string_lossy());
+            if register_first {
+                assert_eq!(projects[project_key].name, "Saved name", "{case}");
+                assert!(projects[project_key].custom_name, "{case}");
+                assert!(projects[project_key].custom_color, "{case}");
+                assert_eq!(
+                    projects[project_key].color.as_deref(),
+                    Some("#abcdef"),
+                    "{case}"
+                );
+            }
+            assert!(
+                !projects
+                    .values()
+                    .any(|project| project.folder == old.to_string_lossy()),
+                "{case}: the alias remains registered",
+            );
+            let (workspace, _) = hub
+                .git_pr
+                .refresh_git_info_detailed(
+                    &store,
+                    &hub.events,
+                    "core-local",
+                    old.to_str().unwrap(),
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(!workspace.is_git);
+            assert_eq!(workspace.root, new.to_string_lossy());
+        }
+        assert_eq!(store.list_projects().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn project_upsert_respects_explicit_false_custom_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_test_hub(
+            Arc::new(Store::open_in_memory().unwrap()),
+            CoreClient::new(tmp.path().join("no-core.sock")),
+            EventBus::new(64),
+            tmp.path(),
+        );
+        let codec = codec_for(1).unwrap();
+        let upsert = |color: &str, custom| {
+            hub.execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectUpsert {
+                    target: TargetSpec::default(),
+                    folder: tmp.path().to_string_lossy().into_owned(),
+                    name: Some("Project".into()),
+                    custom_name: Some(custom),
+                    color: Some(color.into()),
+                    custom_color: Some(custom),
+                    allow_home_git: false,
+                },
+            )
+        };
+        upsert("#abcdef", true).await.unwrap();
+        let updated = upsert("#123456", false).await.unwrap();
+        assert_eq!(updated["project"]["color"], "#123456");
+        assert_eq!(updated["project"]["customColor"], false);
+        assert_eq!(updated["project"]["customName"], false);
     }
 
     #[tokio::test]
