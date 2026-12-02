@@ -1819,6 +1819,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(ghostIds.length, 1, "Removed row leaves a fading copy");
     const ghost = findById(tree, ghostIds[0]).node;
     assert.equal(ghost?._meta?.props?.opacity, 1, "Copy starts where the row was, fully visible");
+    const removedFrom = view._moves.get("tb4").from;
+    assert.equal(
+      ghost?._meta?.props?.top,
+      removedFrom.absY - removedFrom.viewLo,
+      "Top-list copy animates in its old viewport's coordinates, independent of its clip"
+    );
     assert.equal(findById(ghost, "th-item-tb4").node?._meta?.handlers?.click, undefined, "Copy is not clickable");
     fireUpTo(40);
     assert.equal(findById(getTree(), ghostIds[0]).node?._meta?.props?.opacity, 0, "Copy fades out");
@@ -1840,6 +1846,84 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     tree = getTree();
     assert.ok(view._moves.get("tb2"), "Working row moving to Settled plans a move");
     assert.equal(view._moves.get("tb2").kind, "land", "A mark for another section does not make the move fly");
+    fireUpTo(2000);
+
+    // A row leaving a shelf that stays open: the shelf shrinks and its header moves into the
+    // freed space, so the departing copy is clipped to what the shelf body still holds.
+    core.mutateState((d) => {
+      d.ui.collapsedSections = { working: false, snoozed: true, settled: false };
+    });
+    getTree();
+    getTree();
+    core.mutateState((d) => {
+      d.threads.tb2 = { ...d.threads.tb2, settled: false, settledAt: null, settledWhileWorking: false };
+    });
+    tree = getTree();
+    // The copy sits in a non-scrolling layer over the Settled body, which GPUI clips as the
+    // shelf resizes, so the header never sits under it; nothing is drawn for it in the overlay.
+    assert.deepEqual(
+      idsWith(findById(tree, "sb-motion-layer").node, "sb-ghost-tb2-"),
+      [],
+      "Open-shelf copy is not in the overlay layer"
+    );
+    const settledGhosts = findById(tree, "sb-shelf-ghosts-settled").node;
+    assert.equal(
+      idsWith(settledGhosts, "sb-ghost-tb2-").length,
+      1,
+      "Row leaving the open Settled shelf fades out over that shelf's body"
+    );
+    fireUpTo(2000);
+
+    // A scrolled shelf that stops scrolling as its bottom row leaves: three 38 px Settled rows
+    // in an 82 px body, scrolled 32 px. The copy starts where the row showed (76 - 32 = 44 px),
+    // not at its content position, and keeps the old viewport's crop.
+    core.mutateState((d) => {
+      d.threads.tb2 = {
+        ...d.threads.tb2,
+        settled: true,
+        settledAt: Date.now(),
+        settledWhileWorking: true,
+        lastStatus: "working",
+      };
+    });
+    view.viewH = 200;
+    view.shelfScrolls.settled.offset = () => ({ x: 0, y: 32 });
+    try {
+      getTree();
+      getTree();
+      assert.equal(
+        view._motionGeom.get("shelf:settled")?.scrolls,
+        true,
+        "Three Settled rows scroll in a short sidebar"
+      );
+      const [bottomId, bottomSlot] = [...view._motionPrev]
+        .filter(([, slot]) => slot.container === "shelf:settled")
+        .sort((a, b) => b[1].y - a[1].y)[0];
+      core.mutateState((d) => {
+        d.threads[bottomId] = { ...d.threads[bottomId], archivedAt: Date.now() };
+      });
+      tree = getTree();
+      assert.equal(view._motionGeom.get("shelf:settled")?.scrolls, false, "Two rows fit, so the shelf stops scrolling");
+      const scrolledGhosts = findById(tree, "sb-shelf-ghosts-settled").node;
+      const [ghostId] = idsWith(scrolledGhosts, `sb-ghost-${bottomId}-`);
+      assert.ok(ghostId, "Bottom row of the scrolled shelf leaves a fading copy");
+      assert.equal(
+        findById(scrolledGhosts, ghostId).node?._meta?.props?.top,
+        bottomSlot.y - 32,
+        "Copy starts at the row's viewport offset, not its content position"
+      );
+      const [cropId] = idsWith(scrolledGhosts, `sb-ghost-clip-${bottomId}-`);
+      const leavingBottom = view._moves.get(bottomId);
+      assert.equal(
+        findById(scrolledGhosts, cropId).node?._meta?.props?.h,
+        leavingBottom.from.viewHi - leavingBottom.from.viewLo,
+        "Copy keeps the old viewport's crop while the body resizes"
+      );
+      fireUpTo(2000);
+    } finally {
+      delete view.shelfScrolls.settled.offset;
+      view.viewH = 720;
+    }
     fireUpTo(2000);
 
     // By Project keeps the shelves static: rows have no spring.
