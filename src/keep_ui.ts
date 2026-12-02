@@ -1591,3 +1591,162 @@ export function zedStepper(
         .child("+")
     );
 }
+
+/**
+ * Sidebar row motion when a thread changes place. Timings are in milliseconds.
+ * `armMs` is the gap between the frame that draws a motion's start values and the
+ * frame that sets its targets: GPUI adopts a new element's first value without animating.
+ * Row and flight fades never use a native `delay`: GPUI counts it from the first frame that
+ * declares the target, so a late or retargeted frame would shift or restart it, and a row
+ * could take clicks while still invisible. A timer step starts each of those fades. Tints set
+ * their target once and take no input, so they keep a native delay.
+ */
+export const SIDEBAR_MOTION = {
+  armMs: 34,
+  springResponse: 220,
+  springDamping: 0.92,
+  flightMs: 460,
+  flightResizeMs: 240,
+  flightFadeMs: 140,
+  landShiftPx: 10,
+  landFadeMs: 240,
+  landFadeDelayMs: 120,
+  ghostMs: 160,
+  enterShiftPx: 6,
+  enterFadeMs: 220,
+  enterFadeDelayMs: 60,
+  exitFadeMs: 140,
+  tintAlpha: 0.3,
+  tintFadeMs: 950,
+  tintDelayMs: 150,
+  landTintDelayMs: 240,
+  shelfResizeMs: 200,
+  userMoveWindowMs: 4000,
+  maxMovesPerFrame: 8,
+} as const;
+
+/** Where one thread row sits in the sidebar for one frame. */
+export interface SidebarRowSlot {
+  /** `top` for the scrolling list, `shelf:<key>` for a bottom shelf. */
+  container: string;
+  /** `attn`, `pinned`, `active`, `working`, `snoozed` or `settled`. */
+  sec: string;
+  /** Position and height inside the container. */
+  y: number;
+  h: number;
+  /** Position inside the sidebar body, clamped to the container's visible area. */
+  absY: number;
+  /** The row is not drawn (collapsed section, no shelf budget, past "show more"). */
+  hidden: boolean;
+  /** The row is drawn but scrolled outside its container's visible area. */
+  offscreen?: boolean;
+  /** The container scrolls and its offset cannot be read (Herdr 0.1.17), so `absY` is a guess. */
+  unmeasured?: boolean;
+  /** Visible body range of the row's container, for clipping its departing copy. */
+  viewLo?: number;
+  viewHi?: number;
+  /** The thread's live agent status when the row was placed. */
+  status?: string;
+}
+
+export type SidebarMoveKind = "glide" | "land" | "tint" | "enter" | "exit";
+
+export interface SidebarMovePlan {
+  tabId: string;
+  kind: SidebarMoveKind;
+  from: SidebarRowSlot | null;
+  to: SidebarRowSlot | null;
+  /** 1 when the row travels down the sidebar, -1 when it travels up. */
+  dir: 1 | -1;
+}
+
+/**
+ * A user action on a thread: the sections it can send the thread to and, when it only
+ * moves a thread out of certain sections, those sections.
+ */
+export interface SidebarUserMove {
+  at: number;
+  secs: readonly string[];
+  from?: readonly string[];
+}
+
+/**
+ * Diffs two sidebar layouts into row motions.
+ * - Changing container (top list ↔ shelf, shelf ↔ shelf), or becoming shown or hidden inside
+ *   one (a collapsed section): `glide` when the user moved the thread within
+ *   `userMoveWindowMs` toward one of the sections that action leads to, the thread's live
+ *   status did not change across the move (a status change means the agent moved it, even
+ *   when it reached the same render as the action), and both ends have measured positions;
+ *   otherwise `land`.
+ * - Changing section inside one container: `tint` (the existing spring moves the row).
+ * - New and removed rows: `enter` and `exit`.
+ * A burst larger than `maxMovesPerFrame` (reconnect, bulk sync) plans nothing.
+ */
+export function planSidebarMotion(
+  prev: Map<string, SidebarRowSlot> | null,
+  next: Map<string, SidebarRowSlot>,
+  userMoves: Record<string, SidebarUserMove> | null | undefined,
+  now: number
+): SidebarMovePlan[] {
+  if (!prev) return [];
+  const plans: SidebarMovePlan[] = [];
+  for (const [tabId, to] of next) {
+    const from = prev.get(tabId);
+    if (!from) {
+      if (!to.hidden) plans.push({ tabId, kind: "enter", from: null, to, dir: 1 });
+      continue;
+    }
+    if (from.container !== to.container || from.hidden !== to.hidden) {
+      if (from.hidden && to.hidden) continue;
+      const mark = userMoves?.[tabId];
+      const byUser =
+        !!mark &&
+        now >= mark.at &&
+        now - mark.at <= SIDEBAR_MOTION.userMoveWindowMs &&
+        mark.secs.includes(to.sec) &&
+        (!mark.from || mark.from.includes(from.sec)) &&
+        from.status === to.status &&
+        !from.unmeasured &&
+        !to.unmeasured;
+      plans.push({ tabId, kind: byUser ? "glide" : "land", from, to, dir: to.absY >= from.absY ? 1 : -1 });
+    } else if (from.sec !== to.sec && !to.hidden && !from.hidden) {
+      plans.push({ tabId, kind: "tint", from, to, dir: to.y >= from.y ? 1 : -1 });
+    }
+  }
+  for (const [tabId, from] of prev) {
+    if (!next.has(tabId) && !from.hidden) plans.push({ tabId, kind: "exit", from, to: null, dir: 1 });
+  }
+  return plans.length > SIDEBAR_MOTION.maxMovesPerFrame ? [] : plans;
+}
+
+/**
+ * Step boundaries of a planned motion, in ms after it is armed. A motion starts at step 0;
+ * when boundary `i` passes it moves to step `i + 1`, and the last boundary ends it.
+ * - glide: 0 start, 1 flying, 2 flight may fade (destination out of view), 3 landed (tint shown), 4 tint fading
+ * - land: 0 start, 1 ghost leaving, 2 row fading in and taking clicks, 3 ghost gone
+ * - enter: 0 start, 1 row fading in and taking clicks
+ * - tint / exit: 0 start, 1 animating
+ */
+export function sidebarMoveMarks(plan: SidebarMovePlan): number[] {
+  const M = SIDEBAR_MOTION;
+  switch (plan.kind) {
+    case "glide": {
+      const landed = M.armMs + M.flightMs;
+      const fadeAt = landed - M.flightFadeMs;
+      if (plan.to?.hidden) return [M.armMs, fadeAt, landed];
+      return [M.armMs, fadeAt, landed, landed + M.armMs, landed + M.armMs + M.tintFadeMs + 50];
+    }
+    case "land": {
+      const ghostGone = M.armMs + M.ghostMs + 40;
+      if (plan.to?.hidden) return [M.armMs, ghostGone];
+      const arrived = M.armMs + Math.max(M.landFadeDelayMs + M.landFadeMs, M.landTintDelayMs + M.tintFadeMs) + 50;
+      return [M.armMs, M.armMs + M.landFadeDelayMs, ghostGone, arrived];
+    }
+    case "tint":
+      return [M.armMs, M.armMs + M.tintDelayMs + M.tintFadeMs + 50];
+    case "enter":
+      return [M.armMs + M.enterFadeDelayMs, M.armMs + M.enterFadeDelayMs + M.enterFadeMs + 80];
+    default:
+      return [M.armMs, M.armMs + M.exitFadeMs + 40];
+  }
+}
