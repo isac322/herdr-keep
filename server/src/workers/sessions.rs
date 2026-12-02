@@ -1176,6 +1176,40 @@ fn send_terminal_labels_unix_socket(
     Ok(())
 }
 
+/// Line appended to Claude Code's `CLAUDE_ENV_FILE` (sourced before its shell commands) so git there loads
+/// herdr-keep's `pre-push` hook config through `GIT_CONFIG_*`. It goes after any include already set this
+/// way and is applied once, however often the file is sourced.
+pub fn claude_git_hook_env_line(hook_file: &str) -> String {
+    let quoted = format!("'{}'", hook_file.replace('\'', "'\\''"));
+    format!(
+        "if [ -z \"${{HERDR_KEEP_GIT_HOOK:-}}\" ]; then _hk_n=\"${{GIT_CONFIG_COUNT:-0}}\"; \
+         export HERDR_KEEP_GIT_HOOK=1 \"GIT_CONFIG_KEY_$_hk_n=include.path\" \
+         \"GIT_CONFIG_VALUE_$_hk_n=\"{quoted} GIT_CONFIG_COUNT=$((_hk_n + 1)); unset _hk_n; fi\n"
+    )
+}
+
+/// Claude Code's `SessionStart` hook: lets its shell commands record pushes through the `pre-push` hook.
+/// Only Claude launched with herdr-keep's plugin runs this, so nothing outside Herdr changes.
+#[cfg(unix)]
+fn export_claude_git_hook_env() {
+    let Some(env_file) = env::var_os("CLAUDE_ENV_FILE").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let hook = crate::config::DaemonPaths::resolve(None, None)
+        .app_home
+        .join("git")
+        .join("herdr-keep.gitconfig");
+    if !hook.is_file() {
+        return;
+    }
+    let line = claude_git_hook_env_line(&hook.to_string_lossy());
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(env_file)
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+}
+
 pub fn run_hook_cli(agent: &str) -> i32 {
     let emit_agy = || {
         if agent == "agy" {
@@ -1190,6 +1224,10 @@ pub fn run_hook_cli(agent: &str) -> i32 {
     if term_id.is_empty() || agent.trim().is_empty() {
         emit_agy();
         return 0;
+    }
+    #[cfg(unix)]
+    if agent == "claude" {
+        export_claude_git_hook_env();
     }
 
     let mut raw = String::new();
@@ -1940,5 +1978,37 @@ mod tests {
             Some(&filter_late),
         );
         assert_eq!(hit_late.session_id, "codex-later");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_env_line_appends_the_hook_include_once_after_existing_ones() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let env_file = dir.path().join("claude.env");
+        let hook = "/app home/it's/herdr-keep.gitconfig";
+        let line = claude_git_hook_env_line(hook);
+        // Claude may source the file before every command; the include must still be added once.
+        std::fs::write(&env_file, format!("{line}{line}")).unwrap();
+        let script = format!(
+            ". '{0}'; . '{0}'; git config --get-all include.path",
+            env_file.display()
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "include.path")
+            .env("GIT_CONFIG_VALUE_0", "/user/own.gitconfig")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["/user/own.gitconfig", hook]
+        );
     }
 }

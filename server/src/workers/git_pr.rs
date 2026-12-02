@@ -3,6 +3,10 @@ use crate::protocol::domain::{DomainEvent, GitInfoRecord, PrInfoRecord};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, Store};
 use crate::workers::git_cmd::{is_gh_transient_or_auth_error, run_git_async};
+use crate::workers::pending_prs::{
+    is_default_branch, parse_push_reflog_line, repo_spec_from_remote_url, split_push_reflog_path,
+    ObservedPush,
+};
 use futures_util::future::join_all;
 use notify::{Event, RecursiveMode, Watcher};
 use serde_json::{json, Value};
@@ -11,7 +15,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use tokio::time::Duration;
 use tracing::Instrument;
 
@@ -54,6 +58,53 @@ pub struct GitPrWorker {
     _watcher: Mutex<Option<notify::RecommendedWatcher>>,
     git_mem: RwLock<HashMap<String, GitInfoRecord>>,
     pr_mem: RwLock<HashMap<(String, String), PrInfoRecord>>,
+    /// Bytes of each remote-tracking reflog (canonical path) already read, so only new pushes are reported.
+    reflog_offsets: std::sync::Mutex<HashMap<String, u64>>,
+    observed_pushes: std::sync::Mutex<Vec<ObservedPush>>,
+    /// Notified whenever a push lands in `observed_pushes`, so the scheduler attributes it right away.
+    pub push_notify: Arc<Notify>,
+}
+
+/// Reflog entries older than this are history (a reflog rewritten by `git reflog expire`), not new pushes.
+const PUSH_REFLOG_MAX_AGE_MS: i64 = 10 * 60 * 1000;
+
+fn reflog_key(path: &Path) -> Option<String> {
+    std::fs::canonicalize(path)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+}
+
+/// The branch `refs/remotes/<remote>/HEAD` points at, if the clone recorded one.
+fn remote_default_branch(common_dir: &str, remote: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(
+        Path::new(common_dir)
+            .join("refs")
+            .join("remotes")
+            .join(remote)
+            .join("HEAD"),
+    )
+    .ok()?;
+    raw.trim()
+        .strip_prefix(&format!("ref: refs/remotes/{remote}/"))
+        .map(str::to_string)
+}
+
+async fn remote_repo_spec(common_dir: &str, remote: &str) -> Option<String> {
+    let cfg = Path::new(common_dir).join("config");
+    let cfg = cfg.to_string_lossy();
+    let key = format!("remote.{remote}.url");
+    // Run inside the git dir itself: the daemon's own working directory may be a broken checkout.
+    let out = run_git_async(
+        Some(Path::new(common_dir)),
+        &["config", "--file", &cfg, "--get", &key],
+        Duration::from_secs(3),
+    )
+    .await
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    repo_spec_from_remote_url(String::from_utf8_lossy(&out.stdout).trim())
 }
 
 impl GitPrWorker {
@@ -82,6 +133,9 @@ impl GitPrWorker {
             _watcher: Mutex::new(watcher_res.ok()),
             git_mem: RwLock::new(HashMap::new()),
             pr_mem: RwLock::new(HashMap::new()),
+            reflog_offsets: std::sync::Mutex::new(HashMap::new()),
+            observed_pushes: std::sync::Mutex::new(Vec::new()),
+            push_notify: Arc::new(Notify::new()),
         });
 
         // Background debouncer for .git changes
@@ -98,6 +152,14 @@ impl GitPrWorker {
                             pending.insert(more);
                         }
                         if let Some(w) = w_ref.upgrade() {
+                            let reflogs: Vec<String> = pending
+                                .iter()
+                                .filter(|p| p.contains("/logs/refs/remotes/"))
+                                .cloned()
+                                .collect();
+                            if !reflogs.is_empty() {
+                                w.collect_observed_pushes(&reflogs).await;
+                            }
                             let git_cache = store.list_git_cache().unwrap_or_default();
                             let mut target_cwds = Vec::new();
                             for rec in git_cache.values() {
@@ -170,8 +232,10 @@ impl GitPrWorker {
         }
         let heads_dir = path.join("refs").join("heads");
         let norm_heads = heads_dir.to_string_lossy().replace('\\', "/");
+        let logs_dir = path.join("logs");
+        let norm_logs = logs_dir.to_string_lossy().replace('\\', "/");
         let mut guard = self._watcher.lock().await;
-        if let Some(ref mut w) = *guard {
+        if let Some(w) = &mut *guard {
             if !set.contains(&norm_common) && w.watch(path, RecursiveMode::NonRecursive).is_ok() {
                 set.insert(norm_common);
             }
@@ -181,6 +245,104 @@ impl GitPrWorker {
             {
                 set.insert(norm_heads);
             }
+            // Remote-tracking reflogs record every successful push (`update by push`).
+            if logs_dir.is_dir() && !set.contains(&norm_logs) {
+                self.prime_push_reflogs(&logs_dir.join("refs").join("remotes"));
+                if w.watch(&logs_dir, RecursiveMode::Recursive).is_ok() {
+                    set.insert(norm_logs);
+                }
+            }
+        }
+    }
+
+    /// Marks every existing remote-tracking reflog as read, so only pushes made from now on are reported.
+    fn prime_push_reflogs(&self, root: &Path) {
+        let mut offsets = self.reflog_offsets.lock().unwrap();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let (Some(key), Ok(meta)) = (reflog_key(&p), entry.metadata()) {
+                    offsets.entry(key).or_insert(meta.len());
+                }
+            }
+        }
+    }
+
+    /// `(new sha, ms)` of the `update by push` lines appended to a reflog since it was last read.
+    fn read_new_pushes(&self, key: &str) -> Vec<(String, i64)> {
+        let Ok(bytes) = std::fs::read(key) else {
+            return Vec::new();
+        };
+        let mut offsets = self.reflog_offsets.lock().unwrap();
+        let start = offsets.get(key).copied().unwrap_or(0) as usize;
+        // A shorter file was rewritten (`git reflog expire`); its old lines are filtered by age.
+        let start = if start > bytes.len() { 0 } else { start };
+        let end = bytes[start..]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(start, |i| start + i + 1);
+        offsets.insert(key.to_string(), end as u64);
+        String::from_utf8_lossy(&bytes[start..end])
+            .lines()
+            .filter_map(parse_push_reflog_line)
+            .collect()
+    }
+
+    /// Reads new pushes from changed remote-tracking reflogs and queues them for attribution.
+    async fn collect_observed_pushes(&self, paths: &[String]) {
+        let cutoff = now_ms() - PUSH_REFLOG_MAX_AGE_MS;
+        let mut found = Vec::new();
+        for path in paths {
+            let Some(key) = reflog_key(Path::new(path)) else {
+                continue;
+            };
+            let Some((common_dir, remote, branch)) = split_push_reflog_path(&key) else {
+                continue;
+            };
+            let pushes: Vec<(String, i64)> = self
+                .read_new_pushes(&key)
+                .into_iter()
+                .filter(|(_, at)| *at >= cutoff)
+                .collect();
+            if pushes.is_empty()
+                || is_default_branch(
+                    &branch,
+                    remote_default_branch(&common_dir, &remote).as_deref(),
+                )
+            {
+                continue;
+            }
+            let Some(repo) = remote_repo_spec(&common_dir, &remote).await else {
+                continue;
+            };
+            found.extend(pushes.into_iter().map(|(sha, at)| ObservedPush {
+                common_dir: common_dir.clone(),
+                repo: repo.clone(),
+                branch: branch.clone(),
+                sha,
+                at,
+            }));
+        }
+        if !found.is_empty() {
+            self.observed_pushes.lock().unwrap().extend(found);
+            self.push_notify.notify_one();
+        }
+    }
+
+    pub fn take_observed_pushes(&self) -> Vec<ObservedPush> {
+        std::mem::take(&mut *self.observed_pushes.lock().unwrap())
+    }
+
+    /// Puts back pushes whose tab was busy with another operation; the next scheduler cycle retries them.
+    pub fn requeue_observed_pushes(&self, pushes: Vec<ObservedPush>) {
+        if !pushes.is_empty() {
+            self.observed_pushes.lock().unwrap().extend(pushes);
         }
     }
 
@@ -249,6 +411,10 @@ impl GitPrWorker {
                         return Some((cached, false));
                     }
                 } else if let Ok(Some(cached)) = store.get_git_cache(folder) {
+                    // A record persisted before a restart is not watched yet; pushes must still be seen.
+                    if let Some(cd) = cached.common_dir.as_deref() {
+                        self.ensure_watching(cd).await;
+                    }
                     self.mem_put_git(cached.clone());
                     if now - cached.checked_at < 15_000 {
                         tracing::Span::current().record("cache_hit", true);
@@ -933,5 +1099,81 @@ mod tests {
         assert_eq!(rec_detached.branch, None);
         assert!(rec_detached.ahead_known);
         assert_eq!(rec_detached.ahead_count, 1);
+    }
+
+    #[tokio::test]
+    async fn push_reflog_watch_reports_only_new_pushes_of_non_default_branches() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let remote = dir.path().join("remote.git");
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_sync(
+            dir.path(),
+            &["init", "-q", "--bare", &remote.to_string_lossy()],
+        );
+        git_sync(&repo, &["init", "-q", "-b", "main"]);
+        git_sync(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        // The repo spec comes from `url`; the push itself goes to the local bare repo.
+        git_sync(
+            &repo,
+            &["remote", "add", "origin", "git@github.com:o/r.git"],
+        );
+        git_sync(
+            &repo,
+            &["config", "remote.origin.pushurl", &remote.to_string_lossy()],
+        );
+        git_sync(&repo, &["push", "-q", "origin", "HEAD:refs/heads/before"]);
+
+        let store = std::sync::Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let worker = super::GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            crate::protocol::EventBus::new(16),
+            std::sync::Arc::new(|| "core-local".into()),
+        );
+        worker
+            .ensure_watching(&repo.join(".git").to_string_lossy())
+            .await;
+
+        // Pushed from a linked worktree: the reflog lives in the shared common dir.
+        git_sync(
+            &repo,
+            &["worktree", "add", "-q", "-b", "feat", &wt.to_string_lossy()],
+        );
+        git_sync(&wt, &["commit", "-q", "--allow-empty", "-m", "feat"]);
+        git_sync(&wt, &["push", "-q", "origin", "feat"]);
+        git_sync(&repo, &["push", "-q", "origin", "main"]);
+        let feat_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&wt)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let mut seen = Vec::new();
+        for _ in 0..100 {
+            seen.extend(worker.take_observed_pushes());
+            if !seen.is_empty() {
+                // Let a late duplicate event for the same write arrive before checking.
+                tokio::time::sleep(super::Duration::from_millis(800)).await;
+                seen.extend(worker.take_observed_pushes());
+                break;
+            }
+            tokio::time::sleep(super::Duration::from_millis(100)).await;
+        }
+        let got: Vec<(String, String, String)> = seen
+            .iter()
+            .map(|p| (p.repo.clone(), p.branch.clone(), p.sha.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("github.com/o/r".to_string(), "feat".to_string(), feat_sha)],
+            "only the new non-default push, once"
+        );
     }
 }

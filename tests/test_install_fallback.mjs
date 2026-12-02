@@ -146,7 +146,7 @@ try {
     PATH: noCargoPath,
     HERDR_KEEPD_STATE_DIR: path.join(sharedIsoRoot, "state"),
     HERDR_CORE_SOCK: path.join(sharedIsoRoot, "core.sock"),
-    // Keep the installer's global pre-push hook include out of the developer's real git config.
+    // Point git's global config at a scratch file, so the check below proves the installer never writes it.
     GIT_CONFIG_GLOBAL: path.join(sharedIsoRoot, "gitconfig"),
   };
 
@@ -202,18 +202,14 @@ try {
       "Downloaded herdr-keepd executes version --json"
     );
     assert.equal(readClaudeHookCommand(appHome), expectedHookCmd(installedBin, "hook claude"));
-    // Read back through git: config files escape backslashes, so raw text never matches Windows paths.
-    const hookFile = fs.realpathSync.native(path.join(appHome, "git", "herdr-keep.gitconfig"));
-    const gitIncludes = execFileSync(
-      "git",
-      ["config", "--file", baseTestEnv.GIT_CONFIG_GLOBAL, "--get-all", "include.path"],
-      { env: baseTestEnv, encoding: "utf8" }
-    )
-      .split(/\r?\n/)
-      .filter(Boolean);
     assert.ok(
-      gitIncludes.some((p) => fs.existsSync(p) && fs.realpathSync.native(p) === hookFile),
-      `Default install adds the pre-push hook include to the (isolated) global git config: ${gitIncludes}`
+      fs.existsSync(path.join(appHome, "git", "herdr-keep.gitconfig")),
+      "Default install writes the pre-push hook file that Herdr-launched agents include"
+    );
+    assert.equal(
+      fs.existsSync(baseTestEnv.GIT_CONFIG_GLOBAL),
+      false,
+      "Default install leaves the global git config untouched"
     );
     console.log("PASS Install-1: Tier 1 GitHub Release prebuilt download + SHA256 + binary verification");
   }

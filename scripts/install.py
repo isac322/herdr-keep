@@ -285,8 +285,8 @@ def render_git_hook_config(hook_exe: str) -> str:
     )
     escaped = command.replace("\\", "\\\\").replace('"', '\\"')
     return (
-        "# Managed by herdr-keep: records branches pushed from Herdr terminals so their PRs can settle the\n"
-        "# thread. Remove with `scripts/install.py --git-hooks off` or `scripts/uninstall.py`.\n"
+        "# Managed by herdr-keep: records branches pushed by agents Herdr launches (Claude Code, Codex), which\n"
+        "# include this file through GIT_CONFIG_* in their own environment. Nothing includes it globally.\n"
         f'[hook "{GIT_HOOK_NAME}"]\n'
         "\tevent = pre-push\n"
         f'\tcommand = "{escaped}"\n'
@@ -328,55 +328,43 @@ def install_git_hook(
     ledger: dict,
     rollback: RollbackManager | None = None,
 ) -> str | None:
-    """Writes <app-home>/git/herdr-keep.gitconfig and adds one `include.path` line for it to the global git
-    config. Returns a warning when the include could not be added automatically."""
-    git_bin = shutil.which("git")
+    """Writes <app-home>/git/herdr-keep.gitconfig, which only agents Herdr launches include (through GIT_CONFIG_*
+    in their environment). The user's git config is not touched; an include an earlier version added to the
+    global config is removed again. Returns a warning when that old include could not be removed."""
     include_file = app_home / GIT_HOOK_REL
     if rollback:
         rollback.track_dir(include_file.parent)
     include_file.parent.mkdir(parents=True, exist_ok=True)
     write_text_tracked(include_file, render_git_hook_config(hook_exe), rollback)
-    ledger["gitHookInclude"] = str(include_file)
-    manual = (
-        f"add `[include] path = {include_file}` to your global git config "
-        f"(Home Manager: programs.git.includes = [ {{ path = \"{include_file}\"; }} ])"
-    )
-    if not git_bin:
-        return f"git not found; to track pushed PRs, {manual}"
-    if str(include_file) in git_global_include_paths(git_bin):
+    warning = remove_legacy_git_hook_include(ledger, rollback)
+    ledger["gitHookFile"] = str(include_file)
+    return warning
+
+
+def remove_legacy_git_hook_include(ledger: dict, rollback: RollbackManager | None = None) -> str | None:
+    """Removes the global `include.path` line v0.1.15 added (recorded as `gitHookInclude` in the ledger)."""
+    include_file = ledger.get("gitHookInclude")
+    if not include_file:
         return None
-    target = git_global_config_target()
-    if target.is_symlink():
-        return f"{target} is a symlink (managed elsewhere), left untouched; {manual}"
     if rollback:
-        rollback.snapshot_file(target)
-    if not target.exists():
-        ledger["gitConfigCreated"] = str(target)
-    proc = subprocess.run(
-        [git_bin, "config", "--global", "--add", "include.path", str(include_file)],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        return f"could not update {target} ({proc.stderr.strip()}); {manual}"
+        rollback.snapshot_file(git_global_config_target())
+    removed = remove_git_hook_include(shutil.which("git"), include_file, ledger.get("gitConfigCreated"))
+    ledger.pop("gitHookInclude", None)
+    ledger.pop("gitConfigCreated", None)
+    if not removed:
+        return f"remove `[include] path = {include_file}` from your global git config; it is no longer needed"
     return None
 
 
 def uninstall_git_hook(app_home: Path, ledger: dict, rollback: RollbackManager | None = None) -> str | None:
-    include_file = ledger.get("gitHookInclude") or str(app_home / GIT_HOOK_REL)
-    if rollback:
-        rollback.snapshot_file(git_global_config_target())
-    removed = remove_git_hook_include(shutil.which("git"), include_file, ledger.get("gitConfigCreated"))
-    path = Path(include_file)
+    warning = remove_legacy_git_hook_include(ledger, rollback)
+    path = Path(ledger.get("gitHookFile") or app_home / GIT_HOOK_REL)
     if path.is_file():
         if rollback:
             rollback.snapshot_file(path)
         path.unlink()
-    ledger.pop("gitHookInclude", None)
-    ledger.pop("gitConfigCreated", None)
-    if not removed:
-        return f"remove `[include] path = {include_file}` from your global git config manually"
-    return None
+    ledger.pop("gitHookFile", None)
+    return warning
 
 
 def verify_daemon_binary(

@@ -103,8 +103,8 @@ def git_global_config_target() -> Path:
 
 
 def remove_git_hook_include(git_bin: str | None, include_file: str, created_config: str | None = None) -> bool:
-    """Removes exactly the `include.path = <include_file>` entry the installer added to the global git config.
-    A config file the installer itself created is deleted again once that entry was its only content."""
+    """Removes exactly the `include.path = <include_file>` entry v0.1.15 added to the global git config. A config
+    file that version itself created is deleted again once that entry was its only content."""
     if not git_bin:
         return True
     listed = subprocess.run(
@@ -191,12 +191,13 @@ def main() -> int:
     for script_name in ("herdr-keepd", "herdr-keepd.exe", "herdr-hook-json.sh", "herdr-hook-json.py", "herdr-record-session.sh"):
         (app_home / "bin" / script_name).unlink(missing_ok=True)
 
-    git_hook_file = ledger.get("gitHookInclude") or str(app_home / "git" / "herdr-keep.gitconfig")
-    if not remove_git_hook_include(shutil.which("git"), git_hook_file, ledger.get("gitConfigCreated")):
+    legacy_include = ledger.get("gitHookInclude")
+    if legacy_include and not remove_git_hook_include(shutil.which("git"), legacy_include, ledger.get("gitConfigCreated")):
         print(
-            f"WARN: remove `[include] path = {git_hook_file}` from your global git config manually.",
+            f"WARN: remove `[include] path = {legacy_include}` from your global git config manually.",
             file=sys.stderr,
         )
+    git_hook_file = ledger.get("gitHookFile") or legacy_include or str(app_home / "git" / "herdr-keep.gitconfig")
     Path(git_hook_file).unlink(missing_ok=True)
     git_hook_dir = app_home / "git"
     if git_hook_dir.is_dir() and not any(git_hook_dir.iterdir()):
@@ -239,7 +240,7 @@ def main() -> int:
                     write_json(codex_hooks_path, codex_hooks)
 
     if args.daemon_only:
-        for k in ("daemonBin", "daemonSource", "geminiHooksBackup", "geminiHooksExisted", "codexHooksBackup", "codexHooksExisted", "gitHookInclude", "gitConfigCreated"):
+        for k in ("daemonBin", "daemonSource", "geminiHooksBackup", "geminiHooksExisted", "codexHooksBackup", "codexHooksExisted", "gitHookFile", "gitHookInclude", "gitConfigCreated"):
             ledger.pop(k, None)
         if ledger.get("mods"):
             write_json(ledger_path, ledger)

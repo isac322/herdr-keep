@@ -150,6 +150,36 @@ pub struct CoreClient {
     rpc_conn: Mutex<Option<RpcConn>>,
     doc_write_lock: Mutex<()>,
     updates: broadcast::Sender<CoreUpdate>,
+    /// The latest push command (`git push`, `gh pr create`) each terminal showed as its foreground program or
+    /// shell title: when it started and, once the terminal showed something else, when it ended. Pushes seen in
+    /// git reflogs use it to tell apart tabs that share a worktree.
+    push_commands: std::sync::Mutex<HashMap<String, (i64, Option<i64>)>>,
+}
+
+/// Whether a foreground argv or the words of a shell title (the typed command line) run `git push` or
+/// `gh pr create`.
+pub fn is_push_command(words: &[&str]) -> bool {
+    let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string();
+    words.iter().enumerate().any(|(i, w)| {
+        let rest = &words[i + 1..];
+        match base(w).as_str() {
+            "git" => {
+                let mut it = rest.iter();
+                while let Some(arg) = it.next() {
+                    match *arg {
+                        "-C" | "-c" => {
+                            it.next();
+                        }
+                        a if a.starts_with('-') => {}
+                        a => return a == "push",
+                    }
+                }
+                false
+            }
+            "gh" => rest.windows(2).any(|p| p == ["pr", "create"]),
+            _ => false,
+        }
+    })
 }
 
 enum RpcCallError {
@@ -246,7 +276,49 @@ impl CoreClient {
             rpc_conn: Mutex::new(None),
             doc_write_lock: Mutex::new(()),
             updates,
+            push_commands: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// `(start, end)` of the latest push command terminal `addr` showed; `end` is `None` while it still runs.
+    pub fn last_push_command(&self, addr: &str) -> Option<(i64, Option<i64>)> {
+        self.push_commands.lock().unwrap().get(addr).copied()
+    }
+
+    fn note_push_command(&self, addr: &str, kind: &str, data: Option<&Value>) {
+        let Some(data) = data else {
+            return;
+        };
+        let words: Vec<String> = match kind {
+            "foreground" => data
+                .get("argv")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            "title" => data
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|t| {
+                    t.split(|c: char| c.is_whitespace() || ";&|()".contains(c))
+                        .filter(|w| !w.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => return,
+        };
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let now = crate::store::now_ms();
+        let mut seen = self.push_commands.lock().unwrap();
+        if is_push_command(&refs) {
+            seen.insert(addr.to_string(), (now, None));
+        } else if let Some((_, end @ None)) = seen.get_mut(addr) {
+            *end = Some(now);
+        }
     }
 
     pub fn subscribe_updates(&self) -> broadcast::Receiver<CoreUpdate> {
@@ -1165,6 +1237,15 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
         .unwrap_or("");
     if kind == "heartbeat" || kind == "doc" || kind == "size" {
         return false;
+    }
+    if kind == "foreground" || kind == "title" {
+        let addr = params.get("terminal").and_then(|t| {
+            t.as_str()
+                .or_else(|| t.get("address").and_then(|a| a.as_str()))
+        });
+        if let Some(addr) = addr {
+            client.note_push_command(addr, kind, params.get("data"));
+        }
     }
 
     if let Some(term_val) = params.get("terminal") {
@@ -2624,5 +2705,35 @@ mod tests {
         let snap1 = client.snapshot().await;
         assert_eq!(snap1.doc_version, Some(6));
         assert!(snap1.spaces[0].tabs[0].settled);
+    }
+
+    #[test]
+    fn push_commands_are_recognized_from_argv_and_titles() {
+        for words in [
+            vec!["git", "push"],
+            vec![
+                "/usr/bin/git",
+                "-C",
+                "../wt",
+                "-c",
+                "x=y",
+                "push",
+                "-u",
+                "origin",
+                "feat",
+            ],
+            vec!["gh", "pr", "create", "--fill"],
+            vec!["cd", "..", "git", "push", "-q"],
+        ] {
+            assert!(is_push_command(&words), "{words:?}");
+        }
+        for words in [
+            vec!["git", "commit", "-m", "push", "it"],
+            vec!["git", "-C", "push", "status"],
+            vec!["gh", "pr", "view"],
+            vec!["zsh", "-l"],
+        ] {
+            assert!(!is_push_command(&words), "{words:?}");
+        }
     }
 }

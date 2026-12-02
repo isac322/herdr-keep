@@ -12,7 +12,9 @@ use crate::store::{now_ms, MutationPolicy, Store};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
-use crate::workers::pending_prs::{summarize_pending, TabPendingSummary};
+use crate::workers::pending_prs::{
+    parse_worktree_heads, pick_push_tab, summarize_pending, PushTabCandidate, TabPendingSummary,
+};
 use crate::workers::reconciler::{
     delete_local_thread_locked, normalize_pane_status, reconcile_local_once,
     resume_local_thread_locked, sync_tab_settled_in_doc_value, unload_local_thread_locked,
@@ -95,6 +97,93 @@ fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> 
         s.as_str(),
         "working" | "pending_approval" | "awaiting_input"
     )
+}
+
+/// Ties pushes seen in remote-tracking reflogs to the tab that made them and records them as pending PRs.
+/// Pushes the `pre-push` hook already recorded (exactly, by terminal) are skipped.
+async fn attribute_observed_pushes(
+    store: &Store,
+    core_client: &CoreClient,
+    git_pr: &GitPrWorker,
+    tab_locks: &TabLockRegistry,
+) {
+    let pushes = git_pr.take_observed_pushes();
+    if pushes.is_empty() || !pending_prs_needed(&store.get_settings_map().unwrap_or_default()) {
+        return;
+    }
+    let snap = core_client.snapshot().await;
+    let threads = store.list_threads().unwrap_or_default();
+    let recorded = store.list_pending_prs().unwrap_or_default();
+    let mut tabs = Vec::new();
+    for sp in snap.spaces.iter().filter(|sp| sp.machine.is_none()) {
+        for tab in &sp.tabs {
+            let Some(thread) = threads.get(&tab.id) else {
+                continue;
+            };
+            let panes: Vec<&CorePane> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
+            let cwds: Vec<String> = panes
+                .iter()
+                .map(|p| canonical_existing_path_for_compare(&p.cwd))
+                .filter(|c| !c.is_empty())
+                .collect();
+            if cwds.is_empty() {
+                continue;
+            }
+            tabs.push(PushTabCandidate {
+                tab_id: tab.id.clone(),
+                created_at: thread.created_at,
+                cwds,
+                busy: panes.iter().any(|p| is_pane_busy(p, &snap.terminals)),
+                push_command: panes
+                    .iter()
+                    .filter_map(|p| p.terminal.as_deref())
+                    .filter_map(|addr| core_client.last_push_command(addr))
+                    .map(|(start, end)| (start, end.unwrap_or_else(now_ms)))
+                    .max(),
+            });
+        }
+    }
+    let mut worktrees: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut retry = Vec::new();
+    for push in pushes {
+        let already = recorded
+            .iter()
+            .any(|r| r.repo == push.repo && r.branch == push.branch && r.shas.contains(&push.sha));
+        if already {
+            continue;
+        }
+        if !worktrees.contains_key(&push.common_dir) {
+            let git_dir = format!("--git-dir={}", push.common_dir);
+            let heads = run_git_async(
+                Some(Path::new(&push.common_dir)),
+                &[&git_dir, "worktree", "list", "--porcelain"],
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_worktree_heads(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(path, head)| (canonical_existing_path_for_compare(&path), head))
+            .collect();
+            worktrees.insert(push.common_dir.clone(), heads);
+        }
+        let Some(tab_id) = pick_push_tab(&push.sha, push.at, &worktrees[&push.common_dir], &tabs)
+        else {
+            continue;
+        };
+        let Some(_guard) = tab_locks.try_lock(&tab_id) else {
+            retry.push(push);
+            continue;
+        };
+        if let Err(e) =
+            store.record_pending_push(&tab_id, &push.repo, &push.branch, &push.sha, push.at)
+        {
+            tracing::warn!(error = %e, tab_id, "failed to record observed push");
+        }
+    }
+    git_pr.requeue_observed_pushes(retry);
 }
 
 fn prune_single_prunable_worktree_admin(main_repo: &str, top_path: &str) -> bool {
@@ -971,6 +1060,8 @@ pub fn spawn_background_loop(
                 let s_due = outcome.shell_cleanup_due_at;
                 let m_due = outcome.missing_prune_due_at;
                 let lc_due = outcome.live_claim_due_at;
+                // After the reconcile ingested `pre-push` hook labels, so hook-recorded pushes are skipped.
+                attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
                 let dl = evaluate_deadlines_with_ctx(
                     &store,
                     &core_client,
@@ -1050,6 +1141,10 @@ pub fn spawn_background_loop(
                 }
                 _ = wake_notify.notified() => {
                     trigger = "wake";
+                    next_force_git = false;
+                }
+                _ = git_pr.push_notify.notified() => {
+                    trigger = "git_push";
                     next_force_git = false;
                 }
                 ev = core_rx.recv() => {
