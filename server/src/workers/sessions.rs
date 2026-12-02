@@ -984,7 +984,10 @@ pub fn discover_session_filtered(
         }
     } else if agent == "omp" || agent == "omo" {
         let clean = clean_display_path(&target_cwd);
-        let trimmed = clean.trim_matches(['/', '\\']).replace(['/', '\\'], "-");
+        let trimmed = clean.trim_matches(['/', '\\']).replace(
+            |c| matches!(c, '/' | '\\') || (cfg!(windows) && c == ':'),
+            "-",
+        );
         let enc = format!("--{}--", trimmed);
         let base = home
             .join(format!(".{}", agent))
@@ -1621,6 +1624,8 @@ mod tests {
                 .trim_matches(['/', '\\'])
                 .replace(['/', '\\'], "-")
         );
+        #[cfg(windows)]
+        let omp_enc = omp_enc.replace(':', "-");
         let omp_dir = home_dir_tmp.join(".omp/agent/sessions").join(omp_enc);
         fs::create_dir_all(&omp_dir).unwrap();
 

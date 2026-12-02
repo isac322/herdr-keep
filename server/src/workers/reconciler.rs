@@ -6680,7 +6680,7 @@ mod tests {
         assert_eq!(rec_manual.live_session_id.as_deref(), Some("claim-sid-123"));
         assert_eq!(
             rec_manual.live_session_file.as_deref(),
-            Some(session_file.to_string_lossy().as_ref())
+            Some(clean_display_path(&session_file).as_str())
         );
 
         let rec_num = store.get_thread("tb-num").unwrap().unwrap();
