@@ -1,5 +1,5 @@
-use crate::domain::project::canonical_project_identity;
-use crate::domain::settings::{normalize_override_key, normalize_stored_setting_entry};
+use crate::domain::path::verified_folder_key;
+use crate::domain::settings::normalize_stored_setting_entry;
 use crate::domain::thread::ThreadState;
 use crate::domain::DomainError;
 use crate::protocol::domain::{
@@ -1170,14 +1170,21 @@ impl Store {
         let _g = span.enter();
         let (conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
-        let mut stmt = conn.prepare_cached(
-            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd FROM git_cache WHERE cwd = ?1",
-        )?;
-        let found = stmt
-            .query_row(params![cwd], Self::row_to_git_record)
-            .optional()?;
+        let found = Self::get_git_cache_conn(&conn, cwd)?;
         span.record("found", found.is_some());
         Ok(found)
+    }
+
+    fn get_git_cache_conn(
+        conn: &Connection,
+        cwd: &str,
+    ) -> Result<Option<GitInfoRecord>, StoreError> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd FROM git_cache WHERE cwd = ?1",
+            )?
+            .query_row(params![cwd], Self::row_to_git_record)
+            .optional()?)
     }
 
     fn row_to_pr_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrInfoRecord> {
@@ -1493,27 +1500,22 @@ impl Store {
         core_id: &str,
         target_key: Option<&str>,
         events: Option<&EventBus>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         // Resolve paths before taking the write lock. A directory lookup may block
         // on a mount, and most scans have nothing to migrate.
         let projects = self.list_projects()?;
         let mut aliases = BTreeMap::new();
         for project in projects.values() {
-            let Some((key, folder)) = canonical_project_identity(&project.folder) else {
+            let Some(folder) = verified_folder_key(&project.folder) else {
                 continue;
             };
+            let key = format!("local::{folder}");
             if key != project.key && target_key.is_none_or(|target| target == key) {
-                let Ok(source) = fs::canonicalize(&project.folder) else {
-                    continue;
-                };
-                if !fs::canonicalize(&folder).is_ok_and(|resolved| source == resolved) {
-                    continue;
-                }
                 aliases.insert(project.key.as_str(), (key, folder));
             }
         }
         if aliases.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let (mut conn, _) = self.lock_timed();
@@ -1563,6 +1565,23 @@ impl Store {
             tx.execute("DELETE FROM projects WHERE key = ?1", [alias_key])?;
             tx.execute("DELETE FROM deleted_projects WHERE key = ?1", [&key])?;
             Self::write_project_row_tx(&tx, &survivor)?;
+            if let Some(mut git) = Self::get_git_cache_conn(&tx, &alias.folder)? {
+                if git.canonical_cwd.as_deref() != Some(&survivor.folder) {
+                    git.canonical_cwd = Some(survivor.folder.clone());
+                    Self::write_git_cache_row(&tx, &git)?;
+                    let git_key = format!("local::{}", git.cwd);
+                    let payload = serde_json::to_value(git)?;
+                    let seq =
+                        Self::append_event_tx(&tx, "upsert_git_cache", &git_key, &payload, ts)?;
+                    emitted.push(EventLogEntry {
+                        seq,
+                        kind: "upsert_git_cache".into(),
+                        entity_id: git_key,
+                        payload,
+                        created_at: ts,
+                    });
+                }
+            }
             for (kind, entity_id, payload) in [
                 ("remove_project", alias_key, json!({ "key": alias_key })),
                 (
@@ -1591,7 +1610,7 @@ impl Store {
             Self::publish_event_under_lock(events, core_id, &event);
             cache.push_event(event);
         }
-        Ok(())
+        Ok(!migrated.is_empty())
     }
 
     fn migrate_project_settings(
@@ -1634,7 +1653,6 @@ impl Store {
             } else if value.is_object() {
                 // Capture the rules after path normalization and before deleting the
                 // aliases. The cleanup resolver prefers a local:: key to a bare path.
-                let normalized = normalize_stored_setting_entry(setting, value.clone());
                 let keys: HashSet<_> = migrated
                     .values()
                     .flat_map(|target| {
@@ -1645,18 +1663,25 @@ impl Store {
                     })
                     .collect();
                 let overrides = value.as_object_mut().unwrap();
-                overrides.retain(|key, _| {
-                    let rewritten = normalize_override_key(key)
-                        .is_some_and(|normalized_key| keys.contains(normalized_key.as_str()));
-                    dirty |= rewritten;
+                let mut aliases = Map::new();
+                overrides.retain(|key, rule| {
+                    let (prefix, folder) = key.split_once("::").unwrap_or(("", key.as_str()));
+                    let rewritten =
+                        verified_folder_key(folder).is_some_and(|resolved| match prefix {
+                            "" => keys.contains(resolved.as_str()),
+                            "local" => keys.contains(format!("local::{resolved}").as_str()),
+                            _ => false,
+                        });
+                    if rewritten {
+                        aliases.insert(key.clone(), rule.clone());
+                    }
                     !rewritten
                 });
-                if let Some(Value::Object(normalized)) = normalized {
-                    overrides.extend(
-                        normalized
-                            .into_iter()
-                            .filter(|(key, _)| keys.contains(key.as_str())),
-                    );
+                dirty = !aliases.is_empty();
+                if let Some(Value::Object(normalized)) =
+                    normalize_stored_setting_entry(setting, Value::Object(aliases))
+                {
+                    overrides.extend(normalized);
                 }
             }
             if dirty {
@@ -2955,6 +2980,8 @@ impl Store {
 mod tests {
     use super::*;
     use crate::config::write_atomic_private;
+    #[cfg(unix)]
+    use crate::domain::project::canonical_project_identity;
     use tempfile::TempDir;
 
     #[cfg(unix)]
@@ -2989,6 +3016,13 @@ mod tests {
             .unwrap();
         store
             .upsert_project(&make_project(alias_key.clone(), alias_folder, true, 1))
+            .unwrap();
+        store
+            .upsert_git_cache(&GitInfoRecord {
+                cwd: alias.to_str().unwrap().into(),
+                checked_at: now_ms(),
+                ..Default::default()
+            })
             .unwrap();
         let override_alias = root.join("b-alias-without-project");
         let override_key = format!("local::{}", override_alias.display());
@@ -3025,6 +3059,15 @@ mod tests {
         assert_eq!(project.name, "Saved");
         assert_eq!(project.color.as_deref(), Some("#abcdef"));
         assert_eq!((project.created_at, project.sort_order), (1, 1));
+        assert_eq!(
+            store
+                .get_git_cache(alias.to_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .canonical_cwd
+                .as_deref(),
+            real.to_str(),
+        );
         let settings = store.get_settings_map().unwrap();
         assert_eq!(settings["projectOrder"], json!([&real_key]));
         assert_eq!(cleanup_rule(&settings), previous_rule);
@@ -3034,7 +3077,7 @@ mod tests {
         );
         assert!(!store.list_deleted_projects().unwrap().contains(&alias_key));
         let after = store.head_seq().unwrap();
-        assert_eq!(after - before, 3);
+        assert_eq!(after - before, 4);
         store.reconcile_project_aliases("test", None, None).unwrap();
         assert_eq!(store.head_seq().unwrap(), after);
 

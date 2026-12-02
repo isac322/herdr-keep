@@ -5565,6 +5565,7 @@ export async function removeProject(
       }
     }
   }
+  if (targetSpaces.length > 0 && proj?.persistedKey && !getState().projects[pKey]) return false;
 
   mutateUi((u) => {
     if (u.projectFilter === projectKey || u.projectFilter === pKey) {

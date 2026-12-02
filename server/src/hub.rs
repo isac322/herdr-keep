@@ -1802,7 +1802,7 @@ impl Hub {
                 let alias_core = core_id.clone();
                 let alias_key = key.clone();
                 let alias_events = self.events.clone();
-                tokio::task::spawn_blocking(move || {
+                let migrated_alias = tokio::task::spawn_blocking(move || {
                     alias_store.reconcile_project_aliases(
                         &alias_core,
                         Some(&alias_key),
@@ -1860,6 +1860,20 @@ impl Hub {
                         |pctx| {
                             let mut spec_tx = spec.clone();
                             spec_tx.default_sort_order = pctx.next_sort_order;
+                            if migrated_alias {
+                                if spec_tx.custom_name == Some(false) {
+                                    spec_tx.custom_name = None;
+                                }
+                                if spec_tx.custom_color == Some(false)
+                                    && pctx
+                                        .existing
+                                        .as_ref()
+                                        .is_some_and(|project| project.custom_color)
+                                {
+                                    spec_tx.color = None;
+                                    spec_tx.custom_color = None;
+                                }
+                            }
                             let Some(next) = apply_project_upsert(
                                 pctx.existing.as_ref(),
                                 pctx.is_deleted,
@@ -4190,16 +4204,17 @@ mod tests {
         );
         let codec = codec_for(1).unwrap();
 
-        for (case, register_first, create_first) in [
-            ("existing-link", false, false),
-            ("moved-folder", true, true),
-            ("missing-folder", true, false),
+        for (case, register_first, create_first, old_client) in [
+            ("existing-link", false, false, false),
+            ("moved-folder", true, true, false),
+            ("missing-folder", true, false, false),
+            ("old-client", true, true, true),
         ] {
             let parent = root.join(case);
             std::fs::create_dir(&parent).unwrap();
             let old = parent.join("old");
             let new = parent.join("new");
-            let register = |path: &std::path::Path, name: Option<&str>| {
+            let register = |path: &std::path::Path, name: Option<&str>, legacy_defaults| {
                 hub.execute_local_json(
                     codec.as_ref(),
                     "core-local".into(),
@@ -4207,9 +4222,11 @@ mod tests {
                         target: TargetSpec::default(),
                         folder: path.to_string_lossy().into_owned(),
                         name: name.map(str::to_string),
-                        custom_name: name.map(|_| true),
-                        color: name.map(|_| "#abcdef".into()),
-                        custom_color: name.map(|_| true),
+                        custom_name: name.map(|_| true).or(legacy_defaults),
+                        color: name
+                            .map(|_| "#abcdef".into())
+                            .or_else(|| legacy_defaults.map(|_| "#123456".into())),
+                        custom_color: name.map(|_| true).or(legacy_defaults),
                         allow_home_git: false,
                     },
                 )
@@ -4218,7 +4235,7 @@ mod tests {
                 std::fs::create_dir(&old).unwrap();
             }
             if register_first {
-                register(&old, Some("Saved name")).await.unwrap();
+                register(&old, Some("Saved name"), None).await.unwrap();
             }
             if create_first {
                 std::fs::rename(&old, &new).unwrap();
@@ -4227,8 +4244,10 @@ mod tests {
             }
             std::os::unix::fs::symlink(&new, &old).unwrap();
             assert_eq!(old.canonicalize().unwrap(), new);
-            let registered = register(&old, None).await.unwrap();
-            register(&new, None).await.unwrap();
+            let registered = register(&new, None, old_client.then_some(false))
+                .await
+                .unwrap();
+            register(&old, None, None).await.unwrap();
 
             let projects = store.list_projects().unwrap();
             let project_key = registered["project"]["key"].as_str().unwrap();
@@ -4263,7 +4282,7 @@ mod tests {
             assert!(!workspace.is_git);
             assert_eq!(workspace.root, new.to_string_lossy());
         }
-        assert_eq!(store.list_projects().unwrap().len(), 3);
+        assert_eq!(store.list_projects().unwrap().len(), 4);
     }
 
     #[tokio::test]

@@ -1330,9 +1330,10 @@ pub async fn reconcile_local_once(
                         aliases_scanned = true;
                         state.last_project_alias_scan_at = now;
                         match store.reconcile_project_aliases(core_id, None, Some(events)) {
-                            Ok(()) => {
+                            Ok(true) => {
                                 cur_projects = store.list_projects().unwrap_or(cur_projects);
                             }
+                            Ok(false) => {}
                             Err(error) => {
                                 tracing::warn!(%error, "project path reconciliation failed");
                             }

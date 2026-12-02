@@ -79,6 +79,15 @@ pub fn canonical_folder_key(raw: &str) -> Option<String> {
     (!resolved.is_empty()).then_some(resolved)
 }
 
+/// A display key that can safely be used to identify an existing native path.
+pub(crate) fn verified_folder_key(raw: &str) -> Option<String> {
+    let native = fs::canonicalize(expand_tilde_nonempty(raw)?).ok()?;
+    let key = normalize_folder(&clean_display_path(&native));
+    fs::canonicalize(&key)
+        .is_ok_and(|resolved| resolved == native)
+        .then_some(key)
+}
+
 /// Canonicalizes an existing path for equality comparisons (resolving symlinks and Windows ASCII case).
 pub fn canonical_existing_path_for_compare(p: &str) -> String {
     let trimmed = p.trim();
