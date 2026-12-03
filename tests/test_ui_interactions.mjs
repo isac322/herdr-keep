@@ -6867,10 +6867,12 @@ console.log(
 // --- (18) keep-subtabs, 3-button Cascade Settle confirm, Distilled V2 sidebar & hdr-reattach ---
 {
   const savedTerminals = host.terminals;
+  const savedPanes = host.panes.map((p) => ({ ...p }));
+  const savedAgents = Array.isArray(host.agents) ? host.agents.map((a) => ({ ...a })) : host.agents;
   const savedFocused = { ...host.focused };
   try {
     host.terminals = [
-      { address: "t1", cwd: "/tmp/proj-a", state: "running" },
+      { address: "term1", cwd: "/tmp/proj-a", status: "idle", state: "running" },
       { address: "sub-a", cwd: "/tmp/proj-b", branch: "feat/x", state: "running" },
       { address: "sub-b", cwd: "/tmp/proj-a", branch: "wt/fix", state: "finished" },
     ];
@@ -6975,11 +6977,51 @@ console.log(
     );
     clickElement(cfTree, "confirm-secondary");
 
-    // Distilled V2 sidebar renders subCount + child badge & keeps unread at urgency 0 when uxGroupAttention=false
+    // Distilled V2 sidebar renders subCount + child badge & preserves working-parent child attention badge and compact height
+    core.unsettleThread("tb1");
+    host.terminals[0].status = "working";
+    for (const p of host.panes) {
+      if (p.tab === "tb1") p.status = "working";
+    }
+    if (Array.isArray(host.agents)) {
+      for (const a of host.agents) {
+        if (a.address === "term1") a.status = "working";
+      }
+    }
+    core.mutateState((d) => {
+      if (d.liveViews?.tb1) d.liveViews.tb1.ownStatus = "working";
+    });
     const { view: sbView, cx: sbCx } = mountView("keep-sidebar");
     const sbTree = sbView.render(sbCx);
     const sbTxt = collectText(sbTree).join(" ");
     assert.ok(sbTxt.includes("sub") || sbTxt.includes("하위"), "keep-sidebar renders N sub indicator");
+    assert.ok(
+      sbTxt.includes("Sub: Input") || sbTxt.includes("하위: 입력"),
+      "working parent with child awaiting approval/input shows child attention badge"
+    );
+    const compactWithChild = core.classifyThread(
+      { id: "tb1", name: "Main", active: true },
+      host.spaces[0],
+      core.getState().threads.tb1,
+      { ...core.getSettings(), uxCompactRows: true },
+      core.getState(),
+      host.panes.filter((p) => p.tab === "tb1"),
+      new Map(host.terminals.map((t) => [t.address, t])),
+      Date.now(),
+      new Map((host.agents || []).map((a) => [a.address, a]))
+    );
+    assert.equal(compactWithChild.isWorkingNow, true);
+    assert.equal(
+      sbView.cardRowHeight(compactWithChild, { ...core.getSettings(), uxCompactRows: true }),
+      58,
+      "cardRowHeight matches slimRow 58px height when uxCompactRows is true and children exist"
+    );
+    const compactWithoutChild = { ...compactWithChild, children: null };
+    assert.equal(
+      sbView.cardRowHeight(compactWithoutChild, { ...core.getSettings(), uxCompactRows: true }),
+      38,
+      "cardRowHeight returns 38px when uxCompactRows is true and no children exist"
+    );
 
     // hdr-reattach shows when detachedFromTab is present
     const { view: hdrView, cx: hdrCx } = mountView("keep-header");
@@ -6991,10 +7033,11 @@ console.log(
     cfView.close?.();
     sbView.close?.();
     hdrView.close?.();
-    core.unsettleThread("tb1");
     console.log("PASS (18): keep-subtabs, 3-button Cascade Settle confirm, Distilled V2 sidebar & hdr-reattach");
   } finally {
     host.terminals = savedTerminals;
+    host.panes = savedPanes;
+    host.agents = savedAgents;
     host.focused = savedFocused;
     core.mutateState((d) => {
       delete d.liveViews;

@@ -6179,8 +6179,10 @@ export function getEffectiveThreadView(tabId: string | null | undefined, st: Kee
   const views = (st || rawDomainState()).liveViews;
   if (!views || typeof views !== "object") return null;
   if (views[tabId]) return views[tabId];
-  const norm = normalizeTabId(tabId);
-  if (norm && views[norm]) return views[norm];
+  if (!String(tabId).includes("/")) {
+    const norm = normalizeTabId(tabId);
+    if (norm && views[norm]) return views[norm];
+  }
   return null;
 }
 

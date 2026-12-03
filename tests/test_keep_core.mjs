@@ -5032,6 +5032,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   const view = core.getEffectiveThreadView("tb1");
   assert.equal(view?.attentionSource, "child");
+  assert.equal(core.getEffectiveThreadView("devbox/tb1"), null, "remote tabId does not collide with local tb1");
   const shown = core.resolveShownTerminalContext();
   assert.equal(shown?.address, "sub-1");
   assert.equal(shown?.cwd, "/tmp/other-proj");

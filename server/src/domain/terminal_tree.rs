@@ -213,6 +213,17 @@ fn collect_snapshot_maps(snap: &CoreSnapshot) -> SnapshotTabMaps<'_> {
     (live_tab_space, pane_by_term)
 }
 
+pub fn detached_parent_tab_in_snapshot(
+    snap: &CoreSnapshot,
+    tab_id: &str,
+    term_id: &str,
+) -> Option<String> {
+    let (live_tab_space, pane_by_term) = collect_snapshot_maps(snap);
+    let parent_addr = snap.terminals.get(term_id)?.parent.as_deref()?;
+    let (root_tab, _) = resolve_root_tab_static(parent_addr, snap, &pane_by_term, &live_tab_space)?;
+    (root_tab != tab_id).then_some(root_tab)
+}
+
 pub fn descendant_terminals_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> Vec<String> {
     let (live_tab_space, pane_by_term) = collect_snapshot_maps(snap);
     let mut out = Vec::new();

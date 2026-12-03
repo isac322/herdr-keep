@@ -2606,16 +2606,27 @@ pub async fn reconcile_local_with_forest(
             }
         }
 
+        let fresh_snap = core_client.snapshot().await;
+        let fresh_threads = store.list_threads().unwrap_or(cur_threads);
+        let fresh_projects = store.list_projects().unwrap_or(cur_projects);
+        let fresh_git_cache = store.list_git_cache().unwrap_or(git_cache);
+        let fresh_now = now_ms();
         let settings_val = serde_json::Value::Object(settings.clone());
         let next_live_views = {
             let mut f = forest.write().await;
-            for (tid, rec) in &cur_threads {
+            for (tid, rec) in &fresh_threads {
                 if !rec.settled || rec.settled_active_anchor.is_none() {
                     f.clear_settled_children(tid);
                 }
             }
-            f.rebuild(&snap, &cur_threads, &cur_projects, &git_cache, now);
-            f.build_all_views(&cur_threads, &settings_val, now)
+            f.rebuild(
+                &fresh_snap,
+                &fresh_threads,
+                &fresh_projects,
+                &fresh_git_cache,
+                fresh_now,
+            );
+            f.build_all_views(&fresh_threads, &settings_val, fresh_now)
         };
         if next_live_views != state.last_live_views {
             state.last_live_views = next_live_views.clone();
@@ -2632,9 +2643,9 @@ pub async fn reconcile_local_with_forest(
         tracing::Span::current().record("finished_tabs", finished_tabs.len() as i64);
         let shared_ctx = if !did_git_pr_io && !did_enrich_io {
             Some(DeadlineEvalCtx {
-                snap,
+                snap: fresh_snap,
                 settings,
-                threads: cur_threads,
+                threads: fresh_threads,
             })
         } else {
             None
@@ -7154,5 +7165,91 @@ mod tests {
         );
         assert_eq!(snap2.session_file, sfile_str);
         assert!(snap2.session_file_exists);
+    }
+
+    #[tokio::test]
+    async fn reconciler_uses_fresh_store_and_preserves_settled_child_snapshot_across_skipped_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": repo.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Parent",
+                        "active": true,
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t-lead" } }
+                    }]
+                }]
+            }),
+            vec![
+                json!({ "address": "t-lead", "status": "idle", "state": "live", "cwd": repo.to_string_lossy() }),
+                json!({ "address": "t-child", "parent": "t-lead", "status": "working", "state": "live", "cwd": repo.to_string_lossy() }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let store = std::sync::Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb1".into(),
+                space_id: "sp1".into(),
+                title: "Parent".into(),
+                settled: true,
+                settled_at: Some(now_ms()),
+                settled_reason: Some("manual".into()),
+                settled_active_anchor: Some("child_working".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let events = EventBus::new(16);
+        let tab_locks = TabLockRegistry::default();
+        let forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
+        {
+            let mut f = forest.write().await;
+            let snap = core_client.snapshot().await;
+            let threads = store.list_threads().unwrap();
+            let projs = store.list_projects().unwrap();
+            let git = store.list_git_cache().unwrap();
+            f.rebuild(&snap, &threads, &projs, &git, now_ms());
+            f.record_settled_children("tb1");
+        }
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+        let mut rstate = ReconcileState::default();
+        // Hold tb1 lock so the main reconcile loop skips tb1 via try_lock (simulating concurrent ThreadSettle).
+        let _held_lock = tab_locks.lock("tb1").await;
+        reconcile_local_with_forest(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+            &forest,
+        )
+        .await;
+        let view = rstate
+            .last_live_views
+            .get("tb1")
+            .expect("live view built for skipped settled parent");
+        assert_eq!(view.effective_shelf, "settled");
+        assert!(
+            forest
+                .read()
+                .await
+                .child_signals_for_tab("tb1")
+                .has_active_children
+        );
     }
 }

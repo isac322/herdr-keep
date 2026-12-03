@@ -9,7 +9,8 @@ use crate::domain::settings::{
     validate_settings_patch,
 };
 use crate::domain::terminal_tree::{
-    has_active_descendants_in_snapshot, EffectiveThreadView, LiveTerminalForest,
+    detached_parent_tab_in_snapshot, has_active_descendants_in_snapshot, EffectiveThreadView,
+    LiveTerminalForest,
 };
 use crate::domain::thread::{
     apply_event, sanitize_preview_lines, validate_compound_resume_flags, ThreadEffect, ThreadEvent,
@@ -1172,6 +1173,12 @@ impl Hub {
                 let _tab_guard = self.tab_locks.lock(&tab_id).await;
                 self.refresh_live_forest().await;
                 let cs = self.core_client.snapshot().await;
+                if !cs.connected {
+                    return Err(RpcErr::new(
+                        "core_disconnected",
+                        "herdr-core is disconnected; cannot reattach child terminal",
+                    ));
+                }
                 let lead_term_id = cs
                     .panes
                     .iter()
@@ -1183,27 +1190,15 @@ impl Hub {
                             format!("Thread {} has no live terminal to reattach", tab_id),
                         )
                     })?;
-                let has_parent = cs
-                    .terminals
-                    .get(&lead_term_id)
-                    .and_then(|t| t.parent.as_ref())
-                    .is_some();
-                if !has_parent {
-                    return Err(RpcErr::new(
-                        "invalid_params",
-                        format!("Thread {} is not a detached child terminal", tab_id),
-                    ));
-                }
-                let mut clear_labels = BTreeMap::new();
-                clear_labels.insert("herdr.space".into(), String::new());
-                clear_labels.insert("herdr.tab".into(), String::new());
-                let _ = self
-                    .core_client
-                    .label_terminal(&lead_term_id, clear_labels)
-                    .await;
+                let _parent_tab = detached_parent_tab_in_snapshot(&cs, &tab_id, &lead_term_id)
+                    .ok_or_else(|| {
+                        RpcErr::new(
+                            "invalid_params",
+                            format!("Thread {} has no live parent thread to reattach to", tab_id),
+                        )
+                    })?;
                 let tid_bare = normalize_tab_id(&tab_id);
-                let _ = self
-                    .core_client
+                self.core_client
                     .update_herdr_app_doc(|existed, val| {
                         if !existed {
                             return Ok(((), false));
@@ -1250,10 +1245,18 @@ impl Hub {
                         }
                         Ok(((), changed))
                     })
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e))?;
+                let mut clear_labels = BTreeMap::new();
+                clear_labels.insert("herdr.space".into(), String::new());
+                clear_labels.insert("herdr.tab".into(), String::new());
+                let _ = self
+                    .core_client
+                    .label_terminal(&lead_term_id, clear_labels)
                     .await;
-                let _ =
-                    self.store
-                        .delete_thread_with_bus(&core_id, &tab_id, false, Some(&self.events));
+                self.store
+                    .delete_thread_with_bus(&core_id, &tab_id, false, Some(&self.events))
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 self.publish_local_live_views(&core_id).await;
                 self.scheduler_notify.notify_one();
                 Ok(json!({ "reattached": true, "terminal": lead_term_id }))
@@ -5477,5 +5480,98 @@ mod tests {
             .calls
             .iter()
             .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-child")));
+    }
+
+    #[tokio::test]
+    async fn test_reattach_child_rejects_orphaned_parent_and_succeeds_for_live_parent() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": tmp.path().to_string_lossy(),
+                    "tabs": [
+                        {
+                            "id": "tb-parent",
+                            "name": "Parent",
+                            "root": { "id": "p1", "type": "block", "content": { "terminal": "t-parent" } }
+                        },
+                        {
+                            "id": "tb-orphan",
+                            "name": "Orphan Detached",
+                            "root": { "id": "p2", "type": "block", "content": { "terminal": "t-orphan" } }
+                        },
+                        {
+                            "id": "tb-det",
+                            "name": "Detached Child",
+                            "root": { "id": "p3", "type": "block", "content": { "terminal": "t-det" } }
+                        }
+                    ]
+                }]
+            }),
+            vec![
+                json!({ "address": "t-parent", "status": "idle", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-orphan", "parent": "t-missing-parent", "status": "working", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-det", "parent": "t-parent", "status": "working", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+            ],
+        );
+        core_client.refresh_all().await.expect("refresh mock core");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        for (id, title) in [
+            ("tb-orphan", "Orphan Detached"),
+            ("tb-det", "Detached Child"),
+        ] {
+            store
+                .upsert_thread(&ThreadRecord {
+                    id: id.into(),
+                    space_id: "sp1".into(),
+                    title: title.into(),
+                    last_status: "working".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let codec2 = codec_for(2).expect("v2");
+
+        // Rejects orphaned child whose parent does not resolve to a live tab; SQLite row stays intact.
+        let orphan_err = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadReattachChild {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-orphan".into(),
+                },
+            )
+            .await
+            .expect_err("reattaching child without live parent must fail");
+        assert_eq!(orphan_err.code, "invalid_params");
+        assert!(store.get_thread("tb-orphan").unwrap().is_some());
+
+        // Succeeds for detached child with live parent: removes tab from docs.json & deletes thread row.
+        let ok_res = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadReattachChild {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-det".into(),
+                },
+            )
+            .await
+            .expect("valid reattach succeeds");
+        assert_eq!(ok_res["reattached"], json!(true));
+        assert!(store.get_thread("tb-det").unwrap().is_none());
+        let doc_tabs = mock.state.lock().unwrap().doc["spaces"][0]["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        assert!(!doc_tabs.iter().any(|t| t == "tb-det"));
     }
 }

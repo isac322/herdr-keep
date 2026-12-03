@@ -529,7 +529,9 @@ export default class KeepSidebar extends View {
   }
 
   cardRowHeight(item: ClassifiedThread, s: KeepSettings): number {
-    if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) return 38;
+    if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
+      return (item.children?.total || 0) > 0 ? 58 : 38;
+    }
     return (item.twoLine ?? isTwoLineCard(item)) ? 62 : 84;
   }
 
@@ -1015,20 +1017,6 @@ export default class KeepSidebar extends View {
           });
       }
       rightSlot = settlePill;
-    } else if (item.isWorkingNow) {
-      const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
-      rightSlot = h_flex()
-        .h(20)
-        .gap(4)
-        .items_center()
-        .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
-        .child(
-          div()
-            .text_size(UI.fsSub)
-            .font_medium()
-            .text_color(c.working)
-            .child(workDur || t("badge.shortWork"))
-        );
     } else if (!item.isBlocked && (item.children?.attention || 0) > 0) {
       rightSlot = h_flex()
         .h(20)
@@ -1043,6 +1031,20 @@ export default class KeepSidebar extends View {
         .items_center()
         .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
         .child(div().text_size(UI.fsSub).font_semibold().text_color(c.error).child(t("sidebar.childFailedBadge")));
+    } else if (item.isWorkingNow) {
+      const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
+        .child(
+          div()
+            .text_size(UI.fsSub)
+            .font_medium()
+            .text_color(c.working)
+            .child(workDur || t("badge.shortWork"))
+        );
     } else if ((item.children?.working || 0) > 0) {
       rightSlot = h_flex()
         .h(20)
@@ -1387,6 +1389,20 @@ export default class KeepSidebar extends View {
           onClick: () => requestSettleThread(item.tabId, true, "manual"),
         });
       }
+    } else if (!item.isBlocked && (item.children?.attention || 0) > 0) {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
+        .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.blocked).child(t("sidebar.childWaitingBadge")));
+    } else if (item.badge?.id !== "failed" && (item.children?.failed || 0) > 0) {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
+        .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.error).child(t("sidebar.childFailedBadge")));
     } else if (item.isWorkingNow) {
       const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
       rightSlot = h_flex()
