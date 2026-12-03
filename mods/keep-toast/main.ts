@@ -78,24 +78,30 @@ export default class KeepToast extends View {
   /** The session a toast is about: Keep's own notices name the tab, host agent alerts name the terminal. */
   sessionToast(p: Record<string, any>): SessionToast | null {
     const ref = p.keep;
-    if (ref && typeof ref === "object" && typeof ref.tabId === "string" && SESSION_STATUSES[ref.status]) {
-      return describeSessionToast({ tabId: ref.tabId, status: ref.status, subAgent: Boolean(ref.subAgent) });
+    const fromKeep = Boolean(
+      ref && typeof ref === "object" && typeof ref.tabId === "string" && SESSION_STATUSES[ref.status]
+    );
+    const focusTarget = p.action?.name === "agent.focus" ? p.action.args?.terminal : null;
+    const terminal = typeof focusTarget === "string" && focusTarget ? focusTarget : null;
+    if (!fromKeep && !terminal) return null;
+    let status: SessionToastStatus = fromKeep ? ref.status : "approve";
+    // A blocked agent's kind (question, plan) lives on the host's terminal record, which can be
+    // published after the toast opens: keep reading until the record agrees, then hold it.
+    if (terminal && (!fromKeep || (ref.subAgent && ref.status === "approve"))) {
+      if (this._alertStatus) {
+        status = this._alertStatus;
+      } else {
+        const alert = hostAlertStatus(
+          fromKeep ? "error" : p.level,
+          terminals().find((tm) => tm.address === terminal)
+        );
+        status = alert.status;
+        if (alert.settled) this._alertStatus = status;
+      }
     }
-    if (p.action?.name !== "agent.focus") return null;
-    const terminal = p.action.args?.terminal;
-    if (typeof terminal !== "string" || !terminal) return null;
-    let status = this._alertStatus;
-    if (!status) {
-      // The host opens the toast before it publishes the new terminal state; keep reading
-      // until the record agrees with the alert, then hold that status.
-      const alert = hostAlertStatus(
-        p.level,
-        terminals().find((tm) => tm.address === terminal)
-      );
-      status = alert.status;
-      if (alert.settled) this._alertStatus = status;
-    }
-    return describeSessionToast({ terminal, status });
+    return fromKeep
+      ? describeSessionToast({ tabId: ref.tabId, status, subAgent: Boolean(ref.subAgent) })
+      : describeSessionToast({ terminal, status });
   }
 
   frame(c: ThemePalette, p: Record<string, any>): Element {

@@ -5348,6 +5348,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       });
       txt = sub.read();
       assert.ok(txt.includes("Sub-agent needs approval") && txt.includes("Active Thread"), `sub-agent toast: ${txt}`);
+      // child-1 has no host record yet; once it arrives with a question, the toast follows it.
+      host.terminals = [
+        ...savedTerms,
+        { address: "child-1", status: "blocked", report: { app: "codex", state: "blocked", kind: "question" } },
+      ];
+      assert.ok(sub.read().includes("Sub-agent has a question"), "a sub-agent toast picks up the reported question");
+      host.terminals = savedTerms;
       sub.view.close?.();
     }
 
@@ -5392,6 +5399,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "a snooze running out is news"
       );
       assert.deepEqual(
+        diffSessionNotices({ tb9: "" }, {}, { tb9: { wokeFromSnooze: true, snoozedUntil: 5 } }).notices,
+        [{ tabId: "tb9", status: "woke", subAgent: false, terminal: null }],
+        "a wake is news even before the daemon publishes a live view for the thread"
+      );
+      assert.deepEqual(
         diffSessionNotices(
           { tb2: "" },
           { tb2: { ...quiet, effectiveStatus: "pending_approval", attentionSource: "self" } },
@@ -5422,10 +5434,26 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       core.syncSessionNotices();
       assert.equal(host.notifications.length, 1, "the same state is not announced twice");
 
+      // The daemon rolls any blocked child up as pending_approval; the host record says it asked a question.
+      const savedTermsForChild = host.terminals;
+      host.terminals = [
+        ...savedTermsForChild,
+        { address: "child-2", status: "blocked", report: { app: "codex", state: "blocked", kind: "question" } },
+      ];
+      setViews({ tb2: childView("pending_approval", "child-2") });
+      core.syncSessionNotices();
+      host.terminals = savedTermsForChild;
+      assert.equal(host.notifications.length, 2, "a different blocked child is news");
+      assert.ok(
+        host.notifications[1].body.startsWith("Sub-agent has a question · "),
+        `child question notice: ${host.notifications[1].body}`
+      );
+      assert.equal(host.notifications[1].keep.status, "input");
+
       host.focused = { space: "sp1", tab: "tb2", pane: "p2" };
       setViews({ tb2: childView("failed") });
       core.syncSessionNotices();
-      assert.equal(host.notifications.length, 1, "the session on screen is not announced");
+      assert.equal(host.notifications.length, 2, "the session on screen is not announced");
       host.focused = savedFocused;
       setViews({});
       host.shared.set("keep.sessionNoticeSeen", null);

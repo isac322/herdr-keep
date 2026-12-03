@@ -4236,12 +4236,13 @@ export function diffSessionNotices(
 ): { next: Record<string, string>; notices: SessionNotice[] } {
   const next: Record<string, string> = {};
   const notices: SessionNotice[] = [];
-  for (const [tabId, view] of Object.entries(views || {})) {
-    if (!view || typeof view !== "object") continue;
+  // A snoozed thread can wake before the daemon has published a live view for it.
+  for (const tabId of new Set([...Object.keys(views || {}), ...Object.keys(threads || {})])) {
+    const view = views?.[tabId] && typeof views[tabId] === "object" ? views[tabId] : null;
     const meta = threads?.[tabId];
     let sig = "";
     let notice: SessionNotice | null = null;
-    const childStatus = view.attentionSource === "child" ? sessionStatusFromLive(view.effectiveStatus) : null;
+    const childStatus = view?.attentionSource === "child" ? sessionStatusFromLive(view.effectiveStatus) : null;
     if (meta?.archivedAt != null) {
       sig = "";
     } else if (childStatus) {
@@ -4249,7 +4250,7 @@ export function diffSessionNotices(
       const child = pool.find((c: ChildAgentRef) => c?.status === view.effectiveStatus) || null;
       sig = `child:${view.effectiveStatus}:${child?.address || ""}`;
       notice = { tabId, status: childStatus, subAgent: true, terminal: child?.address || null };
-    } else if (meta?.wokeFromSnooze && !ATTENTION_LIVE_STATUSES[view.effectiveStatus]) {
+    } else if (meta?.wokeFromSnooze && !ATTENTION_LIVE_STATUSES[view?.effectiveStatus ?? meta.lastStatus ?? ""]) {
       sig = `woke:${meta.snoozedUntil ?? ""}`;
       notice = { tabId, status: "woke", subAgent: false, terminal: null };
     }
@@ -4271,7 +4272,8 @@ export function syncSessionNotices(): void {
   if (typeof checking === "function" && checking()) return;
   const raw = rawDomainState();
   const prev = (shared("keep.sessionNoticeSeen") as Record<string, string> | null) || null;
-  if (!prev && Object.keys(raw.liveViews).length === 0) return;
+  // Nothing synced yet: no baseline to take.
+  if (!prev && Object.keys(raw.liveViews).length === 0 && Object.keys(raw.threads).length === 0) return;
   const { next, notices } = diffSessionNotices(prev, raw.liveViews, raw.threads);
   if (!sameStringMap(prev, next)) setShared("keep.sessionNoticeSeen", next);
   if (!prev || notices.length === 0) return;
@@ -4279,16 +4281,19 @@ export function syncSessionNotices(): void {
   const looking = hostWindow()?.active !== false;
   for (const n of notices) {
     if (looking && f?.tab === n.tabId) continue;
-    const d = describeSessionToast(n);
+    // The daemon's child rollup says "pending_approval" for any blocked child; the host record knows the kind.
+    const term = n.subAgent && n.status === "approve" ? terminals().find((tm) => tm.address === n.terminal) : null;
+    const status = term ? hostAlertStatus("error", term).status : n.status;
+    const d = describeSessionToast({ ...n, status });
     if (!d) continue;
     const note = {
       title: d.title,
       body: `${d.phrase} · ${d.place}`,
-      level: n.status === "fail" ? "error" : "warning",
+      level: status === "fail" ? "error" : "warning",
       action: n.terminal
         ? { name: "agent.focus", args: { terminal: n.terminal } }
         : { name: "tab.select", args: { id: n.tabId } },
-      keep: { tabId: n.tabId, status: n.status, subAgent: n.subAgent },
+      keep: { tabId: n.tabId, status, subAgent: n.subAgent },
     };
     // Host notifications carry extra fields through to the toast mod's props; `keep` tells keep-toast which session.
     notify(note as unknown as Parameters<typeof notify>[0]);
