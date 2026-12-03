@@ -15,8 +15,7 @@ import {
   spaceMachine,
   pinThread,
   unpinThread,
-  settleThread,
-  unsettleThread,
+  requestSettleThread,
   wakeThread,
   markUnread,
   archiveThread,
@@ -288,7 +287,7 @@ export default class KeepContextMenu extends View {
           icon: isSettled ? "rotate-ccw" : "moon",
           shortcut: shortcut("keep-header.toggle_settle"),
           directAsync: isSettled && autoResumes,
-          run: () => (isSettled ? unsettleThread(tabId) : settleThread(tabId, "manual")),
+          run: () => requestSettleThread(tabId, !isSettled, "manual"),
         },
         {
           id: "mem",

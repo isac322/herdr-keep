@@ -8,9 +8,13 @@ use crate::domain::settings::{
     main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
     validate_settings_patch,
 };
+use crate::domain::terminal_tree::{
+    detached_parent_tab_in_snapshot, has_active_descendants_in_snapshot, EffectiveThreadView,
+    LiveTerminalForest,
+};
 use crate::domain::thread::{
-    apply_event, sanitize_preview_lines, validate_compound_resume_flags, ShelfState, ThreadEffect,
-    ThreadEvent, ThreadState, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
+    apply_event, sanitize_preview_lines, validate_compound_resume_flags, ThreadEffect, ThreadEvent,
+    ThreadState, TransitionCtx, DORMANT_PREVIEW_LINE_CAP,
 };
 use crate::domain::DomainError;
 use crate::protocol::domain::{
@@ -31,8 +35,8 @@ use crate::workers::fs_api::{
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
     delete_local_thread_locked, evaluate_tab_live, is_home_folder, is_scratch_folder,
-    normalize_folder, restore_closed_tab_dormant_locked, resume_local_thread_locked,
-    sync_tab_name_in_doc_value, sync_tab_settled_in_doc_value, unload_local_thread_locked,
+    normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
+    resume_local_thread_locked, sync_tab_name_in_doc_value, unload_local_thread_locked,
     CompoundResumeSpec, DeleteThreadError, ResumeError, TabLiveSummary,
 };
 use crate::workers::scheduler::{
@@ -85,6 +89,8 @@ struct LocalSnapshotBorrowed<'a> {
     deleted_tabs: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     deleted_projects: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none", rename = "liveViews")]
+    live_views: Option<&'a BTreeMap<String, EffectiveThreadView>>,
 }
 
 #[derive(Serialize)]
@@ -125,7 +131,7 @@ struct SyncSnapshotResp<'a> {
 }
 
 fn encode_direct_result<T: Serialize>(codec: &dyn WireCodec, payload: &T) -> RpcResult {
-    if codec.schema_version() == 1 {
+    if codec.schema_version() <= 2 {
         if let Ok(raw) = serde_json::value::to_raw_value(payload) {
             return RpcResult::Raw(raw);
         }
@@ -192,6 +198,7 @@ pub struct Hub {
     active_app_clients: AtomicUsize,
     saw_app_client: AtomicBool,
     app_client_notify: Arc<Notify>,
+    live_forest: Arc<RwLock<LiveTerminalForest>>,
 }
 
 impl Hub {
@@ -214,6 +221,7 @@ impl Hub {
         let events = EventBus::new(512);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let tab_locks = Arc::new(TabLockRegistry::new());
+        let live_forest = Arc::new(RwLock::new(LiveTerminalForest::default()));
 
         let cid_holder = Arc::new(std::sync::RwLock::new(initial_cid.clone()));
         let cid_holder_git = Arc::clone(&cid_holder);
@@ -247,6 +255,7 @@ impl Hub {
             active_app_clients: AtomicUsize::new(0),
             saw_app_client: AtomicBool::new(false),
             app_client_notify: Arc::new(Notify::new()),
+            live_forest: Arc::clone(&live_forest),
         });
 
         core_client.spawn_listeners(shutdown_rx.clone());
@@ -264,6 +273,7 @@ impl Hub {
             paths.app_home.clone(),
             tab_locks,
             Arc::clone(&scheduler_notify),
+            live_forest,
             shutdown_rx.clone(),
         );
 
@@ -563,6 +573,20 @@ impl Hub {
                             .cached_tables_for_snapshot()
                             .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
 
+                        let local_live_views = if codec.schema_version() >= 2 {
+                            let mut f = self.live_forest.write().await;
+                            f.rebuild(
+                                &cs,
+                                &tables.threads,
+                                &tables.projects,
+                                &tables.git_cache,
+                                now_ms(),
+                            );
+                            Some(f.build_all_views(&tables.threads, &tables.settings, now_ms()))
+                        } else {
+                            None
+                        };
+
                         let mut total_threads = tables.threads.len() as i64;
                         let mut total_projects = tables.projects.len() as i64;
                         let local_borrowed = LocalSnapshotBorrowed {
@@ -579,6 +603,7 @@ impl Hub {
                             cleanup: &cleanup,
                             deleted_tabs: &tables.deleted_tabs,
                             deleted_projects: &tables.deleted_projects,
+                            live_views: local_live_views.as_ref(),
                         };
 
                         if target.target_core.as_deref().map(str::trim) == Some("all")
@@ -599,14 +624,32 @@ impl Hub {
                             for (rcid, rsnap) in remotes.iter() {
                                 total_threads += rsnap.threads.len() as i64;
                                 total_projects += rsnap.projects.len() as i64;
-                                let entry = if let Some(alias) = aliases.get(rcid) {
-                                    if rsnap.machine.as_deref() == Some(alias.as_str()) {
-                                        Cow::Borrowed(rsnap)
-                                    } else {
-                                        let mut cloned = rsnap.clone();
-                                        stamp_machine_alias(&mut cloned, alias);
-                                        Cow::Owned(cloned)
+                                let need_synth =
+                                    codec.schema_version() >= 2 && rsnap.live_views.is_empty();
+                                let need_strip =
+                                    codec.schema_version() < 2 && !rsnap.live_views.is_empty();
+                                let alias_opt = aliases.get(rcid);
+                                let need_alias = alias_opt
+                                    .is_some_and(|a| rsnap.machine.as_deref() != Some(a.as_str()));
+                                let entry = if need_synth || need_strip || need_alias {
+                                    let mut cloned = rsnap.clone();
+                                    if need_strip {
+                                        cloned.live_views.clear();
+                                    } else if need_synth {
+                                        for (tid, tr) in &cloned.threads {
+                                            cloned.live_views.insert(
+                                                tid.clone(),
+                                                LiveTerminalForest::synthesize_from_thread_record(
+                                                    tr,
+                                                    &cloned.settings,
+                                                ),
+                                            );
+                                        }
                                     }
+                                    if let Some(alias) = alias_opt {
+                                        stamp_machine_alias(&mut cloned, alias);
+                                    }
+                                    Cow::Owned(cloned)
                                 } else {
                                     Cow::Borrowed(rsnap)
                                 };
@@ -661,6 +704,19 @@ impl Hub {
                         CachedSyncOutcome::FullSnapshotRequired { tables } => {
                             let cs = self.core_client.snapshot().await;
                             let cleanup = self.last_cleanup.read().await.clone();
+                            let local_live_views = if codec.schema_version() >= 2 {
+                                let mut f = self.live_forest.write().await;
+                                f.rebuild(
+                                    &cs,
+                                    &tables.threads,
+                                    &tables.projects,
+                                    &tables.git_cache,
+                                    now_ms(),
+                                );
+                                Some(f.build_all_views(&tables.threads, &tables.settings, now_ms()))
+                            } else {
+                                None
+                            };
                             let local_borrowed = LocalSnapshotBorrowed {
                                 core_id: &core_id,
                                 machine: None,
@@ -675,6 +731,7 @@ impl Hub {
                                 cleanup: &cleanup,
                                 deleted_tabs: &tables.deleted_tabs,
                                 deleted_projects: &tables.deleted_projects,
+                                live_views: local_live_views.as_ref(),
                             };
                             Ok(encode_direct_result(
                                 codec,
@@ -768,24 +825,6 @@ impl Hub {
             .ok_or_else(|| RpcErr::new("not_found", format!("Thread not found: {}", tab_id)))
     }
 
-    async fn sync_settled_doc(&self, tab_id: &str, rec: &ThreadRecord) {
-        if !self.core_client.snapshot().await.connected {
-            return;
-        }
-        let settled = rec.settled;
-        let settled_at = rec.settled_at;
-        let tid_owned = tab_id.to_string();
-        let _ = self
-            .core_client
-            .update_herdr_app_doc(|existed, val| {
-                Ok((
-                    (),
-                    existed && sync_tab_settled_in_doc_value(val, &tid_owned, settled, settled_at),
-                ))
-            })
-            .await;
-    }
-
     async fn execute_local_json(
         self: &Arc<Self>,
         codec: &dyn WireCodec,
@@ -865,7 +904,6 @@ impl Hub {
                 }
 
                 let tctx = self.transition_ctx_from_store(&[]);
-                let mut settled_changed = false;
                 let (rec, ev_opt) = self
                     .store
                     .transition_thread(
@@ -875,9 +913,6 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let prev_settled = opt
-                                .as_ref()
-                                .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
                             let st = opt.unwrap_or_else(|| {
                                 init_thread_from_doc(
                                     &tab_id,
@@ -887,15 +922,10 @@ impl Hub {
                                 )
                             });
                             let out = apply_event(&st, ThreadEvent::Pin { pinned }, &tctx)?;
-                            settled_changed = prev_settled
-                                != matches!(out.next.shelf, ShelfState::Settled { .. });
                             Ok((out.next, out.changed || is_new))
                         },
                     )
                     .map_err(map_mutation_err)?;
-                if settled_changed {
-                    self.sync_settled_doc(&tab_id, &rec).await;
-                }
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
@@ -907,6 +937,7 @@ impl Hub {
                 settled,
                 reason,
                 resume_if_unloaded,
+                cascade,
                 ..
             } => {
                 validate_compound_resume_flags(
@@ -921,6 +952,10 @@ impl Hub {
                 let (doc_space_id, doc_title) = self.require_tab_exists_for_upsert(&tab_id).await?;
 
                 if !settled && resume_if_unloaded == Some(true) {
+                    self.live_forest
+                        .write()
+                        .await
+                        .clear_settled_children(&tab_id);
                     if self.store.get_thread(&tab_id).ok().flatten().is_none() {
                         let tctx = self.transition_ctx_from_store(&[]);
                         let _ = self.store.transition_thread(
@@ -960,6 +995,7 @@ impl Hub {
                     let seq = out
                         .seq
                         .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                    self.publish_local_live_views(&core_id).await;
                     self.scheduler_notify.notify_one();
                     return Ok(json!({
                         "seq": seq,
@@ -970,14 +1006,55 @@ impl Hub {
                 }
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
-                let (live_activity, live_turn) = if settled {
-                    let cs = self.core_client.snapshot().await;
+                let cs = self.core_client.snapshot().await;
+                let (live_activity, live_turn, children_active) = if settled {
                     let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
-                    (Some(sum.activity), Some(sum.max_turn))
+                    let tables = self.store.cached_tables_for_snapshot().ok();
+                    let active_addrs = {
+                        let mut f = self.live_forest.write().await;
+                        if let Some(ref tbl) = tables {
+                            f.rebuild(
+                                &cs,
+                                &tbl.threads,
+                                &tbl.projects,
+                                &tbl.git_cache,
+                                tctx.now_ms,
+                            );
+                        }
+                        f.clear_recent_failed(&tab_id);
+                        f.active_child_addresses(&tab_id)
+                    };
+                    if cascade.as_deref() == Some("kill_children") {
+                        for addr in active_addrs {
+                            let _ = self.core_client.kill_terminal(&addr).await;
+                            let _ = self.core_client.rm_terminal(&addr).await;
+                        }
+                        self.live_forest
+                            .write()
+                            .await
+                            .clear_settled_children(&tab_id);
+                        (Some(sum.activity), Some(sum.max_turn), false)
+                    } else {
+                        let has_kids = !active_addrs.is_empty();
+                        if has_kids {
+                            self.live_forest
+                                .write()
+                                .await
+                                .record_settled_children(&tab_id);
+                        } else {
+                            self.live_forest
+                                .write()
+                                .await
+                                .clear_settled_children(&tab_id);
+                        }
+                        (Some(sum.activity), Some(sum.max_turn), has_kids)
+                    }
                 } else {
-                    (None, None)
+                    let mut f = self.live_forest.write().await;
+                    f.clear_settled_children(&tab_id);
+                    f.clear_recent_failed(&tab_id);
+                    (None, None, false)
                 };
-                let mut settled_changed = false;
                 let (rec, ev_opt) = self
                     .store
                     .transition_thread(
@@ -987,9 +1064,6 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let prev_settled = opt
-                                .as_ref()
-                                .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
                             let st = opt.unwrap_or_else(|| {
                                 init_thread_from_doc(
                                     &tab_id,
@@ -1005,19 +1079,14 @@ impl Hub {
                                     reason: reason.clone(),
                                     live_activity: live_activity.clone(),
                                     live_turn,
+                                    children_active,
                                 },
                                 &tctx,
                             )?;
-                            settled_changed = is_new
-                                || prev_settled
-                                    != matches!(out.next.shelf, ShelfState::Settled { .. });
                             Ok((out.next, out.changed || is_new))
                         },
                     )
                     .map_err(map_mutation_err)?;
-                if settled_changed {
-                    self.sync_settled_doc(&tab_id, &rec).await;
-                }
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
@@ -1027,8 +1096,170 @@ impl Hub {
                         .get("autoResumeOnUnsettle")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
+                self.publish_local_live_views(&core_id).await;
                 self.scheduler_notify.notify_one();
                 Ok(json!({ "seq": seq, "thread": rec, "autoResume": auto_resume }))
+            }
+            DomainRequest::ThreadKillChild {
+                tab_id, address, ..
+            } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                self.refresh_live_forest().await;
+                let belongs = self
+                    .live_forest
+                    .read()
+                    .await
+                    .child_belongs_to_tab(&tab_id, &address);
+                if !belongs {
+                    return Err(RpcErr::new(
+                        "not_found",
+                        format!("Child terminal {} not found on thread {}", address, tab_id),
+                    ));
+                }
+                self.core_client
+                    .kill_terminal(&address)
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e))?;
+                let _ = self.core_client.rm_terminal(&address).await;
+                self.publish_local_live_views(&core_id).await;
+                self.scheduler_notify.notify_one();
+                Ok(json!({ "killed": true, "address": address }))
+            }
+            DomainRequest::ThreadDetachChild {
+                tab_id,
+                address,
+                space_id,
+                ..
+            } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                self.refresh_live_forest().await;
+                let belongs = self
+                    .live_forest
+                    .read()
+                    .await
+                    .child_belongs_to_tab(&tab_id, &address);
+                if !belongs {
+                    return Err(RpcErr::new(
+                        "not_found",
+                        format!("Child terminal {} not found on thread {}", address, tab_id),
+                    ));
+                }
+                let parent_space_id = self
+                    .store
+                    .get_thread(&tab_id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.space_id)
+                    .unwrap_or_default();
+                if let Some(ref target_sp) = space_id {
+                    let bare_target = strip_bare_space_id(target_sp);
+                    let bare_parent = strip_bare_space_id(&parent_space_id);
+                    if !bare_target.is_empty() && bare_target != bare_parent {
+                        let mut labels = BTreeMap::new();
+                        labels.insert("herdr.space".into(), bare_target.to_string());
+                        labels.insert("herdr.tab".into(), String::new());
+                        let _ = self.core_client.label_terminal(&address, labels).await;
+                    }
+                }
+                self.core_client
+                    .terminal_keep(&address, "tab")
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e))?;
+                self.publish_local_live_views(&core_id).await;
+                self.scheduler_notify.notify_one();
+                Ok(json!({ "detached": true, "address": address }))
+            }
+            DomainRequest::ThreadReattachChild { tab_id, .. } => {
+                let _tab_guard = self.tab_locks.lock(&tab_id).await;
+                self.refresh_live_forest().await;
+                let cs = self.core_client.snapshot().await;
+                if !cs.connected {
+                    return Err(RpcErr::new(
+                        "core_disconnected",
+                        "herdr-core is disconnected; cannot reattach child terminal",
+                    ));
+                }
+                let lead_term_id = cs
+                    .panes
+                    .iter()
+                    .find(|p| p.tab == tab_id && p.terminal.is_some())
+                    .and_then(|p| p.terminal.clone())
+                    .ok_or_else(|| {
+                        RpcErr::new(
+                            "invalid_params",
+                            format!("Thread {} has no live terminal to reattach", tab_id),
+                        )
+                    })?;
+                let _parent_tab = detached_parent_tab_in_snapshot(&cs, &tab_id, &lead_term_id)
+                    .ok_or_else(|| {
+                        RpcErr::new(
+                            "invalid_params",
+                            format!("Thread {} has no live parent thread to reattach to", tab_id),
+                        )
+                    })?;
+                let tid_bare = normalize_tab_id(&tab_id);
+                self.core_client
+                    .update_herdr_app_doc(|existed, val| {
+                        if !existed {
+                            return Ok(((), false));
+                        }
+                        let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut())
+                        else {
+                            return Ok(((), false));
+                        };
+                        let mut changed = false;
+                        let mut removed_space_id: Option<String> = None;
+                        spaces.retain_mut(|sp| {
+                            let sp_id = sp
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut())
+                            else {
+                                return true;
+                            };
+                            let mut sp_changed = false;
+                            let before = tabs.len();
+                            tabs.retain(|tb| {
+                                !tb.get("id")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| s == tab_id || normalize_tab_id(s) == tid_bare)
+                            });
+                            if tabs.len() != before {
+                                sp_changed = true;
+                                changed = true;
+                            }
+                            if sp_changed && tabs.is_empty() {
+                                removed_space_id = Some(sp_id);
+                                return false;
+                            }
+                            true
+                        });
+                        if changed {
+                            crate::workers::reconciler::scrub_doc_after_tab_removed(
+                                val,
+                                &tab_id,
+                                removed_space_id.as_deref(),
+                            );
+                        }
+                        Ok(((), changed))
+                    })
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e))?;
+                let mut clear_labels = BTreeMap::new();
+                clear_labels.insert("herdr.space".into(), String::new());
+                clear_labels.insert("herdr.tab".into(), String::new());
+                let _ = self
+                    .core_client
+                    .label_terminal(&lead_term_id, clear_labels)
+                    .await;
+                self.store
+                    .delete_thread_with_bus(&core_id, &tab_id, false, Some(&self.events))
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                self.publish_local_live_views(&core_id).await;
+                self.scheduler_notify.notify_one();
+                Ok(json!({ "reattached": true, "terminal": lead_term_id }))
             }
             DomainRequest::ThreadSnooze {
                 tab_id,
@@ -1046,7 +1277,6 @@ impl Hub {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let mut should_unload = false;
-                let mut settled_changed = false;
                 let (rec, ev_opt) = self
                     .store
                     .transition_thread(
@@ -1056,9 +1286,6 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let prev_settled = opt
-                                .as_ref()
-                                .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
                             let st = opt.unwrap_or_else(|| {
                                 init_thread_from_doc(
                                     &tab_id,
@@ -1079,15 +1306,10 @@ impl Hub {
                                 .effects
                                 .iter()
                                 .any(|ef| matches!(ef, ThreadEffect::AutoUnload { .. }));
-                            settled_changed = prev_settled
-                                != matches!(out.next.shelf, ShelfState::Settled { .. });
                             Ok((out.next, out.changed || is_new))
                         },
                     )
                     .map_err(map_mutation_err)?;
-                if settled_changed {
-                    self.sync_settled_doc(&tab_id, &rec).await;
-                }
                 let mut latest = rec;
                 let mut seq = ev_opt
                     .map(|e| e.seq)
@@ -1172,7 +1394,6 @@ impl Hub {
                 }
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
-                let mut settled_changed = false;
                 let (rec, ev_opt) = self
                     .store
                     .transition_thread(
@@ -1182,9 +1403,6 @@ impl Hub {
                         Some(&self.events),
                         |opt| {
                             let is_new = opt.is_none();
-                            let prev_settled = opt
-                                .as_ref()
-                                .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
                             let st = opt.unwrap_or_else(|| {
                                 init_thread_from_doc(
                                     &tab_id,
@@ -1194,15 +1412,10 @@ impl Hub {
                                 )
                             });
                             let out = apply_event(&st, ThreadEvent::Wake, &tctx)?;
-                            settled_changed = prev_settled
-                                != matches!(out.next.shelf, ShelfState::Settled { .. });
                             Ok((out.next, out.changed || is_new))
                         },
                     )
                     .map_err(map_mutation_err)?;
-                if settled_changed {
-                    self.sync_settled_doc(&tab_id, &rec).await;
-                }
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
@@ -1247,6 +1460,7 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                self.live_forest.write().await.clear_recent_failed(&tab_id);
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => {
@@ -1278,6 +1492,7 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                self.live_forest.write().await.clear_recent_failed(&tab_id);
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkSeen {
@@ -1323,6 +1538,7 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                self.live_forest.write().await.clear_recent_failed(&tab_id);
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadRename { tab_id, title, .. } => {
@@ -1385,6 +1601,7 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                self.live_forest.write().await.clear_recent_failed(&tab_id);
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadArchive {
@@ -1480,9 +1697,11 @@ impl Hub {
                 }
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
-                let live_activity = if archived {
+                let (live_activity, has_active_children) = if archived {
                     let cs = self.core_client.snapshot().await;
-                    if cs.connected
+                    let kids_busy =
+                        cs.connected && has_active_descendants_in_snapshot(&cs, &tab_id);
+                    let act = if cs.connected
                         && cs
                             .panes
                             .iter()
@@ -1491,13 +1710,13 @@ impl Hub {
                         Some(live_summary_for_tab(&cs, &tab_id, tctx.now_ms).activity)
                     } else {
                         None
-                    }
+                    };
+                    (act, kids_busy)
                 } else {
-                    None
+                    (None, false)
                 };
                 let mut should_unload = false;
                 let mut was_unloaded = false;
-                let mut settled_changed = false;
                 let (rec, ev_opt) =
                     self.store
                         .transition_thread(
@@ -1507,9 +1726,6 @@ impl Hub {
                             Some(&self.events),
                             |opt| {
                                 let is_new = opt.is_none();
-                                let prev_settled = opt
-                                    .as_ref()
-                                    .is_some_and(|s| matches!(s.shelf, ShelfState::Settled { .. }));
                                 let st = opt.unwrap_or_else(|| {
                                     init_thread_from_doc(
                                         &tab_id,
@@ -1524,21 +1740,17 @@ impl Hub {
                                     ThreadEvent::Archive {
                                         archived,
                                         live_activity: live_activity.clone(),
+                                        has_active_children,
                                     },
                                     &tctx,
                                 )?;
                                 should_unload = out.effects.iter().any(|ef| {
                                     matches!(ef, ThreadEffect::AutoUnload { force: true })
                                 });
-                                settled_changed = prev_settled
-                                    != matches!(out.next.shelf, ShelfState::Settled { .. });
                                 Ok((out.next, out.changed || is_new))
                             },
                         )
                         .map_err(map_mutation_err)?;
-                if settled_changed {
-                    self.sync_settled_doc(&tab_id, &rec).await;
-                }
                 let mut latest = rec;
                 let mut seq = ev_opt
                     .map(|e| e.seq)
@@ -1622,6 +1834,7 @@ impl Hub {
                 )
                 .await
                 .map_err(map_delete_err)?;
+                self.live_forest.write().await.remove_tab_state(&tab_id);
 
                 let mut wt_reason: &'static str = "no-folder";
                 if let Some(ref cwd_path) = folder {
@@ -2191,6 +2404,32 @@ impl Hub {
         }
     }
 
+    async fn refresh_live_forest(&self) -> BTreeMap<String, EffectiveThreadView> {
+        let cs = self.core_client.snapshot().await;
+        let now = now_ms();
+        if let Ok(tables) = self.store.cached_tables_for_snapshot() {
+            let mut f = self.live_forest.write().await;
+            f.rebuild(
+                &cs,
+                &tables.threads,
+                &tables.projects,
+                &tables.git_cache,
+                now,
+            );
+            return f.build_all_views(&tables.threads, &tables.settings, now);
+        }
+        BTreeMap::new()
+    }
+
+    async fn publish_local_live_views(&self, core_id: &str) {
+        let threads = self.refresh_live_forest().await;
+        let _ = self.events.send(DomainEvent::LiveUpdated {
+            core_id: core_id.to_string(),
+            machine: None,
+            threads,
+        });
+    }
+
     fn transition_ctx_and_settings(&self) -> (TransitionCtx, Map<String, Value>) {
         let settings = self.store.get_settings_map().unwrap_or_default();
         let tctx = self.transition_ctx_from_store(&[&settings]);
@@ -2591,6 +2830,22 @@ fn stamp_machine_alias(snap: &mut MachineStateSnapshot, alias: &str) {
     for pr in snap.pr_cache.values_mut() {
         pr.machine = Some(alias.to_string());
     }
+    for view in snap.live_views.values_mut() {
+        for c in &mut view.children.items {
+            c.machine = Some(alias.to_string());
+        }
+        for c in &mut view.recent_failed_children {
+            c.machine = Some(alias.to_string());
+        }
+    }
+}
+
+fn strip_bare_space_id(space_id: &str) -> &str {
+    space_id
+        .rsplit_once("::")
+        .map(|(_, r)| r)
+        .or_else(|| space_id.rsplit_once('/').map(|(_, r)| r))
+        .unwrap_or(space_id)
 }
 
 fn stamp_patch_payload_machine(kind: &str, payload: &mut Value, alias: &str) {
@@ -3410,6 +3665,32 @@ async fn run_ssh_peer_loop(
                                     emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, entity_id, payload).await;
                                 }
                             }
+                        } else if ev_name == "live.updated" {
+                            if let Some(threads_val) = v.pointer("/data/threads") {
+                                if let Ok(mut parsed_views) = serde_json::from_value::<
+                                    BTreeMap<String, EffectiveThreadView>,
+                                >(threads_val.clone())
+                                {
+                                    for view in parsed_views.values_mut() {
+                                        for c in &mut view.children.items {
+                                            c.machine = Some(local_alias.clone());
+                                        }
+                                        for c in &mut view.recent_failed_children {
+                                            c.machine = Some(local_alias.clone());
+                                        }
+                                    }
+                                    if let Some(rsnap) =
+                                        hub.remote_snapshots.write().await.get_mut(&core_id)
+                                    {
+                                        rsnap.live_views = parsed_views.clone();
+                                    }
+                                    let _ = hub.events.send(DomainEvent::LiveUpdated {
+                                        core_id: core_id.clone(),
+                                        machine: Some(local_alias.clone()),
+                                        threads: parsed_views,
+                                    });
+                                }
+                            }
                         } else if ev_name == "doc.synced" {
                             let ver = v
                                 .get("data")
@@ -3530,6 +3811,7 @@ impl Hub {
             active_app_clients: AtomicUsize::new(0),
             saw_app_client: AtomicBool::new(false),
             app_client_notify: Arc::new(Notify::new()),
+            live_forest: Arc::new(RwLock::new(LiveTerminalForest::default())),
         }
     }
 }
@@ -3640,6 +3922,7 @@ mod tests {
             cleanup: json!({}),
             deleted_tabs: Vec::new(),
             deleted_projects: Vec::new(),
+            live_views: BTreeMap::new(),
         };
 
         let proj_payload = json!({
@@ -3922,6 +4205,7 @@ mod tests {
             active_app_clients: AtomicUsize::new(0),
             saw_app_client: AtomicBool::new(false),
             app_client_notify: Arc::new(Notify::new()),
+            live_forest: Arc::new(RwLock::new(LiveTerminalForest::default())),
         });
         let codec = codec_for(1).expect("codec v1");
         let res = hub
@@ -3934,6 +4218,7 @@ mod tests {
                     settled: true,
                     reason: Some("manual".into()),
                     resume_if_unloaded: None,
+                    cascade: None,
                 },
             )
             .await
@@ -4026,6 +4311,7 @@ mod tests {
             active_app_clients: AtomicUsize::new(0),
             saw_app_client: AtomicBool::new(false),
             app_client_notify: Arc::new(Notify::new()),
+            live_forest: Arc::new(RwLock::new(LiveTerminalForest::default())),
         });
         let codec = codec_for(1).expect("codec v1");
         let seq_before = store.head_seq().unwrap();
@@ -4690,6 +4976,7 @@ mod tests {
                     settled: true,
                     reason: None,
                     resume_if_unloaded: Some(true),
+                    cascade: None,
                 },
             )
             .await
@@ -4739,7 +5026,6 @@ mod tests {
         assert!(res["thread"]["archivedAt"].is_null());
 
         let st = mock.state.lock().unwrap();
-        assert_eq!(st.doc["spaces"][0]["tabs"][0]["settled"], json!(false));
         assert!(st.calls.iter().filter(|(m, _)| m == "terminal.run").count() >= 2);
     }
 
@@ -5068,5 +5354,224 @@ mod tests {
         assert!(got);
 
         let _ = hub.shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn test_v2_snapshot_live_views_child_archive_guard_and_cascade_settle() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": tmp.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Parent",
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t-lead" } }
+                    }]
+                }]
+            }),
+            vec![
+                json!({
+                    "address": "t-lead",
+                    "status": "idle",
+                    "state": "live",
+                    "cwd": tmp.path().to_string_lossy()
+                }),
+                json!({
+                    "address": "t-child",
+                    "parent": "t-lead",
+                    "name": "Worker",
+                    "status": "working",
+                    "state": "live",
+                    "cwd": tmp.path().to_string_lossy()
+                }),
+            ],
+        );
+        core_client.refresh_all().await.expect("refresh mock core");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb1".into(),
+                space_id: "sp1".into(),
+                title: "Parent".into(),
+                last_status: "idle".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let codec1 = codec_for(1).expect("v1");
+        let codec2 = codec_for(2).expect("v2");
+
+        // v1 StateSnapshot omits liveViews; v2 includes liveViews with child projection
+        let snap_v1 = match hub
+            .execute_local(
+                codec1.as_ref(),
+                DomainRequest::StateSnapshot {
+                    target: TargetSpec::default(),
+                },
+            )
+            .await
+            .unwrap()
+        {
+            RpcResult::Raw(r) => serde_json::from_str::<Value>(r.get()).unwrap(),
+            RpcResult::Json(v) => v,
+        };
+        assert!(snap_v1["machines"]["core-local"].get("liveViews").is_none());
+
+        let snap_v2 = match hub
+            .execute_local(
+                codec2.as_ref(),
+                DomainRequest::StateSnapshot {
+                    target: TargetSpec::default(),
+                },
+            )
+            .await
+            .unwrap()
+        {
+            RpcResult::Raw(r) => serde_json::from_str::<Value>(r.get()).unwrap(),
+            RpcResult::Json(v) => v,
+        };
+        let view = &snap_v2["machines"]["core-local"]["liveViews"]["tb1"];
+        assert_eq!(view["effectiveStatus"], json!("working"));
+        assert_eq!(view["children"]["total"], json!(1));
+        assert_eq!(view["guards"]["canArchive"], json!(false));
+        assert_eq!(view["guards"]["settleNeedsCascadeConfirm"], json!(true));
+
+        // Archiving parent while child is working must fail with thread_busy
+        let arch_err = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadArchive {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    archived: true,
+                    resume_if_unloaded: None,
+                },
+            )
+            .await
+            .expect_err("active child must block archive");
+        assert_eq!(arch_err.code, "thread_busy");
+
+        // Cascade kill_children settle stops child terminal and settles parent
+        let settle_res = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadSettle {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    settled: true,
+                    reason: Some("manual".into()),
+                    resume_if_unloaded: None,
+                    cascade: Some("kill_children".into()),
+                },
+            )
+            .await
+            .expect("cascade settle");
+        assert_eq!(settle_res["thread"]["settled"], json!(true));
+        let st = mock.state.lock().unwrap();
+        assert!(st
+            .calls
+            .iter()
+            .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-child")));
+    }
+
+    #[tokio::test]
+    async fn test_reattach_child_rejects_orphaned_parent_and_succeeds_for_live_parent() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": tmp.path().to_string_lossy(),
+                    "tabs": [
+                        {
+                            "id": "tb-parent",
+                            "name": "Parent",
+                            "root": { "id": "p1", "type": "block", "content": { "terminal": "t-parent" } }
+                        },
+                        {
+                            "id": "tb-orphan",
+                            "name": "Orphan Detached",
+                            "root": { "id": "p2", "type": "block", "content": { "terminal": "t-orphan" } }
+                        },
+                        {
+                            "id": "tb-det",
+                            "name": "Detached Child",
+                            "root": { "id": "p3", "type": "block", "content": { "terminal": "t-det" } }
+                        }
+                    ]
+                }]
+            }),
+            vec![
+                json!({ "address": "t-parent", "status": "idle", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-orphan", "parent": "t-missing-parent", "status": "working", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-det", "parent": "t-parent", "status": "working", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+            ],
+        );
+        core_client.refresh_all().await.expect("refresh mock core");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        for (id, title) in [
+            ("tb-orphan", "Orphan Detached"),
+            ("tb-det", "Detached Child"),
+        ] {
+            store
+                .upsert_thread(&ThreadRecord {
+                    id: id.into(),
+                    space_id: "sp1".into(),
+                    title: title.into(),
+                    last_status: "working".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let codec2 = codec_for(2).expect("v2");
+
+        // Rejects orphaned child whose parent does not resolve to a live tab; SQLite row stays intact.
+        let orphan_err = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadReattachChild {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-orphan".into(),
+                },
+            )
+            .await
+            .expect_err("reattaching child without live parent must fail");
+        assert_eq!(orphan_err.code, "invalid_params");
+        assert!(store.get_thread("tb-orphan").unwrap().is_some());
+
+        // Succeeds for detached child with live parent: removes tab from docs.json & deletes thread row.
+        let ok_res = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadReattachChild {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-det".into(),
+                },
+            )
+            .await
+            .expect("valid reattach succeeds");
+        assert_eq!(ok_res["reattached"], json!(true));
+        assert!(store.get_thread("tb-det").unwrap().is_none());
+        let doc_tabs = mock.state.lock().unwrap().doc["spaces"][0]["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        assert!(!doc_tabs.iter().any(|t| t == "tb-det"));
     }
 }

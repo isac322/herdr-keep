@@ -13,6 +13,7 @@ import {
   isPanelOpen,
   findLayoutNode,
   classifyThread,
+  resolveShownTerminalContext,
   unloadThread,
   resumeThread,
   formatRelativeAge,
@@ -131,6 +132,11 @@ export default class KeepDetails extends View {
     const termMap = new Map(terminals().map((t) => [t.address, t]));
     const agentMap = new Map(agents().map((a) => [a.address, a]));
     const info = classifyThread(tab, sp, st.threads[tab.id], s, st, tabPanes, termMap, Date.now(), agentMap, c);
+    const shownCtx = resolveShownTerminalContext(f, st);
+    const effMachine = shownCtx?.machine ?? sp.machine ?? null;
+    const effCwd = shownCtx?.cwd || info.cwd;
+    const effBranch = shownCtx?.branch || info.branch;
+    const effAgentName = shownCtx?.child?.agent || shownCtx?.term?.program?.name || info.agent.name;
     const snap = info.meta?.snapshot;
     const liveTerm = tabPanes.find((p) => p.terminal);
     const termObj = liveTerm?.terminal ? termMap.get(liveTerm.terminal) : null;
@@ -202,12 +208,12 @@ export default class KeepDetails extends View {
 
     const wsRows: Array<(alt: boolean) => Element> = [];
     wsRows.push((alt) =>
-      this.kv(c, t("details.machine"), sp.machine ? `@${sp.machine}` : t("common.thisComputer"), {
-        valColor: sp.machine ? c.accentText : c.fg,
+      this.kv(c, t("details.machine"), effMachine ? `@${effMachine}` : t("common.thisComputer"), {
+        valColor: effMachine ? c.accentText : c.fg,
         alt,
       })
     );
-    wsRows.push((alt) => this.kv(c, t("details.agent"), info.agent.name, { alt }));
+    wsRows.push((alt) => this.kv(c, t("details.agent"), effAgentName, { alt }));
     if (sid) {
       wsRows.push((alt) =>
         this.kv(c, t("details.sessionId"), middleTruncate(sid, 18), {
@@ -226,11 +232,11 @@ export default class KeepDetails extends View {
         })
       );
     }
-    if (info.cwd) {
+    if (effCwd) {
       const wsActions = h_flex()
         .items_center()
         .gap(2)
-        .when(!sp.machine, (el) =>
+        .when(!effMachine, (el) =>
           el.child(
             zedIconBtn(c, {
               id: "dt-open-ws",
@@ -238,7 +244,7 @@ export default class KeepDetails extends View {
               tip: t("details.openFolder"),
               size: 26,
               iconSize: 14,
-              onClick: () => openLocalFolder(info.cwd, sp.machine ?? null),
+              onClick: () => openLocalFolder(effCwd, effMachine ?? null),
             })
           )
         )
@@ -250,18 +256,16 @@ export default class KeepDetails extends View {
             size: 26,
             iconSize: 14,
             onClick: (_e, cx) => {
-              copyToClipboard(info.cwd, cx);
+              copyToClipboard(effCwd, cx);
               showToast(t("toast.pathCopied"));
             },
           })
         );
-      wsRows.push((alt) =>
-        this.kv(c, t("details.workspace"), middleTruncate(info.cwd, 24), { actions: wsActions, alt })
-      );
+      wsRows.push((alt) => this.kv(c, t("details.workspace"), middleTruncate(effCwd, 24), { actions: wsActions, alt }));
     }
-    if (info.branch) {
+    if (effBranch) {
       wsRows.push((alt) =>
-        this.kv(c, t("details.branch"), middleTruncate(info.branch, 22), {
+        this.kv(c, t("details.branch"), middleTruncate(effBranch, 22), {
           alt,
           actions: zedIconBtn(c, {
             id: "dt-copy-br",
@@ -270,7 +274,7 @@ export default class KeepDetails extends View {
             size: 26,
             iconSize: 14,
             onClick: (_e, cx) => {
-              copyToClipboard(info.branch, cx);
+              copyToClipboard(effBranch, cx);
               showToast(t("common.copied"));
             },
           }),

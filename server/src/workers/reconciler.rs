@@ -8,6 +8,10 @@ pub use crate::domain::path::{is_home_folder, is_scratch_folder, normalize_folde
 pub use crate::domain::project::{
     apply_project_upsert, canonical_project_identity, ProjectUpsertSpec,
 };
+use crate::domain::terminal_tree::{
+    descendant_terminals_in_snapshot, has_active_descendants_in_snapshot, ChildTickSignals,
+    EffectiveThreadView, LiveTerminalForest,
+};
 use crate::domain::thread::{
     apply_event, merge_resume_snapshot, pick_lead_pane_index, sanitize_preview_lines,
     validate_compound_resume_flags, ActivityState, BlockedKind, LiveSessionClaim, RuntimeTickInput,
@@ -55,6 +59,7 @@ pub struct ReconcileState {
     pub first_missing_at_by_tab: HashMap<String, i64>,
     pub live_claim_checked_at: HashMap<String, (i64, u32)>,
     pub did_startup_reclaim: bool,
+    pub last_live_views: BTreeMap<String, EffectiveThreadView>,
 }
 
 impl Default for ReconcileState {
@@ -73,6 +78,7 @@ impl Default for ReconcileState {
             first_missing_at_by_tab: HashMap::new(),
             live_claim_checked_at: HashMap::new(),
             did_startup_reclaim: false,
+            last_live_views: BTreeMap::new(),
         }
     }
 }
@@ -1162,7 +1168,6 @@ fn sanitize_keep_dormant_tab_in_doc(
     fallback_snap: Option<&ThreadSnapshot>,
     sp_folder: &str,
     fallback_title: &str,
-    settled: Option<(bool, Option<i64>)>,
     now: i64,
     replace_root_if_needed: bool,
 ) -> (Vec<String>, bool) {
@@ -1183,15 +1188,6 @@ fn sanitize_keep_dormant_tab_in_doc(
                 .is_some_and(|s| s == tab_id || normalize_tab_id(s) == bare);
             if !tid_match {
                 continue;
-            }
-            if let Some((exp_settled, exp_at)) = settled {
-                let cur_s = tb.get("settled").and_then(|v| v.as_bool()).unwrap_or(false);
-                let cur_at = tb.get("settled_at").and_then(|v| v.as_i64());
-                if cur_s != exp_settled || cur_at != exp_at {
-                    tb["settled"] = json!(exp_settled);
-                    tb["settled_at"] = exp_at.map(|v| json!(v)).unwrap_or(Value::Null);
-                    changed = true;
-                }
             }
             if let Some(root) = tb.get_mut("root") {
                 collect_doc_terminal_ids(root, &mut doc_tids);
@@ -1313,6 +1309,7 @@ fn collect_doc_dormant_snapshot(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_local_once(
     store: &Store,
@@ -1324,6 +1321,35 @@ pub async fn reconcile_local_once(
     force_git: bool,
     tab_locks: &TabLockRegistry,
     state: &mut ReconcileState,
+) -> ReconcileOutcome {
+    let local_forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
+    reconcile_local_with_forest(
+        store,
+        core_client,
+        git_pr,
+        events,
+        core_id,
+        app_home,
+        force_git,
+        tab_locks,
+        state,
+        &local_forest,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn reconcile_local_with_forest(
+    store: &Store,
+    core_client: &CoreClient,
+    git_pr: &GitPrWorker,
+    events: &EventBus,
+    core_id: &str,
+    app_home: &Path,
+    force_git: bool,
+    tab_locks: &TabLockRegistry,
+    state: &mut ReconcileState,
+    forest: &tokio::sync::RwLock<LiveTerminalForest>,
 ) -> ReconcileOutcome {
     let span = tracing::info_span!(
         "worker.reconciler.run",
@@ -1418,6 +1444,17 @@ pub async fn reconcile_local_once(
             now - *o.missing_since.get_or_insert(now) < TURN_OBS_ABSENT_GRACE_MS
         });
 
+        let child_signals_by_tab: HashMap<String, ChildTickSignals> = {
+            let mut f = forest.write().await;
+            f.rebuild(&snap, &cur_threads, &cur_projects, &git_cache, now);
+            snap.spaces
+                .iter()
+                .filter(|sp| sp.machine.is_none())
+                .flat_map(|sp| sp.tabs.iter())
+                .map(|t| (t.id.clone(), f.child_signals_for_tab(&t.id)))
+                .collect()
+        };
+
         let mut panes_by_tab: HashMap<String, Vec<&CorePane>> = HashMap::new();
         for p in &snap.panes {
             panes_by_tab.entry(p.tab.clone()).or_default().push(p);
@@ -1438,7 +1475,7 @@ pub async fn reconcile_local_once(
                 continue;
             }
             local_spaces += 1;
-            if !sp.folder.is_empty() {
+            if !sp.folder.is_empty() && !folders_to_refresh.contains(&sp.folder) {
                 folders_to_refresh.push(sp.folder.clone());
             }
 
@@ -1594,7 +1631,6 @@ pub async fn reconcile_local_once(
                     let fb_title_heal = existing_rec_pre
                         .map(|r| r.title.clone())
                         .unwrap_or_else(|| tab.name.clone());
-                    let settled_heal = existing_rec_pre.map(|r| (r.settled, r.settled_at));
                     if let Ok(doc_tids) = core_client
                         .update_herdr_app_doc(|existed, val| {
                             if !existed {
@@ -1606,7 +1642,6 @@ pub async fn reconcile_local_once(
                                 fb_snap_heal.as_ref(),
                                 &sp_folder_heal,
                                 &fb_title_heal,
-                                settled_heal,
                                 now,
                                 need_unloaded_doc_heal,
                             );
@@ -1635,6 +1670,7 @@ pub async fn reconcile_local_once(
 
                 // F-11: Clear sticky agent labels & volatile caches once a pane settles back to an
                 // interactive shell (either immediately after observing a prior agent or after 2.5s idle shell).
+                let mut mutated_labels = false;
                 if eff_snap.connected {
                     for p in &eff_tab_panes {
                         let Some(term) = p
@@ -1685,6 +1721,7 @@ pub async fn reconcile_local_once(
                                         cleaned.remove(k);
                                     }
                                     let _ = core_client.label_terminal(&term.address, cleaned).await;
+                                    mutated_labels = true;
                                 }
                                 if saw_prior_agent || has_stale_labels {
                                     state.prior_agent_by_term.remove(&term.address);
@@ -1706,8 +1743,8 @@ pub async fn reconcile_local_once(
                     }
                 }
 
-                // Re-read final snapshot if label cleanup updated labels cleanly.
-                let final_tab_snap = if eff_snap.connected {
+                // Re-read final snapshot only if label cleanup actually mutated labels.
+                let final_tab_snap = if eff_snap.connected && mutated_labels {
                     Some(core_client.snapshot().await)
                 } else {
                     None
@@ -1746,7 +1783,6 @@ pub async fn reconcile_local_once(
 
                 let mut did_finish = false;
                 let mut was_created = false;
-                let mut shelf_settled_sync: Option<(bool, Option<i64>)> = None;
                 let tx_res = store.transition_thread(
                     core_id,
                     &tab.id,
@@ -1770,7 +1806,7 @@ pub async fn reconcile_local_once(
                                 st.last_activity_at = tab.changed_at.unwrap_or(now);
                                 st.activity = live_sum.activity.clone();
                                 st.last_turn = live_sum.max_turn;
-                                st.seen_turn = if tab.active || tab.settled {
+                                st.seen_turn = if tab.active {
                                     live_sum.max_turn
                                 } else {
                                     0
@@ -1779,17 +1815,9 @@ pub async fn reconcile_local_once(
                                     .best_agent
                                     .clone()
                                     .filter(|s| !s.is_empty() && s != "shell");
-                                if tab.settled {
-                                    st.shelf = ShelfState::Settled {
-                                        settled_at: tab.settled_at.unwrap_or(now),
-                                        reason: "herdr".into(),
-                                        while_active: None,
-                                    };
-                                }
                                 st
                             }
                         };
-                        let prev_settled = matches!(base_state.shelf, ShelfState::Settled { .. });
 
                         let mut clear_jsonl_title = false;
                         if !is_new
@@ -1915,6 +1943,11 @@ pub async fn reconcile_local_once(
                                     .is_some_and(|new_ag| !new_ag.is_empty() && new_ag != old_ag)
                             });
 
+                        let child_sig = child_signals_by_tab
+                            .get(&tab.id)
+                            .cloned()
+                            .unwrap_or_default();
+
                         let out = apply_event(
                             &base_state,
                             ThreadEvent::RuntimeTick(RuntimeTickInput {
@@ -1938,18 +1971,15 @@ pub async fn reconcile_local_once(
                                 last_known_agent: live_sum.best_agent.clone(),
                                 live_claim: None,
                                 clear_live_claim,
+                                has_active_children: child_sig.has_active_children,
+                                has_attention_children: child_sig.has_attention_children,
+                                has_new_unsettled_child: child_sig.has_new_unsettled_child,
+                                child_failed: child_sig.child_failed,
                             }),
                             &tctx,
                         )?;
                         if out.effects.contains(&ThreadEffect::FinishedWorking) {
                             did_finish = true;
-                        }
-                        let (next_settled, next_settled_at) = match out.next.shelf {
-                            ShelfState::Settled { settled_at, .. } => (true, Some(settled_at)),
-                            _ => (false, None),
-                        };
-                        if !is_new && prev_settled != next_settled {
-                            shelf_settled_sync = Some((next_settled, next_settled_at));
                         }
                         Ok((out.next, out.changed || is_new))
                     },
@@ -1963,22 +1993,6 @@ pub async fn reconcile_local_once(
                         }
                         if did_finish {
                             finished_tabs.push((tab.id.clone(), sp.folder.clone()));
-                        }
-                        if let Some((next_settled, next_settled_at)) = shelf_settled_sync {
-                            if tab_snap.connected {
-                                let tid_sync = tab.id.clone();
-                                let _ = core_client
-                                    .update_herdr_app_doc(|_, val| {
-                                        let changed = sync_tab_settled_in_doc_value(
-                                            val,
-                                            &tid_sync,
-                                            next_settled,
-                                            next_settled_at,
-                                        );
-                                        Ok(((), changed))
-                                    })
-                                    .await;
-                            }
                         }
                         if rec.live_session_id.is_some()
                             || matches!(live_sum.best_agent.as_deref(), None | Some("shell"))
@@ -2076,6 +2090,7 @@ pub async fn reconcile_local_once(
                         }
                         cur_threads.remove(&tid);
                         state.first_missing_at_by_tab.remove(&tid);
+                        forest.write().await.remove_tab_state(&tid);
                     }
                 } else {
                     let due = first_at + 5_000;
@@ -2463,6 +2478,15 @@ pub async fn reconcile_local_once(
             }
         }
 
+        for term in snap.terminals.values() {
+            if term.parent.is_some() {
+                let cwd = term.cwd.trim();
+                if !cwd.is_empty() && !folders_to_refresh.iter().any(|f| f == cwd) {
+                    folders_to_refresh.push(cwd.to_string());
+                }
+            }
+        }
+
         // Throttled git/PR sweep + immediate forced git refresh for finished_tabs
         let sweep_interval_ms = 15_000_i64.min(poll_secs * 1000);
         let sweep_due = force_git || (now - state.last_git_sweep_at >= sweep_interval_ms);
@@ -2582,15 +2606,46 @@ pub async fn reconcile_local_once(
             }
         }
 
+        let fresh_snap = core_client.snapshot().await;
+        let fresh_threads = store.list_threads().unwrap_or(cur_threads);
+        let fresh_projects = store.list_projects().unwrap_or(cur_projects);
+        let fresh_git_cache = store.list_git_cache().unwrap_or(git_cache);
+        let fresh_now = now_ms();
+        let settings_val = serde_json::Value::Object(settings.clone());
+        let next_live_views = {
+            let mut f = forest.write().await;
+            for (tid, rec) in &fresh_threads {
+                if !rec.settled || rec.settled_active_anchor.is_none() {
+                    f.clear_settled_children(tid);
+                }
+            }
+            f.rebuild(
+                &fresh_snap,
+                &fresh_threads,
+                &fresh_projects,
+                &fresh_git_cache,
+                fresh_now,
+            );
+            f.build_all_views(&fresh_threads, &settings_val, fresh_now)
+        };
+        if next_live_views != state.last_live_views {
+            state.last_live_views = next_live_views.clone();
+            let _ = events.send(DomainEvent::LiveUpdated {
+                core_id: core_id.to_string(),
+                machine: None,
+                threads: next_live_views,
+            });
+        }
+
         tracing::Span::current().record("spaces", local_spaces);
         tracing::Span::current().record("tabs", total_tabs);
         tracing::Span::current().record("threads_written", threads_written);
         tracing::Span::current().record("finished_tabs", finished_tabs.len() as i64);
         let shared_ctx = if !did_git_pr_io && !did_enrich_io {
             Some(DeadlineEvalCtx {
-                snap,
+                snap: fresh_snap,
                 settings,
-                threads: cur_threads,
+                threads: fresh_threads,
             })
         } else {
             None
@@ -2767,40 +2822,6 @@ fn collect_doc_terminal_ids(node: &Value, out: &mut Vec<String>) {
             out.push(tid.to_string());
         }
     }
-}
-
-pub fn sync_tab_settled_in_doc_value(
-    val: &mut Value,
-    tab_id: &str,
-    settled: bool,
-    settled_at: Option<i64>,
-) -> bool {
-    let bare = normalize_tab_id(tab_id);
-    let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) else {
-        return false;
-    };
-    for sp in spaces.iter_mut() {
-        let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut()) else {
-            continue;
-        };
-        for tb in tabs.iter_mut() {
-            let tid_match = tb
-                .get("id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s == tab_id || normalize_tab_id(s) == bare);
-            if tid_match {
-                let cur_s = tb.get("settled").and_then(|v| v.as_bool()).unwrap_or(false);
-                let cur_at = tb.get("settled_at").and_then(|v| v.as_i64());
-                if cur_s == settled && cur_at == settled_at {
-                    return false;
-                }
-                tb["settled"] = json!(settled);
-                tb["settled_at"] = settled_at.map(|v| json!(v)).unwrap_or(Value::Null);
-                return true;
-            }
-        }
-    }
-    false
 }
 
 pub fn sync_tab_name_in_doc_value(val: &mut Value, tab_id: &str, name: &str) -> bool {
@@ -3074,7 +3095,7 @@ fn build_keep_dormant_root(
     })
 }
 
-fn scrub_doc_after_tab_removed(
+pub(crate) fn scrub_doc_after_tab_removed(
     val: &mut Value,
     removed_tab_id: &str,
     removed_space_id: Option<&str>,
@@ -3317,8 +3338,6 @@ fn insert_tab_into_doc_or_recreate_space(
     space_name: &str,
     branch: Option<&str>,
     tab_name: &str,
-    settled: bool,
-    settled_at: Option<i64>,
     root_val: Value,
 ) -> (String, bool, bool) {
     let bare = normalize_tab_id(tab_id);
@@ -3363,8 +3382,6 @@ fn insert_tab_into_doc_or_recreate_space(
         "id": bare,
         "name": tab_name,
         "active": spaces.is_empty(),
-        "settled": settled,
-        "settled_at": settled_at.map(|v| json!(v)).unwrap_or(Value::Null),
         "root": root_val,
     });
 
@@ -3454,7 +3471,11 @@ pub async fn unload_local_thread_locked(
             return Ok(None);
         }
 
+        let has_active_children = has_active_descendants_in_snapshot(&snap, tab_id);
         if !force_allow_active {
+            if has_active_children {
+                return Ok(None);
+            }
             for p in &term_panes {
                 let t = p.terminal.as_ref().and_then(|a| snap.terminals.get(a));
                 let ns = normalize_pane_status(Some(p), t);
@@ -3955,11 +3976,6 @@ pub async fn unload_local_thread_locked(
                             Some(&root_val),
                             Some(&lead_pane_id),
                         );
-                        if let Some(ref ex_rec) = existing {
-                            tb["settled"] = json!(ex_rec.settled);
-                            tb["settled_at"] =
-                                ex_rec.settled_at.map(|v| json!(v)).unwrap_or(Value::Null);
-                        }
                         return Ok((prev_doc_root.clone(), true));
                     }
                 }
@@ -4020,6 +4036,7 @@ pub async fn unload_local_thread_locked(
                         snapshot: final_snapshot.clone(),
                         force: force_allow_active,
                         live_activity: Some(live_summary.activity.clone()),
+                        has_active_children,
                     },
                     &tctx,
                 )?;
@@ -4234,6 +4251,7 @@ pub async fn resume_local_thread_locked(
                             ThreadEvent::Archive {
                                 archived: false,
                                 live_activity: None,
+                                has_active_children: false,
                             },
                             &tctx,
                         )?;
@@ -4250,6 +4268,7 @@ pub async fn resume_local_thread_locked(
                                 reason: None,
                                 live_activity: None,
                                 live_turn: None,
+                                children_active: false,
                             },
                             &tctx,
                         )?;
@@ -4292,18 +4311,6 @@ pub async fn resume_local_thread_locked(
                 },
             )
             .map_err(|e| ResumeError::Internal(e.to_string()))?;
-
-        let tid_owned = tab_id.to_string();
-        let _ = core_client
-            .update_herdr_app_doc(|existed, val| {
-                if !existed {
-                    return Ok(((), false));
-                }
-                let changed =
-                    sync_tab_settled_in_doc_value(val, &tid_owned, rec.settled, rec.settled_at);
-                Ok(((), changed))
-            })
-            .await;
 
         return Ok(ResumeOutcome {
             resumed: false,
@@ -4450,7 +4457,7 @@ pub async fn resume_local_thread_locked(
             .map_err(|e| ResumeError::InvalidInput(e.to_string()))?
             .next;
     }
-    let dry_out = apply_event(
+    apply_event(
         &dry_after_snooze,
         ThreadEvent::CompoundResume {
             unsettle: spec.unsettle,
@@ -4469,11 +4476,6 @@ pub async fn resume_local_thread_locked(
         &tctx,
     )
     .map_err(|e| ResumeError::InvalidInput(e.to_string()))?;
-
-    let (expected_settled, expected_settled_at) = match dry_out.next.shelf {
-        ShelfState::Settled { settled_at, .. } => (true, Some(settled_at)),
-        _ => (false, None),
-    };
 
     // Build all pane slots (slot 0 = lead, slots 1.. = secondary_panes).
     let mut slot_snaps = vec![merged.clone()];
@@ -4531,7 +4533,6 @@ pub async fn resume_local_thread_locked(
     let layout_opt = merged.pane_layout.clone();
     let tid_bare = normalize_tab_id(tab_id);
     let mut prev_doc_root: Option<Value> = None;
-    let mut prev_doc_settled: Option<(bool, Option<i64>)> = None;
     let mut recreated_tab = false;
     let mut recreated_space_id: Option<String> = None;
     let mut final_space_id = pre_space_id.clone();
@@ -4547,7 +4548,6 @@ pub async fn resume_local_thread_locked(
     let doc_res = core_client
         .update_herdr_app_doc(|_existed, val| {
             prev_doc_root = None;
-            prev_doc_settled = None;
             recreated_tab = false;
             recreated_space_id = None;
             stale_doc_tids.clear();
@@ -4612,14 +4612,7 @@ pub async fn resume_local_thread_locked(
                                 }
                             }
                             prev_doc_root = Some(old_root);
-                            prev_doc_settled = Some((
-                                tb.get("settled").and_then(|v| v.as_bool()).unwrap_or(false),
-                                tb.get("settled_at").and_then(|v| v.as_i64()),
-                            ));
                             tb["root"] = root_to_set;
-                            tb["settled"] = json!(expected_settled);
-                            tb["settled_at"] =
-                                expected_settled_at.map(|v| json!(v)).unwrap_or(Value::Null);
                             if !sp_id_here.is_empty() {
                                 final_space_id = sp_id_here;
                             }
@@ -4641,8 +4634,6 @@ pub async fn resume_local_thread_locked(
                 &target_space_name,
                 merged.branch.as_deref(),
                 &tab_title_for_create,
-                expected_settled,
-                expected_settled_at,
                 new_root,
             );
             final_space_id = fsid.clone();
@@ -4711,7 +4702,6 @@ pub async fn resume_local_thread_locked(
         Err(e) => {
             // Compensation only if SQLite TX fails after doc CAS.
             let prev_root_c = prev_doc_root.clone();
-            let prev_settled_c = prev_doc_settled;
             let rec_tab_c = recreated_tab;
             let rec_sp_c = recreated_space_id.clone();
             let tid_c = tid_bare.clone();
@@ -4762,11 +4752,6 @@ pub async fn resume_local_thread_locked(
                                         );
                                         if m {
                                             tb["root"] = restore_root.clone();
-                                            if let Some((ps, pat)) = prev_settled_c {
-                                                tb["settled"] = json!(ps);
-                                                tb["settled_at"] =
-                                                    pat.map(|v| json!(v)).unwrap_or(Value::Null);
-                                            }
                                             return Ok(((), true));
                                         }
                                     }
@@ -4910,8 +4895,7 @@ pub async fn restore_closed_tab_dormant_locked(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let changed = sync_tab_settled_in_doc_value(val, tab_id, false, None);
-                return Ok(((), changed));
+                return Ok(((), false));
             }
             let (fsid, _, new_sp) = insert_tab_into_doc_or_recreate_space(
                 val,
@@ -4922,8 +4906,6 @@ pub async fn restore_closed_tab_dormant_locked(
                 &sp_name,
                 dormant_snap.branch.as_deref(),
                 &tab_title,
-                false,
-                None,
                 root_val.clone(),
             );
             final_space_id = fsid.clone();
@@ -4970,6 +4952,7 @@ pub async fn restore_closed_tab_dormant_locked(
                     ThreadEvent::Archive {
                         archived: false,
                         live_activity: None,
+                        has_active_children: false,
                     },
                     &tctx,
                 )?;
@@ -4985,6 +4968,7 @@ pub async fn restore_closed_tab_dormant_locked(
                         snapshot: ds_tx.clone(),
                         force: true,
                         live_activity: None,
+                        has_active_children: false,
                     },
                     &tctx,
                 )?;
@@ -5132,6 +5116,12 @@ pub async fn delete_local_thread_locked(
         })
         .await
         .map_err(DeleteThreadError::Internal)?;
+
+    for child_tid in descendant_terminals_in_snapshot(&snap, tab_id) {
+        if !tids_to_kill.iter().any(|t| t == &child_tid) {
+            tids_to_kill.push(child_tid);
+        }
+    }
 
     let ev_opt = store
         .delete_thread_with_bus(core_id, tab_id, force_tombstone, Some(events))
@@ -6465,7 +6455,6 @@ mod tests {
 
         let st = mock.state.lock().unwrap();
         let tab = &st.doc["spaces"][0]["tabs"][0];
-        assert_eq!(tab["settled"], false);
         assert_eq!(tab["root"]["type"], "row");
         let ch = tab["root"]["children"].as_array().unwrap();
         assert_eq!(ch.len(), 2);
@@ -7176,5 +7165,91 @@ mod tests {
         );
         assert_eq!(snap2.session_file, sfile_str);
         assert!(snap2.session_file_exists);
+    }
+
+    #[tokio::test]
+    async fn reconciler_uses_fresh_store_and_preserves_settled_child_snapshot_across_skipped_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": repo.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Parent",
+                        "active": true,
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t-lead" } }
+                    }]
+                }]
+            }),
+            vec![
+                json!({ "address": "t-lead", "status": "idle", "state": "live", "cwd": repo.to_string_lossy() }),
+                json!({ "address": "t-child", "parent": "t-lead", "status": "working", "state": "live", "cwd": repo.to_string_lossy() }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let store = std::sync::Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb1".into(),
+                space_id: "sp1".into(),
+                title: "Parent".into(),
+                settled: true,
+                settled_at: Some(now_ms()),
+                settled_reason: Some("manual".into()),
+                settled_active_anchor: Some("child_working".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let events = EventBus::new(16);
+        let tab_locks = TabLockRegistry::default();
+        let forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
+        {
+            let mut f = forest.write().await;
+            let snap = core_client.snapshot().await;
+            let threads = store.list_threads().unwrap();
+            let projs = store.list_projects().unwrap();
+            let git = store.list_git_cache().unwrap();
+            f.rebuild(&snap, &threads, &projs, &git, now_ms());
+            f.record_settled_children("tb1");
+        }
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+        let mut rstate = ReconcileState::default();
+        // Hold tb1 lock so the main reconcile loop skips tb1 via try_lock (simulating concurrent ThreadSettle).
+        let _held_lock = tab_locks.lock("tb1").await;
+        reconcile_local_with_forest(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+            &forest,
+        )
+        .await;
+        let view = rstate
+            .last_live_views
+            .get("tb1")
+            .expect("live view built for skipped settled parent");
+        assert_eq!(view.effective_shelf, "settled");
+        assert!(
+            forest
+                .read()
+                .await
+                .child_signals_for_tab("tb1")
+                .has_active_children
+        );
     }
 }

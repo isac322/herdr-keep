@@ -95,8 +95,9 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
   - Top **`side-head`** (`46px`, draggable titlebar region with macOS traffic light offset `[12, 17]`): sidebar collapse toggle plus previous/next thread controls and quick-filter actions.
   - Body **`threads-list`** (`keep-sidebar`): live search input, collapsible status shelves (**Working**, **Snoozed**, **Settled**, active/unread threads grouped by project across local + connected remote hosts with colored monograms or project favicons), and footer badges for **Pull Requests**, **Machines** (highlights attention dot on offline/login/schema/not-installed issues), **Archived**, and **Keybinds**.
 - **Right `work` column** (`surface` background):
-  - Top **`header`** (`46px`, `keep-header`): active thread title, project/machine/branch pills, pin/settle/snooze controls, panel toggle, and overflow actions.
+  - Top **`header`** (`46px`, `keep-header`): active thread title, project/machine/branch pills, pin/settle/snooze controls, reattach shortcut when detached, unified panel toggle (`hdr-panel-toggle`), and overflow actions (`hdr-more`).
   - Alert **`banner`** (`40px`, `keep-banner`, hidden unless triggered): shows `daemon.offline`, schema mismatch (`server_too_old` / `client_too_old`), remote `herdr-keepd` `not_installed` alerts (with **Refresh** and **Machines** buttons), or active-thread **Snoozed** / **Settled** / **Woke** banners.
+  - Sub-agent bar **`sub-tabs`** (`34px`, `keep-subtabs`, hidden unless the focused thread has child agents or is viewing a sub-agent): horizontal `[Main]` + child tabs showing status dot, cross-project/worktree context chip, always-visible `↗` detach button, and stop control via native `terminal.show`.
   - Main **`work-body`** split row (`padding: 0`, `gap: 0`):
     - **`active-tab`**: hosts the active terminal panes (`gap: 4`, `radius: 6`, `focus` border `1px` `accent`, hover `pane` header `34px`) or **`keep-dormant`** placeholder when an idle/settled thread's PTY was unloaded cleanly.
     - Collapsible right **`panel`** (`436px` default, `min: 300`, `max: 840`, hidden by default): **`panel-head`** (`42px`) switching a stack between **`keep-diff`** (Changes), **`keep-files`**, and **`keep-details`**.
@@ -113,10 +114,10 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 ## Built from
 
 - **Layout & Themes**: `layouts/keep.json`, `themes/keep.json`, `themes/keep-light.json`, `manifest.json`.
-- **Mods (17 total)**:
-  - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-banner`, `keep-dormant` (`focusable: true`), `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`, plus shipped `pane` mod inside `active-tab`.
+- **Mods (19 total)**:
+  - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-subtabs`, `keep-banner`, `keep-toast`, `keep-dormant` (`focusable: true`), `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`, plus shipped `pane` mod inside `active-tab`.
   - Popups/dialogs: `keep-snooze`, `keep-project-filter`, `keep-context-menu`, `keep-new-thread`, `keep-new-project`, `keep-settings`, `keep-prs`, `keep-confirm`.
-- **Shared TypeScript SDK & Localization**: `src/keep_client.ts` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 1`), `src/keep_core.ts`, `src/keep_i18n.ts` (EN/KO), `src/keep_folder_browser.ts`, `src/icons/`.
+- **Shared TypeScript SDK & Localization**: `src/keep_client.ts` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 2`), `src/keep_core.ts`, `src/keep_i18n.ts` (EN/KO), `src/keep_folder_browser.ts`, `src/icons/`.
 - **Sidecar Daemon & Hooks**: `server/` (`herdr-keepd` Rust binary, SQLite WAL `state.db`, `git_pr`/`fs_api`/`reconciler`/`scheduler`/`sessions` workers, `hub.rs` SSH peer manager), `agent-hooks/claude-plugin/`, `config/programs.keep.json`, `config/keys.{macos,linux}.json`, `bin/herdr-hook-json.sh`.
 
 ## Watch out

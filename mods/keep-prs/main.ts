@@ -13,7 +13,7 @@ import {
   getState,
   getAllProjects,
   resolveEffectiveProject,
-  settleThread,
+  requestSettleThread,
   formatRelativeAge,
   openExternalUrl,
   isScratchFolder,
@@ -316,7 +316,7 @@ export default class KeepPullRequests extends View {
                                 size: "sm",
                                 minW: 64,
                                 onClick: () => {
-                                  if (matchTabId) settleThread(matchTabId, "pr_dialog");
+                                  if (matchTabId) requestSettleThread(matchTabId, true, "pr_dialog");
                                 },
                               })
                             )

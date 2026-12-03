@@ -78,6 +78,17 @@
           }
         },
         {
+          "id": "sub-tabs",
+          "type": "block",
+          "size": {
+            "px": 34
+          },
+          "hidden": true,
+          "content": {
+            "mod": "keep-subtabs"
+          }
+        },
+        {
           "id": "work-body",
           "type": "row",
           "padding": 0,

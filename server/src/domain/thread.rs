@@ -199,6 +199,7 @@ impl BlockedKind {
 pub enum SettledActiveAnchor {
     Working,
     Blocked(BlockedKind),
+    ChildWorking,
 }
 
 impl SettledActiveAnchor {
@@ -209,6 +210,7 @@ impl SettledActiveAnchor {
             Self::Blocked(BlockedKind::Question) => "blocked:question",
             Self::Blocked(BlockedKind::Auth) => "blocked:auth",
             Self::Blocked(BlockedKind::Unknown) => "blocked:unknown",
+            Self::ChildWorking => "child_working",
         }
     }
 
@@ -223,6 +225,7 @@ impl SettledActiveAnchor {
             }
             "blocked:auth" | "auth" => Some(Self::Blocked(BlockedKind::Auth)),
             "blocked:unknown" => Some(Self::Blocked(BlockedKind::Unknown)),
+            "child_working" => Some(Self::ChildWorking),
             _ => None,
         }
     }
@@ -804,6 +807,10 @@ pub struct RuntimeTickInput {
     pub last_known_agent: Option<String>,
     pub live_claim: Option<LiveSessionClaim>,
     pub clear_live_claim: bool,
+    pub has_active_children: bool,
+    pub has_attention_children: bool,
+    pub has_new_unsettled_child: bool,
+    pub child_failed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -816,6 +823,7 @@ pub enum ThreadEvent {
         reason: Option<String>,
         live_activity: Option<ActivityState>,
         live_turn: Option<i64>,
+        children_active: bool,
     },
     Snooze {
         until_ms: i64,
@@ -836,11 +844,13 @@ pub enum ThreadEvent {
     Archive {
         archived: bool,
         live_activity: Option<ActivityState>,
+        has_active_children: bool,
     },
     Unload {
         snapshot: ThreadSnapshot,
         force: bool,
         live_activity: Option<ActivityState>,
+        has_active_children: bool,
     },
     #[cfg(test)]
     Resume {
@@ -1013,6 +1023,7 @@ pub fn apply_event(
             reason,
             live_activity,
             live_turn,
+            children_active,
         } => {
             if settled {
                 if let Some(act) = live_activity {
@@ -1026,7 +1037,10 @@ pub fn apply_event(
                         next.last_turn = turn;
                     }
                 }
-                let anchor = next.activity.active_anchor();
+                let anchor = next
+                    .activity
+                    .active_anchor()
+                    .or_else(|| children_active.then_some(SettledActiveAnchor::ChildWorking));
                 next.shelf = ShelfState::Settled {
                     settled_at: now,
                     reason: reason
@@ -1116,13 +1130,14 @@ pub fn apply_event(
         ThreadEvent::Archive {
             archived,
             live_activity,
+            has_active_children,
         } => {
             if archived {
                 if let Some(act) = live_activity {
                     next.activity = act;
                     next.working_left_at = None;
                 }
-                if next.activity.is_busy_for_archive() {
+                if next.activity.is_busy_for_archive() || has_active_children {
                     return Err(DomainError::ThreadBusy);
                 }
                 let preserved_settled = match state.shelf {
@@ -1149,9 +1164,10 @@ pub fn apply_event(
             snapshot,
             force,
             live_activity,
+            has_active_children,
         } => {
             let eff_activity = live_activity.as_ref().unwrap_or(&state.activity);
-            if !force && eff_activity.is_busy_for_archive() {
+            if !force && (eff_activity.is_busy_for_archive() || has_active_children) {
                 return Ok(TransitionOutcome {
                     next: state.clone(),
                     changed: false,
@@ -1324,7 +1340,26 @@ pub fn apply_event(
                             while_active,
                             reason,
                         } => {
-                            if let Some(sig_anc) = sig_anchor {
+                            if tick.has_attention_children
+                                || tick.child_failed
+                                || tick.has_new_unsettled_child
+                            {
+                                next.shelf = ShelfState::Active {
+                                    woke_from_snooze: false,
+                                };
+                            } else if while_active == Some(SettledActiveAnchor::ChildWorking) {
+                                if sig_anchor.is_some() {
+                                    next.shelf = ShelfState::Active {
+                                        woke_from_snooze: false,
+                                    };
+                                } else if !tick.has_active_children {
+                                    next.shelf = ShelfState::Settled {
+                                        settled_at,
+                                        reason,
+                                        while_active: None,
+                                    };
+                                }
+                            } else if let Some(sig_anc) = sig_anchor {
                                 let new_run_after_settle = match (&live_act, while_active) {
                                     (
                                         ActivityState::Working { since_ms, .. },
@@ -1342,6 +1377,18 @@ pub fn apply_event(
                                         woke_from_snooze: false,
                                     };
                                 }
+                            } else if tick.has_active_children {
+                                if while_active.is_some() {
+                                    next.shelf = ShelfState::Settled {
+                                        settled_at,
+                                        reason,
+                                        while_active: Some(SettledActiveAnchor::ChildWorking),
+                                    };
+                                } else {
+                                    next.shelf = ShelfState::Active {
+                                        woke_from_snooze: false,
+                                    };
+                                }
                             } else if while_active.is_some()
                                 && !matches!(next.activity, ActivityState::Working { .. })
                             {
@@ -1354,7 +1401,9 @@ pub fn apply_event(
                         }
                         ShelfState::Snoozed { .. }
                             if sig_anchor.is_some()
-                                || matches!(live_act, ActivityState::Failed { .. }) =>
+                                || matches!(live_act, ActivityState::Failed { .. })
+                                || tick.has_attention_children
+                                || tick.child_failed =>
                         {
                             next.shelf = ShelfState::Active {
                                 woke_from_snooze: true,
@@ -1671,6 +1720,7 @@ mod tests {
             ThreadEvent::Archive {
                 archived: true,
                 live_activity: None,
+                has_active_children: false,
             },
             &ctx(200),
         )
@@ -1702,6 +1752,7 @@ mod tests {
                     progress: Some(50),
                     msg: Some("compiling".into()),
                 }),
+                has_active_children: false,
             },
             &ctx(380),
         );
@@ -1718,6 +1769,7 @@ mod tests {
             ThreadEvent::Archive {
                 archived: true,
                 live_activity: None,
+                has_active_children: false,
             },
             &ctx(400),
         );
@@ -1740,6 +1792,7 @@ mod tests {
                 reason: Some("manual".into()),
                 live_activity: None,
                 live_turn: None,
+                children_active: false,
             },
             &ctx(200),
         )
@@ -1809,6 +1862,7 @@ mod tests {
                 reason: None,
                 live_activity: None,
                 live_turn: None,
+                children_active: false,
             },
             &ctx(500),
         )
@@ -1863,6 +1917,7 @@ mod tests {
                 },
                 force: true,
                 live_activity: None,
+                has_active_children: false,
             },
             &ctx(150),
         )
@@ -1873,6 +1928,7 @@ mod tests {
             ThreadEvent::Archive {
                 archived: true,
                 live_activity: None,
+                has_active_children: false,
             },
             &ctx(200),
         )
@@ -1945,6 +2001,7 @@ mod tests {
                 },
                 force: true,
                 live_activity: None,
+                has_active_children: false,
             },
             &ctx(200),
         )
@@ -1981,6 +2038,7 @@ mod tests {
                 reason: Some("manual".into()),
                 live_activity: None,
                 live_turn: None,
+                children_active: false,
             },
             &ctx(200),
         )
@@ -2325,5 +2383,167 @@ mod tests {
         assert_eq!(exited.live_agent, None);
         assert_eq!(exited.live_session_id, None);
         assert_eq!(exited.live_session_file, None);
+    }
+
+    #[test]
+    fn child_working_anchor_and_busy_guards() {
+        let mut st = ThreadState::new_default("tb-parent", 100);
+        // Settling idle parent with active child records ChildWorking anchor.
+        st = apply_event(
+            &st,
+            ThreadEvent::Settle {
+                settled: true,
+                reason: Some("manual".into()),
+                live_activity: None,
+                live_turn: None,
+                children_active: true,
+            },
+            &ctx(200),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            st.shelf,
+            ShelfState::Settled {
+                while_active: Some(SettledActiveAnchor::ChildWorking),
+                ..
+            }
+        ));
+
+        // Same working child without new child / attention / failure stays Settled.
+        let tick_same = apply_event(
+            &st,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Idle),
+                has_active_children: true,
+                ..Default::default()
+            }),
+            &ctx(300),
+        )
+        .unwrap();
+        assert!(matches!(tick_same.next.shelf, ShelfState::Settled { .. }));
+
+        // Child requesting attention unsettles parent cleanly.
+        let tick_attn = apply_event(
+            &tick_same.next,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Idle),
+                has_active_children: true,
+                has_attention_children: true,
+                ..Default::default()
+            }),
+            &ctx(400),
+        )
+        .unwrap();
+        assert!(matches!(tick_attn.next.shelf, ShelfState::Active { .. }));
+
+        // Archive and non-force Unload refuse when active children exist.
+        let arch_err = apply_event(
+            &tick_attn.next,
+            ThreadEvent::Archive {
+                archived: true,
+                live_activity: None,
+                has_active_children: true,
+            },
+            &ctx(500),
+        );
+        assert_eq!(arch_err.unwrap_err(), DomainError::ThreadBusy);
+
+        let unload_noop = apply_event(
+            &tick_attn.next,
+            ThreadEvent::Unload {
+                snapshot: ThreadSnapshot::default(),
+                force: false,
+                live_activity: None,
+                has_active_children: true,
+            },
+            &ctx(500),
+        )
+        .unwrap();
+        assert!(!unload_noop.changed);
+        assert!(!unload_noop.next.dormant.is_unloaded());
+
+        // Settling when both parent AND child are working (anchor=Working, Leave running)
+        // must transition Working -> ChildWorking when parent finishes while child keeps running,
+        // rather than auto-unsettling; and once children finish (while_active=None), a later
+        // working child unsettles to Active.
+        let mut both_working = ThreadState::new_default("tb-both", 100);
+        let work_act = ActivityState::Working {
+            since_ms: 100,
+            msg: None,
+            progress: None,
+        };
+        both_working.activity = work_act.clone();
+        let settled_both = apply_event(
+            &both_working,
+            ThreadEvent::Settle {
+                settled: true,
+                reason: Some("manual".into()),
+                live_activity: Some(work_act),
+                live_turn: None,
+                children_active: true,
+            },
+            &ctx(600),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            settled_both.shelf,
+            ShelfState::Settled {
+                while_active: Some(SettledActiveAnchor::Working),
+                ..
+            }
+        ));
+
+        let parent_done_child_still_running = apply_event(
+            &settled_both,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Idle),
+                has_active_children: true,
+                ..Default::default()
+            }),
+            &ctx(700),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            parent_done_child_still_running.shelf,
+            ShelfState::Settled {
+                while_active: Some(SettledActiveAnchor::ChildWorking),
+                ..
+            }
+        ));
+
+        let child_finished = apply_event(
+            &parent_done_child_still_running,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Idle),
+                has_active_children: false,
+                ..Default::default()
+            }),
+            &ctx(800),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(
+            child_finished.shelf,
+            ShelfState::Settled {
+                while_active: None,
+                ..
+            }
+        ));
+
+        let later_new_child = apply_event(
+            &child_finished,
+            ThreadEvent::RuntimeTick(RuntimeTickInput {
+                live_activity: Some(ActivityState::Idle),
+                has_active_children: true,
+                ..Default::default()
+            }),
+            &ctx(900),
+        )
+        .unwrap()
+        .next;
+        assert!(matches!(later_new_child.shelf, ShelfState::Active { .. }));
     }
 }

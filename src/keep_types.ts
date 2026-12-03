@@ -211,6 +211,7 @@ export type ThreadMeta = Record<string, any>;
 export type ProjectMeta = Record<string, any>;
 export type KeepState = {
   threads: Record<string, ThreadMeta>;
+  liveViews?: Record<string, any>;
   projects: Record<string, ProjectMeta>;
   ui: KeepUiState;
   cleanup: Record<string, any>;

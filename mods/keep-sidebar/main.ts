@@ -54,8 +54,8 @@ import {
   selectThread,
   pinThread,
   unpinThread,
-  settleThread,
-  unsettleThread,
+  requestSettleThread,
+  syncAgentOrder,
   wakeThread,
   dismissWoke,
   handleUndoToast,
@@ -300,8 +300,7 @@ export default class KeepSidebar extends View {
         const tabId = f?.tab;
         if (cmd === "toggle_settle" && tabId) {
           const meta = getState().threads[tabId];
-          if (meta?.settled) unsettleThread(tabId);
-          else settleThread(tabId, "shortcut");
+          requestSettleThread(tabId, !meta?.settled, "shortcut");
         } else if (cmd === "open_snooze" && tabId) {
           toggleAnchoredPopup({
             triggerId: `cmd-snz-${tabId}`,
@@ -530,18 +529,21 @@ export default class KeepSidebar extends View {
   }
 
   cardRowHeight(item: ClassifiedThread, s: KeepSettings): number {
-    if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) return 38;
+    if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
+      return (item.children?.total || 0) > 0 ? 58 : 38;
+    }
     return (item.twoLine ?? isTwoLineCard(item)) ? 62 : 84;
   }
 
   slimRowHeight(item: ClassifiedThread, s: KeepSettings, mode = "slim"): number {
     const hasSub =
-      mode === "folder" &&
-      s.boringSidebarMultilineRows &&
-      (Boolean(item.branch) ||
-        Boolean(item.pr && !item.pr.none) ||
-        Boolean(item.trackedPrs?.length) ||
-        item.isUnloaded);
+      (mode === "folder" &&
+        s.boringSidebarMultilineRows &&
+        (Boolean(item.branch) ||
+          Boolean(item.pr && !item.pr.none) ||
+          Boolean(item.trackedPrs?.length) ||
+          item.isUnloaded)) ||
+      (item.children?.total || 0) > 0;
     return hasSub ? 58 : 38;
   }
 
@@ -971,7 +973,7 @@ export default class KeepSidebar extends View {
             bg: c.raised,
             size: 24,
             iconSize: 13,
-            onClick: () => (item.settled ? unsettleThread(item.tabId) : settleThread(item.tabId, "manual")),
+            onClick: () => requestSettleThread(item.tabId, !item.settled, "manual"),
           })
         );
     } else if (item.wokeFromSnooze) {
@@ -1011,10 +1013,24 @@ export default class KeepSidebar extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => {
             cx?.stop_propagation?.();
-            settleThread(item.tabId, "manual");
+            requestSettleThread(item.tabId, true, "manual");
           });
       }
       rightSlot = settlePill;
+    } else if (!item.isBlocked && (item.children?.attention || 0) > 0) {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
+        .child(div().text_size(UI.fsSub).font_semibold().text_color(c.blocked).child(t("sidebar.childWaitingBadge")));
+    } else if (item.badge?.id !== "failed" && (item.children?.failed || 0) > 0) {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
+        .child(div().text_size(UI.fsSub).font_semibold().text_color(c.error).child(t("sidebar.childFailedBadge")));
     } else if (item.isWorkingNow) {
       const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
       rightSlot = h_flex()
@@ -1028,6 +1044,19 @@ export default class KeepSidebar extends View {
             .font_medium()
             .text_color(c.working)
             .child(workDur || t("badge.shortWork"))
+        );
+    } else if ((item.children?.working || 0) > 0) {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
+        .child(
+          div()
+            .text_size(UI.fsSub)
+            .font_medium()
+            .text_color(c.working)
+            .child(t("sidebar.childWorkingBadge", { n: item.children.working }))
         );
     } else if (item.badge && item.badge.id !== "sleeping") {
       if (item.badge.id === "pending_approval") {
@@ -1225,6 +1254,24 @@ export default class KeepSidebar extends View {
                         .child(svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim))
                         .child(flexTruncateText(item.machineLabel, { size: UI.fsMeta, color: c.dim, flex: false }))
                     )
+                    .when((item.children?.total || 0) > 0, (el) => {
+                      const ch = item.children;
+                      const parts = [t("sidebar.subCount", { n: ch.total })];
+                      let dotCol = c.dim;
+                      if ((ch.attention || 0) > 0) {
+                        parts.push(t("sidebar.subAttnTag", { n: ch.attention }));
+                        dotCol = c.blocked;
+                      } else if ((ch.working || 0) > 0) {
+                        parts.push(t("sidebar.subWorkingTag", { n: ch.working }));
+                        dotCol = c.working;
+                      } else if ((ch.failed || 0) > 0) {
+                        parts.push(t("sidebar.subFailedTag", { n: ch.failed }));
+                        dotCol = c.error;
+                      }
+                      return el
+                        .child(div().w(5).h(5).rounded_full().flex_none().bg(dotCol))
+                        .child(flexTruncateText(parts.join(" · "), { size: UI.fsMeta, color: c.muted, flex: false }));
+                    })
                 )
                 .child(
                   h_flex()
@@ -1329,7 +1376,7 @@ export default class KeepSidebar extends View {
           bg: c.raised,
           size: 24,
           iconSize: 13,
-          onClick: () => unsettleThread(item.tabId),
+          onClick: () => requestSettleThread(item.tabId, false, "manual"),
         });
       } else {
         rightSlot = zedIconBtn(c, {
@@ -1339,9 +1386,23 @@ export default class KeepSidebar extends View {
           bg: c.raised,
           size: 24,
           iconSize: 13,
-          onClick: () => settleThread(item.tabId, "manual"),
+          onClick: () => requestSettleThread(item.tabId, true, "manual"),
         });
       }
+    } else if (!item.isBlocked && (item.children?.attention || 0) > 0) {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
+        .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.blocked).child(t("sidebar.childWaitingBadge")));
+    } else if (item.badge?.id !== "failed" && (item.children?.failed || 0) > 0) {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
+        .child(div().text_size(UI.fsMeta).font_semibold().text_color(c.error).child(t("sidebar.childFailedBadge")));
     } else if (item.isWorkingNow) {
       const workDur = item.workingSince ? formatDurationCompact(Math.max(0, now - item.workingSince)) : "";
       rightSlot = h_flex()
@@ -1351,6 +1412,19 @@ export default class KeepSidebar extends View {
         .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
         .when(Boolean(workDur), (el) =>
           el.child(div().text_size(UI.fsMeta).font_medium().text_color(c.working).child(workDur))
+        );
+    } else if ((item.children?.working || 0) > 0) {
+      rightSlot = h_flex()
+        .h(20)
+        .gap(4)
+        .items_center()
+        .child(svg(I("spinner")).w(12).h(12).flex_none().text_color(c.working).spin(900))
+        .child(
+          div()
+            .text_size(UI.fsMeta)
+            .font_medium()
+            .text_color(c.working)
+            .child(t("sidebar.childWorkingBadge", { n: item.children.working }))
         );
     } else if (mode === "snoozed" && item.snoozedUntil) {
       const leftEl = div()
@@ -1386,6 +1460,9 @@ export default class KeepSidebar extends View {
       if (tracked.length > 1) sub.push(`+${tracked.length - 1}`);
       if (!tracked.length && item.pr && !item.pr.none) sub.push(`#${item.pr.number}`);
       if (item.isUnloaded) sub.push(t("sidebar.sleepingTag"));
+    }
+    if ((item.children?.total || 0) > 0) {
+      sub.push(t("sidebar.subCount", { n: item.children.total }));
     }
 
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
@@ -1674,6 +1751,12 @@ export default class KeepSidebar extends View {
             `${k}:${p?.none ? "n" : p?.number || ""}:${p?.state || ""}:${p?.additions || 0}:${p?.deletions || 0}`
         )
         .join(";"),
+      Object.entries(st.liveViews || {})
+        .map(
+          ([k, v]) =>
+            `${k}:${v?.effectiveStatus || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}`
+        )
+        .join(";"),
       Math.floor(now / 15000),
     ].join("#");
 
@@ -1751,11 +1834,12 @@ export default class KeepSidebar extends View {
       for (const a of attnRows) attnSet.add(a.tabId);
 
       const activeUrgency = (item: ClassifiedThread): number => {
-        if (item.liveStatus === "pending_approval") return 6;
-        if (item.liveStatus === "awaiting_input") return 5;
+        const eff = item.liveView?.effectiveStatus || item.liveStatus;
+        if (eff === "pending_approval") return 6;
+        if (eff === "awaiting_input") return 5;
         if (item.wokeFromSnooze) return 4;
-        if (item.liveStatus === "failed") return 3;
-        if (item.liveStatus === "plan_ready") return 2;
+        if (eff === "failed") return 3;
+        if (eff === "plan_ready") return 2;
         return 0;
       };
       const workingRows = visible
@@ -2137,6 +2221,16 @@ export default class KeepSidebar extends View {
         pushTopRow(item, this.cardRowHeight(item, s), "active");
       }
     }
+
+    const orderedAddrs: string[] = [];
+    for (const item of [...attnRows, ...pinnedRows, ...activeRows, ...workingRows]) {
+      const mainAddr = item.panes?.find((p: any) => p.terminal)?.terminal;
+      if (mainAddr) orderedAddrs.push(mainAddr);
+      for (const ch of item.children?.items || []) {
+        if (ch?.address) orderedAddrs.push(ch.address);
+      }
+    }
+    syncAgentOrder(orderedAddrs);
 
     interface ShelfRow {
       item: ClassifiedThread;

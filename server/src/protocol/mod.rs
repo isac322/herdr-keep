@@ -1,5 +1,6 @@
 pub mod domain;
 pub mod v1;
+pub mod v2;
 
 include!(concat!(env!("OUT_DIR"), "/schema_build_info.rs"));
 
@@ -126,6 +127,7 @@ pub trait WireCodec: Send + Sync {
 pub struct BroadcastEnvelope {
     pub event: DomainEvent,
     v1_line: OnceLock<String>,
+    v2_line: OnceLock<String>,
 }
 
 impl BroadcastEnvelope {
@@ -133,6 +135,7 @@ impl BroadcastEnvelope {
         Self {
             event,
             v1_line: OnceLock::new(),
+            v2_line: OnceLock::new(),
         }
     }
 
@@ -141,6 +144,7 @@ impl BroadcastEnvelope {
             let span = tracing::info_span!(
                 "hub.broadcast_encode",
                 event = self.event.event_name(),
+                schema_version = 1_i64,
                 bytes = tracing::field::Empty
             );
             let _g = span.enter();
@@ -154,6 +158,28 @@ impl BroadcastEnvelope {
 
     pub fn encode_v1_ws_text(&self) -> &str {
         let line = self.encode_v1_line();
+        line.strip_suffix('\n').unwrap_or(line)
+    }
+
+    pub fn encode_v2_line(&self) -> &str {
+        self.v2_line.get_or_init(|| {
+            let span = tracing::info_span!(
+                "hub.broadcast_encode",
+                event = self.event.event_name(),
+                schema_version = 2_i64,
+                bytes = tracing::field::Empty
+            );
+            let _g = span.enter();
+            let frame = v2::V2Codec.encode_event(&self.event);
+            let mut line = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_string());
+            line.push('\n');
+            span.record("bytes", line.len() as u64);
+            line
+        })
+    }
+
+    pub fn encode_v2_ws_text(&self) -> &str {
+        let line = self.encode_v2_line();
         line.strip_suffix('\n').unwrap_or(line)
     }
 }
@@ -184,6 +210,7 @@ impl EventBus {
 pub fn codec_for(version: u32) -> Option<Arc<dyn WireCodec>> {
     match version {
         1 => Some(Arc::new(v1::V1Codec)),
+        2 => Some(Arc::new(v2::V2Codec)),
         _ => None,
     }
 }
@@ -375,5 +402,29 @@ mod tests {
         let parsed: Value = serde_json::from_str(&raw_json).unwrap();
         let expected = codec.encode_response("req-9", payload);
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn v2_codec_negotiates_and_encodes_live_updated() {
+        let range = server_schema_range();
+        assert_eq!(range.max, 2);
+        assert_eq!(negotiate_client(2, range), Ok(2));
+        let codec2 = codec_for(2).expect("codec v2");
+        assert_eq!(codec2.schema_version(), 2);
+        let desc = codec2.describe();
+        let methods = desc["methods"].as_array().unwrap();
+        assert!(methods.iter().any(|v| v == "thread.kill_child"));
+        assert!(methods.iter().any(|v| v == "thread.detach_child"));
+        assert!(methods.iter().any(|v| v == "thread.reattach_child"));
+
+        let ev = DomainEvent::LiveUpdated {
+            core_id: "c1".into(),
+            machine: None,
+            threads: std::collections::BTreeMap::new(),
+        };
+        let env = BroadcastEnvelope::new(ev.clone());
+        let parsed: Value = serde_json::from_str(env.encode_v2_ws_text()).unwrap();
+        assert_eq!(parsed["event"], "live.updated");
+        assert!(env.encode_v2_line().ends_with('\n'));
     }
 }

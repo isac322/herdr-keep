@@ -42,6 +42,10 @@ pub struct CoreTerminal {
     pub changed_at: Option<i64>,
     pub working_since: Option<i64>,
     pub created_ms: Option<i64>,
+    pub parent: Option<String>,
+    pub name: String,
+    pub reason: Option<String>,
+    pub signal: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,8 +76,6 @@ pub struct CoreTab {
     pub index: usize,
     pub name: String,
     pub active: bool,
-    pub settled: bool,
-    pub settled_at: Option<i64>,
     pub changed_at: Option<i64>,
     pub working_since: Option<i64>,
 }
@@ -830,6 +832,7 @@ impl CoreClient {
             if let Some(entry) = snap.terminals.get_mut(terminal) {
                 entry.term_state = "finished".to_string();
                 entry.status = "idle".to_string();
+                entry.reason = Some("killed".to_string());
                 entry.working_since = None;
                 entry.reported = false;
                 entry.has_live_agent_status = false;
@@ -843,6 +846,14 @@ impl CoreClient {
             address: terminal.to_string(),
         });
         Ok(())
+    }
+
+    pub async fn terminal_keep(&self, terminal: &str, place: &str) -> Result<Value, String> {
+        self.call_rpc(
+            "terminal.keep",
+            json!({ "terminal": terminal, "place": place }),
+        )
+        .await
     }
 
     pub async fn rm_terminal(&self, terminal: &str) -> Result<(), String> {
@@ -1408,12 +1419,37 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
 
                 if let Some(st_val) = payload.get("status") {
                     apply_status_value(entry, st_val, status_ms, true);
-                } else if kind == "finished" {
+                }
+                if kind == "finished" {
                     let exit_code = payload
                         .get("exit_code")
                         .or_else(|| params.get("exit_code"))
                         .and_then(|v| v.as_i64())
                         .map(|n| n as i32);
+                    let reason = payload
+                        .get("reason")
+                        .or_else(|| params.get("reason"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let signal = payload
+                        .get("signal")
+                        .or_else(|| params.get("signal"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(r) = reason {
+                        entry.reason = Some(r);
+                    }
+                    if let Some(sig) = signal {
+                        entry.signal = Some(sig);
+                    }
+                    let is_killed = entry
+                        .reason
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case("killed"));
                     entry.term_state = "finished".to_string();
                     entry.exit_code = exit_code;
                     entry.status_kind.clear();
@@ -1422,7 +1458,7 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                     entry.reported = false;
                     entry.has_live_agent_status = false;
                     entry.foreground_pid = None;
-                    entry.status = if exit_code.is_some_and(|c| c != 0) {
+                    entry.status = if !is_killed && exit_code.is_some_and(|c| c != 0) {
                         "failed".to_string()
                     } else {
                         "idle".to_string()
@@ -1432,7 +1468,7 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                         entry.app.clear();
                         entry.agent = entry.program.clone();
                     }
-                } else if kind == "turn" {
+                } else if kind == "turn" && payload.get("status").is_none() {
                     if let Some(st) = payload.get("state").and_then(|v| v.as_str()) {
                         let prev_status = entry.status.clone();
                         entry.status_kind = payload
@@ -1484,6 +1520,30 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                 }
                 if let Some(title) = payload.get("title").and_then(|v| v.as_str()) {
                     entry.title = title.to_string();
+                }
+                if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
+                    entry.name = name.trim().to_string();
+                }
+                if let Some(p_val) = payload.get("parent") {
+                    entry.parent = p_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                if let Some(r_val) = payload.get("reason") {
+                    entry.reason = r_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                if let Some(s_val) = payload.get("signal") {
+                    entry.signal = s_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                 }
                 if let Some(turn) = payload.get("turn").and_then(|v| v.as_i64()) {
                     entry.turn = turn;
@@ -1855,7 +1915,35 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         .get("exit_code")
         .and_then(|x| x.as_i64())
         .map(|n| n as i32);
-    let init_status = if term_state == "finished" && exit_code.is_some_and(|c| c != 0) {
+    let parent = v
+        .get("parent")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let reason = v
+        .get("reason")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let signal = v
+        .get("signal")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_killed = reason
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("killed"));
+    let init_status = if term_state == "finished" && !is_killed && exit_code.is_some_and(|c| c != 0)
+    {
         "failed".to_string()
     } else {
         "idle".to_string()
@@ -1923,6 +2011,10 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         changed_at: v.get("changed_at").and_then(|x| x.as_i64()),
         working_since: v.get("working_since").and_then(|x| x.as_i64()),
         created_ms: v.get("created_ms").and_then(|x| x.as_i64()),
+        parent,
+        name,
+        reason,
+        signal,
     };
     let status_ms = v
         .get("status_ms")
@@ -1931,6 +2023,9 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
     let status_is_null = matches!(v.get("status"), Some(Value::Null));
     if let Some(st_val) = v.get("status") {
         apply_status_value(&mut term, st_val, status_ms, false);
+    }
+    if is_killed && term.status == "failed" {
+        term.status = "idle".to_string();
     }
     if let Some(rep) = explicit_reported {
         if !(rep && status_is_null) {
@@ -2018,8 +2113,6 @@ pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
                     .get("active")
                     .and_then(|v| v.as_bool())
                     .unwrap_or_else(|| focused_tab.as_deref() == Some(tid.as_str()));
-                let settled = tb.get("settled").and_then(|v| v.as_bool()).unwrap_or(false);
-                let settled_at = tb.get("settled_at").and_then(|v| v.as_i64());
                 let changed_at = tb.get("changed_at").and_then(|v| v.as_i64());
                 let working_since = tb.get("working_since").and_then(|v| v.as_i64());
 
@@ -2033,8 +2126,6 @@ pub fn parse_herdr_app_doc(doc_val: &Value) -> (Vec<CoreSpace>, Vec<CorePane>) {
                     index: idx + 1,
                     name: tname,
                     active,
-                    settled,
-                    settled_at,
                     changed_at,
                     working_since,
                 });
@@ -2801,14 +2892,62 @@ mod tests {
 
         client
             .update_herdr_app_doc(|_, val| {
-                val["spaces"][0]["tabs"][0]["settled"] = json!(true);
+                val["spaces"][0]["tabs"][0]["name"] = json!("Renamed");
                 Ok(((), true))
             })
             .await
             .unwrap();
         let snap1 = client.snapshot().await;
         assert_eq!(snap1.doc_version, Some(6));
-        assert!(snap1.spaces[0].tabs[0].settled);
+        assert_eq!(snap1.spaces[0].tabs[0].name, "Renamed");
+    }
+
+    #[test]
+    fn parse_terminal_and_finished_event_normalize_killed_with_failed_status_to_idle() {
+        let term = parse_terminal(&json!({
+            "address": "t-k1",
+            "state": "finished",
+            "exit_code": 137,
+            "reason": "killed",
+            "status": "failed"
+        }))
+        .unwrap();
+        assert_eq!(term.status, "idle");
+
+        let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            {
+                let mut snap = client.snapshot.write().await;
+                snap.terminals.insert(
+                    "t-k2".into(),
+                    CoreTerminal {
+                        address: "t-k2".into(),
+                        term_state: "live".into(),
+                        status: "working".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "finished",
+                    "terminal": "t-k2",
+                    "status": "failed",
+                    "exit_code": 137,
+                    "reason": "killed"
+                }),
+            )
+            .await;
+            let got = client.snapshot().await;
+            let t = got.terminals.get("t-k2").unwrap();
+            assert_eq!(t.term_state, "finished");
+            assert_eq!(t.status, "idle");
+        });
     }
 
     #[test]

@@ -64,6 +64,8 @@ const host = {
   runs: [],
   badges: [],
   titles: [],
+  notifications: [],
+  agentOrders: [],
   overlays: [],
   closedOverlays: [],
   helloMsgs: [],
@@ -175,8 +177,8 @@ const mockModules = {
                     type: "welcome",
                     id: msg.id,
                     ok: true,
-                    negotiated_schema: msg.client?.schema_version ?? 1,
-                    server_schema_range: { min: 1, max: 1 },
+                    negotiated_schema: msg.client?.schema_version ?? 2,
+                    server_schema_range: { min: 1, max: 2 },
                     server_version: "0.1.0",
                     local_core_id: "local-1",
                     session: "default",
@@ -234,7 +236,9 @@ const mockModules = {
     closeOverlay: (id) => {
       host.closedOverlays.push(id);
     },
-    notify: () => {},
+    notify: (n) => {
+      host.notifications.push(n);
+    },
     exec: (cmd, args, opts) => host.execImpl(cmd, args, opts),
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
     readTextFile: (p, opts) => host.readTextFileImpl(p, opts),
@@ -248,6 +252,10 @@ const mockModules = {
     },
     setWindowTitle: (t) => host.titles.push(t),
     setBadge: (b) => host.badges.push(b),
+    setAgentOrder: (addrs) => {
+      host.agentOrders.push(addrs);
+      return null;
+    },
     checking: () => false,
   },
 };
@@ -373,7 +381,7 @@ assert.equal(typeof core.statMachinePath, "function", "statMachinePath exported"
 assert.equal(typeof core.fetchGitDiff, "function", "fetchGitDiff exported");
 assert.equal(typeof core.probeMachineAgents, "function", "probeMachineAgents exported");
 assert.equal(typeof core.listMachinePrs, "function", "listMachinePrs exported");
-assert.equal(core.CLIENT_SCHEMA_VERSION, 1, "CLIENT_SCHEMA_VERSION === 1");
+assert.equal(core.CLIENT_SCHEMA_VERSION, 2, "CLIENT_SCHEMA_VERSION === 2");
 
 // ---------------------------------------------------------------------------
 // Part A: classifyThread asymmetric hysteresis & badge checks
@@ -1354,8 +1362,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                     type: "welcome",
                     id: msg.id,
                     ok: true,
-                    negotiated_schema: 1,
-                    server_schema_range: { min: 1, max: 1 },
+                    negotiated_schema: 2,
+                    server_schema_range: { min: 1, max: 2 },
                     server_version: "0.1.6",
                     local_core_id: "c1",
                     session: "default",
@@ -3591,8 +3599,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                 type: "welcome",
                 id: msg.id,
                 ok: true,
-                negotiated_schema: msg.client?.schema_version ?? 1,
-                server_schema_range: { min: 1, max: 1 },
+                negotiated_schema: msg.client?.schema_version ?? 2,
+                server_schema_range: { min: 1, max: 2 },
                 server_version: "0.1.11",
                 local_core_id: "qjs-core",
                 session: "default",
@@ -3969,8 +3977,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
                   type: "welcome",
                   id: msg.id,
                   ok: true,
-                  negotiated_schema: msg.client?.schema_version ?? 1,
-                  server_schema_range: { min: 1, max: 1 },
+                  negotiated_schema: msg.client?.schema_version ?? 2,
+                  server_schema_range: { min: 1, max: 2 },
                   server_version: "0.1.11",
                   local_core_id: "c-rec",
                   session: "default",
@@ -4961,4 +4969,131 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   host.shared.delete("keep.userShelfMoves");
 
   console.log("PASS Part O: sidebar row motion planner and user-move marks");
+}
+
+// ---------------------------------------------------------------------------
+// Part P: Hierarchical sub-agent liveViews, terminal.show, Cascade Settle & setAgentOrder
+// ---------------------------------------------------------------------------
+{
+  resetHost({ agentStatus: "idle", metaOverride: { title: "Parent Thread", lastStatus: "idle" } });
+  assert.equal(typeof core.buildResumeCommand, "undefined", "Dead buildResumeCommand removed from keep_core.js");
+
+  host.terminals = [
+    { address: "t1", cwd: "/tmp/repo", branch: "main" },
+    { address: "sub-1", cwd: "/tmp/other-proj", branch: "feat/sub", machine: "devbox" },
+  ];
+  host.focused = { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", shown: "sub-1" };
+  core.mutateState((d) => {
+    d.liveViews = {
+      tb1: {
+        tabId: "tb1",
+        ownStatus: "idle",
+        effectiveStatus: "pending_approval",
+        effectiveShelf: "active",
+        urgency: 0,
+        attentionSource: "child",
+        children: {
+          total: 2,
+          working: 1,
+          attention: 1,
+          failed: 0,
+          done: 0,
+          idle: 0,
+          hasActive: true,
+          hasCrossProject: true,
+          items: [
+            {
+              address: "sub-1",
+              rootTabId: "tb1",
+              name: "worker-a",
+              agent: "claude",
+              cwd: "/tmp/other-proj",
+              branch: "feat/sub",
+              status: "pending_approval",
+              termState: "running",
+              isCrossProject: true,
+              isCrossWorktree: true,
+              isDetached: false,
+              depth: 1,
+            },
+          ],
+        },
+        guards: {
+          canArchive: false,
+          canAutoUnload: false,
+          canAutoSettle: false,
+          archiveBlockedReason: "children_active",
+          settleNeedsCascadeConfirm: true,
+          activeChildCount: 2,
+        },
+      },
+    };
+  });
+
+  const view = core.getEffectiveThreadView("tb1");
+  assert.equal(view?.attentionSource, "child");
+  assert.equal(core.getEffectiveThreadView("devbox/tb1"), null, "remote tabId does not collide with local tb1");
+  const shown = core.resolveShownTerminalContext();
+  assert.equal(shown?.address, "sub-1");
+  assert.equal(shown?.cwd, "/tmp/other-proj");
+  assert.equal(shown?.branch, "feat/sub");
+
+  host.runs.length = 0;
+  core.showSubAgent("tb1", "sub-1");
+  assert.deepEqual(JSON.parse(JSON.stringify(host.runs.at(-1))), {
+    cmd: "terminal.show",
+    args: { terminal: "sub-1", pane: "p1" },
+  });
+  core.showSubAgent("tb1", null);
+  assert.deepEqual(JSON.parse(JSON.stringify(host.runs.at(-1))), {
+    cmd: "terminal.show",
+    args: { pane: "p1" },
+  });
+
+  // requestSettleThread opens 3-button Cascade confirm dialog when active children exist
+  host.overlays.length = 0;
+  core.requestSettleThread("tb1", true, "manual");
+  assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm");
+  assert.equal(host.overlays.at(-1)?.spec?.props?.secondaryAction?.cascade, "keep_children");
+  assert.equal(host.overlays.at(-1)?.spec?.props?.action?.cascade, "kill_children");
+
+  // archiveThread blocked when guards.canArchive === false
+  host.notifications.length = 0;
+  core.archiveThread("tb1", true);
+  assert.equal(host.notifications.at(-1)?.level, "warning");
+
+  // syncHostChrome updates sub-tabs layout visibility and includes child working/attention in dock badge
+  host.layout.children = [
+    { id: "sidebar", hidden: false, px: 300 },
+    {
+      id: "work",
+      children: [
+        { id: "banner", hidden: true },
+        { id: "sub-tabs", hidden: true },
+        { id: "panel", hidden: true },
+      ],
+    },
+  ];
+  host.runs.length = 0;
+  core.__sandbox.__keepLastBadge = undefined;
+  host.badges.length = 0;
+  const chromeRes = core.syncHostChrome();
+  assert.equal(chromeRes.blockedCount, 1, "Child attention increments dock badge count");
+  assert.equal(host.badges.at(-1), "1");
+  assert.ok(
+    host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+    "syncHostChrome shows sub-tabs when thread has children"
+  );
+
+  // syncAgentOrder passes ordered addresses and deduplicates identical order
+  host.agentOrders.length = 0;
+  core.__sandbox.__keepLastAgentOrder = undefined;
+  core.syncAgentOrder(["t1", "sub-1"]);
+  core.syncAgentOrder(["t1", "sub-1"]);
+  assert.equal(host.agentOrders.length, 1);
+  assert.deepEqual([...host.agentOrders[0]], ["t1", "sub-1"]);
+
+  console.log(
+    "PASS Part P: liveViews, terminal.show, Cascade Settle, archive guard, sub-tabs layout sync & setAgentOrder"
+  );
 }

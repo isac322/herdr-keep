@@ -154,6 +154,7 @@ import {
   setBadge,
   checking,
 } from "herdr";
+import * as _herdrNs from "herdr";
 
 export function getClaudePluginDir(): string {
   return `${appHome().replace(/[\\/]+$/, "")}/agent-hooks/claude-plugin`;
@@ -1098,7 +1099,23 @@ export function isTwoLineCard(item: ClassifiedThread | null | undefined): boolea
   const hasPr = Boolean(item.pr && !item.pr.none) || Boolean(item.trackedPrs?.length);
   const hasDiff = Boolean(hasPr && ((item.pr?.additions || 0) > 0 || (item.pr?.deletions || 0) > 0));
   const hasExtraTerms = (item.panes?.filter((p: any) => p.terminal).length || 0) > 1;
-  return !hasBranch && !hasScratchMachine && !hasPr && !hasDiff && !hasExtraTerms;
+  const hasChildren = (item.children?.total || 0) > 0;
+  return !hasBranch && !hasScratchMachine && !hasPr && !hasDiff && !hasExtraTerms && !hasChildren;
+}
+
+export function syncAgentOrder(addresses: string[] | null | undefined): void {
+  if (!Array.isArray(addresses)) return;
+  const clean = addresses.filter((a) => typeof a === "string" && a.length > 0);
+  const key = clean.join("\n");
+  const g = globalThis as Record<string, any>;
+  if (key === g.__keepLastAgentOrder) return;
+  g.__keepLastAgentOrder = key;
+  const ns = _herdrNs as Record<string, any>;
+  if (typeof ns?.setAgentOrder === "function") {
+    try {
+      ns.setAgentOrder(clean);
+    } catch {}
+  }
 }
 
 export const DEFAULT_SNOOZE_PRESETS = [
@@ -2528,6 +2545,17 @@ export async function flushDaemonRpcActions(cx: KeepCx | Record<string, any> | n
     if (entry.kind === "delete") {
       return deleteThread(entry.tabId, true, { _delegatedFromUi: true }).catch(() => false);
     }
+    if (entry.kind === "kill_child") {
+      return killChild(entry.tabId, entry.address, { _delegatedFromUi: true }).catch(() => false);
+    }
+    if (entry.kind === "detach_child") {
+      return detachChild(entry.tabId, entry.address, entry.spaceId || null, { _delegatedFromUi: true }).catch(
+        () => false
+      );
+    }
+    if (entry.kind === "reattach_child") {
+      return reattachThread(entry.tabId, { _delegatedFromUi: true }).catch(() => false);
+    }
     if (entry.kind === "compound_shelf") {
       if (entry.action === "pin")
         return Promise.resolve(pinThread(entry.tabId, { _delegatedFromUi: true })).catch(() => false);
@@ -2989,6 +3017,46 @@ function normalizeDeletedProjectKey(rawKey: unknown, mAlias: string | null): str
   return mAlias && s.startsWith("local::") ? `${mAlias}::${s.slice(7)}` : s;
 }
 
+function normalizeLiveViewsMap(
+  rawMap: Record<string, any> | null | undefined,
+  isLocal: boolean,
+  mAlias: string | null
+): Record<string, any> {
+  const out: Record<string, any> = {};
+  if (!rawMap || typeof rawMap !== "object") return out;
+  for (const [rawId, view] of Object.entries(rawMap)) {
+    if (!view || typeof view !== "object") continue;
+    const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, view.tabId || rawId);
+    out[tabKey] = {
+      ...view,
+      tabId: tabKey,
+      machine: isLocal ? (view.machine ?? null) : (view.machine ?? mAlias),
+    };
+  }
+  return out;
+}
+
+function applyLiveUpdatedEvent(ev: Record<string, any>): void {
+  const data = ev?.data || {};
+  const localCoreId = _daemonClient?.statusInfo?.localCoreId || _lastSyncedLocalCoreId || null;
+  const isLocal = data.machine == null && (!ev?.core_id || !localCoreId || ev.core_id === localCoreId);
+  const mAlias: string | null = isLocal ? null : data.machine || null;
+  const nextForHost = normalizeLiveViewsMap(data.threads || {}, isLocal, mAlias);
+  mutateState((d) => {
+    const liveViews = (d.liveViews || {}) as Record<string, any>;
+    if (isLocal) {
+      for (const k of Object.keys(liveViews)) {
+        if (!k.includes("/")) delete liveViews[k];
+      }
+    } else if (mAlias) {
+      for (const k of Object.keys(liveViews)) {
+        if (k.startsWith(`${mAlias}/`)) delete liveViews[k];
+      }
+    }
+    d.liveViews = { ...liveViews, ...nextForHost };
+  });
+}
+
 function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined): void {
   if (!snapRes || typeof snapRes !== "object") return;
   if (Array.isArray(snapRes.peers)) {
@@ -3000,6 +3068,7 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
   const machinesMap = (snapRes.machines || {}) as Record<string, any>;
   const mergedProjects: Record<string, ProjectMeta> = {};
   const mergedThreads: Record<string, ThreadMeta> = {};
+  const mergedLiveViews: Record<string, any> = {};
   const mergedGit: Record<string, any> = {};
   const mergedPr: Record<string, any> = {};
   const deletedProjectKeys = new Set<string>();
@@ -3042,6 +3111,7 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
       mergedThreads[tabKey] = { ...tRec, id: tabKey, snapshot: snapObj };
       hostThreadKeys.add(tabKey);
     }
+    Object.assign(mergedLiveViews, normalizeLiveViewsMap(mSnap.liveViews || mSnap.live_views, isLocal, mAlias));
     syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostThreadKeys);
 
     for (const gRec of Object.values((mSnap.git_cache || {}) as Record<string, any>)) {
@@ -3104,6 +3174,14 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
           mergedThreads[k] = v.snapshot ? { ...v, snapshot: { ...v.snapshot } } : { ...v };
         }
       }
+      for (const [k, v] of Object.entries(d.liveViews || {})) {
+        const slashIdx = k.indexOf("/");
+        const aliasFromKey = slashIdx > 0 ? k.slice(0, slashIdx) : null;
+        const alias = v?.machine || aliasFromKey;
+        if (alias && pendingRemoteAliases.has(alias) && !mergedLiveViews[k] && !_pendingDeletedTabs.has(k)) {
+          mergedLiveViews[k] = { ...v };
+        }
+      }
       for (const [k, v] of Object.entries(d.gitCache || {})) {
         if (v?.machine && pendingRemoteAliases.has(v.machine) && !mergedGit[k]) {
           mergedGit[k] = { ...v };
@@ -3117,6 +3195,7 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
     }
     d.projects = mergedProjects;
     d.threads = mergedThreads;
+    d.liveViews = mergedLiveViews;
     d.gitCache = mergedGit;
     d.prCache = mergedPr;
     if (mergedMachines) d.machines = mergedMachines;
@@ -3165,9 +3244,15 @@ function applySingleMachineSnapshot(coreId: string, mSnap: Record<string, any> |
       for (const k of Object.keys(d.threads)) {
         if (!k.includes("/")) delete d.threads[k];
       }
+      for (const k of Object.keys(d.liveViews || {})) {
+        if (!k.includes("/")) delete d.liveViews![k];
+      }
     } else if (mAlias) {
       for (const k of Object.keys(d.threads)) {
         if (k.startsWith(`${mAlias}/`)) delete d.threads[k];
+      }
+      for (const k of Object.keys(d.liveViews || {})) {
+        if (k.startsWith(`${mAlias}/`)) delete d.liveViews![k];
       }
     }
 
@@ -3188,6 +3273,10 @@ function applySingleMachineSnapshot(coreId: string, mSnap: Record<string, any> |
       updatedHostThreads[tabKey] = mergedRec;
       hostThreadKeys.add(tabKey);
     }
+    d.liveViews = {
+      ...(d.liveViews || {}),
+      ...normalizeLiveViewsMap(mSnap.liveViews || mSnap.live_views, isLocal, mAlias),
+    };
     syncPendingDeletedTabsForHost(mAlias, mSnap.deleted_tabs, hostThreadKeys);
     for (const gRec of Object.values((mSnap.git_cache || {}) as Record<string, any>)) {
       if (!gRec?.cwd) continue;
@@ -3284,6 +3373,7 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
       if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
     } else if (kind === "delete_thread" && tabKey) {
       delete d.threads[tabKey];
+      if (d.liveViews) delete d.liveViews[tabKey];
       _pendingDeletedTabs.add(tabKey);
       publishPendingDeletedTabs();
     } else if (kind === "upsert_git_cache" && payload?.cwd) {
@@ -3427,6 +3517,10 @@ async function syncSnapshotFromDaemon(
         }
         if (ev.event === "state.snapshot") {
           applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+          continue;
+        }
+        if (ev.event === "live.updated") {
+          applyLiveUpdatedEvent(ev);
           continue;
         }
         if (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) {
@@ -3644,6 +3738,12 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       } else {
         applyStatePatchEvent(ev);
       }
+    } else if (ev.event === "live.updated") {
+      if (_syncBuffering) {
+        _bufferedSyncEvents.push(ev);
+      } else {
+        applyLiveUpdatedEvent(ev);
+      }
     } else if (ev.event === "peer.status" && ev.data) {
       const peers = [...getDaemonPeers()];
       const idx = peers.findIndex((p) => p.core_id === ev.data.core_id || p.name === ev.data.name);
@@ -3790,6 +3890,7 @@ export function mutateUi(fn: (draft: KeepUiState) => KeepUiState | void): KeepUi
 
 function rawDomainState(): {
   threads: Record<string, ThreadMeta>;
+  liveViews: Record<string, any>;
   projects: Record<string, ProjectMeta>;
   cleanup: KeepState["cleanup"];
   prCache: Record<string, any>;
@@ -3800,6 +3901,7 @@ function rawDomainState(): {
   if (raw && typeof raw === "object") {
     return {
       threads: raw.threads && typeof raw.threads === "object" ? raw.threads : {},
+      liveViews: raw.liveViews && typeof raw.liveViews === "object" ? raw.liveViews : {},
       projects: raw.projects && typeof raw.projects === "object" ? raw.projects : {},
       cleanup: { lastRun: null, running: false, ...(raw.cleanup || {}) },
       prCache: raw.prCache && typeof raw.prCache === "object" ? raw.prCache : {},
@@ -3809,6 +3911,7 @@ function rawDomainState(): {
   }
   return {
     threads: {},
+    liveViews: {},
     projects: {},
     cleanup: { lastRun: null, running: false },
     prCache: {},
@@ -3823,6 +3926,7 @@ export function getState(): KeepState {
   const { threads, projects } = projectWithOutbox(raw.threads, raw.projects, readRpcOutbox(), ui);
   return {
     threads,
+    liveViews: raw.liveViews,
     projects,
     ui,
     cleanup: raw.cleanup,
@@ -3862,6 +3966,7 @@ export function mutateState(fn: (draft: KeepState) => KeepState | void): KeepSta
   const uiSnapshot = JSON.stringify(startUi);
   const draft: KeepState = {
     threads: cloneThreadsMap(raw.threads),
+    liveViews: cloneShallowMap(raw.liveViews),
     projects: cloneShallowMap(raw.projects),
     ui: normalizeUiState(startUi),
     cleanup: { ...(raw.cleanup || {}) },
@@ -3876,6 +3981,7 @@ export function mutateState(fn: (draft: KeepState) => KeepState | void): KeepSta
   }
   const cleanState = {
     threads: next.threads && typeof next.threads === "object" ? next.threads : {},
+    liveViews: next.liveViews && typeof next.liveViews === "object" ? next.liveViews : {},
     projects: next.projects && typeof next.projects === "object" ? next.projects : {},
     cleanup: { lastRun: null, running: false, ...(next.cleanup || {}) },
     prCache: next.prCache && typeof next.prCache === "object" ? next.prCache : {},
@@ -6068,6 +6174,62 @@ export async function renameThread(
   return getState().threads[tabId] || null;
 }
 
+export function getEffectiveThreadView(tabId: string | null | undefined, st: KeepState | null = null): any {
+  if (!tabId) return null;
+  const views = (st || rawDomainState()).liveViews;
+  if (!views || typeof views !== "object") return null;
+  if (views[tabId]) return views[tabId];
+  if (!String(tabId).includes("/")) {
+    const norm = normalizeTabId(tabId);
+    if (norm && views[norm]) return views[norm];
+  }
+  return null;
+}
+
+export function resolveShownTerminalContext(
+  fArg: Record<string, any> | null = null,
+  stArg: KeepState | null = null
+): {
+  address: string;
+  tabId: string;
+  paneId: string | null;
+  cwd: string | null;
+  branch: string | null;
+  machine: string | null;
+  term: any;
+  child: any;
+} | null {
+  const f = fArg || (typeof focused === "function" ? (focused() as Record<string, any> | null) : null);
+  if (!f?.tab) return null;
+  const shownAddr = typeof f.shown === "string" && f.shown ? f.shown : null;
+  if (!shownAddr) return null;
+  const term = (typeof terminals === "function" ? terminals() : []).find((t) => t.address === shownAddr) || null;
+  const view = getEffectiveThreadView(f.tab, stArg);
+  const child = view?.children?.items?.find((c: any) => c.address === shownAddr) || null;
+  const cwd = child?.cwd || term?.cwd || null;
+  const branch = child?.branch || term?.branch || null;
+  const machine = child?.machine ?? term?.machine ?? null;
+  return { address: shownAddr, tabId: f.tab, paneId: f.pane || null, cwd, branch, machine, term, child };
+}
+
+export function showSubAgent(tabId: string | null | undefined, terminalAddress: string | null = null): boolean {
+  if (!tabId) return false;
+  const f = typeof focused === "function" ? (focused() as Record<string, any> | null) : null;
+  const allPanes = (typeof panes === "function" ? panes() : []) as Array<Record<string, any>>;
+  const targetPane =
+    allPanes.find((p) => f?.pane && (p.pane || p.id) === f.pane && p.tab === tabId) ||
+    allPanes.find((p) => p.tab === tabId && p.terminal) ||
+    allPanes.find((p) => p.tab === tabId);
+  const paneId = targetPane?.pane || targetPane?.id || (f?.tab === tabId ? f?.pane : null);
+  if (!paneId) return false;
+  if (terminalAddress) {
+    run("terminal.show", { terminal: terminalAddress, pane: paneId });
+  } else {
+    run("terminal.show", { pane: paneId });
+  }
+  return true;
+}
+
 export function classifyThread(
   tab: any,
   space: any,
@@ -6081,6 +6243,7 @@ export function classifyThread(
   cArg: ThemePalette | null = null
 ): ClassifiedThread {
   const c = cArg || C();
+  const liveView = getEffectiveThreadView(tab?.id || meta?.id, st);
   const hasLiveTermPane = panesOfTab.some((p) => p.terminal && termMap?.get(p.terminal)?.state !== "finished");
   const hasDormantPane = panesOfTab.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
   const isUnloaded = !hasLiveTermPane && (Boolean(meta?.unloaded) || hasDormantPane);
@@ -6294,6 +6457,11 @@ export function classifyThread(
     createdAt: meta?.createdAt || nowMs,
     updatedAt: meta?.updatedAt || meta?.lastActivityAt || nowMs,
     lastActivityAt: meta?.lastActivityAt || nowMs,
+    liveView,
+    children: liveView?.children || null,
+    guards: liveView?.guards || null,
+    attentionSource: liveView?.attentionSource || "none",
+    detachedFromTab: liveView?.detachedFromTab || null,
   };
   baseItem.twoLine = isTwoLineCard(baseItem);
   return baseItem;
@@ -6561,7 +6729,7 @@ export function unpinThread(tabId: string, skipConfirm = false): void {
   });
 }
 
-export function settleThread(tabId: string, reason = "manual"): void {
+export function settleThread(tabId: string, reason = "manual", opts: { cascade?: string | null } | null = null): void {
   noteUserShelfMove(tabId, ["settled"]);
   const now = Date.now();
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
@@ -6578,6 +6746,8 @@ export function settleThread(tabId: string, reason = "manual"): void {
   if (!isDaemonConnected() && tabId && tabId !== activeTab) {
     run("tab.settle", { id: tabId });
   }
+  const extraParams: Record<string, any> = {};
+  if (opts && typeof opts.cascade === "string" && opts.cascade) extraParams.cascade = opts.cascade;
   enqueueDaemonMutation({
     method: "thread.settle",
     params: {
@@ -6585,6 +6755,7 @@ export function settleThread(tabId: string, reason = "manual"): void {
       tab_id: wireTabIdForMachine(metaKey, machine),
       settled: true,
       reason,
+      ...extraParams,
     },
     threadKey: metaKey,
     dedupeKey: `settle:${metaKey}`,
@@ -6629,6 +6800,95 @@ export function unsettleThread(
     dedupeKey: `settle:${metaKey}`,
     patch: { settled: false, settledAt: null, settledReason: null, settledWhileWorking: false },
   });
+}
+
+export function requestSettleThread(
+  tabId: string,
+  settled = true,
+  reason = "manual"
+): string | boolean | Promise<boolean> | void {
+  if (!settled) return unsettleThread(tabId);
+  const view = getEffectiveThreadView(tabId);
+  const activeCount =
+    Number(view?.guards?.activeChildCount || 0) || (view?.children?.working || 0) + (view?.children?.attention || 0);
+  if (view?.guards?.settleNeedsCascadeConfirm && activeCount > 0) {
+    return openConfirmDialog({
+      title: t("confirm.cascadeSettleTitle"),
+      message: t("confirm.cascadeSettleMsg", { n: activeCount }),
+      secondaryLabel: t("confirm.leaveRunning"),
+      secondaryAction: { type: "settleCascade", tabId, reason, cascade: "keep_children" },
+      confirmLabel: t("confirm.stopAndSettle"),
+      destructive: true,
+      action: { type: "settleCascade", tabId, reason, cascade: "kill_children" },
+    });
+  }
+  return settleThread(tabId, reason);
+}
+
+export async function killChild(
+  tabId: string,
+  address: string,
+  internalOpts: { _delegatedFromUi?: boolean } | null = null
+): Promise<boolean> {
+  if (!tabId || !address) return false;
+  if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
+    return enqueueDaemonAction({
+      kind: "kill_child",
+      tabId,
+      address,
+      dedupeKey: `kill_child:${tabId}:${address}`,
+    });
+  }
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
+  return Boolean(
+    await sendDaemonRpc((c) =>
+      c.killChild(wireTabIdForMachine(metaKey, machine), address, resolveDaemonTarget(machine))
+    )
+  );
+}
+
+export async function detachChild(
+  tabId: string,
+  address: string,
+  spaceId: string | null = null,
+  internalOpts: { _delegatedFromUi?: boolean } | null = null
+): Promise<boolean> {
+  if (!tabId || !address) return false;
+  if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
+    return enqueueDaemonAction({
+      kind: "detach_child",
+      tabId,
+      address,
+      spaceId,
+      dedupeKey: `detach_child:${tabId}:${address}`,
+    });
+  }
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
+  return Boolean(
+    await sendDaemonRpc((c) =>
+      c.detachChild(wireTabIdForMachine(metaKey, machine), address, spaceId, resolveDaemonTarget(machine))
+    )
+  );
+}
+
+export async function reattachThread(
+  tabId: string,
+  internalOpts: { _delegatedFromUi?: boolean } | null = null
+): Promise<boolean> {
+  if (!tabId) return false;
+  if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
+    return enqueueDaemonAction({ kind: "reattach_child", tabId, dedupeKey: `reattach_child:${tabId}` });
+  }
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
+  return Boolean(
+    await sendDaemonRpc((c) => c.reattachChild(wireTabIdForMachine(metaKey, machine), resolveDaemonTarget(machine)))
+  );
 }
 
 export function snoozeThread(tabId: string, untilMs: number): void {
@@ -6752,6 +7012,11 @@ export function archiveThread(tabId: string, skipConfirm = false): void {
   const liveWorking = panes().some((p) => p.tab === tabId && (p.status === "working" || p.status === "blocked"));
   if (liveWorking) {
     notify({ title: t("notify.cannotArchiveTitle"), body: t("notify.cannotArchiveBody"), level: "warning" });
+    return;
+  }
+  const liveView = getEffectiveThreadView(tabId);
+  if (liveView?.guards?.canArchive === false) {
+    notify({ title: t("notify.cannotArchiveTitle"), body: t("notify.cannotArchiveChildrenBody"), level: "warning" });
     return;
   }
   if (s.confirmThreadArchive && !skipConfirm) {
@@ -7046,79 +7311,6 @@ export async function unloadThread(
   }
 }
 
-export function buildResumeCommand(snapshot: Partial<DormantSnapshot> | null | undefined): string[] {
-  const agent = snapshot?.agent || "shell";
-  const sid = snapshot?.sessionId || "";
-  const sfile = snapshot?.sessionFile || "";
-  const isRemote = Boolean(snapshot?.machine);
-  const cwd = snapshot?.cwd || (isRemote ? "~" : home());
-
-  if (isRemote) {
-    const prep =
-      'd="$1"; shift; case "$d" in ""|"~") d="$HOME" ;; "~"/*) d="$HOME/${d#?/}" ;; esac; cd -- "$d" 2>/dev/null || true';
-    if (agent === "claude") {
-      const runClause = sid
-        ? 'p="$HOME/.config/herdr-app/agent-hooks/claude-plugin"; if [ -d "$p" ]; then claude --plugin-dir "$p" --resume "$1"; else claude --resume "$1"; fi'
-        : 'p="$HOME/.config/herdr-app/agent-hooks/claude-plugin"; if [ -d "$p" ]; then claude --plugin-dir "$p"; else claude; fi';
-      const args = sid ? [cwd, sid] : [cwd];
-      return ["sh", "-lc", `${prep}; ${runClause}; exec "\${SHELL:-/bin/sh}" -l`, "sh", ...args];
-    }
-    let remoteArgv: string[] | null = null;
-    if (agent === "agy") remoteArgv = sid ? ["agy", "--conversation", sid] : ["agy", "--continue"];
-    else if (agent === "codex") remoteArgv = sid ? ["codex", "--no-daemon", "resume", sid] : ["codex", "--no-daemon"];
-    else if (agent === "omp")
-      remoteArgv = snapshot?.sessionFileExists && sfile ? ["omp", `--resume=${sfile}`] : ["omp"];
-    else if (agent === "omo") remoteArgv = snapshot?.sessionFileExists && sfile ? ["omo", "--session", sfile] : ["omo"];
-
-    if (remoteArgv) {
-      return ["sh", "-lc", `${prep}; "$@"; exec "\${SHELL:-/bin/sh}" -l`, "sh", cwd, ...remoteArgv];
-    }
-    return ["sh", "-lc", `${prep}; exec "\${SHELL:-/bin/sh}" -l`, "sh", cwd];
-  }
-
-  let agentArgv: string[] | null = null;
-  if (agent === "agy") {
-    agentArgv = sid ? ["agy", "--conversation", sid] : ["agy", "--continue"];
-  } else if (agent === "claude") {
-    const pluginDir = getClaudePluginDir();
-    agentArgv = sid ? ["claude", "--plugin-dir", pluginDir, "--resume", sid] : ["claude", "--plugin-dir", pluginDir];
-  } else if (agent === "codex") {
-    agentArgv = sid ? ["codex", "--no-daemon", "resume", sid] : ["codex", "--no-daemon"];
-  } else if (agent === "omp") {
-    const target = snapshot?.sessionFileExists && sfile ? sfile : null;
-    agentArgv = target ? ["omp", `--resume=${target}`] : ["omp"];
-  } else if (agent === "omo") {
-    const target = snapshot?.sessionFileExists && sfile ? sfile : null;
-    agentArgv = target ? ["omo", "--session", target] : ["omo"];
-  }
-
-  if (hostWindow()?.platform === "windows") {
-    const psQuote = (v: unknown) => `'${String(v ?? "").replace(/'/g, "''")}'`;
-    const cdStmt = `Set-Location -LiteralPath ${psQuote(cwd)} -ErrorAction SilentlyContinue`;
-    const script = agentArgv && agentArgv.length > 0 ? `${cdStmt}; & ${agentArgv.map(psQuote).join(" ")}` : cdStmt;
-    return ["powershell.exe", "-NoLogo", "-NoExit", "-Command", script];
-  }
-
-  // Wrap inside user's login interactive shell ($SHELL, falling back to /bin/sh) so exiting the agent drops to a clean shell instead of closing pane
-  if (agentArgv) {
-    return [
-      "sh",
-      "-c",
-      's="${SHELL:-/bin/sh}"; case "$s" in */zsh|*/bash) exec "$s" -lic \'cd -- "$1" 2>/dev/null || true; shift; "$@"; exec "${SHELL:-/bin/sh}" -li\' "$s" "$@" ;; *) cd -- "$1" 2>/dev/null || true; shift; "$@"; exec "$s" -l ;; esac',
-      "sh",
-      cwd,
-      ...agentArgv,
-    ];
-  }
-  return [
-    "sh",
-    "-c",
-    's="${SHELL:-/bin/sh}"; cd -- "$1" 2>/dev/null || true; case "$s" in */zsh|*/bash) exec "$s" -li ;; *) exec "$s" -l ;; esac',
-    "sh",
-    cwd,
-  ];
-}
-
 export async function resumeThread(
   tabId: string,
   fallbackSnapshot: Partial<DormantSnapshot> | null = null,
@@ -7339,12 +7531,24 @@ export function syncHostChrome(
     if (bannerNeeded && bannerNode.hidden) run("layout.show", { id: "banner" });
     else if (!bannerNeeded && !bannerNode.hidden) run("layout.hide", { id: "banner" });
   }
+  const activeView = activeFocused?.tab ? getEffectiveThreadView(activeFocused.tab, nextState) : null;
+  const subTabsNeeded = Boolean((activeView?.children?.total || 0) > 0 || activeFocused?.shown);
+  const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
+  if (subTabsNode) {
+    if (subTabsNeeded && subTabsNode.hidden) run("layout.show", { id: "sub-tabs" });
+    else if (!subTabsNeeded && !subTabsNode.hidden) run("layout.hide", { id: "sub-tabs" });
+  }
 
   // Memoize host dock badge & window title updates so identical values cause 0 calls
-  const workingCount = Object.values(nextState.threads || {}).filter((m) => m?.lastStatus === "working").length;
-  const blockedCount = Object.values(nextState.threads || {}).filter(
-    (m) => m?.lastStatus === "pending_approval" || m?.lastStatus === "awaiting_input"
-  ).length;
+  const allThreadEntries = Object.entries(nextState.threads || {});
+  const workingCount = allThreadEntries.filter(([id, m]) => {
+    const ch = nextState.liveViews?.[id]?.children;
+    return m?.lastStatus === "working" || (ch?.working || 0) > 0;
+  }).length;
+  const blockedCount = allThreadEntries.filter(([id, m]) => {
+    const ch = nextState.liveViews?.[id]?.children;
+    return m?.lastStatus === "pending_approval" || m?.lastStatus === "awaiting_input" || (ch?.attention || 0) > 0;
+  }).length;
   const nextBadge = blockedCount > 0 ? `${blockedCount}` : workingCount > 0 ? `${workingCount}` : null;
   const g = globalThis as Record<string, any>;
   if (nextBadge !== g.__keepLastBadge) {

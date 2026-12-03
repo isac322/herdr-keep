@@ -3,10 +3,10 @@
   "version": "0.1.17",
   "description": "Persistent workspace keep-alive daemon (herdr-keepd), SQLite WAL state store, schema-versioned single-WebSocket SDK (KeepClient), themes, and event-driven workspace mods for Herdr.",
   "minHerdrVersion": "0.1.17",
-  "clientSchemaVersion": 1,
+  "clientSchemaVersion": 2,
   "serverSchemaRange": {
     "min": 1,
-    "max": 1
+    "max": 2
   },
   "layout": "keep",
   "themes": [
@@ -17,6 +17,7 @@
     { "name": "keep-side-head", "manifest": { "place": "none" } },
     { "name": "keep-sidebar", "manifest": { "place": "none" } },
     { "name": "keep-header", "manifest": { "place": "none" } },
+    { "name": "keep-subtabs", "manifest": { "place": "none" } },
     { "name": "keep-banner", "manifest": { "place": "none" } },
     { "name": "keep-toast", "manifest": { "place": "none" } },
     { "name": "keep-dormant", "manifest": { "place": "none", "focusable": true } },

@@ -27,6 +27,10 @@ enum OutFrame {
     Event(Arc<BroadcastEnvelope>),
 }
 
+fn should_deliver_event(schema_version: u32, ev: &DomainEvent) -> bool {
+    !(schema_version == 1 && matches!(ev, DomainEvent::LiveUpdated { .. }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_coalesced_batch(
     batch: &mut Vec<OutFrame>,
@@ -57,42 +61,48 @@ fn fill_coalesced_batch(
         }
         if !*ev_closed && batch.len() < MAX_BATCH_FRAMES && batch_bytes < MAX_BATCH_BYTES {
             if let Some(rx) = ev_rx.as_deref_mut() {
-                match rx.try_recv() {
-                    Ok(env) => {
-                        let approx = if schema_version == 1 {
-                            env.encode_v1_line().len()
-                        } else {
-                            256
-                        };
-                        batch_bytes = batch_bytes.saturating_add(approx);
-                        batch.push(OutFrame::Event(env));
-                        progressed = true;
-                    }
-                    Err(broadcast::error::TryRecvError::Empty) => {}
-                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                        if lagged_span_name == "ws.broadcast_lagged" {
-                            tracing::info_span!("ws.broadcast_lagged", lagged = n as i64)
-                                .in_scope(|| {});
-                        } else {
-                            tracing::info_span!("unix.broadcast_lagged", lagged = n as i64)
-                                .in_scope(|| {});
+                loop {
+                    match rx.try_recv() {
+                        Ok(env) if !should_deliver_event(schema_version, &env.event) => continue,
+                        Ok(env) => {
+                            let approx = match schema_version {
+                                1 => env.encode_v1_line().len(),
+                                2 => env.encode_v2_line().len(),
+                                _ => 256,
+                            };
+                            batch_bytes = batch_bytes.saturating_add(approx);
+                            batch.push(OutFrame::Event(env));
+                            progressed = true;
+                            break;
                         }
-                        let rst =
-                            Arc::new(BroadcastEnvelope::new(DomainEvent::SyncResetRequired {
-                                core_id: local_cid.to_string(),
-                                reason: format!("broadcast_lagged:{n}"),
-                            }));
-                        let approx = if schema_version == 1 {
-                            rst.encode_v1_line().len()
-                        } else {
-                            128
-                        };
-                        batch_bytes = batch_bytes.saturating_add(approx);
-                        batch.push(OutFrame::Event(rst));
-                        progressed = true;
-                    }
-                    Err(broadcast::error::TryRecvError::Closed) => {
-                        *ev_closed = true;
+                        Err(broadcast::error::TryRecvError::Empty) => break,
+                        Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                            if lagged_span_name == "ws.broadcast_lagged" {
+                                tracing::info_span!("ws.broadcast_lagged", lagged = n as i64)
+                                    .in_scope(|| {});
+                            } else {
+                                tracing::info_span!("unix.broadcast_lagged", lagged = n as i64)
+                                    .in_scope(|| {});
+                            }
+                            let rst =
+                                Arc::new(BroadcastEnvelope::new(DomainEvent::SyncResetRequired {
+                                    core_id: local_cid.to_string(),
+                                    reason: format!("broadcast_lagged:{n}"),
+                                }));
+                            let approx = match schema_version {
+                                1 => rst.encode_v1_line().len(),
+                                2 => rst.encode_v2_line().len(),
+                                _ => 128,
+                            };
+                            batch_bytes = batch_bytes.saturating_add(approx);
+                            batch.push(OutFrame::Event(rst));
+                            progressed = true;
+                            break;
+                        }
+                        Err(broadcast::error::TryRecvError::Closed) => {
+                            *ev_closed = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -106,6 +116,8 @@ fn fill_coalesced_batch(
 fn encode_ws_event<'a>(codec: &dyn WireCodec, env: &'a BroadcastEnvelope) -> Cow<'a, str> {
     if codec.schema_version() == 1 {
         Cow::Borrowed(env.encode_v1_ws_text())
+    } else if codec.schema_version() == 2 {
+        Cow::Borrowed(env.encode_v2_ws_text())
     } else {
         let enc_span = tracing::info_span!(
             "ws.broadcast_encode",
@@ -124,6 +136,8 @@ fn encode_ws_event<'a>(codec: &dyn WireCodec, env: &'a BroadcastEnvelope) -> Cow
 fn encode_unix_event<'a>(codec: &dyn WireCodec, env: &'a BroadcastEnvelope) -> Cow<'a, str> {
     if codec.schema_version() == 1 {
         Cow::Borrowed(env.encode_v1_line())
+    } else if codec.schema_version() == 2 {
+        Cow::Borrowed(env.encode_v2_line())
     } else {
         let enc_span = tracing::info_span!(
             "unix.broadcast_encode",
@@ -151,6 +165,7 @@ fn domain_event_kind(ev: &DomainEvent) -> &'static str {
         DomainEvent::DocSynced { .. } => "doc_synced",
         DomainEvent::CoreDisconnected { .. } => "core_disconnected",
         DomainEvent::SyncResetRequired { .. } => "sync_reset_required",
+        DomainEvent::LiveUpdated { .. } => "live_updated",
     }
 }
 
@@ -729,10 +744,13 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                 }, if !ev_closed => {
                     match ev_res {
                         Ok(env) => {
-                            initial_bytes = if schema_version == 1 {
-                                env.encode_v1_ws_text().len()
-                            } else {
-                                256
+                            if !should_deliver_event(schema_version, &env.event) {
+                                continue;
+                            }
+                            initial_bytes = match schema_version {
+                                1 => env.encode_v1_ws_text().len(),
+                                2 => env.encode_v2_ws_text().len(),
+                                _ => 256,
                             };
                             batch.push(OutFrame::Event(env));
                         }
@@ -744,10 +762,10 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                                     reason: format!("broadcast_lagged:{n}"),
                                 },
                             ));
-                            initial_bytes = if schema_version == 1 {
-                                rst.encode_v1_ws_text().len()
-                            } else {
-                                128
+                            initial_bytes = match schema_version {
+                                1 => rst.encode_v1_ws_text().len(),
+                                2 => rst.encode_v2_ws_text().len(),
+                                _ => 128,
                             };
                             batch.push(OutFrame::Event(rst));
                         }
@@ -939,10 +957,13 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                 }, if !ev_closed => {
                     match ev_res {
                         Ok(env) => {
-                            initial_bytes = if schema_version == 1 {
-                                env.encode_v1_line().len()
-                            } else {
-                                256
+                            if !should_deliver_event(schema_version, &env.event) {
+                                continue;
+                            }
+                            initial_bytes = match schema_version {
+                                1 => env.encode_v1_line().len(),
+                                2 => env.encode_v2_line().len(),
+                                _ => 256,
                             };
                             batch.push(OutFrame::Event(env));
                         }
@@ -954,10 +975,10 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                                     reason: format!("broadcast_lagged:{n}"),
                                 },
                             ));
-                            initial_bytes = if schema_version == 1 {
-                                rst.encode_v1_line().len()
-                            } else {
-                                128
+                            initial_bytes = match schema_version {
+                                1 => rst.encode_v1_line().len(),
+                                2 => rst.encode_v2_line().len(),
+                                _ => 128,
                             };
                             batch.push(OutFrame::Event(rst));
                         }
@@ -1303,5 +1324,55 @@ mod tests {
             .await
             .is_ok());
         hub.shutdown();
+    }
+
+    #[test]
+    fn v1_connection_filters_live_updated_while_v2_receives_it() {
+        let bus = crate::protocol::EventBus::new(16);
+        let mut rx1 = bus.subscribe();
+        let mut rx2 = bus.subscribe();
+        let _ = bus.send(DomainEvent::LiveUpdated {
+            core_id: "c1".into(),
+            machine: None,
+            threads: std::collections::BTreeMap::new(),
+        });
+        let _ = bus.send(DomainEvent::CleanupStatus {
+            core_id: "c1".into(),
+            cleanup: json!({ "running": false }),
+        });
+
+        let mut b1 = Vec::new();
+        let mut oc = false;
+        let mut ec = false;
+        fill_coalesced_batch(
+            &mut b1,
+            0,
+            &mut mpsc::unbounded_channel().1,
+            Some(&mut rx1),
+            &mut oc,
+            &mut ec,
+            1,
+            "ws.broadcast_lagged",
+            "c1",
+        );
+        assert_eq!(b1.len(), 1);
+        match &b1[0] {
+            OutFrame::Event(env) => assert_eq!(env.event.event_name(), "cleanup.status"),
+            OutFrame::Rpc(_) => panic!("expected event frame"),
+        }
+
+        let mut b2 = Vec::new();
+        fill_coalesced_batch(
+            &mut b2,
+            0,
+            &mut mpsc::unbounded_channel().1,
+            Some(&mut rx2),
+            &mut oc,
+            &mut ec,
+            2,
+            "ws.broadcast_lagged",
+            "c1",
+        );
+        assert_eq!(b2.len(), 2);
     }
 }

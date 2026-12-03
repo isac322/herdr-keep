@@ -33,8 +33,8 @@ import {
   toggleRightPanel,
   pinThread,
   unpinThread,
-  settleThread,
-  unsettleThread,
+  requestSettleThread,
+  reattachThread,
   wakeThread,
   renameThread,
   titlebarLeftPadding,
@@ -158,8 +158,7 @@ export default class KeepHeader extends View {
             this.startRename(curTab, cCmd);
           } else if (cmd === "toggle_settle") {
             const meta = getState().threads[curTab];
-            if (meta?.settled) unsettleThread(curTab);
-            else settleThread(curTab, "shortcut");
+            requestSettleThread(curTab, !meta?.settled, "shortcut");
             cCmd.notify();
           } else if (cmd === "open_snooze") {
             const meta = getState().threads[curTab];
@@ -307,6 +306,7 @@ export default class KeepHeader extends View {
       const fTrack = shared("keep.focusTrack") as Record<string, any> | null;
       const syncSig = [
         f?.tab || "",
+        f?.shown || "",
         fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
         fTrack
           ? `${fTrack.currentTab || ""}:${fTrack.prevTab || ""}:${fTrack.prevTabVanished ? 1 : 0}:${fTrack.prevTabTransitionKind || ""}:${fTrack.changedAt || 0}`
@@ -321,11 +321,17 @@ export default class KeepHeader extends View {
           )
           .join(";"),
         allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}`).join(";"),
-        allTerms.map((t) => `${t.address}:${t.state || ""}`).join(";"),
+        allTerms.map((t) => `${t.address}:${t.state || ""}:${t.status || ""}`).join(";"),
         Object.entries(st.threads || {})
           .map(
             ([id, m]) =>
               `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.turnStarts || 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}`
+          )
+          .join(";"),
+        Object.entries(st.liveViews || {})
+          .map(
+            ([id, v]) =>
+              `${id}:${v?.effectiveStatus || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${v?.detachedFromTab || ""}`
           )
           .join(";"),
       ].join("||");
@@ -481,7 +487,7 @@ export default class KeepHeader extends View {
           icon: "rotate-ccw",
           variant: "primary",
           minW: btnMinW,
-          onClick: () => unsettleThread(tab.id),
+          onClick: () => requestSettleThread(tab.id, false, "manual"),
         });
       } else {
         primaryBtn = zedBtn(c, {
@@ -490,7 +496,7 @@ export default class KeepHeader extends View {
           icon: "circle-check",
           variant: "default",
           minW: btnMinW,
-          onClick: () => settleThread(tab.id, "manual"),
+          onClick: () => requestSettleThread(tab.id, true, "manual"),
         });
       }
     }
@@ -801,71 +807,49 @@ export default class KeepHeader extends View {
                       active: info.settled,
                       activeColor: c.done,
                       quiet,
-                      onClick: () => (info.settled ? unsettleThread(tab.id) : settleThread(tab.id, "manual")),
+                      onClick: () => requestSettleThread(tab.id, !info.settled, "manual"),
+                    })
+                  )
+                )
+                .when(Boolean(info.detachedFromTab), (el) =>
+                  el.child(
+                    zedIconBtn(c, {
+                      id: "hdr-reattach",
+                      icon: "corner-down-left",
+                      tip: t("header.reattachChild"),
+                      quiet,
+                      onClick: () => reattachThread(tab.id),
                     })
                   )
                 )
             )
             .child(div().id("hdr-state-divider").flex_none().w(1).h(18).mx(5).bg(c.border))
             .when(!compactXs, (el) =>
-              el
-                .child(
-                  zedIconBtn(c, {
-                    id: "hdr-split-term",
-                    icon: "terminal",
-                    tip: t("header.splitDown"),
-                    quiet,
-                    disabled: info.isUnloaded,
-                    onClick: () => {
-                      if (info.isUnloaded) return;
-                      const lead = tabPanes.find((p) => p.terminal)?.pane || tabPanes[0]?.pane;
-                      if (lead) run("pane.split", { direction: "down", pane: lead });
-                      else run("pane.split", { direction: "down" });
-                    },
-                  })
-                )
-                .child(
-                  zedIconBtn(c, {
-                    id: "hdr-diff",
-                    icon: "file-diff",
-                    tip: tipWithKey(t("header.toggleChanges"), "keep-header.toggle_panel"),
-                    active: panelOpen && panelTab === "diff",
-                    quiet,
-                    onClick: (_e, cx) => toggleRightPanel("diff", cx),
-                  })
-                )
-                .child(
-                  zedIconBtn(c, {
-                    id: "hdr-files",
-                    icon: "files",
-                    tip: t("header.toggleFiles"),
-                    active: panelOpen && panelTab === "files",
-                    quiet,
-                    onClick: (_e, cx) => toggleRightPanel("files", cx),
-                  })
-                )
-                .child(
-                  zedIconBtn(c, {
-                    id: "hdr-details",
-                    icon: "info",
-                    tip: t("header.toggleDetails"),
-                    active: panelOpen && panelTab === "details",
-                    quiet,
-                    onClick: (_e, cx) => toggleRightPanel("details", cx),
-                  })
-                )
-            )
-            .when(compactXs, (el) =>
               el.child(
                 zedIconBtn(c, {
-                  id: "hdr-diff",
-                  icon: "file-diff",
-                  tip: tipWithKey(t("header.toggleChanges"), "keep-header.toggle_panel"),
-                  active: panelOpen && panelTab === "diff",
+                  id: "hdr-split-term",
+                  icon: "terminal",
+                  tip: t("header.splitDown"),
                   quiet,
-                  onClick: (_e, cx) => toggleRightPanel("diff", cx),
+                  disabled: info.isUnloaded,
+                  onClick: () => {
+                    if (info.isUnloaded) return;
+                    const lead = tabPanes.find((p) => p.terminal)?.pane || tabPanes[0]?.pane;
+                    if (lead) run("pane.split", { direction: "down", pane: lead });
+                    else run("pane.split", { direction: "down" });
+                  },
                 })
               )
+            )
+            .child(
+              zedIconBtn(c, {
+                id: "hdr-panel-toggle",
+                icon: "panel-right",
+                tip: tipWithKey(t("header.togglePanel"), "keep-header.toggle_panel"),
+                active: panelOpen,
+                quiet,
+                onClick: (_e, cx) => toggleRightPanel(panelTab || "diff", cx),
+              })
             )
             .child(
               zedIconBtn(c, {

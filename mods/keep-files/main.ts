@@ -26,6 +26,7 @@ import {
   getPanelAnim,
   isPanelOpen,
   findLayoutNode,
+  resolveShownTerminalContext,
   parentDir,
   listMachineFiles,
   readMachineFile,
@@ -157,13 +158,14 @@ export default class KeepFiles extends View {
   activeLoc(): { cwd: string | null; on: string | null } {
     const f = focused();
     const tabId = f?.tab;
+    const shownCtx = resolveShownTerminalContext(f);
     const p = panes().find((x) => x.tab === tabId && x.cwd);
     const m = tabId ? getState().threads[tabId] : null;
     const sp =
       spaces().find((x) => x.id === f?.space || (tabId && (x.tabs || []).some((t) => t.id === tabId))) ||
       spaces().find((x) => x.active);
-    const cwd = p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
-    const on = sp?.machine ?? m?.snapshot?.machine ?? null;
+    const cwd = shownCtx?.cwd || p?.cwd || m?.snapshot?.cwd || sp?.folder || null;
+    const on = shownCtx?.machine ?? sp?.machine ?? m?.snapshot?.machine ?? null;
     return { cwd, on };
   }
 

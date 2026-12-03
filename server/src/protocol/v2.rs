@@ -1,0 +1,141 @@
+use super::domain::{DomainEvent, DomainRequest};
+use super::v1::{opt_str, req_str, target_from_val, V1Codec};
+use super::{ProtocolError, WireCodec};
+use serde::Serialize;
+use serde_json::{json, value::RawValue, Value};
+
+pub struct V2Codec;
+
+impl WireCodec for V2Codec {
+    fn schema_version(&self) -> u32 {
+        2
+    }
+
+    fn decode_request(&self, method: &str, params: Value) -> Result<DomainRequest, ProtocolError> {
+        let target = target_from_val(&params);
+        match method {
+            "thread.settle" => {
+                let mut req = V1Codec.decode_request("thread.settle", params.clone())?;
+                if let DomainRequest::ThreadSettle {
+                    ref mut cascade, ..
+                } = req
+                {
+                    *cascade = opt_str(&params, &["cascade"]);
+                }
+                Ok(req)
+            }
+            "thread.kill_child" => Ok(DomainRequest::ThreadKillChild {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                address: req_str(&params, &["address", "terminal"])?,
+            }),
+            "thread.detach_child" => Ok(DomainRequest::ThreadDetachChild {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+                address: req_str(&params, &["address", "terminal"])?,
+                space_id: opt_str(&params, &["space_id", "spaceId"])
+                    .filter(|s| !s.trim().is_empty()),
+            }),
+            "thread.reattach_child" => Ok(DomainRequest::ThreadReattachChild {
+                target,
+                tab_id: req_str(&params, &["tab_id", "tabId"])?,
+            }),
+            _ => V1Codec.decode_request(method, params),
+        }
+    }
+
+    fn encode_request(&self, req: &DomainRequest) -> (String, Value) {
+        match req {
+            DomainRequest::ThreadSettle {
+                tab_id,
+                settled,
+                reason,
+                resume_if_unloaded,
+                cascade,
+                ..
+            } => {
+                let mut p = json!({ "tab_id": tab_id, "settled": settled, "reason": reason });
+                if let Some(r) = resume_if_unloaded {
+                    p["resume_if_unloaded"] = json!(r);
+                }
+                if let Some(c) = cascade {
+                    p["cascade"] = json!(c);
+                }
+                ("thread.settle".into(), p)
+            }
+            DomainRequest::ThreadKillChild {
+                tab_id, address, ..
+            } => (
+                "thread.kill_child".into(),
+                json!({ "tab_id": tab_id, "address": address }),
+            ),
+            DomainRequest::ThreadDetachChild {
+                tab_id,
+                address,
+                space_id,
+                ..
+            } => (
+                "thread.detach_child".into(),
+                json!({ "tab_id": tab_id, "address": address, "space_id": space_id }),
+            ),
+            DomainRequest::ThreadReattachChild { tab_id, .. } => {
+                ("thread.reattach_child".into(), json!({ "tab_id": tab_id }))
+            }
+            other => V1Codec.encode_request(other),
+        }
+    }
+
+    fn encode_response(&self, id: &str, result: Value) -> Value {
+        V1Codec.encode_response(id, result)
+    }
+
+    fn encode_response_raw(&self, id: &str, result: &RawValue) -> Option<String> {
+        #[derive(Serialize)]
+        struct RawResponseEnvelope<'a> {
+            #[serde(rename = "type")]
+            typ: &'static str,
+            id: &'a str,
+            ok: bool,
+            result: &'a RawValue,
+        }
+        serde_json::to_string(&RawResponseEnvelope {
+            typ: "res",
+            id,
+            ok: true,
+            result,
+        })
+        .ok()
+    }
+
+    fn encode_error(&self, id: &str, code: &str, message: &str, details: Option<Value>) -> Value {
+        V1Codec.encode_error(id, code, message, details)
+    }
+
+    fn encode_event(&self, event: &DomainEvent) -> Value {
+        V1Codec.encode_event(event)
+    }
+
+    fn describe(&self) -> Value {
+        let mut desc = V1Codec.describe();
+        if let Some(obj) = desc.as_object_mut() {
+            obj.insert("schema_version".into(), json!(2));
+            if let Some(methods) = obj.get_mut("methods").and_then(|v| v.as_array_mut()) {
+                for m in [
+                    "thread.kill_child",
+                    "thread.detach_child",
+                    "thread.reattach_child",
+                ] {
+                    if !methods.iter().any(|x| x.as_str() == Some(m)) {
+                        methods.push(json!(m));
+                    }
+                }
+            }
+            if let Some(events) = obj.get_mut("events").and_then(|v| v.as_array_mut()) {
+                if !events.iter().any(|x| x.as_str() == Some("live.updated")) {
+                    events.push(json!("live.updated"));
+                }
+            }
+        }
+        desc
+    }
+}
