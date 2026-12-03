@@ -1100,6 +1100,15 @@ mod tests {
             Arc::new(|| "core-ws-test".into()),
         );
         let mut paths = DaemonPaths::resolve(Some("ws-test"), Some(0));
+        paths.state_dir = tmp.to_path_buf();
+        paths.db_path = tmp.join("state.db");
+        #[cfg(unix)]
+        {
+            paths.daemon_sock_path = tmp.join("daemon.sock");
+        }
+        paths.daemon_lock_path = tmp.join("daemon.lock");
+        paths.ws_json_path = tmp.join("ws.json");
+        paths.pid_path = tmp.join("daemon.pid");
         paths.app_home = tmp.to_path_buf();
         Arc::new(Hub::new_for_test(paths, store, core_client, git_pr, events))
     }
