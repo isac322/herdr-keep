@@ -4,6 +4,7 @@ pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
     resolve_project_cleanup_rule, rule_is_active,
 };
+use crate::domain::terminal_tree::{has_active_descendants_in_snapshot, LiveTerminalForest};
 use crate::domain::thread::{apply_event, ShelfState, ThreadEvent, ThreadState, TransitionCtx};
 use crate::domain::DomainError;
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
@@ -18,9 +19,8 @@ use crate::workers::pending_prs::{
     PushTabCandidate, TabPendingSummary, PUSH_LABEL_PREFIX,
 };
 use crate::workers::reconciler::{
-    delete_local_thread_locked, normalize_pane_status, reconcile_local_once,
-    resume_local_thread_locked, sync_tab_settled_in_doc_value, unload_local_thread_locked,
-    CompoundResumeSpec, ReconcileState,
+    delete_local_thread_locked, normalize_pane_status, reconcile_local_with_forest,
+    resume_local_thread_locked, unload_local_thread_locked, CompoundResumeSpec, ReconcileState,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -529,9 +529,8 @@ pub async fn run_storage_cleanup(
                 continue;
             };
             let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
-            let is_busy = tab_panes
-                .iter()
-                .any(|p| is_pane_busy(p, &snap.terminals));
+            let is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals))
+                || has_active_descendants_in_snapshot(&snap, &tab.id);
             if is_busy || meta.pinned_at.is_some() {
                 kept += 1;
                 continue;
@@ -869,7 +868,8 @@ pub async fn evaluate_deadlines_with_ctx(
                         .and_then(|a| snap.terminals.get(a))
                         .is_some_and(|t| t.term_state != "finished")
                 });
-                let is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
+                let is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals))
+                    || has_active_descendants_in_snapshot(&snap, &tab.id);
                 let is_snoozed = m.snoozed_until.is_some() && !m.woke_from_snooze;
                 if m.last_status == "working" {
                     if let Some(left_at) = m.working_left_at {
@@ -1007,27 +1007,13 @@ pub async fn evaluate_deadlines_with_ctx(
                                 Ok((out.next, out.changed))
                             },
                         ) {
-                            let tid_s = tab.id.clone();
-                            if snap.connected {
-                                let _ = core_client
-                                    .update_herdr_app_doc(|existed, val| {
-                                        Ok((
-                                            (),
-                                            existed
-                                                && sync_tab_settled_in_doc_value(
-                                                    val, &tid_s, false, None,
-                                                ),
-                                        ))
-                                    })
-                                    .await;
-                            }
                             woken_count += 1;
                             continue;
                         }
                     }
                 }
 
-                // 2 & 3. Auto-settle (pending PRs finished or inactive days) + sync `tab.settled` in docs.json.
+                // 2 & 3. Auto-settle (pending PRs finished or inactive days).
                 let settle_reason = pr_settle_reason
                     .map(str::to_string)
                     .or_else(|| days_settle_due.then(|| "inactive".to_string()));
@@ -1065,21 +1051,6 @@ pub async fn evaluate_deadlines_with_ctx(
                         if let Ok((updated_rec, Some(_))) = settled {
                             cur_m = updated_rec;
                             settled_by_prs = pr_settle_reason.is_some();
-                            if snap.connected {
-                                let tid_s = tab.id.clone();
-                                let sa = cur_m.settled_at;
-                                let _ = core_client
-                                    .update_herdr_app_doc(|existed, val| {
-                                        Ok((
-                                            (),
-                                            existed
-                                                && sync_tab_settled_in_doc_value(
-                                                    val, &tid_s, true, sa,
-                                                ),
-                                        ))
-                                    })
-                                    .await;
-                            }
                         }
                     }
                 }
@@ -1194,6 +1165,7 @@ pub fn spawn_background_loop(
     app_home: PathBuf,
     tab_locks: Arc<TabLockRegistry>,
     wake_notify: Arc<Notify>,
+    forest: Arc<tokio::sync::RwLock<LiveTerminalForest>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     spawn_pending_pr_poller(
@@ -1224,7 +1196,7 @@ pub fn spawn_background_loop(
                 force_git = force_git
             );
             let (shell_due, missing_due, live_claim_due, next_dl) = async {
-                let outcome = reconcile_local_once(
+                let outcome = reconcile_local_with_forest(
                     &store,
                     &core_client,
                     &git_pr,
@@ -1234,6 +1206,7 @@ pub fn spawn_background_loop(
                     force_git,
                     &tab_locks,
                     &mut rec_state,
+                    &forest,
                 )
                 .await;
                 let s_due = outcome.shell_cleanup_due_at;
@@ -1462,10 +1435,10 @@ mod tests {
                     "name": "demo",
                     "folder": "/tmp/demo",
                     "tabs": [
-                        { "id": "tb-busy", "name": "busy", "settled": true, "root": { "id": "p-busy", "type": "block", "content": { "terminal": "t-busy" } } },
-                        { "id": "tb-post", "name": "post", "settled": true, "root": { "id": "p-post", "type": "block", "content": { "terminal": "t-post" } } },
-                        { "id": "tb-fin", "name": "fin", "settled": true, "root": { "id": "p-fin", "type": "block", "content": { "terminal": "t-fin" } } },
-                        { "id": "tb-blocked", "name": "blk", "settled": true, "root": { "id": "p-blocked", "type": "block", "content": { "terminal": "t-blocked" } } }
+                        { "id": "tb-busy", "name": "busy", "root": { "id": "p-busy", "type": "block", "content": { "terminal": "t-busy" } } },
+                        { "id": "tb-post", "name": "post", "root": { "id": "p-post", "type": "block", "content": { "terminal": "t-post" } } },
+                        { "id": "tb-fin", "name": "fin", "root": { "id": "p-fin", "type": "block", "content": { "terminal": "t-fin" } } },
+                        { "id": "tb-blocked", "name": "blk", "root": { "id": "p-blocked", "type": "block", "content": { "terminal": "t-blocked" } } }
                     ]
                 }]
             }),

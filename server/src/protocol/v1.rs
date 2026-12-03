@@ -5,7 +5,7 @@ use serde_json::{json, value::RawValue, Map, Value};
 
 pub struct V1Codec;
 
-fn target_from_val(v: &Value) -> TargetSpec {
+pub(crate) fn target_from_val(v: &Value) -> TargetSpec {
     let target_core = v
         .get("target_core")
         .or_else(|| v.get("targetCore"))
@@ -26,7 +26,7 @@ fn target_from_val(v: &Value) -> TargetSpec {
     }
 }
 
-fn req_str(v: &Value, keys: &[&str]) -> Result<String, ProtocolError> {
+pub(crate) fn req_str(v: &Value, keys: &[&str]) -> Result<String, ProtocolError> {
     for &k in keys {
         if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
             let tr = s.trim();
@@ -41,7 +41,7 @@ fn req_str(v: &Value, keys: &[&str]) -> Result<String, ProtocolError> {
     )))
 }
 
-fn opt_str(v: &Value, keys: &[&str]) -> Option<String> {
+pub(crate) fn opt_str(v: &Value, keys: &[&str]) -> Option<String> {
     for &k in keys {
         if let Some(val) = v.get(k) {
             if let Some(s) = val.as_str() {
@@ -108,6 +108,7 @@ impl WireCodec for V1Codec {
                 settled: opt_bool(&params, &["settled"]).unwrap_or(true),
                 reason: opt_str(&params, &["reason"]),
                 resume_if_unloaded: opt_bool(&params, &["resume_if_unloaded", "resumeIfUnloaded"]),
+                cascade: None,
             }),
             "thread.snooze" => Ok(DomainRequest::ThreadSnooze {
                 target,
@@ -630,6 +631,24 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
             ("cleanup.run".into(), json!({ "force": force }))
         }
         DomainRequest::PeerRefresh => ("peer.refresh".into(), json!({})),
+        DomainRequest::ThreadKillChild {
+            tab_id, address, ..
+        } => (
+            "thread.kill_child".into(),
+            json!({ "tab_id": tab_id, "address": address }),
+        ),
+        DomainRequest::ThreadDetachChild {
+            tab_id,
+            address,
+            space_id,
+            ..
+        } => (
+            "thread.detach_child".into(),
+            json!({ "tab_id": tab_id, "address": address, "space_id": space_id }),
+        ),
+        DomainRequest::ThreadReattachChild { tab_id, .. } => {
+            ("thread.reattach_child".into(), json!({ "tab_id": tab_id }))
+        }
     }
 }
 

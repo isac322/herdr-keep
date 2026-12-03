@@ -1,3 +1,4 @@
+use crate::domain::terminal_tree::EffectiveThreadView;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -484,6 +485,12 @@ pub struct MachineStateSnapshot {
     pub deleted_tabs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_projects: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        rename = "liveViews"
+    )]
+    pub live_views: BTreeMap<String, EffectiveThreadView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -531,6 +538,24 @@ pub enum DomainRequest {
         reason: Option<String>,
         #[serde(default)]
         resume_if_unloaded: Option<bool>,
+        #[serde(default)]
+        cascade: Option<String>,
+    },
+    ThreadKillChild {
+        target: TargetSpec,
+        tab_id: String,
+        address: String,
+    },
+    ThreadDetachChild {
+        target: TargetSpec,
+        tab_id: String,
+        address: String,
+        #[serde(default)]
+        space_id: Option<String>,
+    },
+    ThreadReattachChild {
+        target: TargetSpec,
+        tab_id: String,
     },
     ThreadSnooze {
         target: TargetSpec,
@@ -711,6 +736,9 @@ impl DomainRequest {
             | Self::SyncSince { target, .. }
             | Self::ThreadPin { target, .. }
             | Self::ThreadSettle { target, .. }
+            | Self::ThreadKillChild { target, .. }
+            | Self::ThreadDetachChild { target, .. }
+            | Self::ThreadReattachChild { target, .. }
             | Self::ThreadSnooze { target, .. }
             | Self::ThreadWake { target, .. }
             | Self::ThreadDismissWoke { target, .. }
@@ -752,6 +780,9 @@ impl DomainRequest {
             Self::SyncSince { .. } => "sync.since",
             Self::ThreadPin { .. } => "thread.pin",
             Self::ThreadSettle { .. } => "thread.settle",
+            Self::ThreadKillChild { .. } => "thread.kill_child",
+            Self::ThreadDetachChild { .. } => "thread.detach_child",
+            Self::ThreadReattachChild { .. } => "thread.reattach_child",
             Self::ThreadSnooze { .. } => "thread.snooze",
             Self::ThreadWake { .. } => "thread.wake",
             Self::ThreadDismissWoke { .. } => "thread.dismiss_woke",
@@ -804,6 +835,9 @@ impl DomainRequest {
         match self {
             Self::ThreadPin { tab_id, .. }
             | Self::ThreadSettle { tab_id, .. }
+            | Self::ThreadKillChild { tab_id, .. }
+            | Self::ThreadDetachChild { tab_id, .. }
+            | Self::ThreadReattachChild { tab_id, .. }
             | Self::ThreadSnooze { tab_id, .. }
             | Self::ThreadWake { tab_id, .. }
             | Self::ThreadDismissWoke { tab_id, .. }
@@ -879,6 +913,9 @@ impl DomainRequest {
             }
             Self::ThreadPin { target, tab_id, .. }
             | Self::ThreadSettle { target, tab_id, .. }
+            | Self::ThreadKillChild { target, tab_id, .. }
+            | Self::ThreadDetachChild { target, tab_id, .. }
+            | Self::ThreadReattachChild { target, tab_id }
             | Self::ThreadSnooze { target, tab_id, .. }
             | Self::ThreadWake { target, tab_id, .. }
             | Self::ThreadDismissWoke { target, tab_id }
@@ -994,6 +1031,13 @@ pub enum DomainEvent {
     CoreDisconnected { core_id: String, reason: String },
     #[serde(rename = "sync.reset_required")]
     SyncResetRequired { core_id: String, reason: String },
+    #[serde(rename = "live.updated")]
+    LiveUpdated {
+        core_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        threads: BTreeMap<String, EffectiveThreadView>,
+    },
 }
 
 impl DomainEvent {
@@ -1008,6 +1052,7 @@ impl DomainEvent {
             Self::DocSynced { .. } => "doc.synced",
             Self::CoreDisconnected { .. } => "core.disconnected",
             Self::SyncResetRequired { .. } => "sync.reset_required",
+            Self::LiveUpdated { .. } => "live.updated",
         }
     }
 
@@ -1020,7 +1065,8 @@ impl DomainEvent {
             | Self::MachinesUpdated { core_id, .. }
             | Self::DocSynced { core_id, .. }
             | Self::CoreDisconnected { core_id, .. }
-            | Self::SyncResetRequired { core_id, .. } => core_id,
+            | Self::SyncResetRequired { core_id, .. }
+            | Self::LiveUpdated { core_id, .. } => core_id,
             Self::PeerStatusChanged(p) => &p.core_id,
         }
     }

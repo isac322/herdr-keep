@@ -1,6 +1,7 @@
 pub mod path;
 pub mod project;
 pub mod settings;
+pub mod terminal_tree;
 pub mod thread;
 
 use thiserror::Error;

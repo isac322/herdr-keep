@@ -1923,6 +1923,7 @@ impl Store {
             cleanup,
             deleted_tabs: tables.deleted_tabs.clone(),
             deleted_projects: tables.deleted_projects.clone(),
+            live_views: BTreeMap::new(),
         })
     }
 
@@ -3299,6 +3300,7 @@ impl Store {
                         cleanup,
                         deleted_tabs: tables.deleted_tabs.clone(),
                         deleted_projects: tables.deleted_projects.clone(),
+                        live_views: BTreeMap::new(),
                     }),
                 })
             }
