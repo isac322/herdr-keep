@@ -6217,7 +6217,7 @@ mod tests {
                 "agent": "agy",
                 "sessionId": "22222222-3333-4444-8555-666666666666",
                 "cwd": "/tmp/web-app-wt",
-                "title": "Codex WebSocket 503 Error Causes",
+                "title": "Retry upload on timeout",
                 "capturedAt": now
             }
         });
@@ -6265,7 +6265,7 @@ mod tests {
         )
         .await;
         let rec = store.get_thread("tb-ghost").unwrap().unwrap();
-        assert_eq!(rec.title, "Codex WebSocket 503 Error Causes");
+        assert_eq!(rec.title, "Retry upload on timeout");
 
         // Deleting in store creates tombstone; even if tab stays open in herdr-core, reconciler does NOT resurrect it
         store.delete_thread("tb-ghost").unwrap();
