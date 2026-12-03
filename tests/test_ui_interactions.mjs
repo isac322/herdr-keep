@@ -5283,9 +5283,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         action: { name: "agent.focus", args: { terminal } },
       });
 
-      host.terminals = savedTerms.map((tm) =>
-        tm.address === "term1" ? { ...tm, status: "blocked", status_kind: "question" } : tm
-      );
+      // herdr-app flattens `status` to a word and keeps the agent's report (kind) under `report`.
+      const asked = { status: "blocked", report: { app: "claude", state: "blocked", kind: "question" } };
+      host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, ...asked } : tm));
       const question = toastText(alert("term1", "error", "Claude Code needs you"));
       let txt = question.read();
       assert.ok(txt.includes("Active Thread"), `question toast names the session: ${txt}`);
@@ -5305,9 +5305,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, status: "working" } : tm));
       const early = toastText(alert("term1", "error", "Claude Code needs you"));
       assert.ok(early.read().includes("Needs approval"), "an unconfirmed blocked alert reads as approval");
-      host.terminals = savedTerms.map((tm) =>
-        tm.address === "term1" ? { ...tm, status: "blocked", status_kind: "question" } : tm
-      );
+      host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, ...asked } : tm));
       assert.ok(early.read().includes("Has a question"), "the toast picks up the question once the record arrives");
       early.view.close?.();
 

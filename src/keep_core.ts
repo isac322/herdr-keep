@@ -4158,7 +4158,8 @@ export function hostAlertStatus(
   if (level !== "error") return { status: "done", settled: true };
   const raw = typeof term?.status === "object" && term?.status !== null ? term.status.state : term?.status;
   if (raw === "error") return { status: "fail", settled: true };
-  const kind = String(term?.status_kind ?? term?.status?.kind ?? "")
+  // herdr-app flattens `status` to a word and keeps the agent's report (with its kind) under `report`.
+  const kind = String(term?.report?.kind ?? term?.status?.kind ?? "")
     .trim()
     .toLowerCase();
   const settled = raw === "blocked";
