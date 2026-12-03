@@ -207,20 +207,30 @@ pub fn is_push_command(words: &[&str]) -> bool {
 }
 
 /// Words of a shell title, each unquoted command separator (`;`, `&&`, `||`, `|`, `&`, parentheses) as `;`.
-/// Quoted text stays inside its word, so `git commit -m "a; git push"` has no second command.
+/// Quoted or backslash-escaped text stays inside its word, so `git commit -m "a; git push"` and
+/// `echo a\; git push` have no second command.
 fn title_words(title: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let flush = |cur: &mut String, words: &mut Vec<String>| {
         if !cur.is_empty() {
             words.push(std::mem::take(cur));
         }
     };
     for c in title.chars() {
+        if escaped {
+            escaped = false;
+            cur.push(c);
+            continue;
+        }
         match quote {
             Some(q) if c == q => quote = None,
+            // Inside double quotes a backslash escapes the next character; inside single quotes nothing does.
+            Some('"') if c == '\\' => escaped = true,
             Some(_) => cur.push(c),
+            None if c == '\\' => escaped = true,
             None if c == '\'' || c == '"' => {
                 quote = Some(c);
                 // Mark the word as quoted so it never reads as a command name.
@@ -2848,11 +2858,20 @@ mod tests {
         ] {
             assert!(!is_push_command(&words), "{words:?}");
         }
-        let words = title_words("git commit -m 'fix: git push hook' && echo done");
+        for title in [
+            "git commit -m 'fix: git push hook' && echo done",
+            r"echo a\; git push",
+            r#"echo "a\"; git push""#,
+        ] {
+            let words = title_words(title);
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            assert!(!is_push_command(&refs), "not a command: {title}");
+        }
+        let words = title_words(r"echo a\\; git push");
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         assert!(
-            !is_push_command(&refs),
-            "words inside a message are not a command"
+            is_push_command(&refs),
+            "an escaped backslash does not escape `;`"
         );
     }
 }

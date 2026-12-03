@@ -157,7 +157,8 @@ async fn attribute_observed_pushes(
     let threads = store.list_threads().unwrap_or_default();
     let recorded = store.list_pending_prs().unwrap_or_default();
     // Per tab, its panes with a live terminal: (directory, busy since, push-command window). A pane without a
-    // running terminal (dormant) cannot have pushed. `busy since` is `i64::MIN` when the core gave no start.
+    // running terminal (dormant) cannot have pushed. A busy pane whose start the core did not report gives no
+    // busy evidence: it cannot be shown to have been working when the push happened.
     type PaneEvidence = (String, Option<i64>, Option<(i64, i64)>);
     let mut tabs: Vec<(String, i64, Vec<PaneEvidence>)> = Vec::new();
     let mut managed_terms = Vec::new();
@@ -195,7 +196,8 @@ async fn attribute_observed_pushes(
                     )
                 });
                 let busy_since = is_pane_busy(p, &snap.terminals)
-                    .then(|| term.working_since.unwrap_or(i64::MIN));
+                    .then_some(term.working_since)
+                    .flatten();
                 panes.push((cwd, busy_since, window));
             }
             if !panes.is_empty() {
@@ -215,16 +217,18 @@ async fn attribute_observed_pushes(
     let mut cwd_repos: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut retry = Vec::new();
     for mut push in pushes {
-        let already = recorded
-            .iter()
-            .any(|r| r.repo == push.repo && r.branch == push.branch && r.shas.contains(&push.sha))
-            || hook_claims.iter().any(|r| {
-                r.repo == push.repo
-                    && r.branch == push.branch
-                    && r.sha == push.sha
-                    && r.at >= push.at - HOOK_CLAIM_BEFORE_MS
-                    && r.at <= push.at + HOOK_CLAIM_AFTER_MS
-            });
+        // Already recorded by the `pre-push` hook: a saved row or a label still waiting to be ingested, from
+        // around this push. An older claim (a rejected push) does not hide this one from another tab.
+        let near =
+            |at: i64| at >= push.at - HOOK_CLAIM_BEFORE_MS && at <= push.at + HOOK_CLAIM_AFTER_MS;
+        let already = recorded.iter().any(|r| {
+            r.repo == push.repo
+                && r.branch == push.branch
+                && r.shas.contains(&push.sha)
+                && near(r.last_pushed_at)
+        }) || hook_claims.iter().any(|r| {
+            r.repo == push.repo && r.branch == push.branch && r.sha == push.sha && near(r.at)
+        });
         if already {
             continue;
         }

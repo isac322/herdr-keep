@@ -58,18 +58,16 @@ pub struct GitPrWorker {
     _watcher: Mutex<Option<notify::RecommendedWatcher>>,
     git_mem: RwLock<HashMap<String, GitInfoRecord>>,
     pr_mem: RwLock<HashMap<(String, String), PrInfoRecord>>,
-    /// Entries (new sha, time) of each remote-tracking reflog (canonical path) already seen, with how often each
-    /// occurs, so only entries git adds afterwards count as new pushes. Comparing entries rather than offsets or
-    /// raw lines survives `git reflog expire` (with or without `--rewrite`) and a deleted and recreated branch
-    /// log; counting them keeps a repeated push within one second (A, B, A again) from being taken as seen.
-    reflog_seen: std::sync::Mutex<HashMap<String, ReflogEntryCounts>>,
+    /// Entries (new sha, time), in order, of each remote-tracking reflog (canonical path) already seen, so only
+    /// entries git appends afterwards count as new pushes. Git only appends, and expiry drops the oldest entries,
+    /// so the seen entries that remain are the start of the log and whatever follows is new. Comparing entries
+    /// rather than offsets or raw lines survives `git reflog expire` (with or without `--rewrite`), a deleted and
+    /// recreated branch log, and the same push repeated within one second (A, B, A again).
+    reflog_seen: std::sync::Mutex<HashMap<String, Vec<(String, i64)>>>,
     observed_pushes: std::sync::Mutex<Vec<ObservedPush>>,
     /// Notified whenever a push lands in `observed_pushes`, so the scheduler attributes it right away.
     pub push_notify: Arc<Notify>,
 }
-
-/// How often each reflog entry (new sha, time in ms) occurs in one reflog.
-type ReflogEntryCounts = HashMap<(String, i64), usize>;
 
 /// Reflog entries older than this are history, not new pushes.
 pub const PUSH_REFLOG_MAX_AGE_MS: i64 = 10 * 60 * 1000;
@@ -311,13 +309,9 @@ impl GitPrWorker {
                     stack.push(p);
                 } else if let (Some(key), Ok(bytes)) = (reflog_key(&p), std::fs::read(&p)) {
                     seen.entry(key).or_insert_with(|| {
-                        let mut counts = HashMap::new();
-                        for id in
-                            complete_reflog_lines(&bytes).filter_map(|l| reflog_line_identity(&l))
-                        {
-                            *counts.entry(id).or_insert(0) += 1;
-                        }
-                        counts
+                        complete_reflog_lines(&bytes)
+                            .filter_map(|l| reflog_line_identity(&l))
+                            .collect()
                     });
                 }
             }
@@ -338,21 +332,34 @@ impl GitPrWorker {
             }
         };
         let before = seen.entry(key.to_string()).or_default();
-        let mut now_seen: HashMap<(String, i64), usize> = HashMap::new();
-        let mut pushes = Vec::new();
-        for line in complete_reflog_lines(&bytes) {
-            let Some(id) = reflog_line_identity(&line) else {
-                continue;
-            };
-            let already = before.get(&id).copied().unwrap_or(0);
-            let n = now_seen.entry(id).or_insert(0);
-            // Occurrences beyond those already seen are new (entries are appended, so the later ones).
-            if *n >= already {
-                pushes.extend(parse_push_reflog_line(&line));
-            }
-            *n += 1;
-        }
-        *before = now_seen;
+        let entries: Vec<((String, i64), String)> = complete_reflog_lines(&bytes)
+            .filter_map(|l| Some((reflog_line_identity(&l)?, l)))
+            .collect();
+        let ids: Vec<&(String, i64)> = entries.iter().map(|(id, _)| id).collect();
+        // The longest tail of what was seen that the log still starts with; the rest of the log is new.
+        let kept = (0..before.len())
+            .filter(|&j| ids.first() == Some(&&before[j]))
+            .find(|&j| {
+                let tail = &before[j..];
+                tail.len() <= ids.len() && tail.iter().zip(&ids).all(|(a, b)| a == *b)
+            })
+            .map_or(0, |j| before.len() - j);
+        let pushes = if kept == 0 && !before.is_empty() {
+            // No overlap at the start (entries dropped from the middle, e.g. unreachable ones expired): fall
+            // back to treating every entry already seen anywhere as old.
+            let old: HashSet<&(String, i64)> = before.iter().collect();
+            entries
+                .iter()
+                .filter(|(id, _)| !old.contains(id))
+                .filter_map(|(_, l)| parse_push_reflog_line(l))
+                .collect()
+        } else {
+            entries[kept..]
+                .iter()
+                .filter_map(|(_, l)| parse_push_reflog_line(l))
+                .collect()
+        };
+        *before = entries.into_iter().map(|(id, _)| id).collect();
         pushes
     }
 
@@ -1335,6 +1342,18 @@ mod tests {
         assert_eq!(
             worker.read_new_pushes(&key),
             vec![("8".repeat(40), 600_000), ("9".repeat(40), 600_000)]
+        );
+
+        // Between scans, expiry drops the oldest entries up to the first 9, and another push of 9 lands in the
+        // same second: still new.
+        let first = entry('f', '9').into_bytes();
+        let at = log.windows(first.len()).position(|w| w == first).unwrap();
+        log.drain(..at + first.len());
+        log.extend_from_slice(entry('9', '9').as_bytes());
+        std::fs::write(&file, &log).unwrap();
+        assert_eq!(
+            worker.read_new_pushes(&key),
+            vec![("9".repeat(40), 600_000)]
         );
     }
 }
