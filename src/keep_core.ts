@@ -4145,6 +4145,17 @@ function sessionStatusFromLive(liveStatus: string | null | undefined): SessionTo
   }
 }
 
+/** The agent's reported kind (question, permission, plan). herdr-app flattens a terminal's `status`
+ *  to a word and keeps the agent's report, kind included, under `report`. */
+function terminalStatusKind(
+  term: Record<string, any> | null | undefined,
+  agent: Record<string, any> | null = null
+): string {
+  return String(term?.report?.kind ?? term?.status_kind ?? term?.status?.kind ?? agent?.status_kind ?? "")
+    .trim()
+    .toLowerCase();
+}
+
 /**
  * Reads a host agent alert (`agent.focus` toast): level "error" means the agent became
  * blocked or errored, anything else means it finished. `settled` turns true once the
@@ -4158,10 +4169,7 @@ export function hostAlertStatus(
   if (level !== "error") return { status: "done", settled: true };
   const raw = typeof term?.status === "object" && term?.status !== null ? term.status.state : term?.status;
   if (raw === "error") return { status: "fail", settled: true };
-  // herdr-app flattens `status` to a word and keeps the agent's report (with its kind) under `report`.
-  const kind = String(term?.report?.kind ?? term?.status?.kind ?? "")
-    .trim()
-    .toLowerCase();
+  const kind = terminalStatusKind(term);
   const settled = raw === "blocked";
   if (kind === "question" || kind === "awaiting_input") return { status: "input", settled };
   if (kind === "plan" || kind === "plan_ready") return { status: "plan", settled };
@@ -4745,15 +4753,17 @@ export function pickHighestStatus(
   let bestAgent: string | null = null;
   let bestAgentPriority = -1;
   let maxTurn = 0;
+  // The most urgent pane that needs the person and says why (approval, question, plan, error).
+  let needsYou: string | null = null;
+  let needsYouRank = 0;
   for (const p of panesOfTab || []) {
     const term = p.terminal ? termMap?.get(p.terminal) : null;
     const agent = p.terminal && agentMap ? agentMap.get(p.terminal) : null;
     if (term?.turn && term.turn > maxTurn) maxTurn = term.turn;
     const rawTermSt = typeof term?.status === "object" && term?.status !== null ? term.status.state : term?.status;
-    const st = agent?.status ?? p?.status ?? rawTermSt ?? null;
-    const statusKindRaw = String(term?.status_kind ?? term?.status?.kind ?? agent?.status_kind ?? "")
-      .trim()
-      .toLowerCase();
+    // The host rolls an errored agent up to "blocked" in agents() and tab status; the record keeps "error".
+    const st = rawTermSt === "error" ? "error" : (agent?.status ?? p?.status ?? rawTermSt ?? null);
+    const statusKindRaw = terminalStatusKind(term, agent);
     const state = term?.state || "live";
     let norm: string | null = null;
     if (
@@ -4763,8 +4773,11 @@ export function pickHighestStatus(
       term?.reason !== "killed"
     ) {
       norm = "failed";
+    } else if (st === "error") {
+      norm = "failed";
     } else if (st === "blocked") {
-      norm = statusKindRaw === "question" ? "awaiting_input" : "pending_approval";
+      norm =
+        statusKindRaw === "question" ? "awaiting_input" : statusKindRaw === "plan" ? "plan_ready" : "pending_approval";
     } else if (st === "working") {
       norm = "working";
     } else if (st === "done") {
@@ -4776,6 +4789,10 @@ export function pickHighestStatus(
     if (r > bestRank) {
       bestRank = r;
       best = norm;
+    }
+    if (norm && NEEDS_YOU_STATUSES.has(norm) && r > needsYouRank) {
+      needsYouRank = r;
+      needsYou = norm;
     }
     const pProg = readProgramMeta(p?.program);
     const tProg = readProgramMeta(term?.program);
@@ -4809,13 +4826,20 @@ export function pickHighestStatus(
   if (tab?.status) {
     const tabNorm = tab.status === "blocked" ? "pending_approval" : tab.status === "done" ? "completed" : tab.status;
     const tr = STATUS_RANK[tabNorm] || 0;
-    if (tr > bestRank) {
+    if (tabNorm === "pending_approval" && needsYou) {
+      // The tab's "blocked" covers approval, questions, plans and errors alike; the pane says which,
+      // even when a sibling pane is still working.
+      bestRank = needsYouRank;
+      best = needsYou;
+    } else if (tr > bestRank) {
       bestRank = tr;
       best = tabNorm;
     }
   }
   return { status: best, agentKind: bestAgent, maxTurn };
 }
+
+const NEEDS_YOU_STATUSES = new Set(["pending_approval", "awaiting_input", "plan_ready", "failed"]);
 
 // =========================================================================
 // Multi-Machine Helpers & Remote Path / Directory Discovery
