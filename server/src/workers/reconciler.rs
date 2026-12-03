@@ -325,22 +325,27 @@ pub fn evaluate_tab_live(
 pub struct TermTurnObs {
     turn: i64,
     status: String,
+    created_ms: Option<i64>,
 }
 
-/// Records the turn state of every live terminal in a tab and reports whether any of them
-/// started a new agent turn since its previous observation. Tracking each terminal keeps a
-/// prompt in one pane visible even when another pane outranks it in the tab summary.
+/// Compares the turn state of every live terminal in a tab with its previous observation and
+/// reports whether any of them started a new agent turn, plus the observations to record once
+/// the thread update commits (so a failed write retries the same edge on the next tick).
+/// Tracking each terminal keeps a prompt in one pane visible even when another pane outranks it
+/// in the tab summary.
 ///
-/// A terminal's first observation only sets the baseline. A run counts as a new turn when the
-/// turn counter moves, or when the terminal goes working from a non-busy state after it has
-/// finished at least one turn. Before that, a freshly resumed agent may report working while it
-/// restores its session, so its first prompt counts once the turn counter moves.
-pub fn observe_turn_starts(
+/// A terminal's first observation only sets the baseline, and so does a restart at the same
+/// address (new creation time or a turn counter that went backwards). A run counts as a new turn
+/// when the turn counter moves, or when the terminal goes working from a non-busy state after it
+/// has finished at least one turn. Before that, a freshly started agent may report working while
+/// it restores its session, so its first prompt counts once the turn counter moves.
+pub fn detect_turn_starts(
     tab_panes: &[&CorePane],
     terms: &BTreeMap<String, CoreTerminal>,
-    obs: &mut HashMap<String, TermTurnObs>,
-) -> bool {
+    obs: &HashMap<String, TermTurnObs>,
+) -> (bool, Vec<(String, TermTurnObs)>) {
     let mut started = false;
+    let mut next = Vec::new();
     for p in tab_panes {
         let Some((addr, term)) = p
             .terminal
@@ -353,7 +358,10 @@ pub fn observe_turn_starts(
             continue;
         }
         let status = normalize_pane_status(Some(p), Some(term));
-        if let Some(prev) = obs.get(addr) {
+        let prev = obs
+            .get(addr)
+            .filter(|prev| prev.created_ms == term.created_ms && term.turn >= prev.turn);
+        if let Some(prev) = prev {
             let finished_a_turn = prev.turn > 0
                 || matches!(prev.status.as_str(), "completed" | "plan_ready" | "failed");
             let run_started = status == "working"
@@ -364,15 +372,16 @@ pub fn observe_turn_starts(
                 );
             started |= term.turn > prev.turn || run_started;
         }
-        obs.insert(
+        next.push((
             addr.to_string(),
             TermTurnObs {
                 turn: term.turn,
                 status,
+                created_ms: term.created_ms,
             },
-        );
+        ));
     }
-    started
+    (started, next)
 }
 
 fn extract_live_pane_title(
@@ -1653,16 +1662,8 @@ pub async fn reconcile_local_once(
                 };
 
                 let live_sum = evaluate_tab_live(&cur_panes, &tab_snap.terminals, tab, now);
-                let turn_started =
-                    observe_turn_starts(&cur_panes, &tab_snap.terminals, &mut state.turn_obs_by_term);
-                // Read focus from the same snapshot as terminal activity so a focus change that
-                // lands with a new prompt is seen in the same tick.
-                let tab_active_now = tab_snap
-                    .spaces
-                    .iter()
-                    .flat_map(|s| s.tabs.iter())
-                    .find(|t| t.id == tab.id)
-                    .map_or(tab.active, |t| t.active);
+                let (turn_started, turn_obs) =
+                    detect_turn_starts(&cur_panes, &tab_snap.terminals, &state.turn_obs_by_term);
                 let cur_tab_name = tab.name.trim().to_string();
                 let live_pane_title =
                     extract_live_pane_title(&cur_panes, &tab_snap.terminals, &sp.folder);
@@ -1855,7 +1856,7 @@ pub async fn reconcile_local_once(
                             &base_state,
                             ThreadEvent::RuntimeTick(RuntimeTickInput {
                                 space_id: sp.id.clone(),
-                                tab_active: tab_active_now,
+                                tab_active: tab.active,
                                 live_activity: if is_new {
                                     None
                                 } else {
@@ -1893,6 +1894,7 @@ pub async fn reconcile_local_once(
 
                 match tx_res {
                     Ok((rec, ev_opt)) => {
+                        state.turn_obs_by_term.extend(turn_obs);
                         if ev_opt.is_some() {
                             threads_written += 1;
                         }
@@ -5093,7 +5095,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn observe_turn_starts_tracks_each_terminal() {
+    fn detect_turn_starts_tracks_each_terminal() {
         let pane = |id: &str, addr: &str| CorePane {
             pane: id.into(),
             tab: "tab".into(),
@@ -5104,14 +5106,20 @@ mod tests {
             status: status.into(),
             term_state: "live".into(),
             turn,
+            created_ms: Some(1),
             ..Default::default()
         };
         let (pa, pb) = (pane("pa", "ta"), pane("pb", "tb"));
         let panes = [&pa, &pb];
         let mut obs = HashMap::new();
+        let terms = |a: CoreTerminal, b: CoreTerminal| {
+            BTreeMap::from([("ta".to_string(), a), ("tb".to_string(), b)])
+        };
+        // Detects, then records the observations as a committed thread update would.
         let mut step = |a: CoreTerminal, b: CoreTerminal| {
-            let terms = BTreeMap::from([("ta".to_string(), a), ("tb".to_string(), b)]);
-            observe_turn_starts(&panes, &terms, &mut obs)
+            let (started, next) = detect_turn_starts(&panes, &terms(a, b), &obs);
+            obs.extend(next);
+            started
         };
 
         // First sighting only sets the baseline, even mid-run.
@@ -5133,6 +5141,20 @@ mod tests {
         let mut done = term("working", 9);
         done.term_state = "finished".into();
         assert!(!step(done, term("working", 1)));
+
+        // A terminal restarted at the same address starts a fresh baseline, whether the restart
+        // shows as a new creation time or as a turn counter that went backwards.
+        assert!(step(term("completed", 4), term("completed", 2)));
+        let mut restarted = term("working", 2);
+        restarted.created_ms = Some(2);
+        assert!(!step(term("completed", 4), restarted));
+        assert!(!step(term("completed", 4), term("idle", 2)));
+        assert!(!step(term("completed", 4), term("working", 0)));
+
+        // Until the observations are recorded, the same edge is reported again.
+        let edge = terms(term("working", 4), term("working", 0));
+        assert!(detect_turn_starts(&panes, &edge, &obs).0);
+        assert!(detect_turn_starts(&panes, &edge, &obs).0);
     }
 
     #[cfg(unix)]

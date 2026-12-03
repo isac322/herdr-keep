@@ -446,6 +446,7 @@ impl Store {
                 live_session_id               TEXT,
                 live_session_file             TEXT,
                 agent_started_at_ms           INTEGER,
+                turn_starts                   INTEGER NOT NULL DEFAULT 0,
                 CHECK (
                     (shelf_state = 'active'   AND pinned_at IS NULL AND settled = 0 AND snoozed_until IS NULL AND archived_at IS NULL) OR
                     (shelf_state = 'pinned'   AND pinned_at IS NOT NULL AND settled = 0 AND snoozed_until IS NULL AND archived_at IS NULL AND woke_from_snooze = 0) OR
@@ -612,7 +613,7 @@ impl Store {
                             snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                             seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
                             shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                            live_agent, live_session_id, live_session_file, agent_started_at_ms
+                            live_agent, live_session_id, live_session_file, agent_started_at_ms, 0
                      FROM threads"
                 } else if has_v1_cols {
                     "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
@@ -621,7 +622,7 @@ impl Store {
                             snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                             seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
                             shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                            NULL, NULL, NULL, NULL
+                            NULL, NULL, NULL, NULL, 0
                      FROM threads"
                 } else {
                     "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
@@ -630,7 +631,7 @@ impl Store {
                             snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                             seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
                             NULL, NULL, NULL, NULL, NULL, NULL, 0,
-                            NULL, NULL, NULL, NULL
+                            NULL, NULL, NULL, NULL, 0
                      FROM threads"
                 };
                 let mut stmt = tx.prepare(select_sql)?;
@@ -753,6 +754,12 @@ impl Store {
 
         if !Self::table_has_column(&conn, "git_cache", "canonical_cwd")? {
             conn.execute_batch("ALTER TABLE git_cache ADD COLUMN canonical_cwd TEXT;")?;
+        }
+        // Additive column (no `user_version` bump): per-terminal turn-start counter.
+        if !Self::table_has_column(&conn, "threads", "turn_starts")? {
+            conn.execute_batch(
+                "ALTER TABLE threads ADD COLUMN turn_starts INTEGER NOT NULL DEFAULT 0;",
+            )?;
         }
 
         if !reclaim_tids.is_empty() {
@@ -1060,6 +1067,7 @@ impl Store {
             live_session_id: r.get(38)?,
             live_session_file: r.get(39)?,
             agent_started_at_ms: r.get(40)?,
+            turn_starts: r.get(41)?,
             revision: r.get(36)?,
             tracked_prs: None,
         })
@@ -1085,7 +1093,7 @@ impl Store {
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
                     shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
              FROM threads",
         )?;
         let mut out = BTreeMap::new();
@@ -1110,7 +1118,7 @@ impl Store {
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
                     shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
              FROM threads WHERE tab_id = ?1",
         )?;
         let mut rec = stmt
@@ -1145,7 +1153,7 @@ impl Store {
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
                     shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
              FROM threads WHERE tab_id = ?1",
         )?;
         let mut rec = stmt
@@ -2450,13 +2458,13 @@ impl Store {
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
                     shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
                     ?24, ?25, ?26, ?27, ?28, ?29, ?30,
                     ?31, ?32, ?33, ?34, ?35, ?36, ?37,
-                    ?38, ?39, ?40, ?41
+                    ?38, ?39, ?40, ?41, ?42
                  )
                  ON CONFLICT(tab_id) DO UPDATE SET
                     space_id = excluded.space_id,
@@ -2497,7 +2505,8 @@ impl Store {
                     live_agent = excluded.live_agent,
                     live_session_id = excluded.live_session_id,
                     live_session_file = excluded.live_session_file,
-                    agent_started_at_ms = excluded.agent_started_at_ms",
+                    agent_started_at_ms = excluded.agent_started_at_ms,
+                    turn_starts = excluded.turn_starts",
             )?;
             &mut *cached_stmt
         } else {
@@ -2509,13 +2518,13 @@ impl Store {
                     snoozed_until, snoozed_at, woke_from_snooze, pinned_at, archived_at,
                     seen_turn, last_turn, unread, unloaded, unloaded_at, dormant_pane_synced, pending_close_panes_json,
                     shelf_state, settled_active_anchor, status_kind, status_msg, status_progress, last_known_agent, revision,
-                    live_agent, live_session_id, live_session_file, agent_started_at_ms
+                    live_agent, live_session_id, live_session_file, agent_started_at_ms, turn_starts
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
                     ?24, ?25, ?26, ?27, ?28, ?29, ?30,
                     ?31, ?32, ?33, ?34, ?35, ?36, ?37,
-                    ?38, ?39, ?40, ?41
+                    ?38, ?39, ?40, ?41, ?42
                  )"
             );
             ad_hoc_stmt = tx.prepare(&sql_owned)?;
@@ -2563,6 +2572,7 @@ impl Store {
             rec.live_session_id,
             rec.live_session_file,
             rec.agent_started_at_ms,
+            rec.turn_starts,
         ])?;
         Ok(())
     }
@@ -4337,6 +4347,7 @@ mod tests {
             live_session_id: Some("sid-live".into()),
             live_session_file: Some("/tmp/live.jsonl".into()),
             agent_started_at_ms: Some(123_456),
+            turn_starts: 3,
             snapshot: Some(ThreadSnapshot {
                 tab_id: "tb-layout".into(),
                 agent: "codex".into(),
@@ -4355,6 +4366,7 @@ mod tests {
             Some("/tmp/live.jsonl")
         );
         assert_eq!(live_rec.agent_started_at_ms, Some(123_456));
+        assert_eq!(live_rec.turn_starts, 3);
         assert_eq!(live_rec.snapshot.unwrap().pane_layout, Some(layout));
     }
 
