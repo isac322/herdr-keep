@@ -1204,7 +1204,7 @@ pub fn prepare_thread_workspace(
         let clean_slug = if slug.is_empty() { "draft" } else { &slug };
         let rand_hex: String = {
             let mut b = [0u8; 3];
-            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut b);
+            rand::Rng::fill_bytes(&mut rand::rng(), &mut b);
             hex::encode(b)
         };
         let ts_secs = std::time::SystemTime::now()
@@ -1249,7 +1249,7 @@ pub fn prepare_thread_workspace(
             .unwrap_or(0);
         let rand_hex: String = {
             let mut b = [0u8; 3];
-            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut b);
+            rand::Rng::fill_bytes(&mut rand::rng(), &mut b);
             hex::encode(b)
         };
 

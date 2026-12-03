@@ -1,11 +1,11 @@
-FROM oven/bun:1.4.4-debian
+FROM oven/bun:1.4.5-debian
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 ARG TARGETARCH
 ARG HERDR_APP_VERSION=0.1.18
 ARG HERDR_CORE_VERSION=0.1.22
-ARG HERDR_KEEPD_VERSION=0.1.13
+ARG HERDR_KEEPD_VERSION=0.1.17
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

@@ -30,7 +30,7 @@ Override versions if testing newer releases:
 docker build \
   --build-arg HERDR_APP_VERSION=0.1.18 \
   --build-arg HERDR_CORE_VERSION=0.1.22 \
-  --build-arg HERDR_KEEPD_VERSION=0.1.13 \
+  --build-arg HERDR_KEEPD_VERSION=0.1.17 \
   -t herdr-keep-qa:latest .agents/skills/herdr-keep-real-gui-qa/scripts
 ```
 

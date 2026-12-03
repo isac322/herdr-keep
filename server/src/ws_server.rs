@@ -171,7 +171,7 @@ fn domain_event_kind(ev: &DomainEvent) -> &'static str {
 
 pub fn generate_hex_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
     hex::encode(bytes)
 }
 
@@ -640,13 +640,13 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                 });
                 let _ = ws_tx
                     .send(Message::Text(
-                        serde_json::to_string(&err).unwrap_or_default(),
+                        serde_json::to_string(&err).unwrap_or_default().into(),
                     ))
                     .await;
                 let _ = ws_tx
                     .send(Message::Close(Some(CloseFrame {
                         code: CloseCode::Library(4408),
-                        reason: Cow::Borrowed("handshake_required"),
+                        reason: "handshake_required".into(),
                     })))
                     .await;
                 let _ = ws_tx.close().await;
@@ -672,7 +672,7 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
         Ok((codec, welcome, client_kind, subscribe_events, local_cid)) => {
             if ws_tx
                 .send(Message::Text(
-                    serde_json::to_string(&welcome).unwrap_or_default(),
+                    serde_json::to_string(&welcome).unwrap_or_default().into(),
                 ))
                 .await
                 .is_err()
@@ -684,19 +684,18 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
         Err((err_json, close_code)) => {
             let _ = ws_tx
                 .send(Message::Text(
-                    serde_json::to_string(&err_json).unwrap_or_default(),
+                    serde_json::to_string(&err_json).unwrap_or_default().into(),
                 ))
                 .await;
             let _ = ws_tx
                 .send(Message::Close(Some(CloseFrame {
                     code: CloseCode::Library(close_code),
-                    reason: Cow::Owned(
-                        err_json
-                            .get("code")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("handshake_failed")
-                            .to_string(),
-                    ),
+                    reason: err_json
+                        .get("code")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("handshake_failed")
+                        .to_string()
+                        .into(),
                 })))
                 .await;
             let _ = ws_tx.close().await;
@@ -809,12 +808,14 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                             match frame {
                                 OutFrame::Rpc(txt) => {
                                     total_bytes = total_bytes.saturating_add(txt.len());
-                                    ws_tx.feed(Message::Text(txt)).await?;
+                                    ws_tx.feed(Message::Text(txt.into())).await?;
                                 }
                                 OutFrame::Event(env) => {
                                     let encoded = encode_ws_event(codec_ev.as_ref(), &env);
                                     total_bytes = total_bytes.saturating_add(encoded.len());
-                                    ws_tx.feed(Message::Text(encoded.into_owned())).await?;
+                                    ws_tx
+                                        .feed(Message::Text(encoded.into_owned().into()))
+                                        .await?;
                                 }
                             }
                         }
@@ -828,7 +829,7 @@ async fn handle_ws_conn(hub: Arc<Hub>, stream: TcpStream, expected_token: String
                     async {
                         for frame in batch.drain(..) {
                             if let OutFrame::Rpc(txt) = frame {
-                                ws_tx.feed(Message::Text(txt)).await?;
+                                ws_tx.feed(Message::Text(txt.into())).await?;
                             }
                         }
                         ws_tx.flush().await?;
@@ -1099,6 +1100,15 @@ mod tests {
             Arc::new(|| "core-ws-test".into()),
         );
         let mut paths = DaemonPaths::resolve(Some("ws-test"), Some(0));
+        paths.state_dir = tmp.to_path_buf();
+        paths.db_path = tmp.join("state.db");
+        #[cfg(unix)]
+        {
+            paths.daemon_sock_path = tmp.join("daemon.sock");
+        }
+        paths.daemon_lock_path = tmp.join("daemon.lock");
+        paths.ws_json_path = tmp.join("ws.json");
+        paths.pid_path = tmp.join("daemon.pid");
         paths.app_home = tmp.to_path_buf();
         Arc::new(Hub::new_for_test(paths, store, core_client, git_pr, events))
     }
@@ -1220,7 +1230,9 @@ mod tests {
                 "subscribe_events": false
             }
         });
-        ws.send(Message::Text(hello.to_string())).await.unwrap();
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
         let welcome_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
         let welcome: Value = serde_json::from_str(&welcome_raw).unwrap();
         assert_eq!(welcome["type"], json!("welcome"));
@@ -1239,7 +1251,9 @@ mod tests {
             "method": "protocol.describe",
             "params": {}
         });
-        ws.send(Message::Text(req.to_string())).await.unwrap();
+        ws.send(Message::Text(req.to_string().into()))
+            .await
+            .unwrap();
         let resp_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
         let resp: Value = serde_json::from_str(&resp_raw).unwrap();
         assert_eq!(resp["type"], json!("res"));
