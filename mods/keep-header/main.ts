@@ -358,8 +358,10 @@ export default class KeepHeader extends View {
           if (!chromeRes?.suppressMarkSeen && curTabForSeen && getState().threads?.[curTabForSeen]?.unread) {
             markTabSeen(curTabForSeen);
           }
-          // While focus is in transition, treat every tab as unfocused so baselines keep up.
-          dismissWokeOnNewTurn(chromeRes?.suppressMarkSeen ? null : curTabForSeen);
+          // Only the host's real focus counts: `tab.active` is per workspace, so a hidden
+          // workspace's selected tab is not being looked at. While focus is in transition,
+          // treat every tab as unfocused so baselines keep up.
+          dismissWokeOnNewTurn(chromeRes?.suppressMarkSeen ? null : f?.tab || null);
           c2?.notify?.();
         });
       } else if (!fRetain?.tabId && !this._focusHoldActive && this._cancelFocusRetainTimer) {

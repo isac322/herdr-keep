@@ -372,9 +372,11 @@ pub fn detect_turn_starts(
                 let finished_a_turn = prev.turn > 0
                     || matches!(prev.status.as_str(), "completed" | "plan_ready" | "failed");
                 let edge = status == "working" && finished_a_turn && !is_busy(&prev.status);
-                let completed = term.turn > prev.turn;
-                started |= edge || (completed && !prev.run_counted);
-                if completed {
+                // Completions since the last sample, minus the one that ends an already counted run.
+                let completions = term.turn - prev.turn;
+                let uncounted = completions - i64::from(prev.run_counted && completions > 0);
+                started |= edge || uncounted > 0;
+                if completions > 0 {
                     // The counted run ended; only a run that started since then is counted.
                     edge
                 } else {
@@ -382,7 +384,11 @@ pub fn detect_turn_starts(
                     edge || (prev.run_counted && status != "idle")
                 }
             }
-            None => is_busy(&status),
+            // A run already going when first seen is treated as counted, so a daemon restart does
+            // not report it again when it completes. At turn 0 nothing has completed yet, so the
+            // run in progress is the first prompt (or a session restore that ends idle) and its
+            // completion still counts.
+            None => is_busy(&status) && term.turn > 0,
         };
         next.push((
             addr.to_string(),
@@ -5164,11 +5170,12 @@ mod tests {
         assert!(!step(term("completed", 4), restarted));
         assert!(!step(term("completed", 4), term("idle", 2)));
         assert!(!step(term("completed", 4), term("working", 0)));
-        // A run already going when first seen is not counted again when it completes.
-        assert!(!step(term("completed", 4), term("completed", 1)));
+        // At turn 0 a run in progress is the first prompt, so its completion counts even when the
+        // prompt began before the first sample.
+        assert!(step(term("completed", 4), term("completed", 1)));
 
         // Until the observations are recorded, the same edge is reported again.
-        let edge = terms(term("working", 4), term("completed", 1));
+        let edge = terms(term("working", 6), term("completed", 1));
         assert!(detect_turn_starts(&panes, &edge, &obs).0);
         assert!(detect_turn_starts(&panes, &edge, &obs).0);
     }
