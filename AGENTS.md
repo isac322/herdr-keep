@@ -18,7 +18,7 @@ Read [RECIPE.md](RECIPE.md) for layout assembly and installer behavior, and [doc
 - Editing Rust daemon code (`server/**`) -> read [.agents/rules/daemon-state-and-cas.md](.agents/rules/daemon-state-and-cas.md).
 - Editing mods, shared SDK, layouts, or themes (`mods/**`, `src/**`, `layouts/**`, `themes/**`) -> read [.agents/rules/gpui-quickjs-mods.md](.agents/rules/gpui-quickjs-mods.md).
 - Running isolated Docker real-GUI QA -> use `.agents/skills/herdr-keep-real-gui-qa/SKILL.md`.
-- Cutting a release or syncing `/etc/nix-darwin` snapshots -> use `.agents/skills/herdr-keep-release/SKILL.md`.
+- Cutting a release -> use `.agents/skills/herdr-keep-release/SKILL.md`.
 
 ## Locked Product Behavior Contracts
 

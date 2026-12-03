@@ -2,8 +2,7 @@
 name: herdr-keep-release
 description: >-
   Cut a herdr-keep release: bump all 6 synchronized version locations, run the full Rust/JS/Python
-  and real-GUI verification gate, create an annotated tag, monitor release.yml safely, and update
-  /etc/nix-darwin/pkgs/release-snapshots.json without switching or pushing Nix config.
+  and real-GUI verification gate, create an annotated tag, and monitor release.yml safely.
 ---
 
 # `herdr-keep` Release Workflow
@@ -93,21 +92,3 @@ GH_PAGER=cat gh release view vX.Y.Z --repo isac322/herdr-keep --json tagName,ass
 ```
 
 Verify that all workflow jobs (`verify`, `build-daemon` matrix, `package-client`, `release`) succeeded and `SHA256SUMS.txt` alongside all tarballs is attached.
-
-## 5. Update `/etc/nix-darwin/pkgs/release-snapshots.json`
-
-Once the GitHub Release is live with SHA-256 digests:
-
-1. Update `herdrKeep` in `/etc/nix-darwin/pkgs/release-snapshots.json`:
-   - `tag_name`: `"vX.Y.Z"`
-   - `assets`: update URLs and `sha256:<hex>` digests for:
-     - `herdr-keep-client.tar.gz`
-     - `herdr-keepd-macos-aarch64.tar.gz`
-     - `herdr-keepd-linux-aarch64.tar.gz`
-     - `herdr-keepd-linux-x86_64.tar.gz`
-2. Verify evaluation and build without switching:
-   ```bash
-   nix build /etc/nix-darwin#herdr-keepd /etc/nix-darwin#herdr-keep-client --no-link
-   ```
-   (Notice `/etc/nix-darwin/pkgs/release-snapshots/update.py` also supports regenerating the `herdrKeep` snapshot block directly from GitHub Releases.)
-3. **Never** run `darwin-rebuild switch` and **never** commit or push `/etc/nix-darwin` unless the user explicitly asks.
