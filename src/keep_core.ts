@@ -4753,6 +4753,9 @@ export function pickHighestStatus(
   let bestAgent: string | null = null;
   let bestAgentPriority = -1;
   let maxTurn = 0;
+  // The most urgent pane that needs the person and says why (approval, question, plan, error).
+  let needsYou: string | null = null;
+  let needsYouRank = 0;
   for (const p of panesOfTab || []) {
     const term = p.terminal ? termMap?.get(p.terminal) : null;
     const agent = p.terminal && agentMap ? agentMap.get(p.terminal) : null;
@@ -4787,6 +4790,10 @@ export function pickHighestStatus(
       bestRank = r;
       best = norm;
     }
+    if (norm && NEEDS_YOU_STATUSES.has(norm) && r > needsYouRank) {
+      needsYouRank = r;
+      needsYou = norm;
+    }
     const pProg = readProgramMeta(p?.program);
     const tProg = readProgramMeta(term?.program);
     const paneHasLiveAgentStatus = Boolean(agent) || (Boolean(st) && st !== "idle" && state !== "finished");
@@ -4818,18 +4825,21 @@ export function pickHighestStatus(
   }
   if (tab?.status) {
     const tabNorm = tab.status === "blocked" ? "pending_approval" : tab.status === "done" ? "completed" : tab.status;
-    // The tab's "blocked" covers approval, questions, plans and errors alike; a pane that said which wins.
-    const paneSaidWhich =
-      tabNorm === "pending_approval" &&
-      (best === "awaiting_input" || best === "plan_ready" || best === "failed" || best === "pending_approval");
     const tr = STATUS_RANK[tabNorm] || 0;
-    if (!paneSaidWhich && tr > bestRank) {
+    if (tabNorm === "pending_approval" && needsYou) {
+      // The tab's "blocked" covers approval, questions, plans and errors alike; the pane says which,
+      // even when a sibling pane is still working.
+      bestRank = needsYouRank;
+      best = needsYou;
+    } else if (tr > bestRank) {
       bestRank = tr;
       best = tabNorm;
     }
   }
   return { status: best, agentKind: bestAgent, maxTurn };
 }
+
+const NEEDS_YOU_STATUSES = new Set(["pending_approval", "awaiting_input", "plan_ready", "failed"]);
 
 // =========================================================================
 // Multi-Machine Helpers & Remote Path / Directory Discovery

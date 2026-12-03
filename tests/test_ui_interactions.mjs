@@ -5317,6 +5317,33 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "pending_approval",
         "a blocked tab with no pane saying why still reads as approval"
       );
+      // A working sibling pane must not hand the badge back to the tab's generic "blocked".
+      const twoPanes = (record) =>
+        core.pickHighestStatus(
+          [
+            { pane: "p1", tab: "tb1", terminal: "term1", status: "working" },
+            { pane: "p2", tab: "tb1", terminal: "term2", status: "blocked" },
+          ],
+          new Map([
+            ["term1", { address: "term1", status: "working", report: { app: "claude", state: "working" } }],
+            ["term2", { address: "term2", ...record }],
+          ]),
+          new Map([
+            ["term1", { address: "term1", status: "working" }],
+            ["term2", { address: "term2", status: "blocked" }],
+          ]),
+          { id: "tb1", status: "blocked" }
+        ).status;
+      assert.equal(
+        twoPanes({ status: "blocked", report: { app: "codex", state: "blocked", kind: "plan" } }),
+        "plan_ready",
+        "a plan beside a working pane reads as plan ready"
+      );
+      assert.equal(
+        twoPanes({ status: "error", report: { app: "codex", state: "error" } }),
+        "failed",
+        "an error beside a working pane reads as failed"
+      );
       const question = toastText(alert("term1", "error", "Claude Code needs you"));
       let txt = question.read();
       assert.ok(txt.includes("Active Thread"), `question toast names the session: ${txt}`);
