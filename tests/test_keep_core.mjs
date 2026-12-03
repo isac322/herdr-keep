@@ -587,8 +587,8 @@ const t0 = 1_700_000_000_000;
   assert.equal(core.isTwoLineCard({ branch: null, pr: null, trackedPrs, panes: [] }), false);
   // A settled row leads with the PRs of the latest settle, even when an older one sorts first by state.
   const resettled = [
-    { repo: "github.com/o/r", branch: "a", number: 1, state: "MERGED", consumedAt: 100 },
-    { repo: "github.com/o/r", branch: "b", number: 2, state: "CLOSED", consumedAt: 200 },
+    { repo: "github.com/o/r", branch: "a", number: 1, state: "MERGED", causedSettleAt: 100 },
+    { repo: "github.com/o/r", branch: "b", number: 2, state: "CLOSED", causedSettleAt: 200 },
   ];
   assert.equal(
     core

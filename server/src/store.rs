@@ -20,7 +20,7 @@ use thiserror::Error;
 const EVENT_LOG_RING_LIMIT: i64 = 2000;
 /// Push SHAs kept per tracked branch; enough to match a PR head after force-pushes and follow-up commits.
 const PENDING_PR_MAX_SHAS: usize = 50;
-const PENDING_PR_SELECT: &str = "SELECT tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at, pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at FROM thread_pending_prs";
+const PENDING_PR_SELECT: &str = "SELECT tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at, pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at FROM thread_pending_prs";
 /// Additive table (no `user_version` bump): branches each thread pushed and the PRs they resolved to.
 const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS thread_pending_prs (
     tab_id          TEXT NOT NULL REFERENCES threads(tab_id) ON DELETE CASCADE,
@@ -38,6 +38,7 @@ const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS thread_pending_
     pr_additions    INTEGER NOT NULL DEFAULT 0,
     pr_deletions    INTEGER NOT NULL DEFAULT 0,
     consumed_at     INTEGER NOT NULL DEFAULT 0,
+    caused_settle_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tab_id, repo, branch)
 );";
 
@@ -59,9 +60,13 @@ pub struct PendingPrRow {
     pub pr_is_draft: bool,
     pub pr_additions: i64,
     pub pr_deletions: i64,
-    /// When this finished PR settled (or was offered to settle) its thread; 0 while it has not. Kept so the
-    /// thread still shows it, but it never settles the thread again.
+    /// When this finished PR was used up for settling its thread (whether it settled it or the thread was already
+    /// settled, pinned or snoozed); 0 while it has not, and again after a reopen. It stays listed, but a consumed
+    /// PR never settles the thread again.
     pub consumed_at: i64,
+    /// The `settled_at` of the settle this PR caused, written in the settle's own transaction; 0 if it caused
+    /// none. Unlike `consumed_at` it survives a reopen, so the thread keeps naming what settled it.
+    pub caused_settle_at: i64,
 }
 
 /// What a `gh pr list` lookup found for one tracked push.
@@ -761,6 +766,10 @@ impl Store {
             ("pr_additions", "pr_additions INTEGER NOT NULL DEFAULT 0"),
             ("pr_deletions", "pr_deletions INTEGER NOT NULL DEFAULT 0"),
             ("consumed_at", "consumed_at INTEGER NOT NULL DEFAULT 0"),
+            (
+                "caused_settle_at",
+                "caused_settle_at INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             if !Self::table_has_column(&conn, "thread_pending_prs", col)? {
                 conn.execute_batch(&format!("ALTER TABLE thread_pending_prs ADD COLUMN {ddl};"))?;
@@ -1403,8 +1412,8 @@ impl Store {
         tx.execute(
             "INSERT INTO thread_pending_prs
                 (tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at,
-                 pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(tab_id, repo, branch) DO UPDATE SET
                 shas_json = excluded.shas_json,
                 first_pushed_at = excluded.first_pushed_at,
@@ -1417,7 +1426,8 @@ impl Store {
                 pr_is_draft = excluded.pr_is_draft,
                 pr_additions = excluded.pr_additions,
                 pr_deletions = excluded.pr_deletions,
-                consumed_at = excluded.consumed_at",
+                consumed_at = excluded.consumed_at,
+                caused_settle_at = excluded.caused_settle_at",
             params![
                 next.tab_id,
                 next.repo,
@@ -1434,6 +1444,7 @@ impl Store {
                 next.pr_additions,
                 next.pr_deletions,
                 next.consumed_at,
+                next.caused_settle_at,
             ],
         )?;
         let ev = Self::thread_refresh_event_tx(&tx, tab_id)?;
@@ -1460,6 +1471,7 @@ impl Store {
             pr_additions: r.get(12)?,
             pr_deletions: r.get(13)?,
             consumed_at: r.get(14)?,
+            caused_settle_at: r.get(15)?,
         })
     }
 
@@ -1552,38 +1564,74 @@ impl Store {
     }
 
     /// Marks the tab's finished PRs consumed (kept for display, never settling it again) and drops pushes that
-    /// never got a PR (`last_pushed_at < stale_before`). Pushes that arrived after the settle decision stay
-    /// tracked as new work. `settled_now`: these PRs just settled the thread. Returns how many rows changed.
+    /// never got a PR (`last_pushed_at < stale_before`), for a thread they did not settle: it was already settled,
+    /// pinned or snoozed, or the settle failed. Pushes that arrived after the decision stay tracked as new work.
+    /// A settle they cause goes through [`Self::settle_thread_from_prs`] instead. Returns how many rows changed.
     pub fn consume_finished_pending_prs(
         &self,
         tab_id: &str,
         stale_before: i64,
-        settled_now: bool,
         core_id: &str,
         events: Option<&EventBus>,
     ) -> Result<usize, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let consumed = tx.execute(
-            "UPDATE thread_pending_prs SET consumed_at = ?2
-             WHERE tab_id = ?1 AND consumed_at = 0
-               AND pr_number IS NOT NULL AND pr_state IN ('MERGED', 'CLOSED')",
-            // The settle time marks the PRs that just settled the thread; ones consumed while it was already
-            // settled, pinned or snoozed get 1, so they never pass for the cause.
-            params![tab_id, if settled_now { now_ms() } else { 1 }],
-        )?;
-        let dropped = tx.execute(
-            "DELETE FROM thread_pending_prs
-             WHERE tab_id = ?1 AND pr_number IS NULL AND last_pushed_at < ?2",
-            params![tab_id, stale_before],
-        )?;
-        let ev = if consumed + dropped > 0 {
+        let n = Self::consume_finished_tx(&tx, tab_id, stale_before, None)?;
+        let ev = if n > 0 {
             Self::thread_refresh_event_tx(&tx, tab_id)?
         } else {
             None
         };
         tx.commit()?;
         self.finish_thread_refresh(core_id, events, ev);
+        Ok(n)
+    }
+
+    /// Settles the thread through `f` and, in the same transaction, consumes its finished PRs stamped with that
+    /// settle as their cause, so a stop between the two can never leave a settle without its attribution. Its
+    /// `upsert_thread` event already carries the result.
+    pub fn settle_thread_from_prs<F>(
+        &self,
+        core_id: &str,
+        tab_id: &str,
+        stale_before: i64,
+        events: Option<&EventBus>,
+        f: F,
+    ) -> Result<(ThreadRecord, Option<EventLogEntry>), StoreMutationError>
+    where
+        F: FnOnce(Option<ThreadState>) -> Result<(ThreadState, bool), DomainError>,
+    {
+        self.transition_thread_with(
+            core_id,
+            tab_id,
+            MutationPolicy::ExistingOnly,
+            events,
+            f,
+            |tx, rec| {
+                let cause = rec.settled_at.unwrap_or_else(now_ms);
+                Self::consume_finished_tx(tx, tab_id, stale_before, Some(cause)).map(|_| ())
+            },
+        )
+    }
+
+    fn consume_finished_tx(
+        tx: &rusqlite::Transaction<'_>,
+        tab_id: &str,
+        stale_before: i64,
+        cause: Option<i64>,
+    ) -> Result<usize, StoreError> {
+        let consumed = tx.execute(
+            "UPDATE thread_pending_prs
+             SET consumed_at = ?2, caused_settle_at = COALESCE(?3, caused_settle_at)
+             WHERE tab_id = ?1 AND consumed_at = 0
+               AND pr_number IS NOT NULL AND pr_state IN ('MERGED', 'CLOSED')",
+            params![tab_id, now_ms(), cause],
+        )?;
+        let dropped = tx.execute(
+            "DELETE FROM thread_pending_prs
+             WHERE tab_id = ?1 AND pr_number IS NULL AND last_pushed_at < ?2",
+            params![tab_id, stale_before],
+        )?;
         Ok(consumed + dropped)
     }
 
@@ -1601,12 +1649,12 @@ impl Store {
                 additions: r.get(8)?,
                 deletions: r.get(9)?,
                 last_pushed_at: r.get(10)?,
-                consumed_at: Some(r.get::<_, i64>(11)?).filter(|&t| t > 0),
+                caused_settle_at: Some(r.get::<_, i64>(11)?).filter(|&t| t > 0),
             },
         ))
     }
 
-    const TRACKED_PR_SELECT: &'static str = "SELECT tab_id, repo, branch, pr_number, pr_state, pr_url, pr_title, pr_is_draft, pr_additions, pr_deletions, last_pushed_at, consumed_at FROM thread_pending_prs";
+    const TRACKED_PR_SELECT: &'static str = "SELECT tab_id, repo, branch, pr_number, pr_state, pr_url, pr_title, pr_is_draft, pr_additions, pr_deletions, last_pushed_at, caused_settle_at FROM thread_pending_prs";
 
     fn tracked_prs_by_tab(
         conn: &Connection,
@@ -2614,6 +2662,24 @@ impl Store {
     where
         F: FnOnce(Option<ThreadState>) -> Result<(ThreadState, bool), DomainError>,
     {
+        self.transition_thread_with(core_id, tab_id, policy, events, f, |_, _| Ok(()))
+    }
+
+    /// [`Self::transition_thread`], plus `after`, run inside the same transaction once a changed record is written
+    /// and before its event is built, for writes that must commit with the transition.
+    fn transition_thread_with<F, G>(
+        &self,
+        core_id: &str,
+        tab_id: &str,
+        policy: MutationPolicy,
+        events: Option<&EventBus>,
+        f: F,
+        after: G,
+    ) -> Result<(ThreadRecord, Option<EventLogEntry>), StoreMutationError>
+    where
+        F: FnOnce(Option<ThreadState>) -> Result<(ThreadState, bool), DomainError>,
+        G: FnOnce(&rusqlite::Transaction<'_>, &ThreadRecord) -> Result<(), StoreError>,
+    {
         let span = tracing::info_span!(
             "store.transition_thread",
             db.lock_wait_us = tracing::field::Empty,
@@ -2654,7 +2720,6 @@ impl Store {
             return Ok((existing.unwrap_or_else(|| next_state.to_record()), None));
         }
         let mut next_rec = next_state.to_record();
-        next_rec.tracked_prs = Some(Self::tracked_prs_for_tab(&tx, &next_rec.id)?);
         Self::write_thread_row_tx(&tx, "threads", &next_rec)?;
         if let Some(ref snap) = next_rec.snapshot {
             Self::write_thread_snapshot_tx(&tx, &next_rec.id, snap)?;
@@ -2663,6 +2728,8 @@ impl Store {
             let mut dstmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
             dstmt.execute(params![next_rec.id])?;
         }
+        after(&tx, &next_rec)?;
+        next_rec.tracked_prs = Some(Self::tracked_prs_for_tab(&tx, &next_rec.id)?);
         let payload = serde_json::to_value(&next_rec)?;
         let ts = now_ms();
         let seq = Self::append_event_tx(&tx, "upsert_thread", &next_rec.id, &payload, ts)?;
@@ -4368,7 +4435,7 @@ mod tests {
             .unwrap());
         assert_eq!(
             store
-                .consume_finished_pending_prs("tb-1", 100, true, "", None)
+                .consume_finished_pending_prs("tb-1", 100, "", None)
                 .unwrap(),
             2
         );
@@ -4380,7 +4447,10 @@ mod tests {
             .unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].branch, "feat");
-        assert!(kept[0].consumed_at.is_some());
+        assert_eq!(
+            kept[0].caused_settle_at, None,
+            "consumed without settling the thread"
+        );
         let consumed = store.list_pending_prs().unwrap().remove(0);
         assert!(consumed.is_consumed());
 
@@ -4412,7 +4482,7 @@ mod tests {
     }
 
     #[test]
-    fn only_prs_that_settle_the_thread_are_marked_as_its_cause() {
+    fn the_settle_and_the_prs_that_caused_it_commit_together() {
         let store = Store::open_in_memory().unwrap();
         store
             .upsert_thread(&ThreadRecord {
@@ -4421,7 +4491,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        for (branch, number) in [("a", 1), ("b", 2)] {
+        let finish = |branch: &str, number: i64, state: &str| {
             assert!(store
                 .record_pending_push("tb-1", "github.com/o/r", branch, "s", 10, "", None)
                 .unwrap());
@@ -4433,31 +4503,61 @@ mod tests {
                 .unwrap();
             let lookup = PrLookup {
                 number,
+                state: state.into(),
                 ..merged_lookup()
             };
             assert!(store
                 .update_pending_pr_lookup(&row, &lookup, 20, "", None)
                 .unwrap());
-            // #1 finishes while the thread is already settled by hand; #2 settles it.
+        };
+        let cause_of = |n: i64| {
             store
-                .consume_finished_pending_prs("tb-1", 0, number == 2, "", None)
-                .unwrap();
-        }
-        let prs = store
-            .get_thread("tb-1")
-            .unwrap()
-            .unwrap()
-            .tracked_prs
-            .unwrap();
-        let stamp = |n: i64| {
-            prs.iter()
+                .get_thread("tb-1")
+                .unwrap()
+                .unwrap()
+                .tracked_prs
+                .unwrap()
+                .into_iter()
                 .find(|p| p.number == Some(n))
                 .unwrap()
-                .consumed_at
-                .unwrap()
+                .caused_settle_at
         };
-        assert_eq!(stamp(1), 1);
-        assert!(stamp(2) > 1);
+
+        // #1 settles the thread: the settle's own event already names it as the cause.
+        finish("a", 1, "MERGED");
+        let (_, ev) = store
+            .settle_thread_from_prs("core", "tb-1", 0, None, |s| {
+                let mut s = s.unwrap();
+                s.title = "settled".into();
+                Ok((s, true))
+            })
+            .unwrap();
+        assert!(ev.unwrap().payload["trackedPrs"][0]["causedSettleAt"].is_i64());
+        assert!(cause_of(1).is_some());
+
+        // #2 finishes while the thread is already settled: consumed, but never named as the cause.
+        finish("b", 2, "CLOSED");
+        store
+            .consume_finished_pending_prs("tb-1", 0, "", None)
+            .unwrap();
+        assert_eq!(cause_of(2), None);
+
+        // Reopening #1 makes it open work again, yet the thread still names it as what settled it.
+        let row = store
+            .list_pending_prs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.branch == "a")
+            .unwrap();
+        let reopened = PrLookup {
+            number: 1,
+            state: "OPEN".into(),
+            ..merged_lookup()
+        };
+        assert!(store
+            .update_pending_pr_lookup(&row, &reopened, 30, "", None)
+            .unwrap());
+        assert!(cause_of(1).is_some());
     }
 
     #[test]

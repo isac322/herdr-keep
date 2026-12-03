@@ -289,9 +289,9 @@ pub struct TrackedPr {
     pub deletions: i64,
     #[serde(default)]
     pub last_pushed_at: i64,
-    /// When this finished PR settled the thread (or was offered to); absent while it has not.
+    /// The `settledAt` of the settle this PR caused; absent if it caused none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub consumed_at: Option<i64>,
+    pub caused_settle_at: Option<i64>,
 }
 
 impl Default for ThreadRecord {

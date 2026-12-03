@@ -4,7 +4,7 @@ pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
     resolve_project_cleanup_rule, rule_is_active,
 };
-use crate::domain::thread::{apply_event, ShelfState, ThreadEvent, TransitionCtx};
+use crate::domain::thread::{apply_event, ShelfState, ThreadEvent, ThreadState, TransitionCtx};
 use crate::domain::DomainError;
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
 use crate::protocol::EventBus;
@@ -1031,6 +1031,7 @@ pub async fn evaluate_deadlines_with_ctx(
                 let settle_reason = pr_settle_reason
                     .map(str::to_string)
                     .or_else(|| days_settle_due.then(|| "inactive".to_string()));
+                let stale_before = now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS;
                 let mut settled_by_prs = false;
                 if let Some(reason) = settle_reason {
                     let settleable = !cur_m.settled
@@ -1038,19 +1039,30 @@ pub async fn evaluate_deadlines_with_ctx(
                         && cur_m.archived_at.is_none()
                         && !(cur_m.snoozed_until.is_some() && !cur_m.woke_from_snooze);
                     if settleable {
-                        if let Ok((updated_rec, Some(_))) = store.transition_thread(
-                            core_id,
-                            &tab.id,
-                            MutationPolicy::ExistingOnly,
-                            Some(events),
-                            |opt| {
-                                let st =
-                                    opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
-                                let out =
-                                    apply_event(&st, ThreadEvent::AutoSettle { reason }, &tctx)?;
-                                Ok((out.next, out.changed))
-                            },
-                        ) {
+                        let settle = |opt: Option<ThreadState>| {
+                            let st = opt.ok_or_else(|| DomainError::NotFound(tab.id.clone()))?;
+                            let out = apply_event(&st, ThreadEvent::AutoSettle { reason }, &tctx)?;
+                            Ok((out.next, out.changed))
+                        };
+                        // A PR settle consumes its PRs, marked as its cause, in the settle's own transaction.
+                        let settled = if pr_settle_reason.is_some() {
+                            store.settle_thread_from_prs(
+                                core_id,
+                                &tab.id,
+                                stale_before,
+                                Some(events),
+                                settle,
+                            )
+                        } else {
+                            store.transition_thread(
+                                core_id,
+                                &tab.id,
+                                MutationPolicy::ExistingOnly,
+                                Some(events),
+                                settle,
+                            )
+                        };
+                        if let Ok((updated_rec, Some(_))) = settled {
                             cur_m = updated_rec;
                             settled_by_prs = pr_settle_reason.is_some();
                             if snap.connected {
@@ -1071,15 +1083,13 @@ pub async fn evaluate_deadlines_with_ctx(
                         }
                     }
                 }
-                // Finished PRs are consumed once: whether they settled the thread or the user had already
-                // pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume is never
-                // undone. They stay listed so the thread still shows what it shipped, and only the ones that
-                // just settled it are marked as its cause.
-                if pr_settle_reason.is_some() {
+                // Finished PRs are consumed once: whether they settled the thread (consumed above) or the user
+                // had already pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume
+                // is never undone. They stay listed so the thread still shows what it shipped.
+                if pr_settle_reason.is_some() && !settled_by_prs {
                     let _ = store.consume_finished_pending_prs(
                         &tab.id,
-                        now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS,
-                        settled_by_prs,
+                        stale_before,
                         core_id,
                         Some(events),
                     );
@@ -2636,7 +2646,7 @@ mod tests {
         // A fresh push survives clearing finished rows; deleting the thread drops everything.
         assert_eq!(
             store
-                .consume_finished_pending_prs("tb-x", 0, true, "", None)
+                .consume_finished_pending_prs("tb-x", 0, "", None)
                 .unwrap(),
             0
         );
