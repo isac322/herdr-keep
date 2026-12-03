@@ -16,8 +16,12 @@ const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"
 const layoutJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
 const programsJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
 
-assert.equal(manifest.mods.length, 18, "Expected exactly 18 mods");
+assert.equal(manifest.mods.length, 19, "Expected exactly 19 mods");
 assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
+assert.ok(
+  manifest.mods.some((m) => m.name === "keep-subtabs"),
+  "keep-subtabs must be in manifest"
+);
 assert.equal(layoutJson.toast, "keep-toast", "layouts/keep.json routes toasts through keep-toast");
 
 const modalMods = manifest.mods.filter((m) => m.manifest?.overlay?.modal === true).map((m) => m.name);
@@ -40,6 +44,8 @@ assert.equal(lNodes.work?.resizable, false, "work must set resizable: false");
 assert.equal(lNodes.panel?.resizable, false, "panel must set resizable: false");
 assert.equal(lNodes["work-stack"], undefined, "work-body must NOT use full-window work-stack");
 assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block removed in favor of centered dialog");
+assert.equal(lNodes["sub-tabs"]?.content?.mod, "keep-subtabs", "sub-tabs block mounts keep-subtabs");
+assert.equal(lNodes["sub-tabs"]?.hidden, true, "sub-tabs block hidden by default");
 assert.equal(lNodes["active-tab"]?.content?.tab, "active", "active-tab renders directly inside work-body");
 const ntManifest = manifest.mods.find((m) => m.name === "keep-new-thread")?.manifest?.overlay;
 assert.deepEqual(
@@ -119,7 +125,7 @@ assert.equal(programsJson.programs?.omo?.icon, "mods/keep-sidebar/icons/omo-nati
 assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
 
 console.log(
-  "PASS UI-Struct: manifest (18 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, no keep-home), 5 harness assets"
+  "PASS UI-Struct: manifest (19 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, no keep-home, sub-tabs), 5 harness assets"
 );
 
 // ---------------------------------------------------------------------------
@@ -565,6 +571,7 @@ const herdrMock = {
   },
   setWindowTitle: () => {},
   setBadge: () => {},
+  setAgentOrder: () => {},
   checking: () => false,
   props: () => host.props,
 };
@@ -699,8 +706,8 @@ function loadModuleFile(filePath, extraImports = {}) {
                       type: "welcome",
                       id: msg.id,
                       ok: true,
-                      negotiated_schema: msg.client?.schema_version ?? 1,
-                      server_schema_range: { min: 1, max: 1 },
+                      negotiated_schema: msg.client?.schema_version ?? 2,
+                      server_schema_range: { min: 1, max: 2 },
                       server_version: "0.1.0",
                       local_core_id: "local-1",
                       session: "default",
@@ -1183,7 +1190,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.ok(tips.get("hdr-pin")?.includes("⌥⌘P"));
   assert.ok(tips.get("hdr-snooze")?.includes("⌥⌘Z"));
   assert.ok(tips.get("hdr-settle")?.includes("⇧⌘S"));
-  assert.ok(tips.get("hdr-diff")?.includes("⇧⌘B"));
+  assert.ok(tips.get("hdr-panel-toggle")?.includes("⇧⌘B"));
 
   // Popup toggles on header buttons: hdr-more, hdr-snooze
   assertPopupToggleBothOrders(getTree, "hdr-more", "keep-context-menu");
@@ -1237,9 +1244,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "hdr-pin",
     "hdr-settle",
     "hdr-split-term",
-    "hdr-diff",
-    "hdr-files",
-    "hdr-details",
+    "hdr-panel-toggle",
     "hdr-pr-0",
     "hdr-win-min",
     "hdr-win-max",
@@ -6856,5 +6861,169 @@ assert.equal(
 );
 
 console.log(
-  `PASS UI-All-18-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled}, scrolls=${stats.scrollReleased})`
+  `PASS UI-All-19-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled}, scrolls=${stats.scrollReleased})`
+);
+
+// --- (18) keep-subtabs, 3-button Cascade Settle confirm, Distilled V2 sidebar & hdr-reattach ---
+{
+  const savedTerminals = host.terminals;
+  const savedFocused = { ...host.focused };
+  try {
+    host.terminals = [
+      { address: "t1", cwd: "/tmp/proj-a", state: "running" },
+      { address: "sub-a", cwd: "/tmp/proj-b", branch: "feat/x", state: "running" },
+      { address: "sub-b", cwd: "/tmp/proj-a", branch: "wt/fix", state: "finished" },
+    ];
+    core.mutateState((d) => {
+      d.liveViews = {
+        tb1: {
+          tabId: "tb1",
+          ownStatus: "idle",
+          effectiveStatus: "pending_approval",
+          effectiveShelf: "active",
+          urgency: 0,
+          attentionSource: "child",
+          detachedFromTab: "tb-parent-0",
+          children: {
+            total: 2,
+            working: 1,
+            attention: 1,
+            failed: 0,
+            done: 0,
+            idle: 0,
+            hasActive: true,
+            hasCrossProject: true,
+            items: [
+              {
+                address: "sub-a",
+                rootTabId: "tb1",
+                name: "worker-a",
+                agent: "claude",
+                cwd: "/tmp/proj-b",
+                projectName: "proj-b",
+                branch: "feat/x",
+                status: "pending_approval",
+                termState: "running",
+                isCrossProject: true,
+                isCrossWorktree: true,
+                isDetached: false,
+                depth: 1,
+              },
+              {
+                address: "sub-b",
+                rootTabId: "tb1",
+                name: "helper-b",
+                agent: "codex",
+                cwd: "/tmp/proj-a",
+                branch: "wt/fix",
+                status: "idle",
+                termState: "finished",
+                isCrossProject: false,
+                isCrossWorktree: true,
+                isDetached: false,
+                depth: 1,
+              },
+            ],
+          },
+          guards: {
+            canArchive: false,
+            canAutoUnload: false,
+            canAutoSettle: false,
+            settleNeedsCascadeConfirm: true,
+            activeChildCount: 2,
+          },
+        },
+      };
+    });
+
+    // keep-subtabs renders Main + 2 children, always-visible detach icons, kill only on live child
+    const { view: subView, cx: subCx } = mountView("keep-subtabs");
+    const subTree = subView.render(subCx);
+    const subIds = collectIds(subTree);
+    assert.ok(subIds.includes("subtab-main") && subIds.includes("subtab-child-0") && subIds.includes("subtab-child-1"));
+    assert.ok(subIds.includes("subtab-detach-0") && subIds.includes("subtab-detach-1"));
+    assert.ok(subIds.includes("subtab-kill-0") && !subIds.includes("subtab-kill-1"));
+
+    host.runs.length = 0;
+    clickElement(subTree, "subtab-child-0");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "terminal.show" && r.args?.terminal === "sub-a"),
+      "clicking child subtab calls terminal.show"
+    );
+    clickElement(subTree, "subtab-main");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "terminal.show" && !r.args?.terminal),
+      "clicking Main subtab restores pane"
+    );
+
+    // 3-button Cascade Settle confirm modal
+    const { view: cfView, cx: cfCx } = mountView("keep-confirm", {
+      overlay: "ov-cascade-1",
+      title: "Settle with active sub-agents?",
+      message: "2 sub-agent(s) running",
+      secondaryLabel: "Leave running",
+      secondaryAction: { type: "settleCascade", tabId: "tb1", reason: "manual", cascade: "keep_children" },
+      confirmLabel: "Stop & settle",
+      destructive: true,
+      action: { type: "settleCascade", tabId: "tb1", reason: "manual", cascade: "kill_children" },
+    });
+    const cfTree = cfView.render(cfCx);
+    const cfIds = collectIds(cfTree);
+    assert.ok(
+      cfIds.includes("confirm-cancel") && cfIds.includes("confirm-secondary") && cfIds.includes("confirm-ok"),
+      "Cascade confirm renders 3 buttons"
+    );
+    clickElement(cfTree, "confirm-secondary");
+
+    // Distilled V2 sidebar renders subCount + child badge & keeps unread at urgency 0 when uxGroupAttention=false
+    const { view: sbView, cx: sbCx } = mountView("keep-sidebar");
+    const sbTree = sbView.render(sbCx);
+    const sbTxt = collectText(sbTree).join(" ");
+    assert.ok(sbTxt.includes("sub") || sbTxt.includes("하위"), "keep-sidebar renders N sub indicator");
+
+    // hdr-reattach shows when detachedFromTab is present
+    const { view: hdrView, cx: hdrCx } = mountView("keep-header");
+    const hdrIds = collectIds(hdrView.render(hdrCx));
+    assert.ok(hdrIds.includes("hdr-reattach"), "keep-header shows hdr-reattach when detachedFromTab is present");
+    assert.ok(hdrIds.includes("hdr-panel-toggle"), "keep-header renders unified hdr-panel-toggle");
+
+    subView.close?.();
+    cfView.close?.();
+    sbView.close?.();
+    hdrView.close?.();
+    core.unsettleThread("tb1");
+    console.log("PASS (18): keep-subtabs, 3-button Cascade Settle confirm, Distilled V2 sidebar & hdr-reattach");
+  } finally {
+    host.terminals = savedTerminals;
+    host.focused = savedFocused;
+    core.mutateState((d) => {
+      delete d.liveViews;
+    });
+  }
+}
+
+assert.equal(
+  stats.inputReleased,
+  stats.inputCreated,
+  `Leaked InputState after (18): created=${stats.inputCreated} released=${stats.inputReleased}`
+);
+assert.equal(
+  stats.editorReleased,
+  stats.editorCreated,
+  `Leaked EditorState after (18): created=${stats.editorCreated} released=${stats.editorReleased}`
+);
+assert.equal(
+  stats.focusReleased,
+  stats.focusCreated,
+  `Leaked FocusHandle after (18): created=${stats.focusCreated} released=${stats.focusReleased}`
+);
+assert.equal(
+  stats.watchCanceled,
+  stats.watchCreated,
+  `Leaked watchFolder after (18): created=${stats.watchCreated} canceled=${stats.watchCanceled}`
+);
+assert.equal(
+  stats.scrollReleased,
+  stats.scrollCreated,
+  `Leaked ScrollHandle after (18): created=${stats.scrollCreated} released=${stats.scrollReleased}`
 );

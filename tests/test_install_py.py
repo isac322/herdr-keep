@@ -320,7 +320,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertFalse(state_file.is_file(), "Stale layout state missing root toast must be cleared")
         self.assertIn("toast mod changed", proc_toast.stdout)
 
-        # 4) Missing required nodes or corrupt JSON MUST be cleared
+        # 4) Missing required nodes (e.g. missing sub-tabs) or corrupt JSON MUST be cleared
         state_file.write_text(json.dumps({"nodes": {}, "file": {"id": "root", "children": []}}), encoding="utf-8")
         proc_missing = run_script(
             INSTALL_PY,
@@ -330,6 +330,8 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc_missing.returncode, 0, proc_missing.stderr)
         self.assertFalse(state_file.is_file())
         self.assertIn("missing required nodes", proc_missing.stdout)
+        self.assertEqual(len(EXPECTED_MODS), 19)
+        self.assertIn("keep-subtabs", EXPECTED_MODS)
 
 def load_install_module():
     import importlib.util

@@ -167,6 +167,8 @@ function startMockCore(sockPath, state = {}) {
           const tIdx = terminals.findIndex((t) => t.address === msg.params?.terminal);
           if (tIdx >= 0) terminals.splice(tIdx, 1);
           result = { ok: true };
+        } else if (msg.method === "terminal.keep") {
+          result = { ok: true };
         }
         if (id !== null && id !== undefined) {
           sock.write(`${JSON.stringify(error ? { jsonrpc: "2.0", id, error } : { jsonrpc: "2.0", id, result })}\n`);
@@ -184,6 +186,17 @@ function startMockCore(sockPath, state = {}) {
         setMachines: (nextMachines) => {
           machines.length = 0;
           machines.push(...nextMachines);
+        },
+        setSpaces: (nextSpaces) => {
+          spaces.length = 0;
+          spaces.push(...nextSpaces);
+          docValue = { ...docValue, spaces: nextSpaces };
+          docVersion += 1;
+          emit("event", { type: "doc", name: "herdr-app", version: docVersion, value: docValue });
+        },
+        setTerminals: (nextTerms) => {
+          terminals.length = 0;
+          terminals.push(...nextTerms);
         },
         emit,
         close: () =>
@@ -430,7 +443,7 @@ try {
   // 0. Binary version metadata check
   const verOut = execFileSync(DAEMON_BIN, ["version", "--json"], { env, encoding: "utf8" });
   const verJson = JSON.parse(verOut);
-  assert.deepEqual(verJson.schema_range, { min: 1, max: 1 }, "version --json reports server schema range [1..=1]");
+  assert.deepEqual(verJson.schema_range, { min: 1, max: 2 }, "version --json reports server schema range [1..=2]");
   console.log(
     `PASS E2E-0: version --json (${verJson.version}, schema [${verJson.schema_range.min}..=${verJson.schema_range.max}])`
   );
@@ -483,7 +496,7 @@ try {
     type: "hello",
     id: "x3",
     token: wsCfg.token,
-    client: { kind: "test", name: "e2e", version: "0.9.0", schema_version: 2 },
+    client: { kind: "test", name: "e2e", version: "0.9.0", schema_version: 3 },
   });
   assert.equal(tooNew.frames[0]?.type, "hello_error");
   assert.equal(tooNew.frames[0]?.code, "server_too_old");
@@ -549,12 +562,19 @@ try {
 
   const statusA = await clientA.connect();
   assert.equal(statusA.status, "connected");
-  assert.equal(statusA.negotiatedSchema, 1);
+  assert.equal(statusA.negotiatedSchema, 2);
   await clientB.connect();
 
   const desc = await clientA.describe();
-  assert.equal(desc.schema_version, 1);
-  assert.ok(desc.methods.includes("fs.diff") && desc.methods.includes("pr.list") && desc.methods.includes("fs.read"));
+  assert.equal(desc.schema_version, 2);
+  assert.ok(
+    desc.methods.includes("fs.diff") &&
+      desc.methods.includes("pr.list") &&
+      desc.methods.includes("fs.read") &&
+      desc.methods.includes("thread.kill_child") &&
+      desc.methods.includes("thread.detach_child") &&
+      desc.methods.includes("thread.reattach_child")
+  );
 
   const snap0 = await clientA.getSnapshot(null);
   assert.equal(snap0.local_core_id, "core-e2e-local");
@@ -803,7 +823,7 @@ try {
       id: "ph-2",
       peer_core_id: "future-core",
       peer_version: "0.9.0",
-      schema_range: { min: 2, max: 3 },
+      schema_range: { min: 3, max: 4 },
     },
   ]);
   assert.equal(badPeer.lines[0]?.type, "peer_welcome");
@@ -1576,6 +1596,84 @@ try {
       console.log(
         "PASS E2E-16: QuickJS no-timer KeepClient settles thread, scheduler sleeps after grace, F-16 machines.updated, F-37 readiness & restart persistence"
       );
+
+      // E2E-17: v2 liveViews, cascade settle, kill_child, detach_child & v1 client filtering
+      const pTerm = { address: "t-parent", pid: 101, cwd: qjsProj, status: "idle", state: "live", agent: "claude" };
+      const cTerm = {
+        address: "t-child-1",
+        parent: "t-parent",
+        name: "worker-1",
+        pid: 102,
+        cwd: qjsProj,
+        status: "working",
+        state: "live",
+        agent: "codex",
+      };
+      qjsCore.setTerminals([pTerm, cTerm]);
+      qjsCore.setSpaces([
+        {
+          id: "sp-qjs-settle",
+          name: "qjs-proj",
+          folder: qjsProj,
+          tabs: [
+            {
+              id: "tb-parent",
+              name: "Parent",
+              active: true,
+              root: {
+                type: "row",
+                id: "tb-parent",
+                children: [{ id: "p-parent", type: "block", content: { terminal: "t-parent" } }],
+              },
+            },
+          ],
+        },
+      ]);
+      qjsCore.emit("event", { type: "created", terminal: "t-parent", data: { record: pTerm } });
+      qjsCore.emit("event", { type: "created", terminal: "t-child-1", data: { record: cTerm } });
+      const v2Dl = Date.now() + 3000;
+      let v2View = null;
+      while (Date.now() < v2Dl) {
+        await sleep(50);
+        const s = await cQjs.getSnapshot(null);
+        v2View = s.machines[s.local_core_id]?.liveViews?.["tb-parent"];
+        if (v2View?.children?.total === 1) break;
+      }
+      assert.equal(v2View?.children?.total, 1, "v2 snapshot includes liveViews children rollup");
+      assert.equal(
+        v2View?.guards?.settleNeedsCascadeConfirm,
+        true,
+        "v2 guards require cascade confirm when child active"
+      );
+
+      await cQjs.settleThread("tb-parent", true, "manual", null, { cascade: "keep_children" });
+      const snapAfterKeep = await cQjs.getSnapshot(null);
+      assert.equal(snapAfterKeep.machines[snapAfterKeep.local_core_id]?.threads?.["tb-parent"]?.settled, true);
+      await cQjs.settleThread("tb-parent", false, null);
+
+      await cQjs.detachChild("tb-parent", "t-child-1");
+      assert.ok(
+        qjsCore.rpcCalls.some((c) => c.method === "terminal.keep" && c.params?.terminal === "t-child-1"),
+        "thread.detach_child invokes terminal.keep"
+      );
+
+      await cQjs.killChild("tb-parent", "t-child-1");
+      assert.ok(
+        qjsCore.rpcCalls.some((c) => c.method === "terminal.kill" && c.params?.terminal === "t-child-1"),
+        "thread.kill_child invokes terminal.kill"
+      );
+
+      // v1 client connects cleanly alongside v2 server & receives no liveViews
+      const qjsWsCfg = JSON.parse(fs.readFileSync(qjsWsPath, "utf8"));
+      const v1Hello = await rawWsProbe(qjsWsCfg.url, {
+        type: "hello",
+        id: "v1-probe",
+        token: qjsWsCfg.token,
+        client: { kind: "legacy", name: "e2e-v1", version: "0.1.12", schema_version: 1 },
+      });
+      assert.equal(v1Hello.frames[0]?.type, "welcome");
+      assert.equal(v1Hello.frames[0]?.negotiated_schema, 1);
+      console.log("PASS E2E-17: v2 liveViews, cascade settle, kill_child, detach_child & v1 downgrade handshake");
     } finally {
       try {
         await cQjs?.disconnect();
