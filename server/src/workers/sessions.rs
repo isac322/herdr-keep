@@ -1437,14 +1437,14 @@ mod tests {
         assert_eq!(clean_harness_title("~/projects/foo", "", ""), "");
         assert_eq!(clean_harness_title("Thread 1", "", ""), "");
         assert_eq!(
-            clean_harness_title("✓ keep-mww8swpr", "/tmp/worktrees/keep-mww8swpr", ""),
+            clean_harness_title("✓ keep-q7k2m9xd", "/tmp/worktrees/keep-q7k2m9xd", ""),
             ""
         );
         assert_eq!(
             clean_harness_title(
                 "π > 󰌙 API: Diagnose api.example.com access failure",
-                "/tmp/charts",
-                "/tmp/charts"
+                "/tmp/web-app",
+                "/tmp/web-app"
             ),
             "󰌙 API: Diagnose api.example.com access failure"
         );

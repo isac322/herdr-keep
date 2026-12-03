@@ -785,8 +785,8 @@ mod tests {
     fn remote_urls_map_to_gh_repo_specs() {
         for (url, want) in [
             (
-                "git@github.com:runbear-io/charts.git",
-                Some("github.com/runbear-io/charts"),
+                "git@github.com:example-org/web-app.git",
+                Some("github.com/example-org/web-app"),
             ),
             ("https://github.com/o/r.git", Some("github.com/o/r")),
             ("https://user@GitHub.com/o/r/", Some("github.com/o/r")),

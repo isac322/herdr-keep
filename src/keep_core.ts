@@ -4566,7 +4566,7 @@ export function prRepoName(pr: Partial<TrackedPr>): string {
   );
 }
 
-/** One line per PR: `plugbear #9188 · Open`, or `plugbear fix/x · Pushed, no PR yet`. */
+/** One line per PR: `web-app #123 · Open`, or `web-app fix/x · Pushed, no PR yet`. */
 export function trackedPrTooltip(c: ThemePalette, list: TrackedPr[]): string {
   return sortTrackedPrs(list)
     .map((pr) => `${prRepoName(pr)} ${pr.number ? `#${pr.number}` : pr.branch} · ${prVisual(c, pr).state}`)

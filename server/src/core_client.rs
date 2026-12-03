@@ -2447,7 +2447,7 @@ mod tests {
             "status_ms": 1795951024892i64,
             "turn": 3,
             "title": "⚙ demo-app",
-            "labels": { "keep.agent": "agy", "keep.session_id": "8b13b0f8-8073-4138-be07-61e9139fc88c" }
+            "labels": { "keep.agent": "agy", "keep.session_id": "11111111-2222-4333-8444-555555555555" }
         }))
         .expect("parse real terminal");
         assert_eq!(term.status, "working");
@@ -2459,7 +2459,7 @@ mod tests {
         assert_eq!(term.agent_title, "⚙ demo-app");
         assert_eq!(
             term.labels.get("keep.session_id").map(String::as_str),
-            Some("8b13b0f8-8073-4138-be07-61e9139fc88c")
+            Some("11111111-2222-4333-8444-555555555555")
         );
     }
 

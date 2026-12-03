@@ -6203,8 +6203,8 @@ mod tests {
             connected: true,
             spaces: vec![CoreSpace {
                 id: "sp1".into(),
-                name: "charts".into(),
-                folder: "/tmp/charts".into(),
+                name: "web-app".into(),
+                folder: "/tmp/web-app".into(),
                 tabs,
                 ..Default::default()
             }],
@@ -6215,8 +6215,8 @@ mod tests {
         let dormant_props = serde_json::json!({
             "snapshot": {
                 "agent": "agy",
-                "sessionId": "5d751876-9e21-4653-9dc7-ab9a0e874703",
-                "cwd": "/tmp/charts-wt",
+                "sessionId": "22222222-3333-4444-8555-666666666666",
+                "cwd": "/tmp/web-app-wt",
                 "title": "Codex WebSocket 503 Error Causes",
                 "capturedAt": now
             }
@@ -6225,7 +6225,7 @@ mod tests {
             id: "tb-ghost".into(),
             space_id: "sp1".into(),
             index: 1,
-            name: "charts".into(),
+            name: "web-app".into(),
             ..Default::default()
         };
         let pane1 = CorePane {

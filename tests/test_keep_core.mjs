@@ -551,7 +551,7 @@ const t0 = 1_700_000_000_000;
 // 9. Tracked PRs come from the thread record, not the branch: open work first, a push with no PR names its branch.
 {
   const trackedPrs = [
-    { repo: "github.com/o/charts", branch: "chore/x", number: 1391, state: "MERGED" },
+    { repo: "github.com/o/web-app", branch: "chore/x", number: 1391, state: "MERGED" },
     { repo: "github.com/o/api", branch: "fix/y" },
     { repo: "github.com/o/keep", branch: "feat/z", number: 9, state: "OPEN" },
   ];
@@ -581,7 +581,7 @@ const t0 = 1_700_000_000_000;
   assert.equal(core.prVisual(pal, trackedPrs[1]).icon, "arrow-up");
   assert.equal(
     core.trackedPrTooltip(pal, trackedPrs),
-    "keep #9 · Open\napi fix/y · Pushed, no PR yet\ncharts #1391 · Merged"
+    "keep #9 · Open\napi fix/y · Pushed, no PR yet\nweb-app #1391 · Merged"
   );
   // A thread whose only PR line is a tracked push still gets the third card line.
   assert.equal(core.isTwoLineCard({ branch: null, pr: null, trackedPrs, panes: [] }), false);
@@ -2278,7 +2278,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.cleanHarnessTitle("Claude Code"), "");
   assert.equal(core.cleanHarnessTitle("keep-dormant"), "");
   assert.equal(
-    core.cleanHarnessTitle("✓ keep-mww8swpr", { cwd: "/Users/tester/.keep-worktrees/charts/keep-mww8swpr" }),
+    core.cleanHarnessTitle("✓ keep-q7k2m9xd", { cwd: "/Users/tester/.keep-worktrees/web-app/keep-q7k2m9xd" }),
     ""
   );
   assert.equal(
@@ -2286,8 +2286,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     ""
   );
   assert.equal(
-    core.cleanHarnessTitle("✓ API 403 Error Cause", { cwd: "/Users/tester/.keep-worktrees/charts/keep-mww8swpr" }),
-    "API 403 Error Cause"
+    core.cleanHarnessTitle("✓ Fix login timeout", { cwd: "/Users/tester/.keep-worktrees/web-app/keep-q7k2m9xd" }),
+    "Fix login timeout"
   );
   assert.equal(
     core.cleanHarnessTitle("π > demo-drive", {
@@ -2397,8 +2397,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       {
         id: "sp-agy-live",
         index: 1,
-        name: "charts",
-        folder: "/Users/tester/.keep-worktrees/charts/keep-mww8swpr",
+        name: "web-app",
+        folder: "/Users/tester/.keep-worktrees/web-app/keep-q7k2m9xd",
         machine: null,
         active: true,
         tabs: [{ id: "tb-agy-live", index: 1, name: "1", named: false, active: true, settled: false }],
@@ -2406,8 +2406,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       {
         id: "sp-agy-dorm",
         index: 2,
-        name: "terraform",
-        folder: "/Users/tester/.keep-worktrees/terraform/keep-mww0il2g",
+        name: "infra",
+        folder: "/Users/tester/.keep-worktrees/infra/keep-p3h8t5wz",
         machine: null,
         active: false,
         tabs: [{ id: "tb-agy-dorm", index: 1, name: "1", named: false, active: false, settled: true }],
@@ -2418,14 +2418,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         pane: "p-agy-live",
         tab: "tb-agy-live",
         terminal: "term-agy-live",
-        cwd: "/Users/tester/.keep-worktrees/charts/keep-mww8swpr",
-        title: "✓ keep-mww8swpr",
+        cwd: "/Users/tester/.keep-worktrees/web-app/keep-q7k2m9xd",
+        title: "✓ keep-q7k2m9xd",
       },
       {
         pane: "p-agy-dorm",
         tab: "tb-agy-dorm",
         terminal: "term-agy-dorm",
-        cwd: "/Users/tester/.keep-worktrees/terraform/keep-mww0il2g",
+        cwd: "/Users/tester/.keep-worktrees/infra/keep-p3h8t5wz",
         title: "term-dorm",
       },
     ];
@@ -2433,7 +2433,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       { address: "term-agy-live", status: "idle", turn: 2, labels: {} },
       { address: "term-agy-dorm", status: "idle", turn: 1, labels: {} },
     ];
-    host.agents = [{ address: "term-agy-live", app: "antigravity", title: "✓ keep-mww8swpr" }];
+    host.agents = [{ address: "term-agy-live", app: "antigravity", title: "✓ keep-q7k2m9xd" }];
     host.runs.length = 0;
 
     core.startDaemonSync();
@@ -2451,9 +2451,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         payload: {
           id: "tb-agy-live",
           spaceId: "sp-agy-live",
-          title: "API 403 Error Cause",
+          title: "Fix login timeout",
           titleSource: "auto",
-          snapshot: { agent: "agy", sessionId: "7e2f2f68-f587-468d-bba2-1328cc01d85c" },
+          snapshot: { agent: "agy", sessionId: "33333333-4444-4555-8666-777777777777" },
         },
       },
     });
@@ -2468,23 +2468,23 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         payload: {
           id: "tb-agy-dorm",
           spaceId: "sp-agy-dorm",
-          title: "Terraform Apply No Response Troubleshooting",
+          title: "Infra apply hangs",
           titleSource: "auto",
           unloaded: true,
           settled: true,
           snapshot: {
             agent: "agy",
-            sessionId: "374accab-534c-4444-bfbd-3bd583da6018",
-            cwd: "/Users/tester/.keep-worktrees/terraform/keep-mww0il2g",
+            sessionId: "44444444-5555-4666-8777-888888888888",
+            cwd: "/Users/tester/.keep-worktrees/infra/keep-p3h8t5wz",
           },
         },
       },
     });
     await new Promise((r) => setTimeout(r, 40));
 
-    assert.equal(core.getState().threads["tb-agy-live"].title, "API 403 Error Cause");
-    assert.equal(core.getState().threads["tb-agy-live"].snapshot?.sessionId, "7e2f2f68-f587-468d-bba2-1328cc01d85c");
-    assert.equal(core.getState().threads["tb-agy-dorm"].title, "Terraform Apply No Response Troubleshooting");
+    assert.equal(core.getState().threads["tb-agy-live"].title, "Fix login timeout");
+    assert.equal(core.getState().threads["tb-agy-live"].snapshot?.sessionId, "33333333-4444-4555-8666-777777777777");
+    assert.equal(core.getState().threads["tb-agy-dorm"].title, "Infra apply hangs");
     assert.equal(
       typeof core.reconcileDormantPanes,
       "undefined",
@@ -4129,7 +4129,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         name: "DelSpace",
         folder: "/tmp/delspace",
         tabs: [
-          { id: "tb-del-1", index: 1, name: "charts", named: true },
+          { id: "tb-del-1", index: 1, name: "web-app", named: true },
           { id: "tb-keep-1", index: 2, name: "keep", named: true },
         ],
       },
