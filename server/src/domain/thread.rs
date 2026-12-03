@@ -784,6 +784,9 @@ pub struct RuntimeTickInput {
     pub tab_active: bool,
     pub live_activity: Option<ActivityState>,
     pub max_turn: i64,
+    /// A terminal in this tab started a new agent turn since the reconciler last observed it.
+    /// Computed per terminal, so a turn in one pane is not hidden by another pane's status.
+    pub turn_started: bool,
     pub has_live_term: bool,
     pub has_dormant_pane: bool,
     pub has_keep_dormant: bool,
@@ -1302,21 +1305,18 @@ pub fn apply_event(
 
             // Archived threads ignore background activity / unread / auto-wake transitions.
             if !is_archived {
-                // A new turn (a fresh run from a non-busy state, or a higher turn counter) on a
-                // woken thread whose tab is active means the user re-engaged it: drop the woke
-                // alert. Background tabs keep it, so a snooze-expiry auto-resume that reports
-                // Working, or an unattended run that bumps the turn, still leaves the alert up.
-                // Same-tick snooze->woke transitions are excluded because `state.shelf` is Snoozed.
+                // A new turn on a woken thread whose tab is active means the user re-engaged it:
+                // drop the woke alert. Background tabs keep it, so unattended runs still leave the
+                // alert up. Same-tick snooze->woke transitions are excluded because
+                // `state.shelf` is still Snoozed there.
                 if tick.tab_active
+                    && tick.turn_started
                     && matches!(
                         state.shelf,
                         ShelfState::Active {
                             woke_from_snooze: true
                         }
                     )
-                    && ((matches!(tick.live_activity, Some(ActivityState::Working { .. }))
-                        && !state.activity.is_busy_for_archive())
-                        || tick.max_turn > state.last_turn)
                 {
                     next.shelf = ShelfState::Active {
                         woke_from_snooze: false,
@@ -2098,7 +2098,7 @@ mod tests {
     }
 
     #[test]
-    fn woke_alert_clears_on_new_turn_but_not_on_continuation_or_same_tick_wake() {
+    fn woke_alert_clears_only_on_a_new_turn_in_the_active_tab() {
         let mut woke = ThreadState::new_default("tb-woke", 100);
         woke.last_turn = 4;
         woke.seen_turn = 4;
@@ -2106,29 +2106,25 @@ mod tests {
         woke.shelf = ShelfState::Active {
             woke_from_snooze: true,
         };
-        let working = |since_ms| {
-            Some(ActivityState::Working {
-                since_ms,
-                progress: None,
-                msg: None,
-            })
-        };
-        let tick_on = |st: &ThreadState, live_activity, max_turn, now, tab_active| {
+        let working = Some(ActivityState::Working {
+            since_ms: 300,
+            progress: None,
+            msg: None,
+        });
+        let tick = |st: &ThreadState, turn_started, tab_active| {
             apply_event(
                 st,
                 ThreadEvent::RuntimeTick(RuntimeTickInput {
-                    live_activity,
-                    max_turn,
+                    live_activity: working.clone(),
+                    max_turn: 5,
+                    turn_started,
                     tab_active,
                     ..Default::default()
                 }),
-                &ctx(now),
+                &ctx(300),
             )
             .unwrap()
             .next
-        };
-        let tick = |st: &ThreadState, live_activity, max_turn, now| {
-            tick_on(st, live_activity, max_turn, now, true)
         };
         let is_woke = |st: &ThreadState| {
             matches!(
@@ -2139,53 +2135,19 @@ mod tests {
             )
         };
 
-        // Idle ticks keep the alert.
-        assert!(is_woke(&tick(&woke, Some(ActivityState::Done), 4, 200)));
-        // A new prompt (Done -> Working) clears it immediately, before the turn counter moves.
-        assert!(!is_woke(&tick(&woke, working(300), 4, 300)));
-        // A turn counter bump alone also clears it.
-        assert!(!is_woke(&tick(&woke, Some(ActivityState::Done), 5, 300)));
+        // Activity and turn counters alone keep the alert; only a reported turn start clears it.
+        assert!(is_woke(&tick(&woke, false, true)));
+        assert!(!is_woke(&tick(&woke, true, true)));
+        // Background tabs keep the alert even when a turn starts.
+        assert!(is_woke(&tick(&woke, true, false)));
 
-        // Continuing an approval in the same turn (Blocked -> Working) is not a new turn.
-        let mut blocked = woke.clone();
-        blocked.activity = ActivityState::Blocked {
-            kind: BlockedKind::Permission,
-            progress: None,
-            msg: None,
-        };
-        assert!(is_woke(&tick(&blocked, working(300), 4, 300)));
-        // An already running turn keeps the alert while it continues.
-        let mut running = woke.clone();
-        running.activity = working(150).unwrap();
-        assert!(is_woke(&tick(&running, working(300), 4, 300)));
-
-        // Activity that wakes a snoozed thread still raises the alert in that tick.
+        // The tick that wakes a snoozed thread still raises the alert.
         let mut snoozed = woke.clone();
         snoozed.shelf = ShelfState::Snoozed {
             snoozed_at: 100,
             until_ms: 10_000,
         };
-        assert!(is_woke(&tick(&snoozed, working(300), 5, 300)));
-
-        // Background tabs keep the alert: a snooze-expiry auto-resume (woke + Idle) whose agent
-        // reports Working, or an unattended turn bump, is not the user re-engaging the thread.
-        let resumed = apply_event(&snoozed, ThreadEvent::SnoozeExpired, &ctx(10_000))
-            .unwrap()
-            .next;
-        let mut resumed = resumed;
-        resumed.activity = ActivityState::Idle;
-        assert!(is_woke(&resumed));
-        let restoring = tick_on(&resumed, working(10_100), 0, 10_100, false);
-        assert!(is_woke(&restoring));
-        assert!(is_woke(&tick_on(
-            &restoring,
-            working(10_100),
-            5,
-            10_200,
-            false
-        )));
-        // Once the user is on the tab, their next turn still clears it.
-        assert!(!is_woke(&tick(&resumed, working(10_300), 0, 10_300)));
+        assert!(is_woke(&tick(&snoozed, true, true)));
     }
 
     #[test]

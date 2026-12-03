@@ -47,6 +47,7 @@ pub struct ReconcileState {
     pub tombstone_prune_grace_ms: i64,
     pub prior_agent_by_term: HashMap<String, String>,
     pub shell_idle_since_by_term: HashMap<String, i64>,
+    pub turn_obs_by_term: HashMap<String, TermTurnObs>,
     pub first_missing_at_by_tab: HashMap<String, i64>,
     pub live_claim_checked_at: HashMap<String, (i64, u32)>,
     pub did_startup_reclaim: bool,
@@ -63,6 +64,7 @@ impl Default for ReconcileState {
             tombstone_prune_grace_ms: 30_000,
             prior_agent_by_term: HashMap::new(),
             shell_idle_since_by_term: HashMap::new(),
+            turn_obs_by_term: HashMap::new(),
             first_missing_at_by_tab: HashMap::new(),
             live_claim_checked_at: HashMap::new(),
             did_startup_reclaim: false,
@@ -316,6 +318,61 @@ pub fn evaluate_tab_live(
         max_turn,
         best_agent,
     }
+}
+
+/// Last observed agent turn state of one terminal, used to detect turn starts per terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermTurnObs {
+    turn: i64,
+    status: String,
+}
+
+/// Records the turn state of every live terminal in a tab and reports whether any of them
+/// started a new agent turn since its previous observation. Tracking each terminal keeps a
+/// prompt in one pane visible even when another pane outranks it in the tab summary.
+///
+/// A terminal's first observation only sets the baseline. A run counts as a new turn when the
+/// turn counter moves, or when the terminal goes working from a non-busy state after it has
+/// finished at least one turn. Before that, a freshly resumed agent may report working while it
+/// restores its session, so its first prompt counts once the turn counter moves.
+pub fn observe_turn_starts(
+    tab_panes: &[&CorePane],
+    terms: &BTreeMap<String, CoreTerminal>,
+    obs: &mut HashMap<String, TermTurnObs>,
+) -> bool {
+    let mut started = false;
+    for p in tab_panes {
+        let Some((addr, term)) = p
+            .terminal
+            .as_deref()
+            .and_then(|addr| terms.get(addr).map(|t| (addr, t)))
+        else {
+            continue;
+        };
+        if term.term_state == "finished" {
+            continue;
+        }
+        let status = normalize_pane_status(Some(p), Some(term));
+        if let Some(prev) = obs.get(addr) {
+            let finished_a_turn = prev.turn > 0
+                || matches!(prev.status.as_str(), "completed" | "plan_ready" | "failed");
+            let run_started = status == "working"
+                && finished_a_turn
+                && !matches!(
+                    prev.status.as_str(),
+                    "working" | "pending_approval" | "awaiting_input"
+                );
+            started |= term.turn > prev.turn || run_started;
+        }
+        obs.insert(
+            addr.to_string(),
+            TermTurnObs {
+                turn: term.turn,
+                status,
+            },
+        );
+    }
+    started
 }
 
 fn extract_live_pane_title(
@@ -1290,6 +1347,9 @@ pub async fn reconcile_local_once(
         state
             .shell_idle_since_by_term
             .retain(|addr, _| snap.terminals.contains_key(addr));
+        state
+            .turn_obs_by_term
+            .retain(|addr, _| snap.terminals.contains_key(addr));
 
         let mut panes_by_tab: HashMap<String, Vec<&CorePane>> = HashMap::new();
         for p in &snap.panes {
@@ -1593,6 +1653,16 @@ pub async fn reconcile_local_once(
                 };
 
                 let live_sum = evaluate_tab_live(&cur_panes, &tab_snap.terminals, tab, now);
+                let turn_started =
+                    observe_turn_starts(&cur_panes, &tab_snap.terminals, &mut state.turn_obs_by_term);
+                // Read focus from the same snapshot as terminal activity so a focus change that
+                // lands with a new prompt is seen in the same tick.
+                let tab_active_now = tab_snap
+                    .spaces
+                    .iter()
+                    .flat_map(|s| s.tabs.iter())
+                    .find(|t| t.id == tab.id)
+                    .map_or(tab.active, |t| t.active);
                 let cur_tab_name = tab.name.trim().to_string();
                 let live_pane_title =
                     extract_live_pane_title(&cur_panes, &tab_snap.terminals, &sp.folder);
@@ -1785,13 +1855,14 @@ pub async fn reconcile_local_once(
                             &base_state,
                             ThreadEvent::RuntimeTick(RuntimeTickInput {
                                 space_id: sp.id.clone(),
-                                tab_active: tab.active,
+                                tab_active: tab_active_now,
                                 live_activity: if is_new {
                                     None
                                 } else {
                                     Some(live_sum.activity.clone())
                                 },
                                 max_turn: live_sum.max_turn,
+                                turn_started,
                                 has_live_term,
                                 has_dormant_pane: dormant_pane.is_some(),
                                 has_keep_dormant,
@@ -5020,6 +5091,49 @@ pub async fn delete_local_thread_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observe_turn_starts_tracks_each_terminal() {
+        let pane = |id: &str, addr: &str| CorePane {
+            pane: id.into(),
+            tab: "tab".into(),
+            terminal: Some(addr.into()),
+            ..Default::default()
+        };
+        let term = |status: &str, turn: i64| CoreTerminal {
+            status: status.into(),
+            term_state: "live".into(),
+            turn,
+            ..Default::default()
+        };
+        let (pa, pb) = (pane("pa", "ta"), pane("pb", "tb"));
+        let panes = [&pa, &pb];
+        let mut obs = HashMap::new();
+        let mut step = |a: CoreTerminal, b: CoreTerminal| {
+            let terms = BTreeMap::from([("ta".to_string(), a), ("tb".to_string(), b)]);
+            observe_turn_starts(&panes, &terms, &mut obs)
+        };
+
+        // First sighting only sets the baseline, even mid-run.
+        assert!(!step(term("completed", 4), term("idle", 0)));
+        // A prompt after a finished turn counts as soon as the run starts.
+        assert!(step(term("working", 4), term("idle", 0)));
+        // The same run continuing, or pausing for approval and resuming, is not a new turn.
+        assert!(!step(term("working", 4), term("idle", 0)));
+        assert!(!step(term("pending_approval", 4), term("idle", 0)));
+        assert!(!step(term("working", 4), term("idle", 0)));
+        // A freshly started agent going working (session restore) is not a turn yet...
+        assert!(!step(term("pending_approval", 4), term("working", 0)));
+        // ...but its turn counter moving is, even while pane A outranks it as blocked.
+        assert!(step(term("pending_approval", 4), term("completed", 1)));
+        // After that, pane B's next run counts immediately.
+        assert!(!step(term("pending_approval", 4), term("idle", 1)));
+        assert!(step(term("pending_approval", 4), term("working", 1)));
+        // Finished terminals are ignored.
+        let mut done = term("working", 9);
+        done.term_state = "finished".into();
+        assert!(!step(done, term("working", 1)));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
