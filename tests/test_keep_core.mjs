@@ -786,6 +786,44 @@ function resetHost({
   assert.equal(core.computeBannerModel().kind, "disconnected", "system alert overrides dormant suppression cleanly");
 }
 
+// B2b: dismissWokeOnNewTurn dismisses the woke alert only for a turn started while the tab is focused
+{
+  resetHost({ agentStatus: "idle", metaOverride: { wokeFromSnooze: true, turnStarts: 2 } });
+  host.shared.set("keep.rpcOutbox", []);
+  const dismissals = () =>
+    (host.shared.get("keep.rpcOutbox") || []).filter((e) => e.method === "thread.dismiss_woke").length;
+  const setStarts = (n) =>
+    core.mutateState((d) => {
+      d.threads.tb1 = { ...d.threads.tb1, turnStarts: n };
+    });
+
+  core.dismissWokeOnNewTurn(null);
+  setStarts(3);
+  core.dismissWokeOnNewTurn(null);
+  core.dismissWokeOnNewTurn("tb1");
+  assert.equal(dismissals(), 0, "a turn that ran while the tab was in the background keeps the alert");
+  setStarts(4);
+  core.dismissWokeOnNewTurn("tb2");
+  assert.equal(dismissals(), 0, "a turn in a woken tab the user is not looking at keeps the alert");
+  core.dismissWokeOnNewTurn("tb1");
+  assert.equal(dismissals(), 0, "the baseline follows turns that ran while unfocused");
+  setStarts(5);
+  core.dismissWokeOnNewTurn("tb1");
+  assert.equal(dismissals(), 1, "a new turn in the focused woken tab dismisses the alert");
+  assert.equal(core.getState().threads.tb1?.wokeFromSnooze, false);
+
+  // An alert that first appears while its tab is focused needs a later turn to clear.
+  host.shared.set("keep.rpcOutbox", []);
+  core.mutateState((d) => {
+    d.threads.tb1 = { ...d.threads.tb1, wokeFromSnooze: true, turnStarts: 9 };
+  });
+  core.dismissWokeOnNewTurn("tb1");
+  assert.equal(dismissals(), 0, "the turn that raised the alert does not dismiss it");
+  setStarts(10);
+  core.dismissWokeOnNewTurn("tb1");
+  assert.equal(dismissals(), 1);
+}
+
 // B3: syncHostChrome memoizes dock badge & window title (zero duplicate host calls on repeat calls)
 {
   resetHost({

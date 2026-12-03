@@ -223,6 +223,8 @@ pub struct ThreadRecord {
     pub seen_turn: i64,
     #[serde(default)]
     pub last_turn: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub turn_starts: i64,
     #[serde(default)]
     pub unread: bool,
     #[serde(default)]
@@ -322,6 +324,7 @@ impl Default for ThreadRecord {
             archived_at: None,
             seen_turn: 0,
             last_turn: 0,
+            turn_starts: 0,
             unread: false,
             unloaded: false,
             unloaded_at: None,

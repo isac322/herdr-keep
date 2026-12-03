@@ -6704,6 +6704,31 @@ export function dismissWoke(tabId: string): void {
   });
 }
 
+// Per woken tab: the thread's `turnStarts` when the tab was last seen without focus (or when the
+// alert first appeared while focused). A higher count while focused means the user started a new
+// turn in front of the alert, so the alert has served its purpose.
+const _wokeTurnBaseline = new Map<string, number>();
+
+export function dismissWokeOnNewTurn(focusedTabId: string | null): void {
+  const threads = getState().threads || {};
+  for (const id of _wokeTurnBaseline.keys()) {
+    if (!threads[id]?.wokeFromSnooze) _wokeTurnBaseline.delete(id);
+  }
+  for (const [id, meta] of Object.entries(threads)) {
+    if (!meta?.wokeFromSnooze) continue;
+    const starts = Number(meta.turnStarts) || 0;
+    const base = _wokeTurnBaseline.get(id);
+    if (id === focusedTabId && base !== undefined) {
+      if (starts > base) {
+        _wokeTurnBaseline.delete(id);
+        dismissWoke(id);
+      }
+      continue;
+    }
+    _wokeTurnBaseline.set(id, starts);
+  }
+}
+
 export function markUnread(tabId: string, unread = true): void {
   // Mark unread moves a row into Needs attention only from a live section, not out of a snooze.
   if (unread) noteUserShelfMove(tabId, ["attn"], ["pinned", "active", "working"]);
