@@ -305,15 +305,6 @@ async fn attribute_observed_pushes(
                 else {
                     continue;
                 };
-                // The claiming tab itself already has this push.
-                if recorded.iter().any(|r| {
-                    r.tab_id == tab_id
-                        && r.repo == push.repo
-                        && r.branch == push.branch
-                        && r.shas.contains(&push.sha)
-                }) {
-                    continue;
-                }
                 tab_id
             }
         };
