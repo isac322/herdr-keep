@@ -4282,8 +4282,10 @@ export function syncSessionNotices(): void {
   for (const n of notices) {
     if (looking && f?.tab === n.tabId) continue;
     // The daemon's child rollup says "pending_approval" for any blocked child; the host record knows the kind.
+    // Until that record says blocked, leave "approve" so the toast keeps reading it.
     const term = n.subAgent && n.status === "approve" ? terminals().find((tm) => tm.address === n.terminal) : null;
-    const status = term ? hostAlertStatus("error", term).status : n.status;
+    const refined = term ? hostAlertStatus("error", term) : null;
+    const status = refined?.settled ? refined.status : n.status;
     const d = describeSessionToast({ ...n, status });
     if (!d) continue;
     const note = {
