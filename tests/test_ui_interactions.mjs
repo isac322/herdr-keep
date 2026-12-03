@@ -5286,6 +5286,37 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       // herdr-app flattens `status` to a word and keeps the agent's report (kind) under `report`.
       const asked = { status: "blocked", report: { app: "claude", state: "blocked", kind: "question" } };
       host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, ...asked } : tm));
+
+      // Sidebar and header badges: the host rolls questions, plans and errors up to "blocked" in agents()
+      // and tab status, so the pane's own record has to decide which one it is (#16).
+      const badgeStatus = (record, agentStatus = "blocked", tabStatus = "blocked") =>
+        core.pickHighestStatus(
+          [{ pane: "p1", tab: "tb1", terminal: "term1", status: agentStatus }],
+          new Map([["term1", { address: "term1", ...record }]]),
+          new Map([["term1", { address: "term1", status: agentStatus }]]),
+          { id: "tb1", status: tabStatus }
+        ).status;
+      assert.equal(badgeStatus(asked), "awaiting_input", "a question reads as input, not approval");
+      assert.equal(
+        badgeStatus({ status: "blocked", report: { app: "claude", state: "blocked", kind: "plan" } }),
+        "plan_ready",
+        "a plan reads as plan ready"
+      );
+      assert.equal(
+        badgeStatus({ status: "blocked", report: { app: "claude", state: "blocked", kind: "permission" } }),
+        "pending_approval",
+        "a permission request still reads as approval"
+      );
+      assert.equal(
+        badgeStatus({ status: "error", report: { app: "codex", state: "error" } }),
+        "failed",
+        "an errored agent reads as failed, not approval"
+      );
+      assert.equal(
+        badgeStatus({ status: "working", report: { app: "claude", state: "working" } }, "working", "blocked"),
+        "pending_approval",
+        "a blocked tab with no pane saying why still reads as approval"
+      );
       const question = toastText(alert("term1", "error", "Claude Code needs you"));
       let txt = question.read();
       assert.ok(txt.includes("Active Thread"), `question toast names the session: ${txt}`);
