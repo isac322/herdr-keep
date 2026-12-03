@@ -389,6 +389,7 @@ const host = {
   openedUrls: [],
   boundKeys: [],
   asyncTasks: [],
+  notifications: [],
 };
 
 const resetLayout = ({ sideHidden = false, panelHidden = false, panelTab = "diff", bannerHidden = false } = {}) => {
@@ -538,7 +539,10 @@ const herdrMock = {
   closeOverlay: (id) => {
     host.closedOverlays.push(id);
   },
-  notify: () => {},
+  notify: (n) => {
+    host.notifications.push(n);
+    return `ov-note-${host.notifications.length}`;
+  },
   exec: (cmd, args, opts) => host.execImpl(cmd, args, opts),
   hc: async () => ({ code: 0, stdout: "", stderr: "" }),
   readTextFile: (p, opts) => host.readTextFileImpl(p, opts),
@@ -5262,6 +5266,199 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       "keep-toast login copy button copies hc machine login cmd"
     );
     ktLoginView.close?.();
+
+    // Session toasts: host agent alerts name the session and the status it changed to
+    {
+      const savedTerms = host.terminals;
+      const toastText = (props) => {
+        const { view, cx } = mountView("keep-toast", props);
+        const read = () => collectText(view.render(cx)).join(" ");
+        return { view, read };
+      };
+      const alert = (terminal, level, title) => ({
+        overlay: `ov-alert-${terminal}-${level}`,
+        title,
+        body: "alpha / 1",
+        level,
+        action: { name: "agent.focus", args: { terminal } },
+      });
+
+      // herdr-app flattens `status` to a word and keeps the agent's report (kind) under `report`.
+      const asked = { status: "blocked", report: { app: "claude", state: "blocked", kind: "question" } };
+      host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, ...asked } : tm));
+      const question = toastText(alert("term1", "error", "Claude Code needs you"));
+      let txt = question.read();
+      assert.ok(txt.includes("Active Thread"), `question toast names the session: ${txt}`);
+      assert.ok(
+        txt.includes("Has a question") && txt.includes("alpha"),
+        `question toast shows status and project: ${txt}`
+      );
+      assert.ok(!txt.includes("needs you"), "question toast drops the program-name title");
+      host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, status: "working" } : tm));
+      assert.ok(
+        question.read().includes("Has a question"),
+        "a settled alert keeps its status after the agent moves on"
+      );
+      question.view.close?.();
+
+      // The host opens the toast before publishing the new terminal record: re-read until it agrees.
+      host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, status: "working" } : tm));
+      const early = toastText(alert("term1", "error", "Claude Code needs you"));
+      assert.ok(early.read().includes("Needs approval"), "an unconfirmed blocked alert reads as approval");
+      host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, ...asked } : tm));
+      assert.ok(early.read().includes("Has a question"), "the toast picks up the question once the record arrives");
+      early.view.close?.();
+
+      host.terminals = savedTerms.map((tm) => (tm.address === "term1" ? { ...tm, status: "error" } : tm));
+      const failed = toastText(alert("term1", "error", "Claude Code needs you"));
+      assert.ok(failed.read().includes("Failed"), "an agent in error state reads as failed, not needs you");
+      failed.view.close?.();
+
+      host.terminals = savedTerms;
+      const done = toastText(alert("term1", "info", "Claude Code finished"));
+      txt = done.read();
+      assert.ok(txt.includes("Done") && txt.includes("Active Thread"), `finished alert names the session: ${txt}`);
+      done.view.close?.();
+
+      const unknown = toastText(alert("term-gone", "error", "Claude Code needs you"));
+      assert.ok(
+        unknown.read().includes("Claude Code needs you"),
+        "an alert outside Keep's sessions keeps the host text"
+      );
+      unknown.view.close?.();
+
+      const ended = toastText({
+        overlay: "ov-ended",
+        title: "agent.focus failed",
+        body: 'no running terminal "t7"',
+        level: "error",
+      });
+      txt = ended.read();
+      assert.ok(txt.includes("That session already ended"), `stale agent click explains itself: ${txt}`);
+      assert.ok(!txt.includes("agent.focus"), "stale agent click hides the command name");
+      ended.view.close?.();
+
+      const sub = toastText({
+        overlay: "ov-sub",
+        title: "Active Thread",
+        body: "Sub-agent needs approval · alpha",
+        level: "warning",
+        action: { name: "agent.focus", args: { terminal: "child-1" } },
+        keep: { tabId: "tb1", status: "approve", subAgent: true },
+      });
+      txt = sub.read();
+      assert.ok(txt.includes("Sub-agent needs approval") && txt.includes("Active Thread"), `sub-agent toast: ${txt}`);
+      // child-1 has no host record yet; once it arrives with a question, the toast follows it.
+      host.terminals = [
+        ...savedTerms,
+        { address: "child-1", status: "blocked", report: { app: "codex", state: "blocked", kind: "question" } },
+      ];
+      assert.ok(sub.read().includes("Sub-agent has a question"), "a sub-agent toast picks up the reported question");
+      host.terminals = savedTerms;
+      sub.view.close?.();
+    }
+
+    // Session notices the host never posts: sub-agents needing the person, snoozes running out
+    {
+      const childView = (status, address = "child-1") => ({
+        tabId: "tb2",
+        effectiveStatus: status,
+        attentionSource: "child",
+        children: { items: [{ address, status }] },
+      });
+      const quiet = { tabId: "tb2", effectiveStatus: "working", attentionSource: "none", children: { items: [] } };
+      // Results come from the module's VM realm: compare as plain JSON.
+      const diffSessionNotices = (...args) => JSON.parse(JSON.stringify(core.diffSessionNotices(...args)));
+      let r = diffSessionNotices(null, { tb2: childView("pending_approval") }, {});
+      assert.deepEqual(r.notices, [], "the first look only sets a baseline");
+      r = diffSessionNotices({ tb2: "" }, { tb2: childView("pending_approval") }, {});
+      assert.deepEqual(
+        r.notices,
+        [{ tabId: "tb2", status: "approve", subAgent: true, terminal: "child-1" }],
+        "a sub-agent becoming blocked is news"
+      );
+      assert.deepEqual(diffSessionNotices(r.next, { tb2: childView("pending_approval") }, {}).notices, []);
+      assert.equal(
+        diffSessionNotices(r.next, { tb2: childView("awaiting_input") }, {}).notices[0]?.status,
+        "input",
+        "a sub-agent switching to a question is news again"
+      );
+      assert.deepEqual(
+        diffSessionNotices({}, { tb2: childView("failed") }, {}).notices,
+        [],
+        "a tab seen for the first time (new machine, new thread) only sets a baseline"
+      );
+      assert.deepEqual(
+        diffSessionNotices({ tb2: "" }, { tb2: childView("failed") }, { tb2: { archivedAt: 1 } }).notices,
+        [],
+        "archived threads stay quiet"
+      );
+      assert.deepEqual(
+        diffSessionNotices({ tb2: "" }, { tb2: quiet }, { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }).notices,
+        [{ tabId: "tb2", status: "woke", subAgent: false, terminal: null }],
+        "a snooze running out is news"
+      );
+      assert.deepEqual(
+        diffSessionNotices({ tb9: "" }, {}, { tb9: { wokeFromSnooze: true, snoozedUntil: 5 } }).notices,
+        [{ tabId: "tb9", status: "woke", subAgent: false, terminal: null }],
+        "a wake is news even before the daemon publishes a live view for the thread"
+      );
+      assert.deepEqual(
+        diffSessionNotices(
+          { tb2: "" },
+          { tb2: { ...quiet, effectiveStatus: "pending_approval", attentionSource: "self" } },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+        ).notices,
+        [],
+        "a wake caused by the agent itself needing you is left to the host's own toast"
+      );
+
+      const savedFocused = host.focused;
+      const setViews = (views) =>
+        core.mutateState((d) => {
+          d.liveViews = views;
+        });
+      host.shared.set("keep.sessionNoticeSeen", null);
+      host.notifications.length = 0;
+      setViews({ tb2: quiet });
+      core.syncSessionNotices();
+      assert.equal(host.notifications.length, 0, "sync starts with a baseline");
+      setViews({ tb2: childView("pending_approval") });
+      core.syncSessionNotices();
+      assert.equal(host.notifications.length, 1, "sync posts a sub-agent notice");
+      const note = host.notifications[0];
+      assert.equal(note.title, "Working Thread");
+      assert.ok(note.body.startsWith("Sub-agent needs approval · "), `notice body: ${note.body}`);
+      assert.deepEqual(JSON.parse(JSON.stringify(note.action)), { name: "agent.focus", args: { terminal: "child-1" } });
+      assert.deepEqual(JSON.parse(JSON.stringify(note.keep)), { tabId: "tb2", status: "approve", subAgent: true });
+      core.syncSessionNotices();
+      assert.equal(host.notifications.length, 1, "the same state is not announced twice");
+
+      // The daemon rolls any blocked child up as pending_approval; the host record says it asked a question.
+      const savedTermsForChild = host.terminals;
+      host.terminals = [
+        ...savedTermsForChild,
+        { address: "child-2", status: "blocked", report: { app: "codex", state: "blocked", kind: "question" } },
+      ];
+      setViews({ tb2: childView("pending_approval", "child-2") });
+      core.syncSessionNotices();
+      host.terminals = savedTermsForChild;
+      assert.equal(host.notifications.length, 2, "a different blocked child is news");
+      assert.ok(
+        host.notifications[1].body.startsWith("Sub-agent has a question · "),
+        `child question notice: ${host.notifications[1].body}`
+      );
+      assert.equal(host.notifications[1].keep.status, "input");
+
+      host.focused = { space: "sp1", tab: "tb2", pane: "p2" };
+      setViews({ tb2: childView("failed") });
+      core.syncSessionNotices();
+      assert.equal(host.notifications.length, 2, "the session on screen is not announced");
+      host.focused = savedFocused;
+      setViews({});
+      host.shared.set("keep.sessionNoticeSeen", null);
+      host.notifications.length = 0;
+    }
 
     host.shared.set("keep.lastDocWrite", null);
     const { view: ktGenView, cx: ktGenCx } = mountView("keep-toast", {

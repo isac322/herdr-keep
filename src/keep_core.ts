@@ -4080,6 +4080,228 @@ export function clearToast(): void {
   setUi({ toast: null });
 }
 
+// =========================================================================
+// Session notifications: which session changed to what, in two lines
+// =========================================================================
+
+export type SessionToastStatus = "approve" | "input" | "plan" | "fail" | "done" | "woke";
+
+const SESSION_TOAST_COLOR: Record<SessionToastStatus, "blocked" | "indigo" | "violet" | "error" | "done"> = {
+  approve: "blocked",
+  input: "indigo",
+  plan: "violet",
+  fail: "error",
+  done: "done",
+  woke: "blocked",
+};
+
+const ATTENTION_LIVE_STATUSES: Record<string, true> = {
+  pending_approval: true,
+  awaiting_input: true,
+  failed: true,
+  plan_ready: true,
+};
+
+type ChildAgentRef = { address?: string; status?: string } | null | undefined;
+
+const SESSION_TOAST_KEY: Record<SessionToastStatus, string> = {
+  approve: "toast.status.approve",
+  input: "toast.status.input",
+  plan: "toast.status.plan",
+  fail: "toast.status.fail",
+  done: "toast.status.done",
+  woke: "toast.status.woke",
+};
+
+const SUBAGENT_TOAST_KEY: Partial<Record<SessionToastStatus, string>> = {
+  approve: "toast.subagent.approve",
+  input: "toast.subagent.input",
+  plan: "toast.subagent.plan",
+  fail: "toast.subagent.fail",
+};
+
+export interface SessionToast {
+  tabId: string;
+  title: string;
+  status: SessionToastStatus;
+  phrase: string;
+  place: string;
+  agent: AgentDef;
+  colorKey: (typeof SESSION_TOAST_COLOR)[SessionToastStatus];
+}
+
+function sessionStatusFromLive(liveStatus: string | null | undefined): SessionToastStatus | null {
+  switch (liveStatus) {
+    case "pending_approval":
+      return "approve";
+    case "awaiting_input":
+      return "input";
+    case "plan_ready":
+      return "plan";
+    case "failed":
+      return "fail";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Reads a host agent alert (`agent.focus` toast): level "error" means the agent became
+ * blocked or errored, anything else means it finished. `settled` turns true once the
+ * terminal record agrees with the alert, so the toast can stop re-reading a status that
+ * moves on after the person answers.
+ */
+export function hostAlertStatus(
+  level: string | null | undefined,
+  term: Record<string, any> | null | undefined
+): { status: SessionToastStatus; settled: boolean } {
+  if (level !== "error") return { status: "done", settled: true };
+  const raw = typeof term?.status === "object" && term?.status !== null ? term.status.state : term?.status;
+  if (raw === "error") return { status: "fail", settled: true };
+  // herdr-app flattens `status` to a word and keeps the agent's report (with its kind) under `report`.
+  const kind = String(term?.report?.kind ?? term?.status?.kind ?? "")
+    .trim()
+    .toLowerCase();
+  const settled = raw === "blocked";
+  if (kind === "question" || kind === "awaiting_input") return { status: "input", settled };
+  if (kind === "plan" || kind === "plan_ready") return { status: "plan", settled };
+  return { status: "approve", settled };
+}
+
+function findTabForTerminal(address: string): string | null {
+  const pane = panes().find((p) => p.terminal === address);
+  if (pane?.tab) return pane.tab;
+  for (const view of Object.values(rawDomainState().liveViews)) {
+    if (view?.children?.items?.some((c: ChildAgentRef) => c?.address === address)) return view.tabId || null;
+  }
+  return null;
+}
+
+/** Session title, colored status phrase, project (plus machine when remote) and agent for a toast. */
+export function describeSessionToast({
+  terminal = null,
+  tabId = null,
+  status,
+  subAgent = false,
+}: {
+  terminal?: string | null;
+  tabId?: string | null;
+  status: SessionToastStatus;
+  subAgent?: boolean;
+}): SessionToast | null {
+  const id = tabId || (terminal ? findTabForTerminal(terminal) : null);
+  if (!id) return null;
+  const sp = spaces().find((s) => s.tabs?.some((tb) => tb.id === id));
+  const tab = sp?.tabs?.find((tb) => tb.id === id);
+  if (!sp || !tab) return null;
+  const st = getState();
+  const s = getSettings();
+  const tabPanes = panes().filter((p) => p.tab === id);
+  const termMap = new Map(terminals().map((tm) => [tm.address, tm]));
+  const agentMap = new Map(agents().map((a) => [a.address, a]));
+  const info = classifyThread(tab, sp, st.threads[id], s, st, tabPanes, termMap, Date.now(), agentMap);
+  const proj = resolveEffectiveProject(sp, info.gitInfo, s.sidebarProjectGroupingMode);
+  const projectName = proj.isScratch ? t("common.noProject") : String(proj.name || sp.name || "");
+  const genericTitle =
+    !info.title || info.title === projectName || info.title === sp.name || /^Thread \d+$/.test(info.title);
+  const statusKey = subAgent ? SUBAGENT_TOAST_KEY[status] || SESSION_TOAST_KEY[status] : SESSION_TOAST_KEY[status];
+  return {
+    tabId: id,
+    title: genericTitle ? t("toast.newSession", { agent: info.agent.name }) : info.title,
+    status,
+    phrase: t(statusKey),
+    place: info.machine ? `${projectName} · ${info.machine}` : projectName,
+    agent: info.agent,
+    colorKey: SESSION_TOAST_COLOR[status],
+  };
+}
+
+export interface SessionNotice {
+  tabId: string;
+  status: SessionToastStatus;
+  subAgent: boolean;
+  terminal: string | null;
+}
+
+/**
+ * Finds session changes the host does not announce itself: a sub-agent needing the person
+ * (the host stays quiet for sub-agents) and a snooze running out. `prev` maps every known
+ * tab to its last signature; tabs seen for the first time only set a baseline, so a
+ * restart, a newly connected machine or a fresh sync never replays old news.
+ */
+export function diffSessionNotices(
+  prev: Record<string, string> | null,
+  views: Record<string, any>,
+  threads: Record<string, ThreadMeta>
+): { next: Record<string, string>; notices: SessionNotice[] } {
+  const next: Record<string, string> = {};
+  const notices: SessionNotice[] = [];
+  // A snoozed thread can wake before the daemon has published a live view for it.
+  for (const tabId of new Set([...Object.keys(views || {}), ...Object.keys(threads || {})])) {
+    const view = views?.[tabId] && typeof views[tabId] === "object" ? views[tabId] : null;
+    const meta = threads?.[tabId];
+    let sig = "";
+    let notice: SessionNotice | null = null;
+    const childStatus = view?.attentionSource === "child" ? sessionStatusFromLive(view.effectiveStatus) : null;
+    if (meta?.archivedAt != null) {
+      sig = "";
+    } else if (childStatus) {
+      const pool = [...(view.children?.items || []), ...(view.recentFailedChildren || [])];
+      const child = pool.find((c: ChildAgentRef) => c?.status === view.effectiveStatus) || null;
+      sig = `child:${view.effectiveStatus}:${child?.address || ""}`;
+      notice = { tabId, status: childStatus, subAgent: true, terminal: child?.address || null };
+    } else if (meta?.wokeFromSnooze && !ATTENTION_LIVE_STATUSES[view?.effectiveStatus ?? meta.lastStatus ?? ""]) {
+      sig = `woke:${meta.snoozedUntil ?? ""}`;
+      notice = { tabId, status: "woke", subAgent: false, terminal: null };
+    }
+    next[tabId] = sig;
+    if (notice && prev && tabId in prev && prev[tabId] !== sig) notices.push(notice);
+  }
+  return { next, notices };
+}
+
+function sameStringMap(a: Record<string, string> | null, b: Record<string, string>): boolean {
+  if (!a) return false;
+  const ak = Object.keys(a);
+  if (ak.length !== Object.keys(b).length) return false;
+  return ak.every((k) => a[k] === b[k]);
+}
+
+/** Posts `diffSessionNotices` news as toasts, skipping the session the person is looking at. */
+export function syncSessionNotices(): void {
+  if (typeof checking === "function" && checking()) return;
+  const raw = rawDomainState();
+  const prev = (shared("keep.sessionNoticeSeen") as Record<string, string> | null) || null;
+  // Nothing synced yet: no baseline to take.
+  if (!prev && Object.keys(raw.liveViews).length === 0 && Object.keys(raw.threads).length === 0) return;
+  const { next, notices } = diffSessionNotices(prev, raw.liveViews, raw.threads);
+  if (!sameStringMap(prev, next)) setShared("keep.sessionNoticeSeen", next);
+  if (!prev || notices.length === 0) return;
+  const f = focused();
+  const looking = hostWindow()?.active !== false;
+  for (const n of notices) {
+    if (looking && f?.tab === n.tabId) continue;
+    // The daemon's child rollup says "pending_approval" for any blocked child; the host record knows the kind.
+    // Until that record says blocked, leave "approve" so the toast keeps reading it.
+    const term = n.subAgent && n.status === "approve" ? terminals().find((tm) => tm.address === n.terminal) : null;
+    const refined = term ? hostAlertStatus("error", term) : null;
+    const status = refined?.settled ? refined.status : n.status;
+    const d = describeSessionToast({ ...n, status });
+    if (!d) continue;
+    const note = {
+      title: d.title,
+      body: `${d.phrase} · ${d.place}`,
+      level: status === "fail" ? "error" : "warning",
+      action: n.terminal
+        ? { name: "agent.focus", args: { terminal: n.terminal } }
+        : { name: "tab.select", args: { id: n.tabId } },
+      keep: { tabId: n.tabId, status, subAgent: n.subAgent },
+    };
+    // Host notifications carry extra fields through to the toast mod's props; `keep` tells keep-toast which session.
+    notify(note as unknown as Parameters<typeof notify>[0]);
+  }
+}
+
 export function formatReasonCode(code: string | null | undefined): string {
   const s = String(code || "").trim();
   if (!s) return "";
@@ -5763,7 +5985,7 @@ export async function removeProject(
       projectRemove: true,
     });
   }
-  showToast(t("toast.projectRemoved"));
+  showToast(t("toast.projectRemoved", { name: proj?.name || projectKey }));
   return true;
 }
 
@@ -6170,7 +6392,7 @@ export async function renameThread(
       title,
     },
   });
-  showToast(t("toast.threadRenamed"));
+  showToast(t("toast.threadRenamed", { title }));
   return getState().threads[tabId] || null;
 }
 
@@ -6573,7 +6795,7 @@ function dispatchCompoundShelfTransition({
       patch,
     });
     if (!(typeof checking === "function" && checking())) {
-      showToast(t("toast.daemonDisconnected"));
+      showToast(t("toast.daemonDisconnected", { host: getLocalHostLabel() }));
     }
     return false;
   }
@@ -7243,7 +7465,7 @@ export async function unloadThread(
         if (u.unloadingByTab) delete u.unloadingByTab[tabId];
       });
     }
-    showToast(t("toast.daemonDisconnected"));
+    showToast(t("toast.daemonDisconnected", { host: getLocalHostLabel() }));
     return false;
   }
 
@@ -7361,7 +7583,7 @@ export async function resumeThread(
   if (typeof checking === "function" && checking()) return false;
   if (!isDaemonConnected()) {
     if (delegatedFromUi) clearResumingEntry(tabId, metaKey);
-    showToast(t("toast.daemonDisconnected"));
+    showToast(t("toast.daemonDisconnected", { host: getLocalHostLabel() }));
     return false;
   }
 
