@@ -335,7 +335,15 @@ pub struct TermTurnObs {
     /// when first seen), so the turn counter bump that herdr-core reports when it completes is
     /// not a second start.
     run_counted: bool,
+    /// Last time the terminal was sampled; kept briefly after the terminal leaves the snapshot.
+    seen_ms: i64,
 }
+
+/// How long a terminal's turn observation outlives its absence from the core snapshot. A failed
+/// `terminal.list` can publish an empty terminal map for a while; when the same terminal comes
+/// back, its old observation must still be there or it would be seeded from turn 0 and report its
+/// past completions again.
+const TURN_OBS_ABSENT_GRACE_MS: i64 = 10 * 60_000;
 
 /// Compares the turn state of every live terminal in a tab with its previous observation and
 /// reports whether any of them started a new agent turn, plus the observations to record once
@@ -356,6 +364,7 @@ pub fn detect_turn_starts(
     terms: &BTreeMap<String, CoreTerminal>,
     obs: &HashMap<String, TermTurnObs>,
     observing_since_ms: i64,
+    now_ms: i64,
 ) -> (bool, Vec<(String, TermTurnObs)>) {
     let is_busy = |s: &str| matches!(s, "working" | "pending_approval" | "awaiting_input");
     let mut started = false;
@@ -388,6 +397,7 @@ pub fn detect_turn_starts(
                     status: "idle".into(),
                     created_ms: term.created_ms,
                     run_counted: false,
+                    seen_ms: now_ms,
                 };
                 Some(&seeded)
             }
@@ -422,6 +432,7 @@ pub fn detect_turn_starts(
                 status,
                 created_ms: term.created_ms,
                 run_counted,
+                seen_ms: now_ms,
             },
         ));
     }
@@ -1400,9 +1411,9 @@ pub async fn reconcile_local_once(
         state
             .shell_idle_since_by_term
             .retain(|addr, _| snap.terminals.contains_key(addr));
-        state
-            .turn_obs_by_term
-            .retain(|addr, _| snap.terminals.contains_key(addr));
+        state.turn_obs_by_term.retain(|addr, o| {
+            snap.terminals.contains_key(addr) || now - o.seen_ms < TURN_OBS_ABSENT_GRACE_MS
+        });
 
         let mut panes_by_tab: HashMap<String, Vec<&CorePane>> = HashMap::new();
         for p in &snap.panes {
@@ -1712,6 +1723,7 @@ pub async fn reconcile_local_once(
                         &tab_snap.terminals,
                         &state.turn_obs_by_term,
                         state.turn_obs_since_ms,
+                        now,
                     );
                 let cur_tab_name = tab.name.trim().to_string();
                 let live_pane_title =
@@ -5163,12 +5175,13 @@ mod tests {
         let mut obs = HashMap::new();
         // These terminals predate observation (created_ms 1 < 10), like after a daemon restart.
         const SINCE: i64 = 10;
+        const NOW: i64 = 100;
         let terms = |a: CoreTerminal, b: CoreTerminal| {
             BTreeMap::from([("ta".to_string(), a), ("tb".to_string(), b)])
         };
         // Detects, then records the observations as a committed thread update would.
         let mut step = |a: CoreTerminal, b: CoreTerminal| {
-            let (started, next) = detect_turn_starts(&panes, &terms(a, b), &obs, SINCE);
+            let (started, next) = detect_turn_starts(&panes, &terms(a, b), &obs, SINCE, NOW);
             obs.extend(next);
             started
         };
@@ -5218,10 +5231,11 @@ mod tests {
             &terms(term("working", 5), term("idle", 1)),
             &HashMap::new(),
             SINCE,
+            NOW,
         );
         let seen: HashMap<_, _> = seen.into_iter().collect();
         let completed = terms(term("completed", 6), term("idle", 1));
-        assert!(!detect_turn_starts(&panes, &completed, &seen, SINCE).0);
+        assert!(!detect_turn_starts(&panes, &completed, &seen, SINCE, NOW).0);
 
         // A terminal created while observing (restored after a snooze) is compared with its
         // creation state, so a first prompt that completed before the first sample still counts,
@@ -5236,6 +5250,7 @@ mod tests {
                 &terms(term("idle", 1), t),
                 &HashMap::new(),
                 SINCE,
+                NOW,
             )
             .0
         };
@@ -5245,8 +5260,8 @@ mod tests {
 
         // Until the observations are recorded, the same edge is reported again.
         let edge = terms(term("working", 6), term("completed", 1));
-        assert!(detect_turn_starts(&panes, &edge, &obs, SINCE).0);
-        assert!(detect_turn_starts(&panes, &edge, &obs, SINCE).0);
+        assert!(detect_turn_starts(&panes, &edge, &obs, SINCE, NOW).0);
+        assert!(detect_turn_starts(&panes, &edge, &obs, SINCE, NOW).0);
     }
 
     #[cfg(unix)]
