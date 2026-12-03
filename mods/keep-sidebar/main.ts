@@ -91,6 +91,12 @@ import {
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
+  sortTrackedPrs,
+  settledByPrs,
+  prVisual,
+  trackedPrTooltip,
+  prRepoName,
+  type TrackedPr,
 } from "../../src/keep_core.ts";
 import type {
   ActivePopupState,
@@ -532,7 +538,10 @@ export default class KeepSidebar extends View {
     const hasSub =
       mode === "folder" &&
       s.boringSidebarMultilineRows &&
-      (Boolean(item.branch) || Boolean(item.pr && !item.pr.none) || item.isUnloaded);
+      (Boolean(item.branch) ||
+        Boolean(item.pr && !item.pr.none) ||
+        Boolean(item.trackedPrs?.length) ||
+        item.isUnloaded);
     return hasSub ? 58 : 38;
   }
 
@@ -890,6 +899,16 @@ export default class KeepSidebar extends View {
     const rowH = twoLine ? 62 : 84;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const pr = item.pr && !item.pr.none ? item.pr : null;
+    // This thread's own PRs (what it pushed); the branch PR only shows, dimmed, when there are none. A daemon that
+    // predates tracked PRs sends no list (`null`), and then the branch PR keeps its old full badge.
+    const tracked = sortTrackedPrs(item.trackedPrs);
+    const branchPrOwnershipKnown = Array.isArray(item.trackedPrs);
+    const lead = tracked[0] || null;
+    const leadVis = lead ? prVisual(c, lead) : null;
+    // Diff counts only for a single PR; for several they would not say which one they belong to.
+    const diffPr = tracked.length === 1 && lead?.number ? lead : null;
+    const diffAdds = diffPr?.additions || 0;
+    const diffDels = diffPr?.deletions || 0;
     const projectLabel = item.isScratch
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
@@ -1064,7 +1083,25 @@ export default class KeepSidebar extends View {
       rightSlot = div().h(20).flex().items_center().text_size(UI.fsSub).text_color(c.dim).child(age);
     }
 
-    const hasDiff = Boolean(pr && ((pr.additions || 0) > 0 || (pr.deletions || 0) > 0));
+    const hasDiff = diffAdds > 0 || diffDels > 0;
+    const leadPrEl = leadVis
+      ? h_flex()
+          .id(`ra-pr-${item.tabId}`)
+          .flex_none()
+          .gap(3)
+          .items_center()
+          .tooltip(trackedPrTooltip(c, tracked))
+          .child(svg(I(leadVis.icon)).w(11).h(11).flex_none().text_color(leadVis.color))
+          .child(div().text_size(UI.fsMeta).font_medium().text_color(leadVis.color).child(leadVis.label))
+          .when(tracked.length > 1, (el) =>
+            el.child(
+              div()
+                .text_size(UI.fsMeta)
+                .text_color(c.dim)
+                .child(`+${tracked.length - 1}`)
+            )
+          )
+      : null;
     const { railColor, bg, borderTopColor, borderBottomColor } = this.rowSelectionVisuals(c, item, s, isSel);
 
     return zedRailRow(c, {
@@ -1199,24 +1236,24 @@ export default class KeepSidebar extends View {
                         h_flex()
                           .gap(4)
                           .text_size(UI.fsMeta)
-                          .child(
-                            div()
-                              .text_color(c.diffAdd)
-                              .child(`+${pr.additions || 0}`)
-                          )
-                          .child(
-                            div()
-                              .text_color(c.diffDel)
-                              .child(`−${pr.deletions || 0}`)
-                          )
+                          .child(div().text_color(c.diffAdd).child(`+${diffAdds}`))
+                          .child(div().text_color(c.diffDel).child(`−${diffDels}`))
                       )
                     )
-                    .when(Boolean(pr), (el) =>
+                    .children(leadPrEl ? [leadPrEl] : [])
+                    .when(!leadVis && Boolean(pr), (el) =>
                       el.child(
                         div()
+                          .id(`ra-bpr-${item.tabId}`)
                           .text_size(UI.fsMeta)
-                          .font_medium()
-                          .text_color(pr.state === "MERGED" ? c.violet : pr.state === "CLOSED" ? c.error : c.done)
+                          // An older daemon does not say which PRs a thread pushed: keep the plain branch badge.
+                          .when(branchPrOwnershipKnown, (d) => d.text_color(c.dim).tooltip(t("pr.notOwnedTip")))
+                          .when(!branchPrOwnershipKnown, (d) =>
+                            d
+                              .font_medium()
+                              .text_color(prVisual(c, pr).color)
+                              .tooltip(`PR #${pr.number}: ${pr.title || ""}`)
+                          )
                           .child(`#${pr.number}`)
                       )
                     )
@@ -1245,6 +1282,31 @@ export default class KeepSidebar extends View {
     const projectLabel = item.isScratch
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
+
+    // A thread its PRs settled says which ones (the latest settle), so "why is this settled" needs no click. Other
+    // settles (by hand, inactivity) show none. It stays next to the Unsettle action on hover, so its tooltip is
+    // still reachable.
+    const prSettled = item.meta?.settledReason === "pr_merged" || item.meta?.settledReason === "pr_closed";
+    const settledPrs = mode === "settled" && prSettled ? settledByPrs(item.trackedPrs) : [];
+    const settledVis = settledPrs[0] ? prVisual(c, settledPrs[0]) : null;
+    const settledBadge = settledVis
+      ? h_flex()
+          .id(`ra-spr-${item.tabId}`)
+          .flex_none()
+          .gap(3)
+          .items_center()
+          .tooltip(trackedPrTooltip(c, settledPrs))
+          .child(svg(I(settledVis.icon)).w(11).h(11).flex_none().text_color(settledVis.color))
+          .child(div().text_size(UI.fsMeta).font_medium().text_color(settledVis.color).child(settledVis.label))
+          .when(settledPrs.length > 1, (el) =>
+            el.child(
+              div()
+                .text_size(UI.fsMeta)
+                .text_color(c.dim)
+                .child(`+${settledPrs.length - 1}`)
+            )
+          )
+      : null;
 
     let rightSlot: Element | null = null;
     if (isHov) {
@@ -1312,11 +1374,17 @@ export default class KeepSidebar extends View {
             .child(ageEl)
         : ageEl;
     }
+    if (settledBadge && rightSlot) {
+      rightSlot = h_flex().gap(6).items_center().child(settledBadge).child(rightSlot);
+    }
 
     const sub: string[] = [];
     if (mode === "folder" && s.boringSidebarMultilineRows) {
       if (item.branch) sub.push(middleTruncate(item.branch, 24));
-      if (item.pr && !item.pr.none) sub.push(`#${item.pr.number}`);
+      const tracked = sortTrackedPrs(item.trackedPrs);
+      if (tracked[0]) sub.push(tracked[0].number ? `#${tracked[0].number}` : t("pr.pushed"));
+      if (tracked.length > 1) sub.push(`+${tracked.length - 1}`);
+      if (!tracked.length && item.pr && !item.pr.none) sub.push(`#${item.pr.number}`);
       if (item.isUnloaded) sub.push(t("sidebar.sleepingTag"));
     }
 
@@ -1539,7 +1607,7 @@ export default class KeepSidebar extends View {
       Object.entries(st.threads || {})
         .map(
           ([id, m]) =>
-            `${id}:${m.lastStatus || ""}:${m.statusKind || ""}:${m.titleSource || ""}:${m.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}`
+            `${id}:${m.lastStatus || ""}:${m.statusKind || ""}:${m.titleSource || ""}:${m.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}:${(m.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
         )
         .join(";"),
       Object.entries(st.projects || {})

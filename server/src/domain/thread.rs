@@ -744,6 +744,8 @@ impl ThreadState {
             live_session_file: self.live_session_file.clone(),
             agent_started_at_ms: self.agent_started_at_ms,
             revision: self.revision,
+            // Owned by `thread_pending_prs`; the store fills it in when it loads or sends the record.
+            tracked_prs: None,
         }
     }
 }
