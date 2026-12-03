@@ -548,7 +548,71 @@ const t0 = 1_700_000_000_000;
   assert.equal(res.shelf, "working");
 }
 
-console.log("PASS Part A: 8/8 classifyThread assertions");
+// 9. Tracked PRs come from the thread record, not the branch: open work first, a push with no PR names its branch.
+{
+  const trackedPrs = [
+    { repo: "github.com/o/web-app", branch: "chore/x", number: 1391, state: "MERGED" },
+    { repo: "github.com/o/api", branch: "fix/y" },
+    { repo: "github.com/o/keep", branch: "feat/z", number: 9, state: "OPEN" },
+  ];
+  const res = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    { id: "tb1", lastStatus: "idle", settled: false, trackedPrs },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "idle")],
+    mkTermMap("t1", "idle"),
+    t0,
+    mkAgentMap("t1", "idle")
+  );
+  assert.deepEqual(res.trackedPrs, trackedPrs);
+  assert.equal(res.pr, null, "no branch PR when the cache has none");
+  assert.equal(
+    core
+      .sortTrackedPrs(res.trackedPrs)
+      .map((p) => p.number ?? p.branch)
+      .join(","),
+    "9,fix/y,1391"
+  );
+  const pal = { done: "g", violet: "v", error: "r", dim: "d", muted: "m" };
+  assert.equal(core.prVisual(pal, trackedPrs[0]).icon, "git-merge");
+  assert.equal(core.prVisual(pal, { ...trackedPrs[2], isDraft: true }).color, "d");
+  assert.equal(core.prVisual(pal, trackedPrs[1]).icon, "arrow-up");
+  assert.equal(
+    core.trackedPrTooltip(pal, trackedPrs),
+    "keep #9 · Open\napi fix/y · Pushed, no PR yet\nweb-app #1391 · Merged"
+  );
+  // A thread whose only PR line is a tracked push still gets the third card line.
+  assert.equal(core.isTwoLineCard({ branch: null, pr: null, trackedPrs, panes: [] }), false);
+  // A settled row leads with the PRs of the latest settle, even when an older one sorts first by state.
+  const resettled = [
+    { repo: "github.com/o/r", branch: "a", number: 1, state: "MERGED", causedSettleAt: 100 },
+    { repo: "github.com/o/r", branch: "b", number: 2, state: "CLOSED", causedSettleAt: 200 },
+  ];
+  assert.equal(
+    core
+      .settledByPrs(resettled)
+      .map((p) => p.number)
+      .join(","),
+    "2,1"
+  );
+  // A daemon that predates tracked PRs sends no list: ownership is unknown (`null`), not "no PRs".
+  const legacy = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    { id: "tb1", lastStatus: "idle", settled: false },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "idle")],
+    mkTermMap("t1", "idle"),
+    t0,
+    mkAgentMap("t1", "idle")
+  );
+  assert.equal(legacy.trackedPrs, null);
+}
+
+console.log("PASS Part A: 9/9 classifyThread assertions");
 
 // ---------------------------------------------------------------------------
 // Part B: Pure outbox projection, syncHostChrome, banner model & idle timers

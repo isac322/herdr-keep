@@ -18,15 +18,18 @@
 //! the idle thread and clears its list, so a later manual unsettle/resume sticks.
 
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot};
-use crate::store::{now_ms, PendingPrRow, Store};
+use crate::protocol::EventBus;
+use crate::store::{now_ms, PendingPrRow, PrLookup, Store};
+use crate::tab_locks::TabLockRegistry;
 use crate::workers::sessions::{parse_iso_timestamp_ms, write_own_terminal_labels};
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::process::{Command, Stdio};
+use tokio::sync::Notify;
 use tokio::time::Duration;
 
 /// Terminal label prefix the git hook writes and the reconciler consumes.
@@ -174,6 +177,8 @@ pub async fn ingest_push_labels(
     snap: &CoreSnapshot,
     tab_id: &str,
     tab_panes: &[&CorePane],
+    events: Option<&EventBus>,
+    core_id: &str,
 ) -> usize {
     let mut ingested = 0;
     for addr in tab_panes.iter().filter_map(|p| p.terminal.as_deref()) {
@@ -192,6 +197,8 @@ pub async fn ingest_push_labels(
                     &rec.branch,
                     &rec.sha,
                     rec.at,
+                    core_id,
+                    events,
                 ) {
                     Ok(true) => {
                         ingested += 1;
@@ -217,13 +224,17 @@ pub async fn ingest_push_labels(
     ingested
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PrCandidate {
     pub number: i64,
     pub state: String,
     pub head_oid: String,
     pub url: String,
     pub created_at_ms: Option<i64>,
+    pub title: String,
+    pub is_draft: bool,
+    pub additions: i64,
+    pub deletions: i64,
 }
 
 pub fn parse_gh_pr_list(raw: &[u8]) -> Option<Vec<PrCandidate>> {
@@ -249,6 +260,14 @@ pub fn parse_gh_pr_list(raw: &[u8]) -> Option<Vec<PrCandidate>> {
                         .get("createdAt")
                         .and_then(|x| x.as_str())
                         .and_then(parse_iso_timestamp_ms),
+                    title: p
+                        .get("title")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    is_draft: p.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
+                    additions: p.get("additions").and_then(|x| x.as_i64()).unwrap_or(0),
+                    deletions: p.get("deletions").and_then(|x| x.as_i64()).unwrap_or(0),
                 })
             })
             .collect(),
@@ -296,7 +315,7 @@ async fn gh_pr_list(repo: &str, branch: &str) -> Option<Vec<PrCandidate>> {
         "--limit",
         "20",
         "--json",
-        "number,state,headRefOid,url,createdAt",
+        "number,state,headRefOid,url,createdAt,title,isDraft,additions,deletions",
     ])
     .stdin(Stdio::null())
     .kill_on_drop(true);
@@ -311,44 +330,142 @@ async fn gh_pr_list(repo: &str, branch: &str) -> Option<Vec<PrCandidate>> {
     parse_gh_pr_list(&out.stdout)
 }
 
-/// Re-checks every unfinished tracked push against GitHub. Pushes that got no PR within
-/// [`UNRESOLVED_GRACE_MS`] are dropped without a lookup. Returns whether any row changed.
-pub async fn refresh_pending_prs(store: &Store) -> bool {
+/// `gh` lookups running at once; one per distinct (repo, branch), however many threads track it.
+const PR_LOOKUP_CONCURRENCY: usize = 4;
+
+/// Re-checks every unfinished tracked push against GitHub, and closed PRs too, since a closed PR can be reopened
+/// without a new push. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] are dropped without a lookup.
+/// A tab's changes are written together under its tab lock, which the scheduler holds while it re-reads the rows
+/// and records a settle, so it never sees half of them; a busy tab is retried on the next poll. Each tab is
+/// written, re-sent to clients and `wake` notified as soon as its own lookups finish, not after the slowest one.
+/// Returns whether any row changed.
+pub async fn refresh_pending_prs(
+    store: &Store,
+    tab_locks: &TabLockRegistry,
+    core_id: &str,
+    events: Option<&EventBus>,
+    wake: &Notify,
+) -> bool {
     let rows = store.list_pending_prs().unwrap_or_default();
     let now = now_ms();
     let mut changed = false;
-    let mut live = Vec::new();
-    for row in rows.iter().filter(|r| !r.is_terminal()) {
-        if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
-            let _ = store.delete_pending_pr(row);
-            changed = true;
+    let mut stale: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
+    let mut live: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
+    for row in rows
+        .iter()
+        .filter(|r| !r.is_terminal() || r.pr_state.as_deref() == Some("CLOSED"))
+    {
+        let bucket = if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
+            &mut stale
         } else {
-            live.push(row);
-        }
+            &mut live
+        };
+        bucket.entry(row.tab_id.as_str()).or_default().push(row);
     }
-    let lookups = live.into_iter().map(|row| async move {
-        let found = gh_pr_list(&row.repo, &row.branch).await;
-        (row, found)
-    });
-    for (row, found) in join_all(lookups).await {
-        let Some(pr) = found.as_deref().and_then(|cands| select_pr(cands, row)) else {
+    for (tab, tab_rows) in &stale {
+        let Some(_guard) = tab_locks.try_lock(tab) else {
             continue;
         };
-        let differs =
-            row.pr_number != Some(pr.number) || row.pr_state.as_deref() != Some(pr.state.as_str());
-        if differs
-            && store
-                .update_pending_pr_lookup(
-                    row,
-                    Some(pr.number),
-                    Some(&pr.state),
-                    Some(&pr.url),
-                    now_ms(),
-                )
-                .unwrap_or(false)
-        {
-            changed = true;
+        for row in tab_rows {
+            let _ = store.delete_pending_pr(row, core_id, events);
         }
+        changed = true;
+        wake.notify_one();
+    }
+
+    // Each distinct (repo, branch) is looked up once; a tab is applied when the last of its lookups returns.
+    let mut key_tabs: BTreeMap<(String, String), BTreeSet<&str>> = BTreeMap::new();
+    for (tab, tab_rows) in &live {
+        for row in tab_rows {
+            key_tabs
+                .entry((row.repo.clone(), row.branch.clone()))
+                .or_default()
+                .insert(tab);
+        }
+    }
+    let mut waiting: BTreeMap<&str, usize> = BTreeMap::new();
+    for tabs in key_tabs.values() {
+        for tab in tabs {
+            *waiting.entry(tab).or_default() += 1;
+        }
+    }
+    let keys: Vec<(String, String)> = key_tabs.keys().cloned().collect();
+    let mut lookups = stream::iter(keys)
+        .map(|(repo, branch)| async move {
+            let cands = gh_pr_list(&repo, &branch).await;
+            ((repo, branch), cands)
+        })
+        .buffer_unordered(PR_LOOKUP_CONCURRENCY);
+    let mut found: BTreeMap<(String, String), Option<Vec<PrCandidate>>> = BTreeMap::new();
+    while let Some((key, cands)) = lookups.next().await {
+        let tabs = key_tabs.get(&key).cloned().unwrap_or_default();
+        found.insert(key, cands);
+        for tab in tabs {
+            let Some(left) = waiting.get_mut(tab) else {
+                continue;
+            };
+            *left -= 1;
+            if *left == 0
+                && apply_tab_lookups(store, tab_locks, tab, &live[tab], &found, core_id, events)
+            {
+                changed = true;
+                wake.notify_one();
+            }
+        }
+    }
+    changed
+}
+
+/// Writes one tab's lookup results together under its tab lock. Returns whether any row changed.
+fn apply_tab_lookups(
+    store: &Store,
+    tab_locks: &TabLockRegistry,
+    tab: &str,
+    rows: &[&PendingPrRow],
+    found: &BTreeMap<(String, String), Option<Vec<PrCandidate>>>,
+    core_id: &str,
+    events: Option<&EventBus>,
+) -> bool {
+    let updates: Vec<(&PendingPrRow, PrLookup)> = rows
+        .iter()
+        .filter_map(|&row| {
+            let cands = found
+                .get(&(row.repo.clone(), row.branch.clone()))?
+                .as_deref()?;
+            let pr = select_pr(cands, row)?;
+            let differs = row.pr_number != Some(pr.number)
+                || row.pr_state.as_deref() != Some(pr.state.as_str())
+                || row.pr_title != pr.title
+                || row.pr_is_draft != pr.is_draft
+                || row.pr_additions != pr.additions
+                || row.pr_deletions != pr.deletions;
+            differs.then(|| {
+                (
+                    row,
+                    PrLookup {
+                        number: pr.number,
+                        state: pr.state.clone(),
+                        url: pr.url.clone(),
+                        title: pr.title.clone(),
+                        is_draft: pr.is_draft,
+                        additions: pr.additions,
+                        deletions: pr.deletions,
+                    },
+                )
+            })
+        })
+        .collect();
+    if updates.is_empty() {
+        return false;
+    }
+    let Some(_guard) = tab_locks.try_lock(tab) else {
+        return false;
+    };
+    let mut changed = false;
+    for (row, lookup) in updates {
+        changed |= store
+            .update_pending_pr_lookup(row, &lookup, now_ms(), core_id, events)
+            .unwrap_or(false);
     }
     changed
 }
@@ -365,6 +482,10 @@ pub struct TabPendingSummary {
 pub fn summarize_pending(rows: &[PendingPrRow], now: i64) -> BTreeMap<String, TabPendingSummary> {
     let mut acc: BTreeMap<String, (usize, usize, bool)> = BTreeMap::new();
     for row in rows {
+        // Already settled its thread once; it stays listed but never settles it again.
+        if row.is_consumed() {
+            continue;
+        }
         let e = acc.entry(row.tab_id.clone()).or_default();
         if row.is_terminal() {
             e.0 += 1;
@@ -645,10 +766,7 @@ mod tests {
             shas: shas.iter().map(|s| s.to_string()).collect(),
             first_pushed_at: first,
             last_pushed_at: first,
-            pr_number: None,
-            pr_state: None,
-            pr_url: None,
-            checked_at: 0,
+            ..Default::default()
         }
     }
 
@@ -659,6 +777,7 @@ mod tests {
             head_oid: head.into(),
             url: format!("https://github.com/o/r/pull/{number}"),
             created_at_ms: Some(created),
+            ..Default::default()
         }
     }
 
@@ -741,11 +860,20 @@ mod tests {
 
     #[test]
     fn gh_pr_list_json_parses() {
-        let raw = br#"[{"number":1383,"state":"MERGED","headRefOid":"12ca","url":"u","createdAt":"2026-12-01T14:09:48Z"}]"#;
+        let raw = br#"[{"number":1383,"state":"MERGED","headRefOid":"12ca","url":"u","createdAt":"2026-12-01T14:09:48Z","title":"T","isDraft":true,"additions":88,"deletions":8}]"#;
         let got = parse_gh_pr_list(raw).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].number, 1383);
         assert!(got[0].created_at_ms.is_some());
+        assert_eq!(
+            (
+                got[0].title.as_str(),
+                got[0].is_draft,
+                got[0].additions,
+                got[0].deletions
+            ),
+            ("T", true, 88, 8)
+        );
         assert!(parse_gh_pr_list(b"not json").is_none());
     }
 

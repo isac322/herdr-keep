@@ -65,6 +65,11 @@ import {
   markTabSeen,
   getDaemonStatus,
   getDaemonPeers,
+  sortTrackedPrs,
+  prVisual,
+  trackedPrTooltip,
+  prRepoName,
+  type TrackedPr,
 } from "../../src/keep_core.ts";
 import type { ActivePopupState, KeepCx, ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
@@ -657,20 +662,51 @@ export default class KeepHeader extends View {
                   )
               )
             )
-            .when(Boolean(info.pr && !info.pr.none), (el) =>
+            // This thread's own PRs, open ones first; extra ones fold into a `+N` pill.
+            .children(
+              sortTrackedPrs(info.trackedPrs)
+                .slice(0, compactSm ? 1 : 2)
+                .map((pr: TrackedPr, i: number) => {
+                  const vis = prVisual(c, pr);
+                  const url = pr.url;
+                  return zedPill(c, {
+                    id: `hdr-pr-${i}`,
+                    label: vis.label,
+                    icon: vis.icon,
+                    tone: vis.tone,
+                    tooltip: pr.number
+                      ? `${prRepoName(pr)} #${pr.number} · ${vis.state}\n${pr.title}`
+                      : `${prRepoName(pr)} ${pr.branch} · ${vis.state}`,
+                    onClick: url ? (_e, c2) => openExternalUrl(url, c2) : null,
+                  });
+                })
+            )
+            .when((info.trackedPrs?.length || 0) > (compactSm ? 1 : 2), (el) =>
               el.child(
                 zedPill(c, {
-                  id: "hdr-pr-badge",
+                  id: "hdr-pr-more",
+                  label: `+${info.trackedPrs.length - (compactSm ? 1 : 2)}`,
+                  tooltip: trackedPrTooltip(c, sortTrackedPrs(info.trackedPrs).slice(compactSm ? 1 : 2)),
+                })
+              )
+            )
+            .when(!info.trackedPrs?.length && Boolean(info.pr && !info.pr.none), (el) => {
+              // Without a tracked list (a daemon that predates it) ownership is unknown: keep the full badge.
+              const known = Array.isArray(info.trackedPrs);
+              const vis = prVisual(c, info.pr);
+              return el.child(
+                zedPill(c, {
+                  id: "hdr-pr-branch",
                   label: `#${info.pr.number}`,
-                  icon: info.pr.state === "MERGED" ? "git-merge" : "git-pull-request",
-                  tone: info.pr.state === "MERGED" ? "violet" : info.pr.state === "CLOSED" ? "error" : "done",
-                  tooltip: `PR #${info.pr.number}: ${info.pr.title}`,
+                  icon: known ? null : vis.icon,
+                  tone: known ? "neutral" : vis.tone,
+                  tooltip: known ? t("pr.notOwnedTip") : `PR #${info.pr.number}: ${info.pr.title || ""}`,
                   onClick: (_e, c2) => {
                     if (info.pr.url) openExternalUrl(info.pr.url, c2);
                   },
                 })
-              )
-            )
+              );
+            })
             .when(Boolean(info.badge), (el) =>
               el.child(
                 info.badge.id === "working"

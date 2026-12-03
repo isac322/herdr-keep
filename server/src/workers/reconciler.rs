@@ -1431,6 +1431,8 @@ pub async fn reconcile_local_once(
                         &snap,
                         &tab.id,
                         &tab_panes,
+                        Some(events),
+                        core_id,
                     )
                     .await;
                 }

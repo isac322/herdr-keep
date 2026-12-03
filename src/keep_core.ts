@@ -1095,8 +1095,8 @@ export function isTwoLineCard(item: ClassifiedThread | null | undefined): boolea
   if (!item) return true;
   const hasBranch = Boolean(item.branch);
   const hasScratchMachine = !hasBranch && Boolean(item.isScratch && item.machineLabel);
-  const hasPr = Boolean(item.pr && !item.pr.none);
-  const hasDiff = Boolean(hasPr && ((item.pr.additions || 0) > 0 || (item.pr.deletions || 0) > 0));
+  const hasPr = Boolean(item.pr && !item.pr.none) || Boolean(item.trackedPrs?.length);
+  const hasDiff = Boolean(hasPr && ((item.pr?.additions || 0) > 0 || (item.pr?.deletions || 0) > 0));
   const hasExtraTerms = (item.panes?.filter((p: any) => p.terminal).length || 0) > 1;
   return !hasBranch && !hasScratchMachine && !hasPr && !hasDiff && !hasExtraTerms;
 }
@@ -4505,6 +4505,74 @@ export function prCacheKey(
   return `${machine || "local"}::${root || ""}:${branch || ""}`;
 }
 
+/** A branch a thread pushed and the PR it resolved to (`thread_pending_prs`, sent on the thread record). */
+export interface TrackedPr {
+  repo: string;
+  branch: string;
+  number?: number | null;
+  state?: "OPEN" | "MERGED" | "CLOSED" | null;
+  url?: string | null;
+  title?: string;
+  isDraft?: boolean;
+  additions?: number;
+  deletions?: number;
+  /** The `settledAt` of the settle this PR caused; absent if it caused none. */
+  causedSettleAt?: number | null;
+}
+
+/** Open PRs first, then pushes still waiting for a PR, then finished ones. */
+function trackedPrRank(pr: TrackedPr): number {
+  if (!pr.number) return 2;
+  if (pr.state === "OPEN") return pr.isDraft ? 1 : 0;
+  return pr.state === "MERGED" ? 3 : 4;
+}
+
+export function sortTrackedPrs(list: TrackedPr[] | null | undefined): TrackedPr[] {
+  return [...(list || [])].sort((a, b) => trackedPrRank(a) - trackedPrRank(b));
+}
+
+/** The PRs that caused the thread's latest settle first, then the rest in the usual order. */
+export function settledByPrs(list: TrackedPr[] | null | undefined): TrackedPr[] {
+  const sorted = sortTrackedPrs(list);
+  const last = Math.max(0, ...sorted.map((p) => p.causedSettleAt || 0));
+  if (!last) return sorted;
+  return [...sorted.filter((p) => p.causedSettleAt === last), ...sorted.filter((p) => p.causedSettleAt !== last)];
+}
+
+/** Icon, color, pill tone and words for one PR, or for a push that has no PR yet. */
+export function prVisual(
+  c: ThemePalette,
+  pr: Partial<TrackedPr>
+): { icon: string; color: Color; tone: string; label: string; state: string } {
+  if (!pr?.number) {
+    return { icon: "arrow-up", color: c.muted, tone: "neutral", label: t("pr.pushed"), state: t("pr.stateNoPr") };
+  }
+  const label = `#${pr.number}`;
+  if (pr.state === "MERGED")
+    return { icon: "git-merge", color: c.violet, tone: "violet", label, state: t("pr.stateMerged") };
+  if (pr.state === "CLOSED") {
+    return { icon: "git-pull-request", color: c.error, tone: "error", label, state: t("pr.stateClosed") };
+  }
+  if (pr.isDraft) return { icon: "git-pull-request", color: c.dim, tone: "neutral", label, state: t("pr.stateDraft") };
+  return { icon: "git-pull-request", color: c.done, tone: "done", label, state: t("pr.stateOpen") };
+}
+
+/** `github.com/owner/repo` → `repo`. */
+export function prRepoName(pr: Partial<TrackedPr>): string {
+  return (
+    String(pr?.repo || "")
+      .split("/")
+      .pop() || ""
+  );
+}
+
+/** One line per PR: `web-app #123 · Open`, or `web-app fix/x · Pushed, no PR yet`. */
+export function trackedPrTooltip(c: ThemePalette, list: TrackedPr[]): string {
+  return sortTrackedPrs(list)
+    .map((pr) => `${prRepoName(pr)} ${pr.number ? `#${pr.number}` : pr.branch} · ${prVisual(c, pr).state}`)
+    .join("\n");
+}
+
 export function spaceMachine(spaceOrTabId: any): string | null {
   if (!spaceOrTabId) return null;
   if (typeof spaceOrTabId === "object") return spaceOrTabId.machine ?? null;
@@ -6199,6 +6267,8 @@ export function classifyThread(
     isScratch,
     isWorktree,
     pr,
+    // `null` when the daemon predates tracked PRs: ownership unknown, not "no PRs".
+    trackedPrs: Array.isArray(meta?.trackedPrs) ? meta.trackedPrs : null,
     panes: panesOfTab,
     isUnloaded,
     settled: effectiveSettled,
