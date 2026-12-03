@@ -1283,9 +1283,11 @@ export default class KeepSidebar extends View {
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
 
-    // A settled row says which PRs settled it (the latest settle), so "why is this settled" needs no click. It
-    // stays next to the Unsettle action on hover, so its tooltip is still reachable.
-    const settledPrs = mode === "settled" ? settledByPrs(item.trackedPrs) : [];
+    // A thread its PRs settled says which ones (the latest settle), so "why is this settled" needs no click. Other
+    // settles (by hand, inactivity) show none. It stays next to the Unsettle action on hover, so its tooltip is
+    // still reachable.
+    const prSettled = item.meta?.settledReason === "pr_merged" || item.meta?.settledReason === "pr_closed";
+    const settledPrs = mode === "settled" && prSettled ? settledByPrs(item.trackedPrs) : [];
     const settledVis = settledPrs[0] ? prVisual(c, settledPrs[0]) : null;
     const settledBadge = settledVis
       ? h_flex()

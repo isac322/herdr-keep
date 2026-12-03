@@ -1126,6 +1126,7 @@ pub async fn evaluate_deadlines_with_ctx(
 /// wakes the scheduler, which settles threads whose tracked PRs all finished.
 fn spawn_pending_pr_poller(
     store: Arc<Store>,
+    tab_locks: Arc<TabLockRegistry>,
     events: EventBus,
     core_id_fn: Arc<dyn Fn() -> String + Send + Sync>,
     wake_notify: Arc<Notify>,
@@ -1143,6 +1144,7 @@ fn spawn_pending_pr_poller(
             if store.has_pending_prs().unwrap_or(false)
                 && crate::workers::pending_prs::refresh_pending_prs(
                     &store,
+                    &tab_locks,
                     &core_id_fn(),
                     Some(&events),
                 )
@@ -1176,6 +1178,7 @@ pub fn spawn_background_loop(
 ) {
     spawn_pending_pr_poller(
         Arc::clone(&store),
+        Arc::clone(&tab_locks),
         events.clone(),
         Arc::clone(&core_id_fn),
         Arc::clone(&wake_notify),

@@ -20,11 +20,12 @@
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, PendingPrRow, PrLookup, Store};
+use crate::tab_locks::TabLockRegistry;
 use crate::workers::sessions::{parse_iso_timestamp_ms, write_own_terminal_labels};
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::process::{Command, Stdio};
@@ -328,10 +329,20 @@ async fn gh_pr_list(repo: &str, branch: &str) -> Option<Vec<PrCandidate>> {
     parse_gh_pr_list(&out.stdout)
 }
 
+/// `gh` lookups running at once; one per distinct (repo, branch), however many threads track it.
+const PR_LOOKUP_CONCURRENCY: usize = 4;
+
 /// Re-checks every unfinished tracked push against GitHub, and closed PRs too, since a closed PR can be reopened
 /// without a new push. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] are dropped without a lookup.
+/// Each write takes the thread's tab lock, which the scheduler holds while it decides and records a settle, so a
+/// state change never lands between that decision and the settle; a busy tab is retried on the next poll.
 /// Threads whose list changed are re-sent to clients. Returns whether any row changed.
-pub async fn refresh_pending_prs(store: &Store, core_id: &str, events: Option<&EventBus>) -> bool {
+pub async fn refresh_pending_prs(
+    store: &Store,
+    tab_locks: &TabLockRegistry,
+    core_id: &str,
+    events: Option<&EventBus>,
+) -> bool {
     let rows = store.list_pending_prs().unwrap_or_default();
     let now = now_ms();
     let mut changed = false;
@@ -341,18 +352,32 @@ pub async fn refresh_pending_prs(store: &Store, core_id: &str, events: Option<&E
         .filter(|r| !r.is_terminal() || r.pr_state.as_deref() == Some("CLOSED"))
     {
         if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
+            let Some(_guard) = tab_locks.try_lock(&row.tab_id) else {
+                continue;
+            };
             let _ = store.delete_pending_pr(row, core_id, events);
             changed = true;
         } else {
             live.push(row);
         }
     }
-    let lookups = live.into_iter().map(|row| async move {
-        let found = gh_pr_list(&row.repo, &row.branch).await;
-        (row, found)
-    });
-    for (row, found) in join_all(lookups).await {
-        let Some(pr) = found.as_deref().and_then(|cands| select_pr(cands, row)) else {
+    let targets: BTreeSet<(String, String)> = live
+        .iter()
+        .map(|r| (r.repo.clone(), r.branch.clone()))
+        .collect();
+    let found: BTreeMap<(String, String), Option<Vec<PrCandidate>>> = stream::iter(targets)
+        .map(|(repo, branch)| async move {
+            let cands = gh_pr_list(&repo, &branch).await;
+            ((repo, branch), cands)
+        })
+        .buffer_unordered(PR_LOOKUP_CONCURRENCY)
+        .collect()
+        .await;
+    for row in live {
+        let cands = found
+            .get(&(row.repo.clone(), row.branch.clone()))
+            .and_then(|c| c.as_deref());
+        let Some(pr) = cands.and_then(|cands| select_pr(cands, row)) else {
             continue;
         };
         let differs = row.pr_number != Some(pr.number)
@@ -370,10 +395,15 @@ pub async fn refresh_pending_prs(store: &Store, core_id: &str, events: Option<&E
             additions: pr.additions,
             deletions: pr.deletions,
         };
-        if differs
-            && store
-                .update_pending_pr_lookup(row, &lookup, now_ms(), core_id, events)
-                .unwrap_or(false)
+        if !differs {
+            continue;
+        }
+        let Some(_guard) = tab_locks.try_lock(&row.tab_id) else {
+            continue;
+        };
+        if store
+            .update_pending_pr_lookup(row, &lookup, now_ms(), core_id, events)
+            .unwrap_or(false)
         {
             changed = true;
         }
