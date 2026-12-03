@@ -104,9 +104,6 @@ fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> 
 /// A push not judged this long after it was read (core away, git failing) is dropped rather than credited to
 /// whoever sits in the checkout by then.
 const PUSH_JUDGE_WINDOW_MS: i64 = 30_000;
-/// A push judged within this long of being read may go to a lone tab at the pushed commit without other
-/// evidence; later it needs a push command or a busy agent.
-const PUSH_FRESH_MS: i64 = 3_000;
 /// A push command still open after this long is a missed end event, not a push that is still running.
 const PUSH_COMMAND_MAX_MS: i64 = 10 * 60 * 1000;
 /// How far a `pre-push` hook label may precede (slow push) or follow (clock skew) the reflog entry it matches.
@@ -151,7 +148,15 @@ async fn attribute_observed_pushes(
     }
     let snap = core_client.snapshot().await;
     if !snap.connected {
-        git_pr.requeue_observed_pushes(pushes);
+        git_pr.requeue_observed_pushes(
+            pushes
+                .into_iter()
+                .map(|p| ObservedPush {
+                    deferred: true,
+                    ..p
+                })
+                .collect(),
+        );
         return;
     }
     let threads = store.list_threads().unwrap_or_default();
@@ -254,6 +259,7 @@ async fn attribute_observed_pushes(
                     worktrees.insert(push.common_dir.clone(), heads);
                 }
                 let Some(heads) = worktrees[&push.common_dir].clone() else {
+                    push.deferred = true;
                     retry.push(push);
                     continue;
                 };
@@ -287,13 +293,27 @@ async fn attribute_observed_pushes(
                         in_repo.push(cand);
                     }
                 }
-                // A push judged late (core away, git failing) needs evidence from the time; sitting in the
-                // checkout now is not enough. Ambiguous: credit nobody rather than settle an unrelated tab.
-                let lone_wins = now - push.observed_at <= PUSH_FRESH_MS;
+                // A deferred push (core away, git failing) needs evidence from the time; sitting in the
+                // checkout now is not enough. Neither may a lone tab take a commit a hook claim already names (a
+                // slow push can outlast the claim window); another tab needs a push command or a busy agent.
+                // Ambiguous: credit nobody rather than settle an unrelated tab.
+                let claimed = recorded.iter().any(|r| {
+                    r.repo == push.repo && r.branch == push.branch && r.shas.contains(&push.sha)
+                });
+                let lone_wins = !claimed && !push.deferred;
                 let Some(tab_id) = pick_push_tab(&push.sha, push.at, &heads, &in_repo, lone_wins)
                 else {
                     continue;
                 };
+                // The claiming tab itself already has this push.
+                if recorded.iter().any(|r| {
+                    r.tab_id == tab_id
+                        && r.repo == push.repo
+                        && r.branch == push.branch
+                        && r.shas.contains(&push.sha)
+                }) {
+                    continue;
+                }
                 tab_id
             }
         };
@@ -2606,6 +2626,7 @@ mod tests {
             at: now,
             observed_at: now,
             owner: None,
+            deferred: false,
         };
         let tab_locks = TabLockRegistry::new();
 
@@ -2624,5 +2645,27 @@ mod tests {
             (rows[0].tab_id.as_str(), rows[0].branch.as_str()),
             ("tb-wt", "feat-2")
         );
+
+        // A slow push: the hook's saved claim for tb-hook is older than the claim window. The lone tab at the
+        // pushed commit still does not take it without a push command or busy agent of its own.
+        store
+            .record_pending_push(
+                "tb-hook",
+                "github.com/o/r",
+                "feat-3",
+                &sha,
+                now - 10 * 60_000,
+            )
+            .unwrap();
+        git_pr.requeue_observed_pushes(vec![push("feat-3")]);
+        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+        let tabs: Vec<String> = store
+            .list_pending_prs()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.branch == "feat-3")
+            .map(|r| r.tab_id)
+            .collect();
+        assert_eq!(tabs, vec!["tb-hook".to_string()]);
     }
 }

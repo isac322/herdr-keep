@@ -222,6 +222,10 @@ fn title_words(title: &str) -> Vec<String> {
     for c in title.chars() {
         if escaped {
             escaped = false;
+            // An escaped separator is a literal character, never the `;` word that marks a separator.
+            if ";&|()".contains(c) {
+                cur.push('\u{0}');
+            }
             cur.push(c);
             continue;
         }
@@ -2861,6 +2865,7 @@ mod tests {
         for title in [
             "git commit -m 'fix: git push hook' && echo done",
             r"echo a\; git push",
+            r"echo \; git push",
             r#"echo "a\"; git push""#,
         ] {
             let words = title_words(title);

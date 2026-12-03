@@ -393,6 +393,7 @@ impl GitPrWorker {
                 at,
                 observed_at: now,
                 owner: None,
+                deferred: false,
             }));
         }
         if !found.is_empty() {

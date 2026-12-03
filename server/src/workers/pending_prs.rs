@@ -401,6 +401,9 @@ pub struct ObservedPush {
     pub observed_at: i64,
     /// Tab already chosen for it, kept while that tab's lock is busy.
     pub owner: Option<String>,
+    /// It could not be judged when first read (core away, git failing): by now, sitting in the checkout says
+    /// nothing about who pushed it, so it needs a push command or a busy agent.
+    pub deferred: bool,
 }
 
 const PUSH_REFLOG_MARKER: &str = "/logs/refs/remotes/";
@@ -543,8 +546,8 @@ fn owning_worktree<'a>(
 ///
 /// A tab whose terminal showed `git push` / `gh pr create` while the push ran wins over everything else (it may
 /// have pushed a branch checked out elsewhere). Otherwise the tabs in the worktree whose `HEAD` is the pushed
-/// commit come first: a lone one wins (only when `lone_wins`, i.e. the push is judged right away, so the
-/// checkout still reflects who pushed), else the one busy agent. With no tab in that worktree (an agent created
+/// commit come first: a lone one wins (only when `lone_wins`: the push was judged when read and no hook claim
+/// names the commit for another tab), else the one busy agent. With no tab in that worktree (an agent created
 /// another worktree and pushed from there), the one busy tab in the repository. Anything ambiguous credits
 /// nobody, so an unrelated tab is never settled.
 pub fn pick_push_tab(
@@ -875,7 +878,7 @@ mod tests {
         );
     }
 
-    /// The picker for a push judged right away.
+    /// The picker for a push judged when read, with no claim on its commit.
     fn pick(
         sha: &str,
         at: i64,
