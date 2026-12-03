@@ -1302,6 +1302,22 @@ pub fn apply_event(
 
             // Archived threads ignore background activity / unread / auto-wake transitions.
             if !is_archived {
+                // A new turn (a fresh run from a non-busy state, or a higher turn counter) on a
+                // thread that was already woken means the user re-engaged it: drop the woke alert.
+                // Same-tick snooze->woke transitions are excluded because `state.shelf` is Snoozed.
+                if matches!(
+                    state.shelf,
+                    ShelfState::Active {
+                        woke_from_snooze: true
+                    }
+                ) && ((matches!(tick.live_activity, Some(ActivityState::Working { .. }))
+                    && !state.activity.is_busy_for_archive())
+                    || tick.max_turn > state.last_turn)
+                {
+                    next.shelf = ShelfState::Active {
+                        woke_from_snooze: false,
+                    };
+                }
                 if let Some(live_act) = tick.live_activity {
                     let sig_anchor = live_act.active_anchor();
                     // Check shelf active anchor / auto-unsettle / snooze auto-wake
@@ -2075,6 +2091,74 @@ mod tests {
                 woke_from_snooze: false
             }
         ));
+    }
+
+    #[test]
+    fn woke_alert_clears_on_new_turn_but_not_on_continuation_or_same_tick_wake() {
+        let mut woke = ThreadState::new_default("tb-woke", 100);
+        woke.last_turn = 4;
+        woke.seen_turn = 4;
+        woke.activity = ActivityState::Done;
+        woke.shelf = ShelfState::Active {
+            woke_from_snooze: true,
+        };
+        let working = |since_ms| {
+            Some(ActivityState::Working {
+                since_ms,
+                progress: None,
+                msg: None,
+            })
+        };
+        let tick = |st: &ThreadState, live_activity, max_turn, now| {
+            apply_event(
+                st,
+                ThreadEvent::RuntimeTick(RuntimeTickInput {
+                    live_activity,
+                    max_turn,
+                    tab_active: true,
+                    ..Default::default()
+                }),
+                &ctx(now),
+            )
+            .unwrap()
+            .next
+        };
+        let is_woke = |st: &ThreadState| {
+            matches!(
+                st.shelf,
+                ShelfState::Active {
+                    woke_from_snooze: true
+                }
+            )
+        };
+
+        // Idle ticks keep the alert.
+        assert!(is_woke(&tick(&woke, Some(ActivityState::Done), 4, 200)));
+        // A new prompt (Done -> Working) clears it immediately, before the turn counter moves.
+        assert!(!is_woke(&tick(&woke, working(300), 4, 300)));
+        // A turn counter bump alone also clears it.
+        assert!(!is_woke(&tick(&woke, Some(ActivityState::Done), 5, 300)));
+
+        // Continuing an approval in the same turn (Blocked -> Working) is not a new turn.
+        let mut blocked = woke.clone();
+        blocked.activity = ActivityState::Blocked {
+            kind: BlockedKind::Permission,
+            progress: None,
+            msg: None,
+        };
+        assert!(is_woke(&tick(&blocked, working(300), 4, 300)));
+        // An already running turn keeps the alert while it continues.
+        let mut running = woke.clone();
+        running.activity = working(150).unwrap();
+        assert!(is_woke(&tick(&running, working(300), 4, 300)));
+
+        // Activity that wakes a snoozed thread still raises the alert in that tick.
+        let mut snoozed = woke.clone();
+        snoozed.shelf = ShelfState::Snoozed {
+            snoozed_at: 100,
+            until_ms: 10_000,
+        };
+        assert!(is_woke(&tick(&snoozed, working(300), 5, 300)));
     }
 
     #[test]
