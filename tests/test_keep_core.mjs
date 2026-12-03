@@ -585,6 +585,31 @@ const t0 = 1_700_000_000_000;
   );
   // A thread whose only PR line is a tracked push still gets the third card line.
   assert.equal(core.isTwoLineCard({ branch: null, pr: null, trackedPrs, panes: [] }), false);
+  // A settled row leads with the PRs of the latest settle, even when an older one sorts first by state.
+  const resettled = [
+    { repo: "github.com/o/r", branch: "a", number: 1, state: "MERGED", consumedAt: 100 },
+    { repo: "github.com/o/r", branch: "b", number: 2, state: "CLOSED", consumedAt: 200 },
+  ];
+  assert.equal(
+    core
+      .settledByPrs(resettled)
+      .map((p) => p.number)
+      .join(","),
+    "2,1"
+  );
+  // A daemon that predates tracked PRs sends no list: ownership is unknown (`null`), not "no PRs".
+  const legacy = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    { id: "tb1", lastStatus: "idle", settled: false },
+    baseSettings,
+    baseSt,
+    [mkPane("t1", "idle")],
+    mkTermMap("t1", "idle"),
+    t0,
+    mkAgentMap("t1", "idle")
+  );
+  assert.equal(legacy.trackedPrs, null);
 }
 
 console.log("PASS Part A: 9/9 classifyThread assertions");

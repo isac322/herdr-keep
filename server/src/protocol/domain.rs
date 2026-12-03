@@ -258,9 +258,11 @@ pub struct ThreadRecord {
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub revision: i64,
     /// Branches this thread pushed and the PRs they resolved to (`thread_pending_prs`). Read-only: filled in by
-    /// the store whenever it loads or sends the thread; writes never come from this field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tracked_prs: Vec<TrackedPr>,
+    /// the store whenever it loads or sends the thread (an empty list when there are none); writes never come
+    /// from this field. `None` only for a record from a daemon that predates it, so clients can tell "no PRs"
+    /// apart from "unknown".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_prs: Option<Vec<TrackedPr>>,
 }
 
 /// A branch a thread pushed, and the pull request it resolved to once one exists.
@@ -287,6 +289,9 @@ pub struct TrackedPr {
     pub deletions: i64,
     #[serde(default)]
     pub last_pushed_at: i64,
+    /// When this finished PR settled the thread (or was offered to); absent while it has not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at: Option<i64>,
 }
 
 impl Default for ThreadRecord {
@@ -334,7 +339,7 @@ impl Default for ThreadRecord {
             live_session_file: None,
             agent_started_at_ms: None,
             revision: 0,
-            tracked_prs: Vec::new(),
+            tracked_prs: None,
         }
     }
 }

@@ -690,18 +690,23 @@ export default class KeepHeader extends View {
                 })
               )
             )
-            .when(!info.trackedPrs?.length && Boolean(info.pr && !info.pr.none), (el) =>
-              el.child(
+            .when(!info.trackedPrs?.length && Boolean(info.pr && !info.pr.none), (el) => {
+              // Without a tracked list (a daemon that predates it) ownership is unknown: keep the full badge.
+              const known = Array.isArray(info.trackedPrs);
+              const vis = prVisual(c, info.pr);
+              return el.child(
                 zedPill(c, {
                   id: "hdr-pr-branch",
                   label: `#${info.pr.number}`,
-                  tooltip: t("pr.notOwnedTip"),
+                  icon: known ? null : vis.icon,
+                  tone: known ? "neutral" : vis.tone,
+                  tooltip: known ? t("pr.notOwnedTip") : `PR #${info.pr.number}: ${info.pr.title || ""}`,
                   onClick: (_e, c2) => {
                     if (info.pr.url) openExternalUrl(info.pr.url, c2);
                   },
                 })
-              )
-            )
+              );
+            })
             .when(Boolean(info.badge), (el) =>
               el.child(
                 info.badge.id === "working"

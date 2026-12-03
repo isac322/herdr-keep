@@ -92,6 +92,7 @@ import {
   planSidebarMotion,
   sidebarMoveMarks,
   sortTrackedPrs,
+  settledByPrs,
   prVisual,
   trackedPrTooltip,
   prRepoName,
@@ -898,8 +899,10 @@ export default class KeepSidebar extends View {
     const rowH = twoLine ? 62 : 84;
     const age = formatRelativeAge(item.lastActivityAt, s.timestampFormat, now);
     const pr = item.pr && !item.pr.none ? item.pr : null;
-    // This thread's own PRs (what it pushed); the branch PR above only shows, dimmed, when there are none.
+    // This thread's own PRs (what it pushed); the branch PR only shows, dimmed, when there are none. A daemon that
+    // predates tracked PRs sends no list (`null`), and then the branch PR keeps its old full badge.
     const tracked = sortTrackedPrs(item.trackedPrs);
+    const branchPrOwnershipKnown = Array.isArray(item.trackedPrs);
     const lead = tracked[0] || null;
     const leadVis = lead ? prVisual(c, lead) : null;
     // Diff counts only for a single PR; for several they would not say which one they belong to.
@@ -1243,8 +1246,14 @@ export default class KeepSidebar extends View {
                         div()
                           .id(`ra-bpr-${item.tabId}`)
                           .text_size(UI.fsMeta)
-                          .text_color(c.dim)
-                          .tooltip(t("pr.notOwnedTip"))
+                          // An older daemon does not say which PRs a thread pushed: keep the plain branch badge.
+                          .when(branchPrOwnershipKnown, (d) => d.text_color(c.dim).tooltip(t("pr.notOwnedTip")))
+                          .when(!branchPrOwnershipKnown, (d) =>
+                            d
+                              .font_medium()
+                              .text_color(prVisual(c, pr).color)
+                              .tooltip(`PR #${pr.number}: ${pr.title || ""}`)
+                          )
                           .child(`#${pr.number}`)
                       )
                     )
@@ -1273,6 +1282,29 @@ export default class KeepSidebar extends View {
     const projectLabel = item.isScratch
       ? t("common.noProject")
       : item.projectName || item.space?.name || t("common.project");
+
+    // A settled row says which PRs settled it (the latest settle), so "why is this settled" needs no click. It
+    // stays next to the Unsettle action on hover, so its tooltip is still reachable.
+    const settledPrs = mode === "settled" ? settledByPrs(item.trackedPrs) : [];
+    const settledVis = settledPrs[0] ? prVisual(c, settledPrs[0]) : null;
+    const settledBadge = settledVis
+      ? h_flex()
+          .id(`ra-spr-${item.tabId}`)
+          .flex_none()
+          .gap(3)
+          .items_center()
+          .tooltip(trackedPrTooltip(c, settledPrs))
+          .child(svg(I(settledVis.icon)).w(11).h(11).flex_none().text_color(settledVis.color))
+          .child(div().text_size(UI.fsMeta).font_medium().text_color(settledVis.color).child(settledVis.label))
+          .when(settledPrs.length > 1, (el) =>
+            el.child(
+              div()
+                .text_size(UI.fsMeta)
+                .text_color(c.dim)
+                .child(`+${settledPrs.length - 1}`)
+            )
+          )
+      : null;
 
     let rightSlot: Element | null = null;
     if (isHov) {
@@ -1339,32 +1371,9 @@ export default class KeepSidebar extends View {
             .child(svg(I("moon")).w(11).h(11).flex_none().text_color(c.dim))
             .child(ageEl)
         : ageEl;
-      // A settled row says which of its PRs finished, so "why is this settled" needs no click.
-      const settledPrs = mode === "settled" ? sortTrackedPrs(item.trackedPrs) : [];
-      if (settledPrs.length) {
-        const vis = prVisual(c, settledPrs[0]);
-        rightSlot = h_flex()
-          .gap(6)
-          .items_center()
-          .child(
-            h_flex()
-              .id(`ra-spr-${item.tabId}`)
-              .gap(3)
-              .items_center()
-              .tooltip(trackedPrTooltip(c, settledPrs))
-              .child(svg(I(vis.icon)).w(11).h(11).flex_none().text_color(vis.color))
-              .child(div().text_size(UI.fsMeta).font_medium().text_color(vis.color).child(vis.label))
-              .when(settledPrs.length > 1, (el) =>
-                el.child(
-                  div()
-                    .text_size(UI.fsMeta)
-                    .text_color(c.dim)
-                    .child(`+${settledPrs.length - 1}`)
-                )
-              )
-          )
-          .child(rightSlot);
-      }
+    }
+    if (settledBadge && rightSlot) {
+      rightSlot = h_flex().gap(6).items_center().child(settledBadge).child(rightSlot);
     }
 
     const sub: string[] = [];
@@ -1373,6 +1382,7 @@ export default class KeepSidebar extends View {
       const tracked = sortTrackedPrs(item.trackedPrs);
       if (tracked[0]) sub.push(tracked[0].number ? `#${tracked[0].number}` : t("pr.pushed"));
       if (tracked.length > 1) sub.push(`+${tracked.length - 1}`);
+      if (!tracked.length && item.pr && !item.pr.none) sub.push(`#${item.pr.number}`);
       if (item.isUnloaded) sub.push(t("sidebar.sleepingTag"));
     }
 

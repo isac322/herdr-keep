@@ -309,22 +309,29 @@ export default class KeepDetails extends View {
       );
     });
     if (!trackedPrs.length && info.pr && !info.pr.none) {
+      // Without a tracked list (a daemon that predates it) ownership is unknown: keep the plain PR row.
+      const known = Array.isArray(info.trackedPrs);
       const vis = prVisual(c, info.pr);
       wsRows.push((alt) =>
-        this.kv(c, t("details.branchPr"), `#${info.pr.number} · ${vis.state} (${t("details.notOwned")})`, {
-          alt,
-          valColor: c.dim,
-          actions: info.pr.url
-            ? zedIconBtn(c, {
-                id: "dt-open-pr",
-                icon: "external-link",
-                tip: t("details.openPr"),
-                size: 26,
-                iconSize: 14,
-                onClick: (_e, cx) => openExternalUrl(info.pr.url, cx),
-              })
-            : null,
-        })
+        this.kv(
+          c,
+          known ? t("details.branchPr") : t("details.pullRequest"),
+          known ? `#${info.pr.number} · ${vis.state} (${t("details.notOwned")})` : `#${info.pr.number} · ${vis.state}`,
+          {
+            alt,
+            valColor: known ? c.dim : vis.color,
+            actions: info.pr.url
+              ? zedIconBtn(c, {
+                  id: "dt-open-pr",
+                  icon: "external-link",
+                  tip: t("details.openPr"),
+                  size: 26,
+                  iconSize: 14,
+                  onClick: (_e, cx) => openExternalUrl(info.pr.url, cx),
+                })
+              : null,
+          }
+        )
       );
     }
 

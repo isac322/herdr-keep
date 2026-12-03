@@ -4516,6 +4516,8 @@ export interface TrackedPr {
   isDraft?: boolean;
   additions?: number;
   deletions?: number;
+  /** When this finished PR settled the thread; absent while it has not. */
+  consumedAt?: number | null;
 }
 
 /** Open PRs first, then pushes still waiting for a PR, then finished ones. */
@@ -4527,6 +4529,14 @@ function trackedPrRank(pr: TrackedPr): number {
 
 export function sortTrackedPrs(list: TrackedPr[] | null | undefined): TrackedPr[] {
   return [...(list || [])].sort((a, b) => trackedPrRank(a) - trackedPrRank(b));
+}
+
+/** The PRs that settled the thread most recently first (earlier settles' PRs stay listed after them). */
+export function settledByPrs(list: TrackedPr[] | null | undefined): TrackedPr[] {
+  const sorted = sortTrackedPrs(list);
+  const last = Math.max(0, ...sorted.map((p) => p.consumedAt || 0));
+  if (!last) return sorted;
+  return [...sorted.filter((p) => p.consumedAt === last), ...sorted.filter((p) => p.consumedAt !== last)];
 }
 
 /** Icon, color, pill tone and words for one PR, or for a push that has no PR yet. */
@@ -6257,7 +6267,8 @@ export function classifyThread(
     isScratch,
     isWorktree,
     pr,
-    trackedPrs: Array.isArray(meta?.trackedPrs) ? meta.trackedPrs : [],
+    // `null` when the daemon predates tracked PRs: ownership unknown, not "no PRs".
+    trackedPrs: Array.isArray(meta?.trackedPrs) ? meta.trackedPrs : null,
     panes: panesOfTab,
     isUnloaded,
     settled: effectiveSettled,

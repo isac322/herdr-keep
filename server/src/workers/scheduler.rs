@@ -316,12 +316,16 @@ async fn attribute_observed_pushes(
             retry.push(push);
             continue;
         };
-        match store.record_pending_push(&tab_id, &push.repo, &push.branch, &push.sha, push.at) {
-            Ok(true) => {
-                let _ = store.publish_thread_refresh(core_id, &tab_id, events);
-            }
-            Ok(false) => {}
-            Err(e) => tracing::warn!(error = %e, tab_id, "failed to record observed push"),
+        if let Err(e) = store.record_pending_push(
+            &tab_id,
+            &push.repo,
+            &push.branch,
+            &push.sha,
+            push.at,
+            core_id,
+            events,
+        ) {
+            tracing::warn!(error = %e, tab_id, "failed to record observed push");
         }
     }
     git_pr.requeue_observed_pushes(retry);
@@ -1061,16 +1065,13 @@ pub async fn evaluate_deadlines_with_ctx(
                 // Finished PRs are consumed once: whether they settled the thread or the user had already
                 // pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume is never
                 // undone. They stay listed so the thread still shows what it shipped.
-                if pr_settle_reason.is_some()
-                    && store
-                        .consume_finished_pending_prs(
-                            &tab.id,
-                            now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS,
-                        )
-                        .unwrap_or(0)
-                        > 0
-                {
-                    let _ = store.publish_thread_refresh(core_id, &tab.id, Some(events));
+                if pr_settle_reason.is_some() {
+                    let _ = store.consume_finished_pending_prs(
+                        &tab.id,
+                        now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS,
+                        core_id,
+                        Some(events),
+                    );
                 }
 
                 // 4. Headless idle unload
@@ -2358,7 +2359,7 @@ mod tests {
 
         let resolve = |tab: &str, branch: &str, number: i64, state: &str| {
             store
-                .record_pending_push(tab, "github.com/o/r", branch, "s", now)
+                .record_pending_push(tab, "github.com/o/r", branch, "s", now, "", None)
                 .unwrap();
             let row = store
                 .list_pending_prs()
@@ -2375,6 +2376,8 @@ mod tests {
                         ..Default::default()
                     },
                     now,
+                    "",
+                    None,
                 )
                 .unwrap());
         };
@@ -2390,6 +2393,8 @@ mod tests {
                     ..Default::default()
                 },
                 now,
+                "",
+                None,
             )
             .unwrap());
         resolve("tb-busy", "feat-busy", 8, "MERGED");
@@ -2412,7 +2417,7 @@ mod tests {
                 .list_pending_prs()
                 .unwrap()
                 .into_iter()
-                .filter(|r| r.tab_id == tab && !r.consumed)
+                .filter(|r| r.tab_id == tab && !r.is_consumed())
                 .count()
         };
         eval().await;
@@ -2427,7 +2432,12 @@ mod tests {
             "settling consumes the pending list"
         );
         // The consumed PR stays on the thread record, so the settled row still shows what it shipped.
-        let own_prs = store.get_thread("tb-own").unwrap().unwrap().tracked_prs;
+        let own_prs = store
+            .get_thread("tb-own")
+            .unwrap()
+            .unwrap()
+            .tracked_prs
+            .unwrap();
         assert_eq!(own_prs.len(), 1);
         assert_eq!(
             (
@@ -2513,7 +2523,7 @@ mod tests {
         store.upsert_thread(&thread("tb-done", now)).unwrap();
         for (tab, number, state) in [("tb-open", 1, "OPEN"), ("tb-done", 2, "MERGED")] {
             store
-                .record_pending_push(tab, "github.com/o/r", "b", "s", now)
+                .record_pending_push(tab, "github.com/o/r", "b", "s", now, "", None)
                 .unwrap();
             let row = store
                 .list_pending_prs()
@@ -2530,6 +2540,8 @@ mod tests {
                         ..Default::default()
                     },
                     now,
+                    "",
+                    None,
                 )
                 .unwrap();
         }
@@ -2563,7 +2575,7 @@ mod tests {
         use crate::protocol::domain::ThreadRecord;
         let store = Store::open_in_memory().unwrap();
         assert!(!store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10, "", None)
             .unwrap());
         store
             .upsert_thread(&ThreadRecord {
@@ -2575,10 +2587,10 @@ mod tests {
             })
             .unwrap();
         assert!(store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10)
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s1", 10, "", None)
             .unwrap());
         assert!(store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s2", 20)
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s2", 20, "", None)
             .unwrap());
         let rows = store.list_pending_prs().unwrap();
         assert_eq!(rows[0].shas, vec!["s1", "s2"]);
@@ -2593,15 +2605,15 @@ mod tests {
         let mut stale = rows[0].clone();
         stale.last_pushed_at = 10;
         assert!(!store
-            .update_pending_pr_lookup(&stale, &merged_1, 30)
+            .update_pending_pr_lookup(&stale, &merged_1, 30, "", None)
             .unwrap());
         assert!(store
-            .update_pending_pr_lookup(&rows[0], &merged_1, 30)
+            .update_pending_pr_lookup(&rows[0], &merged_1, 30, "", None)
             .unwrap());
 
         // Pushing again after the PR finished starts a new tracking cycle.
         store
-            .record_pending_push("tb-x", "github.com/o/r", "b", "s3", 40)
+            .record_pending_push("tb-x", "github.com/o/r", "b", "s3", 40, "", None)
             .unwrap();
         let rows = store.list_pending_prs().unwrap();
         assert_eq!(rows[0].shas, vec!["s3"]);
@@ -2609,7 +2621,12 @@ mod tests {
         assert_eq!(rows[0].first_pushed_at, 40);
 
         // A fresh push survives clearing finished rows; deleting the thread drops everything.
-        assert_eq!(store.consume_finished_pending_prs("tb-x", 0).unwrap(), 0);
+        assert_eq!(
+            store
+                .consume_finished_pending_prs("tb-x", 0, "", None)
+                .unwrap(),
+            0
+        );
         store.delete_thread("tb-x").unwrap();
         assert!(store.list_pending_prs().unwrap().is_empty());
     }
@@ -2723,6 +2740,8 @@ mod tests {
                 "feat-3",
                 &sha,
                 now - 10 * 60_000,
+                "",
+                None,
             )
             .unwrap();
         git_pr.requeue_observed_pushes(vec![push("feat-3")]);

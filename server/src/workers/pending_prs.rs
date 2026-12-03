@@ -24,7 +24,7 @@ use crate::workers::sessions::{parse_iso_timestamp_ms, write_own_terminal_labels
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::process::{Command, Stdio};
@@ -195,6 +195,8 @@ pub async fn ingest_push_labels(
                     &rec.branch,
                     &rec.sha,
                     rec.at,
+                    core_id,
+                    events,
                 ) {
                     Ok(true) => {
                         ingested += 1;
@@ -216,9 +218,6 @@ pub async fn ingest_push_labels(
         if !consumed.is_empty() {
             let _ = core_client.label_terminal(addr, consumed).await;
         }
-    }
-    if ingested > 0 {
-        let _ = store.publish_thread_refresh(core_id, tab_id, events);
     }
     ingested
 }
@@ -329,18 +328,21 @@ async fn gh_pr_list(repo: &str, branch: &str) -> Option<Vec<PrCandidate>> {
     parse_gh_pr_list(&out.stdout)
 }
 
-/// Re-checks every unfinished tracked push against GitHub. Pushes that got no PR within
-/// [`UNRESOLVED_GRACE_MS`] are dropped without a lookup. Threads whose list changed are re-sent to clients.
-/// Returns whether any row changed.
+/// Re-checks every unfinished tracked push against GitHub, and closed PRs too, since a closed PR can be reopened
+/// without a new push. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] are dropped without a lookup.
+/// Threads whose list changed are re-sent to clients. Returns whether any row changed.
 pub async fn refresh_pending_prs(store: &Store, core_id: &str, events: Option<&EventBus>) -> bool {
     let rows = store.list_pending_prs().unwrap_or_default();
     let now = now_ms();
-    let mut changed_tabs = BTreeSet::new();
+    let mut changed = false;
     let mut live = Vec::new();
-    for row in rows.iter().filter(|r| !r.is_terminal()) {
+    for row in rows
+        .iter()
+        .filter(|r| !r.is_terminal() || r.pr_state.as_deref() == Some("CLOSED"))
+    {
         if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
-            let _ = store.delete_pending_pr(row);
-            changed_tabs.insert(row.tab_id.clone());
+            let _ = store.delete_pending_pr(row, core_id, events);
+            changed = true;
         } else {
             live.push(row);
         }
@@ -370,16 +372,13 @@ pub async fn refresh_pending_prs(store: &Store, core_id: &str, events: Option<&E
         };
         if differs
             && store
-                .update_pending_pr_lookup(row, &lookup, now_ms())
+                .update_pending_pr_lookup(row, &lookup, now_ms(), core_id, events)
                 .unwrap_or(false)
         {
-            changed_tabs.insert(row.tab_id.clone());
+            changed = true;
         }
     }
-    for tab_id in &changed_tabs {
-        let _ = store.publish_thread_refresh(core_id, tab_id, events);
-    }
-    !changed_tabs.is_empty()
+    changed
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -395,7 +394,7 @@ pub fn summarize_pending(rows: &[PendingPrRow], now: i64) -> BTreeMap<String, Ta
     let mut acc: BTreeMap<String, (usize, usize, bool)> = BTreeMap::new();
     for row in rows {
         // Already settled its thread once; it stays listed but never settles it again.
-        if row.consumed {
+        if row.is_consumed() {
             continue;
         }
         let e = acc.entry(row.tab_id.clone()).or_default();
