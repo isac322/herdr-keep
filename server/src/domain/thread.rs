@@ -2166,6 +2166,26 @@ mod tests {
             until_ms: 10_000,
         };
         assert!(is_woke(&tick(&snoozed, working(300), 5, 300)));
+
+        // Background tabs keep the alert: a snooze-expiry auto-resume (woke + Idle) whose agent
+        // reports Working, or an unattended turn bump, is not the user re-engaging the thread.
+        let resumed = apply_event(&snoozed, ThreadEvent::SnoozeExpired, &ctx(10_000))
+            .unwrap()
+            .next;
+        let mut resumed = resumed;
+        resumed.activity = ActivityState::Idle;
+        assert!(is_woke(&resumed));
+        let restoring = tick_on(&resumed, working(10_100), 0, 10_100, false);
+        assert!(is_woke(&restoring));
+        assert!(is_woke(&tick_on(
+            &restoring,
+            working(10_100),
+            5,
+            10_200,
+            false
+        )));
+        // Once the user is on the tab, their next turn still clears it.
+        assert!(!is_woke(&tick(&resumed, working(10_300), 0, 10_300)));
     }
 
     #[test]
