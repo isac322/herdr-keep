@@ -326,6 +326,10 @@ pub struct TermTurnObs {
     turn: i64,
     status: String,
     created_ms: Option<i64>,
+    /// The run in progress was already counted (at its working edge, or because it was running
+    /// when first seen), so the turn counter bump that herdr-core reports when it completes is
+    /// not a second start.
+    run_counted: bool,
 }
 
 /// Compares the turn state of every live terminal in a tab with its previous observation and
@@ -334,16 +338,18 @@ pub struct TermTurnObs {
 /// Tracking each terminal keeps a prompt in one pane visible even when another pane outranks it
 /// in the tab summary.
 ///
-/// A terminal's first observation only sets the baseline, and so does a restart at the same
-/// address (new creation time or a turn counter that went backwards). A run counts as a new turn
-/// when the turn counter moves, or when the terminal goes working from a non-busy state after it
-/// has finished at least one turn. Before that, a freshly started agent may report working while
-/// it restores its session, so its first prompt counts once the turn counter moves.
+/// herdr-core advances a terminal's turn counter when a turn completes. A run counts once: at
+/// its working edge (from a non-busy state, after the terminal has finished at least one turn),
+/// or else when its completion advances the counter. A freshly started agent may report working
+/// while it restores its session before finishing any turn, so its first prompt counts when that
+/// prompt completes. A terminal's first observation only sets the baseline, and so does a restart
+/// at the same address (new creation time or a turn counter that went backwards).
 pub fn detect_turn_starts(
     tab_panes: &[&CorePane],
     terms: &BTreeMap<String, CoreTerminal>,
     obs: &HashMap<String, TermTurnObs>,
 ) -> (bool, Vec<(String, TermTurnObs)>) {
+    let is_busy = |s: &str| matches!(s, "working" | "pending_approval" | "awaiting_input");
     let mut started = false;
     let mut next = Vec::new();
     for p in tab_panes {
@@ -361,23 +367,30 @@ pub fn detect_turn_starts(
         let prev = obs
             .get(addr)
             .filter(|prev| prev.created_ms == term.created_ms && term.turn >= prev.turn);
-        if let Some(prev) = prev {
-            let finished_a_turn = prev.turn > 0
-                || matches!(prev.status.as_str(), "completed" | "plan_ready" | "failed");
-            let run_started = status == "working"
-                && finished_a_turn
-                && !matches!(
-                    prev.status.as_str(),
-                    "working" | "pending_approval" | "awaiting_input"
-                );
-            started |= term.turn > prev.turn || run_started;
-        }
+        let run_counted = match prev {
+            Some(prev) => {
+                let finished_a_turn = prev.turn > 0
+                    || matches!(prev.status.as_str(), "completed" | "plan_ready" | "failed");
+                let edge = status == "working" && finished_a_turn && !is_busy(&prev.status);
+                let completed = term.turn > prev.turn;
+                started |= edge || (completed && !prev.run_counted);
+                if completed {
+                    // The counted run ended; only a run that started since then is counted.
+                    edge
+                } else {
+                    // Going idle without a completion (startup restore, interrupt) ends the run.
+                    edge || (prev.run_counted && status != "idle")
+                }
+            }
+            None => is_busy(&status),
+        };
         next.push((
             addr.to_string(),
             TermTurnObs {
                 turn: term.turn,
                 status,
                 created_ms: term.created_ms,
+                run_counted,
             },
         ));
     }
@@ -5134,25 +5147,28 @@ mod tests {
         assert!(!step(term("pending_approval", 4), term("working", 0)));
         // ...but its turn counter moving is, even while pane A outranks it as blocked.
         assert!(step(term("pending_approval", 4), term("completed", 1)));
-        // After that, pane B's next run counts immediately.
+        // After that, pane B's next run counts immediately...
         assert!(!step(term("pending_approval", 4), term("idle", 1)));
         assert!(step(term("pending_approval", 4), term("working", 1)));
+        // ...and the counter bump herdr-core reports when that run completes is the same run.
+        assert!(!step(term("pending_approval", 4), term("completed", 2)));
         // Finished terminals are ignored.
         let mut done = term("working", 9);
         done.term_state = "finished".into();
-        assert!(!step(done, term("working", 1)));
+        assert!(!step(done, term("completed", 2)));
 
         // A terminal restarted at the same address starts a fresh baseline, whether the restart
         // shows as a new creation time or as a turn counter that went backwards.
-        assert!(step(term("completed", 4), term("completed", 2)));
         let mut restarted = term("working", 2);
         restarted.created_ms = Some(2);
         assert!(!step(term("completed", 4), restarted));
         assert!(!step(term("completed", 4), term("idle", 2)));
         assert!(!step(term("completed", 4), term("working", 0)));
+        // A run already going when first seen is not counted again when it completes.
+        assert!(!step(term("completed", 4), term("completed", 1)));
 
         // Until the observations are recorded, the same edge is reported again.
-        let edge = terms(term("working", 4), term("working", 0));
+        let edge = terms(term("working", 4), term("completed", 1));
         assert!(detect_turn_starts(&panes, &edge, &obs).0);
         assert!(detect_turn_starts(&panes, &edge, &obs).0);
     }
