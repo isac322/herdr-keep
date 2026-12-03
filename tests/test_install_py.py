@@ -348,7 +348,8 @@ def git_version() -> tuple[int, int]:
 
 @unittest.skipIf(shutil.which("git") is None, "git required")
 class TestGitPushHook(unittest.TestCase):
-    """Global pre-push hook: one include.path line added, exactly that line removed, never blocks a push."""
+    """pre-push hook file: written for Herdr-launched agents to include via GIT_CONFIG_*, never wired into the
+    user's git config; the global include an earlier version added is removed exactly."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="herdr-keep-git-hook-")
@@ -384,47 +385,60 @@ class TestGitPushHook(unittest.TestCase):
             text=True,
         )
 
-    def test_install_adds_one_include_and_uninstall_removes_exactly_it(self):
+    def include_env(self) -> dict:
+        """What Herdr-launched Claude Code and Codex put in their shell environment."""
+        return {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "include.path",
+            "GIT_CONFIG_VALUE_0": str(self.app_home / "git" / "herdr-keep.gitconfig"),
+        }
+
+    def test_install_writes_hook_file_and_leaves_git_config_alone(self):
         gitconfig = self.home / ".gitconfig"
-        original = "[user]\n\tname = Someone\n[include]\n\tpath = ~/other.gitconfig\n[alias]\n\tst = status\n"
+        original = "[user]\n\tname = Someone\n[include]\n\tpath = ~/other.gitconfig\n"
         gitconfig.write_text(original, encoding="utf-8")
         ledger: dict = {}
 
         self.assertIsNone(self.inst.install_git_hook(self.app_home, "/opt/keep/herdr-keepd", ledger))
-        self.assertIsNone(self.inst.install_git_hook(self.app_home, "/opt/keep/herdr-keepd", ledger))
-        include_file = str(self.app_home / "git" / "herdr-keep.gitconfig")
-        includes = self.git("config", "--global", "--get-all", "include.path").stdout.splitlines()
-        self.assertEqual(includes, ["~/other.gitconfig", include_file])
-        self.assertEqual(ledger["gitHookInclude"], include_file)
+        include_file = self.app_home / "git" / "herdr-keep.gitconfig"
+        self.assertTrue(include_file.is_file())
+        self.assertEqual(gitconfig.read_text(encoding="utf-8"), original)
+        self.assertFalse((self.home / ".config" / "git" / "config").exists())
+        self.assertEqual(ledger, {"gitHookFile": str(include_file)})
 
-        # Ledger-driven uninstall through the real uninstall script.
         (self.app_home / ".herdr-keep-install.json").write_text(json.dumps(ledger), encoding="utf-8")
         proc = run_script(UNINSTALL_PY, ["--app-home", str(self.app_home), "--no-restart-daemon"], home_dir=self.home)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(gitconfig.read_text(encoding="utf-8"), original)
-        self.assertFalse(Path(include_file).exists())
+        self.assertFalse(include_file.exists())
 
-    def test_off_removes_and_symlinked_config_is_left_alone(self):
-        ledger: dict = {}
+    def test_legacy_global_include_is_removed_exactly(self):
+        gitconfig = self.home / ".gitconfig"
+        original = "[user]\n\tname = Someone\n[alias]\n\tst = status\n"
+        gitconfig.write_text(original, encoding="utf-8")
+        include_file = str(self.app_home / "git" / "herdr-keep.gitconfig")
+        # What v0.1.15 left behind: one global include line, recorded in the ledger.
+        self.git("config", "--global", "--add", "include.path", include_file)
+        ledger: dict = {"gitHookInclude": include_file}
         self.assertIsNone(self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger))
-        self.assertIsNone(self.inst.uninstall_git_hook(self.app_home, ledger))
         self.assertEqual(self.git("config", "--global", "--get-all", "include.path").stdout, "")
         self.assertNotIn("gitHookInclude", ledger)
+        self.assertIn("gitHookFile", ledger)
 
-        self.assertFalse((self.home / ".gitconfig").exists(), "config the installer created is removed again")
+        # A symlinked (Home Manager) config is never edited; the user is told to drop the line.
+        gitconfig.unlink()
         managed = self.root / "store-config"
-        managed.write_text("[user]\n\tname = Nix\n", encoding="utf-8")
+        managed.write_text(f"[include]\n\tpath = {include_file}\n", encoding="utf-8")
         xdg = self.home / ".config" / "git"
         xdg.mkdir(parents=True)
         (xdg / "config").symlink_to(managed)
-        warn = self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger)
-        self.assertIn("symlink", warn or "")
-        self.assertIn("programs.git.includes", warn or "")
-        self.assertTrue((xdg / "config").is_symlink())
-        self.assertEqual(managed.read_text(encoding="utf-8"), "[user]\n\tname = Nix\n")
+        warn = self.inst.uninstall_git_hook(self.app_home, {"gitHookInclude": include_file})
+        self.assertIn("no longer needed", warn or "")
+        self.assertEqual(managed.read_text(encoding="utf-8"), f"[include]\n\tpath = {include_file}\n")
+        self.assertFalse(Path(include_file).exists())
 
     @unittest.skipIf(os.name == "nt", "POSIX shell hook")
-    def test_hook_records_only_inside_herdr_and_never_blocks_push(self):
+    def test_hook_records_only_through_agent_env_inside_herdr_and_never_blocks_push(self):
         if git_version() < (2, 54):
             self.skipTest("config-based hooks need git 2.54+")
         log = self.root / "calls.log"
@@ -443,19 +457,67 @@ class TestGitPushHook(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "x", cwd=work, env=ident)
         self.git("remote", "add", "origin", str(remote), cwd=work)
 
-        outside = self.git("push", "-q", "origin", "HEAD:refs/heads/a", cwd=work)
+        plain = self.git("push", "-q", "origin", "HEAD:refs/heads/a", cwd=work, env={"HC_TERMINAL_ID": "t7"})
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertFalse(log.exists(), "git without the agent's GIT_CONFIG_* never loads the hook")
+
+        outside = self.git("push", "-q", "origin", "HEAD:refs/heads/o", cwd=work, env=self.include_env())
         self.assertEqual(outside.returncode, 0, outside.stderr)
         self.assertFalse(log.exists(), "no HC_TERMINAL_ID: hook must not call the daemon")
 
-        inside = self.git("push", "-q", "origin", "HEAD:refs/heads/b", cwd=work, env={"HC_TERMINAL_ID": "t7"})
+        inside = self.git("push", "-q", "origin", "HEAD:refs/heads/b", cwd=work, env={**self.include_env(), "HC_TERMINAL_ID": "t7"})
         self.assertEqual(inside.returncode, 0, inside.stderr)
         calls = log.read_text(encoding="utf-8")
         self.assertIn(f"args:git-hook pre-push origin {remote}", calls)
         self.assertIn("refs/heads/b", calls)
 
         fake.unlink()
-        missing = self.git("push", "-q", "origin", "HEAD:refs/heads/c", cwd=work, env={"HC_TERMINAL_ID": "t7"})
+        missing = self.git("push", "-q", "origin", "HEAD:refs/heads/c", cwd=work, env={**self.include_env(), "HC_TERMINAL_ID": "t7"})
         self.assertEqual(missing.returncode, 0, missing.stderr)
+
+    def test_codex_gets_the_hook_include_only_when_hooks_are_on_with_toml_safe_paths(self):
+        import tomllib
+
+        app_home = self.root / "it's app home"
+        self.inst.merge_programs(app_home, REPO_ROOT, {}, git_hooks=True)
+        run = json.loads((app_home / "programs.json").read_text(encoding="utf-8"))["programs"]["codex"]["run"]
+        self.assertEqual(run[:2], ["codex", "--no-daemon"])
+        overrides = dict(v.split("=", 1) for v in run[3::2])
+        prefix = "shell_environment_policy.set.GIT_CONFIG_"
+        # Codex parses each value as TOML; the apostrophe in the path must not break it.
+        value = tomllib.loads(f"v = {overrides[prefix + 'VALUE_0']}")["v"]
+        self.assertEqual(value, str(app_home / "git" / "herdr-keep.gitconfig"))
+        self.assertEqual(tomllib.loads(f"v = {overrides[prefix + 'COUNT']}")["v"], "1")
+
+        # A non-BMP character stays literal: Codex's raw fallback would keep a `\ud83d` escape as text.
+        emoji_home = self.root / "home \U0001F600"
+        self.inst.merge_programs(emoji_home, REPO_ROOT, {}, git_hooks=True)
+        run = json.loads((emoji_home / "programs.json").read_text(encoding="utf-8"))["programs"]["codex"]["run"]
+        overrides = dict(v.split("=", 1) for v in run[3::2])
+        self.assertNotIn("\\u", overrides[prefix + "VALUE_0"])
+        value = tomllib.loads(f"v = {overrides[prefix + 'VALUE_0']}")["v"]
+        self.assertEqual(value, str(emoji_home / "git" / "herdr-keep.gitconfig"))
+
+        off_home = self.root / "off"
+        self.inst.merge_programs(off_home, REPO_ROOT, {}, git_hooks=False)
+        codex = json.loads((off_home / "programs.json").read_text(encoding="utf-8"))["programs"]["codex"]
+        self.assertNotIn("run", codex, "hooks off: Herdr's own Codex launch is left as is")
+
+    def test_failed_legacy_include_removal_keeps_the_record_for_a_retry(self):
+        gitconfig = self.home / ".gitconfig"
+        include_file = str(self.app_home / "git" / "herdr-keep.gitconfig")
+        gitconfig.write_text("[user]\n\tname = Someone\n", encoding="utf-8")
+        self.git("config", "--global", "--add", "include.path", include_file)
+        ledger: dict = {"gitHookInclude": include_file}
+        lock = self.home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")  # another git holds the config: reading works, writing fails
+        warn = self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger)
+        self.assertIn("retry", warn or "")
+        self.assertEqual(ledger.get("gitHookInclude"), include_file)
+        lock.unlink()
+        self.assertIsNone(self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger))
+        self.assertNotIn("gitHookInclude", ledger)
+        self.assertEqual(self.git("config", "--global", "--get-all", "include.path").stdout, "")
 
 
 

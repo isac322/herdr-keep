@@ -150,6 +150,106 @@ pub struct CoreClient {
     rpc_conn: Mutex<Option<RpcConn>>,
     doc_write_lock: Mutex<()>,
     updates: broadcast::Sender<CoreUpdate>,
+    /// The latest push command (`git push`, `gh pr create`) each terminal showed as its foreground program or
+    /// shell title: when it started and, once the terminal showed something else, when it ended. Pushes seen in
+    /// git reflogs use it to tell apart tabs that share a worktree.
+    push_commands: std::sync::Mutex<HashMap<String, (i64, Option<i64>)>>,
+    /// Last title each terminal reported: a repeated title (a reconnect replaying state) is not a new command.
+    last_titles: std::sync::Mutex<HashMap<String, String>>,
+}
+
+/// Whether a foreground argv or the words of a shell title (the typed command line, with `;` standing for any
+/// command separator) run `git push` or `gh pr create`. Only words in command position count, so
+/// `echo git push` or `git commit -m "git push"` do not.
+pub fn is_push_command(words: &[&str]) -> bool {
+    let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string();
+    let mut at_start = true;
+    for (i, w) in words.iter().enumerate() {
+        if *w == ";" {
+            at_start = true;
+            continue;
+        }
+        if !at_start {
+            continue;
+        }
+        // `VAR=value git push` still runs git.
+        if w.contains('=') && !w.starts_with('-') {
+            continue;
+        }
+        at_start = false;
+        let rest = words[i + 1..].split(|x| *x == ";").next().unwrap_or(&[]);
+        let hit = match base(w).as_str() {
+            "git" => {
+                let mut it = rest.iter();
+                let mut sub = None;
+                while let Some(arg) = it.next() {
+                    match *arg {
+                        "-C" | "-c" => {
+                            it.next();
+                        }
+                        a if a.starts_with('-') => {}
+                        a => {
+                            sub = Some(a);
+                            break;
+                        }
+                    }
+                }
+                sub == Some("push")
+            }
+            "gh" => rest.starts_with(&["pr", "create"]),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Words of a shell title, each unquoted command separator (`;`, `&&`, `||`, `|`, `&`, parentheses) as `;`.
+/// Quoted or backslash-escaped text stays inside its word, so `git commit -m "a; git push"` and
+/// `echo a\; git push` have no second command.
+fn title_words(title: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let flush = |cur: &mut String, words: &mut Vec<String>| {
+        if !cur.is_empty() {
+            words.push(std::mem::take(cur));
+        }
+    };
+    for c in title.chars() {
+        if escaped {
+            escaped = false;
+            // An escaped separator is a literal character, never the `;` word that marks a separator.
+            if ";&|()".contains(c) {
+                cur.push('\u{0}');
+            }
+            cur.push(c);
+            continue;
+        }
+        match quote {
+            Some(q) if c == q => quote = None,
+            // Inside double quotes a backslash escapes the next character; inside single quotes nothing does.
+            Some('"') if c == '\\' => escaped = true,
+            Some(_) => cur.push(c),
+            None if c == '\\' => escaped = true,
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                // Mark the word as quoted so it never reads as a command name.
+                cur.push('\u{0}');
+            }
+            None if c.is_whitespace() => flush(&mut cur, &mut words),
+            None if ";&|()".contains(c) => {
+                flush(&mut cur, &mut words);
+                words.push(";".into());
+            }
+            None => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut words);
+    words
 }
 
 enum RpcCallError {
@@ -246,7 +346,64 @@ impl CoreClient {
             rpc_conn: Mutex::new(None),
             doc_write_lock: Mutex::new(()),
             updates,
+            push_commands: std::sync::Mutex::new(HashMap::new()),
+            last_titles: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// `(start, end)` of the latest push command terminal `addr` showed; `end` is `None` while it still runs.
+    pub fn last_push_command(&self, addr: &str) -> Option<(i64, Option<i64>)> {
+        self.push_commands.lock().unwrap().get(addr).copied()
+    }
+
+    fn note_push_command(&self, addr: &str, kind: &str, data: Option<&Value>) {
+        let words: Vec<String> = match kind {
+            // An argv holds no shell syntax: a literal `;` argument (`echo ; git push`) separates nothing.
+            "foreground" => data
+                .and_then(|d| d.get("argv"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(|s| if s == ";" { "\\;" } else { s }.to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            "title" => {
+                let Some(title) = data.and_then(|d| d.get("title")).and_then(|v| v.as_str()) else {
+                    return;
+                };
+                let mut last = self.last_titles.lock().unwrap();
+                if last.get(addr).map(String::as_str) == Some(title) {
+                    return;
+                }
+                last.insert(addr.to_string(), title.to_string());
+                title_words(title)
+            }
+            // The terminal ended: whatever it ran is over.
+            "finished" | "removed" | "lost" => Vec::new(),
+            _ => return,
+        };
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let now = crate::store::now_ms();
+        let mut seen = self.push_commands.lock().unwrap();
+        if is_push_command(&refs) {
+            seen.insert(addr.to_string(), (now, None));
+        } else if let Some((_, end @ None)) = seen.get_mut(addr) {
+            *end = Some(now);
+        }
+    }
+
+    /// After a resync, events may have been missed: no push command is assumed to still be running, and the
+    /// titles the terminals show now are the baseline (replaying them is not a new command).
+    fn close_push_commands<'a>(&self, titles: impl Iterator<Item = (&'a str, &'a str)>) {
+        let now = crate::store::now_ms();
+        for (_, end) in self.push_commands.lock().unwrap().values_mut() {
+            end.get_or_insert(now);
+        }
+        let mut last = self.last_titles.lock().unwrap();
+        last.clear();
+        last.extend(titles.map(|(a, t)| (a.to_string(), t.to_string())));
     }
 
     pub fn subscribe_updates(&self) -> broadcast::Receiver<CoreUpdate> {
@@ -354,6 +511,11 @@ impl CoreClient {
                 snap.core_name = core_name.or(snap.core_name.take());
                 snap.connected = true;
                 snap.terminals = term_map;
+                self.close_push_commands(
+                    snap.terminals
+                        .values()
+                        .map(|t| (t.address.as_str(), t.title.as_str())),
+                );
                 match doc_res {
                     Ok(Some((val, ver))) => {
                         let _ = apply_doc_value_to_snapshot(&mut snap, &val, Some(ver), true);
@@ -858,6 +1020,12 @@ async fn run_terminal_subscription(
         snap.connected = true;
         if let Some(term_map) = parsed_terminals {
             snap.terminals = term_map;
+            // A (re)connect may have missed events and replays the current titles: rebaseline.
+            client.close_push_commands(
+                snap.terminals
+                    .values()
+                    .map(|t| (t.address.as_str(), t.title.as_str())),
+            );
         }
         if snap.machines != machines {
             snap.machines = machines.clone();
@@ -910,6 +1078,11 @@ async fn run_terminal_subscription(
                         {
                             let mut snap = client.snapshot.write().await;
                             snap.terminals = term_map;
+                            client.close_push_commands(
+                                snap.terminals
+                                    .values()
+                                    .map(|t| (t.address.as_str(), t.title.as_str())),
+                            );
                         }
                         let _ = client.updates.send(CoreUpdate::Synced);
                     } else {
@@ -1165,6 +1338,18 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
         .unwrap_or("");
     if kind == "heartbeat" || kind == "doc" || kind == "size" {
         return false;
+    }
+    if matches!(
+        kind,
+        "foreground" | "title" | "finished" | "removed" | "lost"
+    ) {
+        let addr = params.get("terminal").and_then(|t| {
+            t.as_str()
+                .or_else(|| t.get("address").and_then(|a| a.as_str()))
+        });
+        if let Some(addr) = addr {
+            client.note_push_command(addr, kind, params.get("data"));
+        }
     }
 
     if let Some(term_val) = params.get("terminal") {
@@ -2624,5 +2809,74 @@ mod tests {
         let snap1 = client.snapshot().await;
         assert_eq!(snap1.doc_version, Some(6));
         assert!(snap1.spaces[0].tabs[0].settled);
+    }
+
+    #[test]
+    fn a_literal_semicolon_argument_is_not_a_command_separator() {
+        let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+        let argv = |a: &[&str]| json!({ "argv": a });
+        client.note_push_command(
+            "t1",
+            "foreground",
+            Some(&argv(&["echo", ";", "git", "push"])),
+        );
+        assert_eq!(client.last_push_command("t1"), None);
+        client.note_push_command("t1", "foreground", Some(&argv(&["git", "push", "-q"])));
+        assert!(client.last_push_command("t1").is_some());
+    }
+
+    #[test]
+    fn push_commands_are_recognized_from_argv_and_titles() {
+        for words in [
+            vec!["git", "push"],
+            vec![
+                "/usr/bin/git",
+                "-C",
+                "../wt",
+                "-c",
+                "x=y",
+                "push",
+                "-u",
+                "origin",
+                "feat",
+            ],
+            vec!["gh", "pr", "create", "--fill"],
+        ] {
+            assert!(is_push_command(&words), "{words:?}");
+        }
+        for title in [
+            "cd ../wt && git push -q",
+            "GIT_TRACE=1 git push",
+            "make test; gh pr create --fill",
+        ] {
+            let words = title_words(title);
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            assert!(is_push_command(&refs), "{title}");
+        }
+        for words in [
+            vec!["git", "commit", "-m", "push", "it"],
+            vec!["git", "-C", "push", "status"],
+            vec!["gh", "pr", "view"],
+            vec!["zsh", "-l"],
+            vec!["echo", "git", "push"],
+        ] {
+            assert!(!is_push_command(&words), "{words:?}");
+        }
+        for title in [
+            "git commit -m 'fix: git push hook' && echo done",
+            r"echo a\; git push",
+            r"echo \; git push",
+            r#"echo "a\"; git push""#,
+        ] {
+            let words = title_words(title);
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            assert!(!is_push_command(&refs), "not a command: {title}");
+        }
+        let words = title_words(r"echo a\\; git push");
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        assert!(
+            is_push_command(&refs),
+            "an escaped backslash does not escape `;`"
+        );
     }
 }

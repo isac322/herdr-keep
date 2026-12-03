@@ -1394,7 +1394,12 @@ pub fn prepare_thread_workspace(
         } else {
             vec!["claude".into()]
         }),
-        "codex" => Some(vec!["codex".into(), "--no-daemon".into()]),
+        "codex" => Some(
+            ["codex".to_string(), "--no-daemon".to_string()]
+                .into_iter()
+                .chain(crate::workers::pending_prs::codex_git_hook_args(app_home))
+                .collect(),
+        ),
         "agy" => Some(vec!["agy".into()]),
         "omp" => Some(vec!["omp".into()]),
         "omo" => Some(vec!["omo".into()]),

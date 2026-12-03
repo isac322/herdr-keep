@@ -12,7 +12,11 @@ use crate::store::{now_ms, MutationPolicy, Store};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::git_cmd::run_git_async;
 use crate::workers::git_pr::GitPrWorker;
-use crate::workers::pending_prs::{summarize_pending, TabPendingSummary};
+use crate::workers::git_pr::PUSH_REFLOG_MAX_AGE_MS;
+use crate::workers::pending_prs::{
+    parse_worktree_heads, pick_push_tab, summarize_pending, ObservedPush, PushRecord,
+    PushTabCandidate, TabPendingSummary, PUSH_LABEL_PREFIX,
+};
 use crate::workers::reconciler::{
     delete_local_thread_locked, normalize_pane_status, reconcile_local_once,
     resume_local_thread_locked, sync_tab_settled_in_doc_value, unload_local_thread_locked,
@@ -95,6 +99,227 @@ fn is_pane_busy(pane: &CorePane, terminals: &BTreeMap<String, CoreTerminal>) -> 
         s.as_str(),
         "working" | "pending_approval" | "awaiting_input"
     )
+}
+
+/// A push not judged this long after it was read (core away, git failing) is dropped rather than credited to
+/// whoever sits in the checkout by then.
+const PUSH_JUDGE_WINDOW_MS: i64 = 30_000;
+/// A push command still open after this long is a missed end event, not a push that is still running.
+const PUSH_COMMAND_MAX_MS: i64 = 10 * 60 * 1000;
+/// How far a `pre-push` hook label may precede (slow push) or follow (clock skew) the reflog entry it matches.
+/// Kept short: a label from a rejected push must not hide a later successful push of the same commit.
+const HOOK_CLAIM_BEFORE_MS: i64 = 2 * 60 * 1000;
+const HOOK_CLAIM_AFTER_MS: i64 = 60_000;
+
+async fn git_common_dir(cwd: &str) -> Option<String> {
+    let out = run_git_async(
+        Some(Path::new(cwd)),
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        Duration::from_secs(5),
+    )
+    .await
+    .ok()
+    .filter(|o| o.status.success())?;
+    Some(canonical_existing_path_for_compare(
+        String::from_utf8_lossy(&out.stdout).trim(),
+    ))
+}
+
+/// Ties pushes seen in remote-tracking reflogs to the tab that made them and records them as pending PRs.
+/// Pushes a managed tab's `pre-push` hook claimed (exactly, by terminal) are skipped, whether its label is
+/// already ingested or still on the terminal. Pushes that could not be judged yet are retried briefly.
+async fn attribute_observed_pushes(
+    store: &Store,
+    core_client: &CoreClient,
+    git_pr: &GitPrWorker,
+    tab_locks: &TabLockRegistry,
+) {
+    let now = now_ms();
+    let pushes: Vec<ObservedPush> = git_pr
+        .take_observed_pushes()
+        .into_iter()
+        .filter(|p| {
+            p.at >= now - PUSH_REFLOG_MAX_AGE_MS
+                && (p.owner.is_some() || now - p.observed_at <= PUSH_JUDGE_WINDOW_MS)
+        })
+        .collect();
+    if pushes.is_empty() || !pending_prs_needed(&store.get_settings_map().unwrap_or_default()) {
+        return;
+    }
+    let snap = core_client.snapshot().await;
+    if !snap.connected {
+        git_pr.requeue_observed_pushes(
+            pushes
+                .into_iter()
+                .map(|p| ObservedPush {
+                    deferred: true,
+                    ..p
+                })
+                .collect(),
+        );
+        return;
+    }
+    let threads = store.list_threads().unwrap_or_default();
+    let recorded = store.list_pending_prs().unwrap_or_default();
+    // Per tab, its panes with a live terminal: (directory, busy since, push-command window). A pane without a
+    // running terminal (dormant) cannot have pushed. A busy pane whose start the core did not report gives no
+    // busy evidence: it cannot be shown to have been working when the push happened.
+    type PaneEvidence = (String, Option<i64>, Option<(i64, i64)>);
+    let mut tabs: Vec<(String, i64, Vec<PaneEvidence>)> = Vec::new();
+    let mut managed_terms = Vec::new();
+    for sp in snap.spaces.iter().filter(|sp| sp.machine.is_none()) {
+        for tab in &sp.tabs {
+            let Some(thread) = threads.get(&tab.id) else {
+                continue;
+            };
+            let mut panes = Vec::new();
+            for p in snap.panes.iter().filter(|p| p.tab == tab.id) {
+                let Some(addr) = p.terminal.as_deref() else {
+                    continue;
+                };
+                managed_terms.push(addr);
+                let Some(term) = snap
+                    .terminals
+                    .get(addr)
+                    .filter(|t| t.term_state != "finished")
+                else {
+                    continue;
+                };
+                // The terminal's live directory (its foreground program's), else the layout's pane folder.
+                let cwd = canonical_existing_path_for_compare(if term.cwd.is_empty() {
+                    &p.cwd
+                } else {
+                    &term.cwd
+                });
+                if cwd.is_empty() {
+                    continue;
+                }
+                let window = core_client.last_push_command(addr).map(|(start, end)| {
+                    (
+                        start,
+                        end.unwrap_or_else(|| now.min(start + PUSH_COMMAND_MAX_MS)),
+                    )
+                });
+                let busy_since = is_pane_busy(p, &snap.terminals)
+                    .then_some(term.working_since)
+                    .flatten();
+                panes.push((cwd, busy_since, window));
+            }
+            if !panes.is_empty() {
+                tabs.push((tab.id.clone(), thread.created_at, panes));
+            }
+        }
+    }
+    // Hook labels a managed tab has yet to ingest; an unattached terminal's stale label never counts.
+    let hook_claims: Vec<PushRecord> = managed_terms
+        .iter()
+        .filter_map(|a| snap.terminals.get(*a))
+        .flat_map(|t| &t.labels)
+        .filter(|(k, _)| k.starts_with(PUSH_LABEL_PREFIX))
+        .filter_map(|(_, v)| serde_json::from_str::<PushRecord>(v).ok())
+        .collect();
+    let mut worktrees: BTreeMap<String, Option<Vec<(String, String)>>> = BTreeMap::new();
+    let mut cwd_repos: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut retry = Vec::new();
+    for mut push in pushes {
+        // Already recorded by the `pre-push` hook: a saved row or a label still waiting to be ingested, from
+        // around this push. An older claim (a rejected push) does not hide this one from another tab.
+        let near =
+            |at: i64| at >= push.at - HOOK_CLAIM_BEFORE_MS && at <= push.at + HOOK_CLAIM_AFTER_MS;
+        let already = recorded.iter().any(|r| {
+            r.repo == push.repo
+                && r.branch == push.branch
+                && r.shas.contains(&push.sha)
+                && near(r.last_pushed_at)
+        }) || hook_claims.iter().any(|r| {
+            r.repo == push.repo && r.branch == push.branch && r.sha == push.sha && near(r.at)
+        });
+        if already {
+            continue;
+        }
+        let tab_id = match push.owner.clone() {
+            Some(owner) => owner,
+            None => {
+                if !worktrees.contains_key(&push.common_dir) {
+                    let git_dir = format!("--git-dir={}", push.common_dir);
+                    let heads = run_git_async(
+                        Some(Path::new(&push.common_dir)),
+                        &[&git_dir, "worktree", "list", "--porcelain"],
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| {
+                        parse_worktree_heads(&String::from_utf8_lossy(&o.stdout))
+                            .into_iter()
+                            .map(|(path, head)| (canonical_existing_path_for_compare(&path), head))
+                            .collect()
+                    });
+                    worktrees.insert(push.common_dir.clone(), heads);
+                }
+                let Some(heads) = worktrees[&push.common_dir].clone() else {
+                    push.deferred = true;
+                    retry.push(push);
+                    continue;
+                };
+                // Only panes in this repository count, and only their own busy/push signals: an independent
+                // repository nested inside a checkout is not one of its worktrees, and a push command in another
+                // repository says nothing about this push.
+                let repo = canonical_existing_path_for_compare(&push.common_dir);
+                let mut in_repo = Vec::new();
+                for (tab_id, created_at, panes) in &tabs {
+                    let mut cand = PushTabCandidate {
+                        tab_id: tab_id.clone(),
+                        created_at: *created_at,
+                        cwds: Vec::new(),
+                        busy: false,
+                        push_command: None,
+                    };
+                    for (cwd, busy_since, window) in panes {
+                        if !cwd_repos.contains_key(cwd) {
+                            cwd_repos.insert(cwd.clone(), git_common_dir(cwd).await);
+                        }
+                        if cwd_repos[cwd].as_deref() != Some(repo.as_str()) {
+                            continue;
+                        }
+                        cand.cwds.push(cwd.clone());
+                        // Only an agent already working when the push happened (reflog time is floored to the
+                        // second) can have made it; one that started afterwards did not.
+                        cand.busy |= busy_since.is_some_and(|s| s <= push.at + 1_000);
+                        cand.push_command = cand.push_command.max(*window);
+                    }
+                    if !cand.cwds.is_empty() {
+                        in_repo.push(cand);
+                    }
+                }
+                // A deferred push (core away, git failing) needs evidence from the time; sitting in the
+                // checkout now is not enough. Neither may a lone tab take a commit a hook claim already names (a
+                // slow push can outlast the claim window); another tab needs a push command or a busy agent.
+                // Ambiguous: credit nobody rather than settle an unrelated tab.
+                let claimed = recorded.iter().any(|r| {
+                    r.repo == push.repo && r.branch == push.branch && r.shas.contains(&push.sha)
+                });
+                let lone_wins = !claimed && !push.deferred;
+                let Some(tab_id) = pick_push_tab(&push.sha, push.at, &heads, &in_repo, lone_wins)
+                else {
+                    continue;
+                };
+                tab_id
+            }
+        };
+        let Some(_guard) = tab_locks.try_lock(&tab_id) else {
+            push.owner = Some(tab_id);
+            retry.push(push);
+            continue;
+        };
+        if let Err(e) =
+            store.record_pending_push(&tab_id, &push.repo, &push.branch, &push.sha, push.at)
+        {
+            tracing::warn!(error = %e, tab_id, "failed to record observed push");
+        }
+    }
+    git_pr.requeue_observed_pushes(retry);
 }
 
 fn prune_single_prunable_worktree_admin(main_repo: &str, top_path: &str) -> bool {
@@ -971,6 +1196,8 @@ pub fn spawn_background_loop(
                 let s_due = outcome.shell_cleanup_due_at;
                 let m_due = outcome.missing_prune_due_at;
                 let lc_due = outcome.live_claim_due_at;
+                // After the reconcile ingested `pre-push` hook labels, so hook-recorded pushes are skipped.
+                attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
                 let dl = evaluate_deadlines_with_ctx(
                     &store,
                     &core_client,
@@ -1050,6 +1277,10 @@ pub fn spawn_background_loop(
                 }
                 _ = wake_notify.notified() => {
                     trigger = "wake";
+                    next_force_git = false;
+                }
+                _ = git_pr.push_notify.notified() => {
+                    trigger = "git_push";
                     next_force_git = false;
                 }
                 ev = core_rx.recv() => {
@@ -2304,5 +2535,128 @@ mod tests {
         assert_eq!(store.clear_finished_pending_prs("tb-x", 0).unwrap(), 0);
         store.delete_thread("tb-x").unwrap();
         assert!(store.list_pending_prs().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reflog_push_goes_to_the_worktree_tab_unless_the_hook_already_named_another() {
+        use crate::protocol::domain::ThreadRecord;
+
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "QA")
+                .env("GIT_AUTHOR_EMAIL", "qa@example.com")
+                .env("GIT_COMMITTER_NAME", "QA")
+                .env("GIT_COMMITTER_EMAIL", "qa@example.com")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "feat"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let repo_dir = repo.to_string_lossy().to_string();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let tab = |id: &str, term: &str| json!({ "id": id, "name": id, "root": { "id": format!("p-{id}"), "type": "block", "content": { "terminal": term } } });
+        // A claim from moments before the push, as the hook stamps it while git is still pushing.
+        let hook_label = json!({ "repo": "github.com/o/r", "branch": "feat", "sha": sha, "at": now_ms() - 2_000 })
+            .to_string();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": repo_dir, "tabs": [
+                tab("tb-wt", "t-wt"), tab("tb-hook", "t-hook")
+            ] }] }),
+            vec![
+                json!({ "address": "t-wt", "status": "idle", "term_state": "live", "cwd": repo_dir }),
+                json!({ "address": "t-hook", "status": "idle", "term_state": "live",
+                        "cwd": elsewhere.to_string_lossy(), "labels": { "keep.push.1-1-0": hook_label } }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let now = now_ms();
+        for id in ["tb-wt", "tb-hook"] {
+            store
+                .upsert_thread(&ThreadRecord {
+                    id: id.into(),
+                    space_id: "sp1".into(),
+                    title: id.into(),
+                    created_at: now - 60_000,
+                    updated_at: now,
+                    last_activity_at: now,
+                    last_status: "idle".into(),
+                    dormant_pane_synced: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let git_pr = GitPrWorker::new(
+            Arc::clone(&store),
+            EventBus::new(16),
+            Arc::new(|| "core-local".into()),
+        );
+        let push = |branch: &str| ObservedPush {
+            common_dir: repo.join(".git").to_string_lossy().to_string(),
+            repo: "github.com/o/r".into(),
+            branch: branch.into(),
+            sha: sha.clone(),
+            at: now,
+            observed_at: now,
+            owner: None,
+            deferred: false,
+        };
+        let tab_locks = TabLockRegistry::new();
+
+        // The hook's label for this push is still on tb-hook's terminal (not ingested yet): the lone tab in
+        // the pushed worktree must not be credited as well.
+        git_pr.requeue_observed_pushes(vec![push("feat")]);
+        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+        assert!(store.list_pending_prs().unwrap().is_empty());
+
+        // Without a hook record, the push goes to the tab working in the worktree at the pushed commit.
+        git_pr.requeue_observed_pushes(vec![push("feat-2")]);
+        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+        let rows = store.list_pending_prs().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].tab_id.as_str(), rows[0].branch.as_str()),
+            ("tb-wt", "feat-2")
+        );
+
+        // A slow push: the hook's saved claim for tb-hook is older than the claim window. The lone tab at the
+        // pushed commit still does not take it without a push command or busy agent of its own.
+        store
+            .record_pending_push(
+                "tb-hook",
+                "github.com/o/r",
+                "feat-3",
+                &sha,
+                now - 10 * 60_000,
+            )
+            .unwrap();
+        git_pr.requeue_observed_pushes(vec![push("feat-3")]);
+        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+        let tabs: Vec<String> = store
+            .list_pending_prs()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.branch == "feat-3")
+            .map(|r| r.tab_id)
+            .collect();
+        assert_eq!(tabs, vec!["tb-hook".to_string()]);
     }
 }
