@@ -47,6 +47,11 @@ pub struct ReconcileState {
     pub tombstone_prune_grace_ms: i64,
     pub prior_agent_by_term: HashMap<String, String>,
     pub shell_idle_since_by_term: HashMap<String, i64>,
+    pub turn_obs_by_term: HashMap<String, TermTurnObs>,
+    /// When this reconciler started observing terminals. Terminals created later are seeded from
+    /// their creation state (turn 0, idle), so a first prompt that completes before the first
+    /// sample still counts.
+    pub turn_obs_since_ms: i64,
     pub first_missing_at_by_tab: HashMap<String, i64>,
     pub live_claim_checked_at: HashMap<String, (i64, u32)>,
     pub did_startup_reclaim: bool,
@@ -63,6 +68,8 @@ impl Default for ReconcileState {
             tombstone_prune_grace_ms: 30_000,
             prior_agent_by_term: HashMap::new(),
             shell_idle_since_by_term: HashMap::new(),
+            turn_obs_by_term: HashMap::new(),
+            turn_obs_since_ms: crate::store::now_ms(),
             first_missing_at_by_tab: HashMap::new(),
             live_claim_checked_at: HashMap::new(),
             did_startup_reclaim: false,
@@ -316,6 +323,119 @@ pub fn evaluate_tab_live(
         max_turn,
         best_agent,
     }
+}
+
+/// Last observed agent turn state of one terminal, used to detect turn starts per terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermTurnObs {
+    turn: i64,
+    status: String,
+    created_ms: Option<i64>,
+    /// The run in progress was already counted (at its working edge, or because it was running
+    /// when first seen), so the turn counter bump that herdr-core reports when it completes is
+    /// not a second start.
+    run_counted: bool,
+    /// When the terminal was first found missing from the core snapshot, if it is missing now.
+    missing_since: Option<i64>,
+}
+
+/// How long a terminal's turn observation outlives its absence from the core snapshot, counted
+/// from the first reconcile that finds it missing. A failed `terminal.list` can publish an empty
+/// terminal map; when the same terminal comes back, its old observation must still be there or it
+/// would be seeded from turn 0 and report its past completions again.
+const TURN_OBS_ABSENT_GRACE_MS: i64 = 10 * 60_000;
+
+/// Compares the turn state of every live terminal in a tab with its previous observation and
+/// reports whether any of them started a new agent turn, plus the observations to record once
+/// the thread update commits (so a failed write retries the same edge on the next tick).
+/// Tracking each terminal keeps a prompt in one pane visible even when another pane outranks it
+/// in the tab summary.
+///
+/// herdr-core advances a terminal's turn counter when a turn completes. A run counts once: at
+/// its working edge (from a non-busy state, after the terminal has finished at least one turn),
+/// or else when its completion advances the counter. A freshly started agent may report working
+/// while it restores its session before finishing any turn, so its first prompt counts when that
+/// prompt completes. A terminal created after `observing_since_ms` is compared against its
+/// creation state (turn 0, idle), so that first prompt counts even if it completes before the
+/// first sample. Any other first observation only sets the baseline, and so does a restart at the
+/// same address (new creation time or a turn counter that went backwards).
+pub fn detect_turn_starts(
+    tab_panes: &[&CorePane],
+    terms: &BTreeMap<String, CoreTerminal>,
+    obs: &HashMap<String, TermTurnObs>,
+    observing_since_ms: i64,
+) -> (bool, Vec<(String, TermTurnObs)>) {
+    let is_busy = |s: &str| matches!(s, "working" | "pending_approval" | "awaiting_input");
+    let mut started = false;
+    let mut next = Vec::new();
+    for p in tab_panes {
+        let Some((addr, term)) = p
+            .terminal
+            .as_deref()
+            .and_then(|addr| terms.get(addr).map(|t| (addr, t)))
+        else {
+            continue;
+        };
+        if term.term_state == "finished" {
+            continue;
+        }
+        let status = normalize_pane_status(Some(p), Some(term));
+        let created_since_observing = term
+            .created_ms
+            .is_some_and(|created| created >= observing_since_ms);
+        let seeded;
+        let prev = match obs
+            .get(addr)
+            .filter(|prev| prev.created_ms == term.created_ms && term.turn >= prev.turn)
+        {
+            Some(prev) => Some(prev),
+            // A terminal created while observing has only ever been at its creation state.
+            None if created_since_observing => {
+                seeded = TermTurnObs {
+                    turn: 0,
+                    status: "idle".into(),
+                    created_ms: term.created_ms,
+                    run_counted: false,
+                    missing_since: None,
+                };
+                Some(&seeded)
+            }
+            None => None,
+        };
+        let run_counted = match prev {
+            Some(prev) => {
+                let finished_a_turn = prev.turn > 0
+                    || matches!(prev.status.as_str(), "completed" | "plan_ready" | "failed");
+                let edge = status == "working" && finished_a_turn && !is_busy(&prev.status);
+                // Completions since the last sample, minus the one that ends an already counted run.
+                let completions = term.turn - prev.turn;
+                let uncounted = completions - i64::from(prev.run_counted && completions > 0);
+                started |= edge || uncounted > 0;
+                if completions > 0 {
+                    // The counted run ended; only a run that started since then is counted.
+                    edge
+                } else {
+                    // Going idle without a completion (startup restore, interrupt) ends the run.
+                    edge || (prev.run_counted && status != "idle")
+                }
+            }
+            // A terminal that predates observation (daemon restart) only sets a baseline. A run
+            // already going is treated as counted so its completion is not reported again; at
+            // turn 0 nothing has completed yet, so that run is the first prompt and still counts.
+            None => is_busy(&status) && term.turn > 0,
+        };
+        next.push((
+            addr.to_string(),
+            TermTurnObs {
+                turn: term.turn,
+                status,
+                created_ms: term.created_ms,
+                run_counted,
+                missing_since: None,
+            },
+        ));
+    }
+    (started, next)
 }
 
 fn extract_live_pane_title(
@@ -1290,6 +1410,13 @@ pub async fn reconcile_local_once(
         state
             .shell_idle_since_by_term
             .retain(|addr, _| snap.terminals.contains_key(addr));
+        state.turn_obs_by_term.retain(|addr, o| {
+            if snap.terminals.contains_key(addr) {
+                o.missing_since = None;
+                return true;
+            }
+            now - *o.missing_since.get_or_insert(now) < TURN_OBS_ABSENT_GRACE_MS
+        });
 
         let mut panes_by_tab: HashMap<String, Vec<&CorePane>> = HashMap::new();
         for p in &snap.panes {
@@ -1593,6 +1720,13 @@ pub async fn reconcile_local_once(
                 };
 
                 let live_sum = evaluate_tab_live(&cur_panes, &tab_snap.terminals, tab, now);
+                let (turn_started, turn_obs) =
+                    detect_turn_starts(
+                        &cur_panes,
+                        &tab_snap.terminals,
+                        &state.turn_obs_by_term,
+                        state.turn_obs_since_ms,
+                    );
                 let cur_tab_name = tab.name.trim().to_string();
                 let live_pane_title =
                     extract_live_pane_title(&cur_panes, &tab_snap.terminals, &sp.folder);
@@ -1792,6 +1926,7 @@ pub async fn reconcile_local_once(
                                     Some(live_sum.activity.clone())
                                 },
                                 max_turn: live_sum.max_turn,
+                                turn_started,
                                 has_live_term,
                                 has_dormant_pane: dormant_pane.is_some(),
                                 has_keep_dormant,
@@ -1822,6 +1957,7 @@ pub async fn reconcile_local_once(
 
                 match tx_res {
                     Ok((rec, ev_opt)) => {
+                        state.turn_obs_by_term.extend(turn_obs);
                         if ev_opt.is_some() {
                             threads_written += 1;
                         }
@@ -5020,6 +5156,112 @@ pub async fn delete_local_thread_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detect_turn_starts_tracks_each_terminal() {
+        let pane = |id: &str, addr: &str| CorePane {
+            pane: id.into(),
+            tab: "tab".into(),
+            terminal: Some(addr.into()),
+            ..Default::default()
+        };
+        let term = |status: &str, turn: i64| CoreTerminal {
+            status: status.into(),
+            term_state: "live".into(),
+            turn,
+            created_ms: Some(1),
+            ..Default::default()
+        };
+        let (pa, pb) = (pane("pa", "ta"), pane("pb", "tb"));
+        let panes = [&pa, &pb];
+        let mut obs = HashMap::new();
+        // These terminals predate observation (created_ms 1 < 10), like after a daemon restart.
+        const SINCE: i64 = 10;
+        let terms = |a: CoreTerminal, b: CoreTerminal| {
+            BTreeMap::from([("ta".to_string(), a), ("tb".to_string(), b)])
+        };
+        // Detects, then records the observations as a committed thread update would.
+        let mut step = |a: CoreTerminal, b: CoreTerminal| {
+            let (started, next) = detect_turn_starts(&panes, &terms(a, b), &obs, SINCE);
+            obs.extend(next);
+            started
+        };
+
+        // First sighting only sets the baseline, even mid-run.
+        assert!(!step(term("completed", 4), term("idle", 0)));
+        // A prompt after a finished turn counts as soon as the run starts.
+        assert!(step(term("working", 4), term("idle", 0)));
+        // The same run continuing, or pausing for approval and resuming, is not a new turn.
+        assert!(!step(term("working", 4), term("idle", 0)));
+        assert!(!step(term("pending_approval", 4), term("idle", 0)));
+        assert!(!step(term("working", 4), term("idle", 0)));
+        // A freshly started agent going working (session restore) is not a turn yet...
+        assert!(!step(term("pending_approval", 4), term("working", 0)));
+        // ...but its turn counter moving is, even while pane A outranks it as blocked.
+        assert!(step(term("pending_approval", 4), term("completed", 1)));
+        // After that, pane B's next run counts immediately...
+        assert!(!step(term("pending_approval", 4), term("idle", 1)));
+        assert!(step(term("pending_approval", 4), term("working", 1)));
+        // ...and the counter bump herdr-core reports when that run completes is the same run.
+        assert!(!step(term("pending_approval", 4), term("completed", 2)));
+        // Finished terminals are ignored.
+        let mut done = term("working", 9);
+        done.term_state = "finished".into();
+        assert!(!step(done, term("completed", 2)));
+
+        // A terminal restarted at the same address starts a fresh baseline, whether the restart
+        // shows as a new creation time or as a turn counter that went backwards.
+        let mut restarted = term("working", 2);
+        restarted.created_ms = Some(2);
+        assert!(!step(term("completed", 4), restarted));
+        assert!(!step(term("completed", 4), term("idle", 2)));
+        assert!(!step(term("completed", 4), term("working", 0)));
+        // At turn 0 a run in progress is the first prompt, so its completion counts even when the
+        // prompt began before the first sample.
+        assert!(step(term("completed", 4), term("completed", 1)));
+
+        // Two runs completing between samples: the second one counts even though the first was
+        // already counted at its working edge.
+        assert!(step(term("working", 4), term("completed", 1)));
+        assert!(step(term("completed", 6), term("completed", 1)));
+
+        // A run already going at turn > 0 when first seen (daemon restart) is not counted again
+        // when it completes.
+        let (_, seen) = detect_turn_starts(
+            &panes,
+            &terms(term("working", 5), term("idle", 1)),
+            &HashMap::new(),
+            SINCE,
+        );
+        let seen: HashMap<_, _> = seen.into_iter().collect();
+        let completed = terms(term("completed", 6), term("idle", 1));
+        assert!(!detect_turn_starts(&panes, &completed, &seen, SINCE).0);
+
+        // A terminal created while observing (restored after a snooze) is compared with its
+        // creation state, so a first prompt that completed before the first sample still counts,
+        // while a resumed session that is merely idle or restoring does not.
+        let fresh = |status: &str, turn: i64| CoreTerminal {
+            created_ms: Some(SINCE + 5),
+            ..term(status, turn)
+        };
+        let first = |t: CoreTerminal| {
+            detect_turn_starts(
+                &panes[1..],
+                &terms(term("idle", 1), t),
+                &HashMap::new(),
+                SINCE,
+            )
+            .0
+        };
+        assert!(first(fresh("completed", 1)));
+        assert!(!first(fresh("idle", 0)));
+        assert!(!first(fresh("working", 0)));
+
+        // Until the observations are recorded, the same edge is reported again.
+        let edge = terms(term("working", 6), term("completed", 1));
+        assert!(detect_turn_starts(&panes, &edge, &obs, SINCE).0);
+        assert!(detect_turn_starts(&panes, &edge, &obs, SINCE).0);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

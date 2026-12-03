@@ -63,6 +63,7 @@ import {
   syncHostChrome,
   sweepUiFlightHints,
   markTabSeen,
+  dismissWokeOnNewTurn,
   getDaemonStatus,
   getDaemonPeers,
   sortTrackedPrs,
@@ -324,7 +325,7 @@ export default class KeepHeader extends View {
         Object.entries(st.threads || {})
           .map(
             ([id, m]) =>
-              `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}`
+              `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.turnStarts || 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}`
           )
           .join(";"),
       ].join("||");
@@ -357,6 +358,10 @@ export default class KeepHeader extends View {
           if (!chromeRes?.suppressMarkSeen && curTabForSeen && getState().threads?.[curTabForSeen]?.unread) {
             markTabSeen(curTabForSeen);
           }
+          // Only the host's real focus counts: `tab.active` is per workspace, so a hidden
+          // workspace's selected tab is not being looked at. While focus is in transition,
+          // treat every tab as unfocused so baselines keep up.
+          dismissWokeOnNewTurn(chromeRes?.suppressMarkSeen ? null : f?.tab || null);
           c2?.notify?.();
         });
       } else if (!fRetain?.tabId && !this._focusHoldActive && this._cancelFocusRetainTimer) {

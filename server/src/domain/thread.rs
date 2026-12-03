@@ -412,6 +412,9 @@ pub struct ThreadState {
     pub dormant: DormantState,
     pub seen_turn: i64,
     pub last_turn: i64,
+    /// Count of agent turn starts detected per terminal. Clients compare it while a woken tab is
+    /// focused to dismiss the woke alert once the user starts a new turn there.
+    pub turn_starts: i64,
     pub unread: bool,
     pub snapshot: Option<ThreadSnapshot>,
     pub last_known_agent: Option<String>,
@@ -444,6 +447,7 @@ impl ThreadState {
             dormant: DormantState::Live,
             seen_turn: 0,
             last_turn: 0,
+            turn_starts: 0,
             unread: false,
             snapshot: None,
             last_known_agent: None,
@@ -594,6 +598,7 @@ impl ThreadState {
             dormant,
             seen_turn,
             last_turn: rec.last_turn,
+            turn_starts: rec.turn_starts,
             unread,
             snapshot: rec.snapshot.clone(),
             last_known_agent: rec.last_known_agent.clone(),
@@ -727,6 +732,7 @@ impl ThreadState {
             archived_at,
             seen_turn: self.seen_turn,
             last_turn: self.last_turn,
+            turn_starts: self.turn_starts,
             unread: self.unread,
             unloaded,
             unloaded_at,
@@ -784,6 +790,9 @@ pub struct RuntimeTickInput {
     pub tab_active: bool,
     pub live_activity: Option<ActivityState>,
     pub max_turn: i64,
+    /// A terminal in this tab started a new agent turn since the reconciler last observed it.
+    /// Computed per terminal, so a turn in one pane is not hidden by another pane's status.
+    pub turn_started: bool,
     pub has_live_term: bool,
     pub has_dormant_pane: bool,
     pub has_keep_dormant: bool,
@@ -898,6 +907,7 @@ fn fields_semantically_equal(a: &ThreadState, b: &ThreadState) -> bool {
         && a.dormant == b.dormant
         && a.seen_turn == b.seen_turn
         && a.last_turn == b.last_turn
+        && a.turn_starts == b.turn_starts
         && a.unread == b.unread
         && a.snapshot == b.snapshot
         && a.last_known_agent == b.last_known_agent
@@ -1302,6 +1312,9 @@ pub fn apply_event(
 
             // Archived threads ignore background activity / unread / auto-wake transitions.
             if !is_archived {
+                if tick.turn_started {
+                    next.turn_starts = next.turn_starts.saturating_add(1);
+                }
                 if let Some(live_act) = tick.live_activity {
                     let sig_anchor = live_act.active_anchor();
                     // Check shelf active anchor / auto-unsettle / snooze auto-wake
@@ -2075,6 +2088,47 @@ mod tests {
                 woke_from_snooze: false
             }
         ));
+    }
+
+    #[test]
+    fn runtime_tick_counts_reported_turn_starts_without_touching_the_woke_alert() {
+        let mut woke = ThreadState::new_default("tb-woke", 100);
+        woke.activity = ActivityState::Done;
+        woke.shelf = ShelfState::Active {
+            woke_from_snooze: true,
+        };
+        let tick = |st: &ThreadState, turn_started| {
+            apply_event(
+                st,
+                ThreadEvent::RuntimeTick(RuntimeTickInput {
+                    live_activity: Some(ActivityState::Done),
+                    turn_started,
+                    ..Default::default()
+                }),
+                &ctx(300),
+            )
+            .unwrap()
+        };
+
+        let quiet = tick(&woke, false);
+        assert!(!quiet.changed);
+        assert_eq!(quiet.next.turn_starts, 0);
+        let started = tick(&woke, true);
+        assert!(started.changed);
+        assert_eq!(started.next.turn_starts, 1);
+        // Dismissal is the focused client's call; the daemon keeps the alert.
+        assert!(matches!(
+            started.next.shelf,
+            ShelfState::Active {
+                woke_from_snooze: true
+            }
+        ));
+        assert_eq!(tick(&started.next, true).next.turn_starts, 2);
+        // The counter survives the record round trip the store and wire use.
+        assert_eq!(
+            ThreadState::from_record(&started.next.to_record()).turn_starts,
+            1
+        );
     }
 
     #[test]
