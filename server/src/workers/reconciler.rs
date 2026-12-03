@@ -5174,6 +5174,23 @@ mod tests {
         // prompt began before the first sample.
         assert!(step(term("completed", 4), term("completed", 1)));
 
+        // Two runs completing between samples: the second one counts even though the first was
+        // already counted at its working edge.
+        assert!(step(term("working", 4), term("completed", 1)));
+        assert!(step(term("completed", 6), term("completed", 1)));
+
+        // A run already going at turn > 0 when first seen (daemon restart) is not counted again
+        // when it completes.
+        let (_, seen) = detect_turn_starts(
+            &panes,
+            &terms(term("working", 5), term("idle", 1)),
+            &HashMap::new(),
+        );
+        let seen: HashMap<_, _> = seen.into_iter().collect();
+        assert!(
+            !detect_turn_starts(&panes, &terms(term("completed", 6), term("idle", 1)), &seen).0
+        );
+
         // Until the observations are recorded, the same edge is reported again.
         let edge = terms(term("working", 6), term("completed", 1));
         assert!(detect_turn_starts(&panes, &edge, &obs).0);
