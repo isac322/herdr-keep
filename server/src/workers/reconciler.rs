@@ -35,7 +35,7 @@ use crate::workers::sessions::{
     read_session_jsonl_title, SessionDiscoveryFilter,
 };
 use futures_util::future::join_all;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -2793,7 +2793,7 @@ pub fn build_resume_command(snapshot: &ThreadSnapshot, app_home: &Path) -> Vec<S
 
 fn random_hex_id(prefix: &str) -> String {
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     let mut s = String::with_capacity(prefix.len() + 32);
     s.push_str(prefix);
     for b in bytes {

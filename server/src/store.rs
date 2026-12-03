@@ -810,7 +810,7 @@ impl Store {
             return Ok(val);
         }
         let mut bytes = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
         let generated = hex::encode(bytes);
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('core_id', ?1)",
