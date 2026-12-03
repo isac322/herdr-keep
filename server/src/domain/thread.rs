@@ -1303,16 +1303,20 @@ pub fn apply_event(
             // Archived threads ignore background activity / unread / auto-wake transitions.
             if !is_archived {
                 // A new turn (a fresh run from a non-busy state, or a higher turn counter) on a
-                // thread that was already woken means the user re-engaged it: drop the woke alert.
+                // woken thread whose tab is active means the user re-engaged it: drop the woke
+                // alert. Background tabs keep it, so a snooze-expiry auto-resume that reports
+                // Working, or an unattended run that bumps the turn, still leaves the alert up.
                 // Same-tick snooze->woke transitions are excluded because `state.shelf` is Snoozed.
-                if matches!(
-                    state.shelf,
-                    ShelfState::Active {
-                        woke_from_snooze: true
-                    }
-                ) && ((matches!(tick.live_activity, Some(ActivityState::Working { .. }))
-                    && !state.activity.is_busy_for_archive())
-                    || tick.max_turn > state.last_turn)
+                if tick.tab_active
+                    && matches!(
+                        state.shelf,
+                        ShelfState::Active {
+                            woke_from_snooze: true
+                        }
+                    )
+                    && ((matches!(tick.live_activity, Some(ActivityState::Working { .. }))
+                        && !state.activity.is_busy_for_archive())
+                        || tick.max_turn > state.last_turn)
                 {
                     next.shelf = ShelfState::Active {
                         woke_from_snooze: false,
@@ -2109,19 +2113,22 @@ mod tests {
                 msg: None,
             })
         };
-        let tick = |st: &ThreadState, live_activity, max_turn, now| {
+        let tick_on = |st: &ThreadState, live_activity, max_turn, now, tab_active| {
             apply_event(
                 st,
                 ThreadEvent::RuntimeTick(RuntimeTickInput {
                     live_activity,
                     max_turn,
-                    tab_active: true,
+                    tab_active,
                     ..Default::default()
                 }),
                 &ctx(now),
             )
             .unwrap()
             .next
+        };
+        let tick = |st: &ThreadState, live_activity, max_turn, now| {
+            tick_on(st, live_activity, max_turn, now, true)
         };
         let is_woke = |st: &ThreadState| {
             matches!(
