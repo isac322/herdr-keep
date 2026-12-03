@@ -60,6 +60,7 @@ import {
   flushDaemonRpcOutbox,
   flushDaemonRpcActions,
   syncToastTimer,
+  syncSessionNotices,
   syncHostChrome,
   sweepUiFlightHints,
   markTabSeen,
@@ -300,6 +301,7 @@ export default class KeepHeader extends View {
       flushDaemonRpcOutbox(cx);
       flushDaemonRpcActions(cx);
       syncToastTimer(cx);
+      syncSessionNotices();
       const dStatus = getDaemonStatus();
       const dPeers = getDaemonPeers();
       const fRetain = shared("keep.focusRetain") as Record<string, any> | null;

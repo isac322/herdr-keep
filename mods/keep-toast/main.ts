@@ -1,24 +1,46 @@
 import { View, div, image } from "gpui-kit";
 import type { Context, Element } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, run, checking } from "herdr";
-import { C, UI, createViewScope, isRecentKeepDocWrite } from "../../src/keep_core.ts";
-import type { ViewScope } from "../../src/keep_types.ts";
+import { props, closeOverlay, run, checking, terminals } from "herdr";
+import {
+  C,
+  UI,
+  t,
+  createViewScope,
+  isRecentKeepDocWrite,
+  describeSessionToast,
+  hostAlertStatus,
+  renderAgentIcon,
+} from "../../src/keep_core.ts";
+import type { SessionToast, SessionToastStatus } from "../../src/keep_core.ts";
+import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" } as const;
 type ToastLevel = keyof typeof DOT;
 type DotColorKey = (typeof DOT)[ToastLevel];
+const SESSION_STATUSES: Record<string, true> = {
+  approve: true,
+  input: true,
+  plan: true,
+  fail: true,
+  done: true,
+  woke: true,
+};
+// Two body lines at the sub font size; the host gives a layout's toast mod a fixed 340×72 box.
+const BODY_LINES = 2;
 
 export default class KeepToast extends View {
   _scope!: ViewScope | null;
   _suppressed!: boolean;
   _pendingCheck!: boolean;
+  _alertStatus!: SessionToastStatus | null;
   copied!: boolean;
 
   init(_props: Record<string, any> | undefined, cx: Context) {
     this._scope = createViewScope(this, cx);
     this._suppressed = false;
     this._pendingCheck = false;
+    this._alertStatus = null;
     this.copied = false;
     const p = (props() ?? {}) as Record<string, any>;
     if (p.title === "Layout changed elsewhere") {
@@ -53,19 +75,30 @@ export default class KeepToast extends View {
     this._scope = null;
   }
 
-  render(_cx: Context): Element {
-    if (this._suppressed || this._pendingCheck) return div();
-    const c = C();
-    const p = (props() ?? {}) as Record<string, any>;
-    const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
-    const command = login ? `hc machine login ${login[1]}` : null;
-    const text = (value: string | number | boolean) =>
-      p.fitHeight
-        ? div().child(value)
-        : div()
-            .truncate()
-            .child(typeof value === "string" ? value.split("\n", 1)[0] : value);
-    const dotKey: DotColorKey = DOT[p.level as ToastLevel] ?? "accent";
+  /** The session a toast is about: Keep's own notices name the tab, host agent alerts name the terminal. */
+  sessionToast(p: Record<string, any>): SessionToast | null {
+    const ref = p.keep;
+    if (ref && typeof ref === "object" && typeof ref.tabId === "string" && SESSION_STATUSES[ref.status]) {
+      return describeSessionToast({ tabId: ref.tabId, status: ref.status, subAgent: Boolean(ref.subAgent) });
+    }
+    if (p.action?.name !== "agent.focus") return null;
+    const terminal = p.action.args?.terminal;
+    if (typeof terminal !== "string" || !terminal) return null;
+    let status = this._alertStatus;
+    if (!status) {
+      // The host opens the toast before it publishes the new terminal state; keep reading
+      // until the record agrees with the alert, then hold that status.
+      const alert = hostAlertStatus(
+        p.level,
+        terminals().find((tm) => tm.address === terminal)
+      );
+      status = alert.status;
+      if (alert.settled) this._alertStatus = status;
+    }
+    return describeSessionToast({ terminal, status });
+  }
+
+  frame(c: ThemePalette, p: Record<string, any>): Element {
     return h_flex()
       .id("keep-toast")
       .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none().py(12))
@@ -81,7 +114,58 @@ export default class KeepToast extends View {
       .on_click(() => {
         if (p.action?.name) run(p.action.name, p.action.args ?? {});
         if (p?.overlay) closeOverlay(p.overlay);
-      })
+      });
+  }
+
+  renderSession(c: ThemePalette, p: Record<string, any>, s: SessionToast): Element {
+    const tone = c[s.colorKey];
+    return this.frame(c, p)
+      .child(
+        div()
+          .id("toast-agent-icon")
+          .relative()
+          .flex_none()
+          .size(20)
+          .child(renderAgentIcon(s.agent, 20, { c }))
+          .child(div().absolute().right(-3).bottom(-3).size(10).rounded(5).border_2().border_color(c.popover).bg(tone))
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .overflow_hidden()
+          .child(div().truncate().font_semibold().text_size(UI.fsBody).text_color(c.fg).child(s.title))
+          .child(
+            h_flex()
+              .min_w(0)
+              .overflow_hidden()
+              .text_size(UI.fsSub)
+              .child(div().id("toast-session-status").flex_none().font_semibold().text_color(tone).child(s.phrase))
+              .child(div().flex_1().min_w(0).truncate().text_color(c.muted).child(` · ${s.place}`))
+          )
+      );
+  }
+
+  render(_cx: Context): Element {
+    if (this._suppressed || this._pendingCheck) return div();
+    const c = C();
+    const p = (props() ?? {}) as Record<string, any>;
+    const session = this.sessionToast(p);
+    if (session) return this.renderSession(c, p, session);
+
+    const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
+    const command = login ? `hc machine login ${login[1]}` : null;
+    // A stale agent toast clicked after its terminal closed comes back as a host command error.
+    const ended = p.title === "agent.focus failed" && /^no running terminal /.test(String(p.body ?? ""));
+    const title = login
+      ? t("toast.needsLogin", { machine: login[1] })
+      : ended
+        ? t("toast.sessionEnded")
+        : (p.title ?? "");
+    const body = ended ? t("toast.sessionEndedBody") : p.body;
+    const level: ToastLevel = ended ? "info" : p.level;
+    const dotKey: DotColorKey = DOT[level as ToastLevel] ?? "accent";
+    return this.frame(c, p)
       .child(
         p.icon
           ? image(p.icon).w(18).h(18).flex_none()
@@ -96,12 +180,24 @@ export default class KeepToast extends View {
           .flex_1()
           .overflow_hidden()
           .child(
-            text(login ? `${login[1]} needs a login: run` : (p.title ?? ""))
+            (p.fitHeight ? div().child(title) : div().truncate().child(title.split("\n", 1)[0]))
               .font_semibold()
               .text_size(UI.fsBody)
               .text_color(c.fg)
           )
-          .when(!login && Boolean(p.body), (el) => el.child(text(p.body).text_size(UI.fsSub).text_color(c.muted)))
+          .when(!login && Boolean(body), (el) =>
+            el.child(
+              (p.fitHeight
+                ? div().child(body)
+                : div()
+                    .max_h(Math.ceil(UI.fsSub * 1.35 * BODY_LINES))
+                    .overflow_hidden()
+                    .child(String(body).replace(/\s*\n\s*/g, " "))
+              )
+                .text_size(UI.fsSub)
+                .text_color(c.muted)
+            )
+          )
           .when(Boolean(login), (el) =>
             el.child(
               h_flex()
