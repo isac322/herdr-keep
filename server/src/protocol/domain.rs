@@ -257,6 +257,36 @@ pub struct ThreadRecord {
     pub agent_started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub revision: i64,
+    /// Branches this thread pushed and the PRs they resolved to (`thread_pending_prs`). Read-only: filled in by
+    /// the store whenever it loads or sends the thread; writes never come from this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_prs: Vec<TrackedPr>,
+}
+
+/// A branch a thread pushed, and the pull request it resolved to once one exists.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedPr {
+    /// `HOST/OWNER/REPO`.
+    pub repo: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<i64>,
+    /// `OPEN`, `MERGED` or `CLOSED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default)]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub additions: i64,
+    #[serde(default)]
+    pub deletions: i64,
+    #[serde(default)]
+    pub last_pushed_at: i64,
 }
 
 impl Default for ThreadRecord {
@@ -304,6 +334,7 @@ impl Default for ThreadRecord {
             live_session_file: None,
             agent_started_at_ms: None,
             revision: 0,
+            tracked_prs: Vec::new(),
         }
     }
 }

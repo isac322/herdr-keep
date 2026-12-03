@@ -27,6 +27,10 @@ import {
   flexTruncateText,
   createViewScope,
   t,
+  sortTrackedPrs,
+  prVisual,
+  prRepoName,
+  type TrackedPr,
 } from "../../src/keep_core.ts";
 
 export default class KeepDetails extends View {
@@ -146,7 +150,9 @@ export default class KeepDetails extends View {
         )
       );
       if (info.meta?.settledReason) {
-        stateRows.push((alt) => this.kv(c, t("details.settledReason"), info.meta.settledReason, { alt }));
+        const reasonKey = `details.reason.${info.meta.settledReason}`;
+        const reasonText = t(reasonKey) === reasonKey ? info.meta.settledReason : t(reasonKey);
+        stateRows.push((alt) => this.kv(c, t("details.settledReason"), reasonText, { alt }));
       }
     }
     if (info.snoozedActive) {
@@ -278,10 +284,36 @@ export default class KeepDetails extends View {
         })
       );
     }
-    if (info.pr && !info.pr.none) {
+    const trackedPrs = sortTrackedPrs(info.trackedPrs);
+    trackedPrs.forEach((pr: TrackedPr, i: number) => {
+      const vis = prVisual(c, pr);
+      const url = pr.url;
+      const value = pr.number
+        ? `${prRepoName(pr)} #${pr.number} · ${vis.state}`
+        : `${prRepoName(pr)} ${pr.branch} · ${vis.state}`;
       wsRows.push((alt) =>
-        this.kv(c, t("details.pullRequest"), `#${info.pr.number} (${info.pr.state})`, {
+        this.kv(c, i === 0 ? t("details.sessionPrs") : "", value, {
           alt,
+          valColor: vis.color,
+          actions: url
+            ? zedIconBtn(c, {
+                id: `dt-open-pr-${i}`,
+                icon: "external-link",
+                tip: t("details.openPr"),
+                size: 26,
+                iconSize: 14,
+                onClick: (_e, cx) => openExternalUrl(url, cx),
+              })
+            : null,
+        })
+      );
+    });
+    if (!trackedPrs.length && info.pr && !info.pr.none) {
+      const vis = prVisual(c, info.pr);
+      wsRows.push((alt) =>
+        this.kv(c, t("details.branchPr"), `#${info.pr.number} · ${vis.state} (${t("details.notOwned")})`, {
+          alt,
+          valColor: c.dim,
           actions: info.pr.url
             ? zedIconBtn(c, {
                 id: "dt-open-pr",

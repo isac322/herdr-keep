@@ -1006,6 +1006,18 @@ function seedWorkspace() {
         lastActivityAt: now,
         createdAt: now - 5000,
         updatedAt: now,
+        trackedPrs: [
+          {
+            repo: "github.com/org/repo",
+            branch: "feat/ui",
+            number: 42,
+            state: "OPEN",
+            url: "https://github.com/org/repo/pull/42",
+            title: "Scale UI",
+            additions: 10,
+            deletions: 2,
+          },
+        ],
       },
       tb2: {
         id: "tb2",
@@ -1228,13 +1240,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "hdr-diff",
     "hdr-files",
     "hdr-details",
-    "hdr-pr-badge",
+    "hdr-pr-0",
     "hdr-win-min",
     "hdr-win-max",
     "hdr-win-close",
   ]) {
     clickElement(getTree(), id);
   }
+  assert.ok(host.openedUrls.includes("https://github.com/org/repo/pull/42"), "hdr-pr-0 opens the tracked PR");
   resetLayout({ sideHidden: true });
   clickElement(getTree(), "hdr-show-sidebar");
   resetLayout({ sideHidden: false });

@@ -5,7 +5,7 @@ use crate::domain::DomainError;
 use crate::protocol::domain::{
     DomainEvent, EventLogEntry, GitInfoRecord, MachineStateSnapshot, PaneLayoutNode,
     PendingClosePane, PrInfoRecord, ProjectRecord, SecondaryPaneSnapshot, SyncSinceOutcome,
-    ThreadRecord, ThreadSnapshot,
+    ThreadRecord, ThreadSnapshot, TrackedPr,
 };
 use crate::protocol::EventBus;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -20,7 +20,7 @@ use thiserror::Error;
 const EVENT_LOG_RING_LIMIT: i64 = 2000;
 /// Push SHAs kept per tracked branch; enough to match a PR head after force-pushes and follow-up commits.
 const PENDING_PR_MAX_SHAS: usize = 50;
-const PENDING_PR_SELECT: &str = "SELECT tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at FROM thread_pending_prs";
+const PENDING_PR_SELECT: &str = "SELECT tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at, pr_title, pr_is_draft, pr_additions, pr_deletions, consumed FROM thread_pending_prs";
 /// Additive table (no `user_version` bump): branches each thread pushed and the PRs they resolved to.
 const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS thread_pending_prs (
     tab_id          TEXT NOT NULL REFERENCES threads(tab_id) ON DELETE CASCADE,
@@ -33,11 +33,16 @@ const THREAD_PENDING_PRS_DDL: &str = "CREATE TABLE IF NOT EXISTS thread_pending_
     pr_state        TEXT,
     pr_url          TEXT,
     checked_at      INTEGER NOT NULL DEFAULT 0,
+    pr_title        TEXT NOT NULL DEFAULT '',
+    pr_is_draft     INTEGER NOT NULL DEFAULT 0,
+    pr_additions    INTEGER NOT NULL DEFAULT 0,
+    pr_deletions    INTEGER NOT NULL DEFAULT 0,
+    consumed        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tab_id, repo, branch)
 );";
 
 /// One branch a thread pushed, plus the pull request it resolved to (if any yet).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PendingPrRow {
     pub tab_id: String,
     /// `gh --repo` spec: `HOST/OWNER/REPO`.
@@ -50,6 +55,25 @@ pub struct PendingPrRow {
     pub pr_state: Option<String>,
     pub pr_url: Option<String>,
     pub checked_at: i64,
+    pub pr_title: String,
+    pub pr_is_draft: bool,
+    pub pr_additions: i64,
+    pub pr_deletions: i64,
+    /// A finished PR that already settled (or was offered to settle) its thread. Kept so the thread still shows
+    /// it, but it never settles the thread again.
+    pub consumed: bool,
+}
+
+/// What a `gh pr list` lookup found for one tracked push.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PrLookup {
+    pub number: i64,
+    pub state: String,
+    pub url: String,
+    pub title: String,
+    pub is_draft: bool,
+    pub additions: i64,
+    pub deletions: i64,
 }
 
 impl PendingPrRow {
@@ -726,6 +750,18 @@ impl Store {
             *self.startup_reclaim_terminals.lock().unwrap() = reclaim_tids;
         }
         conn.execute_batch(THREAD_PENDING_PRS_DDL)?;
+        // Columns added after the table first shipped (v0.1.16).
+        for (col, ddl) in [
+            ("pr_title", "pr_title TEXT NOT NULL DEFAULT ''"),
+            ("pr_is_draft", "pr_is_draft INTEGER NOT NULL DEFAULT 0"),
+            ("pr_additions", "pr_additions INTEGER NOT NULL DEFAULT 0"),
+            ("pr_deletions", "pr_deletions INTEGER NOT NULL DEFAULT 0"),
+            ("consumed", "consumed INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !Self::table_has_column(&conn, "thread_pending_prs", col)? {
+                conn.execute_batch(&format!("ALTER TABLE thread_pending_prs ADD COLUMN {ddl};"))?;
+            }
+        }
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')",
             [],
@@ -1012,6 +1048,7 @@ impl Store {
             live_session_file: r.get(39)?,
             agent_started_at_ms: r.get(40)?,
             revision: r.get(36)?,
+            tracked_prs: Vec::new(),
         })
     }
 
@@ -1027,6 +1064,7 @@ impl Store {
             snap_map.insert(snap.tab_id.clone(), snap);
         }
 
+        let mut tracked = Self::tracked_prs_by_tab(conn)?;
         let mut stmt = conn.prepare_cached(
             "SELECT tab_id, space_id, title, title_source, last_seen_tab_name, jsonl_title, jsonl_title_checked_at,
                     session_discovery_checked_at, created_at, updated_at, last_activity_at, last_status,
@@ -1042,6 +1080,7 @@ impl Store {
         for row in rows {
             let mut rec = row?;
             rec.snapshot = snap_map.remove(&rec.id);
+            rec.tracked_prs = tracked.remove(&rec.id).unwrap_or_default();
             out.insert(rec.id.clone(), rec);
         }
         Ok(out)
@@ -1072,6 +1111,7 @@ impl Store {
             thread.snapshot = snap_stmt
                 .query_row(params![tab_id], Self::row_to_thread_snapshot)
                 .optional()?;
+            thread.tracked_prs = Self::tracked_prs_for_tab(tx, tab_id)?;
         }
         Ok(rec)
     }
@@ -1106,6 +1146,7 @@ impl Store {
             thread.snapshot = snap_stmt
                 .query_row(params![tab_id], Self::row_to_thread_snapshot)
                 .optional()?;
+            thread.tracked_prs = Self::tracked_prs_for_tab(&conn, tab_id)?;
         }
         span.record("found", rec.is_some());
         Ok(rec)
@@ -1348,16 +1389,14 @@ impl Store {
                 shas: vec![sha.to_string()],
                 first_pushed_at: pushed_at,
                 last_pushed_at: pushed_at,
-                pr_number: None,
-                pr_state: None,
-                pr_url: None,
-                checked_at: 0,
+                ..Default::default()
             },
         };
         tx.execute(
             "INSERT INTO thread_pending_prs
-                (tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                (tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at,
+                 pr_title, pr_is_draft, pr_additions, pr_deletions, consumed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(tab_id, repo, branch) DO UPDATE SET
                 shas_json = excluded.shas_json,
                 first_pushed_at = excluded.first_pushed_at,
@@ -1365,7 +1404,12 @@ impl Store {
                 pr_number = excluded.pr_number,
                 pr_state = excluded.pr_state,
                 pr_url = excluded.pr_url,
-                checked_at = excluded.checked_at",
+                checked_at = excluded.checked_at,
+                pr_title = excluded.pr_title,
+                pr_is_draft = excluded.pr_is_draft,
+                pr_additions = excluded.pr_additions,
+                pr_deletions = excluded.pr_deletions,
+                consumed = excluded.consumed",
             params![
                 next.tab_id,
                 next.repo,
@@ -1377,6 +1421,11 @@ impl Store {
                 next.pr_state,
                 next.pr_url,
                 next.checked_at,
+                next.pr_title,
+                next.pr_is_draft,
+                next.pr_additions,
+                next.pr_deletions,
+                next.consumed,
             ],
         )?;
         tx.commit()?;
@@ -1396,6 +1445,11 @@ impl Store {
             pr_state: r.get(7)?,
             pr_url: r.get(8)?,
             checked_at: r.get(9)?,
+            pr_title: r.get(10)?,
+            pr_is_draft: r.get::<_, i64>(11)? != 0,
+            pr_additions: r.get(12)?,
+            pr_deletions: r.get(13)?,
+            consumed: r.get::<_, i64>(14)? != 0,
         })
     }
 
@@ -1425,25 +1479,28 @@ impl Store {
     pub fn update_pending_pr_lookup(
         &self,
         row: &PendingPrRow,
-        pr_number: Option<i64>,
-        pr_state: Option<&str>,
-        pr_url: Option<&str>,
+        pr: &PrLookup,
         checked_at: i64,
     ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
             "UPDATE thread_pending_prs
-             SET pr_number = ?5, pr_state = ?6, pr_url = ?7, checked_at = ?8
+             SET pr_number = ?5, pr_state = ?6, pr_url = NULLIF(?7, ''), checked_at = ?8,
+                 pr_title = ?9, pr_is_draft = ?10, pr_additions = ?11, pr_deletions = ?12
              WHERE tab_id = ?1 AND repo = ?2 AND branch = ?3 AND last_pushed_at = ?4",
             params![
                 row.tab_id,
                 row.repo,
                 row.branch,
                 row.last_pushed_at,
-                pr_number,
-                pr_state,
-                pr_url,
-                checked_at
+                pr.number,
+                pr.state,
+                pr.url,
+                checked_at,
+                pr.title,
+                pr.is_draft,
+                pr.additions,
+                pr.deletions,
             ],
         )?;
         Ok(n > 0)
@@ -1459,21 +1516,106 @@ impl Store {
         Ok(())
     }
 
-    /// Drops the tab's finished PRs and pushes that never got a PR (`last_pushed_at < stale_before`).
-    /// Pushes that arrived after the settle decision stay tracked as new work.
-    pub fn clear_finished_pending_prs(
+    /// Marks the tab's finished PRs consumed (kept for display, never settling it again) and drops pushes that
+    /// never got a PR (`last_pushed_at < stale_before`). Pushes that arrived after the settle decision stay
+    /// tracked as new work. Returns how many rows changed.
+    pub fn consume_finished_pending_prs(
         &self,
         tab_id: &str,
         stale_before: i64,
     ) -> Result<usize, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let consumed = tx.execute(
+            "UPDATE thread_pending_prs SET consumed = 1
+             WHERE tab_id = ?1 AND consumed = 0
+               AND pr_number IS NOT NULL AND pr_state IN ('MERGED', 'CLOSED')",
+            params![tab_id],
+        )?;
+        let dropped = tx.execute(
             "DELETE FROM thread_pending_prs
-             WHERE tab_id = ?1
-               AND ((pr_number IS NOT NULL AND pr_state IN ('MERGED', 'CLOSED'))
-                    OR (pr_number IS NULL AND last_pushed_at < ?2))",
+             WHERE tab_id = ?1 AND pr_number IS NULL AND last_pushed_at < ?2",
             params![tab_id, stale_before],
-        )?)
+        )?;
+        tx.commit()?;
+        Ok(consumed + dropped)
+    }
+
+    fn row_to_tracked_pr(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, TrackedPr)> {
+        Ok((
+            r.get(0)?,
+            TrackedPr {
+                repo: r.get(1)?,
+                branch: r.get(2)?,
+                number: r.get(3)?,
+                state: r.get(4)?,
+                url: r.get(5)?,
+                title: r.get(6)?,
+                is_draft: r.get::<_, i64>(7)? != 0,
+                additions: r.get(8)?,
+                deletions: r.get(9)?,
+                last_pushed_at: r.get(10)?,
+            },
+        ))
+    }
+
+    const TRACKED_PR_SELECT: &'static str = "SELECT tab_id, repo, branch, pr_number, pr_state, pr_url, pr_title, pr_is_draft, pr_additions, pr_deletions, last_pushed_at FROM thread_pending_prs";
+
+    fn tracked_prs_by_tab(
+        conn: &Connection,
+    ) -> Result<BTreeMap<String, Vec<TrackedPr>>, StoreError> {
+        let mut stmt = conn.prepare_cached(&format!(
+            "{} ORDER BY tab_id, first_pushed_at, repo, branch",
+            Self::TRACKED_PR_SELECT
+        ))?;
+        let mut out: BTreeMap<String, Vec<TrackedPr>> = BTreeMap::new();
+        for row in stmt.query_map([], Self::row_to_tracked_pr)? {
+            let (tab_id, pr) = row?;
+            out.entry(tab_id).or_default().push(pr);
+        }
+        Ok(out)
+    }
+
+    fn tracked_prs_for_tab(conn: &Connection, tab_id: &str) -> Result<Vec<TrackedPr>, StoreError> {
+        let mut stmt = conn.prepare_cached(&format!(
+            "{} WHERE tab_id = ?1 ORDER BY first_pushed_at, repo, branch",
+            Self::TRACKED_PR_SELECT
+        ))?;
+        let rows = stmt.query_map(params![tab_id], Self::row_to_tracked_pr)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?.1);
+        }
+        Ok(out)
+    }
+
+    /// Sends the thread's current record, with its tracked PRs, after its `thread_pending_prs` rows changed. Those
+    /// rows change outside any thread mutation, so without this clients would not see the new list.
+    pub fn publish_thread_refresh(
+        &self,
+        core_id: &str,
+        tab_id: &str,
+        events: Option<&EventBus>,
+    ) -> Result<Option<EventLogEntry>, StoreError> {
+        let (mut conn, _wait_us) = self.lock_timed();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(rec) = Self::get_thread_tx(&tx, tab_id)? else {
+            return Ok(None);
+        };
+        let payload = serde_json::to_value(&rec)?;
+        let ts = now_ms();
+        let seq = Self::append_event_tx(&tx, "upsert_thread", tab_id, &payload, ts)?;
+        tx.commit()?;
+        let ev = EventLogEntry {
+            seq,
+            kind: "upsert_thread".to_string(),
+            entity_id: tab_id.to_string(),
+            payload,
+            created_at: ts,
+        };
+        self.cache.write().unwrap().push_event(ev.clone());
+        Self::publish_event_under_lock(events, core_id, &ev);
+        Ok(Some(ev))
     }
 
     fn list_deleted_tabs_conn(conn: &Connection) -> Result<Vec<String>, StoreError> {
@@ -2379,7 +2521,7 @@ impl Store {
             seq = tracing::field::Empty
         );
         let _g = span.enter();
-        let normalized = ThreadState::from_record(rec).to_record();
+        let mut normalized = ThreadState::from_record(rec).to_record();
         let (mut conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2391,6 +2533,7 @@ impl Store {
             let mut dstmt = tx.prepare_cached("DELETE FROM deleted_tabs WHERE tab_id = ?1")?;
             dstmt.execute(params![normalized.id])?;
         }
+        normalized.tracked_prs = Self::tracked_prs_for_tab(&tx, &normalized.id)?;
         let payload = serde_json::to_value(&normalized)?;
         let ts = now_ms();
         let seq = Self::append_event_tx(&tx, "upsert_thread", &normalized.id, &payload, ts)?;
@@ -2457,7 +2600,8 @@ impl Store {
         if !changed {
             return Ok((existing.unwrap_or_else(|| next_state.to_record()), None));
         }
-        let next_rec = next_state.to_record();
+        let mut next_rec = next_state.to_record();
+        next_rec.tracked_prs = Self::tracked_prs_for_tab(&tx, &next_rec.id)?;
         Self::write_thread_row_tx(&tx, "threads", &next_rec)?;
         if let Some(ref snap) = next_rec.snapshot {
             Self::write_thread_snapshot_tx(&tx, &next_rec.id, snap)?;
@@ -4092,5 +4236,126 @@ mod tests {
         );
         assert_eq!(live_rec.agent_started_at_ms, Some(123_456));
         assert_eq!(live_rec.snapshot.unwrap().pane_layout, Some(layout));
+    }
+
+    fn merged_lookup() -> PrLookup {
+        PrLookup {
+            number: 7,
+            state: "MERGED".into(),
+            url: "https://github.com/o/r/pull/7".into(),
+            title: "Ship it".into(),
+            is_draft: false,
+            additions: 12,
+            deletions: 3,
+        }
+    }
+
+    #[test]
+    fn tracked_prs_ride_on_every_thread_read_and_event() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-1".into(),
+                title: "t".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store
+            .record_pending_push("tb-1", "github.com/o/r", "feat", "s1", 10)
+            .unwrap());
+        let row = store.list_pending_prs().unwrap().remove(0);
+        assert!(store
+            .update_pending_pr_lookup(&row, &merged_lookup(), 20)
+            .unwrap());
+
+        // A pending-row change is sent to clients as a full thread record carrying the list.
+        let bus = EventBus::new(8);
+        let mut rx = bus.subscribe();
+        let ev = store
+            .publish_thread_refresh("core", "tb-1", Some(&bus))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.kind, "upsert_thread");
+        assert_eq!(ev.payload["trackedPrs"][0]["number"], 7);
+        assert_eq!(ev.payload["trackedPrs"][0]["title"], "Ship it");
+        assert_eq!(ev.payload["trackedPrs"][0]["additions"], 12);
+        assert!(rx
+            .try_recv()
+            .unwrap()
+            .encode_v1_line()
+            .contains("\"trackedPrs\""));
+
+        // Ordinary thread mutations keep the list, so a client never sees it flicker away.
+        let (rec, ev) = store
+            .transition_thread("core", "tb-1", MutationPolicy::ExistingOnly, None, |s| {
+                let mut s = s.unwrap();
+                s.title = "renamed".into();
+                Ok((s, true))
+            })
+            .unwrap();
+        assert_eq!(rec.tracked_prs.len(), 1);
+        assert_eq!(ev.unwrap().payload["trackedPrs"][0]["state"], "MERGED");
+        assert_eq!(
+            store.list_threads().unwrap()["tb-1"].tracked_prs[0].number,
+            Some(7)
+        );
+
+        // Consuming keeps the finished PR listed; only pushes that never got a PR are dropped.
+        assert!(store
+            .record_pending_push("tb-1", "github.com/o/r", "other", "s2", 15)
+            .unwrap());
+        assert_eq!(store.consume_finished_pending_prs("tb-1", 100).unwrap(), 2);
+        let kept = store.get_thread("tb-1").unwrap().unwrap().tracked_prs;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].branch, "feat");
+        assert!(store.list_pending_prs().unwrap()[0].consumed);
+
+        // Pushing the branch again starts a fresh, unconsumed cycle with no stale PR details.
+        assert!(store
+            .record_pending_push("tb-1", "github.com/o/r", "feat", "s3", 30)
+            .unwrap());
+        let fresh = store.list_pending_prs().unwrap().remove(0);
+        assert!(!fresh.consumed);
+        assert_eq!((fresh.pr_number, fresh.pr_title.as_str()), (None, ""));
+    }
+
+    #[test]
+    fn pending_pr_table_from_v0_1_16_gains_detail_columns() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("state.db");
+        {
+            let store = Store::open(&db).unwrap();
+            store
+                .upsert_thread(&ThreadRecord {
+                    id: "tb-1".into(),
+                    title: "t".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "DROP TABLE thread_pending_prs;
+                 CREATE TABLE thread_pending_prs (
+                    tab_id TEXT NOT NULL REFERENCES threads(tab_id) ON DELETE CASCADE,
+                    repo TEXT NOT NULL, branch TEXT NOT NULL, shas_json TEXT NOT NULL DEFAULT '[]',
+                    first_pushed_at INTEGER NOT NULL, last_pushed_at INTEGER NOT NULL,
+                    pr_number INTEGER, pr_state TEXT, pr_url TEXT, checked_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tab_id, repo, branch));
+                 INSERT INTO thread_pending_prs VALUES ('tb-1', 'github.com/o/r', 'feat', '[\"s\"]', 1, 1, 5, 'OPEN', 'u', 2);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let row = store.list_pending_prs().unwrap().remove(0);
+        assert_eq!(
+            (row.pr_number, row.pr_title.as_str(), row.consumed),
+            (Some(5), "", false)
+        );
+        assert_eq!(
+            store.get_thread("tb-1").unwrap().unwrap().tracked_prs[0].number,
+            Some(5)
+        );
     }
 }

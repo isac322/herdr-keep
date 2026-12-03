@@ -50,7 +50,8 @@ fn keep_open_prs_setting(settings: &Map<String, Value>) -> bool {
         .unwrap_or(false)
 }
 
-/// Pending PRs feed both the merge settle and the "keep threads with an open PR" inactivity guard.
+/// Settling from tracked PRs feeds both the merge settle and the "keep threads with an open PR" inactivity
+/// guard. Tracking itself always runs: the sidebar, header and details show each thread's PRs either way.
 fn pending_prs_needed(settings: &Map<String, Value>) -> bool {
     auto_settle_on_merge_setting(settings) || keep_open_prs_setting(settings)
 }
@@ -133,6 +134,8 @@ async fn attribute_observed_pushes(
     core_client: &CoreClient,
     git_pr: &GitPrWorker,
     tab_locks: &TabLockRegistry,
+    events: Option<&EventBus>,
+    core_id: &str,
 ) {
     let now = now_ms();
     let pushes: Vec<ObservedPush> = git_pr
@@ -143,7 +146,7 @@ async fn attribute_observed_pushes(
                 && (p.owner.is_some() || now - p.observed_at <= PUSH_JUDGE_WINDOW_MS)
         })
         .collect();
-    if pushes.is_empty() || !pending_prs_needed(&store.get_settings_map().unwrap_or_default()) {
+    if pushes.is_empty() {
         return;
     }
     let snap = core_client.snapshot().await;
@@ -313,10 +316,12 @@ async fn attribute_observed_pushes(
             retry.push(push);
             continue;
         };
-        if let Err(e) =
-            store.record_pending_push(&tab_id, &push.repo, &push.branch, &push.sha, push.at)
-        {
-            tracing::warn!(error = %e, tab_id, "failed to record observed push");
+        match store.record_pending_push(&tab_id, &push.repo, &push.branch, &push.sha, push.at) {
+            Ok(true) => {
+                let _ = store.publish_thread_refresh(core_id, &tab_id, events);
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, tab_id, "failed to record observed push"),
         }
     }
     git_pr.requeue_observed_pushes(retry);
@@ -1054,12 +1059,18 @@ pub async fn evaluate_deadlines_with_ctx(
                     }
                 }
                 // Finished PRs are consumed once: whether they settled the thread or the user had already
-                // pinned/settled/snoozed it, the list is cleared so a later unsettle/resume is never undone.
-                if pr_settle_reason.is_some() {
-                    let _ = store.clear_finished_pending_prs(
-                        &tab.id,
-                        now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS,
-                    );
+                // pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume is never
+                // undone. They stay listed so the thread still shows what it shipped.
+                if pr_settle_reason.is_some()
+                    && store
+                        .consume_finished_pending_prs(
+                            &tab.id,
+                            now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS,
+                        )
+                        .unwrap_or(0)
+                        > 0
+                {
+                    let _ = store.publish_thread_refresh(core_id, &tab.id, Some(events));
                 }
 
                 // 4. Headless idle unload
@@ -1114,6 +1125,8 @@ pub async fn evaluate_deadlines_with_ctx(
 /// wakes the scheduler, which settles threads whose tracked PRs all finished.
 fn spawn_pending_pr_poller(
     store: Arc<Store>,
+    events: EventBus,
+    core_id_fn: Arc<dyn Fn() -> String + Send + Sync>,
     wake_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -1126,9 +1139,13 @@ fn spawn_pending_pr_poller(
                 .unwrap_or(60)
                 .clamp(5, 3600)
                 * 1000;
-            if pending_prs_needed(&settings)
-                && store.has_pending_prs().unwrap_or(false)
-                && crate::workers::pending_prs::refresh_pending_prs(&store).await
+            if store.has_pending_prs().unwrap_or(false)
+                && crate::workers::pending_prs::refresh_pending_prs(
+                    &store,
+                    &core_id_fn(),
+                    Some(&events),
+                )
+                .await
             {
                 wake_notify.notify_one();
             }
@@ -1158,6 +1175,8 @@ pub fn spawn_background_loop(
 ) {
     spawn_pending_pr_poller(
         Arc::clone(&store),
+        events.clone(),
+        Arc::clone(&core_id_fn),
         Arc::clone(&wake_notify),
         shutdown.clone(),
     );
@@ -1197,7 +1216,15 @@ pub fn spawn_background_loop(
                 let m_due = outcome.missing_prune_due_at;
                 let lc_due = outcome.live_claim_due_at;
                 // After the reconcile ingested `pre-push` hook labels, so hook-recorded pushes are skipped.
-                attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+                attribute_observed_pushes(
+                    &store,
+                    &core_client,
+                    &git_pr,
+                    &tab_locks,
+                    Some(&events),
+                    &cid,
+                )
+                .await;
                 let dl = evaluate_deadlines_with_ctx(
                     &store,
                     &core_client,
@@ -2313,7 +2340,16 @@ mod tests {
         let snap = core_client.snapshot().await;
         let own_panes: Vec<&CorePane> = snap.panes.iter().filter(|p| p.tab == "tb-own").collect();
         assert_eq!(
-            ingest_push_labels(&store, &core_client, &snap, "tb-own", &own_panes).await,
+            ingest_push_labels(
+                &store,
+                &core_client,
+                &snap,
+                "tb-own",
+                &own_panes,
+                None,
+                "core-test"
+            )
+            .await,
             1
         );
         let labels = mock.state.lock().unwrap().terminals["t-own"]["labels"].clone();
@@ -2331,13 +2367,30 @@ mod tests {
                 .find(|r| r.tab_id == tab && r.branch == branch)
                 .unwrap();
             assert!(store
-                .update_pending_pr_lookup(&row, Some(number), Some(state), None, now)
+                .update_pending_pr_lookup(
+                    &row,
+                    &crate::store::PrLookup {
+                        number,
+                        state: state.into(),
+                        ..Default::default()
+                    },
+                    now,
+                )
                 .unwrap());
         };
         let own = store.list_pending_prs().unwrap();
         assert_eq!(own.len(), 1);
         assert!(store
-            .update_pending_pr_lookup(&own[0], Some(7), Some("MERGED"), None, now)
+            .update_pending_pr_lookup(
+                &own[0],
+                &crate::store::PrLookup {
+                    number: 7,
+                    state: "MERGED".into(),
+                    title: "own work".into(),
+                    ..Default::default()
+                },
+                now,
+            )
             .unwrap());
         resolve("tb-busy", "feat-busy", 8, "MERGED");
         resolve("tb-mixed", "feat-a", 9, "MERGED");
@@ -2359,7 +2412,7 @@ mod tests {
                 .list_pending_prs()
                 .unwrap()
                 .into_iter()
-                .filter(|r| r.tab_id == tab)
+                .filter(|r| r.tab_id == tab && !r.consumed)
                 .count()
         };
         eval().await;
@@ -2372,6 +2425,17 @@ mod tests {
             pending_of("tb-own"),
             0,
             "settling consumes the pending list"
+        );
+        // The consumed PR stays on the thread record, so the settled row still shows what it shipped.
+        let own_prs = store.get_thread("tb-own").unwrap().unwrap().tracked_prs;
+        assert_eq!(own_prs.len(), 1);
+        assert_eq!(
+            (
+                own_prs[0].number,
+                own_prs[0].state.as_deref(),
+                own_prs[0].title.as_str()
+            ),
+            (Some(7), Some("MERGED"), "own work")
         );
         assert!(!store.get_thread("tb-busy").unwrap().unwrap().settled);
         assert_eq!(pending_of("tb-busy"), 1, "busy thread keeps its list");
@@ -2458,7 +2522,15 @@ mod tests {
                 .find(|r| r.tab_id == tab)
                 .unwrap();
             store
-                .update_pending_pr_lookup(&row, Some(number), Some(state), None, now)
+                .update_pending_pr_lookup(
+                    &row,
+                    &crate::store::PrLookup {
+                        number,
+                        state: state.into(),
+                        ..Default::default()
+                    },
+                    now,
+                )
                 .unwrap();
         }
 
@@ -2512,14 +2584,19 @@ mod tests {
         assert_eq!(rows[0].shas, vec!["s1", "s2"]);
         assert_eq!((rows[0].first_pushed_at, rows[0].last_pushed_at), (10, 20));
 
+        let merged_1 = crate::store::PrLookup {
+            number: 1,
+            state: "MERGED".into(),
+            ..Default::default()
+        };
         // Lookup that raced with a newer push is discarded.
         let mut stale = rows[0].clone();
         stale.last_pushed_at = 10;
         assert!(!store
-            .update_pending_pr_lookup(&stale, Some(1), Some("MERGED"), None, 30)
+            .update_pending_pr_lookup(&stale, &merged_1, 30)
             .unwrap());
         assert!(store
-            .update_pending_pr_lookup(&rows[0], Some(1), Some("MERGED"), None, 30)
+            .update_pending_pr_lookup(&rows[0], &merged_1, 30)
             .unwrap());
 
         // Pushing again after the PR finished starts a new tracking cycle.
@@ -2532,7 +2609,7 @@ mod tests {
         assert_eq!(rows[0].first_pushed_at, 40);
 
         // A fresh push survives clearing finished rows; deleting the thread drops everything.
-        assert_eq!(store.clear_finished_pending_prs("tb-x", 0).unwrap(), 0);
+        assert_eq!(store.consume_finished_pending_prs("tb-x", 0).unwrap(), 0);
         store.delete_thread("tb-x").unwrap();
         assert!(store.list_pending_prs().unwrap().is_empty());
     }
@@ -2624,12 +2701,12 @@ mod tests {
         // The hook's label for this push is still on tb-hook's terminal (not ingested yet): the lone tab in
         // the pushed worktree must not be credited as well.
         git_pr.requeue_observed_pushes(vec![push("feat")]);
-        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks, None, "").await;
         assert!(store.list_pending_prs().unwrap().is_empty());
 
         // Without a hook record, the push goes to the tab working in the worktree at the pushed commit.
         git_pr.requeue_observed_pushes(vec![push("feat-2")]);
-        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks, None, "").await;
         let rows = store.list_pending_prs().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -2649,7 +2726,7 @@ mod tests {
             )
             .unwrap();
         git_pr.requeue_observed_pushes(vec![push("feat-3")]);
-        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks).await;
+        attribute_observed_pushes(&store, &core_client, &git_pr, &tab_locks, None, "").await;
         let tabs: Vec<String> = store
             .list_pending_prs()
             .unwrap()
