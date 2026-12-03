@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::process::{Command, Stdio};
+use tokio::sync::Notify;
 use tokio::time::Duration;
 
 /// Terminal label prefix the git hook writes and the reconciler consumes.
@@ -334,79 +335,137 @@ const PR_LOOKUP_CONCURRENCY: usize = 4;
 
 /// Re-checks every unfinished tracked push against GitHub, and closed PRs too, since a closed PR can be reopened
 /// without a new push. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] are dropped without a lookup.
-/// Each write takes the thread's tab lock, which the scheduler holds while it decides and records a settle, so a
-/// state change never lands between that decision and the settle; a busy tab is retried on the next poll.
-/// Threads whose list changed are re-sent to clients. Returns whether any row changed.
+/// A tab's changes are written together under its tab lock, which the scheduler holds while it re-reads the rows
+/// and records a settle, so it never sees half of them; a busy tab is retried on the next poll. Each tab is
+/// written, re-sent to clients and `wake` notified as soon as its own lookups finish, not after the slowest one.
+/// Returns whether any row changed.
 pub async fn refresh_pending_prs(
     store: &Store,
     tab_locks: &TabLockRegistry,
     core_id: &str,
     events: Option<&EventBus>,
+    wake: &Notify,
 ) -> bool {
     let rows = store.list_pending_prs().unwrap_or_default();
     let now = now_ms();
     let mut changed = false;
-    let mut live = Vec::new();
+    let mut stale: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
+    let mut live: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
     for row in rows
         .iter()
         .filter(|r| !r.is_terminal() || r.pr_state.as_deref() == Some("CLOSED"))
     {
-        if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
-            let Some(_guard) = tab_locks.try_lock(&row.tab_id) else {
-                continue;
-            };
-            let _ = store.delete_pending_pr(row, core_id, events);
-            changed = true;
+        let bucket = if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
+            &mut stale
         } else {
-            live.push(row);
+            &mut live
+        };
+        bucket.entry(row.tab_id.as_str()).or_default().push(row);
+    }
+    for (tab, tab_rows) in &stale {
+        let Some(_guard) = tab_locks.try_lock(tab) else {
+            continue;
+        };
+        for row in tab_rows {
+            let _ = store.delete_pending_pr(row, core_id, events);
+        }
+        changed = true;
+        wake.notify_one();
+    }
+
+    // Each distinct (repo, branch) is looked up once; a tab is applied when the last of its lookups returns.
+    let mut key_tabs: BTreeMap<(String, String), BTreeSet<&str>> = BTreeMap::new();
+    for (tab, tab_rows) in &live {
+        for row in tab_rows {
+            key_tabs
+                .entry((row.repo.clone(), row.branch.clone()))
+                .or_default()
+                .insert(tab);
         }
     }
-    let targets: BTreeSet<(String, String)> = live
-        .iter()
-        .map(|r| (r.repo.clone(), r.branch.clone()))
-        .collect();
-    let found: BTreeMap<(String, String), Option<Vec<PrCandidate>>> = stream::iter(targets)
+    let mut waiting: BTreeMap<&str, usize> = BTreeMap::new();
+    for tabs in key_tabs.values() {
+        for tab in tabs {
+            *waiting.entry(tab).or_default() += 1;
+        }
+    }
+    let keys: Vec<(String, String)> = key_tabs.keys().cloned().collect();
+    let mut lookups = stream::iter(keys)
         .map(|(repo, branch)| async move {
             let cands = gh_pr_list(&repo, &branch).await;
             ((repo, branch), cands)
         })
-        .buffer_unordered(PR_LOOKUP_CONCURRENCY)
-        .collect()
-        .await;
-    for row in live {
-        let cands = found
-            .get(&(row.repo.clone(), row.branch.clone()))
-            .and_then(|c| c.as_deref());
-        let Some(pr) = cands.and_then(|cands| select_pr(cands, row)) else {
-            continue;
-        };
-        let differs = row.pr_number != Some(pr.number)
-            || row.pr_state.as_deref() != Some(pr.state.as_str())
-            || row.pr_title != pr.title
-            || row.pr_is_draft != pr.is_draft
-            || row.pr_additions != pr.additions
-            || row.pr_deletions != pr.deletions;
-        let lookup = PrLookup {
-            number: pr.number,
-            state: pr.state.clone(),
-            url: pr.url.clone(),
-            title: pr.title.clone(),
-            is_draft: pr.is_draft,
-            additions: pr.additions,
-            deletions: pr.deletions,
-        };
-        if !differs {
-            continue;
+        .buffer_unordered(PR_LOOKUP_CONCURRENCY);
+    let mut found: BTreeMap<(String, String), Option<Vec<PrCandidate>>> = BTreeMap::new();
+    while let Some((key, cands)) = lookups.next().await {
+        let tabs = key_tabs.get(&key).cloned().unwrap_or_default();
+        found.insert(key, cands);
+        for tab in tabs {
+            let Some(left) = waiting.get_mut(tab) else {
+                continue;
+            };
+            *left -= 1;
+            if *left == 0
+                && apply_tab_lookups(store, tab_locks, tab, &live[tab], &found, core_id, events)
+            {
+                changed = true;
+                wake.notify_one();
+            }
         }
-        let Some(_guard) = tab_locks.try_lock(&row.tab_id) else {
-            continue;
-        };
-        if store
+    }
+    changed
+}
+
+/// Writes one tab's lookup results together under its tab lock. Returns whether any row changed.
+fn apply_tab_lookups(
+    store: &Store,
+    tab_locks: &TabLockRegistry,
+    tab: &str,
+    rows: &[&PendingPrRow],
+    found: &BTreeMap<(String, String), Option<Vec<PrCandidate>>>,
+    core_id: &str,
+    events: Option<&EventBus>,
+) -> bool {
+    let updates: Vec<(&PendingPrRow, PrLookup)> = rows
+        .iter()
+        .filter_map(|&row| {
+            let cands = found
+                .get(&(row.repo.clone(), row.branch.clone()))?
+                .as_deref()?;
+            let pr = select_pr(cands, row)?;
+            let differs = row.pr_number != Some(pr.number)
+                || row.pr_state.as_deref() != Some(pr.state.as_str())
+                || row.pr_title != pr.title
+                || row.pr_is_draft != pr.is_draft
+                || row.pr_additions != pr.additions
+                || row.pr_deletions != pr.deletions;
+            differs.then(|| {
+                (
+                    row,
+                    PrLookup {
+                        number: pr.number,
+                        state: pr.state.clone(),
+                        url: pr.url.clone(),
+                        title: pr.title.clone(),
+                        is_draft: pr.is_draft,
+                        additions: pr.additions,
+                        deletions: pr.deletions,
+                    },
+                )
+            })
+        })
+        .collect();
+    if updates.is_empty() {
+        return false;
+    }
+    let Some(_guard) = tab_locks.try_lock(tab) else {
+        return false;
+    };
+    let mut changed = false;
+    for (row, lookup) in updates {
+        changed |= store
             .update_pending_pr_lookup(row, &lookup, now_ms(), core_id, events)
-            .unwrap_or(false)
-        {
-            changed = true;
-        }
+            .unwrap_or(false);
     }
     changed
 }

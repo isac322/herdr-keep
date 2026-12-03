@@ -949,20 +949,27 @@ pub async fn evaluate_deadlines_with_ctx(
                     continue;
                 };
                 // The pre-lock summary can predate a push the reconciler recorded since (ingest takes this
-                // lock), so settle on PRs only if the tab's rows, re-read under the lock, still all finished.
-                let pr_settle_reason = if pr_settle_reason.is_some() {
+                // lock) or a PR the poller saw reopen (its writes take it too), so decide on PRs only from the
+                // tab's rows re-read under the lock: a PR settle needs them all still finished, and an inactive
+                // settle that keeps threads with an open PR needs none open.
+                let tab_summary = if pr_settle_reason.is_some() || (days_settle_due && keep_prs) {
                     let rows: Vec<_> = store
                         .list_pending_prs()
                         .unwrap_or_default()
                         .into_iter()
                         .filter(|r| r.tab_id == tab.id)
                         .collect();
-                    summarize_pending(&rows, now)
-                        .get(&tab.id)
-                        .and_then(pr_settle_reason_of)
+                    summarize_pending(&rows, now).remove(&tab.id)
                 } else {
                     None
                 };
+                let pr_settle_reason = if pr_settle_reason.is_some() {
+                    tab_summary.as_ref().and_then(pr_settle_reason_of)
+                } else {
+                    None
+                };
+                let days_settle_due =
+                    days_settle_due && !(keep_prs && tab_summary.as_ref().is_some_and(|p| p.open));
 
                 // 1. Wake snoozed threads (+ atomic CompoundResume on F-05 if unloaded & autoResumeOnUnsettle).
                 if let Some(until) = cur_m.snoozed_until {
@@ -1024,6 +1031,7 @@ pub async fn evaluate_deadlines_with_ctx(
                 let settle_reason = pr_settle_reason
                     .map(str::to_string)
                     .or_else(|| days_settle_due.then(|| "inactive".to_string()));
+                let mut settled_by_prs = false;
                 if let Some(reason) = settle_reason {
                     let settleable = !cur_m.settled
                         && cur_m.pinned_at.is_none()
@@ -1044,6 +1052,7 @@ pub async fn evaluate_deadlines_with_ctx(
                             },
                         ) {
                             cur_m = updated_rec;
+                            settled_by_prs = pr_settle_reason.is_some();
                             if snap.connected {
                                 let tid_s = tab.id.clone();
                                 let sa = cur_m.settled_at;
@@ -1064,11 +1073,13 @@ pub async fn evaluate_deadlines_with_ctx(
                 }
                 // Finished PRs are consumed once: whether they settled the thread or the user had already
                 // pinned/settled/snoozed it, they never settle it again, so a later unsettle/resume is never
-                // undone. They stay listed so the thread still shows what it shipped.
+                // undone. They stay listed so the thread still shows what it shipped, and only the ones that
+                // just settled it are marked as its cause.
                 if pr_settle_reason.is_some() {
                     let _ = store.consume_finished_pending_prs(
                         &tab.id,
                         now - crate::workers::pending_prs::UNRESOLVED_GRACE_MS,
+                        settled_by_prs,
                         core_id,
                         Some(events),
                     );
@@ -1141,16 +1152,15 @@ fn spawn_pending_pr_poller(
                 .unwrap_or(60)
                 .clamp(5, 3600)
                 * 1000;
-            if store.has_pending_prs().unwrap_or(false)
-                && crate::workers::pending_prs::refresh_pending_prs(
+            if store.has_pending_prs().unwrap_or(false) {
+                crate::workers::pending_prs::refresh_pending_prs(
                     &store,
                     &tab_locks,
                     &core_id_fn(),
                     Some(&events),
+                    &wake_notify,
                 )
-                .await
-            {
-                wake_notify.notify_one();
+                .await;
             }
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -2626,7 +2636,7 @@ mod tests {
         // A fresh push survives clearing finished rows; deleting the thread drops everything.
         assert_eq!(
             store
-                .consume_finished_pending_prs("tb-x", 0, "", None)
+                .consume_finished_pending_prs("tb-x", 0, true, "", None)
                 .unwrap(),
             0
         );

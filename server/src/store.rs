@@ -1553,11 +1553,12 @@ impl Store {
 
     /// Marks the tab's finished PRs consumed (kept for display, never settling it again) and drops pushes that
     /// never got a PR (`last_pushed_at < stale_before`). Pushes that arrived after the settle decision stay
-    /// tracked as new work. Returns how many rows changed.
+    /// tracked as new work. `settled_now`: these PRs just settled the thread. Returns how many rows changed.
     pub fn consume_finished_pending_prs(
         &self,
         tab_id: &str,
         stale_before: i64,
+        settled_now: bool,
         core_id: &str,
         events: Option<&EventBus>,
     ) -> Result<usize, StoreError> {
@@ -1567,7 +1568,9 @@ impl Store {
             "UPDATE thread_pending_prs SET consumed_at = ?2
              WHERE tab_id = ?1 AND consumed_at = 0
                AND pr_number IS NOT NULL AND pr_state IN ('MERGED', 'CLOSED')",
-            params![tab_id, now_ms()],
+            // The settle time marks the PRs that just settled the thread; ones consumed while it was already
+            // settled, pinned or snoozed get 1, so they never pass for the cause.
+            params![tab_id, if settled_now { now_ms() } else { 1 }],
         )?;
         let dropped = tx.execute(
             "DELETE FROM thread_pending_prs
@@ -4365,7 +4368,7 @@ mod tests {
             .unwrap());
         assert_eq!(
             store
-                .consume_finished_pending_prs("tb-1", 100, "", None)
+                .consume_finished_pending_prs("tb-1", 100, true, "", None)
                 .unwrap(),
             2
         );
@@ -4406,6 +4409,55 @@ mod tests {
         let fresh = store.list_pending_prs().unwrap().remove(0);
         assert!(!fresh.is_consumed());
         assert_eq!((fresh.pr_number, fresh.pr_title.as_str()), (None, ""));
+    }
+
+    #[test]
+    fn only_prs_that_settle_the_thread_are_marked_as_its_cause() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-1".into(),
+                title: "t".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        for (branch, number) in [("a", 1), ("b", 2)] {
+            assert!(store
+                .record_pending_push("tb-1", "github.com/o/r", branch, "s", 10, "", None)
+                .unwrap());
+            let row = store
+                .list_pending_prs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.branch == branch)
+                .unwrap();
+            let lookup = PrLookup {
+                number,
+                ..merged_lookup()
+            };
+            assert!(store
+                .update_pending_pr_lookup(&row, &lookup, 20, "", None)
+                .unwrap());
+            // #1 finishes while the thread is already settled by hand; #2 settles it.
+            store
+                .consume_finished_pending_prs("tb-1", 0, number == 2, "", None)
+                .unwrap();
+        }
+        let prs = store
+            .get_thread("tb-1")
+            .unwrap()
+            .unwrap()
+            .tracked_prs
+            .unwrap();
+        let stamp = |n: i64| {
+            prs.iter()
+                .find(|p| p.number == Some(n))
+                .unwrap()
+                .consumed_at
+                .unwrap()
+        };
+        assert_eq!(stamp(1), 1);
+        assert!(stamp(2) > 1);
     }
 
     #[test]
