@@ -10,6 +10,7 @@ import {
   createViewScope,
   normalizeKey,
   unpinThread,
+  settleThread,
   archiveThread,
   deleteThread,
   removeProject,
@@ -37,26 +38,31 @@ export default class KeepConfirm extends View {
     this.handle?.release();
   }
 
-  async confirm(cx: KeepCx | null = null): Promise<void> {
+  async runAction(act: Record<string, any> | null | undefined, cx: KeepCx | null = null): Promise<void> {
     if (this._submitting) return;
     const p = props() || {};
-    const act = p.action || {};
-    if (act.type === "delete" && act.tabId) {
+    const action = act || {};
+    if (action.type === "settleCascade" && action.tabId) {
+      closeOverlay(p.overlay);
+      settleThread(action.tabId, action.reason || "manual", { cascade: action.cascade });
+      return;
+    }
+    if (action.type === "delete" && action.tabId) {
       this._submitting = true;
       cx?.notify?.();
       try {
-        await deleteThread(act.tabId, true);
+        await deleteThread(action.tabId, true);
       } finally {
         this._submitting = false;
         closeOverlay(p.overlay);
       }
       return;
     }
-    if ((act.type === "removeProject" || act.type === "remove_project") && act.projectKey) {
+    if ((action.type === "removeProject" || action.type === "remove_project") && action.projectKey) {
       this._submitting = true;
       cx?.notify?.();
       try {
-        await removeProject(act.projectKey, { closeSpaces: Boolean(act.closeSpaces) });
+        await removeProject(action.projectKey, { closeSpaces: Boolean(action.closeSpaces) });
       } finally {
         this._submitting = false;
         closeOverlay(p.overlay);
@@ -64,22 +70,38 @@ export default class KeepConfirm extends View {
       return;
     }
     closeOverlay(p.overlay);
-    if (act.type === "unpin" && act.tabId) unpinThread(act.tabId, true);
-    else if (act.type === "archive" && act.tabId) archiveThread(act.tabId, true);
+    if (action.type === "unpin" && action.tabId) unpinThread(action.tabId, true);
+    else if (action.type === "archive" && action.tabId) archiveThread(action.tabId, true);
+  }
+
+  async confirm(cx: KeepCx | null = null): Promise<void> {
+    const p = props() || {};
+    return this.runAction(p.action, cx);
+  }
+
+  async confirmSecondary(cx: KeepCx | null = null): Promise<void> {
+    const p = props() || {};
+    return this.runAction(p.secondaryAction, cx);
   }
 
   render(_cx: Context): Element {
     const c = C();
     const p = props() || {};
+    const hasSecondary = Boolean(p.secondaryLabel && p.secondaryAction);
     const triggerConfirm = (c2: Context): void => {
       if (this._submitting) return;
       if (c2?.spawn) c2.spawn((c3: AsyncContext) => this.confirm(c3));
       else this.confirm(c2);
     };
+    const triggerSecondary = (c2: Context): void => {
+      if (this._submitting) return;
+      if (c2?.spawn) c2.spawn((c3: AsyncContext) => this.confirmSecondary(c3));
+      else this.confirmSecondary(c2);
+    };
     return zedDialogFrame(c, {
       id: "keep-confirm-card",
-      width: 420,
-      height: 184,
+      width: hasSecondary ? 480 : 420,
+      height: hasSecondary ? 204 : 184,
       modal: true,
       onClose: () => {
         if (!this._submitting) closeOverlay(p.overlay);
@@ -135,6 +157,19 @@ export default class KeepConfirm extends View {
                   disabled: this._submitting,
                   onClick: () => closeOverlay(p.overlay),
                 })
+              )
+              .when(hasSecondary, (el) =>
+                el.child(
+                  zedBtn(c, {
+                    id: "confirm-secondary",
+                    label: p.secondaryLabel,
+                    variant: p.secondaryVariant || "default",
+                    flush: true,
+                    minW: 108,
+                    disabled: this._submitting,
+                    onClick: (_e, c2) => triggerSecondary(c2),
+                  })
+                )
               )
               .child(
                 zedBtn(c, {

@@ -150,6 +150,12 @@ const EN = {
   "confirm.defaultMsg": "Are you sure you want to continue?",
   "notify.cannotArchiveTitle": "Cannot archive active thread",
   "notify.cannotArchiveBody": "Stop or wait for the agent to finish before archiving.",
+  "notify.cannotArchiveChildrenBody": "Stop or detach running sub-agents before archiving.",
+  "confirm.cascadeSettleTitle": "Settle with active sub-agents?",
+  "confirm.cascadeSettleMsg":
+    "{n} sub-agent(s) are still running in the background. Leave them running or stop them now?",
+  "confirm.leaveRunning": "Leave running",
+  "confirm.stopAndSettle": "Stop & settle",
   "notify.wtFailedTitle": "Worktree creation failed",
 
   // Side head
@@ -195,17 +201,30 @@ const EN = {
   "sidebar.toggleModeTip": "Toggle Inbox / Group by Project",
   "sidebar.modeInbox": "Inbox",
   "sidebar.modeByProject": "By Project",
+  "sidebar.subCount": "{n} sub",
+  "sidebar.subWorkingTag": "{n} working",
+  "sidebar.subAttnTag": "{n} needs input",
+  "sidebar.subFailedTag": "{n} failed",
+  "sidebar.childWaitingBadge": "Sub: Input",
+  "sidebar.childWorkingBadge": "Sub: {n}w",
+  "sidebar.childFailedBadge": "Sub: Err",
 
   // Header
   "header.showSidebar": "Show sidebar",
   "header.newThreadScratchTip": "New thread without a project",
   "header.newThreadInTip": "New thread in {name}",
   "header.splitDown": "Split terminal pane down",
-  "header.toggleChanges": "Toggle Changes panel",
-  "header.toggleFiles": "Toggle Files panel",
-  "header.toggleDetails": "Toggle Thread Details panel",
+  "header.togglePanel": "Toggle panel",
+  "header.reattachChild": "Reattach to parent",
   "header.threadActions": "Thread actions",
   "header.closeWindow": "Close window",
+
+  // Sub-agent strip
+  "subtabs.parentTab": "Main",
+  "subtabs.detachTip": "Detach to standalone tab",
+  "subtabs.killTip": "Stop sub-agent",
+  "subtabs.crossProjectTag": "cross-project",
+  "subtabs.crossWorktreeTag": "worktree",
 
   // Banner
   "banner.snoozed": "Snoozed · {left} left (until {until})",
@@ -762,6 +781,12 @@ const KO = {
   "confirm.defaultMsg": "계속 진행하시겠습니까?",
   "notify.cannotArchiveTitle": "작업 중인 스레드는 보관할 수 없습니다",
   "notify.cannotArchiveBody": "에이전트 작업이 끝난 뒤 보관하세요.",
+  "notify.cannotArchiveChildrenBody": "실행 중인 하위 에이전트를 중지하거나 분리한 뒤 보관하세요.",
+  "confirm.cascadeSettleTitle": "실행 중인 하위 에이전트와 함께 정리할까요?",
+  "confirm.cascadeSettleMsg":
+    "하위 에이전트 {n}개가 백그라운드에서 실행 중입니다. 계속 실행할지, 지금 중지할지 선택하세요.",
+  "confirm.leaveRunning": "실행 유지",
+  "confirm.stopAndSettle": "중지 후 정리",
   "notify.wtFailedTitle": "워크트리 생성 실패",
 
   // Side head
@@ -807,17 +832,30 @@ const KO = {
   "sidebar.toggleModeTip": "받은함 / 프로젝트별 보기 전환",
   "sidebar.modeInbox": "받은함",
   "sidebar.modeByProject": "프로젝트별",
+  "sidebar.subCount": "하위 {n}",
+  "sidebar.subWorkingTag": "{n} 작업 중",
+  "sidebar.subAttnTag": "{n} 입력 필요",
+  "sidebar.subFailedTag": "{n} 실패",
+  "sidebar.childWaitingBadge": "하위: 입력",
+  "sidebar.childWorkingBadge": "하위: {n} 작업",
+  "sidebar.childFailedBadge": "하위: 실패",
 
   // Header
   "header.showSidebar": "사이드바 보이기",
   "header.newThreadScratchTip": "프로젝트 없이 새 스레드",
   "header.newThreadInTip": "{name}에서 새 스레드",
   "header.splitDown": "아래로 터미널 분할",
-  "header.toggleChanges": "변경 사항 패널 토글",
-  "header.toggleFiles": "파일 패널 토글",
-  "header.toggleDetails": "세부 정보 패널 토글",
+  "header.togglePanel": "패널 토글",
+  "header.reattachChild": "상위 스레드에 다시 연결",
   "header.threadActions": "스레드 작업",
   "header.closeWindow": "창 닫기",
+
+  // Sub-agent strip
+  "subtabs.parentTab": "메인",
+  "subtabs.detachTip": "독립 탭으로 분리",
+  "subtabs.killTip": "하위 에이전트 중지",
+  "subtabs.crossProjectTag": "다른 프로젝트",
+  "subtabs.crossWorktreeTag": "워크트리",
 
   // Banner
   "banner.snoozed": "다시 알림 · {left} 남음 ({until}까지)",

@@ -1101,15 +1101,42 @@ export class KeepClient {
     settled = true,
     reason: string | null = "manual",
     target: KeepTarget = null,
-    opts: { resumeIfUnloaded?: boolean } | null = null
+    opts: { resumeIfUnloaded?: boolean; cascade?: string } | null = null
   ): Promise<any> {
-    const extra: Record<string, boolean> = {};
+    const extra: Record<string, boolean | string> = {};
     if (opts && typeof opts.resumeIfUnloaded === "boolean") extra.resume_if_unloaded = opts.resumeIfUnloaded;
+    if (opts && typeof opts.cascade === "string" && opts.cascade) extra.cascade = opts.cascade;
     const base = opts?.resumeIfUnloaded ? 45000 : DEFAULT_RPC_TIMEOUT_MS;
     return this.request(
       "thread.settle",
       { ...toTargetParams(target), tab_id: tabId, settled, reason, ...extra },
       { timeoutMs: this._rpcTimeout(target, base) }
+    );
+  }
+
+  killChild(tabId: string, terminal: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "thread.kill_child",
+      { ...toTargetParams(target), tab_id: tabId, terminal },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
+  detachChild(tabId: string, terminal: string, spaceId: string | null = null, target: KeepTarget = null): Promise<any> {
+    const extra: Record<string, string> = {};
+    if (spaceId) extra.space_id = spaceId;
+    return this.request(
+      "thread.detach_child",
+      { ...toTargetParams(target), tab_id: tabId, terminal, ...extra },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
+  reattachChild(tabId: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "thread.reattach_child",
+      { ...toTargetParams(target), tab_id: tabId },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
     );
   }
 

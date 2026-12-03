@@ -39,19 +39,19 @@ For daemon-to-daemon SSH pipes (`ssh <target> herdr-keepd connect`), peers excha
 
 ## 4. Evolving the Protocol (v1 -> v2)
 
-1. Implement `server/src/protocol/v2.rs` (`impl WireCodec`) mapping v2 frames to `domain::*` while preserving `v1.rs` unchanged.
-2. Bump `protocol/schema_version.json`:
-   - Set `server.max_schema_version = 2` (keeping `min_schema_version = 1` while older clients remain supported).
-   - Set `client.schema_version = 2` for newly built clients.
-3. Rebuild `herdr-keepd` and sync `src/keep_schema_version.js` via `scripts/install.py`.
+`v2` adds server-derived `LiveTerminalForest` projections (`liveViews` on `MachineStateSnapshot`, `live.updated` push events), cascade `thread.settle` (`keep_children` / `kill_children`), and child lifecycle RPCs (`thread.kill_child`, `thread.detach_child`, `thread.reattach_child`) while preserving `v1.rs` compatibility (`live.updated` is filtered from `v1` event streams):
+
+1. `server/src/protocol/v2.rs` implements `WireCodec` for schema `2` while `v1.rs` stays intact.
+2. `protocol/schema_version.json` sets `server.min_schema_version = 1`, `server.max_schema_version = 2`, and `client.schema_version = 2`.
+3. Rebuild `herdr-keepd` and sync `src/keep_schema_version.ts` (`CLIENT_SCHEMA_VERSION = 2`) via `scripts/install.py`.
 4. To retire v1 later, bump `server.min_schema_version = 2` and drop `v1.rs`.
 
-## 5. Layout-Agnostic SDK (`src/keep_client.js`)
+## 5. Layout-Agnostic SDK (`src/keep_client.ts`)
 
-Any Herdr layout, third-party mod, or Node/Bun CLI can talk to `herdr-keepd` using `KeepClient`:
+Any Herdr layout, third-party mod, or Bun CLI can talk to `herdr-keepd` using `KeepClient`:
 
-```js
-import { KeepClient } from "./keep_client.js";
+```ts
+import { KeepClient } from "./keep_client.ts";
 
 const client = new KeepClient({ clientKind: "herdr-app", clientName: "custom-layout" });
 client.onStatus((st) => console.log(st.status, st.errorCode));
