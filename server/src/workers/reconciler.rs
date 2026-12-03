@@ -2571,6 +2571,7 @@ pub fn build_resume_command(snapshot: &ThreadSnapshot, app_home: &Path) -> Vec<S
         }
         "codex" => {
             let mut v = vec!["codex".into(), "--no-daemon".into()];
+            v.extend(crate::workers::pending_prs::codex_git_hook_args(app_home));
             if !sid.is_empty() {
                 v.push("resume".into());
                 v.push(sid.into());

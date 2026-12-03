@@ -285,41 +285,50 @@ def render_git_hook_config(hook_exe: str) -> str:
     )
     escaped = command.replace("\\", "\\\\").replace('"', '\\"')
     return (
-        "# Managed by herdr-keep: records branches pushed from Herdr terminals so their PRs can settle the\n"
-        "# thread. Remove with `scripts/install.py --git-hooks off` or `scripts/uninstall.py`.\n"
+        "# Managed by herdr-keep: records branches pushed by agents Herdr launches (Claude Code, Codex), which\n"
+        "# include this file through GIT_CONFIG_* in their own environment. Nothing includes it globally.\n"
         f'[hook "{GIT_HOOK_NAME}"]\n'
         "\tevent = pre-push\n"
         f'\tcommand = "{escaped}"\n'
     )
 
 
-def git_global_include_paths(git_bin: str) -> list[str]:
+def git_global_include_paths(git_bin: str) -> list[str] | None:
+    """Global `include.path` values; `None` when git could not read the config (exit 1 only means none set)."""
     proc = subprocess.run(
         [git_bin, "config", "--global", "--get-all", "include.path"],
         capture_output=True,
         text=True,
     )
-    return proc.stdout.splitlines() if proc.returncode == 0 else []
+    if proc.returncode == 0:
+        return proc.stdout.splitlines()
+    return [] if proc.returncode == 1 else None
 
 
-def remove_git_hook_include(git_bin: str | None, include_file: str, created_config: str | None = None) -> bool:
+def remove_git_hook_include(git_bin: str | None, include_file: str, created_config: str | None = None) -> str:
     """Removes exactly the `include.path = <include_file>` entry from the global git config. A config file the
-    installer itself created is deleted again once that entry was its only content."""
-    if not git_bin or include_file not in git_global_include_paths(git_bin):
-        return True
+    installer itself created is deleted again once that entry was its only content. Returns "ok" (gone),
+    "symlink" (config managed elsewhere, left untouched) or "failed" (worth retrying, e.g. a held config lock)."""
+    if not git_bin:
+        return "failed"  # git is gone, not the line: keep the record until git can remove it
+    paths = git_global_include_paths(git_bin)
+    if paths is None:
+        return "failed"
+    if include_file not in paths:
+        return "ok"
     target = git_global_config_target()
     if target.is_symlink():
-        return False
+        return "symlink"
     proc = subprocess.run(
         [git_bin, "config", "--global", "--fixed-value", "--unset-all", "include.path", include_file],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
-        return False
+        return "failed"
     if created_config == str(target) and target.is_file() and not target.read_text(encoding="utf-8").strip():
         target.unlink()
-    return True
+    return "ok"
 
 
 def install_git_hook(
@@ -328,55 +337,46 @@ def install_git_hook(
     ledger: dict,
     rollback: RollbackManager | None = None,
 ) -> str | None:
-    """Writes <app-home>/git/herdr-keep.gitconfig and adds one `include.path` line for it to the global git
-    config. Returns a warning when the include could not be added automatically."""
-    git_bin = shutil.which("git")
+    """Writes <app-home>/git/herdr-keep.gitconfig, which only agents Herdr launches include (through GIT_CONFIG_*
+    in their environment). The user's git config is not touched; an include an earlier version added to the
+    global config is removed again. Returns a warning when that old include could not be removed."""
     include_file = app_home / GIT_HOOK_REL
     if rollback:
         rollback.track_dir(include_file.parent)
     include_file.parent.mkdir(parents=True, exist_ok=True)
     write_text_tracked(include_file, render_git_hook_config(hook_exe), rollback)
-    ledger["gitHookInclude"] = str(include_file)
-    manual = (
-        f"add `[include] path = {include_file}` to your global git config "
-        f"(Home Manager: programs.git.includes = [ {{ path = \"{include_file}\"; }} ])"
-    )
-    if not git_bin:
-        return f"git not found; to track pushed PRs, {manual}"
-    if str(include_file) in git_global_include_paths(git_bin):
+    warning = remove_legacy_git_hook_include(ledger, rollback)
+    ledger["gitHookFile"] = str(include_file)
+    return warning
+
+
+def remove_legacy_git_hook_include(ledger: dict, rollback: RollbackManager | None = None) -> str | None:
+    """Removes the global `include.path` line v0.1.15 added (recorded as `gitHookInclude` in the ledger). The
+    ledger keeps the record when removal failed, so the next install or uninstall tries again."""
+    include_file = ledger.get("gitHookInclude")
+    if not include_file:
         return None
-    target = git_global_config_target()
-    if target.is_symlink():
-        return f"{target} is a symlink (managed elsewhere), left untouched; {manual}"
     if rollback:
-        rollback.snapshot_file(target)
-    if not target.exists():
-        ledger["gitConfigCreated"] = str(target)
-    proc = subprocess.run(
-        [git_bin, "config", "--global", "--add", "include.path", str(include_file)],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        return f"could not update {target} ({proc.stderr.strip()}); {manual}"
+        rollback.snapshot_file(git_global_config_target())
+    result = remove_git_hook_include(shutil.which("git"), include_file, ledger.get("gitConfigCreated"))
+    if result == "failed":
+        return f"could not remove `[include] path = {include_file}` from your global git config; will retry next install"
+    ledger.pop("gitHookInclude", None)
+    ledger.pop("gitConfigCreated", None)
+    if result == "symlink":
+        return f"remove `[include] path = {include_file}` from your global git config; it is no longer needed"
     return None
 
 
 def uninstall_git_hook(app_home: Path, ledger: dict, rollback: RollbackManager | None = None) -> str | None:
-    include_file = ledger.get("gitHookInclude") or str(app_home / GIT_HOOK_REL)
-    if rollback:
-        rollback.snapshot_file(git_global_config_target())
-    removed = remove_git_hook_include(shutil.which("git"), include_file, ledger.get("gitConfigCreated"))
-    path = Path(include_file)
+    warning = remove_legacy_git_hook_include(ledger, rollback)
+    path = Path(ledger.get("gitHookFile") or app_home / GIT_HOOK_REL)
     if path.is_file():
         if rollback:
             rollback.snapshot_file(path)
         path.unlink()
-    ledger.pop("gitHookInclude", None)
-    ledger.pop("gitConfigCreated", None)
-    if not removed:
-        return f"remove `[include] path = {include_file}` from your global git config manually"
-    return None
+    ledger.pop("gitHookFile", None)
+    return warning
 
 
 def verify_daemon_binary(
@@ -832,10 +832,31 @@ def merge_keys(app_home: Path, root: Path, platform: str, ledger: dict, rollback
     write_json(keys_path, current)
 
 
-def merge_programs(app_home: Path, root: Path, ledger: dict, rollback: RollbackManager | None = None) -> None:
+def codex_git_hook_args(app_home: Path) -> list[str]:
+    """`-c` overrides that give Codex's shell tool the pre-push hook include. The path is a TOML basic string
+    with every character kept literal (JSON escaping without ASCII escapes is valid TOML), so apostrophes,
+    backslashes and non-BMP characters in the app home survive."""
+    path = json.dumps(str(app_home / GIT_HOOK_REL), ensure_ascii=False)
+    prefix = "shell_environment_policy.set.GIT_CONFIG_"
+    return [
+        "-c", f'{prefix}COUNT="1"',
+        "-c", f'{prefix}KEY_0="include.path"',
+        "-c", f"{prefix}VALUE_0={path}",
+    ]
+
+
+def merge_programs(
+    app_home: Path,
+    root: Path,
+    ledger: dict,
+    rollback: RollbackManager | None = None,
+    git_hooks: bool = False,
+) -> None:
     raw = load_json(root / "config" / "programs.keep.json", {})
     src = render_placeholders(raw, str(app_home))
     keep_programs = src.get("programs", {})
+    if git_hooks and isinstance(keep_programs.get("codex"), dict):
+        keep_programs["codex"]["run"] = ["codex", "--no-daemon", *codex_git_hook_args(app_home)]
     prog_path = app_home / "programs.json"
     existed = prog_path.is_file()
     if "programsExisted" not in ledger:
@@ -919,8 +940,10 @@ def main() -> int:
         "--git-hooks",
         choices=("on", "off"),
         default="on",
-        help="Global pre-push hook that tracks PRs pushed from Herdr terminals for auto-settle: on (default) adds one "
-        "include.path line to your global git config; off removes exactly that line and the hook file",
+        help="pre-push hook (<app-home>/git/herdr-keep.gitconfig) that Claude Code and Codex started from Herdr include "
+        "through their own environment to record pushed PRs exactly: on (default) writes it and adds Codex's -c "
+        "override to programs.json; off removes both. Your git config is never changed; upgrading removes the global "
+        "include.path line v0.1.15 added",
     )
     parser.add_argument("--daemon-only", action="store_true", help="Install/configure only herdr-keepd daemon and agent hooks (skip GUI mods, themes, layout, keys, programs)")
     parser.add_argument("--start-daemon", action="store_true", help="Restart herdr-keepd daemon in background after installing")
@@ -1374,11 +1397,11 @@ def main() -> int:
                     gemini_hooks["herdr-session"] = desired_herdr_session
                     write_json_tracked(gemini_hooks_path, gemini_hooks, rollback)
 
-        # 4b. Global pre-push hook for per-thread pending PRs (one include.path line; exact removal with off)
+        # 4b. pre-push hook file that Herdr-launched agents include through GIT_CONFIG_* (never the global config)
         git_hook_warning = None
         if args.git_hooks == "on" and has_daemon:
             git_hook_warning = install_git_hook(app_home, str(hook_daemon_cmd), ledger, rollback)
-        elif args.git_hooks == "off" or "gitHookInclude" in ledger:
+        elif args.git_hooks == "off" or "gitHookFile" in ledger or "gitHookInclude" in ledger:
             git_hook_warning = uninstall_git_hook(app_home, ledger, rollback)
         if git_hook_warning:
             print(f"WARN: git push tracking: {git_hook_warning}", file=sys.stderr)
@@ -1388,7 +1411,15 @@ def main() -> int:
             if not args.no_keys:
                 merge_keys(app_home, root, platform, ledger, rollback=rollback)
             if not args.no_programs:
-                merge_programs(app_home, root, ledger, rollback=rollback)
+                # Not on Windows: like Claude's env line the hook is unix-only, and a Windows path in a launch
+                # Herdr forwards to a Unix peer would be a relative include there, which git rejects.
+                merge_programs(
+                    app_home,
+                    root,
+                    ledger,
+                    rollback=rollback,
+                    git_hooks=args.git_hooks == "on" and has_daemon and platform != "windows",
+                )
 
         write_json_tracked(ledger_path, ledger, rollback)
     except BaseException as exc:

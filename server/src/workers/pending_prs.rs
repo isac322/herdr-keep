@@ -1,11 +1,21 @@
 //! Per-thread pending pull requests.
 //!
-//! A thread only auto-settles on PR completion for branches it pushed itself. Every Herdr terminal runs with
-//! `HC_TERMINAL_ID`, and the global `pre-push` git hook (`herdr-keepd git-hook pre-push`) stamps each pushed
-//! branch onto that terminal as a `keep.push.*` label. The reconciler moves those labels into
-//! `thread_pending_prs` for the tab that owns the terminal, so pushes from any harness and any worktree or
-//! directory count. Only threads with pending rows are polled; once every tracked PR is merged or closed the
-//! scheduler settles the idle thread and clears its list, so a later manual unsettle/resume sticks.
+//! A thread only auto-settles on PR completion for branches it pushed itself. Pushes are attributed to a tab in
+//! two ways, neither of which touches the user's git or shell configuration:
+//!
+//! - **Push reflog (every harness, humans too).** A successful `git push` to a named remote appends
+//!   `update by push` to its remote-tracking reflog (`<common-dir>/logs/refs/remotes/...`). `GitPrWorker`
+//!   watches those files, and [`pick_push_tab`] ties each push to the tab whose terminal ran the push command,
+//!   else the tab working in the worktree whose `HEAD` is the pushed commit, else the one busy tab in that
+//!   repository.
+//! - **Pre-push hook (Claude Code and Codex started from Herdr or by Keep).** Their shell tools get
+//!   `GIT_CONFIG_*` variables that include `<app-home>/git/herdr-keep.gitconfig`, a `pre-push` hook
+//!   (`herdr-keepd git-hook pre-push`) that stamps the branch onto the calling terminal (`HC_TERMINAL_ID`) as a
+//!   `keep.push.*` label. This names the tab exactly, even for a worktree no tab is in. A push the hook claimed
+//!   is not attributed again.
+//!
+//! Only threads with pending rows are polled; once every tracked PR is merged or closed the scheduler settles
+//! the idle thread and clears its list, so a later manual unsettle/resume sticks.
 
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot};
 use crate::store::{now_ms, PendingPrRow, Store};
@@ -377,6 +387,252 @@ pub fn summarize_pending(rows: &[PendingPrRow], now: i64) -> BTreeMap<String, Ta
         .collect()
 }
 
+/// A push git recorded in a remote-tracking reflog, not yet tied to a thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObservedPush {
+    pub common_dir: String,
+    pub repo: String,
+    pub branch: String,
+    pub sha: String,
+    /// Reflog time of the push (whole seconds).
+    pub at: i64,
+    /// When the daemon read it; a push not judged soon after is dropped rather than credited to whoever sits in
+    /// the checkout later.
+    pub observed_at: i64,
+    /// Tab already chosen for it, kept while that tab's lock is busy.
+    pub owner: Option<String>,
+    /// It could not be judged when first read (core away, git failing): by now, sitting in the checkout says
+    /// nothing about who pushed it, so it needs a push command or a busy agent.
+    pub deferred: bool,
+}
+
+const PUSH_REFLOG_MARKER: &str = "/logs/refs/remotes/";
+
+/// Splits `<common-dir>/logs/refs/remotes/<x>` into `(common_dir, "refs/remotes/<x>")`. A branch may be named
+/// `.../HEAD`; the remote's own symbolic `HEAD` never logs `update by push`, so it needs no special case.
+pub fn split_push_reflog_path(path: &str) -> Option<(String, String)> {
+    let idx = path.find(PUSH_REFLOG_MARKER)?;
+    let rest = &path[idx + PUSH_REFLOG_MARKER.len()..];
+    if idx == 0 || rest.is_empty() {
+        return None;
+    }
+    Some((path[..idx].to_string(), format!("refs/remotes/{rest}")))
+}
+
+/// Maps a remote-tracking ref back to `(remote, source branch)` through the remotes' fetch refspecs
+/// (`remote.<name>.fetch` values), so prefixed refspecs and remote names containing `/` resolve correctly.
+/// `None` unless exactly one `refs/heads/` source matches.
+pub fn resolve_tracking_ref(
+    tracking: &str,
+    fetch_specs: &[(String, String)],
+) -> Option<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for (remote, spec) in fetch_specs {
+        let spec = spec.trim().trim_start_matches('+');
+        let Some((src, dst)) = spec.split_once(':') else {
+            continue;
+        };
+        let source = match (src.split_once('*'), dst.split_once('*')) {
+            (Some((src_pre, src_post)), Some((dst_pre, dst_post))) => tracking
+                .strip_prefix(dst_pre)
+                .and_then(|r| r.strip_suffix(dst_post))
+                .map(|mid| format!("{src_pre}{mid}{src_post}")),
+            (None, None) if dst == tracking => Some(src.to_string()),
+            _ => None,
+        };
+        if let Some(branch) = source
+            .as_deref()
+            .and_then(|s| s.strip_prefix("refs/heads/"))
+            .filter(|b| !b.is_empty())
+        {
+            let hit = (remote.clone(), branch.to_string());
+            if !found.contains(&hit) {
+                found.push(hit);
+            }
+        }
+    }
+    match found.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// `(remote, refspec)` pairs from `git config --get-regexp '^remote\..*\.fetch$'` output.
+pub fn parse_fetch_specs(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let (key, spec) = l.split_once(' ')?;
+            let remote = key.strip_prefix("remote.")?.strip_suffix(".fetch")?;
+            Some((remote.to_string(), spec.to_string()))
+        })
+        .collect()
+}
+
+/// The `(new sha, ms)` a reflog line records (`<old> <new> <name> <email> <seconds> <tz>\t<message>`). The
+/// committer name may be in any encoding; only the ASCII fields are read.
+pub fn reflog_line_identity(line: &str) -> Option<(String, i64)> {
+    let head = line.split_once('\t').map_or(line, |(h, _)| h);
+    let fields: Vec<&str> = head.split_whitespace().collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    let secs: i64 = fields[fields.len() - 2].parse().ok()?;
+    Some((fields[1].to_string(), secs * 1000))
+}
+
+/// The new sha and time in ms of a push (`update by push`) that did not delete the branch.
+pub fn parse_push_reflog_line(line: &str) -> Option<(String, i64)> {
+    let (_, message) = line.split_once('\t')?;
+    if !message.starts_with("update by push") {
+        return None;
+    }
+    reflog_line_identity(line).filter(|(new, _)| !new.trim_matches(ZERO_SHA_CHARS).is_empty())
+}
+
+/// `(path, HEAD sha)` of every checked-out worktree in `git worktree list --porcelain` output.
+pub fn parse_worktree_heads(porcelain: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut path: Option<&str> = None;
+    for line in porcelain.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(p);
+        } else if let (Some(sha), Some(p)) = (line.strip_prefix("HEAD "), path) {
+            out.push((p.to_string(), sha.to_string()));
+            path = None;
+        }
+    }
+    out
+}
+
+/// A live tab that may have made a push.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PushTabCandidate {
+    pub tab_id: String,
+    pub created_at: i64,
+    /// Canonical working directories of the tab's live panes.
+    pub cwds: Vec<String>,
+    /// An agent in the tab is working (or waiting on the user mid-turn).
+    pub busy: bool,
+    /// `(start, end)` of the latest `git push` / `gh pr create` one of the tab's terminals showed (foreground
+    /// program or shell title); `end` is now while it still runs.
+    pub push_command: Option<(i64, i64)>,
+}
+
+/// A tab that opens shortly after the push cannot have made it; allow this much clock skew.
+const PUSH_TAB_CREATED_SKEW_MS: i64 = 5_000;
+/// Reflog times have whole-second resolution and the terminal may report the command's end a little late.
+const PUSH_COMMAND_SLACK_MS: i64 = 5_000;
+
+fn path_within(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/') || root.ends_with('/'))
+}
+
+/// The worktree a directory belongs to: the deepest worktree containing it (worktrees can nest).
+fn owning_worktree<'a>(
+    cwd: &str,
+    worktrees: &'a [(String, String)],
+) -> Option<&'a (String, String)> {
+    worktrees
+        .iter()
+        .filter(|(wt, _)| path_within(cwd, wt))
+        .max_by_key(|(wt, _)| wt.len())
+}
+
+/// Picks the tab that made a push of `sha` at `at`, given the repository's worktrees (canonical paths) and the
+/// candidate tabs whose terminals sit in that repository.
+///
+/// A tab whose terminal showed `git push` / `gh pr create` while the push ran wins over everything else (it may
+/// have pushed a branch checked out elsewhere). Otherwise the tabs in the worktree whose `HEAD` is the pushed
+/// commit come first: a lone one wins (only when `lone_wins`: the push was judged when read and no hook claim
+/// names the commit for another tab), else the one busy agent. With no tab in that worktree (an agent created
+/// another worktree and pushed from there), the one busy tab in the repository. Anything ambiguous credits
+/// nobody, so an unrelated tab is never settled.
+pub fn pick_push_tab(
+    sha: &str,
+    at: i64,
+    worktrees: &[(String, String)],
+    tabs: &[PushTabCandidate],
+    lone_wins: bool,
+) -> Option<String> {
+    let mut in_repo = Vec::new();
+    let mut at_head = Vec::new();
+    for t in tabs
+        .iter()
+        .filter(|t| t.created_at <= at + PUSH_TAB_CREATED_SKEW_MS)
+    {
+        let owned: Vec<_> = t
+            .cwds
+            .iter()
+            .filter_map(|c| owning_worktree(c, worktrees))
+            .collect();
+        if owned.iter().any(|(_, head)| head == sha) {
+            at_head.push(t);
+        } else if !owned.is_empty() {
+            in_repo.push(t);
+        }
+    }
+    let single = |cands: Vec<&PushTabCandidate>| -> Result<Option<String>, ()> {
+        match cands.as_slice() {
+            [] => Ok(None),
+            [only] => Ok(Some(only.tab_id.clone())),
+            _ => Err(()),
+        }
+    };
+    // The reflog line is written while the push command runs (its time is floored to the second).
+    let ran_push = |t: &&PushTabCandidate| {
+        t.push_command
+            .is_some_and(|(start, end)| at + 1_000 >= start && at <= end + PUSH_COMMAND_SLACK_MS)
+    };
+    let signalled = at_head.iter().chain(&in_repo).copied().filter(ran_push);
+    match single(signalled.collect()) {
+        Ok(Some(tab)) => return Some(tab),
+        Err(()) => return None,
+        Ok(None) => {}
+    }
+    if let (true, [only]) = (lone_wins, at_head.as_slice()) {
+        return Some(only.tab_id.clone());
+    }
+    let pool = if at_head.is_empty() {
+        &in_repo
+    } else {
+        &at_head
+    };
+    single(pool.iter().copied().filter(|t| t.busy).collect())
+        .ok()
+        .flatten()
+}
+
+/// Whether pushes of `branch` are ignored: `main` / `master` are never a pull request head (the remote's own
+/// `HEAD` branch is checked by the caller).
+pub fn is_default_branch(branch: &str) -> bool {
+    branch == "main" || branch == "master"
+}
+
+/// `-c` overrides that give a Codex launched by Keep (new thread, resume) the `pre-push` hook include in its
+/// shell tool, like the installer's `programs.json` entry. Empty when the hook file is not installed, and on
+/// Windows (the hook is unix-only, like Claude's env line). The path is a TOML basic string (JSON escaping is
+/// valid TOML and keeps non-ASCII literal), so apostrophes and backslashes survive.
+pub fn codex_git_hook_args(app_home: &std::path::Path) -> Vec<String> {
+    let hook = app_home.join("git").join("herdr-keep.gitconfig");
+    if cfg!(windows) || !hook.is_file() {
+        return Vec::new();
+    }
+    let path =
+        serde_json::to_string(&crate::domain::path::clean_display_path(&hook)).unwrap_or_default();
+    let prefix = "shell_environment_policy.set.GIT_CONFIG_";
+    vec![
+        "-c".into(),
+        format!("{prefix}COUNT=\"1\""),
+        "-c".into(),
+        format!("{prefix}KEY_0=\"include.path\""),
+        "-c".into(),
+        format!("{prefix}VALUE_0={path}"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +780,233 @@ mod tests {
         closed.pr_state = Some("CLOSED".into());
         let s = summarize_pending(&[closed], now);
         assert!(s["t"].ready && !s["t"].any_merged);
+    }
+
+    #[test]
+    fn tracking_refs_resolve_through_fetch_refspecs() {
+        let specs = parse_fetch_specs(
+            "remote.origin.fetch +refs/heads/*:refs/remotes/origin/*\n\
+             remote.fork/team.fetch +refs/heads/*:refs/remotes/fork/team/*\n\
+             remote.pre.fetch +refs/heads/*:refs/remotes/pre/prefix/*\n\
+             remote.one.fetch refs/heads/only:refs/remotes/one/only\n",
+        );
+        let r = |t: &str| resolve_tracking_ref(t, &specs);
+        assert_eq!(
+            r("refs/remotes/origin/feat/x"),
+            Some(("origin".into(), "feat/x".into()))
+        );
+        // A remote named with a slash is not mistaken for remote `fork`.
+        assert_eq!(
+            r("refs/remotes/fork/team/topic"),
+            Some(("fork/team".into(), "topic".into()))
+        );
+        // A prefixed refspec maps back to the source branch, not `prefix/topic`.
+        assert_eq!(
+            r("refs/remotes/pre/prefix/topic"),
+            Some(("pre".into(), "topic".into()))
+        );
+        assert_eq!(
+            r("refs/remotes/one/only"),
+            Some(("one".into(), "only".into()))
+        );
+        assert_eq!(r("refs/remotes/unknown/topic"), None);
+        // `*` may match nothing: `feat*` covers the branch `feat` itself.
+        let partial = vec![(
+            "o".to_string(),
+            "refs/heads/feat*:refs/remotes/o/feat*".to_string(),
+        )];
+        assert_eq!(
+            resolve_tracking_ref("refs/remotes/o/feat", &partial),
+            Some(("o".into(), "feat".into()))
+        );
+        // Two remotes writing the same tracking ref: ambiguous.
+        let clash = vec![
+            (
+                "a".to_string(),
+                "+refs/heads/*:refs/remotes/shared/*".to_string(),
+            ),
+            (
+                "b".to_string(),
+                "+refs/heads/*:refs/remotes/shared/*".to_string(),
+            ),
+        ];
+        assert_eq!(resolve_tracking_ref("refs/remotes/shared/x", &clash), None);
+    }
+
+    #[test]
+    fn push_reflog_paths_and_lines_parse() {
+        assert_eq!(
+            split_push_reflog_path("/r/.git/logs/refs/remotes/origin/feat/x"),
+            Some(("/r/.git".into(), "refs/remotes/origin/feat/x".into()))
+        );
+        // A branch may be named `feature/HEAD`; its push log is a normal tracking ref.
+        assert_eq!(
+            split_push_reflog_path("/r/.git/logs/refs/remotes/origin/feature/HEAD"),
+            Some(("/r/.git".into(), "refs/remotes/origin/feature/HEAD".into()))
+        );
+        assert_eq!(split_push_reflog_path("/r/.git/logs/refs/heads/feat"), None);
+
+        let push =
+            "1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 \
+                    A U Thor <a@b.c> 1796213409 +0900\tupdate by push";
+        assert_eq!(
+            parse_push_reflog_line(push),
+            Some((
+                "2222222222222222222222222222222222222222".into(),
+                1_796_213_409_000
+            ))
+        );
+        let fetch = push.replace("update by push", "fetch: fast-forward");
+        assert_eq!(parse_push_reflog_line(&fetch), None);
+        let delete =
+            "2222222222222222222222222222222222222222 0000000000000000000000000000000000000000 \
+                      A <a@b.c> 1796213409 +0900\tupdate by push";
+        assert_eq!(parse_push_reflog_line(delete), None);
+    }
+
+    #[test]
+    fn worktree_heads_skip_bare_entries() {
+        let porcelain =
+            "worktree /r\nbare\n\nworktree /r/main\nHEAD aaa\nbranch refs/heads/main\n\n\
+                         worktree /r/wt\nHEAD bbb\ndetached\n";
+        assert_eq!(
+            parse_worktree_heads(porcelain),
+            vec![
+                ("/r/main".into(), "aaa".into()),
+                ("/r/wt".into(), "bbb".into())
+            ]
+        );
+    }
+
+    /// The picker for a push judged when read, with no claim on its commit.
+    fn pick(
+        sha: &str,
+        at: i64,
+        wts: &[(String, String)],
+        tabs: &[PushTabCandidate],
+    ) -> Option<String> {
+        pick_push_tab(sha, at, wts, tabs, true)
+    }
+
+    #[test]
+    fn a_late_judged_push_needs_evidence_beyond_sitting_in_the_checkout() {
+        let wts = vec![("/r".to_string(), "sha".to_string())];
+        let idle = tab("moved-in", "/r", false);
+        assert_eq!(
+            pick_push_tab("sha", 10, &wts, std::slice::from_ref(&idle), true).as_deref(),
+            Some("moved-in")
+        );
+        assert_eq!(pick_push_tab("sha", 10, &wts, &[idle], false), None);
+        let busy = tab("agent", "/r", true);
+        assert_eq!(
+            pick_push_tab("sha", 10, &wts, &[busy], false).as_deref(),
+            Some("agent")
+        );
+    }
+
+    fn tab(id: &str, cwd: &str, busy: bool) -> PushTabCandidate {
+        PushTabCandidate {
+            tab_id: id.into(),
+            created_at: 0,
+            cwds: vec![cwd.into()],
+            busy,
+            push_command: None,
+        }
+    }
+
+    #[test]
+    fn push_goes_to_the_tab_in_the_pushed_worktree() {
+        // `/r/.worktrees/x` nests inside the main checkout `/r`.
+        let wts = vec![
+            ("/r".to_string(), "main-sha".to_string()),
+            ("/r/.worktrees/x".to_string(), "x-sha".to_string()),
+        ];
+        let tabs = vec![
+            tab("main-tab", "/r/src", true),
+            tab("x-tab", "/r/.worktrees/x/src", false),
+            tab("other-repo", "/elsewhere", true),
+        ];
+        assert_eq!(pick("x-sha", 10, &wts, &tabs).as_deref(), Some("x-tab"));
+
+        // Two tabs in the pushed worktree: only the busy one counts; two idle ones are ambiguous.
+        let mut two = tabs.clone();
+        two.push(tab("x-tab-2", "/r/.worktrees/x", true));
+        assert_eq!(pick("x-sha", 10, &wts, &two).as_deref(), Some("x-tab-2"));
+        two[3].busy = false;
+        assert_eq!(pick("x-sha", 10, &wts, &two), None);
+    }
+
+    #[test]
+    fn push_from_a_worktree_no_tab_is_in_goes_to_the_busy_tab_in_that_repo() {
+        // The agent in `main-tab` created `/r/.worktrees/new`, committed there and pushed.
+        let wts = vec![
+            ("/r".to_string(), "main-sha".to_string()),
+            ("/r/.worktrees/new".to_string(), "new-sha".to_string()),
+        ];
+        let busy = vec![
+            tab("main-tab", "/r", true),
+            tab("idle-tab", "/r/docs", false),
+        ];
+        assert_eq!(
+            pick("new-sha", 10, &wts, &busy).as_deref(),
+            Some("main-tab")
+        );
+
+        // Nobody busy, or two busy tabs: nobody is guessed.
+        let idle = vec![tab("main-tab", "/r", false)];
+        assert_eq!(pick("new-sha", 10, &wts, &idle), None);
+        let two_busy = vec![tab("a", "/r", true), tab("b", "/r/docs", true)];
+        assert_eq!(pick("new-sha", 10, &wts, &two_busy), None);
+    }
+
+    #[test]
+    fn push_before_the_tab_existed_is_not_its_push() {
+        let wts = vec![("/r".to_string(), "sha".to_string())];
+        let mut late = tab("late", "/r", true);
+        late.created_at = 100_000;
+        assert_eq!(pick("sha", 10_000, &wts, &[late.clone()]), None);
+        assert_eq!(pick("sha", 99_000, &wts, &[late]).as_deref(), Some("late"));
+    }
+
+    #[test]
+    fn a_shown_push_command_picks_among_tabs_sharing_a_worktree() {
+        let wts = vec![
+            ("/r".to_string(), "sha".to_string()),
+            ("/r-other".to_string(), "other".to_string()),
+        ];
+        // Three idle shells in the same checkout; the one whose title/foreground showed `git push` made it.
+        let mut typed = tab("typed", "/r", false);
+        typed.push_command = Some((60_400, 63_000));
+        let tabs = vec![tab("a", "/r", false), typed.clone(), tab("b", "/r", true)];
+        // Reflog time is floored to the second, so it can read just before the command started.
+        assert_eq!(pick("sha", 60_000, &wts, &tabs).as_deref(), Some("typed"));
+        // A push made after that command finished is not its push: fall back to the busy agent.
+        assert_eq!(pick("sha", 90_000, &wts, &tabs).as_deref(), Some("b"));
+        // `git -C ../new push` typed in a tab sitting in another worktree of the repo.
+        let elsewhere = vec![typed, tab("busy", "/r-other", true)];
+        assert_eq!(
+            pick("new-sha", 62_000, &wts, &elsewhere).as_deref(),
+            Some("typed")
+        );
+    }
+
+    #[test]
+    fn a_push_command_elsewhere_beats_a_lone_tab_at_the_pushed_commit() {
+        // `git push origin feat` typed in worktree B while feat is checked out in A, where one idle tab sits.
+        let wts = vec![
+            ("/a".to_string(), "feat-sha".to_string()),
+            ("/b".to_string(), "b-sha".to_string()),
+        ];
+        let mut typed = tab("in-b", "/b", false);
+        typed.push_command = Some((10_000, 12_000));
+        let tabs = vec![tab("in-a", "/a", false), typed.clone()];
+        assert_eq!(
+            pick("feat-sha", 11_000, &wts, &tabs).as_deref(),
+            Some("in-b")
+        );
+        // Two tabs ran a push at that time: nobody.
+        let mut also = tab("in-a", "/a", false);
+        also.push_command = Some((10_500, 11_500));
+        assert_eq!(pick("feat-sha", 11_000, &wts, &[also, typed]), None);
     }
 }
