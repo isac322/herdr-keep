@@ -6154,14 +6154,18 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "archived threads stay quiet"
       );
       assert.deepEqual(
-        diffSessionNotices({ tb2: "" }, { tb2: quiet }, { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }).notices,
+        diffSessionNotices(
+          { tb2: "snoozed" },
+          { tb2: { ...quiet, effectiveStatus: "idle", effectiveShelf: "active", attentionReason: "woke", urgency: 1 } },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+        ).notices,
         [{ tabId: "tb2", status: "woke", subAgent: false, terminal: null }],
-        "a snooze running out is news"
+        "a snooze running out is news once liveViews confirms attentionReason=woke"
       );
       assert.deepEqual(
         diffSessionNotices({ tb9: "" }, {}, { tb9: { wokeFromSnooze: true, snoozedUntil: 5 } }).notices,
-        [{ tabId: "tb9", status: "woke", subAgent: false, terminal: null }],
-        "a wake is news even before the daemon publishes a live view for the thread"
+        [],
+        "a wake does not fire from thread metadata before liveViews arrives"
       );
       assert.deepEqual(
         diffSessionNotices(
@@ -6172,6 +6176,184 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         [],
         "a wake caused by the agent itself needing you is left to the host's own toast"
       );
+
+      // QA-01: torn read on sub-agent wake (state.patch arrives before live.updated) for question & crash
+      {
+        const snoozedView = {
+          tabId: "tb2",
+          effectiveStatus: "idle",
+          effectiveShelf: "snoozed",
+          attentionSource: "none",
+          children: { items: [] },
+        };
+        const base = diffSessionNotices(
+          null,
+          { tb2: snoozedView },
+          { tb2: { wokeFromSnooze: false, snoozedUntil: 5 } }
+        );
+        const torn = diffSessionNotices(
+          base.next,
+          { tb2: snoozedView },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(
+          torn.notices,
+          [],
+          "QA-01: torn read with stale snoozed liveView must not emit woke before live.updated arrives"
+        );
+        const arrivedQ = diffSessionNotices(
+          torn.next,
+          { tb2: childView("awaiting_input", "child-q") },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(
+          arrivedQ.notices,
+          [{ tabId: "tb2", status: "input", subAgent: true, terminal: "child-q" }],
+          "QA-01: sub-agent question after torn read emits exactly one child notice"
+        );
+        assert.equal(arrivedQ.next.tb2, "woke|child:awaiting_input:child-q");
+
+        const failedView = {
+          tabId: "tb2",
+          effectiveStatus: "failed",
+          effectiveShelf: "active",
+          attentionSource: "child",
+          children: { items: [] },
+          recentFailedChildren: [{ address: "child-f", status: "failed" }],
+        };
+        const arrivedF = diffSessionNotices(
+          torn.next,
+          { tb2: failedView },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(
+          arrivedF.notices,
+          [{ tabId: "tb2", status: "fail", subAgent: true, terminal: null }],
+          "QA-01: ended failed child (recentFailedChildren) after torn read emits one child fail notice"
+        );
+        assert.equal(arrivedF.next.tb2, "woke|child:failed:child-f");
+
+        // QA-02: child clears back to idle while wokeFromSnooze remains true -> no delayed woke toast
+        const wokeAfterClearView = {
+          tabId: "tb2",
+          effectiveStatus: "idle",
+          effectiveShelf: "active",
+          attentionReason: "woke",
+          attentionSource: "none",
+          urgency: 1,
+          children: { items: [] },
+        };
+        const cleared = diffSessionNotices(
+          arrivedQ.next,
+          { tb2: wokeAfterClearView },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(
+          cleared.notices,
+          [],
+          "QA-02: clearing sub-agent alert back to idle must not emit a delayed woke toast"
+        );
+
+        // QA-02: startup baseline when already woken with blocked child -> clearing emits no delayed woke
+        const startupBase = diffSessionNotices(
+          null,
+          { tb2: childView("awaiting_input", "child-q") },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(startupBase.notices, []);
+        assert.deepEqual(
+          diffSessionNotices(
+            startupBase.next,
+            { tb2: wokeAfterClearView },
+            { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+          ).notices,
+          [],
+          "QA-02: startup baseline with blocked woken child remembers wake across clear"
+        );
+
+        // QA-03: self-wake torn read -> self attention -> clears to idle -> zero Keep toasts throughout
+        const selfTorn = diffSessionNotices(
+          base.next,
+          { tb2: snoozedView },
+          { tb2: { lastStatus: "pending_approval", wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(selfTorn.notices, [], "QA-03: self-wake torn read emits 0 Keep toasts");
+        const selfLive = diffSessionNotices(
+          selfTorn.next,
+          { tb2: { ...quiet, effectiveStatus: "pending_approval", effectiveShelf: "active", attentionSource: "self" } },
+          { tb2: { lastStatus: "pending_approval", wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(selfLive.notices, [], "QA-03: self-wake live view emits 0 Keep toasts");
+        const selfCleared = diffSessionNotices(
+          selfLive.next,
+          { tb2: wokeAfterClearView },
+          { tb2: { lastStatus: "idle", wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(selfCleared.notices, [], "QA-03: self-attention clearing emits 0 delayed woke toasts");
+
+        // QA-04: dismiss_woke while child stays blocked does NOT re-emit duplicate child toast
+        const dismissedWhileBlocked = diffSessionNotices(
+          arrivedQ.next,
+          { tb2: childView("awaiting_input", "child-q") },
+          { tb2: { wokeFromSnooze: false, snoozedUntil: null } }
+        );
+        assert.deepEqual(
+          dismissedWhileBlocked.notices,
+          [],
+          "QA-04: clearing wokeFromSnooze while child remains blocked must not duplicate child toast"
+        );
+
+        // QA-04: reverse-order arrival (live.updated before state.patch) + pure wake -> re-snooze -> expire
+        const reverseLiveFirst = diffSessionNotices(
+          base.next,
+          { tb2: childView("awaiting_input", "child-q") },
+          { tb2: { wokeFromSnooze: false, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(
+          reverseLiveFirst.notices,
+          [{ tabId: "tb2", status: "input", subAgent: true, terminal: "child-q" }],
+          "QA-04: reverse-order live.updated arrival emits one child notice"
+        );
+        const reverseMetaSecond = diffSessionNotices(
+          reverseLiveFirst.next,
+          { tb2: childView("awaiting_input", "child-q") },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(reverseMetaSecond.notices, [], "QA-04: trailing state.patch does not re-notify");
+        assert.deepEqual(
+          diffSessionNotices(
+            reverseMetaSecond.next,
+            { tb2: wokeAfterClearView },
+            { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+          ).notices,
+          [],
+          "QA-04: reverse-order arrival still suppresses delayed woke on clear"
+        );
+
+        // Pure wake -> re-snooze -> second timer expiry emits woke both times
+        const wake1 = diffSessionNotices(
+          base.next,
+          { tb2: wokeAfterClearView },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 5 } }
+        );
+        assert.deepEqual(wake1.notices, [{ tabId: "tb2", status: "woke", subAgent: false, terminal: null }]);
+        const reSnoozed = diffSessionNotices(
+          wake1.next,
+          { tb2: snoozedView },
+          { tb2: { wokeFromSnooze: false, snoozedUntil: 99 } }
+        );
+        assert.deepEqual(reSnoozed.notices, []);
+        const wake2 = diffSessionNotices(
+          reSnoozed.next,
+          { tb2: wokeAfterClearView },
+          { tb2: { wokeFromSnooze: true, snoozedUntil: 99 } }
+        );
+        assert.deepEqual(
+          wake2.notices,
+          [{ tabId: "tb2", status: "woke", subAgent: false, terminal: null }],
+          "QA-04: second snooze expiry after re-snooze emits woke again"
+        );
+      }
 
       const savedFocused = host.focused;
       const setViews = (views) =>
@@ -8458,6 +8640,38 @@ console.log(
     );
     assert.equal(host.notifications.at(-1)?.action?.args?.terminal, "t-child-b");
     assert.equal(host.shared.get("keep.sessionNoticeSeen")?.tb1, "child:pending_approval:t-child-b");
+
+    // QA-05: keep-header syncSig re-runs syncSessionNotices when only effectiveShelf/attentionReason changes
+    core.mutateState((d) => {
+      d.liveViews.tb1 = {
+        tabId: "tb1",
+        effectiveStatus: "idle",
+        effectiveShelf: "snoozed",
+        attentionSource: "none",
+        children: { total: 0, working: 0, attention: 0, failed: 0, items: [] },
+      };
+    });
+    hdrView.render(hdrCx);
+    host.shared.set("keep.sessionNoticeSeen", { tb1: "snoozed" });
+    core.mutateState((d) => {
+      d.liveViews.tb1 = {
+        tabId: "tb1",
+        effectiveStatus: "idle",
+        effectiveShelf: "active",
+        attentionReason: "woke",
+        attentionSource: "none",
+        urgency: 1,
+        children: { total: 0, working: 0, attention: 0, failed: 0, items: [] },
+      };
+    });
+    const preWokeCount = host.notifications.length;
+    hdrView.render(hdrCx);
+    assert.ok(
+      host.notifications.length > preWokeCount,
+      "QA-05: keep-header syncSig changes when effectiveShelf/attentionReason transitions to woke"
+    );
+    assert.equal(host.notifications.at(-1)?.keep?.status, "woke");
+    assert.equal(host.shared.get("keep.sessionNoticeSeen")?.tb1, "woke");
 
     subView.close?.();
     cfView.close?.();

@@ -333,7 +333,7 @@ export default class KeepHeader extends View {
         Object.entries(st.liveViews || {})
           .map(
             ([id, v]) =>
-              `${id}:${v?.effectiveStatus || ""}:${v?.attentionSource || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${(v?.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${(v?.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${v?.detachedFromTab || ""}`
+              `${id}:${v?.effectiveStatus || ""}:${v?.attentionSource || ""}:${v?.effectiveShelf || ""}:${v?.attentionReason || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${(v?.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${(v?.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${v?.detachedFromTab || ""}`
           )
           .join(";"),
       ].join("||");

@@ -361,7 +361,7 @@ function loadSdkClient(fakeHome, { noTimers = false } = {}) {
   });
 }
 
-async function rawWsProbe(url, firstFrameObj) {
+async function rawWsProbe(url, firstFrameObj, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
     const ws = new globalThis.WebSocket(url);
     const frames = [];
@@ -390,7 +390,7 @@ async function rawWsProbe(url, firstFrameObj) {
         ws.close();
       } catch {}
       finish(1006, "timeout");
-    }, 3000);
+    }, timeoutMs);
   });
 }
 
@@ -1820,6 +1820,163 @@ try {
       } catch {}
       try {
         await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 });
+      } catch {}
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // E2E-19 (QA-10): Snooze expiry & sub-agent attention live.updated parity + v1 filtering
+  // -------------------------------------------------------------------------
+  {
+    const qaTmp = fs.mkdtempSync(path.join(shortTmpBase, "hk-qa10-"));
+    const qaProj = path.join(qaTmp, "proj");
+    const qaHome = path.join(qaTmp, "home");
+    const qaAppHome = path.join(qaTmp, "app");
+    const qaStateDir = path.join(qaTmp, "state");
+    const qaSock = makeCoreSock(qaTmp, "core-qa10");
+    fs.mkdirSync(qaProj, { recursive: true });
+    fs.mkdirSync(qaHome, { recursive: true });
+    fs.mkdirSync(qaAppHome, { recursive: true });
+    fs.mkdirSync(qaStateDir, { recursive: true });
+    const qaWsPath = path.join(qaStateDir, "ws.json");
+    const qaEnv = {
+      ...process.env,
+      HOME: qaHome,
+      HERDR_CORE_SOCK: qaSock,
+      HERDR_APP_HOME: qaAppHome,
+      HERDR_KEEPD_STATE_DIR: qaStateDir,
+      RUST_LOG: "error",
+    };
+    let qaCore = null;
+    let cV2 = null;
+    try {
+      const pTerm = { address: "t-p1", pid: 201, cwd: qaProj, status: "idle", state: "live", agent: "claude" };
+      qaCore = await startMockCore(qaSock, {
+        coreId: "core-qa10",
+        cwd: qaProj,
+        spaces: [
+          {
+            id: "sp-qa10",
+            name: "proj",
+            folder: qaProj,
+            tabs: [
+              {
+                id: "tb-qa10",
+                name: "Snooze Parent",
+                active: true,
+                root: {
+                  type: "row",
+                  id: "tb-qa10",
+                  children: [{ id: "p-1", type: "block", content: { terminal: "t-p1" } }],
+                },
+              },
+            ],
+          },
+        ],
+        terminals: [pTerm],
+      });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: qaEnv, timeout: 20000 });
+      await waitForFile(qaWsPath);
+      const sdkQa = loadSdkClient(qaHome, { noTimers: true });
+      cV2 = new sdkQa.KeepClient({
+        subscribeEvents: true,
+        autoReconnect: false,
+        clientKind: "herdr-app",
+        clientName: "qa10-v2",
+        readWsConfig: async () => JSON.parse(await fsp.readFile(qaWsPath, "utf8")),
+        timerProvider: {
+          sleep: (ms) =>
+            new Promise((resolve) => {
+              const t = setTimeout(resolve, Math.max(0, Number(ms) || 0));
+              t.unref?.();
+            }),
+        },
+      });
+      const v2Events = [];
+      cV2.onEvent((ev) => v2Events.push(ev));
+      await cV2.connect({ timeoutMs: 5000 });
+      await cV2.getSnapshot(null);
+
+      // Snooze for 300ms and verify scheduler SnoozeExpired emits live.updated with attentionReason="woke"
+      await cV2.snoozeThread("tb-qa10", Date.now() + 300);
+      const wakeDl = Date.now() + 5000;
+      let wokeLiveEv = null;
+      while (Date.now() < wakeDl) {
+        wokeLiveEv = v2Events.find(
+          (ev) => ev.event === "live.updated" && ev.data?.threads?.["tb-qa10"]?.attentionReason === "woke"
+        );
+        if (wokeLiveEv) break;
+        await sleep(50);
+      }
+      assert.ok(wokeLiveEv, "QA-10: v2 subscriber receives live.updated with attentionReason=woke on snooze expiry");
+
+      // Open a v1 subscriber BEFORE triggering re-snooze + child wake so both live.updated transitions fire while connected
+      const qaWsCfg = JSON.parse(fs.readFileSync(qaWsPath, "utf8"));
+      const v1ProbePromise = rawWsProbe(
+        qaWsCfg.url,
+        {
+          type: "hello",
+          id: "qa10-v1",
+          token: qaWsCfg.token,
+          client: { kind: "legacy", name: "qa10-v1", version: "0.1.12", schema_version: 1, subscribe_events: true },
+        },
+        1200
+      );
+      await sleep(80);
+
+      // Re-snooze and trigger sub-agent awaiting_input -> live.updated reports attentionSource="child"
+      await cV2.snoozeThread("tb-qa10", Date.now() + 600000);
+      v2Events.length = 0;
+      const cTerm = {
+        address: "t-c1",
+        parent: "t-p1",
+        pid: 202,
+        cwd: qaProj,
+        status: "awaiting_input",
+        status_kind: "question",
+        state: "live",
+        agent: "codex",
+      };
+      qaCore.setTerminals([pTerm, cTerm]);
+      qaCore.emit("event", { type: "created", terminal: "t-c1", data: { record: cTerm } });
+      const childDl = Date.now() + 5000;
+      let childLiveEv = null;
+      while (Date.now() < childDl) {
+        childLiveEv = v2Events.find(
+          (ev) =>
+            ev.event === "live.updated" &&
+            ev.data?.threads?.["tb-qa10"]?.attentionSource === "child" &&
+            ev.data?.threads?.["tb-qa10"]?.effectiveStatus === "awaiting_input"
+        );
+        if (childLiveEv) break;
+        await sleep(50);
+      }
+      assert.ok(
+        childLiveEv,
+        "QA-10: v2 subscriber receives live.updated with attentionSource=child when sub-agent wakes snoozed parent"
+      );
+
+      // Concurrent v1 client must have received 0 live.updated events during the same snooze/child-wake window
+      const v1Probe = await v1ProbePromise;
+      assert.equal(v1Probe.frames[0]?.negotiated_schema, 1);
+      assert.equal(
+        v1Probe.frames.some((f) => f.type === "event" && f.event === "live.updated"),
+        false,
+        "QA-10: v1 subscriber never receives live.updated frames"
+      );
+      console.log("PASS E2E-19 (QA-10): snooze expiry & sub-agent wake live.updated + v1 event filter");
+    } finally {
+      try {
+        await cV2?.disconnect();
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env: qaEnv, timeout: 20000 });
+      } catch {}
+      try {
+        await qaCore?.close();
+      } catch {}
+      try {
+        fs.rmSync(qaTmp, { recursive: true, force: true });
       } catch {}
     }
   }

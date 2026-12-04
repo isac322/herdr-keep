@@ -7,7 +7,8 @@ pub(crate) use crate::domain::settings::{
     resolve_project_cleanup_rule, rule_is_active,
 };
 use crate::domain::terminal_tree::{
-    descendant_tabs_in_snapshot, has_live_descendants_in_snapshot, LiveTerminalForest,
+    descendant_tabs_in_snapshot, has_live_descendants_in_snapshot, EffectiveThreadView,
+    LiveTerminalForest,
 };
 use crate::domain::thread::{apply_event, ShelfState, ThreadEvent, ThreadState, TransitionCtx};
 use crate::domain::DomainError;
@@ -789,6 +790,7 @@ pub async fn run_storage_cleanup(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate_deadlines_with_ctx(
     store: &Store,
@@ -800,6 +802,32 @@ pub async fn evaluate_deadlines_with_ctx(
     forest: &tokio::sync::RwLock<LiveTerminalForest>,
     shared_ctx: Option<DeadlineEvalCtx>,
 ) -> Option<i64> {
+    evaluate_deadlines_inner(
+        store,
+        core_client,
+        events,
+        core_id,
+        app_home,
+        tab_locks,
+        forest,
+        shared_ctx,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_deadlines_inner(
+    store: &Store,
+    core_client: &CoreClient,
+    events: &EventBus,
+    core_id: &str,
+    app_home: &Path,
+    tab_locks: &TabLockRegistry,
+    forest: &tokio::sync::RwLock<LiveTerminalForest>,
+    shared_ctx: Option<DeadlineEvalCtx>,
+    mut last_live_views: Option<&mut BTreeMap<String, EffectiveThreadView>>,
+) -> Option<i64> {
     let span = tracing::info_span!(
         "worker.scheduler.evaluate_deadlines",
         woken = tracing::field::Empty,
@@ -807,6 +835,7 @@ pub async fn evaluate_deadlines_with_ctx(
         removed_wt = 0_i64
     );
     async move {
+        let start_write_epoch = store.write_epoch();
         let mut woken_count = 0_i64;
         let mut unloaded_count = 0_i64;
         let now = now_ms();
@@ -1108,6 +1137,43 @@ pub async fn evaluate_deadlines_with_ctx(
                     } else {
                         push_dl(due);
                     }
+                }
+            }
+        }
+
+        if woken_count > 0 || unloaded_count > 0 || store.write_epoch() != start_write_epoch {
+            let fresh_snap = core_client.snapshot().await;
+            let fresh_now = now_ms();
+            if let Ok(tables) = store.cached_tables_for_snapshot() {
+                let next_live_views = {
+                    let mut f = forest.write().await;
+                    for (tid, rec) in &tables.threads {
+                        if !rec.settled || rec.settled_active_anchor.is_none() {
+                            f.clear_settled_children(tid);
+                        }
+                    }
+                    f.rebuild(
+                        &fresh_snap,
+                        &tables.threads,
+                        &tables.projects,
+                        &tables.git_cache,
+                        fresh_now,
+                    );
+                    f.build_all_views(&tables.threads, &tables.settings, fresh_now)
+                };
+                let changed = match last_live_views.as_deref() {
+                    Some(prev) => *prev != next_live_views,
+                    None => true,
+                };
+                if changed {
+                    if let Some(prev) = last_live_views.take() {
+                        *prev = next_live_views.clone();
+                    }
+                    let _ = events.send(DomainEvent::LiveUpdated {
+                        core_id: core_id.to_string(),
+                        machine: None,
+                        threads: next_live_views,
+                    });
                 }
             }
         }
@@ -1434,7 +1500,7 @@ pub fn spawn_background_loop(
                     &cid,
                 )
                 .await;
-                let dl = evaluate_deadlines_with_ctx(
+                let dl = evaluate_deadlines_inner(
                     &store,
                     &core_client,
                     &events,
@@ -1443,6 +1509,7 @@ pub fn spawn_background_loop(
                     &tab_locks,
                     &forest,
                     outcome.shared_ctx,
+                    Some(&mut rec_state.last_live_views),
                 )
                 .await;
                 (s_due, m_due, lc_due, ts_due, dl)
@@ -3090,5 +3157,115 @@ mod tests {
             .map(|r| r.tab_id)
             .collect();
         assert_eq!(tabs, vec!["tb-hook".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn snooze_expired_publishes_live_updated_and_noop_cycle_publishes_none() {
+        use crate::protocol::domain::ThreadRecord;
+
+        let dir = TempDir::new().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let events = EventBus::new(32);
+        let tab_locks = TabLockRegistry::new();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": repo_dir.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-snz-live",
+                        "name": "Live Snoozed",
+                        "settled": false,
+                        "root": { "id": "p-live", "type": "block", "content": { "terminal": "t-live" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-live",
+                "status": "idle",
+                "state": "live",
+                "cwd": repo_dir.to_string_lossy(),
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let now = now_ms();
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-snz-live".into(),
+                space_id: "sp1".into(),
+                title: "Live Snoozed".into(),
+                created_at: now - 10_000,
+                updated_at: now - 5_000,
+                last_activity_at: now - 5_000,
+                snoozed_at: Some(now - 5_000),
+                snoozed_until: Some(now - 100),
+                woke_from_snooze: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
+        let mut last_views = BTreeMap::new();
+        let mut rx = events.subscribe();
+
+        evaluate_deadlines_inner(
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            dir.path(),
+            &tab_locks,
+            &forest,
+            None,
+            Some(&mut last_views),
+        )
+        .await;
+
+        let mut woke_views = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            if let DomainEvent::LiveUpdated { ref threads, .. } = env.event {
+                woke_views.push(threads.clone());
+            }
+        }
+        assert_eq!(
+            woke_views.len(),
+            1,
+            "SnoozeExpired must publish LiveUpdated"
+        );
+        let v = woke_views[0]
+            .get("tb-snz-live")
+            .expect("view for tb-snz-live");
+        assert_eq!(v.effective_shelf, "active");
+        assert_eq!(v.attention_reason.as_deref(), Some("woke"));
+        assert_eq!(last_views.get("tb-snz-live"), Some(v));
+
+        // Second cycle with no deadline mutations must emit 0 LiveUpdated events.
+        evaluate_deadlines_inner(
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            dir.path(),
+            &tab_locks,
+            &forest,
+            None,
+            Some(&mut last_views),
+        )
+        .await;
+        let mut noop_live = 0usize;
+        while let Ok(env) = rx.try_recv() {
+            if matches!(env.event, DomainEvent::LiveUpdated { .. }) {
+                noop_live += 1;
+            }
+        }
+        assert_eq!(
+            noop_live, 0,
+            "no-op deadline cycle must not emit LiveUpdated"
+        );
     }
 }
