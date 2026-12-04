@@ -193,6 +193,8 @@ class MockElement {
             m.handlers.item_click = args[0];
           } else if (prop === "on_size_change") {
             m.handlers.size_change = args[0];
+          } else if (prop === "on_scroll_wheel") {
+            m.handlers.scroll_wheel = args[0];
           } else if (prop === "track_focus") {
             m.props.focusHandle = args[0];
           } else if (prop === "transition") {
@@ -300,21 +302,27 @@ class MockScrollHandle {
   constructor() {
     stats.scrollCreated++;
     this.released = false;
+    this.scrollToCalls = [];
+    this._mockOffset = { x: 0, y: 0 };
+    this._mockContentSize = { width: 0, height: 0 };
+    this._mockViewportSize = { width: 0, height: 0 };
   }
   static new() {
     if (inRender) throw new Error("ScrollHandle.new() cannot be called during render");
     return new MockScrollHandle();
   }
   offset() {
-    return { x: 0, y: 0 };
+    return this._mockOffset;
   }
   content_size() {
-    return { width: 0, height: 0 };
+    return this._mockContentSize;
   }
   viewport_size() {
-    return { width: 0, height: 0 };
+    return this._mockViewportSize;
   }
-  scroll_to_item() {}
+  scroll_to_item(index) {
+    this.scrollToCalls.push(index);
+  }
   release() {
     if (inRender) throw new Error("ScrollHandle.release() cannot be called during render");
     if (!this.released) {
@@ -8504,12 +8512,21 @@ console.log(
       };
     });
 
-    // A legacy peer can retain finished rows; only the live row gets a tab and actions.
+    // A legacy peer can retain finished rows; only the live row gets a tab.
+    // Option A animates width 0 <-> 44 on an always-mounted reveal wrapper only when hovered.
     const { view: subView, cx: subCx } = mountView("keep-subtabs");
-    const subTree = subView.render(subCx);
-    const subIds = collectIds(subTree);
+    let subTree = subView.render(subCx);
+    let subIds = collectIds(subTree);
     assert.ok(subIds.includes("subtab-main") && subIds.includes("subtab-child-0"));
-    assert.ok(subIds.includes("subtab-detach-0") && subIds.includes("subtab-kill-0"));
+    assert.ok(subIds.includes("subtab-actions-reveal-sub-a"));
+    const revClosed = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
+    assert.equal(revClosed?._meta?.props?.w, 0, "unhovered reveal wrapper starts at w(0)");
+    assert.equal(revClosed?._meta?.props?.opacity, 0, "unhovered reveal wrapper starts at opacity(0)");
+    assert.equal(revClosed?._meta?.props?.spring?.[0], "width", "reveal wrapper carries spring('width')");
+    assert.ok(
+      revClosed?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
+      "reveal wrapper carries transition('opacity')"
+    );
     assert.ok(!subIds.includes("subtab-child-1") && !subIds.includes("subtab-detach-1"));
 
     host.runs.length = 0;
@@ -8518,16 +8535,35 @@ console.log(
       host.runs.some((r) => r.cmd === "terminal.show" && r.args?.terminal === "sub-a"),
       "clicking child subtab calls terminal.show"
     );
+    clickElement(subTree, "subtab-detach-0");
+    assert.ok(!host.runs.some((r) => r.cmd === "terminal.keep"), "unhovered w(0) action button ignores stray clicks");
     clickElement(subTree, "subtab-main");
     assert.ok(
       host.runs.some((r) => r.cmd === "terminal.show" && !r.args?.terminal),
       "clicking Main subtab restores pane"
+    );
+
+    // Hover expands reveal wrapper to w(44) + opacity(1); leaving animates back to w(0) + opacity(0)
+    hoverElement(subTree, "subtab-child-0", true);
+    subTree = subView.render(subCx);
+    const revOpen = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
+    assert.equal(revOpen?._meta?.props?.w, 44, "hovered reveal wrapper expands to w(44)");
+    assert.equal(revOpen?._meta?.props?.opacity, 1, "hovered reveal wrapper fades to opacity(1)");
+    assert.equal(
+      findById(subTree, "subtab-actions-0")?.node?._meta?.props?.w,
+      44,
+      "inner action row locks width at 44px"
     );
     clickElement(subTree, "subtab-detach-0");
     assert.ok(
       host.runs.some((r) => r.cmd === "terminal.keep" && r.args?.terminal === "sub-a" && r.args?.place === "tab"),
       "clicking Detach without another project Space promotes the child to a native tab"
     );
+    hoverElement(subTree, "subtab-child-0", false);
+    subTree = subView.render(subCx);
+    const revOut = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
+    assert.equal(revOut?._meta?.props?.w, 0, "hover exit shrinks reveal wrapper back to w(0)");
+    assert.equal(revOut?._meta?.props?.opacity, 0, "hover exit fades reveal wrapper back to opacity(0)");
 
     // 3-button Cascade Settle confirm modal
     const { view: cfView, cx: cfCx } = mountView("keep-confirm", {
@@ -8829,6 +8865,594 @@ console.log(
     for (const [m, ov] of Object.entries(savedOverrides)) {
       core.updateMachineSettings?.(m, ov);
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 20. Remote 6-child subtabs, wheel scroll, scroll_to_item & keep-header syncSig
+// ---------------------------------------------------------------------------
+{
+  const savedSpaces = host.spaces;
+  const savedPanes = host.panes;
+  const savedTerminals = host.terminals;
+  const savedFocused = host.focused;
+  const savedLayout = host.layout;
+  try {
+    const wtNames = ["issue-173", "issue-231", "issue-244", "issue-245", "issue-246", "issue-247"];
+    host.spaces = [
+      {
+        id: "mbp/sp1",
+        name: "herdr-keep",
+        folder: "/work/repo",
+        machine: "mbp",
+        active: true,
+        tabs: [{ id: "mbp/tb-wt", name: "Main", active: true }],
+      },
+    ];
+    host.panes = [{ tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true }];
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      ...wtNames.map((name, i) => ({
+        address: `mbp/t-sub-${i + 1}`,
+        parent: "mbp/t-lead",
+        name,
+        title: name,
+        cwd: `/work/repo/.worktrees/${name}`,
+        branch: i === 0 ? "feat/custom-ctx" : name,
+        isCrossWorktree: true,
+        state: "running",
+        status: "working",
+        program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+      })),
+    ];
+
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+    core.mutateState((d) => {
+      d.liveViews = {};
+    });
+
+    const { view: subView, cx: subCx } = mountView("keep-subtabs");
+    const tree0 = subView.render(subCx);
+    const subTexts = collectText(tree0);
+    for (const name of wtNames) {
+      assert.ok(subTexts.includes(name), `keep-subtabs renders worktree child name ${name}`);
+    }
+    // Option A suppresses redundant branch label when branch === name, and shows distinct branch inline
+    assert.ok(subTexts.includes("feat/custom-ctx"), "distinct branch renders inline");
+    assert.equal(subTexts.filter((tVal) => tVal === "issue-231").length, 1, "identical branch is suppressed once");
+
+    // subtab-main is pinned anchor outside keep-subtabs-strip; initial Main render does not scroll child strip
+    const strip0 = findById(tree0, "keep-subtabs-strip")?.node;
+    assert.ok(!findById(strip0, "subtab-main")?.node, "subtab-main lives outside scrollable keep-subtabs-strip");
+    assert.ok(
+      findById(tree0, "subtab-main")?.node && findById(tree0, "subtabs-anchor-divider")?.node,
+      "pinned main anchor + divider exist"
+    );
+    assert.deepEqual(subView.scroll.scrollToCalls, [], "initial Main render does not scroll child strip");
+
+    // Option A zero-jitter animated hover invariant: uniform LTI spring('width') + single w(44) target regardless of active tab
+    const revealWidths = (tree) =>
+      wtNames.map((_, i) => findById(tree, `subtab-actions-reveal-mbp/t-sub-${i + 1}`)?.node?._meta?.props?.w);
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-2" };
+    let tActiveB = subView.render(subCx);
+    assert.deepEqual(
+      revealWidths(tActiveB),
+      [0, 0, 0, 0, 0, 0],
+      "active tab alone leaves every reveal wrapper at w(0)"
+    );
+    hoverElement(tActiveB, "subtab-child-1", true);
+    let tHoverB = subView.render(subCx);
+    assert.deepEqual(
+      revealWidths(tHoverB),
+      [0, 44, 0, 0, 0, 0],
+      "hovering active child B sets only B reveal wrapper to w(44)"
+    );
+    const revB = findById(tHoverB, "subtab-actions-reveal-mbp/t-sub-2")?.node;
+    assert.equal(revB?._meta?.props?.spring?.[0], "width", "B uses unified LTI spring width");
+    assert.equal(revB?._meta?.props?.spring?.[1]?.response, 150, "B spring response = 150");
+    assert.equal(revB?._meta?.props?.spring?.[1]?.damping, 1, "B spring damping = 1");
+    assert.equal(
+      findById(tHoverB, "subtab-actions-1")?.node?._meta?.props?.w,
+      44,
+      "B inner slot has constant width 44px"
+    );
+    hoverElement(tHoverB, "subtab-child-2", true);
+    let tHoverC = subView.render(subCx);
+    assert.deepEqual(
+      revealWidths(tHoverC),
+      [0, 0, 44, 0, 0, 0],
+      "moving hover B->C switches target cleanly to [0, 0, 44, ...]"
+    );
+    const revC = findById(tHoverC, "subtab-actions-reveal-mbp/t-sub-3")?.node;
+    assert.equal(revC?._meta?.props?.spring?.[0], "width", "C uses identical LTI spring width");
+    assert.equal(revC?._meta?.props?.spring?.[1]?.response, 150, "C spring response = 150");
+    assert.equal(revC?._meta?.props?.spring?.[1]?.damping, 1, "C spring damping = 1");
+    // Late leave from B must NOT clear C's active hover slot
+    hoverElement(tHoverB, "subtab-child-1", false);
+    assert.deepEqual(
+      revealWidths(subView.render(subCx)),
+      [0, 0, 44, 0, 0, 0],
+      "stale leave from B preserves C hover state"
+    );
+    // Leaving C outside closes all reveal wrappers back to w(0)
+    hoverElement(tHoverC, "subtab-child-2", false);
+    assert.deepEqual(
+      revealWidths(subView.render(subCx)),
+      [0, 0, 0, 0, 0, 0],
+      "cursor leaving C outside strip closes all reveal wrappers"
+    );
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+
+    // Clicking the 6th child qualifies remote address & updates scroll_to_item(5) (0-based child index)
+    host.runs.length = 0;
+    clickElement(tree0, "subtab-child-5");
+    assert.ok(
+      host.runs.some(
+        (r) => r.cmd === "terminal.show" && r.args?.terminal === "mbp/t-sub-6" && r.args?.pane === "mbp/p1"
+      ),
+      "clicking 6th remote subtab calls terminal.show with mbp/t-sub-6"
+    );
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-6" };
+    const tree1 = subView.render(subCx);
+    assert.equal(subView.scroll.scrollToCalls.at(-1), 5, "active shown change calls scroll_to_item(5) on child strip");
+
+    // Vertical mouse wheel & overflow step buttons scroll overflowing horizontal strip
+    const strip = findById(tree1, "keep-subtabs-strip")?.node;
+    assert.ok(typeof strip?._meta?.handlers?.scroll_wheel === "function", "keep-subtabs-strip binds on_scroll_wheel");
+    subView.scroll._mockContentSize = { width: 960, height: 34 };
+    subView.scroll._mockViewportSize = { width: 420, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeOv = subView.render(subCx);
+    assert.ok(findById(treeOv, "subtabs-overflow-ctrls")?.node, "overflow renders right-side scroll controls");
+    assert.ok(findById(treeOv, "subtabs-overflow-count")?.node, "overflow renders +N hidden count badge");
+    const preCalls = subView.scroll.scrollToCalls.length;
+    clickElement(treeOv, "subtabs-scroll-right");
+    assert.ok(subView.scroll.scrollToCalls.length > preCalls, "clicking scroll-right button calls scroll_to_item");
+    const steppedRightIdx = subView.scroll.scrollToCalls.at(-1);
+    strip._meta.handlers.scroll_wheel({ delta: { x: 0, y: -40 }, delta_lines: { x: 0, y: -1 } }, subCx);
+    const scrolledRightIdx = subView.scroll.scrollToCalls.at(-1);
+    assert.ok(
+      scrolledRightIdx >= steppedRightIdx && scrolledRightIdx >= 2,
+      `wheel down targets overflowing tab index (got ${scrolledRightIdx})`
+    );
+    subView.scroll._mockOffset = { x: 420, y: 0 };
+    const treeOvScrolled = subView.render(subCx);
+    clickElement(treeOvScrolled, "subtabs-scroll-left");
+    assert.ok(subView.scroll.scrollToCalls.at(-1) < scrolledRightIdx, "clicking scroll-left scrolls backward cleanly");
+
+    // Bounds-based stepScroll & +N badge with unequal tab widths measured via on_size_change on stable (tab.id, child.address) slot
+    const sampleWidths = [44, 44, 44, 44, 44, 216];
+    for (let i = 0; i < sampleWidths.length; i++) {
+      const slotNode = findById(treeOv, `subtab-slot-mbp/tb-wt::mbp/t-sub-${i + 1}`)?.node;
+      assert.equal(
+        typeof slotNode?._meta?.handlers?.size_change,
+        "function",
+        `subtab-slot-mbp/tb-wt::mbp/t-sub-${i + 1} wires on_size_change`
+      );
+      slotNode._meta.handlers.size_change({ width: sampleWidths[i], height: 34 }, subCx);
+    }
+    // Total row = 5*(44+4) + 216 = 456; in 220px viewport at offX=0, first 5 fit (max right=236? wait: 4*48+44=236) -> wait let's check: 0..44, 48..92, 96..140, 144..188, 192..236
+    subView.scroll._mockContentSize = { width: 456, height: 34 };
+    subView.scroll._mockViewportSize = { width: 240, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeUnequal = subView.render(subCx);
+    const badgeNode = findById(treeUnequal, "subtabs-overflow-count")?.node;
+    assert.deepEqual(collectText(badgeNode), ["+1"], "unequal widths count only overflowing 6th tab");
+    subView.scroll.scrollToCalls.length = 0;
+    clickElement(treeUnequal, "subtabs-scroll-right");
+    assert.equal(subView.scroll.scrollToCalls.at(-1), 5, "stepScroll(1) jumps directly to first clipped tab index 5");
+
+    // Horizontal wheel timer uses retained ViewScope AsyncContext (not expired event c2)
+    // and keeps retrying until initial scroll movement is observed (> 48ms)
+    let subNotifyCalls = 0;
+    const origSubNotify = subCx.notify;
+    subCx.notify = () => {
+      subNotifyCalls++;
+      return origSubNotify?.();
+    };
+    const expiredWheelCx = {
+      ...subCx,
+      notify() {
+        throw new Error("horizontal wheel refresh must not invoke expired event Context");
+      },
+    };
+    const origScrollOffset = subView.scroll.offset.bind(subView.scroll);
+    let wheelOffsetReads = 0;
+    subView.scroll.offset = () => {
+      wheelOffsetReads++;
+      // Reads 1..3 (wheel handler + first 16ms + second 32ms checks) still see pre-layout x=0;
+      // 3rd check (64ms+) observes published x=220 and updates overflow controls.
+      return wheelOffsetReads <= 3 ? { x: 0, y: 0 } : { x: 220, y: 0 };
+    };
+    const stripUnequal = findById(treeUnequal, "keep-subtabs-strip")?.node;
+    stripUnequal._meta.handlers.scroll_wheel({ delta: { x: -24, y: 0 }, delta_lines: { x: 0, y: 0 } }, expiredWheelCx);
+    await flushAsync();
+    subView.scroll.offset = origScrollOffset;
+    subView.scroll._mockOffset = { x: 220, y: 0 };
+    assert.ok(
+      wheelOffsetReads >= 4 && subNotifyCalls >= 1,
+      `horizontal wheel keeps polling past 48ms until initial offset arrives (reads=${wheelOffsetReads}, notify=${subNotifyCalls})`
+    );
+    subCx.notify = origSubNotify;
+
+    // Removing children drops measured extent immediately even while _mockContentSize is still stale from previous layout
+    const fullTerminals = [...host.terminals];
+    host.terminals = [fullTerminals[0], fullTerminals[1], fullTerminals[2]];
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeReduced = subView.render(subCx);
+    assert.equal(
+      findById(treeReduced, "subtabs-overflow-ctrls")?.node ?? null,
+      null,
+      "removing children drops overflow controls on the same render despite stale _mockContentSize"
+    );
+
+    // Single oversized child hides dead step chevrons and keeps native horizontal scrollbar
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      {
+        address: "mbp/t-sub-1",
+        parent: "mbp/t-lead",
+        name: "very-long-single-child-tab",
+        cwd: "/work/repo",
+        branch: "shared-parent-branch",
+        state: "running",
+        status: "working",
+      },
+    ];
+    host.panes = [
+      {
+        tab: "mbp/tb-wt",
+        pane: "mbp/p1",
+        terminal: "mbp/t-lead",
+        cwd: "/work/repo",
+        branch: "shared-parent-branch",
+        focused: true,
+      },
+    ];
+    subView.scroll._mockContentSize = { width: 420, height: 34 };
+    subView.scroll._mockViewportSize = { width: 200, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeSingleInit = subView.render(subCx);
+    findById(treeSingleInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-1")?.node?._meta?.handlers?.size_change(
+      { width: 420, height: 34 },
+      subCx
+    );
+    const treeSingle = subView.render(subCx);
+    assert.equal(
+      findById(treeSingle, "subtabs-overflow-ctrls")?.node ?? null,
+      null,
+      "single oversized child omits dead step chevrons"
+    );
+    const singleStripProps = findById(treeSingle, "keep-subtabs-strip")?.node?._meta?.props || {};
+    assert.ok(
+      "overflow_x_scrollbar" in singleStripProps,
+      "single oversized child retains draggable horizontal scrollbar"
+    );
+    const singleTexts = collectText(treeSingle);
+    assert.ok(singleTexts.includes("very-long-single-child-tab"), "single child name renders");
+    assert.ok(
+      !singleTexts.includes("shared-parent-branch"),
+      "PaneInfo.branch suppresses redundant matching child branch label"
+    );
+    host.panes = [{ tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true }];
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      ...wtNames.map((name, i) => ({
+        address: `mbp/t-sub-${i + 1}`,
+        parent: "mbp/t-lead",
+        name,
+        title: name,
+        cwd: `/work/repo/.worktrees/${name}`,
+        branch: i === 0 ? "feat/custom-ctx" : name,
+        isCrossWorktree: true,
+        state: "running",
+        status: "working",
+        program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+      })),
+    ];
+
+    // Hover-controls hysteresis prevention: full slot width decides control visibility while viewport tracks actual shrunk width
+    host.terminals = [host.terminals[0], host.terminals[1], host.terminals[2]];
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+    subView.scroll._mockViewportSize = { width: 240, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeSlotInit = subView.render(subCx);
+    findById(treeSlotInit, "keep-subtabs-strip-slot")?.node?._meta?.handlers?.size_change(
+      { width: 240, height: 34 },
+      subCx
+    );
+    findById(treeSlotInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-1")?.node?._meta?.handlers?.size_change(
+      { width: 100, height: 34 },
+      subCx
+    );
+    findById(treeSlotInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-2")?.node?._meta?.handlers?.size_change(
+      { width: 100, height: 34 },
+      subCx
+    );
+    assert.equal(
+      findById(subView.render(subCx), "subtabs-overflow-ctrls")?.node ?? null,
+      null,
+      "200px total tabs in 240px slot keeps overflow controls hidden"
+    );
+    findById(treeSlotInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-1")?.node?._meta?.handlers?.size_change(
+      { width: 144, height: 34 },
+      subCx
+    );
+    subView.scroll._mockViewportSize = { width: 176, height: 34 };
+    assert.ok(
+      findById(subView.render(subCx), "subtabs-overflow-ctrls")?.node,
+      "hover expanding total width to 244px (> 240px slot) shows overflow controls"
+    );
+    findById(treeSlotInit, "subtab-slot-mbp/tb-wt::mbp/t-sub-1")?.node?._meta?.handlers?.size_change(
+      { width: 100, height: 34 },
+      subCx
+    );
+    assert.equal(
+      findById(subView.render(subCx), "subtabs-overflow-ctrls")?.node ?? null,
+      null,
+      "ending hover collapses overflow controls despite still-narrowed 176px strip viewport"
+    );
+
+    // Active-child auto-reveal schedules post-layout offset refresh via retained ViewScope
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      ...wtNames.map((name, i) => ({
+        address: `mbp/t-sub-${i + 1}`,
+        parent: "mbp/t-lead",
+        name,
+        title: name,
+        cwd: `/work/repo/.worktrees/${name}`,
+        branch: i === 0 ? "feat/custom-ctx" : name,
+        isCrossWorktree: true,
+        state: "running",
+        status: "working",
+        program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+      })),
+    ];
+    const treeAutoInit = subView.render(subCx);
+    for (let i = 0; i < sampleWidths.length; i++) {
+      findById(treeAutoInit, `subtab-slot-mbp/tb-wt::mbp/t-sub-${i + 1}`)?.node?._meta?.handlers?.size_change(
+        { width: sampleWidths[i], height: 34 },
+        subCx
+      );
+    }
+    subView.scroll._mockViewportSize = { width: 176, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    subView.render(subCx);
+    let autoNotifyCalls = 0;
+    const prevAutoNotify = subCx.notify;
+    subCx.notify = () => {
+      autoNotifyCalls++;
+      return prevAutoNotify?.();
+    };
+    subView.scroll.scrollToCalls.length = 0;
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-6" };
+    subView.render(subCx);
+    assert.equal(
+      subView.scroll.scrollToCalls.at(-1),
+      5,
+      "auto-reveal queues scroll_to_item(5) for offscreen active child"
+    );
+    subView.scroll._mockOffset = { x: 220, y: 0 };
+    await flushAsync();
+    assert.ok(autoNotifyCalls >= 1, "active-child auto-reveal schedules post-layout ViewScope overflow refresh");
+    subCx.notify = prevAutoNotify;
+
+    // Hovering keep-subtabs-strip-slot self-heals overflow state if offset changed after backoff
+    let hoverHealCalls = 0;
+    const healCx = {
+      ...subCx,
+      notify() {
+        hoverHealCalls++;
+      },
+    };
+    const slotAfterAuto = findById(subView.render(subCx), "keep-subtabs-strip-slot")?.node;
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    slotAfterAuto._meta.handlers.hover(true, healCx);
+    assert.ok(
+      hoverHealCalls >= 1,
+      "hovering keep-subtabs-strip-slot refreshes overflow controls after late offset change"
+    );
+
+    // Switching parent tab uses distinct subtab-slot IDs per (tab.id, child.address)
+    host.spaces = [
+      {
+        id: "mbp/sp1",
+        name: "herdr-keep",
+        folder: "/work/repo",
+        machine: "mbp",
+        active: true,
+        tabs: [
+          { id: "mbp/tb-wt", name: "Main", active: false },
+          { id: "mbp/tb-wt-2", name: "Second", active: true },
+        ],
+      },
+    ];
+    host.panes = [{ tab: "mbp/tb-wt-2", pane: "mbp/p2", terminal: "mbp/t-lead-2", cwd: "/work/repo", focused: true }];
+    host.terminals = [
+      { address: "mbp/t-lead-2", state: "running", status: "idle", cwd: "/work/repo" },
+      ...wtNames.map((name, i) => ({
+        address: `mbp/t-alt-${i + 1}`,
+        parent: "mbp/t-lead-2",
+        name,
+        title: name,
+        cwd: `/work/repo/.worktrees/${name}`,
+        branch: name,
+        isCrossWorktree: true,
+        state: "running",
+        status: "working",
+      })),
+    ];
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt-2", pane: "mbp/p2", shown: null };
+    const treeTab2Init = subView.render(subCx);
+    findById(treeTab2Init, "keep-subtabs-strip-slot")?.node?._meta?.handlers?.size_change(
+      { width: 240, height: 34 },
+      subCx
+    );
+    for (let i = 0; i < sampleWidths.length; i++) {
+      const altSlot = findById(treeTab2Init, `subtab-slot-mbp/tb-wt-2::mbp/t-alt-${i + 1}`)?.node;
+      assert.ok(altSlot, `new parent tab renders distinct measurement ID subtab-slot-mbp/tb-wt-2::mbp/t-alt-${i + 1}`);
+      altSlot._meta.handlers.size_change({ width: sampleWidths[i], height: 34 }, subCx);
+    }
+    subView.scroll._mockViewportSize = { width: 240, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeTab2Ov = subView.render(subCx);
+    assert.deepEqual(
+      collectText(findById(treeTab2Ov, "subtabs-overflow-count")?.node),
+      ["+1"],
+      "new parent tab populates fresh per-child measurements cleanly"
+    );
+    subView.scroll.scrollToCalls.length = 0;
+    clickElement(treeTab2Ov, "subtabs-scroll-right");
+    assert.equal(subView.scroll.scrollToCalls.at(-1), 5, "stepScroll(1) jumps to index 5 on switched parent tab");
+
+    host.spaces = [
+      {
+        id: "mbp/sp1",
+        name: "herdr-keep",
+        folder: "/work/repo",
+        machine: "mbp",
+        active: true,
+        tabs: [{ id: "mbp/tb-wt", name: "Main", active: true }],
+      },
+    ];
+    host.panes = [{ tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true }];
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      ...wtNames.map((name, i) => ({
+        address: `mbp/t-sub-${i + 1}`,
+        parent: "mbp/t-lead",
+        name,
+        title: name,
+        cwd: `/work/repo/.worktrees/${name}`,
+        branch: i === 0 ? "feat/custom-ctx" : name,
+        isCrossWorktree: true,
+        state: "running",
+        status: "working",
+        program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+      })),
+    ];
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+
+    // keep-header syncSig reacts to sub-tabs.hidden flip & child termState transition
+    host.layout = {
+      id: "root",
+      children: [
+        { id: "sidebar", hidden: false, px: 300 },
+        { id: "banner", hidden: true },
+        { id: "sub-tabs", hidden: true },
+        { id: "panel", hidden: true },
+      ],
+    };
+    core.mutateState((d) => {
+      d.liveViews = {
+        "mbp/tb-wt": {
+          tabId: "mbp/tb-wt",
+          ownStatus: "idle",
+          effectiveStatus: "working",
+          effectiveShelf: "active",
+          children: {
+            total: 1,
+            working: 1,
+            attention: 0,
+            failed: 0,
+            items: [{ address: "mbp/t-sub-1", status: "working", termState: "running" }],
+          },
+        },
+      };
+    });
+    const { view: hdrView, cx: hdrCx } = mountView("keep-header");
+    host.runs.length = 0;
+    hdrView.render(hdrCx);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+      "keep-header initial render shows sub-tabs when hidden=true"
+    );
+
+    // Simulate layout node staying hidden without state changing: syncSig detects subTabsNode.hidden!
+    host.runs.length = 0;
+    hdrView.render(hdrCx);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+      "keep-header syncSig re-runs syncHostChrome when sub-tabs.hidden remains true"
+    );
+
+    // Now set sub-tabs.hidden = false, clear shown, and mark child termState = "finished"
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+    host.layout.children[2].hidden = false;
+    host.terminals = [{ address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" }];
+    hdrView.render(hdrCx);
+    host.runs.length = 0;
+    core.mutateState((d) => {
+      d.liveViews["mbp/tb-wt"].children.items[0].termState = "finished";
+    });
+    hdrView.render(hdrCx);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "sub-tabs"),
+      "keep-header syncSig detects child termState transition to finished and hides sub-tabs"
+    );
+
+    // Switching spaces with identical bare focused().tab ("tb-wt") & per-space tb.active triggers keep-header syncSig
+    core.mutateState((d) => {
+      d.liveViews["mbp/tb-wt"].children.items[0].termState = "running";
+    });
+    host.spaces = [
+      {
+        id: "sp-local",
+        name: "local",
+        folder: "/tmp/local",
+        machine: null,
+        active: true,
+        tabs: [{ id: "tb-wt", name: "Local", active: true }],
+      },
+      {
+        id: "mbp/sp1",
+        name: "herdr-keep",
+        folder: "/work/repo",
+        machine: "mbp",
+        active: false,
+        tabs: [{ id: "mbp/tb-wt", name: "Main", active: true }],
+      },
+    ];
+    host.panes = [
+      { tab: "tb-wt", pane: "p-loc", terminal: "t-loc", cwd: "/tmp/local" },
+      { tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true },
+    ];
+    host.terminals = [
+      { address: "t-loc", state: "running", status: "idle", cwd: "/tmp/local" },
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+    ];
+    host.layout.children[2].hidden = true;
+    host.focused = { space: "sp-local", tab: "tb-wt", pane: "p-loc", shown: null };
+    host.runs.length = 0;
+    hdrView.render(hdrCx);
+    assert.equal(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+      false,
+      "local bare focus leaves sub-tabs hidden when local tab has no children"
+    );
+    host.spaces[0].active = false;
+    host.spaces[1].active = true;
+    host.focused = { space: "mbp/sp1", tab: "tb-wt", pane: "mbp/p1", shown: null };
+    host.runs.length = 0;
+    hdrView.render(hdrCx);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+      "keep-header syncSig shows sub-tabs on space switch with identical bare focused().tab and constant sub-tabs.hidden"
+    );
+
+    subView.close?.();
+    hdrView.close?.();
+    console.log("PASS (20): remote 6-child subtabs, wheel scroll, scroll_to_item & keep-header syncSig");
+  } finally {
+    host.spaces = savedSpaces;
+    host.panes = savedPanes;
+    host.terminals = savedTerminals;
+    host.focused = savedFocused;
+    host.layout = savedLayout;
+    core.mutateState((d) => {
+      delete d.liveViews;
+    });
   }
 }
 

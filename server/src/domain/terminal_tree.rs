@@ -422,19 +422,25 @@ impl ProjectLookupIndex {
 
 fn child_display_name(term: &CoreTerminal, agent: &str) -> String {
     let candidates = [
-        term.name.trim(),
-        term.title.trim(),
-        term.agent_title.trim(),
-        term.labels
-            .get("name")
-            .map(String::as_str)
-            .unwrap_or("")
-            .trim(),
-        term.first_message.as_deref().unwrap_or("").trim(),
+        (term.name.trim(), true),
+        (term.title.trim(), false),
+        (term.agent_title.trim(), false),
+        (
+            term.labels
+                .get("name")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim(),
+            true,
+        ),
+        (term.first_message.as_deref().unwrap_or("").trim(), false),
     ];
-    for c in candidates {
+    for (c, explicit) in candidates {
         if c.is_empty() {
             continue;
+        }
+        if explicit {
+            return c.to_string();
         }
         let cleaned = clean_harness_title_lexical(c, &term.cwd, "");
         if !cleaned.is_empty() {
@@ -1548,5 +1554,25 @@ mod tests {
             detached_parent_tab_in_snapshot(&snap, "tb3", "t-a").as_deref(),
             Some("tb1")
         );
+    }
+
+    #[test]
+    fn child_display_name_preserves_explicit_name_matching_cwd_leaf() {
+        let mut term = CoreTerminal {
+            address: "t-sub-wt".into(),
+            name: "issue-173".into(),
+            title: "issue-173".into(),
+            agent: "agy".into(),
+            program: "python3".into(),
+            cwd: "/work/repo/.worktrees/issue-173".into(),
+            ..Default::default()
+        };
+        assert_eq!(child_display_name(&term, "agy"), "issue-173");
+
+        term.name = String::new();
+        term.labels.insert("name".into(), "issue-231".into());
+        term.cwd = "/work/repo/.worktrees/issue-231".into();
+        term.title = "issue-231".into();
+        assert_eq!(child_display_name(&term, "agy"), "issue-231");
     }
 }
