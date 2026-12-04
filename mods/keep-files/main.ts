@@ -407,8 +407,9 @@ export default class KeepFiles extends View {
           if (isClosed() || this.watchGen !== gen || !paths?.length) break;
           // Nobody sees the panel: skip the relist but keep waiting, so the folder's queued changes
           // keep draining here. The window showing again re-renders this mod, which relists once.
-          // Only changes to the folder on screen; a watch outliving a navigation is ignored.
-          if (dir !== this.cwd) continue;
+          // Only changes to the local folder on screen (watches are local-only); a watch outliving a
+          // navigation, including one to the same path on a peer, is ignored.
+          if (dir !== this.cwd || this.machine) continue;
           if (isWindowVisible()) this.queueReload();
           else this.pendingReload = true;
         }

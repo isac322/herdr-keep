@@ -205,11 +205,13 @@ export default class KeepDiff extends View {
     }
     this.syncTargetLocation(dir, on);
     let repoRoot: string | null = null;
+    let applied = false;
     const runRes = await this._loader.run(
       async (isStale) => {
         const diffRes = await fetchGitDiff(dir, on);
         const cur = this.activeLoc();
         if (isStale() || this._closed || this.diffLocKey(cur.cwd, cur.on) !== targetLocKey) return null;
+        applied = true;
         this.statusLines = Array.isArray(diffRes?.statusLines) ? diffRes.statusLines : [];
         this.lines = Array.isArray(diffRes?.diffLines) ? diffRes.diffLines : [];
         this.truncated = Boolean(diffRes?.truncated);
@@ -224,6 +226,14 @@ export default class KeepDiff extends View {
       { cx, showLoadingDelayMs: 0 }
     );
     if (this._closed || runRes.stale) return;
+    if (!applied) {
+      // Focus left while fetching, so the rows were dropped: still owed while this location is on screen.
+      if (this.diffLocKey(this.cwd, this.machine) === targetLocKey) {
+        this.pendingReload = true;
+        this.resumePendingReload();
+      }
+      return;
+    }
     const postLoc = this.activeLoc();
     if (
       this.diffLocKey(this.cwd, this.machine) !== targetLocKey ||

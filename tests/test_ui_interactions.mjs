@@ -8835,6 +8835,11 @@ for (const { view, props: p } of activeViews) {
   host.rpcHandler = async (method, params) => {
     if (method === "fs.diff") {
       calls.diff++;
+      if (calls.deferDiff) {
+        const pending = calls.deferDiff;
+        calls.deferDiff = null;
+        await pending;
+      }
       return {
         cwd: params.cwd,
         repoRoot: params.cwd,
@@ -9011,10 +9016,39 @@ for (const { view, props: p } of activeViews) {
           await settle();
           assert.equal(calls.files, beforeBack + 1, `${name}: returning focus relists the held change`);
           assert.equal(calls.filesCwd, "/tmp/beta", `${name}: the held relist targets the folder on screen`);
+
+          // A local watch firing after the panel moved to the same path on a peer is ignored.
+          view.machine = "gpu-box";
+          const beforePeer = calls.files;
+          host.watches.at(-1).fire(["beta.ts"]);
+          await settle();
+          view.machine = null;
+          assert.equal(calls.files, beforePeer, `${name}: a local watch does not relist a peer folder`);
         } finally {
           host.panes = savedPanesFocus;
         }
       } else {
+        // A restore refresh dropped because focus left mid-fetch is still owed when focus returns.
+        const savedPanesOwed = host.panes;
+        host.window = { ...savedWinVis, visible: false };
+        host.watches.at(-1).fire(["owed.ts"]);
+        await settle();
+        let releaseDiff = null;
+        calls.deferDiff = new Promise((r) => (releaseDiff = r));
+        host.window = { ...savedWinVis, visible: true };
+        view.render(cx);
+        await settle();
+        const beforeOwed = calls.diff;
+        host.window = { ...savedWinVis, visible: false };
+        host.panes = host.panes.map((p) => (p.pane === "p1" ? { ...p, cwd: "/tmp/beta" } : p));
+        releaseDiff();
+        await settle();
+        host.panes = savedPanesOwed;
+        host.window = { ...savedWinVis, visible: true };
+        view.render(cx);
+        await settle();
+        assert.equal(calls.diff, beforeOwed + 1, `${name}: rows dropped mid-fetch are fetched again on return`);
+
         // Focus moving before the debounce wakes: the new location's render makes the only request.
         const savedPanesDiff = host.panes;
         host.watches.at(-1).fire(["vis.ts"]);
