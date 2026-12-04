@@ -3400,6 +3400,18 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     parent: "/work",
     name: "report\\draft.txt",
   });
+  assert.equal(
+    L.resolveFileLink(remote("./draft.txt", "/tmp/work\\", {}))?.path,
+    "/tmp/work\\/draft.txt",
+    "POSIX terminal cwd preserves trailing literal backslash"
+  );
+  assert.equal(
+    L.resolveFileLink({
+      link: { kind: "file", raw: "C:\\work\\a.ts:2", path: "C:\\work\\a.ts", line: 2 },
+      source: { machine: "win-box", cwd: "C:\\work\\" },
+    })?.path,
+    "C:\\work\\a.ts"
+  );
   assert.deepEqual(L.splitLinkParentAndName("C:\\work\\draft.txt"), {
     parent: "C:\\work",
     name: "draft.txt",
@@ -3447,6 +3459,9 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     filesSlot.hidden = true;
     assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "hidden files slot passes");
     delete filesSlot.hidden;
+    panelBody.hidden = true;
+    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "hidden panel-body passes");
+    delete panelBody.hidden;
     filesSlot.content.mod = "my-files";
     assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "a Files slot without keep-files passes");
     filesSlot.content.mod = "keep-files";
@@ -3678,34 +3693,106 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(view.machine, "peer-b", "drained tab switch updates machine to peer-b");
     assert.deepEqual(readMachines, [], "stale peer-a link must not read peer-b for its basename");
 
-    // POSIX filename with a literal backslash preserves exact path without converting \ to /.
-    const bsPath = `${tmpLinkDir}/report\\draft.txt`;
-    fs.writeFileSync(bsPath, "backslash ok\n");
+    // During a deferred remote link load, view.machine stays on the prior owner until listing commits.
+    let releaseDeferredPeer = null;
     host.spaces[0].machine = null;
-    host.spaces[0].folder = tmpLinkDir;
-    host.panes[0].cwd = tmpLinkDir;
-    const readPaths = [];
+    host.spaces[0].folder = `${tmpLinkDir}/src`;
+    host.panes[0].cwd = `${tmpLinkDir}/src`;
     host.rpcHandler = async (method, params) => {
-      if (method === "fs.read") {
-        readPaths.push(params.path);
+      if (method === "fs.files" && params.machine === "peer-a") {
+        await new Promise((res) => {
+          releaseDeferredPeer = res;
+        });
       }
       return realRpc(method, params);
     };
+    view.machine = null;
     host.shared.set("keep.fileLinkRequest", {
-      id: "req-posix-backslash",
+      id: "req-deferred-machine",
       at: Date.now(),
-      path: bsPath,
-      machine: null,
+      path: "/remote/src/a.ts",
+      machine: "peer-a",
       line: 1,
     });
     view.render(cx);
     await flushAsync();
+    assert.equal(view.machine, null, "view.machine does not flip to peer-a before its listing commits");
+    releaseDeferredPeer?.();
     await flushAsync();
-    assert.equal(view.selectedFile, "report\\draft.txt");
-    assert.deepEqual(readPaths, [bsPath]);
-    assert.equal(view.editorState?.opts?.value, "backslash ok\n");
-    host.spaces[0].machine = savedSpaceMachine;
+    await flushAsync();
+    assert.equal(view.machine, "peer-a", "view.machine commits with peer-a listing");
+
+    // Same-parent Refresh advancing _navGen while openPreview hits a directory still clears selectedFile.
+    host.spaces[0].machine = null;
+    host.spaces[0].folder = tmpLinkDir;
+    host.panes[0].cwd = tmpLinkDir;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.read" && params.path === `${tmpLinkDir}/hidden-dir`) {
+        await view.loadFiles(tmpLinkDir, cx, null);
+        return { ok: false, error: "Path is a directory" };
+      }
+      if (method === "fs.files" && params.path === tmpLinkDir) {
+        return { cwd: tmpLinkDir, entries: ["src/"], total: 1, hasMore: false, partial: false, error: null };
+      }
+      return realRpc(method, params);
+    };
+    host.shared.set("keep.fileLinkRequest", {
+      id: "req-dir-refresh-race",
+      at: Date.now(),
+      path: `${tmpLinkDir}/hidden-dir`,
+      machine: null,
+      line: null,
+    });
+    view.render(cx);
+    await flushAsync();
+    await flushAsync();
+    assert.equal(
+      view.selectedFile,
+      null,
+      "directory read clears selectedFile even when Refresh advances _navGen mid-read"
+    );
+    assert.equal(view.fileError, null, "directory read leaves no stuck loading or error state");
+
+    // Ordinary row openPreview returning 'dir' also clears selectedFile cleanly.
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.read") return { ok: false, error: "Path is a directory" };
+      return realRpc(method, params);
+    };
+    const rowDirRes = await view.openPreview("converted-dir", cx);
+    assert.equal(rowDirRes, "dir");
+    assert.equal(view.selectedFile, null, "ordinary row directory fallback clears selectedFile");
+
     host.rpcHandler = realRpc;
+    if (process.platform !== "win32") {
+      // POSIX filename with a literal backslash preserves exact path without converting \ to /.
+      const bsPath = `${tmpLinkDir}/report\\draft.txt`;
+      fs.writeFileSync(bsPath, "backslash ok\n");
+      host.spaces[0].machine = null;
+      host.spaces[0].folder = tmpLinkDir;
+      host.panes[0].cwd = tmpLinkDir;
+      const readPaths = [];
+      host.rpcHandler = async (method, params) => {
+        if (method === "fs.read") {
+          readPaths.push(params.path);
+        }
+        return realRpc(method, params);
+      };
+      host.shared.set("keep.fileLinkRequest", {
+        id: "req-posix-backslash",
+        at: Date.now(),
+        path: bsPath,
+        machine: null,
+        line: 1,
+      });
+      view.render(cx);
+      await flushAsync();
+      await flushAsync();
+      assert.equal(view.selectedFile, "report\\draft.txt");
+      assert.deepEqual(readPaths, [bsPath]);
+      assert.equal(view.editorState?.opts?.value, "backslash ok\n");
+      host.rpcHandler = realRpc;
+    }
+    host.spaces[0].machine = savedSpaceMachine;
     host.readTextFileImpl = async () => "line 1\nline 2";
 
     // Closing with a reveal still scheduled must not touch the released editor.

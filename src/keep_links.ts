@@ -245,8 +245,11 @@ export function resolveFileLink(click: FileLinkClick): FileLinkTarget | null {
       path = spelled;
     } else {
       // `..` stays for the destination machine to resolve: folding it here would skip symlinked folders.
+      // Trim `/` only for POSIX paths so a trailing literal `\` in a POSIX cwd is preserved.
       const cwd = typeof click.source?.cwd === "string" ? click.source.cwd : "";
-      path = cwd ? `${cwd.replace(/[\\/]+$/, "")}/${spelled.replace(/^(?:\.\/)+/, "")}` : null;
+      const isPosixCwd = cwd.startsWith("/") && !/^\/[a-zA-Z]:[\\/]/.test(cwd);
+      const trimmedCwd = cwd === "/" ? "" : isPosixCwd ? cwd.replace(/\/+$/, "") : cwd.replace(/[\\/]+$/, "");
+      path = cwd ? `${trimmedCwd}/${spelled.replace(/^(?:\.\/)+/, "")}` : null;
     }
   }
   if (!path) return null;

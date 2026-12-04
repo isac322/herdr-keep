@@ -837,7 +837,11 @@ class RollbackManager:
                 self.snapshot_file(p)
 
     def rollback(self) -> None:
-        for key, kind, payload in reversed(self._records):
+        rev = list(reversed(self._records))
+        # Restore/remove manifests and layouts before deleting companion handler scripts they reference.
+        first_pass = [r for r in rev if r[0].name == "mod.json" or r[0].parent.name == "layouts"]
+        second_pass = [r for r in rev if not (r[0].name == "mod.json" or r[0].parent.name == "layouts")]
+        for key, kind, payload in [*first_pass, *second_pass]:
             try:
                 if kind == "absent":
                     if key.is_symlink() or key.exists():

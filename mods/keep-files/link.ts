@@ -12,11 +12,16 @@ interface LayoutNode {
   children?: LayoutNode[];
 }
 
-function findNode(node: LayoutNode | null | undefined, id: string): LayoutNode | null {
+function findVisibleNode(
+  node: LayoutNode | null | undefined,
+  id: string,
+  allowTargetHidden = false
+): LayoutNode | null {
   if (!node || typeof node !== "object") return null;
-  if (node.id === id) return node;
+  if (node.id === id) return allowTargetHidden || node.hidden !== true ? node : null;
+  if (node.hidden === true) return null;
   for (const child of node.children || []) {
-    const hit = findNode(child, id);
+    const hit = findVisibleNode(child, id, allowTargetHidden);
     if (hit) return hit;
   }
   return null;
@@ -25,8 +30,15 @@ function findNode(node: LayoutNode | null | undefined, id: string): LayoutNode |
 export async function handleLink(click: LinkClick): Promise<"handled" | "pass"> {
   // Herdr adds link mods to every personal layout; only one whose panel stack mounts keep-files can show the file.
   const tree = layout() as (LayoutNode & { root?: LayoutNode }) | null;
-  const panel = findNode(tree?.root || tree, "panel");
-  const panelBody = findNode(panel, "panel-body");
+  const panel = findVisibleNode(tree?.root || tree, "panel", true);
+  let panelBody: LayoutNode | null = null;
+  if (panel?.id === "panel-body") panelBody = panel.hidden !== true ? panel : null;
+  else if (panel) {
+    for (const child of panel.children || []) {
+      panelBody = findVisibleNode(child, "panel-body", false);
+      if (panelBody) break;
+    }
+  }
   const files = panelBody?.type === "stack" ? (panelBody.children || []).find((c) => c?.id === "files") : null;
   if (!panel || !files || files.hidden === true || files.content?.mod !== "keep-files") return "pass";
   if ((shared("keep.settings") as Record<string, unknown> | null)?.openFileLinksInPanel === false) return "pass";

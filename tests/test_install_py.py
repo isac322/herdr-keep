@@ -169,6 +169,54 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             self.assertIn(before_name, inst_order)
             self.assertLess(inst_order.index(before_name), mod_json_idx, f"{before_name} must precede mod.json: {inst_order}")
 
+        # Rollback on an upgrade restores mod.json BEFORE deleting newly added link.js/keep_links.js.
+        rb_home = self.root / "rollback-link-app"
+        rb_files_dir = rb_home / "mods" / "keep-files"
+        rb_files_dir.mkdir(parents=True, exist_ok=True)
+        (rb_files_dir / "mod.json").write_text('{"place":"none"}', encoding="utf-8")
+        rb = probe_mod.RollbackManager()
+        try:
+            rb.snapshot_tree(rb_files_dir)
+            (rb_files_dir / "keep_links.js").write_text("export {};\n", encoding="utf-8")
+            rb.snapshot_file(rb_files_dir / "keep_links.js")
+            rb.snapshot_file(rb_files_dir / "link.js")
+            rb.snapshot_file(rb_files_dir / "mod.json")
+            # Simulate upgraded tree where mod.json already wrote link_handlers before a later copy failed:
+            (rb_files_dir / "link.js").write_text("export function handleLink() {}\n", encoding="utf-8")
+            (rb_files_dir / "mod.json").write_text('{"place":"none","link_handlers":[{"kind":"file","pattern":"."}]}', encoding="utf-8")
+            rb_events: list[str] = []
+            orig_copy_atomic = probe_mod.copy_file_atomic
+            orig_unlink = Path.unlink
+
+            def spy_copy_atomic(src, dst):
+                if dst.parent == rb_files_dir:
+                    rb_events.append(f"restore:{dst.name}")
+                return orig_copy_atomic(src, dst)
+
+            def spy_unlink(p_self, missing_ok=False):
+                if p_self.parent == rb_files_dir and p_self.name in ("link.js", "keep_links.js"):
+                    rb_events.append(f"unlink:{p_self.name}")
+                return orig_unlink(p_self, missing_ok=missing_ok)
+
+            probe_mod.copy_file_atomic = spy_copy_atomic
+            Path.unlink = spy_unlink
+            try:
+                rb.rollback()
+            finally:
+                probe_mod.copy_file_atomic = orig_copy_atomic
+                Path.unlink = orig_unlink
+            self.assertIn("restore:mod.json", rb_events)
+            self.assertIn("unlink:link.js", rb_events)
+            self.assertLess(
+                rb_events.index("restore:mod.json"),
+                rb_events.index("unlink:link.js"),
+                f"mod.json rollback must happen before deleting link.js: {rb_events}",
+            )
+            self.assertEqual((rb_files_dir / "mod.json").read_text(encoding="utf-8"), '{"place":"none"}')
+            self.assertFalse((rb_files_dir / "link.js").exists())
+        finally:
+            rb.close()
+
         # Set-diff pruning removed stale JS and SVG files
         self.assertFalse(stale_js.exists())
         self.assertFalse(stale_svg.exists())

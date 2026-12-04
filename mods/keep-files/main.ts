@@ -209,6 +209,7 @@ export default class KeepFiles extends View {
   _loader!: AsyncLoader;
   _closed!: boolean;
   _queuedDirOverride?: string | null;
+  _queuedMachineOverride?: string | null;
   rootKey!: string;
   cwd!: string | null;
   machine!: string | null;
@@ -265,6 +266,7 @@ export default class KeepFiles extends View {
     this.loadingMore = false;
     this.loadQueued = false;
     this._queuedDirOverride = null;
+    this._queuedMachineOverride = undefined;
     this._pendingRootKey = null;
     this.wasVisible = false;
     this.watchedDir = null;
@@ -458,10 +460,15 @@ export default class KeepFiles extends View {
     return { cwd, on };
   }
 
-  async loadFiles(dirOverride: string | null = null, cx: KeepCx | null = null): Promise<number | null> {
+  async loadFiles(
+    dirOverride: string | null = null,
+    cx: KeepCx | null = null,
+    machineOverride?: string | null
+  ): Promise<number | null> {
     if (this._loader.loading) {
       this.loadQueued = true;
       this._queuedDirOverride = dirOverride;
+      this._queuedMachineOverride = machineOverride;
       return null;
     }
     const myGen = ++this._navGen;
@@ -474,7 +481,7 @@ export default class KeepFiles extends View {
     this.rootKey = newRootKey;
     const dir = dirOverride || loc.cwd;
     // Browsing within a listing stays on its machine, which a remote terminal link can set.
-    const on = dirOverride ? this.machine : loc.on;
+    const on = machineOverride !== undefined ? machineOverride : dirOverride ? this.machine : loc.on;
     if (!dir) {
       this._loader.cancel();
       this.cwd = null;
@@ -515,8 +522,10 @@ export default class KeepFiles extends View {
     if (this.loadQueued) {
       this.loadQueued = false;
       const queuedDir = this._queuedDirOverride ?? null;
+      const queuedMachine = this._queuedMachineOverride;
       this._queuedDirOverride = null;
-      await this.loadFiles(queuedDir, cx);
+      this._queuedMachineOverride = undefined;
+      await this.loadFiles(queuedDir, cx, queuedMachine);
     }
     this.resumePendingReload();
     return committed && !this._closed && this._navGen === myGen ? myGen : null;
@@ -588,7 +597,12 @@ export default class KeepFiles extends View {
     } else {
       this.fileTruncated = false;
       daemonErr = daemonRes?.error || null;
-      if (daemonErr === "Path is a directory") return "dir";
+      if (daemonErr === "Path is a directory") {
+        this.selectedFile = null;
+        this.releasePreview();
+        cx.notify();
+        return "dir";
+      }
       raw = await readTextFile(full, reqMachine ? { on: reqMachine } : undefined).catch(() => null);
       if (isStalePreview()) return;
       if (raw !== null && raw.includes("\0")) isBinary = true;
@@ -665,28 +679,26 @@ export default class KeepFiles extends View {
     this._loader.cancel();
     this.loadQueued = false;
     this._queuedDirOverride = null;
+    this._queuedMachineOverride = undefined;
     this.stopWatch();
     this.selectedFile = null;
     this.releasePreview();
-    this.machine = req.machine;
     if (req.dir) {
-      await this.loadFiles(req.path, cx);
+      await this.loadFiles(req.path, cx, req.machine);
       return;
     }
     const { parent, name } = splitLinkParentAndName(req.path);
-    const linkGen = await this.loadFiles(parent, cx);
+    const linkGen = await this.loadFiles(parent, cx, req.machine);
     // A failed listing still sets cwd, so the preview can fall back to reading the file itself;
     // bail if a tab switch or newer navigation drained a different listing during the wait.
     if (linkGen === null || !isCurrent() || this._navGen !== linkGen || !this.cwd || !name) return;
     if (this.entries.includes(`${name}/`)) {
-      await this.loadFiles(req.path, cx);
+      await this.loadFiles(req.path, cx, req.machine);
       return;
     }
     const opened = await this.openPreview(name, cx, req.line ? { line: req.line, column: req.column } : null, req.path);
-    if (opened === "dir" && isCurrent() && this._navGen === linkGen && this.selectedFile === name) {
-      this.selectedFile = null;
-      this.releasePreview();
-      await this.loadFiles(req.path, cx);
+    if (opened === "dir" && isCurrent() && this._navGen === linkGen) {
+      await this.loadFiles(req.path, cx, req.machine);
     }
   }
 
