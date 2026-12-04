@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element, Size } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, focused, settings as hostSettings } from "herdr";
+import { spaces, panes, focused, settings as hostSettings } from "herdr";
 import {
   C,
   I,
@@ -12,6 +12,7 @@ import {
   flexTruncateText,
   getState,
   getEffectiveThreadView,
+  resolveFocusedTab,
   resolveSubtabChildren,
   showSubAgent,
   detachChild,
@@ -67,11 +68,14 @@ export default class KeepSubtabs extends View {
   _lastTabId!: string;
   _lastActiveKey!: string;
   _hoveredChildAddr!: string | null;
+  _childWidths!: Record<string, number>;
   _wheelIdx!: number;
   _lastWheelOffsetX!: number;
   _lastWheelDir!: number;
+  _lastStepTargetIdx!: number;
   _lastStripWidth!: number;
   _lastOverflowSig!: string;
+  _cancelWheelRefresh!: (() => void) | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
@@ -79,19 +83,25 @@ export default class KeepSubtabs extends View {
     this._lastTabId = "";
     this._lastActiveKey = "";
     this._hoveredChildAddr = null;
+    this._childWidths = {};
     this._wheelIdx = 0;
     this._lastWheelOffsetX = -1;
     this._lastWheelDir = 0;
+    this._lastStepTargetIdx = -1;
     this._lastStripWidth = -1;
     this._lastOverflowSig = "";
+    this._cancelWheelRefresh = null;
   }
 
   close(): void {
+    this._cancelWheelRefresh?.();
+    this._cancelWheelRefresh = null;
     this._scope?.close();
     this._scope = null;
     this.scroll?.release();
     this.scroll = null;
     this._hoveredChildAddr = null;
+    this._childWidths = {};
   }
 
   render(_cx: Context): Element {
@@ -99,13 +109,10 @@ export default class KeepSubtabs extends View {
     const st = getState();
     const f = focused();
     const allSpaces = spaces();
-    const sp =
-      allSpaces.find((x) => x.id === f?.space) ||
-      allSpaces.find((x) => x.tabs?.some((tb) => tb.id === f?.tab)) ||
-      allSpaces.find((x) => x.active);
-    const tab = sp?.tabs?.find((x) => x.id === f?.tab) || sp?.tabs?.find((x) => x.active);
+    const { tab } = resolveFocusedTab(f, allSpaces);
     if (!tab) {
       this._hoveredChildAddr = null;
+      this._childWidths = {};
       return div().id("keep-subtabs-empty").w_full().h(0);
     }
 
@@ -114,14 +121,22 @@ export default class KeepSubtabs extends View {
     const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
     if (children.length === 0 && !shownAddr) {
       this._hoveredChildAddr = null;
+      this._childWidths = {};
       return div().id("keep-subtabs-empty").w_full().h(0);
     }
 
     if (tab.id !== this._lastTabId) {
       this._lastTabId = tab.id;
       this._hoveredChildAddr = null;
-    } else if (this._hoveredChildAddr && !children.some((ch) => ch.address === this._hoveredChildAddr)) {
-      this._hoveredChildAddr = null;
+      this._childWidths = {};
+    } else {
+      const liveSet = new Set(children.map((ch) => ch.address));
+      if (this._hoveredChildAddr && !liveSet.has(this._hoveredChildAddr)) {
+        this._hoveredChildAddr = null;
+      }
+      for (const addr of Object.keys(this._childWidths)) {
+        if (!liveSet.has(addr)) delete this._childWidths[addr];
+      }
     }
 
     const activeChildIdx = shownAddr ? children.findIndex((child) => child.address === shownAddr) : -1;
@@ -131,6 +146,7 @@ export default class KeepSubtabs extends View {
       this._wheelIdx = activeChildIdx >= 0 ? activeChildIdx : 0;
       this._lastWheelOffsetX = -1;
       this._lastWheelDir = 0;
+      this._lastStepTargetIdx = -1;
       if (activeChildIdx >= 0) {
         this.scroll?.scroll_to_item(activeChildIdx);
       }
@@ -139,67 +155,115 @@ export default class KeepSubtabs extends View {
 
     const mainActive = !shownAddr;
     const ownStatus = view?.ownStatus || "idle";
+    const allPanes = typeof panes === "function" ? panes() : [];
+    const parentPane =
+      allPanes.find((p) => p?.tab === tab.id && p.terminal && p.branch) ||
+      allPanes.find((p) => p?.tab === tab.id && p.branch) ||
+      null;
     const parentBranch =
+      parentPane?.branch ||
       (view as Record<string, any> | null)?.branch ||
       (view as Record<string, any> | null)?.git?.branch ||
       (tab as Record<string, any> | null)?.branch ||
       null;
 
-    const contW = Number(this.scroll?.content_size()?.width) || 0;
-    const viewW = Number(this.scroll?.viewport_size()?.width) || 0;
-    const offX = Number(this.scroll?.offset()?.x) || 0;
-    const overflowing = contW > viewW + 1 && viewW > 0 && totalItems > 0;
-    const canScrollLeft = overflowing && offX > 1;
-    const canScrollRight = overflowing && offX + viewW < contW - 1;
-    const estHidden = overflowing ? Math.max(1, totalItems - Math.max(1, Math.floor((viewW / contW) * totalItems))) : 0;
+    const computeOverflowMetrics = (overrideContW?: number) => {
+      const rawContW = Number(this.scroll?.content_size()?.width) || 0;
+      const viewW = Number(this.scroll?.viewport_size()?.width) || 0;
+      const offX = Number(this.scroll?.offset()?.x) || 0;
+      let measuredTotalW = 0;
+      let allMeasured = totalItems > 0;
+      for (const ch of children) {
+        const w = this._childWidths[ch.address];
+        if (typeof w === "number" && w > 0) {
+          measuredTotalW += w;
+        } else {
+          allMeasured = false;
+        }
+      }
+      const contW = Math.max(rawContW, overrideContW || 0, allMeasured ? measuredTotalW : 0);
+      const fallbackAvgW = totalItems > 0 && contW > 0 ? contW / totalItems : 0;
+      const bounds: Array<{ left: number; right: number }> = [];
+      let cursorX = 0;
+      for (const ch of children) {
+        const w = this._childWidths[ch.address] > 0 ? this._childWidths[ch.address] : fallbackAvgW;
+        bounds.push({ left: cursorX, right: cursorX + w });
+        cursorX += w;
+      }
+      const overflowing = contW > viewW + 1 && viewW > 0 && totalItems > 0;
+      const canScrollLeft = overflowing && offX > 1;
+      const canScrollRight = overflowing && offX + viewW < contW - 1;
+      const showStepCtrls = overflowing && totalItems > 1;
+      let estHidden = 0;
+      if (overflowing) {
+        if (allMeasured) {
+          estHidden = bounds.filter((b) => b.right > offX + viewW + 2 || b.left < offX - 2).length;
+          if (estHidden === 0) estHidden = 1;
+        } else {
+          estHidden = Math.max(1, totalItems - Math.max(1, Math.floor((viewW / contW) * totalItems)));
+        }
+      }
+      const sig = `${showStepCtrls ? 1 : 0}:${estHidden}:${canScrollLeft ? 1 : 0}:${canScrollRight ? 1 : 0}`;
+      return { contW, viewW, offX, bounds, overflowing, showStepCtrls, canScrollLeft, canScrollRight, estHidden, sig };
+    };
+
+    const ov = computeOverflowMetrics();
+    this._lastOverflowSig = ov.sig;
 
     const stepScroll = (dir: number, cxNotify?: Context | null): void => {
       if (!this.scroll || totalItems <= 1) return;
-      const curContW = Number(this.scroll.content_size().width) || 0;
-      const curViewW = Number(this.scroll.viewport_size().width) || 0;
-      if (curContW > 0 && curContW <= curViewW + 1) return;
-      const curOffX = Number(this.scroll.offset().x) || 0;
+      const m = computeOverflowMetrics();
+      if (m.contW > 0 && m.contW <= m.viewW + 1) return;
       let nextIdx: number;
-      if (curContW > curViewW + 1 && curViewW > 0) {
+      if (m.contW > m.viewW + 1 && m.viewW > 0) {
         if (dir > 0) {
-          const estRight = Math.min(
-            totalItems - 1,
-            Math.max(1, Math.ceil(((curOffX + curViewW) / curContW) * totalItems))
-          );
+          let firstClipped = m.bounds.findIndex((b) => b.right > m.offX + m.viewW + 2);
+          if (firstClipped < 0) firstClipped = totalItems - 1;
           nextIdx =
-            this._lastWheelDir === 1 && curOffX === this._lastWheelOffsetX
-              ? Math.min(totalItems - 1, this._wheelIdx + 1)
-              : Math.max(estRight, Math.min(totalItems - 1, (this._wheelIdx || 0) + 1));
+            this._lastWheelDir === 1 && m.offX === this._lastWheelOffsetX && this._lastStepTargetIdx >= 0
+              ? Math.min(totalItems - 1, Math.max(firstClipped, this._lastStepTargetIdx + 1))
+              : firstClipped;
         } else {
-          const estLeft = Math.max(0, Math.floor((curOffX / curContW) * totalItems) - 1);
+          let lastClipped = -1;
+          for (let i = totalItems - 1; i >= 0; i--) {
+            if (m.bounds[i].left < m.offX - 2) {
+              lastClipped = i;
+              break;
+            }
+          }
+          if (lastClipped < 0) lastClipped = 0;
           nextIdx =
-            this._lastWheelDir === -1 && curOffX === this._lastWheelOffsetX
-              ? Math.max(0, this._wheelIdx - 1)
-              : Math.min(estLeft, Math.max(0, (this._wheelIdx || 0) - 1));
+            this._lastWheelDir === -1 && m.offX === this._lastWheelOffsetX && this._lastStepTargetIdx >= 0
+              ? Math.max(0, Math.min(lastClipped, this._lastStepTargetIdx - 1))
+              : lastClipped;
         }
       } else {
         nextIdx = Math.max(0, Math.min(totalItems - 1, (this._wheelIdx ?? Math.max(0, activeChildIdx)) + dir));
       }
-      this._lastWheelOffsetX = curOffX;
+      this._lastWheelOffsetX = m.offX;
       this._lastWheelDir = dir;
+      this._lastStepTargetIdx = nextIdx;
       this._wheelIdx = nextIdx;
       this.scroll.scroll_to_item(nextIdx);
       cxNotify?.notify?.();
     };
 
-    const onStripSize = (sz: Size, c2: Context): void => {
-      if (!sz || sz.width <= 0) return;
+    const notifyIfOverflowChanged = (szWidth: number | null, c2: Context): void => {
       const zoom = Number(hostSettings?.()?.zoom) || 1;
-      const wLog = sz.width / zoom;
-      const curContW = Number(this.scroll?.content_size()?.width) || 0;
-      const curViewW = Number(this.scroll?.viewport_size()?.width) || 0;
-      const curOffX = Number(this.scroll?.offset()?.x) || 0;
-      const overflowSig = `${curContW > curViewW + 1 && curViewW > 0 ? 1 : 0}:${Math.round(curOffX)}:${Math.round(curViewW)}:${Math.round(curContW)}`;
-      if (Math.abs(wLog - this._lastStripWidth) > 0.5 || overflowSig !== this._lastOverflowSig) {
-        this._lastStripWidth = wLog;
-        this._lastOverflowSig = overflowSig;
+      const nextM = computeOverflowMetrics();
+      const widthChanged = szWidth != null && Math.abs(szWidth / zoom - this._lastStripWidth) > 0.5;
+      if (szWidth != null && widthChanged) {
+        this._lastStripWidth = szWidth / zoom;
+      }
+      if (widthChanged || nextM.sig !== this._lastOverflowSig) {
+        this._lastOverflowSig = nextM.sig;
         c2?.notify?.();
       }
+    };
+
+    const onStripSize = (sz: Size, c2: Context): void => {
+      if (!sz || sz.width <= 0) return;
+      notifyIfOverflowChanged(sz.width, c2);
     };
 
     const mainAnchor = h_flex()
@@ -251,15 +315,29 @@ export default class KeepSubtabs extends View {
           .track_scroll(this.scroll!)
           .on_size_change(onStripSize)
           .on_scroll_wheel((ev, c2) => {
-            if (!this.scroll || totalItems <= 1) return;
+            if (!this.scroll || totalItems <= 0) return;
             const dx = Number(ev?.delta?.x) || 0;
             const dy = Number(ev?.delta?.y) || 0;
             const ldx = Number(ev?.delta_lines?.x) || 0;
             const ldy = Number(ev?.delta_lines?.y) || 0;
             const primary = Math.abs(dy) >= Math.abs(dx) ? (dy !== 0 ? dy : ldy) : dx !== 0 ? dx : ldx;
             if (!primary) return;
-            const curContW = Number(this.scroll.content_size().width) || 0;
-            if (Math.abs(dx) > Math.abs(dy) && curContW > 0) return;
+            const m = computeOverflowMetrics();
+            if (Math.abs(dx) > Math.abs(dy) && m.contW > 0) {
+              if (m.overflowing && this._scope) {
+                this._cancelWheelRefresh?.();
+                this._cancelWheelRefresh = this._scope.after(
+                  32,
+                  () => {
+                    this._cancelWheelRefresh = null;
+                    notifyIfOverflowChanged(null, c2);
+                  },
+                  c2
+                );
+              }
+              return;
+            }
+            if (totalItems <= 1) return;
             stepScroll(primary < 0 ? 1 : -1, c2);
           })
           .children(
@@ -301,6 +379,15 @@ export default class KeepSubtabs extends View {
                   } else if (this._hoveredChildAddr === child.address) {
                     this._hoveredChildAddr = null;
                     c2?.notify?.();
+                  }
+                })
+                .on_size_change((sz, c2) => {
+                  if (!sz || sz.width <= 0) return;
+                  const zoom = Number(hostSettings?.()?.zoom) || 1;
+                  const wLog = sz.width / zoom;
+                  if (Math.abs(wLog - (this._childWidths[child.address] ?? -1)) > 0.5) {
+                    this._childWidths[child.address] = wLog;
+                    notifyIfOverflowChanged(null, c2);
                   }
                 })
                 .on_click(() => showSubAgent(tab.id, child.address))
@@ -398,7 +485,7 @@ export default class KeepSubtabs extends View {
             })
           )
       )
-      .when(overflowing, (el) =>
+      .when(ov.showStepCtrls, (el) =>
         el.child(
           h_flex()
             .id("subtabs-overflow-ctrls")
@@ -407,7 +494,7 @@ export default class KeepSubtabs extends View {
             .items_center()
             .gap(2)
             .child(div().id("subtabs-overflow-divider").flex_none().w(1).h(18).mx(4).bg(c.border))
-            .when(estHidden > 0, (e2) =>
+            .when(ov.estHidden > 0, (e2) =>
               e2.child(
                 div()
                   .id("subtabs-overflow-count")
@@ -423,7 +510,7 @@ export default class KeepSubtabs extends View {
                   .text_size(11)
                   .font_semibold()
                   .text_color(c.muted)
-                  .child(`+${estHidden}`)
+                  .child(`+${ov.estHidden}`)
               )
             )
             .child(
@@ -433,10 +520,10 @@ export default class KeepSubtabs extends View {
                 tip: t("subtabs.scrollLeftTip"),
                 size: 20,
                 iconSize: 12,
-                quiet: !canScrollLeft,
-                disabled: !canScrollLeft,
+                quiet: !ov.canScrollLeft,
+                disabled: !ov.canScrollLeft,
                 onClick: (_ev, c2) => {
-                  if (canScrollLeft) stepScroll(-1, c2);
+                  if (ov.canScrollLeft) stepScroll(-1, c2);
                 },
               })
             )
@@ -447,10 +534,10 @@ export default class KeepSubtabs extends View {
                 tip: t("subtabs.scrollRightTip"),
                 size: 20,
                 iconSize: 12,
-                quiet: !canScrollRight,
-                disabled: !canScrollRight,
+                quiet: !ov.canScrollRight,
+                disabled: !ov.canScrollRight,
                 onClick: (_ev, c2) => {
-                  if (canScrollRight) stepScroll(1, c2);
+                  if (ov.canScrollRight) stepScroll(1, c2);
                 },
               })
             )

@@ -9019,6 +9019,83 @@ console.log(
     clickElement(treeOvScrolled, "subtabs-scroll-left");
     assert.ok(subView.scroll.scrollToCalls.at(-1) < scrolledRightIdx, "clicking scroll-left scrolls backward cleanly");
 
+    // Bounds-based stepScroll & +N badge with unequal tab widths measured via on_size_change
+    const sampleWidths = [44, 44, 44, 44, 44, 216];
+    for (let i = 0; i < sampleWidths.length; i++) {
+      const childNode = findById(treeOv, `subtab-child-${i}`)?.node;
+      assert.equal(
+        typeof childNode?._meta?.handlers?.size_change,
+        "function",
+        `subtab-child-${i} wires on_size_change`
+      );
+      childNode._meta.handlers.size_change({ width: sampleWidths[i], height: 34 }, subCx);
+    }
+    // Total row = 5*(44+4) + 216 = 456; in 220px viewport at offX=0, first 5 fit (max right=236? wait: 4*48+44=236) -> wait let's check: 0..44, 48..92, 96..140, 144..188, 192..236
+    subView.scroll._mockContentSize = { width: 456, height: 34 };
+    subView.scroll._mockViewportSize = { width: 240, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeUnequal = subView.render(subCx);
+    const badgeNode = findById(treeUnequal, "subtabs-overflow-count")?.node;
+    assert.deepEqual(collectText(badgeNode), ["+1"], "unequal widths count only overflowing 6th tab");
+    subView.scroll.scrollToCalls.length = 0;
+    clickElement(treeUnequal, "subtabs-scroll-right");
+    assert.equal(subView.scroll.scrollToCalls.at(-1), 5, "stepScroll(1) jumps directly to first clipped tab index 5");
+
+    // Single oversized child hides dead step chevrons
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      {
+        address: "mbp/t-sub-1",
+        parent: "mbp/t-lead",
+        name: "very-long-single-child-tab",
+        cwd: "/work/repo",
+        branch: "shared-parent-branch",
+        state: "running",
+        status: "working",
+      },
+    ];
+    host.panes = [
+      {
+        tab: "mbp/tb-wt",
+        pane: "mbp/p1",
+        terminal: "mbp/t-lead",
+        cwd: "/work/repo",
+        branch: "shared-parent-branch",
+        focused: true,
+      },
+    ];
+    subView.scroll._mockContentSize = { width: 420, height: 34 };
+    subView.scroll._mockViewportSize = { width: 200, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeSingle = subView.render(subCx);
+    assert.equal(
+      findById(treeSingle, "subtabs-overflow-ctrls")?.node ?? null,
+      null,
+      "single oversized child omits dead step chevrons"
+    );
+    const singleTexts = collectText(treeSingle);
+    assert.ok(singleTexts.includes("very-long-single-child-tab"), "single child name renders");
+    assert.ok(
+      !singleTexts.includes("shared-parent-branch"),
+      "PaneInfo.branch suppresses redundant matching child branch label"
+    );
+    host.panes = [{ tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true }];
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      ...wtNames.map((name, i) => ({
+        address: `mbp/t-sub-${i + 1}`,
+        parent: "mbp/t-lead",
+        name,
+        title: name,
+        cwd: `/work/repo/.worktrees/${name}`,
+        branch: i === 0 ? "feat/custom-ctx" : name,
+        isCrossWorktree: true,
+        state: "running",
+        status: "working",
+        program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+      })),
+    ];
+
     // keep-header syncSig reacts to sub-tabs.hidden flip & child termState transition
     host.layout = {
       id: "root",

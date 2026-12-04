@@ -6979,17 +6979,22 @@ export function resolveSubtabChildren(
   const parentCwd = String(tabPanes.find((p) => p?.cwd)?.cwd || "").trim();
   const normParentCwd = normalizeFolderPath(parentCwd).replace(/\/+$/, "");
 
+  const termMatchesMachine = (tm: any, targetMachine: string | null): boolean => {
+    const addr = String(tm?.address || "").trim();
+    if (!addr) return false;
+    const tmSlash = addr.indexOf("/");
+    const tmMachine = tmSlash > 0 ? addr.slice(0, tmSlash) : (tm.machine ?? null);
+    if (targetMachine) {
+      return tmMachine === targetMachine || addr.startsWith(`${targetMachine}/`);
+    }
+    return tmSlash <= 0 && (tm.machine == null || tm.machine === "");
+  };
+
   const belongsToTab = (tm: any): boolean => {
     const addr = String(tm?.address || "").trim();
     if (!addr || tm.state === "finished") return false;
     if (paneTermByAddr.has(addr)) return false;
-    const tmSlash = addr.indexOf("/");
-    const tmMachine = tmSlash > 0 ? addr.slice(0, tmSlash) : (tm.machine ?? null);
-    if (tabMachine) {
-      if (tmMachine !== tabMachine && !addr.startsWith(`${tabMachine}/`)) return false;
-    } else if (tmSlash > 0 || (tm.machine != null && tm.machine !== "")) {
-      return false;
-    }
+    if (!termMatchesMachine(tm, tabMachine)) return false;
     let cur = String(tm.parent || tm.root || "").trim();
     if (!cur) return false;
     const visited = new Set<string>();
@@ -7000,7 +7005,14 @@ export function resolveSubtabChildren(
       const bareCur = tabMachine && cur.startsWith(`${tabMachine}/`) ? cur.slice(tabMachine.length + 1) : cur;
       if (tabPaneTerms.has(cur) || (tabMachine && tabPaneTerms.has(bareCur))) return true;
       if (paneTermByAddr.has(cur)) return false;
-      const parentTerm = termByAddr.get(cur) || (tabMachine ? termByAddr.get(bareCur) : null);
+      const scopedParent = termByAddr.get(cur) || null;
+      const bareParent = tabMachine ? termByAddr.get(bareCur) || null : null;
+      const parentTerm =
+        scopedParent && termMatchesMachine(scopedParent, tabMachine)
+          ? scopedParent
+          : bareParent && termMatchesMachine(bareParent, tabMachine)
+            ? bareParent
+            : null;
       if (!parentTerm) return false;
       const next = String(parentTerm.parent || parentTerm.root || "").trim();
       if (!next) {
@@ -7090,6 +7102,34 @@ export function resolveSubtabChildren(
   return out;
 }
 
+export function resolveFocusedTab(
+  fArg: Record<string, any> | null = null,
+  spacesArg: any[] | null = null
+): { space: any | null; tab: any | null; tabId: string | null } {
+  const f = fArg || (typeof focused === "function" ? (focused() as Record<string, any> | null) : null);
+  const allSpaces = Array.isArray(spacesArg) ? spacesArg : typeof spaces === "function" ? spaces() : [];
+  const focusSpace = f?.space ? allSpaces.find((x) => x.id === f.space) || null : null;
+  const spaceTabs = Array.isArray(focusSpace?.tabs) ? focusSpace.tabs : [];
+  const activeSpace =
+    focusSpace ||
+    allSpaces.find((x) => x.tabs?.some((tb: any) => tb.id === f?.tab)) ||
+    allSpaces.find((x) => x.active) ||
+    null;
+  const normFocusTab = f?.tab ? normalizeTabId(f.tab) : "";
+  let tab =
+    (f?.tab ? spaceTabs.find((tb: any) => tb.id === f.tab) : null) ||
+    (f?.tab ? allSpaces.flatMap((x) => x.tabs || []).find((tb: any) => tb.id === f.tab) : null) ||
+    null;
+  if (!tab && f?.tab && focusSpace && !String(f.tab).includes("/")) {
+    tab = spaceTabs.find((tb: any) => normalizeTabId(tb.id) === normFocusTab) || null;
+  }
+  if (!tab && activeSpace) {
+    tab = activeSpace.tabs?.find((tb: any) => tb.active) || null;
+  }
+  const tabId = tab?.id || f?.tab || null;
+  return { space: activeSpace, tab, tabId };
+}
+
 export function resolveShownTerminalContext(
   fArg: Record<string, any> | null = null,
   stArg: KeepState | null = null
@@ -7104,15 +7144,16 @@ export function resolveShownTerminalContext(
   child: any;
 } | null {
   const f = fArg || (typeof focused === "function" ? (focused() as Record<string, any> | null) : null);
-  if (!f?.tab) return null;
-  const shownAddr = typeof f.shown === "string" && f.shown ? f.shown : null;
+  const { tabId } = resolveFocusedTab(f);
+  if (!tabId) return null;
+  const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
   if (!shownAddr) return null;
   const term = (typeof terminals === "function" ? terminals() : []).find((t) => t.address === shownAddr) || null;
-  const child = resolveSubtabChildren(f.tab, stArg).find((c: any) => c.address === shownAddr) || null;
+  const child = resolveSubtabChildren(tabId, stArg).find((c: any) => c.address === shownAddr) || null;
   const cwd = child?.cwd || term?.cwd || null;
   const branch = child?.branch || term?.branch || null;
   const machine = child?.machine !== undefined ? child.machine : (term?.machine ?? null);
-  return { address: shownAddr, tabId: f.tab, paneId: f.pane || null, cwd, branch, machine, term, child };
+  return { address: shownAddr, tabId, paneId: f?.pane || null, cwd, branch, machine, term, child };
 }
 
 export function showSubAgent(tabId: string | null | undefined, terminalAddress: string | null = null): boolean {
@@ -7888,14 +7929,33 @@ export function requestSettleThread(
   return settleThread(tabId, reason);
 }
 
-function childWireAddress(tabId: string, address: string): string {
+function resolveChildRpcTarget(tabId: string): { machine: string | null; rpcTabId: string } {
+  const explicitMachine = getTabMachine(tabId);
+  if (explicitMachine) {
+    const exactMeta = getState().threads[tabId];
+    const matched = exactMeta && getTabMachine(exactMeta.id) === explicitMachine ? exactMeta : null;
+    const targetKey = matched?.id || tabId;
+    return {
+      machine: explicitMachine,
+      rpcTabId: wireTabIdForMachine(targetKey, explicitMachine),
+    };
+  }
+  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
+  const metaKey = existing?.id || tabId;
+  const machine = getTabMachine(metaKey);
+  return {
+    machine,
+    rpcTabId: wireTabIdForMachine(metaKey, machine),
+  };
+}
+
+function childWireAddress(tabId: string, address: string, targetMachine: string | null = null): string {
   const child: ChildAgentRef = resolveSubtabChildren(tabId).find(
     (c: ChildAgentRef) => c?.address === address || c?.wireAddress === address
   );
   if (child?.wireAddress) return child.wireAddress;
-  const slashIdx = String(tabId || "").indexOf("/");
-  const tabMachine = slashIdx > 0 ? String(tabId).slice(0, slashIdx) : null;
-  return tabMachine && address.startsWith(`${tabMachine}/`) ? address.slice(tabMachine.length + 1) : address;
+  const machine = targetMachine || getTabMachine(tabId);
+  return machine && address.startsWith(`${machine}/`) ? address.slice(machine.length + 1) : address;
 }
 
 export async function killChild(
@@ -7904,7 +7964,8 @@ export async function killChild(
   internalOpts: { _delegatedFromUi?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId || !address) return false;
-  const wireAddress = childWireAddress(tabId, address);
+  const { machine, rpcTabId } = resolveChildRpcTarget(tabId);
+  const wireAddress = childWireAddress(tabId, address, machine);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
       kind: "kill_child",
@@ -7913,14 +7974,7 @@ export async function killChild(
       dedupeKey: `kill_child:${tabId}:${address}`,
     });
   }
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
-  const metaKey = existing?.id || tabId;
-  const machine = getTabMachine(metaKey);
-  return Boolean(
-    await sendDaemonRpc((c) =>
-      c.killChild(wireTabIdForMachine(metaKey, machine), wireAddress, resolveDaemonTarget(machine))
-    )
-  );
+  return Boolean(await sendDaemonRpc((c) => c.killChild(rpcTabId, wireAddress, resolveDaemonTarget(machine))));
 }
 
 export async function detachChild(
@@ -7930,20 +7984,22 @@ export async function detachChild(
   internalOpts: { _delegatedFromUi?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId || !address) return false;
+  const { machine, rpcTabId } = resolveChildRpcTarget(tabId);
   if (!internalOpts?._delegatedFromUi && !spaceId) {
     const allSpaces = spaces();
     const parentSpace = allSpaces.find((sp) => sp.tabs?.some((tab) => tab.id === tabId));
     const child: ChildAgentRef = resolveSubtabChildren(tabId).find(
       (c: ChildAgentRef) => c?.address === address || c?.wireAddress === address
     );
-    const childSpace = findProjectSpace(child?.cwd, child?.machine ?? null, allSpaces);
+    const childSpace = findProjectSpace(child?.cwd, child?.machine ?? machine ?? null, allSpaces);
     if (!childSpace || childSpace.id === parentSpace?.id) {
-      run("terminal.keep", { terminal: address, place: "tab" });
+      const scopedAddr = machine && !address.includes("/") ? remoteScopedTabKey(machine, address) : address;
+      run("terminal.keep", { terminal: scopedAddr, place: "tab" });
       return true;
     }
     spaceId = childSpace.id;
   }
-  const wireAddress = childWireAddress(tabId, address);
+  const wireAddress = childWireAddress(tabId, address, machine);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
       kind: "detach_child",
@@ -7953,13 +8009,8 @@ export async function detachChild(
       dedupeKey: `detach_child:${tabId}:${address}`,
     });
   }
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
-  const metaKey = existing?.id || tabId;
-  const machine = getTabMachine(metaKey);
   return Boolean(
-    await sendDaemonRpc((c) =>
-      c.detachChild(wireTabIdForMachine(metaKey, machine), wireAddress, spaceId, resolveDaemonTarget(machine))
-    )
+    await sendDaemonRpc((c) => c.detachChild(rpcTabId, wireAddress, spaceId, resolveDaemonTarget(machine)))
   );
 }
 
@@ -8634,14 +8685,7 @@ export function syncHostChrome(
     if (bannerNeeded && bannerNode.hidden) run("layout.show", { id: "banner" });
     else if (!bannerNeeded && !bannerNode.hidden) run("layout.hide", { id: "banner" });
   }
-  const activeSpace = allSpaces.find((x) => x.id === activeFocused?.space) || allSpaces.find((x) => x.active) || null;
-  const activeTab =
-    (activeFocused?.tab
-      ? allSpaces.flatMap((x) => x.tabs || []).find((tb: any) => tb.id === activeFocused.tab)
-      : null) ||
-    activeSpace?.tabs?.find((tb: any) => tb.active) ||
-    null;
-  const activeTabId = activeFocused?.tab || activeTab?.id || null;
+  const { tabId: activeTabId } = resolveFocusedTab(activeFocused, allSpaces);
   const subtabChildren = activeTabId ? resolveSubtabChildren(activeTabId, nextState, panesArg, termsArg) : [];
   const subTabsNeeded = Boolean(
     subtabChildren.length > 0 || (typeof activeFocused?.shown === "string" && activeFocused.shown)
