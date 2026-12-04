@@ -7523,6 +7523,11 @@ function isLiveTerminalBusyForSettle(term: Record<string, any>, agent: Record<st
     typeof term?.status === "object" && term?.status !== null
       ? term.status.state
       : (term?.status ?? term?.report?.state);
+  const rawTerm = String(rawTermSt ?? "")
+    .trim()
+    .toLowerCase();
+  // Host agents() rolls an errored terminal up to "blocked", while the terminal record keeps "error".
+  if (rawTerm === "error" || rawTerm === "failed") return false;
   const raw = String(agent?.status ?? rawTermSt ?? "")
     .trim()
     .toLowerCase();
@@ -7573,8 +7578,10 @@ function countLiveDescendantsFromCore(tabId: string, { busyOnly }: { busyOnly: b
     if (a?.address) agentByAddr.set(a.address, a);
   }
 
-  const resolveRootTab = (startParent: string): string | null => {
-    let cur: string | null = startParent;
+  const tabMachine = tabId.includes("/") ? tabId.slice(0, tabId.indexOf("/")) : null;
+
+  const resolveRootTab = (startParent: string, termMachine: string | null): string | null => {
+    let cur: string | null = termMachine && !startParent.includes("/") ? `${termMachine}/${startParent}` : startParent;
     const visited = new Set<string>();
     for (let depth = 0; depth < 32 && cur; depth += 1) {
       if (visited.has(cur)) return null;
@@ -7584,12 +7591,12 @@ function countLiveDescendantsFromCore(tabId: string, { busyOnly }: { busyOnly: b
       const parentTerm = termByAddr.get(cur);
       if (!parentTerm) return null;
       if (parentTerm.parent) {
-        cur = String(parentTerm.parent);
+        const nextParent = String(parentTerm.parent);
+        cur = termMachine && !nextParent.includes("/") ? `${termMachine}/${nextParent}` : nextParent;
         continue;
       }
       const lblTab = parentTerm.labels?.["herdr.tab"];
       if (typeof lblTab === "string" && lblTab) {
-        const termMachine = cur.includes("/") ? cur.slice(0, cur.indexOf("/")) : null;
         const scopedTab = termMachine && !lblTab.includes("/") ? `${termMachine}/${lblTab}` : lblTab;
         if (liveTabIds.has(scopedTab)) return scopedTab;
       }
@@ -7601,6 +7608,8 @@ function countLiveDescendantsFromCore(tabId: string, { busyOnly }: { busyOnly: b
   let count = 0;
   for (const t of allTerms) {
     if (!t?.address || !t?.parent) continue;
+    const termMachine = t.address.includes("/") ? t.address.slice(0, t.address.indexOf("/")) : null;
+    if (termMachine !== tabMachine) continue;
     if (t.state === "finished") continue;
     if (
       String(t.reason || "")
@@ -7610,7 +7619,7 @@ function countLiveDescendantsFromCore(tabId: string, { busyOnly }: { busyOnly: b
       continue;
     }
     if (paneByTerm.has(t.address)) continue;
-    if (resolveRootTab(String(t.parent)) !== tabId) continue;
+    if (resolveRootTab(String(t.parent), termMachine) !== tabId) continue;
     if (!busyOnly || isLiveTerminalBusyForSettle(t, agentByAddr.get(t.address) || null)) {
       count += 1;
     }

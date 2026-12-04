@@ -6160,27 +6160,30 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "@peer tab with empty liveViews and working child opens keep-confirm"
   );
 
-  // Cycle in parent chain must terminate without infinite loop
-  host.terminals.push(
-    { address: "t-cyc-a", parent: "t-cyc-b", state: "live", status: "working" },
-    { address: "t-cyc-b", parent: "t-cyc-a", state: "live", status: "working" }
-  );
-
-  // Healthy controls: idle / finished / killed / plan / promoted children do NOT open confirm
+  // Cycle in parent chain must terminate without infinite loop, and errored child rolled up to
+  // "blocked" in host.agents() must NOT trigger busy-child settle confirm.
   host.terminals = [
     { address: "t1", parent: null, state: "live", status: "idle" },
     { address: "t-idle", parent: "t1", state: "live", status: "idle" },
     { address: "t-done", parent: "t1", state: "finished", status: "working" },
     { address: "t-killed", parent: "t1", state: "live", reason: "killed", status: "working" },
     { address: "t-plan", parent: "t1", state: "live", status: { state: "blocked", kind: "plan" } },
+    { address: "t-err", parent: "t1", state: "live", status: "error" },
     { address: "t-promoted", parent: "t1", state: "live", status: "working" },
+    { address: "t-cyc-a", parent: "t-cyc-b", state: "live", status: "working" },
+    { address: "t-cyc-b", parent: "t-cyc-a", state: "live", status: "working" },
   ];
+  host.agents = [{ address: "t-err", status: "blocked" }];
   core.mutateState((d) => {
     d.liveViews = {};
   });
   host.overlays.length = 0;
   core.requestSettleThread("tb1", true, "manual");
-  assert.equal(host.overlays.length, 0, "idle/finished/killed/plan/promoted children settle without confirm");
+  assert.equal(
+    host.overlays.length,
+    0,
+    "idle/finished/killed/plan/error/promoted/cycle children settle without confirm"
+  );
 
   // Sibling archiveThread blocks when liveViews is empty/stale and an idle live child exists
   host.notifications.length = 0;

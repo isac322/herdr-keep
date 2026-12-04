@@ -6744,18 +6744,84 @@ mod tests {
             .expect("cascade settle succeeds after refreshing snapshot");
         assert_eq!(settle_res["thread"]["settled"], json!(true));
 
-        let st = mock.state.lock().unwrap();
+        {
+            let st = mock.state.lock().unwrap();
+            assert!(
+                st.calls
+                    .iter()
+                    .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-busy-child")),
+                "cascade kill_children must kill live working child even when CoreSnapshot was stale"
+            );
+            assert!(
+                !st.calls
+                    .iter()
+                    .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-idle-child")),
+                "cascade kill_children must leave idle child alive"
+            );
+        }
+
+        // Also test the secondary kill_children refresh branch: doc_loaded=true & tb1 present,
+        // but CoreSnapshot.terminals is stale/empty when a new live working child exists in Core.
+        core_client
+            .set_snapshot_for_test(crate::core_client::CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                doc_loaded: true,
+                doc_version: Some(1),
+                spaces: vec![crate::core_client::CoreSpace {
+                    id: "sp1".into(),
+                    name: "repo".into(),
+                    folder: tmp.path().to_string_lossy().into_owned(),
+                    tabs: vec![crate::core_client::CoreTab {
+                        id: "tb1".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        name: "Parent".into(),
+                        active: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                panes: vec![crate::core_client::CorePane {
+                    pane: "p1".into(),
+                    tab: "tb1".into(),
+                    space: "sp1".into(),
+                    terminal: Some("t-parent".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.calls.clear();
+            st.terminals.insert(
+                "t-busy-child-2".into(),
+                json!({ "address": "t-busy-child-2", "parent": "t-parent", "status": "working", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+            );
+        }
+        let settle_res2 = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-test".into(),
+                DomainRequest::ThreadSettle {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    settled: true,
+                    reason: Some("manual".into()),
+                    resume_if_unloaded: None,
+                    cascade: Some("kill_children".into()),
+                },
+            )
+            .await
+            .expect("cascade settle succeeds after refreshing stale terminals");
+        assert_eq!(settle_res2["thread"]["settled"], json!(true));
+        let st2 = mock.state.lock().unwrap();
         assert!(
-            st.calls
+            st2.calls
                 .iter()
-                .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-busy-child")),
-            "cascade kill_children must kill live working child even when CoreSnapshot was stale"
-        );
-        assert!(
-            !st.calls
-                .iter()
-                .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-idle-child")),
-            "cascade kill_children must leave idle child alive"
+                .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-busy-child-2")),
+            "secondary kill_children branch must refresh stale terminals even when doc_loaded=true"
         );
     }
 }
