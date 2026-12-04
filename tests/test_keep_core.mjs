@@ -4140,6 +4140,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.wsMockActive = true;
     const seenMethods = [];
     let failMode = "permanent";
+    let settingsAckSeq = 0;
     let releaseHeldSettle;
     const releaseSaturated = [];
     const targetedSnapshots = new Map();
@@ -4195,6 +4196,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         if (failMode === "settings_rejected") {
           throw Object.assign(new Error("Rejected settings"), { code: "invalid_params" });
         }
+      }
+      if (method === "settings.update" && failMode === "settings_admission") {
+        const settings = { unloadSnoozedWhenIdle: true, unloadGraceSeconds: 10, ...params.patch };
+        return { seq: settingsAckSeq, settings, settings_overrides: settings };
       }
       if (method === "thread.settle" && params.tab_id.startsWith("saturated-")) {
         return new Promise((resolve) => {
@@ -4563,7 +4568,24 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.deepEqual(settingsWrites(), [false, true], "terminal failure leaves later settings unblocked");
     }
 
-    failMode = "ok";
+    failMode = "settings_admission";
+    const confirmedPeerSettings = { unloadSnoozedWhenIdle: true, unloadGraceSeconds: 10 };
+    settingsAckSeq = settingsSnapshot.snapshot.head_seq + 2;
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "rem-gpu",
+      data: {
+        snapshot: {
+          ...settingsSnapshot.snapshot,
+          head_seq: settingsAckSeq - 1,
+          settings: confirmedPeerSettings,
+          settings_overrides: confirmedPeerSettings,
+        },
+      },
+    });
+    await nextTurn();
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadSnoozedWhenIdle, true);
     const stallAdmission = [0, 1].map((i) =>
       coreOutbox
         .getDaemonClient()
@@ -4573,8 +4595,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(releaseSaturated.length, 2);
     seenMethods.length = 0;
     coreOutbox.clearToast();
-    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false });
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false, unloadGraceSeconds: 21 });
     coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 45 });
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadSnoozedWhenIdle, false);
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds, 45);
     await nextTurn();
     assert.deepEqual(settingsWrites(), [], "settings has not acquired a WS slot");
     assert.equal(rpcDeadlines.size, 1, "only the settings slot-admission timer is pending");
@@ -4582,11 +4607,32 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     rpcDeadlines.delete(expireAdmission);
     expireAdmission();
     await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadSnoozedWhenIdle,
+      true,
+      "failed setting reverts to confirmed On"
+    );
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds, 45, "newer edit remains optimistic");
+    assert.deepEqual(settingsWrites(), [], "newer settings are still behind the two held WS slots");
     for (const release of releaseSaturated.splice(0)) release();
     await Promise.all(stallAdmission);
     await nextTurn();
     assertSnoozeCancelled();
-    assert.deepEqual(settingsWrites(), [], "admission timeout never sends the settings write");
+    assert.deepEqual(settingsWrites(), [undefined], "only the newer grace edit reaches the wire");
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds, 45, "ACK preserves the newer edit");
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.patch",
+      core_id: "rem-gpu",
+      seq: settingsAckSeq - 1,
+      data: { machine: "gpu-remote", kind: "update_settings", payload: confirmedPeerSettings },
+    });
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      45,
+      "an older event cannot undo the ACK"
+    );
     targetedSnapshots.clear();
     // Restore the two thread fixtures used by the remaining timeout checks.
     host._activeWsPush?.(remoteSnapshot(false));
@@ -6126,6 +6172,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   {
     const slotWsQueue = [];
     const heldPeerFrames = [];
+    const targetWireFrames = [];
     let slotWsWaiter = null;
     const slotWsPush = (obj) => {
       const raw = JSON.stringify(obj);
@@ -6154,8 +6201,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               local_core_id: "c-slot",
             });
           } else if (parsed.type === "req") {
-            const target =
-              parsed.params.target_core ?? parsed.params.targetCore ?? parsed.params.machine ?? parsed.params.on;
+            if (parsed.method === "thread.pin" || parsed.method === "settings.update") targetWireFrames.push(parsed);
+            const core = parsed.params.target_core === undefined ? parsed.params.targetCore : parsed.params.target_core;
+            const machine = parsed.params.machine === undefined ? parsed.params.on : parsed.params.machine;
+            const target = core ?? machine;
             if (typeof target === "string" && ["slow-peer", "slow-core"].includes(target.trim())) {
               heldPeerFrames.push(parsed);
               return;
@@ -6219,7 +6268,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       heldPeerFrames.map(({ method }) => method),
       ["thread.resume", "thread.unload"]
     );
-    await slotClient.request("thread.settle", { tab_id: "slow-peer/local", settled: true }, { timeoutMs: 100 });
+    await slotClient.request(
+      "thread.settle",
+      {
+        tab_id: "slow-peer/local",
+        settled: true,
+        target_core: null,
+        targetCore: "slow-core",
+      },
+      { timeoutMs: 100 }
+    );
     await slotClient.request("fs.stat", { machine: "quick-peer", path: "/" }, { timeoutMs: 100 });
     for (const frame of heldPeerFrames.slice()) slotWsPush({ type: "res", id: frame.id, ok: true, result: {} });
     await new Promise((r) => setTimeout(r, 5));
@@ -6229,6 +6287,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
     for (const frame of heldPeerFrames.slice(2)) slotWsPush({ type: "res", id: frame.id, ok: true, result: {} });
     await Promise.all(stalled);
+
+    const aliasFallback = { target_core: null, targetCore: "peer-core" };
+    await Promise.all([
+      slotClient.pinThread("pin-remote", true, aliasFallback),
+      slotClient.updateMachineSettings({ unloadSnoozedWhenIdle: false }, aliasFallback),
+    ]);
+    assert.deepEqual(
+      targetWireFrames.map(({ method, params }) => [method, params.target_core]),
+      [
+        ["thread.pin", "peer-core"],
+        ["settings.update", "peer-core"],
+      ]
+    );
     await slotClient.disconnect();
   }
 

@@ -381,8 +381,8 @@ function toTargetParams(target: KeepTarget): Record<string, string> {
   }
   if (typeof target === "object") {
     const out: Record<string, string> = {};
-    const core = readTargetField(target, "target_core");
-    const machine = readTargetField(target, "machine");
+    const core = target.target_core?.trim() || target.targetCore?.trim();
+    const machine = target.machine?.trim();
     if (core) out.target_core = core;
     if (machine) out.machine = machine;
     return out;

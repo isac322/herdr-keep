@@ -1406,9 +1406,10 @@ export function getMachineSettings(
   if (mk === "local") return s;
   const peerEff = !rawSettings ? (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk] : null;
   const ov = s.machineSettings?.[mk];
+  const defaults = remoteMachineIsolatedDefaults();
   const baseRemote: KeepSettings = {
     ...s,
-    ...remoteMachineIsolatedDefaults(),
+    ...defaults,
     ...(peerEff && typeof peerEff === "object" ? pickKeys(peerEff, MACHINE_SCOPED_KEYS) : {}),
   };
   if (peerEff?.worktreeCleanup && typeof peerEff.worktreeCleanup === "object") {
@@ -1416,6 +1417,12 @@ export function getMachineSettings(
   }
   if (peerEff?.projectCleanupOverrides && typeof peerEff.projectCleanupOverrides === "object") {
     baseRemote.projectCleanupOverrides = { ...peerEff.projectCleanupOverrides };
+  }
+  if (peerEff) {
+    const confirmed = (shared("keep.settings") as KeepSettings | null)?.machineSettings?.[mk];
+    for (const key of MACHINE_SCOPED_KEYS) {
+      if (confirmed?.[key] !== undefined && ov?.[key] === undefined) baseRemote[key] = defaults[key];
+    }
   }
   if (!ov || typeof ov !== "object") return baseRemote;
   const merged: KeepSettings = { ...baseRemote, ...pickKeys(ov, MACHINE_SCOPED_KEYS) };
@@ -1445,7 +1452,42 @@ export function hasMachineOverride(
 }
 
 export function getSettings(): KeepSettings {
-  return mergeSettings(shared("keep.settings"));
+  const settings = mergeSettings(shared("keep.settings"));
+  // The outbox is the optimistic layer; removing an intent reveals the confirmed settings below it.
+  for (const entry of readRpcOutbox()) {
+    if (entry.method !== "settings.update" && entry.method !== "settings.reset_machine") continue;
+    const machine = outboxMachine(entry);
+    if (machine === undefined) continue;
+    if (entry.method === "settings.update") {
+      const patch = entry.params.patch;
+      if (machine) {
+        const mk = normalizeMachineKey(machine);
+        const values =
+          patch?.projectOrder || patch?.projectCleanupOverrides ? aliasProjectKeysInSettingsObj(patch, mk) : patch;
+        settings.machineSettings[mk] ??= {};
+        const overrides = settings.machineSettings[mk];
+        for (const key of MACHINE_SCOPED_KEYS) {
+          if (values?.[key] !== undefined) overrides[key] = values[key];
+        }
+      } else {
+        Object.assign(settings, pickKeys(patch, SYNCED_SETTINGS_KEYS));
+      }
+    } else {
+      const keys: string[] = entry.params.key ? [entry.params.key] : MACHINE_SCOPED_KEYS;
+      if (machine) {
+        const mk = normalizeMachineKey(machine);
+        const overrides = settings.machineSettings[mk];
+        if (!overrides) continue;
+        for (const key of keys) delete overrides[key];
+        if (!Object.keys(overrides).length) delete settings.machineSettings[mk];
+      } else {
+        for (const key of keys) {
+          if (SYNCED_SETTINGS_KEYS.has(key)) settings[key] = DEFAULT_SETTINGS[key];
+        }
+      }
+    }
+  }
+  return settings;
 }
 
 export function settingsFilePath(): string {
@@ -1621,7 +1663,6 @@ export function updateSettings(patch: Partial<KeepSettings>): KeepSettings {
       : cur.projectCleanupOverrides,
     machineSettings: patch.machineSettings !== undefined ? patch.machineSettings : cur.machineSettings,
   });
-  setShared("keep.settings", next);
 
   const localPatch: Record<string, any> = {};
   const syncedPatch: Record<string, any> = {};
@@ -1634,23 +1675,21 @@ export function updateSettings(patch: Partial<KeepSettings>): KeepSettings {
           : k === "projectCleanupOverrides"
             ? next.projectCleanupOverrides
             : v;
-    } else if (LOCAL_ONLY_PREF_KEYS.has(k)) {
-      localPatch[k] = v;
     } else {
-      localPatch[k] = v;
+      localPatch[k] = next[k];
     }
   }
 
   if (Object.keys(localPatch).length > 0) {
+    setShared("keep.settings", { ...mergeSettings(shared("keep.settings")), ...localPatch });
     saveLocalPrefsToDisk(next);
   }
   if (Object.keys(syncedPatch).length > 0) {
-    const prevSynced = (shared("keep.syncedSettings") as Record<string, any> | null) || {};
-    setShared("keep.syncedSettings", { ...prevSynced, ...syncedPatch });
     enqueueDaemonMutation({
       method: "settings.update",
       params: { patch: syncedPatch },
     });
+    return getSettings();
   }
   return next;
 }
@@ -1668,8 +1707,7 @@ export function updateMachineSettings(
 ): KeepSettings {
   const mk = normalizeMachineKey(machine);
   if (mk === "local") {
-    const cur = getSettings();
-    const ms = { ...cur.machineSettings };
+    const ms = { ...mergeSettings(shared("keep.settings")).machineSettings };
     delete ms.local;
     return updateSettings({ ...patch, machineSettings: ms });
   }
@@ -1687,22 +1725,6 @@ export function updateMachineSettings(
       mk
     );
   }
-  const effMap = { ...((shared("keep.remoteMachineEffective") as Record<string, any> | null) || {}) };
-  if (effMap[mk] && typeof effMap[mk] === "object") {
-    effMap[mk] = {
-      ...effMap[mk],
-      ...patch,
-      ...(nextOv.worktreeCleanup ? { worktreeCleanup: { ...nextOv.worktreeCleanup } } : {}),
-      ...(nextOv.projectCleanupOverrides ? { projectCleanupOverrides: { ...nextOv.projectCleanupOverrides } } : {}),
-    };
-    setShared("keep.remoteMachineEffective", effMap);
-  }
-  const next = updateSettings({
-    machineSettings: {
-      ...cur.machineSettings,
-      [mk]: nextOv,
-    },
-  });
   const wireSource = {
     ...patch,
     ...(patch.worktreeCleanup ? { worktreeCleanup: nextOv.worktreeCleanup } : {}),
@@ -1713,7 +1735,7 @@ export function updateMachineSettings(
     method: "settings.update",
     params: { ...toRpcTargetParams(mk), patch: wirePatch },
   });
-  return next;
+  return getSettings();
 }
 
 export function resetMachineSettings(
@@ -1743,34 +1765,11 @@ export function resetMachineSettings(
     });
     return next;
   }
-  const cur = getSettings();
-  const ms = { ...cur.machineSettings };
-  if (ms[mk]) {
-    if (!key) {
-      delete ms[mk];
-    } else {
-      const nextOv = { ...ms[mk] };
-      delete nextOv[key];
-      if (Object.keys(nextOv).length === 0) delete ms[mk];
-      else ms[mk] = nextOv;
-    }
-  }
-  const effMap = { ...((shared("keep.remoteMachineEffective") as Record<string, any> | null) || {}) };
-  if (effMap[mk] && typeof effMap[mk] === "object") {
-    const iso = remoteMachineIsolatedDefaults();
-    if (!key) {
-      effMap[mk] = { ...effMap[mk], ...iso };
-    } else if (Object.hasOwn(iso, key)) {
-      effMap[mk] = { ...effMap[mk], [key]: iso[key] };
-    }
-    setShared("keep.remoteMachineEffective", effMap);
-  }
-  const next = updateSettings({ machineSettings: ms });
   enqueueDaemonMutation({
     method: "settings.reset_machine",
     params: { ...toRpcTargetParams(mk), key },
   });
-  return next;
+  return getSettings();
 }
 
 // =========================================================================
@@ -1806,6 +1805,7 @@ const LIVE_COALESCE_WINDOW_MS = 50;
 const _daemonHomeCache = new Map<string, string>();
 const _daemonHomePending = new Map<string, Promise<string>>();
 const _lastSeqByCore = new Map<string, number>();
+const _settingsAckSeqByMachine = new Map<string | null, number>();
 const TRANSIENT_RPC_IDLE_MS = 30000;
 const _pendingDeletedTabs = new Set<string>();
 
@@ -2572,6 +2572,21 @@ async function requestResultSnapshot(machine: string | null, reconnect = false):
 
 function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | null): void {
   if (!rpcRes || typeof rpcRes !== "object") return;
+  if (entry.method.startsWith("settings.")) {
+    const machine = outboxMachine(entry);
+    const lastSeq = _lastSeqByCore.get(outboxScopeCore(entry));
+    if (
+      machine !== undefined &&
+      rpcRes.settings &&
+      typeof rpcRes.settings === "object" &&
+      !(lastSeq != null && rpcRes.seq < lastSeq) &&
+      !settingsPacketPredatesAck(machine, rpcRes.seq)
+    ) {
+      if (Number.isFinite(rpcRes.seq)) _settingsAckSeqByMachine.set(machine, rpcRes.seq);
+      applySyncedMachineSettings(machine, rpcRes.settings, rpcRes.settings_overrides);
+    }
+    return;
+  }
   const mAlias = outboxMachine(entry) ?? rpcRes.thread?.snapshot?.machine ?? rpcRes.project?.machine ?? null;
   mutateState((d) => {
     if (rpcRes.thread && typeof rpcRes.thread === "object") {
@@ -2629,7 +2644,9 @@ function outboxResultMatches(
     case "settings.reset_machine": {
       const keys = entry.params.key ? [entry.params.key] : MACHINE_SCOPED_KEYS;
       if (machine) {
-        const overrides = getSettings().machineSettings?.[normalizeMachineKey(machine)];
+        const overrides = (shared("keep.settings") as KeepSettings | null)?.machineSettings?.[
+          normalizeMachineKey(machine)
+        ];
         return keys.every((key) => !overrides || !Object.hasOwn(overrides, key));
       }
       const synced = shared("keep.syncedSettings") as KeepSettings | null;
@@ -3244,27 +3261,53 @@ function mergeSyncedSettingsIntoShared(
   remoteMachineSettings: Record<string, any> | null = null,
   remoteEffective: Record<string, any> | null = null
 ): void {
-  const curSettings = getSettings();
+  const curSettings = mergeSettings(shared("keep.settings"));
   const localPrefs = pickKeys(curSettings, LOCAL_ONLY_PREF_KEYS);
-  const baseSynced = pickKeys(localSynced || {}, SYNCED_SETTINGS_KEYS);
+  const baseSynced = pickKeys(
+    localSynced ?? (shared("keep.syncedSettings") as KeepSettings | null),
+    SYNCED_SETTINGS_KEYS
+  );
   if (remoteEffective && typeof remoteEffective === "object") {
     const prevEff = (shared("keep.remoteMachineEffective") as Record<string, any> | null) || {};
-    shared("keep.remoteMachineEffective");
     setShared("keep.remoteMachineEffective", { ...prevEff, ...remoteEffective });
   }
   const nextMachineSettings = {
     ...(curSettings.machineSettings || {}),
     ...(remoteMachineSettings || {}),
   };
-  const nextSynced = { ...baseSynced };
-  setShared("keep.syncedSettings", nextSynced);
+  setShared("keep.syncedSettings", baseSynced);
   const merged = mergeSettings({
     ...curSettings,
-    ...nextSynced,
+    ...baseSynced,
     ...localPrefs,
     machineSettings: nextMachineSettings,
   });
   setShared("keep.settings", merged);
+}
+
+function settingsPacketPredatesAck(machine: string | null, seq: number): boolean {
+  // An RPC ACK can arrive before an older settings event; don't move the general state cursor.
+  const acknowledged = _settingsAckSeqByMachine.get(machine);
+  return acknowledged != null && Number.isFinite(seq) && seq < acknowledged;
+}
+
+function applySyncedMachineSettings(
+  machine: string | null,
+  values: Record<string, unknown>,
+  overrides: Record<string, unknown> | null | undefined
+): void {
+  if (!machine) {
+    mergeSyncedSettingsIntoShared(values);
+    return;
+  }
+  const mk = normalizeMachineKey(machine);
+  const effective = aliasProjectKeysInSettingsObj(values, mk);
+  const sparse = aliasProjectKeysInSettingsObj(overrides, mk) ?? effective;
+  mergeSyncedSettingsIntoShared(
+    (shared("keep.syncedSettings") as KeepSettings | null) || {},
+    { [mk]: pickKeys(sparse, MACHINE_SCOPED_KEYS) },
+    { [mk]: effective }
+  );
 }
 
 function syncPendingDeletedTabsForHost(mAlias: string | null, deletedTabsArr: unknown, liveKeys: Set<string>): void {
@@ -3560,10 +3603,15 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
     }
 
     if (isLocal) {
-      syncedLocal = mSnap.settings || {};
+      if (!settingsPacketPredatesAck(null, mSnap.head_seq)) syncedLocal = mSnap.settings || {};
       if (Array.isArray(mSnap.machines)) mergedMachines = mSnap.machines;
       if (mSnap.cleanup && typeof mSnap.cleanup === "object") mergedCleanup = mSnap.cleanup;
-    } else if (mAlias && mSnap.settings && typeof mSnap.settings === "object") {
+    } else if (
+      mAlias &&
+      mSnap.settings &&
+      typeof mSnap.settings === "object" &&
+      !settingsPacketPredatesAck(mAlias, mSnap.head_seq)
+    ) {
       const mk = normalizeMachineKey(mAlias);
       const effAliased = aliasProjectKeysInSettingsObj(mSnap.settings, mk);
       remoteMachineEffective[mk] = effAliased;
@@ -3729,22 +3777,8 @@ function applySingleMachineSnapshot(
   });
   retainFocusForUnloadedTransitions(prevUnloadedMap, updatedHostThreads);
 
-  if (mSnap.settings) {
-    if (isLocal) {
-      mergeSyncedSettingsIntoShared(mSnap.settings, null, null);
-    } else if (mAlias) {
-      const mk = normalizeMachineKey(mAlias);
-      const effAliased = aliasProjectKeysInSettingsObj(mSnap.settings, mk);
-      const ovSrc =
-        mSnap.settings_overrides && typeof mSnap.settings_overrides === "object"
-          ? aliasProjectKeysInSettingsObj(mSnap.settings_overrides, mk)
-          : effAliased;
-      mergeSyncedSettingsIntoShared(
-        (shared("keep.syncedSettings") as Record<string, any> | null) || {},
-        { [mk]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS) },
-        { [mk]: effAliased }
-      );
-    }
+  if (mSnap.settings && !settingsPacketPredatesAck(mAlias, mSnap.head_seq)) {
+    applySyncedMachineSettings(mAlias, mSnap.settings, mSnap.settings_overrides);
   }
   reconcileSentUnknown(mAlias, undefined, awaiting);
 }
@@ -3763,23 +3797,9 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
   _syncedMachines.add(mAlias || "local");
 
   if (kind === "update_settings") {
-    if (payload && typeof payload === "object") {
+    if (payload && typeof payload === "object" && !settingsPacketPredatesAck(mAlias, seq)) {
       const { __settingsOverrides, ...cleanPayload } = payload;
-      if (!mAlias) {
-        mergeSyncedSettingsIntoShared(cleanPayload, null, null);
-      } else {
-        const mk = normalizeMachineKey(mAlias);
-        const effAliased = aliasProjectKeysInSettingsObj(cleanPayload, mk);
-        const ovSrc =
-          __settingsOverrides && typeof __settingsOverrides === "object"
-            ? aliasProjectKeysInSettingsObj(__settingsOverrides, mk)
-            : effAliased;
-        mergeSyncedSettingsIntoShared(
-          (shared("keep.syncedSettings") as Record<string, any> | null) || {},
-          { [mk]: pickKeys(ovSrc, MACHINE_SCOPED_KEYS) },
-          { [mk]: effAliased }
-        );
-      }
+      applySyncedMachineSettings(mAlias, cleanPayload, __settingsOverrides);
     }
     reconcileSentUnknown(mAlias, { kind: "meta", key: "" });
     return;
@@ -4314,6 +4334,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       if (idx >= 0) peers[idx] = ev.data;
       else peers.push(ev.data);
       setShared("keep.daemonPeers", peers);
+      if (ev.data.state !== "connected") _settingsAckSeqByMachine.delete(ev.data.name);
       if (ev.data.state === "connected") {
         scheduleOutboxReconcile();
         flushDaemonRpcOutbox(cx).catch(() => {});
@@ -4352,6 +4373,7 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _cachedDomainState = null;
   _lastWrittenStateJson = null;
   _lastWrittenStateRev = 0;
+  _settingsAckSeqByMachine.clear();
   setShared(HEADER_OWNER_SHARED_KEY, null);
   const flight = readActionFlight();
   const unsent = [...readRpcActions(), ...flight.filter((entry) => !entry.phase)];
