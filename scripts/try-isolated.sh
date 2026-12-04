@@ -199,11 +199,12 @@ if [[ "$NO_DAEMON" -eq 0 ]]; then
   fi
 fi
 
-SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/herdr-keep-sandbox.XXXXXX")"
-FAKE_HOME="$SANDBOX/home"
-APP_HOME="$SANDBOX/herdr-app"
+# Keep SANDBOX/HOME/session short so Unix domain sockets stay well below sun_path limits (104B macOS / 108B Linux).
+SANDBOX="$(mktemp -d /tmp/hk.XXXXXX)"
+FAKE_HOME="$SANDBOX/h"
+APP_HOME="$SANDBOX/app"
 SAMPLE_REPO="$SANDBOX/work/sample-repo"
-SANDBOX_SESSION="keep-sandbox-$$"
+SANDBOX_SESSION="ks$$"
 SANDBOX_APP_ID="herdr-keep-sandbox-$$"
 CORE_SOCK=""
 SANDBOX_DAEMON_BIN=""
