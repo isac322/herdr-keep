@@ -81,13 +81,13 @@ function childPath(dir: string, name: string): string {
 }
 
 /**
- * The machine whose files a listing for `machine` actually shows. The daemon routes the names
- * `local` and `all` to this computer, so a peer with one of those names gets a local listing,
- * and its rows must drag as local paths.
+ * Whether a listing for `machine` really came from that machine. The daemon routes the names
+ * `local` and `all` to this computer (#41), so a peer with one of those names gets this
+ * computer's files under the peer's name; such rows must not be dragged at all.
  */
-function listingSource(machine: string | null): string | null {
+function listingMatchesMachine(machine: string | null): boolean {
   const m = (machine || "").trim();
-  return m && m !== "local" && m !== "all" ? m : null;
+  return m !== "local" && m !== "all";
 }
 
 /** UTF-8 size of `text`, counted only until it passes `cap`. */
@@ -122,16 +122,25 @@ function detectIndent(text: string): { size: number; hardTabs: boolean } {
     while (i < end && text[i] === " ") i++;
     const ch = text[i];
     if (i === end || ch === "\r") continue;
-    // Lines inside a /* */ block sit wherever the comment style puts them, not on the code indent.
-    if (inComment) {
-      const close = text.indexOf("*/", i);
-      if (close >= 0 && close < end) inComment = false;
-      continue;
+    // Lines that start inside a /* */ block sit wherever the comment style puts them, not on the
+    // code indent. One pass over the line tracks openers and closers, including inline ones.
+    const startsInComment = inComment;
+    for (let k = i; k < end - 1; k++) {
+      const a = text.charCodeAt(k);
+      const b = text.charCodeAt(k + 1);
+      if (inComment) {
+        if (a === 42 && b === 47) {
+          inComment = false; // "*/"
+          k++;
+        }
+      } else if (a === 47 && b === 47) {
+        break; // "//": the rest of the line is a line comment
+      } else if (a === 47 && b === 42) {
+        inComment = true; // "/*"
+        k++;
+      }
     }
-    if (ch === "/" && text[i + 1] === "*") {
-      const close = text.indexOf("*/", i + 2);
-      inComment = close < 0 || close >= end;
-    }
+    if (startsInComment) continue;
     if (ch === "\t") {
       if (i === lineStart) tabLines++;
       continue;
@@ -691,7 +700,9 @@ export default class KeepFiles extends View {
                             h_flex()
                               // The source is part of the identity, so a press on an old row never drags a new listing's path.
                               .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
-                              .drag_paths([childPath(this.cwd || "/", entry)], { on: listingSource(this.machine) })
+                              .when(listingMatchesMachine(this.machine), (el) =>
+                                el.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
+                              )
                               .w_full()
                               .h(36)
                               .pr(12)

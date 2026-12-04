@@ -3027,7 +3027,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     [`${repo}/a b.py`]: "def f():\n    if x:\n        return 1\n    return 2\n",
     [`${repo}/tabs.go`]: "func f() {\n\tif x {\n\t\treturn\n\t}\n}\n",
     [`${repo}/plain.txt`]: "no indentation here\n",
-    [`${repo}/deref.c`]: "/*\n * Doc.\n *\n * More.\n */\nvoid f(int *ptr) {\n    * ptr = 0;\n}\n",
+    [`${repo}/deref.c`]:
+      "/*\n * Doc.\n *\n * More.\n */\nint g; /* inline\n * a\n * b\n */ // see /* not a block\nvoid f(int *ptr) {\n    * ptr = 0;\n}\n",
     [`${repo}/README.md`]: "# Title\n\n![badge](https://example.com/b.svg)\n",
     [`${repo}/huge.md`]: `# Big\n\n${"x".repeat(200001)}`,
     // 70,000 Hangul syllables: under the limit in UTF-16 units, over it in UTF-8 bytes.
@@ -3079,14 +3080,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       [`${repo}/README.md`],
       { on: "peer-a" },
     ]);
-    // The daemon lists peers named `local` or `all` from this computer, so their rows drag as local paths.
+    // The daemon lists peers named `local` or `all` from this computer (#41); those rows must not drag.
     for (const alias of ["local", "all"]) {
       view.machine = alias;
       tree = view.render(cx);
-      assert.deepEqual(
-        plain(findById(tree, `files-row-${alias}:${repo}/README.md`).node._meta.props.drag_paths),
-        [[`${repo}/README.md`], { on: null }],
-        `a "${alias}" listing is local`
+      assert.equal(
+        findById(tree, `files-row-${alias}:${repo}/README.md`).node._meta.props.drag_paths,
+        undefined,
+        `a peer named "${alias}" is listed from this computer, so its rows are not drag sources`
       );
     }
     view.machine = null;
@@ -3143,7 +3144,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.deepEqual(
       view.editorState.calls,
       [["set_tab_size", 4, false]],
-      "lines inside a /* */ block are skipped, but a `* ptr` statement counts as code"
+      "lines inside /* */ blocks (also inline-opened) are skipped, but a `* ptr` statement counts as code"
     );
     await view.openPreview("plain.txt", cx);
 
