@@ -311,6 +311,31 @@ impl std::fmt::Display for DocSetError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocUpdateError {
+    Definitive(String),
+    Uncertain {
+        pre_write_version: u64,
+        message: String,
+    },
+}
+
+impl DocUpdateError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Definitive(msg) | Self::Uncertain { message: msg, .. } => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for DocUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Definitive(msg) | Self::Uncertain { message: msg, .. } => f.write_str(msg),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]
 pub struct TerminalRunOpts {
@@ -954,27 +979,46 @@ impl CoreClient {
         }
     }
 
-    pub async fn referenced_doc_terminals(
+    pub async fn referenced_doc_terminals_with_version(
         &self,
-    ) -> Result<std::collections::HashSet<String>, String> {
-        let Some((val, _)) = self.doc_get_raw("herdr-app").await? else {
-            return Ok(std::collections::HashSet::new());
+    ) -> Result<(Option<u64>, std::collections::HashSet<String>), String> {
+        let Some((val, ver)) = self.doc_get_raw("herdr-app").await? else {
+            return Ok((None, std::collections::HashSet::new()));
         };
         let (_, panes) = parse_herdr_app_doc(&val);
-        Ok(panes.into_iter().filter_map(|p| p.terminal).collect())
+        Ok((
+            Some(ver),
+            panes.into_iter().filter_map(|p| p.terminal).collect(),
+        ))
     }
 
-    pub async fn update_herdr_app_doc<F, R>(&self, mut mutator: F) -> Result<R, String>
+    pub async fn update_herdr_app_doc<F, R>(&self, mutator: F) -> Result<R, String>
+    where
+        F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
+    {
+        self.update_herdr_app_doc_detailed(mutator)
+            .await
+            .map_err(DocUpdateError::into_message)
+    }
+
+    pub async fn update_herdr_app_doc_detailed<F, R>(
+        &self,
+        mut mutator: F,
+    ) -> Result<R, DocUpdateError>
     where
         F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
     {
         let _guard = self.doc_write_lock.lock().await;
         for attempt in 0..8usize {
-            let (existed, mut val, version) = match self.doc_get_raw("herdr-app").await? {
+            let (existed, mut val, version) = match self
+                .doc_get_raw("herdr-app")
+                .await
+                .map_err(DocUpdateError::Definitive)?
+            {
                 Some((v, ver)) => (true, v, ver),
                 None => (false, json!({ "spaces": [] }), 0),
             };
-            let (res, changed) = mutator(existed, &mut val)?;
+            let (res, changed) = mutator(existed, &mut val).map_err(DocUpdateError::Definitive)?;
             if !changed {
                 if existed {
                     let applied = {
@@ -1013,29 +1057,37 @@ impl CoreClient {
                 Err(DocSetError::Uncertain(msg)) => {
                     if let Ok(Some((actual_val, actual_ver))) = self.doc_get_raw("herdr-app").await
                     {
-                        if actual_ver > version && actual_val == val {
-                            {
-                                let mut guard = self.snapshot.write().await;
-                                let _ = apply_doc_value_to_snapshot(
-                                    Arc::make_mut(&mut *guard),
-                                    &actual_val,
-                                    Some(actual_ver),
-                                    true,
-                                );
+                        if actual_ver > version {
+                            if actual_val == val {
+                                {
+                                    let mut guard = self.snapshot.write().await;
+                                    let _ = apply_doc_value_to_snapshot(
+                                        Arc::make_mut(&mut *guard),
+                                        &actual_val,
+                                        Some(actual_ver),
+                                        true,
+                                    );
+                                }
+                                self.send_update(CoreUpdate::DocChanged);
+                                self.send_update(CoreUpdate::DocWriteCompleted {
+                                    version: actual_ver,
+                                });
+                                return Ok(res);
                             }
-                            self.send_update(CoreUpdate::DocChanged);
-                            self.send_update(CoreUpdate::DocWriteCompleted {
-                                version: actual_ver,
-                            });
-                            return Ok(res);
+                            return Err(DocUpdateError::Definitive(msg));
                         }
                     }
-                    return Err(msg);
+                    return Err(DocUpdateError::Uncertain {
+                        pre_write_version: version,
+                        message: msg,
+                    });
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(DocUpdateError::Definitive(e.to_string())),
             }
         }
-        Err("herdr-app doc.set exhausted CAS retries".to_string())
+        Err(DocUpdateError::Definitive(
+            "herdr-app doc.set exhausted CAS retries".to_string(),
+        ))
     }
 
     pub async fn terminal_run(&self, opts: TerminalRunOpts) -> Result<String, String> {
@@ -3877,9 +3929,72 @@ mod tests {
             .await
             .expect("uncertain doc.set should verify committed write via doc.get");
 
-        let referenced = client.referenced_doc_terminals().await.unwrap();
+        let (observed_ver, referenced) = client
+            .referenced_doc_terminals_with_version()
+            .await
+            .unwrap();
+        assert_eq!(observed_ver, Some(2));
         assert!(referenced.contains("t-committed-1"));
         assert_eq!(client.snapshot().await.doc_version, Some(2));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn uncertain_doc_set_preserves_uncertainty_when_readback_still_at_pre_write_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "uncertain-prever.sock");
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        if method == "doc.set" {
+                            // Drop connection while version stays at 1 (inflight commit undetermined).
+                            break;
+                        }
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "id": id, "ok": true, "result": { "core": { "id": "c-pre" } } })
+                            }
+                            "doc.get" => {
+                                json!({ "id": id, "ok": true, "result": { "value": { "spaces": [] }, "version": 1 } })
+                            }
+                            _ => json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        let err = client
+            .update_herdr_app_doc_detailed(|_, doc| {
+                doc["spaces"] = json!([{ "id": "sp-1", "tabs": [] }]);
+                Ok(((), true))
+            })
+            .await
+            .expect_err("pre-write readback must preserve Uncertain outcome");
+        assert!(matches!(
+            err,
+            DocUpdateError::Uncertain {
+                pre_write_version: 1,
+                ..
+            }
+        ));
         srv.abort();
     }
 

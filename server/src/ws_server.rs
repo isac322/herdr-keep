@@ -1449,7 +1449,7 @@ async fn handle_ws_conn(
         let schema_version = codec_ev.schema_version();
         let mut ws_sent_at: std::collections::VecDeque<tokio::time::Instant> =
             std::collections::VecDeque::with_capacity(WS_MAX_BATCH_FRAMES);
-        let mut prefer_event_on_single_slot = false;
+        let mut force_staged_event_first = false;
         let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(15));
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_interval.tick().await;
@@ -1481,72 +1481,51 @@ async fn handle_ws_conn(
             let pace_active = ws_pace_until.is_some();
 
             if !pace_active && remaining_budget > 0 {
-                if !staged_events.is_empty() && remaining_budget == 1 && prefer_event_on_single_slot
-                {
+                if force_staged_event_first && !staged_events.is_empty() {
                     if let Some(env) = staged_events.pop_front() {
                         initial_bytes =
                             initial_bytes.saturating_add(approx_event_bytes(&env.event));
                         batch.push(OutFrame::Event(env));
                     }
-                    prefer_event_on_single_slot = false;
+                    force_staged_event_first = false;
+                }
+                let has_event_in_batch = !batch.is_empty();
+                let rpc_limit = if staged_events.is_empty() || has_event_in_batch {
+                    remaining_budget
+                } else if remaining_budget > 1 {
+                    remaining_budget - 1
                 } else {
-                    let rpc_limit = if !staged_events.is_empty() {
-                        remaining_budget.saturating_sub(1)
-                    } else {
-                        remaining_budget
+                    1
+                };
+                while !out_closed && batch.len() < rpc_limit && initial_bytes < MAX_BATCH_BYTES {
+                    match out_rx.try_recv() {
+                        Ok(txt) => {
+                            initial_bytes = initial_bytes.saturating_add(txt.len());
+                            batch.push(OutFrame::Rpc(txt));
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            out_closed = true;
+                        }
+                    }
+                }
+                while !staged_events.is_empty()
+                    && batch.len() < remaining_budget
+                    && initial_bytes < MAX_BATCH_BYTES
+                {
+                    let Some(env) = staged_events.pop_front() else {
+                        break;
                     };
-                    while !out_closed && batch.len() < rpc_limit && initial_bytes < MAX_BATCH_BYTES
-                    {
-                        match out_rx.try_recv() {
-                            Ok(txt) => {
-                                initial_bytes = initial_bytes.saturating_add(txt.len());
-                                batch.push(OutFrame::Rpc(txt));
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                out_closed = true;
-                            }
-                        }
-                    }
-                    if staged_events.is_empty()
-                        && remaining_budget == 1
-                        && batch.len() < remaining_budget
-                    {
-                        match out_rx.try_recv() {
-                            Ok(txt) => {
-                                initial_bytes = initial_bytes.saturating_add(txt.len());
-                                batch.push(OutFrame::Rpc(txt));
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => {}
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                out_closed = true;
-                            }
-                        }
-                    } else if remaining_budget == 1 && !staged_events.is_empty() && batch.is_empty()
-                    {
-                        match out_rx.try_recv() {
-                            Ok(txt) => {
-                                initial_bytes = initial_bytes.saturating_add(txt.len());
-                                batch.push(OutFrame::Rpc(txt));
-                                prefer_event_on_single_slot = true;
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => {}
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                out_closed = true;
-                            }
-                        }
-                    }
-                    while !staged_events.is_empty()
-                        && batch.len() < remaining_budget
-                        && initial_bytes < MAX_BATCH_BYTES
-                    {
-                        let Some(env) = staged_events.pop_front() else {
-                            break;
-                        };
-                        initial_bytes =
-                            initial_bytes.saturating_add(approx_event_bytes(&env.event));
-                        batch.push(OutFrame::Event(env));
-                    }
+                    initial_bytes = initial_bytes.saturating_add(approx_event_bytes(&env.event));
+                    batch.push(OutFrame::Event(env));
+                }
+                if !staged_events.is_empty()
+                    && !batch.is_empty()
+                    && !batch.iter().any(|f| matches!(f, OutFrame::Event(_)))
+                {
+                    // A large (>=256 KiB) or single-slot RPC reply consumed this opportunity;
+                    // guarantee the staged event goes first in the next batch.
+                    force_staged_event_first = true;
                 }
             }
 
@@ -3298,6 +3277,122 @@ mod tests {
         assert!(
             first_window.iter().any(|x| x == "sync.reset_required"),
             "staged event must get a reserved slot inside next 4-frame window: {first_window:?}"
+        );
+
+        let _ = ws.close(None).await;
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn ws_server_large_rpc_replies_never_starve_staged_events() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let tok = "ws-large-rpc-secret".to_string();
+        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = tok.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let hello = json!({
+            "type": "hello",
+            "id": "hw-large",
+            "token": tok,
+            "client": {
+                "kind": "herdr-app",
+                "name": "ws-large-test",
+                "version": "0.2.0",
+                "schema_version": 2,
+                "subscribe_events": true
+            }
+        });
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+
+        let core_id = hub.local_core_id().await;
+        for seq in 1..=4i64 {
+            let _ = hub.events.send(DomainEvent::StatePatch {
+                core_id: core_id.clone(),
+                machine: None,
+                seq,
+                kind: "upsert_thread".into(),
+                entity_id: format!("lg-{seq}"),
+                payload: json!({ "seq": seq }),
+            });
+        }
+        let mut init_cnt = 0;
+        while init_cnt < 4 {
+            if let Some(Ok(Message::Text(txt))) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+            {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" {
+                    init_cnt += 1;
+                }
+            }
+        }
+
+        // Stage an event AND flush two >=260 KiB RPC requests (echoing their large id in replies)
+        // during the cooldown window. Even if the first 260 KiB reply exhausts MAX_BATCH_BYTES,
+        // the staged event must precede the second 260 KiB reply.
+        let _ = hub.events.send(DomainEvent::SyncResetRequired {
+            core_id: core_id.clone(),
+            reason: "large_rpc_bypass".into(),
+        });
+        let big_pad = "x".repeat(260 * 1024);
+        for i in 1..=2 {
+            let req = json!({
+                "type": "req",
+                "id": format!("big-{i}-{big_pad}"),
+                "method": "__large_probe__",
+                "params": {}
+            });
+            ws.feed(Message::Text(req.to_string().into()))
+                .await
+                .unwrap();
+        }
+        ws.flush().await.unwrap();
+
+        let mut received = Vec::new();
+        while received.len() < 3 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Message::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" {
+                    received.push(v["event"].as_str().unwrap_or("").to_string());
+                } else if v["type"] == "res" {
+                    let id = v["id"].as_str().unwrap_or("");
+                    received.push(format!("res:{}", &id[..5.min(id.len())]));
+                }
+            }
+        }
+        let ev_idx = received
+            .iter()
+            .position(|x| x == "sync.reset_required")
+            .expect("sync.reset_required missing");
+        let second_rpc_idx = received
+            .iter()
+            .position(|x| x == "res:big-2")
+            .expect("second RPC missing");
+        assert!(
+            ev_idx < second_rpc_idx,
+            "staged event must preempt second >=256KiB RPC batch: {received:?}"
         );
 
         let _ = ws.close(None).await;

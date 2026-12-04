@@ -1171,52 +1171,56 @@ async fn run_periodic_store_maintenance(
     let snap = core_client.snapshot().await;
     let projects = store.list_projects().unwrap_or_default();
     let threads = store.list_threads().unwrap_or_default();
-    let mut active_folders = HashSet::new();
-    let mut record_folder = |raw: &str| {
+    let mut raw_folders = Vec::new();
+    let mut push_raw = |raw: &str| {
         let tr = raw.trim();
-        if tr.is_empty() {
-            return;
-        }
-        active_folders.insert(tr.to_string());
-        active_folders.insert(normalize_folder(tr));
-        if let Some(canon) = canonical_folder_key(tr) {
-            active_folders.insert(canon);
+        if !tr.is_empty() {
+            raw_folders.push(tr.to_string());
         }
     };
     for p in projects.values() {
-        record_folder(&p.folder);
+        push_raw(&p.folder);
     }
     for sp in snap.spaces.iter().filter(|s| s.machine.is_none()) {
-        record_folder(&sp.folder);
+        push_raw(&sp.folder);
     }
     for tr in threads.values() {
         if let Some(ref s) = tr.snapshot {
-            record_folder(&s.cwd);
+            push_raw(&s.cwd);
         }
     }
     for t in snap.terminals.values() {
-        record_folder(&t.cwd);
+        push_raw(&t.cwd);
     }
 
     let now = now_ms();
     let store_clone = Arc::clone(store);
-    let folders_clone = active_folders.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = store_clone.prune_stale_caches(&folders_clone, now);
+    if let Ok((active_folders, active_common_dirs)) = tokio::task::spawn_blocking(move || {
+        let mut active_folders = HashSet::new();
+        for tr in raw_folders {
+            active_folders.insert(tr.clone());
+            active_folders.insert(normalize_folder(&tr));
+            if let Some(canon) = canonical_folder_key(&tr) {
+                active_folders.insert(canon);
+            }
+        }
+        let _ = store_clone.prune_stale_caches(&active_folders, now);
         let _ = store_clone.checkpoint_and_vacuum(true);
+        let active_common_dirs: HashSet<String> = store_clone
+            .list_git_cache()
+            .unwrap_or_default()
+            .values()
+            .filter(|g| g.is_git)
+            .filter_map(|g| g.common_dir.clone())
+            .collect();
+        (active_folders, active_common_dirs)
     })
-    .await;
-
-    let active_common_dirs: HashSet<String> = store
-        .list_git_cache()
-        .unwrap_or_default()
-        .values()
-        .filter(|g| g.is_git)
-        .filter_map(|g| g.common_dir.clone())
-        .collect();
-    git_pr
-        .prune_inactive_watches(&active_common_dirs, &active_folders, now)
-        .await;
+    .await
+    {
+        git_pr
+            .prune_inactive_watches(&active_common_dirs, &active_folders, now)
+            .await;
+    }
 }
 
 fn spawn_store_maintenance_loop(

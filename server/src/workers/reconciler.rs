@@ -3456,6 +3456,70 @@ async fn kill_and_rm_terminals(
     }
 }
 
+async fn cleanup_spawned_after_doc_update_err(
+    core_client: &CoreClient,
+    tab_id: &str,
+    spawned_tids: &[String],
+    err: &crate::core_client::DocUpdateError,
+) {
+    if spawned_tids.is_empty() {
+        return;
+    }
+    match err {
+        crate::core_client::DocUpdateError::Definitive(_) => {
+            match core_client.referenced_doc_terminals_with_version().await {
+                Ok((_, referenced)) => {
+                    let orphaned: Vec<String> = spawned_tids
+                        .iter()
+                        .filter(|tid| !referenced.contains(tid.as_str()))
+                        .cloned()
+                        .collect();
+                    if !orphaned.is_empty() {
+                        kill_and_rm_terminals(core_client, None, &orphaned).await;
+                    }
+                }
+                Err(doc_err) => {
+                    tracing::warn!(
+                        tab_id,
+                        %doc_err,
+                        "deferring cleanup of spawned terminals after doc.set error because authoritative doc could not be read"
+                    );
+                }
+            }
+        }
+        crate::core_client::DocUpdateError::Uncertain {
+            pre_write_version, ..
+        } => match core_client.referenced_doc_terminals_with_version().await {
+            Ok((Some(observed_ver), referenced)) if observed_ver > *pre_write_version => {
+                let orphaned: Vec<String> = spawned_tids
+                    .iter()
+                    .filter(|tid| !referenced.contains(tid.as_str()))
+                    .cloned()
+                    .collect();
+                if !orphaned.is_empty() {
+                    kill_and_rm_terminals(core_client, None, &orphaned).await;
+                }
+            }
+            Ok((observed_ver, _)) => {
+                tracing::warn!(
+                    tab_id,
+                    pre_write_version,
+                    ?observed_ver,
+                    "deferring cleanup of spawned terminals after uncertain doc.set because Core has not moved past pre_write_version"
+                );
+            }
+            Err(doc_err) => {
+                tracing::warn!(
+                    tab_id,
+                    pre_write_version,
+                    %doc_err,
+                    "deferring cleanup of spawned terminals after uncertain doc.set because authoritative doc could not be read"
+                );
+            }
+        },
+    }
+}
+
 fn find_tab_in_doc<'a>(val: &'a Value, tab_id: &str) -> Option<(&'a Value, &'a Value)> {
     let bare = normalize_tab_id(tab_id);
     let spaces = val.get("spaces")?.as_array()?;
@@ -4746,7 +4810,7 @@ pub async fn resume_local_thread_locked(
     };
 
     let doc_res = core_client
-        .update_herdr_app_doc(|_existed, val| {
+        .update_herdr_app_doc_detailed(|_existed, val| {
             prev_doc_root = None;
             recreated_tab = false;
             recreated_space_id = None;
@@ -4846,28 +4910,10 @@ pub async fn resume_local_thread_locked(
         .await;
 
     if let Err(e) = doc_res {
-        match core_client.referenced_doc_terminals().await {
-            Ok(referenced) => {
-                let orphaned: Vec<String> = spawned_tids
-                    .iter()
-                    .filter(|tid| !referenced.contains(tid.as_str()))
-                    .cloned()
-                    .collect();
-                if !orphaned.is_empty() {
-                    kill_and_rm_terminals(core_client, None, &orphaned).await;
-                }
-            }
-            Err(doc_err) => {
-                tracing::warn!(
-                    tab_id,
-                    %doc_err,
-                    "deferring cleanup of spawned terminals after uncertain doc.set because authoritative doc could not be read"
-                );
-            }
-        }
+        cleanup_spawned_after_doc_update_err(core_client, tab_id, &spawned_tids, &e).await;
         return Err(check_core_disconnect_err(
             core_client.snapshot().await.connected,
-            e,
+            e.into_message(),
         ));
     }
 
@@ -5104,7 +5150,7 @@ pub async fn restore_closed_tab_dormant_locked(
     let mut created_sp_id: Option<String> = None;
     let tid_bare = normalize_tab_id(tab_id);
     let doc_res = core_client
-        .update_herdr_app_doc(|_existed, val| {
+        .update_herdr_app_doc_detailed(|_existed, val| {
             inserted_new = false;
             created_sp_id = None;
             if let Some((sp_val, _)) = find_tab_in_doc(val, tab_id) {
@@ -5137,7 +5183,7 @@ pub async fn restore_closed_tab_dormant_locked(
     if let Err(e) = doc_res {
         return Err(check_core_disconnect_err(
             core_client.snapshot().await.connected,
-            e,
+            e.into_message(),
         ));
     }
 
@@ -7601,6 +7647,50 @@ mod tests {
         assert!(
             !rstate.live_claim_checked_at.contains_key("tb-hook"),
             "hook-claimed tab must clear live_claim_checked_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn uncertain_doc_cleanup_waits_until_core_moves_past_pre_write_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [] }),
+            vec![json!({
+                "address": "t-spawn-unc",
+                "status": "idle",
+                "term_state": "running",
+                "title": "claude",
+                "cwd": "/tmp"
+            })],
+        );
+        {
+            let mut g = mock.state.lock().unwrap();
+            g.doc_version = 1;
+        }
+        let spawned = vec!["t-spawn-unc".to_string()];
+        let err = crate::core_client::DocUpdateError::Uncertain {
+            pre_write_version: 1,
+            message: "EOF from herdr-core".into(),
+        };
+
+        // Readback still at pre_write_version == 1 -> cleanup must defer (terminal survives).
+        cleanup_spawned_after_doc_update_err(&core_client, "tb-unc", &spawned, &err).await;
+        assert!(
+            mock.state
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key("t-spawn-unc"),
+            "spawned terminal must not be killed while version <= pre_write_version"
+        );
+
+        // Once Core advances to version == 2 without referencing t-spawn-unc, cleanup runs.
+        mock.state.lock().unwrap().doc_version = 2;
+        cleanup_spawned_after_doc_update_err(&core_client, "tb-unc", &spawned, &err).await;
+        assert!(
+            !mock.state.lock().unwrap().terminals.contains_key("t-spawn-unc"),
+            "orphan spawned terminal should be cleaned up once version advances past pre_write_version"
         );
     }
 }
