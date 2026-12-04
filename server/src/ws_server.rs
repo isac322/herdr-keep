@@ -2856,7 +2856,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let hub = build_ws_test_hub(tmp.path()).await;
         let local_cid = hub.local_core_id().await;
-        let sock_path = tmp.path().join("peer-filter.sock");
+        let sock_path = crate::platform::test_local_endpoint(tmp.path(), "peer-filter.sock");
         let mut listener = crate::platform::LocalListener::bind(&sock_path).expect("bind");
         let hub_srv = Arc::clone(&hub);
         let srv = tokio::spawn(async move {

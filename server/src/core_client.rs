@@ -3385,7 +3385,7 @@ mod tests {
     #[tokio::test]
     async fn transient_machine_list_error_preserves_existing_machines() {
         let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("flaky-core.sock");
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "flaky-core.sock");
         let fail_machines = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fail_flag = Arc::clone(&fail_machines);
         let mut listener = LocalListener::bind(&sock_path).unwrap();
