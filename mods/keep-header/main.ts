@@ -295,6 +295,7 @@ export default class KeepHeader extends View {
     const termMap = new Map(allTerms.map((t) => [t.address, t]));
     const agentMap = new Map(allAgents.map((a) => [a.address, a]));
     const f = focused();
+    const lTree = layout() as Record<string, any> | null;
 
     if (!checking()) {
       checkPendingDaemonReconnect();
@@ -305,10 +306,14 @@ export default class KeepHeader extends View {
       const dPeers = getDaemonPeers();
       const fRetain = shared("keep.focusRetain") as Record<string, any> | null;
       const fTrack = shared("keep.focusTrack") as Record<string, any> | null;
+      const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
+      const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
       const syncSig = [
         f?.tab || "",
         f?.shown || "",
         w?.active !== false ? "active" : "inactive",
+        subTabsNode ? (subTabsNode.hidden ? "1" : "0") : "none",
+        bannerNode ? (bannerNode.hidden ? "1" : "0") : "none",
         fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
         fTrack
           ? `${fTrack.currentTab || ""}:${fTrack.prevTab || ""}:${fTrack.prevTabVanished ? 1 : 0}:${fTrack.prevTabTransitionKind || ""}:${fTrack.changedAt || 0}`
@@ -323,7 +328,7 @@ export default class KeepHeader extends View {
           )
           .join(";"),
         allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}`).join(";"),
-        allTerms.map((t) => `${t.address}:${t.state || ""}:${t.status || ""}`).join(";"),
+        allTerms.map((t) => `${t.address}:${t.state || ""}:${t.status || ""}:${t.parent || ""}`).join(";"),
         Object.entries(st.threads || {})
           .map(
             ([id, m]) =>
@@ -333,7 +338,7 @@ export default class KeepHeader extends View {
         Object.entries(st.liveViews || {})
           .map(
             ([id, v]) =>
-              `${id}:${v?.effectiveStatus || ""}:${v?.attentionSource || ""}:${v?.effectiveShelf || ""}:${v?.attentionReason || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${(v?.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${(v?.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${v?.detachedFromTab || ""}`
+              `${id}:${v?.effectiveStatus || ""}:${v?.attentionSource || ""}:${v?.effectiveShelf || ""}:${v?.attentionReason || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${(v?.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}:${c?.termState || ""}`).join(",")}:${(v?.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${v?.detachedFromTab || ""}`
           )
           .join(";"),
       ].join("||");
@@ -396,7 +401,6 @@ export default class KeepHeader extends View {
       this._renameInput = null;
     }
 
-    const lTree = layout() as Record<string, any> | null;
     const sideHidden = Boolean(findLayoutNode(lTree?.root || lTree, "sidebar")?.hidden);
     const panelOpen = isPanelOpen("panel");
     const panelTab = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || st.ui.rightPanelTab || "diff";

@@ -11,6 +11,7 @@ import {
   flexTruncateText,
   getState,
   getEffectiveThreadView,
+  resolveSubtabChildren,
   showSubAgent,
   detachChild,
   killChild,
@@ -42,10 +43,18 @@ function childStatusColor(c: ThemePalette, child: { status?: string } | null | u
 export default class KeepSubtabs extends View {
   _scope!: ViewScope | null;
   scroll!: ScrollHandle | null;
+  _lastActiveKey!: string;
+  _wheelIdx!: number;
+  _lastWheelOffsetX!: number;
+  _lastWheelDir!: number;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this.scroll = ScrollHandle.new();
+    this._lastActiveKey = "";
+    this._wheelIdx = 0;
+    this._lastWheelOffsetX = -1;
+    this._lastWheelDir = 0;
   }
 
   close(): void {
@@ -59,19 +68,33 @@ export default class KeepSubtabs extends View {
     const st = getState();
     const f = focused();
     const allSpaces = spaces();
-    const sp = allSpaces.find((x) => x.id === f?.space) || allSpaces.find((x) => x.active);
+    const sp =
+      allSpaces.find((x) => x.id === f?.space) ||
+      allSpaces.find((x) => x.tabs?.some((tb) => tb.id === f?.tab)) ||
+      allSpaces.find((x) => x.active);
     const tab = sp?.tabs?.find((x) => x.id === f?.tab) || sp?.tabs?.find((x) => x.active);
     if (!tab) {
       return div().id("keep-subtabs-empty").w_full().h(0);
     }
 
     const view = getEffectiveThreadView(tab.id, st);
-    const items: SubtabChild[] = view?.children?.items || [];
-    const children = items.filter((child) => child.termState !== "finished");
+    const children: SubtabChild[] = resolveSubtabChildren(tab.id, st);
     const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
     if (children.length === 0 && !shownAddr) {
       return div().id("keep-subtabs-empty").w_full().h(0);
     }
+
+    const activeChildIdx = shownAddr ? children.findIndex((child) => child.address === shownAddr) : -1;
+    const activeItemIdx = activeChildIdx >= 0 ? activeChildIdx + 1 : 0;
+    const activeKey = `${tab.id}::${shownAddr || ""}:${activeItemIdx}`;
+    if (activeKey !== this._lastActiveKey) {
+      this._lastActiveKey = activeKey;
+      this._wheelIdx = activeItemIdx;
+      this._lastWheelOffsetX = -1;
+      this._lastWheelDir = 0;
+      this.scroll?.scroll_to_item(activeItemIdx);
+    }
+    const totalItems = 1 + children.length;
 
     const mainActive = !shownAddr;
     const ownStatus = view?.ownStatus || "idle";
@@ -182,6 +205,44 @@ export default class KeepSubtabs extends View {
           .items_center()
           .overflow_x_scrollbar()
           .track_scroll(this.scroll!)
+          .on_scroll_wheel((ev, c2) => {
+            if (!this.scroll || totalItems <= 1) return;
+            const dx = Number(ev?.delta?.x) || 0;
+            const dy = Number(ev?.delta?.y) || 0;
+            const ldx = Number(ev?.delta_lines?.x) || 0;
+            const ldy = Number(ev?.delta_lines?.y) || 0;
+            const primary = Math.abs(dy) >= Math.abs(dx) ? (dy !== 0 ? dy : ldy) : dx !== 0 ? dx : ldx;
+            if (!primary) return;
+            const contW = Number(this.scroll.content_size().width) || 0;
+            const viewW = Number(this.scroll.viewport_size().width) || 0;
+            if (Math.abs(dx) > Math.abs(dy) && contW > 0) return;
+            if (contW > 0 && contW <= viewW + 1) return;
+            const offX = Number(this.scroll.offset().x) || 0;
+            const dir = primary < 0 ? 1 : -1;
+            let nextIdx: number;
+            if (contW > viewW + 1 && viewW > 0) {
+              if (dir > 0) {
+                const estRight = Math.min(totalItems - 1, Math.max(1, Math.ceil(((offX + viewW) / contW) * totalItems)));
+                nextIdx =
+                  this._lastWheelDir === 1 && offX === this._lastWheelOffsetX
+                    ? Math.min(totalItems - 1, this._wheelIdx + 1)
+                    : Math.max(estRight, Math.min(totalItems - 1, (this._wheelIdx || 0) + 1));
+              } else {
+                const estLeft = Math.max(0, Math.floor((offX / contW) * totalItems) - 1);
+                nextIdx =
+                  this._lastWheelDir === -1 && offX === this._lastWheelOffsetX
+                    ? Math.max(0, this._wheelIdx - 1)
+                    : Math.min(estLeft, Math.max(0, (this._wheelIdx || 0) - 1));
+              }
+            } else {
+              nextIdx = Math.max(0, Math.min(totalItems - 1, (this._wheelIdx ?? activeItemIdx) + dir));
+            }
+            this._lastWheelOffsetX = offX;
+            this._lastWheelDir = dir;
+            this._wheelIdx = nextIdx;
+            this.scroll.scroll_to_item(nextIdx);
+            c2?.notify?.();
+          })
           .child(
             tabItem("subtab-main", {
               active: mainActive,

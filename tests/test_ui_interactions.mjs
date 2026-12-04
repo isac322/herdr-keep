@@ -193,6 +193,8 @@ class MockElement {
             m.handlers.item_click = args[0];
           } else if (prop === "on_size_change") {
             m.handlers.size_change = args[0];
+          } else if (prop === "on_scroll_wheel") {
+            m.handlers.scroll_wheel = args[0];
           } else if (prop === "track_focus") {
             m.props.focusHandle = args[0];
           } else if (prop === "transition") {
@@ -300,21 +302,27 @@ class MockScrollHandle {
   constructor() {
     stats.scrollCreated++;
     this.released = false;
+    this.scrollToCalls = [];
+    this._mockOffset = { x: 0, y: 0 };
+    this._mockContentSize = { width: 0, height: 0 };
+    this._mockViewportSize = { width: 0, height: 0 };
   }
   static new() {
     if (inRender) throw new Error("ScrollHandle.new() cannot be called during render");
     return new MockScrollHandle();
   }
   offset() {
-    return { x: 0, y: 0 };
+    return this._mockOffset;
   }
   content_size() {
-    return { width: 0, height: 0 };
+    return this._mockContentSize;
   }
   viewport_size() {
-    return { width: 0, height: 0 };
+    return this._mockViewportSize;
   }
-  scroll_to_item() {}
+  scroll_to_item(index) {
+    this.scrollToCalls.push(index);
+  }
   release() {
     if (inRender) throw new Error("ScrollHandle.release() cannot be called during render");
     if (!this.released) {
@@ -8829,6 +8837,159 @@ console.log(
     for (const [m, ov] of Object.entries(savedOverrides)) {
       core.updateMachineSettings?.(m, ov);
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 20. Remote 6-child subtabs, wheel scroll, scroll_to_item & keep-header syncSig
+// ---------------------------------------------------------------------------
+{
+  const savedSpaces = host.spaces;
+  const savedPanes = host.panes;
+  const savedTerminals = host.terminals;
+  const savedFocused = host.focused;
+  const savedLayout = host.layout;
+  try {
+    const wtNames = ["issue-173", "issue-231", "issue-244", "issue-245", "issue-246", "issue-247"];
+    host.spaces = [
+      {
+        id: "mbp/sp1",
+        name: "herdr-keep",
+        folder: "/work/repo",
+        machine: "mbp",
+        active: true,
+        tabs: [{ id: "mbp/tb-wt", name: "Main", active: true }],
+      },
+    ];
+    host.panes = [
+      { tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true },
+    ];
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      ...wtNames.map((name, i) => ({
+        address: `mbp/t-sub-${i + 1}`,
+        parent: "mbp/t-lead",
+        name,
+        title: name,
+        cwd: `/work/repo/.worktrees/${name}`,
+        branch: name,
+        state: "running",
+        status: "working",
+        program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+      })),
+    ];
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+    core.mutateState((d) => {
+      d.liveViews = {};
+    });
+
+    const { view: subView, cx: subCx } = mountView("keep-subtabs");
+    const tree0 = subView.render(subCx);
+    const subTexts = collectText(tree0);
+    for (const name of wtNames) {
+      assert.ok(subTexts.includes(name), `keep-subtabs renders worktree child name ${name}`);
+    }
+    assert.deepEqual(subView.scroll.scrollToCalls, [0], "initial render scrolls to Main (index 0)");
+
+    // Clicking the 6th child qualifies remote address & updates scroll_to_item on shown change
+    host.runs.length = 0;
+    clickElement(tree0, "subtab-child-5");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "terminal.show" && r.args?.terminal === "mbp/t-sub-6" && r.args?.pane === "mbp/p1"),
+      "clicking 6th remote subtab calls terminal.show with mbp/t-sub-6"
+    );
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-6" };
+    const tree1 = subView.render(subCx);
+    assert.equal(subView.scroll.scrollToCalls.at(-1), 6, "active shown change calls scroll_to_item(6)");
+
+    // Vertical mouse wheel over keep-subtabs-strip scrolls overflowing horizontal strip
+    const strip = findById(tree1, "keep-subtabs-strip")?.node;
+    assert.ok(typeof strip?._meta?.handlers?.scroll_wheel === "function", "keep-subtabs-strip binds on_scroll_wheel");
+    subView.scroll._mockContentSize = { width: 960, height: 34 };
+    subView.scroll._mockViewportSize = { width: 420, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const preCalls = subView.scroll.scrollToCalls.length;
+    strip._meta.handlers.scroll_wheel({ delta: { x: 0, y: -40 }, delta_lines: { x: 0, y: -1 } }, subCx);
+    assert.ok(subView.scroll.scrollToCalls.length > preCalls, "wheel down triggers scroll_to_item");
+    const scrolledRightIdx = subView.scroll.scrollToCalls.at(-1);
+    assert.ok(scrolledRightIdx >= 3, `wheel down targets overflowing tab index (got ${scrolledRightIdx})`);
+    subView.scroll._mockOffset = { x: 420, y: 0 };
+    strip._meta.handlers.scroll_wheel({ delta: { x: 0, y: 40 }, delta_lines: { x: 0, y: 1 } }, subCx);
+    assert.ok(
+      subView.scroll.scrollToCalls.at(-1) < scrolledRightIdx,
+      "wheel up scrolls backward toward Main"
+    );
+
+    // keep-header syncSig reacts to sub-tabs.hidden flip & child termState transition
+    host.layout = {
+      id: "root",
+      children: [
+        { id: "sidebar", hidden: false, px: 300 },
+        { id: "banner", hidden: true },
+        { id: "sub-tabs", hidden: true },
+        { id: "panel", hidden: true },
+      ],
+    };
+    core.mutateState((d) => {
+      d.liveViews = {
+        "mbp/tb-wt": {
+          tabId: "mbp/tb-wt",
+          ownStatus: "idle",
+          effectiveStatus: "working",
+          effectiveShelf: "active",
+          children: {
+            total: 1,
+            working: 1,
+            attention: 0,
+            failed: 0,
+            items: [{ address: "mbp/t-sub-1", status: "working", termState: "running" }],
+          },
+        },
+      };
+    });
+    const { view: hdrView, cx: hdrCx } = mountView("keep-header");
+    host.runs.length = 0;
+    hdrView.render(hdrCx);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+      "keep-header initial render shows sub-tabs when hidden=true"
+    );
+
+    // Simulate layout node staying hidden without state changing: syncSig detects subTabsNode.hidden!
+    host.runs.length = 0;
+    hdrView.render(hdrCx);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+      "keep-header syncSig re-runs syncHostChrome when sub-tabs.hidden remains true"
+    );
+
+    // Now set sub-tabs.hidden = false, clear shown, and mark child termState = "finished"
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+    host.layout.children[2].hidden = false;
+    host.terminals = [{ address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" }];
+    hdrView.render(hdrCx);
+    host.runs.length = 0;
+    core.mutateState((d) => {
+      d.liveViews["mbp/tb-wt"].children.items[0].termState = "finished";
+    });
+    hdrView.render(hdrCx);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "sub-tabs"),
+      "keep-header syncSig detects child termState transition to finished and hides sub-tabs"
+    );
+
+    subView.close?.();
+    hdrView.close?.();
+    console.log("PASS (20): remote 6-child subtabs, wheel scroll, scroll_to_item & keep-header syncSig");
+  } finally {
+    host.spaces = savedSpaces;
+    host.panes = savedPanes;
+    host.terminals = savedTerminals;
+    host.focused = savedFocused;
+    host.layout = savedLayout;
+    core.mutateState((d) => {
+      delete d.liveViews;
+    });
   }
 }
 

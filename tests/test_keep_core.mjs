@@ -6277,3 +6277,227 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   console.log("PASS Part R: requestSettleThread & archiveThread Core fallback when liveViews is empty or stale");
 }
+
+// ---------------------------------------------------------------------------
+// Part S: Subtabs remote qualification, core_id live.updated fallback,
+//         herdr.terminals() fallback, showSubAgent & syncHostChrome parity
+// ---------------------------------------------------------------------------
+{
+  const origWs = host.wsMockActive;
+  const origRpcHandler = host.rpcHandler;
+  const savedSpaces = host.spaces;
+  const savedPanes = host.panes;
+  const savedTerminals = host.terminals;
+  const savedFocused = host.focused;
+  const savedLayout = host.layout;
+
+  try {
+    host.wsMockActive = true;
+    host.rpcHandler = async (method) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "core-local",
+          machines: {
+            "core-local": {
+              core_id: "core-local",
+              machine: null,
+              head_seq: 1,
+              projects: {},
+              threads: {},
+              settings: {},
+              git_cache: {},
+              pr_cache: {},
+              machines: [],
+            },
+            "core-mbp": {
+              core_id: "core-mbp",
+              machine: "mbp",
+              head_seq: 1,
+              projects: {},
+              threads: {
+                "tb-rem": {
+                  id: "tb-rem",
+                  spaceId: "sp-rem",
+                  title: "Remote Parent",
+                  lastStatus: "idle",
+                  shelf: "active",
+                },
+              },
+              settings: {},
+              git_cache: {},
+              pr_cache: {},
+              machines: [],
+            },
+          },
+          peers: [
+            {
+              core_id: "core-mbp",
+              name: "mbp",
+              target: "mbp",
+              via: false,
+              state: "connected",
+              protocol_mismatch: false,
+            },
+          ],
+        };
+      }
+      return { ok: true };
+    };
+
+    core.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1) live.updated with data.machine === null resolves alias from getDaemonPeers() via ev.core_id
+    const wtNames = ["issue-173", "issue-231", "issue-244", "issue-245", "issue-246", "issue-247"];
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-mbp",
+      event: "live.updated",
+      data: {
+        machine: null,
+        threads: {
+          "tb-rem": {
+            tabId: "tb-rem",
+            ownStatus: "idle",
+            effectiveStatus: "working",
+            effectiveShelf: "active",
+            children: {
+              total: 6,
+              working: 6,
+              attention: 0,
+              failed: 0,
+              items: wtNames.map((name, i) => ({
+                address: `t-sub-${i + 1}`,
+                name,
+                agent: "agy",
+                cwd: `/work/repo/.worktrees/${name}`,
+                branch: name,
+                status: "working",
+                termState: "running",
+                isCrossWorktree: true,
+              })),
+            },
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(core.getEffectiveThreadView("tb-rem"), null, "remote live.updated must not pollute local liveViews");
+    const remView = core.getEffectiveThreadView("mbp/tb-rem");
+    assert.ok(remView, "remote live.updated resolves mbp alias from core_id peer table");
+    assert.equal(remView.children.items.length, 6);
+    assert.equal(remView.children.items[0].address, "mbp/t-sub-1");
+    assert.equal(remView.children.items[0].wireAddress, "t-sub-1");
+
+    const resolvedFromLive = core.resolveSubtabChildren("mbp/tb-rem");
+    assert.equal(resolvedFromLive.length, 6);
+    assert.deepEqual([...resolvedFromLive.map((c) => c.name)], wtNames);
+    assert.equal(resolvedFromLive[5].address, "mbp/t-sub-6");
+
+    // 2) Fallback from herdr.terminals() & herdr.panes() when liveViews omits/delays children
+    core.mutateState((d) => {
+      d.liveViews = {};
+    });
+    host.spaces = [
+      {
+        id: "mbp/sp-rem",
+        name: "repo",
+        folder: "/work/repo",
+        machine: "mbp",
+        active: true,
+        tabs: [
+          { id: "mbp/tb-rem", name: "Main", active: true },
+          { id: "mbp/tb-other", name: "Other", active: false },
+        ],
+      },
+    ];
+    host.panes = [
+      { tab: "mbp/tb-rem", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true },
+      { tab: "mbp/tb-other", pane: "mbp/p2", terminal: "mbp/t-other", cwd: "/work/repo" },
+    ];
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      { address: "mbp/t-other", state: "running", status: "idle", cwd: "/work/repo" },
+      ...wtNames.map((name, i) => ({
+        address: `mbp/t-sub-${i + 1}`,
+        parent: i === 0 ? "t-lead" : "mbp/t-lead", // tests both bare unmapped parent and prefixed parent
+        name,
+        title: name,
+        cwd: `/work/repo/.worktrees/${name}`,
+        branch: name,
+        state: "running",
+        status: "working",
+        program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+      })),
+      {
+        address: "mbp/t-sub-ended",
+        parent: "mbp/t-lead",
+        name: "ended-one",
+        state: "finished",
+        cwd: "/work/repo/.worktrees/ended",
+      },
+      {
+        address: "t-local-decoy",
+        parent: "t-lead",
+        name: "local-decoy",
+        state: "running",
+        cwd: "/tmp/local",
+      },
+    ];
+
+    const fallbackChildren = core.resolveSubtabChildren("mbp/tb-rem");
+    assert.equal(fallbackChildren.length, 6, "fallback discovers all 6 live remote worktree children");
+    assert.deepEqual(
+      [...fallbackChildren.map((c) => c.name)],
+      wtNames,
+      "fallback preserves explicit terminal names even when matching cwd leaf"
+    );
+    assert.deepEqual(
+      [...fallbackChildren.map((c) => c.address)],
+      wtNames.map((_, i) => `mbp/t-sub-${i + 1}`)
+    );
+    assert.equal(fallbackChildren[0].wireAddress, "t-sub-1");
+    assert.equal(fallbackChildren[0].isCrossWorktree, true);
+
+    // 3) showSubAgent qualifies bare remote child address & resolves pane even if focused().tab lacks prefix
+    host.focused = { space: "mbp/sp-rem", tab: "tb-rem", pane: "mbp/p1", shown: null };
+    host.runs.length = 0;
+    assert.equal(core.showSubAgent("mbp/tb-rem", "t-sub-5"), true);
+    assert.deepEqual(JSON.parse(JSON.stringify(host.runs.at(-1))), {
+      cmd: "terminal.show",
+      args: { terminal: "mbp/t-sub-5", pane: "mbp/p1" },
+    });
+
+    // 4) syncHostChrome falls back to active space's active tab when focused().tab is missing and uses resolveSubtabChildren
+    host.focused = { space: "mbp/sp-rem", tab: null, pane: null, shown: null };
+    host.layout = {
+      id: "root",
+      children: [
+        { id: "sidebar", hidden: false, px: 300 },
+        { id: "banner", hidden: true },
+        { id: "sub-tabs", hidden: true },
+        { id: "panel", hidden: true },
+      ],
+    };
+    host.runs.length = 0;
+    core.syncHostChrome();
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+      "syncHostChrome shows sub-tabs via active-space tab + resolveSubtabChildren fallback"
+    );
+
+    console.log(
+      "PASS Part S: remote live.updated peer fallback, resolveSubtabChildren fallback, showSubAgent qualification & syncHostChrome"
+    );
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = origWs;
+    host.rpcHandler = origRpcHandler;
+    host.spaces = savedSpaces;
+    host.panes = savedPanes;
+    host.terminals = savedTerminals;
+    host.focused = savedFocused;
+    host.layout = savedLayout;
+  }
+}
