@@ -944,25 +944,32 @@ export class KeepClient {
     try {
       await sendHelloAndSetup(ws, isTcp);
     } catch (e: any) {
-      this._ws = null;
-      this._isTcp = false;
-      await closeRawSocket(ws);
+      const failedSock = ws;
+      if (this._ws === failedSock) {
+        this._ws = null;
+        this._isTcp = false;
+      }
+      await closeRawSocket(failedSock);
       if (this._closed || gen !== this._gen) return;
       if (isTcp && canFallbackToWs) {
         this._markTcpUnsupported(tcpCacheKey);
         isTcp = false;
         tcpRxBuf = new Uint8Array(0);
+        let fallbackWs: KeepSocketLike | null = null;
         try {
-          ws = await this.connectSocket(url);
+          fallbackWs = await this.connectSocket(url);
           if (this._closed || gen !== this._gen) {
-            await closeRawSocket(ws);
+            await closeRawSocket(fallbackWs);
             return;
           }
+          ws = fallbackWs;
           await sendHelloAndSetup(ws, false);
         } catch (fallbackErr: any) {
-          this._ws = null;
-          this._isTcp = false;
-          await closeRawSocket(ws);
+          if (fallbackWs && this._ws === fallbackWs) {
+            this._ws = null;
+            this._isTcp = false;
+          }
+          await closeRawSocket(fallbackWs);
           if (this._closed || gen !== this._gen) return;
           const msg = fallbackErr?.message || "Send failed";
           const failure: KeepFailureInfo = { status: "disconnected", errorCode: "handshake_failed", message: msg };
@@ -1021,28 +1028,51 @@ export class KeepClient {
     try {
       while (!this._closed && gen === this._gen && this._ws === ws) {
         let txtRaw: string | null = null;
+        let tcpPreWelcomeReadErr: any = null;
         if (isTcp) {
-          txtRaw = await nextTcpLine(ws);
+          try {
+            txtRaw = await nextTcpLine(ws);
+          } catch (readErr: any) {
+            if (!sawServerHandshakeReply && canFallbackToWs && !this._closed && gen === this._gen) {
+              tcpPreWelcomeReadErr = readErr;
+            } else {
+              throw readErr;
+            }
+          }
         } else {
           const raw = await ws.read();
           txtRaw = raw === null || raw === undefined ? null : decodeMessageText(raw);
         }
-        if (txtRaw === null || txtRaw === undefined) {
+        if (tcpPreWelcomeReadErr !== null || txtRaw === null || txtRaw === undefined) {
           if (isTcp && !sawServerHandshakeReply && canFallbackToWs && !this._closed && gen === this._gen) {
-            // Peer daemon rejected NDJSON hello (e.g. unpatched WS-only daemon): fall back immediately.
+            // Peer daemon rejected NDJSON hello or closed/errored pre-welcome: fall back to WebSocket in this attempt.
             this._markTcpUnsupported(tcpCacheKey);
-            this._ws = null;
-            this._isTcp = false;
+            const failedTcp = ws;
+            if (this._ws === failedTcp) {
+              this._ws = null;
+              this._isTcp = false;
+            }
             isTcp = false;
             tcpRxBuf = new Uint8Array(0);
-            await closeRawSocket(ws);
+            await closeRawSocket(failedTcp);
             if (this._closed || gen !== this._gen) break;
-            ws = await this.connectSocket(url);
-            if (this._closed || gen !== this._gen) {
-              await closeRawSocket(ws);
-              break;
+            let fallbackWs: KeepSocketLike | null = null;
+            try {
+              fallbackWs = await this.connectSocket(url);
+              if (this._closed || gen !== this._gen) {
+                await closeRawSocket(fallbackWs);
+                break;
+              }
+              ws = fallbackWs;
+              await sendHelloAndSetup(ws, false);
+            } catch (fbErr: any) {
+              if (fallbackWs && this._ws === fallbackWs) {
+                this._ws = null;
+                this._isTcp = false;
+              }
+              await closeRawSocket(fallbackWs);
+              throw fbErr;
             }
-            await sendHelloAndSetup(ws, false);
             continue;
           }
           break;
@@ -1226,7 +1256,7 @@ export class KeepClient {
           }
           const retryDelay = incompatible
             ? SLOW_RETRY_INCOMPATIBLE_MS
-            : isTcp && !sawServerHandshakeReply && !this.connectTcp
+            : isTcp && !sawServerHandshakeReply && canFallbackToWs
               ? 0
               : this._backoffMs;
           this._scheduleRetry(gen, retryDelay);

@@ -6,7 +6,7 @@
   "schema_version": 1,
   "transport": [
     "Loopback TCP NDJSON multiplexed via first-byte '{' peek on 127.0.0.1:<port>",
-    "WebSocket (ws://127.0.0.1:<port>/ws, text frames, <= 4 frames per 60ms burst, single reader, serialized writes)",
+    "WebSocket (ws://127.0.0.1:<port>/ws, text frames, <= 4 frames per 60ms rolling window, single reader, serialized writes)",
     "NDJSON over stdin/stdout (ssh <target> herdr-keepd connect)",
     "NDJSON over Unix Domain Socket (~/.local/state/herdr-keepd/<session>/daemon.sock)",
     "NDJSON over Windows Named Pipe (\\\\.\\pipe\\herdr-keepd-<session>)"

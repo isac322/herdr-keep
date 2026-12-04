@@ -1282,6 +1282,8 @@ async fn handle_ws_conn(
         let mut pong_closed = false;
         let schema_version = codec_ev.schema_version();
         let mut ws_pace_until: Option<tokio::time::Instant> = None;
+        let mut ws_window_start: Option<tokio::time::Instant> = None;
+        let mut ws_window_frames: usize = 0;
 
         loop {
             batch.clear();
@@ -1340,6 +1342,8 @@ async fn handle_ws_conn(
                     }
                 }, if pace_active => {
                     ws_pace_until = None;
+                    ws_window_start = None;
+                    ws_window_frames = 0;
                     continue;
                 }
                 res = out_rx.recv(), if !out_closed && !pace_active => {
@@ -1460,8 +1464,22 @@ async fn handle_ws_conn(
                 if send_res.is_err() {
                     break;
                 }
-                if frames >= WS_MAX_BATCH_FRAMES as i64 {
-                    ws_pace_until = Some(tokio::time::Instant::now() + WS_INTER_BATCH_PACE);
+                if frames > 0 {
+                    let now = tokio::time::Instant::now();
+                    match ws_window_start {
+                        Some(start)
+                            if now.saturating_duration_since(start) < WS_INTER_BATCH_PACE =>
+                        {
+                            ws_window_frames = ws_window_frames.saturating_add(frames as usize);
+                        }
+                        _ => {
+                            ws_window_start = Some(now);
+                            ws_window_frames = frames as usize;
+                        }
+                    }
+                    if ws_window_frames >= WS_MAX_BATCH_FRAMES {
+                        ws_pace_until = Some(now + WS_INTER_BATCH_PACE);
+                    }
                 }
             }
             if out_closed && ev_closed {
@@ -2361,6 +2379,90 @@ mod tests {
         assert!(
             elapsed >= std::time::Duration::from_millis(100),
             "12 sequenced events over WS must pace across multiple intervals (elapsed={elapsed:?})"
+        );
+
+        let _ = ws.close(None).await;
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn ws_server_paces_staggered_partial_batches_with_slow_consumer() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let tok = "ws-partial-pace-secret".to_string();
+        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = tok.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let hello = json!({
+            "type": "hello",
+            "id": "hw-partial",
+            "token": tok,
+            "client": {
+                "kind": "herdr-app",
+                "name": "ws-partial-test",
+                "version": "0.2.0",
+                "schema_version": 2,
+                "subscribe_events": true
+            }
+        });
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let welcome_msg = ws.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&welcome_msg.into_text().unwrap()).unwrap()["type"],
+            json!("welcome")
+        );
+
+        let hub_emit = Arc::clone(&hub);
+        let core_id = hub.local_core_id().await;
+        let emitter = tokio::spawn(async move {
+            for seq in 1..=10i64 {
+                let _ = hub_emit.events.send(DomainEvent::StatePatch {
+                    core_id: core_id.clone(),
+                    machine: None,
+                    seq,
+                    kind: "upsert_thread".into(),
+                    entity_id: format!("tp-{seq}"),
+                    payload: json!({ "seq": seq }),
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        });
+
+        let t0 = tokio::time::Instant::now();
+        let mut received_seqs = Vec::new();
+        while received_seqs.len() < 10 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .expect("timed out waiting for staggered partial WS event")
+                .expect("ws closed early")
+                .unwrap();
+            if let Message::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" && v["event"] == "state.patch" {
+                    received_seqs.push(v["seq"].as_i64().unwrap());
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let elapsed = t0.elapsed();
+        let _ = emitter.await;
+        assert_eq!(received_seqs, (1..=10).collect::<Vec<_>>());
+        assert!(
+            elapsed >= std::time::Duration::from_millis(100),
+            "10 staggered partial events over WS must engage rolling 60ms window pacing (elapsed={elapsed:?})"
         );
 
         let _ = ws.close(None).await;

@@ -5524,6 +5524,197 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await fbClient.disconnect();
   }
 
+  // Verify late pre-welcome fallback rejection never clears a newer generation's active socket
+  {
+    let rejectSlowWs = null;
+    let wsAttempt = 0;
+    let sock2Closed = false;
+    const sock2Queue = [];
+    let sock2Waiter = null;
+    const sock2Push = (obj) => {
+      const s = obj === null ? null : JSON.stringify(obj);
+      if (sock2Waiter) {
+        const w = sock2Waiter;
+        sock2Waiter = null;
+        w(s);
+      } else {
+        sock2Queue.push(s);
+      }
+    };
+    const sock2 = {
+      read: async () => (sock2Queue.length ? sock2Queue.shift() : new Promise((r) => (sock2Waiter = r))),
+      write: async (d) => {
+        const m = JSON.parse(d);
+        if (m.type === "hello") {
+          setTimeout(() => {
+            sock2Push({
+              type: "welcome",
+              id: m.id,
+              ok: true,
+              negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+              server_schema_range: { min: 1, max: 2 },
+              server_version: "0.2.0",
+              local_core_id: "c-new",
+            });
+          }, 5);
+        }
+      },
+      close: async () => {
+        sock2Closed = true;
+        sock2Push(null);
+      },
+    };
+    const raceClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41010/ws", token: "t" }),
+      connectTcp: async () => ({
+        read: async () => null,
+        write: async () => {
+          throw new Error("tcp write failed");
+        },
+        close() {},
+      }),
+      connectSocket: async () => {
+        wsAttempt++;
+        if (wsAttempt === 1) {
+          return new Promise((_, rej) => {
+            rejectSlowWs = rej;
+          });
+        }
+        return sock2;
+      },
+      autoReconnect: false,
+    });
+    const p1 = raceClient.connect({ timeoutMs: 2000 }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 15));
+    const st2 = await raceClient.reconnect();
+    assert.equal(st2.status, "connected");
+    assert.equal(raceClient._ws, sock2);
+    rejectSlowWs?.(new Error("late fallback connectSocket rejection"));
+    await p1;
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(raceClient.isConnected(), true, "late fallback failure from superseded gen keeps client connected");
+    assert.equal(raceClient._ws, sock2, "late fallback failure does not null newer _ws");
+    assert.equal(sock2Closed, false, "late fallback failure never closes newer socket");
+    await raceClient.disconnect();
+  }
+
+  // Verify pre-welcome TCP read error falls back within the same connect() attempt (even with autoReconnect: false),
+  // whereas explicit hello_error (unauthorized) does NOT fall back to WS.
+  {
+    let tcpReadErrCalled = 0;
+    let wsReadErrCalled = 0;
+    let failedTcpClosed = false;
+    const errClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41011/ws", token: "t" }),
+      connectTcp: async () => {
+        tcpReadErrCalled++;
+        let helloSent = false;
+        let readWait = null;
+        return {
+          read: async () => {
+            if (helloSent) throw new Error("ECONNRESET");
+            return new Promise((_, rej) => (readWait = rej));
+          },
+          write: async () => {
+            helloSent = true;
+            readWait?.(new Error("ECONNRESET"));
+            readWait = null;
+          },
+          close: () => {
+            failedTcpClosed = true;
+            readWait?.(new Error("closed"));
+          },
+        };
+      },
+      connectSocket: async () => {
+        wsReadErrCalled++;
+        const q = [];
+        let w = null;
+        const push = (o) => {
+          const s = JSON.stringify(o);
+          if (w) {
+            const r = w;
+            w = null;
+            r(s);
+          } else q.push(s);
+        };
+        return {
+          read: async () => (q.length ? q.shift() : new Promise((r) => (w = r))),
+          write: async (d) => {
+            const m = JSON.parse(d);
+            if (m.type === "hello") {
+              push({
+                type: "welcome",
+                id: m.id,
+                ok: true,
+                negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+                server_schema_range: { min: 1, max: 2 },
+                server_version: "0.2.0",
+                local_core_id: "c-readerr-ws",
+              });
+            }
+          },
+          close: async () => push(null),
+        };
+      },
+      autoReconnect: false,
+    });
+    const stReadErr = await errClient.connect({ timeoutMs: 2000 });
+    assert.equal(stReadErr.status, "connected", "pre-welcome TCP read error falls back inside the same connect()");
+    assert.equal(tcpReadErrCalled, 1);
+    assert.equal(wsReadErrCalled, 1);
+    assert.equal(failedTcpClosed, true, "failed TCP socket is closed before WS fallback");
+    await errClient.disconnect();
+
+    let wsAuthCalls = 0;
+    const authErrClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41012/ws", token: "bad" }),
+      connectTcp: async () => {
+        let waiter = null;
+        let pendingFrame = null;
+        return {
+          read: async () => {
+            if (pendingFrame) {
+              const f = pendingFrame;
+              pendingFrame = null;
+              return f;
+            }
+            return new Promise((r) => (waiter = r));
+          },
+          write: async (d) => {
+            const m = JSON.parse(String(d).trim());
+            const frame = Buffer.from(
+              `${JSON.stringify({
+                type: "hello_error",
+                id: m.id,
+                ok: false,
+                code: "unauthorized",
+                message: "bad token",
+                server_schema_range: { min: 1, max: 2 },
+              })}\n`,
+              "utf8"
+            );
+            if (waiter) {
+              const r = waiter;
+              waiter = null;
+              r(frame);
+            } else pendingFrame = frame;
+          },
+          close: () => waiter?.(null),
+        };
+      },
+      connectSocket: async () => {
+        wsAuthCalls++;
+        throw new Error("should not reach WS on unauthorized hello_error");
+      },
+      autoReconnect: false,
+    });
+    const authFail = await authErrClient.connect({ timeoutMs: 2000 }).catch((e) => e);
+    assert.equal(authFail?.code, "unauthorized");
+    assert.equal(wsAuthCalls, 0, "explicit hello_error does not fall back to WS");
+    await authErrClient.disconnect();
+  }
+
   console.log(
     "PASS Part Q: TCP NDJSON chunk UTF-8/EINTR/hb/slot_id/fallback, WS<=4 RPC slot timeout, stateRev & buffering fixes"
   );

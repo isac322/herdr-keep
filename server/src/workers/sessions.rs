@@ -309,8 +309,8 @@ fn folder_leaf(p: &str) -> String {
     trimmed.rsplit('/').next().unwrap_or("").to_string()
 }
 
-/// Cleans harness/spinner/cwd noise using purely lexical operations (no filesystem syscalls).
-pub fn clean_harness_title_lexical(raw: &str, cwd: &str, space_folder: &str) -> String {
+/// Cleans harness/spinner/cwd noise using purely lexical operations without truncating.
+fn clean_harness_title_lexical_untruncated(raw: &str, cwd: &str, space_folder: &str) -> String {
     let mut s = raw
         .replace(['\r', '\n', '\t'], " ")
         .split_whitespace()
@@ -360,11 +360,19 @@ pub fn clean_harness_title_lexical(raw: &str, cwd: &str, space_folder: &str) -> 
     {
         return String::new();
     }
-    trimmed.chars().take(120).collect()
+    trimmed.to_string()
+}
+
+/// Cleans harness/spinner/cwd noise using purely lexical operations (no filesystem syscalls).
+pub fn clean_harness_title_lexical(raw: &str, cwd: &str, space_folder: &str) -> String {
+    clean_harness_title_lexical_untruncated(raw, cwd, space_folder)
+        .chars()
+        .take(120)
+        .collect()
 }
 
 pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
-    let lexical = clean_harness_title_lexical(raw, cwd, space_folder);
+    let lexical = clean_harness_title_lexical_untruncated(raw, cwd, space_folder);
     if lexical.is_empty() {
         return lexical;
     }
@@ -386,7 +394,7 @@ pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
             return String::new();
         }
     }
-    lexical
+    lexical.chars().take(120).collect()
 }
 
 pub fn is_auto_placeholder_title(name: &str, space_name: &str) -> bool {
@@ -2078,5 +2086,18 @@ mod tests {
             clean_harness_title_lexical("π ⠸ Fix bug", "/nonexistent/mount/repo", ""),
             "Fix bug"
         );
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let long_leaf = "x".repeat(125);
+            let real_dir = tmp.path().join(&long_leaf);
+            let link_dir = tmp.path().join("s");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            assert_eq!(
+                clean_harness_title(&long_leaf, &link_dir.to_string_lossy(), ""),
+                ""
+            );
+        }
     }
 }
