@@ -22,6 +22,7 @@ from install import (  # noqa: E402
     is_canonical_rel_posix,
     is_installer_owned_preview,
     load_durable_preview_backup,
+    preserve_legacy_recovery_candidate,
     remove_durable_preview_backup,
     restore_layout_preview_backup,
     write_owner_only_json_atomic,
@@ -263,6 +264,18 @@ def main() -> int:
                             if ledger_path.is_file():
                                 write_json(ledger_path, ledger, mode=0o600)
                     elif is_installer_owned_preview(target_preview, ledger.get("layoutPreviewSha256s")):
+                        if not ledger.get("layoutPreviewSha256s") and (
+                            target_preview.is_file() or target_preview.is_symlink()
+                        ):
+                            preserve_legacy_recovery_candidate(
+                                app_home,
+                                ledger_preview,
+                                target_preview,
+                                {},
+                                "",
+                                reason="unverified-legacy-pre-unlink",
+                                committed=True,
+                            )
                         target_preview.unlink(missing_ok=True)
                 reconciled_ledger_preview = True
 

@@ -1327,6 +1327,94 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(retry_real.returncode, 0, retry_real.stderr)
         self.assertEqual(real_preview.read_bytes(), intervening_edit)
 
+    def test_first_legacy_restore_preserves_preexisting_edit_in_recovery_candidate(self) -> None:
+        import base64
+
+        inst = load_install_module()
+        user_svg = b"<svg><!-- legacy-original --></svg>\n"
+        edited_svg = b"<svg><!-- pre-existing-user-edit --></svg>\n"
+
+        src_no_preview = self.root / "src-no-preview-first-restore"
+        shutil.copytree(
+            REPO_ROOT,
+            src_no_preview,
+            ignore=shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        (src_no_preview / "layouts" / "keep.svg").unlink()
+        layout_json = src_no_preview / "layouts" / "keep.json"
+        layout_data = json.loads(layout_json.read_text(encoding="utf-8"))
+        layout_data.pop("preview", None)
+        layout_json.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        for mode in ("install", "uninstall"):
+            app_home = self.root / f"app-legacy-edit-{mode}"
+            preview_path = app_home / "layouts" / "keep.svg"
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            preview_path.write_bytes(edited_svg)
+            os.chmod(preview_path, 0o600)
+
+            ledger_file = app_home / ".herdr-keep-install.json"
+            ledger_file.write_text(
+                json.dumps(
+                    {
+                        "layout": "keep",
+                        "mods": ["keep-sidebar"],
+                        "layoutPreview": "layouts/keep.svg",
+                        "layoutPreviewBackup": {
+                            "path": "layouts/keep.svg",
+                            "b64": base64.b64encode(user_svg).decode("ascii"),
+                            "mode": 0o600,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(ledger_file, 0o600)
+
+            if mode == "install":
+                proc = run_script(
+                    src_no_preview / "scripts" / "install.py",
+                    ["--app-home", str(app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+                    home_dir=self.fake_home,
+                )
+            else:
+                proc = run_script(
+                    UNINSTALL_PY,
+                    ["--app-home", str(app_home), "--no-restart-daemon"],
+                    home_dir=self.fake_home,
+                )
+            self.assertEqual(proc.returncode, 0, f"{mode}: {proc.stderr}")
+            self.assertEqual(preview_path.read_bytes(), user_svg, mode)
+
+            candidate_file = inst.preview_recovery_candidate_path(app_home)
+            self.assertTrue(candidate_file.is_file(), mode)
+            self.assertEqual(stat.S_IMODE(candidate_file.stat().st_mode), 0o600, mode)
+            candidate_data = json.loads(candidate_file.read_text(encoding="utf-8"))
+            self.assertEqual(base64.b64decode(candidate_data["b64"]), edited_svg, mode)
+            self.assertEqual(candidate_data.get("mode"), 0o600, mode)
+            self.assertTrue(candidate_data.get("committed"), mode)
+
+        # Hashless layoutPreview without any backup also preserves edited SVG before unlinking on uninstall.
+        app_unlink = self.root / "app-legacy-edit-no-backup"
+        unlink_preview = app_unlink / "layouts" / "keep.svg"
+        unlink_preview.parent.mkdir(parents=True, exist_ok=True)
+        unlink_preview.write_bytes(edited_svg)
+        os.chmod(unlink_preview, 0o600)
+        (app_unlink / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"], "layoutPreview": "layouts/keep.svg"}),
+            encoding="utf-8",
+        )
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(app_unlink), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        candidate_unlink = inst.preview_recovery_candidate_path(app_unlink)
+        self.assertTrue(candidate_unlink.is_file())
+        self.assertEqual(stat.S_IMODE(candidate_unlink.stat().st_mode), 0o600)
+        self.assertEqual(base64.b64decode(json.loads(candidate_unlink.read_text(encoding="utf-8"))["b64"]), edited_svg)
+
     def test_preview_path_change_does_not_carry_old_sha_into_new_target(self) -> None:
         inst = load_install_module()
         old_preview_bytes = b"<svg><!-- preview-a --></svg>\n"

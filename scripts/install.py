@@ -224,19 +224,31 @@ def ensure_preview_recovery_guard(
     preview_rel_str: str,
     backup: object,
     extra_hashes: object = None,
+    rollback: "RollbackManager | None" = None,
 ) -> tuple[dict | None, bool]:
-    """Ensure a legacy backup carries a recovery digest guard before first restore."""
+    """Ensure a legacy backup carries a recovery digest guard and preserves unverified bytes before first restore."""
     if not isinstance(backup, dict) or backup.get("path") != preview_rel_str or backup.get("released") is True:
         return None, False
     existing = backup.get("installedSha256s")
     if isinstance(existing, list) and existing:
         return backup, False
     guard = _merged_hashes(extra_hashes)
-    posix_rel = is_canonical_rel_posix(preview_rel_str)
-    if posix_rel is not None:
-        target = app_home / Path(*posix_rel.parts)
-        if target.is_file() and not target.is_symlink():
-            guard = _merged_hashes(guard, [sha256_bytes(target.read_bytes())])
+    if not guard:
+        posix_rel = is_canonical_rel_posix(preview_rel_str)
+        if posix_rel is not None:
+            target = app_home / Path(*posix_rel.parts)
+            if target.is_file() and not target.is_symlink():
+                preserve_legacy_recovery_candidate(
+                    app_home,
+                    preview_rel_str,
+                    target,
+                    backup,
+                    "",
+                    rollback=rollback,
+                    reason="unverified-legacy-pre-restore",
+                    committed=True,
+                )
+                guard = [sha256_bytes(target.read_bytes())]
     if not guard:
         guard = ["__legacy-restored__"]
     return {**backup, "installedSha256s": guard}, True
@@ -284,8 +296,10 @@ def preserve_legacy_recovery_candidate(
     src_backup: dict,
     bundled_sha: str,
     rollback: "RollbackManager | None" = None,
+    reason: str = "unverified-legacy-pre-upgrade",
+    committed: bool = False,
 ) -> None:
-    """Save unverified legacy on-disk preview bytes before overwriting during upgrade without clobbering uncommitted candidates."""
+    """Save unverified legacy on-disk preview bytes before overwriting during upgrade or restore without clobbering uncommitted candidates."""
     candidate_path = preview_recovery_candidate_path(app_home)
     existing = load_preview_recovery_candidate(app_home)
 
@@ -296,7 +310,7 @@ def preserve_legacy_recovery_candidate(
             matches_src = isinstance(src_backup.get("symlink"), str) and os.readlink(dst_preview) == src_backup["symlink"]
         else:
             on_disk_bytes = dst_preview.read_bytes()
-            matches_src = sha256_bytes(on_disk_bytes) == bundled_sha or (
+            matches_src = (bool(bundled_sha) and sha256_bytes(on_disk_bytes) == bundled_sha) or (
                 isinstance(src_backup.get("b64"), str) and on_disk_bytes == base64.b64decode(src_backup["b64"])
             )
         if not matches_src:
@@ -304,12 +318,14 @@ def preserve_legacy_recovery_candidate(
             if built is not None:
                 built.pop("installedSha256s", None)
                 built.pop("gen", None)
-                built["reason"] = "unverified-legacy-pre-upgrade"
+                built["reason"] = reason
                 current_payload = built
 
     if isinstance(existing, dict) and existing.get("path") == preview_rel_str and existing.get("committed") is not True:
         pending_shas = _merged_hashes(existing.get("pendingBundledSha256s"), [bundled_sha])
         updated = {**existing, "pendingBundledSha256s": pending_shas}
+        if committed:
+            updated["committed"] = True
         if current_payload is not None:
             on_disk_is_pending_bundle = (
                 dst_preview.is_file()
@@ -336,8 +352,8 @@ def preserve_legacy_recovery_candidate(
 
     candidate = {
         **current_payload,
-        "pendingBundledSha256s": [bundled_sha],
-        "committed": False,
+        "pendingBundledSha256s": _merged_hashes([bundled_sha]),
+        "committed": committed,
     }
     if isinstance(existing, dict):
         prev_entries = [item for item in (existing.get("previousCandidates") or []) if isinstance(item, dict)]
@@ -1511,6 +1527,7 @@ def main() -> int:
                     durable_path,
                     existing_durable,
                     prev_ledger.get("layoutPreviewSha256s") if prev_preview == durable_path else None,
+                    rollback=rollback,
                 )
                 if guard_changed and guarded_durable is not None:
                     existing_durable = guarded_durable
@@ -1542,6 +1559,7 @@ def main() -> int:
                         prev_preview,
                         prev_backup,
                         prev_ledger.get("layoutPreviewSha256s"),
+                        rollback=rollback,
                     )
                     if prev_guard_changed and guarded_prev is not None:
                         prev_backup = guarded_prev
@@ -1575,6 +1593,17 @@ def main() -> int:
                         if (old_preview_path.is_file() or old_preview_path.is_symlink()) and is_installer_owned_preview(
                             old_preview_path, prev_ledger.get("layoutPreviewSha256s")
                         ):
+                            if not prev_ledger.get("layoutPreviewSha256s"):
+                                preserve_legacy_recovery_candidate(
+                                    app_home,
+                                    prev_preview,
+                                    old_preview_path,
+                                    {},
+                                    "",
+                                    rollback=rollback,
+                                    reason="unverified-legacy-pre-unlink",
+                                    committed=True,
+                                )
                             rollback.snapshot_file(old_preview_path)
                             old_preview_path.unlink(missing_ok=True)
             if preview_rel is not None:
