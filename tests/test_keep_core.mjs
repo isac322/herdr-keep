@@ -4145,8 +4145,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const releaseSaturated = [];
     const targetedSnapshots = new Map();
     let fullSnapshotOverride = null;
+    let syncSinceOverride = null;
     host.rpcHandler = async (method, params) => {
       seenMethods.push({ method, params });
+      if (method === "sync.since" && syncSinceOverride) return syncSinceOverride;
       if (method === "state.snapshot") {
         if (targetedSnapshots.has(params.machine)) return targetedSnapshots.get(params.machine);
         if (fullSnapshotOverride) return fullSnapshotOverride;
@@ -4770,6 +4772,42 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
       78,
       "an ordinary resync keeps the ACK watermark against an older snapshot"
+    );
+    // A local sync_since snapshot starts a new history only for the local core; a cached peer
+    // snapshot fetched in that same resync must not undo the remote ACK.
+    syncSinceOverride = {
+      mode: "snapshot",
+      core_id: "local-1",
+      snapshot: { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+    };
+    targetedSnapshots.set("gpu-remote", {
+      local_core_id: "rem-gpu",
+      snapshot: {
+        ...settingsSnapshot.snapshot,
+        core_id: "rem-gpu",
+        machine: "gpu-remote",
+        head_seq: 1,
+        settings: restoredSettings,
+        settings_overrides: restoredSettings,
+      },
+    });
+    const peersBefore = host.shared.get("keep.daemonPeers");
+    host.shared.set("keep.daemonPeers", [{ name: "gpu-remote", core_id: "rem-gpu", state: "connected" }]);
+    seenMethods.length = 0;
+    await coreOutbox.reconnectDaemon();
+    await nextTurn();
+    await nextTurn();
+    syncSinceOverride = null;
+    if (peersBefore === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", peersBefore);
+    assert.ok(
+      seenMethods.some(({ method, params }) => method === "state.snapshot" && params?.machine === "gpu-remote"),
+      "the snapshot-mode resync fetched the peer snapshot"
+    );
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "a local sync_since snapshot keeps the remote ACK watermark"
     );
     coreOutbox.clearToast();
     targetedSnapshots.clear();

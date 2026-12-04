@@ -1817,8 +1817,9 @@ const _settingsAckSeqByMachine = new Map<string | null, number>();
 
 /** Drops ACK watermarks that a snapshot requested after them supersedes; such a snapshot may
  *  come from a new sequence history (restored store), so its lower head_seq is not stale. */
-function releaseSettingsAcks(before: Map<string | null, number>): void {
+function releaseSettingsAcks(before: Map<string | null, number>, only?: string | null): void {
   for (const [machine, seq] of before) {
+    if (only !== undefined && machine !== only) continue;
     if (_settingsAckSeqByMachine.get(machine) === seq) _settingsAckSeqByMachine.delete(machine);
   }
 }
@@ -3930,8 +3931,9 @@ async function syncSnapshotFromDaemon(
     _syncBuffering = true;
     _bufferedSyncEvents = [];
     try {
-      // Only a daemon-declared new sequence history (reset_required, or a cursor ahead of the
-      // store) supersedes these ACKs; ordinary deltas and cached peer snapshots stay guarded.
+      // Only a daemon-declared new sequence history supersedes these ACKs: reset_required for
+      // every machine, or a local sync_since snapshot for the local one. Ordinary deltas and
+      // cached peer snapshots stay guarded.
       const acksBeforeSync = new Map(_settingsAckSeqByMachine);
       const localCid = _daemonClient.statusInfo?.localCoreId || null;
       const lastSeq = localCid ? _lastSeqByCore.get(localCid) : undefined;
@@ -3980,7 +3982,7 @@ async function syncSnapshotFromDaemon(
             _syncedMachines.add("local");
             didDeltaLocal = true;
           } else if (deltaRes?.mode === "snapshot" && deltaRes.snapshot) {
-            releaseSettingsAcks(acksBeforeSync);
+            releaseSettingsAcks(acksBeforeSync, null);
             applySingleMachineSnapshot(deltaRes.core_id || localCid, deltaRes.snapshot);
             _syncedMachines.add("local");
             didDeltaLocal = true;
