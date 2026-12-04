@@ -3357,9 +3357,47 @@ impl Store {
         const MISSING_DIR_TTL_MS: i64 = 5 * 60 * 1000;
         const INACTIVE_GIT_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
         const NEGATIVE_PR_TTL_MS: i64 = 24 * 3600 * 1000;
-        const TERMINAL_PENDING_PR_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
-        const DELETED_PROJECT_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
 
+        // Phase 1: Collect candidate paths under short lock without performing filesystem I/O.
+        let probe_candidates: Vec<String> = {
+            let tables = self.cached_tables_for_snapshot()?;
+            let mem = self.cache_read();
+            let mut candidates = Vec::new();
+            for rec in tables.git_cache.values() {
+                let key = format!("local::{}", rec.cwd);
+                let eff_checked_at = rec
+                    .checked_at
+                    .max(mem.git_checked_at.get(&key).copied().unwrap_or(0));
+                let is_active = active_folders.contains(&rec.cwd)
+                    || rec
+                        .canonical_cwd
+                        .as_deref()
+                        .is_some_and(|c| active_folders.contains(c));
+                if is_active {
+                    continue;
+                }
+                let age = now_ms - eff_checked_at;
+                let needs_probe = if !rec.is_git {
+                    (60_000..NON_GIT_TTL_MS).contains(&age)
+                } else {
+                    (MISSING_DIR_TTL_MS..INACTIVE_GIT_TTL_MS).contains(&age)
+                };
+                if needs_probe {
+                    candidates.push(rec.cwd.clone());
+                }
+            }
+            candidates
+        };
+
+        // Phase 2: Probe directory existence outside any SQLite or in-memory cache lock.
+        let mut missing_cwds: HashSet<String> = HashSet::new();
+        for cwd in probe_candidates {
+            if !Path::new(&cwd).exists() {
+                missing_cwds.insert(cwd);
+            }
+        }
+
+        // Phase 3: Revalidate freshness and active status inside a short transaction without FS I/O.
         let (mut conn, _) = self.lock_timed();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let git_rows = Self::list_git_cache_conn(&tx)?;
@@ -3377,15 +3415,14 @@ impl Store {
                         .canonical_cwd
                         .as_deref()
                         .is_some_and(|c| active_folders.contains(c));
+                let age = now_ms - eff_checked_at;
                 let dead = if is_active {
                     false
                 } else if !rec.is_git {
-                    now_ms - eff_checked_at >= NON_GIT_TTL_MS
-                        || (now_ms - eff_checked_at >= 60_000 && !Path::new(&rec.cwd).exists())
+                    age >= NON_GIT_TTL_MS || (age >= 60_000 && missing_cwds.contains(&rec.cwd))
                 } else {
-                    now_ms - eff_checked_at >= INACTIVE_GIT_TTL_MS
-                        || (now_ms - eff_checked_at >= MISSING_DIR_TTL_MS
-                            && !Path::new(&rec.cwd).exists())
+                    age >= INACTIVE_GIT_TTL_MS
+                        || (age >= MISSING_DIR_TTL_MS && missing_cwds.contains(&rec.cwd))
                 };
                 if dead {
                     to_del.push(rec.cwd.clone());
@@ -3431,19 +3468,6 @@ impl Store {
                 removed += stmt.execute(params![root, branch])?;
             }
         }
-
-        removed += tx
-            .prepare_cached(
-                "DELETE FROM thread_pending_prs
-                 WHERE consumed_at > 0 AND pr_number IS NOT NULL
-                   AND pr_state IN ('MERGED', 'CLOSED')
-                   AND checked_at > 0 AND checked_at < ?1 AND last_pushed_at < ?1",
-            )?
-            .execute(params![now_ms - TERMINAL_PENDING_PR_TTL_MS])?;
-
-        removed += tx
-            .prepare_cached("DELETE FROM deleted_projects WHERE deleted_at < ?1")?
-            .execute(params![now_ms - DELETED_PROJECT_TTL_MS])?;
 
         tx.commit()?;
         if removed > 0 || !stale_git.is_empty() || !stale_prs.is_empty() {
@@ -4932,11 +4956,39 @@ mod tests {
             "no-op transition must not bump head_seq or emit event"
         );
 
+        {
+            let conn = store.conn_lock();
+            conn.execute(
+                "INSERT INTO deleted_projects(key, deleted_at) VALUES (?1, ?2)",
+                params!["proj-tombstone", 1_000_i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO thread_pending_prs(tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at, pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at)
+                 VALUES (?1, ?2, ?3, '[]', 1000, 1000, 42, 'MERGED', 'https://github.com/o/r/pull/42', 1000, 'Merged PR', 0, 1, 0, 1000, 1000)",
+                params!["tb-unchanged", "github.com/o/r", "feat/x"],
+            )
+            .unwrap();
+        }
+        store.cache_write().invalidate_tables();
+
         let removed = store
             .prune_stale_caches(&HashSet::new(), 1_000_000_000_000)
             .unwrap();
         assert!(removed >= 1, "dead non-git cache row should be pruned");
         assert!(store.list_git_cache().unwrap().is_empty());
+        assert!(
+            store
+                .list_deleted_projects()
+                .unwrap()
+                .contains("proj-tombstone"),
+            "explicit project removal tombstones must remain durable across maintenance"
+        );
+        assert_eq!(
+            store.list_pending_prs().unwrap().len(),
+            1,
+            "consumed thread_pending_prs attribution rows must remain durable across maintenance"
+        );
 
         store.checkpoint_and_vacuum(true).unwrap();
         let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);

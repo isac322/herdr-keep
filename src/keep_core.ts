@@ -2115,6 +2115,7 @@ const ACTION_QUEUE_SHARED_KEY = "keep.rpcActions";
 const ACTION_QUEUE_MAX_ENTRIES = 50;
 const ACTION_STALE_TTL_MS = 15000;
 const HEADER_OWNER_SHARED_KEY = "keep.headerOwnerAlive";
+const HEADER_SLOT_SHARED_KEY = "keep.headerSlotId";
 let _actionSeq = 0;
 
 function hasLocalFlight(map: Map<string, number>, key: string | null | undefined): boolean {
@@ -3805,12 +3806,18 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
   _pendingForceFullResync = false;
   clearOutboxRetryTimer();
   setSyncTimerProviderFromCx(cx);
+  const existingSlot = shared(HEADER_SLOT_SHARED_KEY);
+  const slotId =
+    typeof existingSlot === "string" && existingSlot.trim()
+      ? existingSlot.trim()
+      : `herdr-keep-header-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  setShared(HEADER_SLOT_SHARED_KEY, slotId);
   _daemonClient = new KeepClient({
     clientKind: "herdr-app",
     clientName: "herdr-keep",
     subscribeEvents: true,
     replaceSlot: true,
-    slotId: "herdr-keep-header-main",
+    slotId,
     autoReconnect: true,
   });
 

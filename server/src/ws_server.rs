@@ -179,8 +179,7 @@ fn push_coalesced_staged(
             .iter()
             .position(|prev| event_coalesce_key(&prev.event) == Some(key))
         {
-            staged[pos] = env;
-            return;
+            staged.remove(pos);
         }
     }
     if staged.len() >= 512 {
@@ -1480,8 +1479,26 @@ async fn handle_ws_conn(
             };
             let pace_active = ws_pace_until.is_some();
 
-            if !pace_active && !staged_events.is_empty() {
-                while batch.len() < remaining_budget && initial_bytes < MAX_BATCH_BYTES {
+            if !pace_active && remaining_budget > 0 {
+                while !out_closed
+                    && batch.len() < remaining_budget
+                    && initial_bytes < MAX_BATCH_BYTES
+                {
+                    match out_rx.try_recv() {
+                        Ok(txt) => {
+                            initial_bytes = initial_bytes.saturating_add(txt.len());
+                            batch.push(OutFrame::Rpc(txt));
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            out_closed = true;
+                        }
+                    }
+                }
+                while !staged_events.is_empty()
+                    && batch.len() < remaining_budget
+                    && initial_bytes < MAX_BATCH_BYTES
+                {
                     let Some(env) = staged_events.pop_front() else {
                         break;
                     };
@@ -1537,7 +1554,7 @@ async fn handle_ws_conn(
                             }
                         }
                     }
-                    res = out_rx.recv(), if !out_closed => {
+                    res = out_rx.recv(), if !out_closed && !pace_active => {
                         match res {
                             Some(txt) => {
                                 initial_bytes = txt.len();
@@ -1617,30 +1634,21 @@ async fn handle_ws_conn(
             }
 
             if !batch.is_empty() {
-                let rpc_only_during_pace = pace_active;
                 fill_coalesced_batch(
                     &mut batch,
                     initial_bytes,
                     &mut out_rx,
-                    if rpc_only_during_pace {
-                        None
-                    } else {
-                        ev_rx.as_mut()
-                    },
+                    ev_rx.as_mut(),
                     &mut out_closed,
                     &mut ev_closed,
                     schema_version,
                     "ws.broadcast_lagged",
                     &cid_ev,
                     None,
-                    if rpc_only_during_pace {
-                        LOCAL_MAX_BATCH_FRAMES
-                    } else {
-                        remaining_budget
-                    },
+                    remaining_budget,
                 );
 
-                let frames = batch.len() as i64;
+                let frames = batch.len();
                 let events_count = batch
                     .iter()
                     .filter(|f| matches!(f, OutFrame::Event(_)))
@@ -1650,7 +1658,7 @@ async fn handle_ws_conn(
                     let send_span = tracing::info_span!(
                         "ws.broadcast_send",
                         bytes = tracing::field::Empty,
-                        frames = frames,
+                        frames = frames as i64,
                         events = events_count
                     );
                     tokio::time::timeout(
@@ -1698,9 +1706,9 @@ async fn handle_ws_conn(
                     break;
                 }
                 ping_interval.reset();
-                if events_count > 0 {
+                if frames > 0 {
                     let sent_now = tokio::time::Instant::now();
-                    for _ in 0..events_count {
+                    for _ in 0..frames {
                         ws_sent_at.push_back(sent_now);
                     }
                 }
@@ -1999,9 +2007,14 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         let _ = writer_shutdown_tx.send(true);
     });
 
+    let mut local_cid_rx = (client_kind == "peer").then(|| hub.subscribe_local_core_id());
+    let cid_changed_at_start = local_cid_rx
+        .as_ref()
+        .is_some_and(|rx| *rx.borrow() != local_cid);
+
     let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
     loop {
-        if *writer_shutdown_rx.borrow() {
+        if *writer_shutdown_rx.borrow() || cid_changed_at_start {
             break;
         }
         tokio::select! {
@@ -2011,6 +2024,20 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                     Ok(()) if *writer_shutdown_rx.borrow() => break,
                     Ok(()) => {}
                     Err(_) => break,
+                }
+            }
+            cid_res = async {
+                match local_cid_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match cid_res {
+                    Ok(()) if *local_cid_rx.as_ref().unwrap().borrow() != local_cid => break,
+                    Ok(()) => {}
+                    Err(_) => {
+                        local_cid_rx = None;
+                    }
                 }
             }
             res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
@@ -2907,5 +2934,225 @@ mod tests {
         drop(cw);
         drop(cr);
         let _ = srv.await;
+    }
+
+    #[test]
+    fn push_coalesced_staged_keeps_newer_live_after_snapshot() {
+        let mut staged = std::collections::VecDeque::new();
+        let make_live = |turn: i64| {
+            let mut threads = std::collections::BTreeMap::new();
+            threads.insert(
+                "t1".to_string(),
+                crate::domain::terminal_tree::EffectiveThreadView {
+                    tab_id: format!("t-{turn}"),
+                    ..Default::default()
+                },
+            );
+            Arc::new(BroadcastEnvelope::new(DomainEvent::LiveUpdated {
+                core_id: "c1".into(),
+                machine: None,
+                threads,
+            }))
+        };
+        let make_snap = || {
+            Arc::new(BroadcastEnvelope::new(DomainEvent::StateSnapshot {
+                core_id: "c1".into(),
+                snapshot: Default::default(),
+            }))
+        };
+
+        push_coalesced_staged(&mut staged, make_live(1), "c1");
+        push_coalesced_staged(&mut staged, make_snap(), "c1");
+        push_coalesced_staged(&mut staged, make_live(2), "c1");
+
+        assert_eq!(staged.len(), 2);
+        assert!(matches!(staged[0].event, DomainEvent::StateSnapshot { .. }));
+        match &staged[1].event {
+            DomainEvent::LiveUpdated { threads, .. } => {
+                assert_eq!(threads["t1"].tab_id, "t-2");
+            }
+            other => panic!("expected newer LiveUpdated last, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_server_counts_and_prioritizes_rpc_replies_within_pacing_window() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let tok = "ws-rpc-pace-secret".to_string();
+        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = tok.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let hello = json!({
+            "type": "hello",
+            "id": "hw-rpc-pace",
+            "token": tok,
+            "client": {
+                "kind": "herdr-app",
+                "name": "ws-rpc-pace-test",
+                "version": "0.2.0",
+                "schema_version": 2,
+                "subscribe_events": true
+            }
+        });
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+
+        let core_id = hub.local_core_id().await;
+        let t_start = tokio::time::Instant::now();
+        // Saturate the initial 4-frame window with events.
+        for seq in 1..=4i64 {
+            let _ = hub.events.send(DomainEvent::StatePatch {
+                core_id: core_id.clone(),
+                machine: None,
+                seq,
+                kind: "upsert_thread".into(),
+                entity_id: format!("rp-{seq}"),
+                payload: json!({ "seq": seq }),
+            });
+        }
+        let mut initial_events = 0usize;
+        while initial_events < 4 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Message::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" && v["event"] == "state.patch" {
+                    initial_events += 1;
+                }
+            }
+        }
+
+        // During the 60ms cooldown window, enqueue 2 staged events and flush 3 synchronous-reply
+        // requests in a single TCP batch so all 3 replies sit in `out_rx` before the window reopens.
+        for seq in 5..=6i64 {
+            let _ = hub.events.send(DomainEvent::StatePatch {
+                core_id: core_id.clone(),
+                machine: None,
+                seq,
+                kind: "upsert_thread".into(),
+                entity_id: format!("rp-{seq}"),
+                payload: json!({ "seq": seq }),
+            });
+        }
+        for i in 1..=3 {
+            let req = json!({
+                "type": "req",
+                "id": format!("r-{i}"),
+                "method": "__pace_probe__",
+                "params": {}
+            });
+            ws.feed(Message::Text(req.to_string().into()))
+                .await
+                .unwrap();
+        }
+        ws.flush().await.unwrap();
+
+        // Next 5 frames: the 3 RPC replies + 2 events. Because the 3 RPC replies debit 3 of the 4
+        // slots in the second window, only 1 event can ride with them and the 2nd event must wait
+        // until the third window (>= ~110ms from t_start).
+        let mut labels: Vec<String> = Vec::new();
+        let mut frame_times = Vec::new();
+        while labels.len() < 5 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Message::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "res" {
+                    labels.push(format!("res:{}", v["id"].as_str().unwrap_or("")));
+                    frame_times.push(tokio::time::Instant::now());
+                } else if v["type"] == "event" && v["event"] == "state.patch" {
+                    labels.push(format!("ev:{}", v["seq"].as_i64().unwrap()));
+                    frame_times.push(tokio::time::Instant::now());
+                }
+            }
+        }
+        assert!(
+            labels[..3].iter().all(|l| l.starts_with("res:")),
+            "RPC replies must be prioritized ahead of staged events when window opens: {labels:?}"
+        );
+        assert_eq!(labels[3], "ev:5");
+        assert_eq!(labels[4], "ev:6");
+        assert!(
+            frame_times[0].saturating_duration_since(t_start)
+                >= std::time::Duration::from_millis(55),
+            "RPC replies must wait during active pacing cooldown"
+        );
+        assert!(
+            frame_times[4].saturating_duration_since(t_start)
+                >= std::time::Duration::from_millis(110),
+            "2nd staged event after 3 RPC replies + 1 event must wait for next 60ms window (elapsed={:?})",
+            frame_times[4].saturating_duration_since(t_start)
+        );
+
+        let _ = ws.close(None).await;
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn local_conn_peer_exits_when_local_core_id_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let sock_path = crate::platform::test_local_endpoint(tmp.path(), "peer-cid-change.sock");
+        let mut listener = crate::platform::LocalListener::bind(&sock_path).expect("bind");
+        let hub_srv = Arc::clone(&hub);
+        let srv = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_local_conn(hub_srv, stream).await;
+        });
+
+        let client = crate::platform::connect_local(&sock_path).await.unwrap();
+        let (cr, mut cw) = crate::platform::split_client(client);
+        let mut cr = BufReader::new(cr);
+        let hello = json!({
+            "type": "peer_hello",
+            "id": "ph-cid",
+            "peer_core_id": "remote-peer",
+            "peer_version": SERVER_RELEASE_VERSION,
+            "schema_range": { "min": 1, "max": 2 }
+        });
+        cw.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+        cw.flush().await.unwrap();
+        let mut welcome_line = String::new();
+        cr.read_line(&mut welcome_line).await.unwrap();
+        let welcome: Value = serde_json::from_str(welcome_line.trim()).unwrap();
+        assert_eq!(welcome["local_core_id"], json!("core-local"));
+
+        hub.set_local_core_id_for_test("core-resolved".into()).await;
+        let mut eof_line = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cr.read_line(&mut eof_line),
+        )
+        .await
+        .expect("peer stream should close when local_core_id changes")
+        .unwrap();
+        assert_eq!(n, 0, "expected EOF after local_core_id update");
+
+        drop(cw);
+        drop(cr);
+        tokio::time::timeout(std::time::Duration::from_secs(2), srv)
+            .await
+            .expect("peer server task did not exit")
+            .unwrap();
     }
 }

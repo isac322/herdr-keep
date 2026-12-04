@@ -1129,6 +1129,8 @@ fn spawn_pending_pr_poller(
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        let mut closed_pr_checked_at: std::collections::HashMap<(String, String), i64> =
+            std::collections::HashMap::new();
         loop {
             let settings = store.get_settings_map().unwrap_or_default();
             let poll_ms = settings
@@ -1138,12 +1140,14 @@ fn spawn_pending_pr_poller(
                 .clamp(5, 3600)
                 * 1000;
             if store.has_pending_prs().unwrap_or(false) {
-                crate::workers::pending_prs::refresh_pending_prs(
+                crate::workers::pending_prs::refresh_pending_prs_throttled(
                     &store,
                     &tab_locks,
                     &core_id_fn(),
                     Some(&events),
                     &wake_notify,
+                    &mut closed_pr_checked_at,
+                    crate::workers::pending_prs::CLOSED_PR_RECHECK_INTERVAL_MS,
                 )
                 .await;
             }

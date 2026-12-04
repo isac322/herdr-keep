@@ -7407,6 +7407,130 @@ console.log(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 19. Settings Debounced Location Edits & Sidebar Move Timer Cancellation
+// ---------------------------------------------------------------------------
+{
+  const savedSettings = JSON.parse(JSON.stringify(core.getSettings()));
+  const savedOverrides = JSON.parse(JSON.stringify(core.getMachineOverrides?.() || {}));
+  try {
+    let settingsScheduled = [];
+    let settingsCanceled = 0;
+    const setCx = Object.assign(makeCx(), {
+      timer: {
+        after(_ms, fn) {
+          const rec = { fn, canceled: false };
+          settingsScheduled.push(rec);
+          return {
+            cancel() {
+              if (!rec.canceled) {
+                rec.canceled = true;
+                settingsCanceled++;
+              }
+            },
+          };
+        },
+      },
+    });
+    const { view: setView } = mountView("keep-settings", {}, setCx);
+
+    // 1. Typing on default machine and switching within 300ms flushes captured edit to default, not target machine.
+    setView.projectsDirInput.set_value("/tmp/local-before-switch");
+    setView.projectsDirInput.emit("change", {}, setCx);
+    assert.equal(settingsScheduled.length, 1);
+    assert.equal(setView._pendingLocEdits.size, 1);
+    setView.selectTargetMachine("remote-m19", setCx);
+    assert.equal(settingsCanceled, 1, "switching targetMachine cancels pending 300ms timer");
+    assert.equal(setView._pendingLocEdits.size, 0);
+    assert.equal(
+      core.getMachineSettings(null).projectsBaseDir,
+      "/tmp/local-before-switch",
+      "captured local edit must flush to default machine on switch"
+    );
+    assert.equal(
+      core.getMachineSettings("remote-m19").projectsBaseDir,
+      "",
+      "remote machine must keep isolated default without receiving local machine's pending edit"
+    );
+    assert.equal(setView.projectsDirInput.value(), "");
+    assert.equal(
+      core.hasMachineOverride("remote-m19", "projectsBaseDir"),
+      false,
+      "switching machines must not attribute previous machine edit as remote override"
+    );
+
+    // 2. Explicit reset cancels pending debounce and keeps override removed even if old callback executes.
+    const priorRemoteOverride = "/tmp/remote-custom-dir";
+    core.updateMachineSettings("remote-m19", { projectsBaseDir: priorRemoteOverride });
+    setView.syncLocationInputsForMachine();
+    setView.projectsDirInput.set_value("/tmp/remote-aborted-edit");
+    setView.projectsDirInput.emit("change", {}, setCx);
+    const canceledRec = settingsScheduled.at(-1);
+    setView.tab = "storage";
+    clickElement(setView.render(setCx), "set-scope-reset");
+    assert.equal(canceledRec.canceled, true, "machine reset must cancel pending location debounce");
+    assert.equal(core.hasMachineOverride("remote-m19", "projectsBaseDir"), false);
+
+    // 3. Closing keep-settings within 300ms flushes pending edit for active machine before teardown.
+    setView.projectsDirInput.set_value("/tmp/remote-flushed-on-close");
+    setView.projectsDirInput.emit("change", {}, setCx);
+    const closePendingRec = settingsScheduled.at(-1);
+    setView.close();
+    assert.equal(closePendingRec.canceled, true, "close() cancels raw debounce timer");
+    assert.equal(
+      core.getMachineSettings("remote-m19").projectsBaseDir,
+      "/tmp/remote-flushed-on-close",
+      "close() flushes captured pending location edit"
+    );
+
+    // 4. keep-sidebar move abandon/clear must cancel and delete all _moveTimers entries.
+    let moveCanceled = 0;
+    let moveScheduled = 0;
+    const sbMoveCx = Object.assign(makeCx(), {
+      timer: {
+        after(_ms, _fn) {
+          moveScheduled++;
+          let done = false;
+          return {
+            cancel() {
+              if (!done) {
+                done = true;
+                moveCanceled++;
+              }
+            },
+          };
+        },
+      },
+    });
+    const { view: sbMoveView } = mountView("keep-sidebar", {}, sbMoveCx);
+    sbMoveView.armMove({ tabId: "tb-mv-1", kind: "tint", dir: 1 }, null, null, sbMoveCx);
+    assert.equal(sbMoveView._moves.size, 1);
+    assert.equal(sbMoveView._moveTimers.size, 1);
+    const scheduledBatch1 = moveScheduled;
+    sbMoveView.clearMoves();
+    assert.equal(sbMoveView._moves.size, 0);
+    assert.equal(sbMoveView._moveTimers.size, 0);
+    assert.equal(moveCanceled, scheduledBatch1, "clearMoves must cancel every scheduled move timer");
+
+    sbMoveView.armMove({ tabId: "tb-mv-2", kind: "tint", dir: 1 }, null, null, sbMoveCx);
+    const scheduledBatch2 = moveScheduled - scheduledBatch1;
+    sbMoveView.cancelMove("tb-mv-2");
+    assert.equal(sbMoveView._moves.size, 0);
+    assert.equal(sbMoveView._moveTimers.size, 0);
+    assert.equal(moveCanceled, scheduledBatch1 + scheduledBatch2, "cancelMove must cancel per-tab move timers");
+    sbMoveView.close();
+    console.log("PASS (19): settings debounced location flush/cancel & sidebar _moveTimers cleanup");
+  } finally {
+    core.updateSettings?.(savedSettings);
+    for (const m of Object.keys(core.getMachineOverrides?.() || {})) {
+      if (!(m in savedOverrides)) core.resetMachineSettings?.(m);
+    }
+    for (const [m, ov] of Object.entries(savedOverrides)) {
+      core.updateMachineSettings?.(m, ov);
+    }
+  }
+}
+
 assert.equal(
   stats.inputReleased,
   stats.inputCreated,

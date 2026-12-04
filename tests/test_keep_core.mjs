@@ -5763,14 +5763,40 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(spawnTaskCanceled, true, "createViewScope.close() cancels active spawned Task handles");
 
     resetHost();
-    core.startDaemonSync({
+    const timerStub = {
       timer: { after: (_ms, _fn) => ({ cancel() {} }) },
       spawn: () => ({ cancel() {} }),
       notify: () => {},
-    });
-    const syncClient = core.getDaemonClient();
-    assert.equal(syncClient?._replaceSlot, true, "startDaemonSync requests slot replacement");
-    assert.equal(syncClient?._slotId, "herdr-keep-header-main", "startDaemonSync uses deterministic slotId");
+    };
+    core.startDaemonSync(timerStub);
+    const syncClient1 = core.getDaemonClient();
+    const firstSlotId = syncClient1?._slotId;
+    assert.equal(syncClient1?._replaceSlot, true, "startDaemonSync requests slot replacement");
+    assert.ok(
+      typeof firstSlotId === "string" &&
+        firstSlotId.startsWith("herdr-keep-header-") &&
+        firstSlotId !== "herdr-keep-header-main",
+      `startDaemonSync generates per-app slotId (got ${firstSlotId})`
+    );
+    core.stopDaemonSync({ disconnect: true });
+
+    // Reconnecting/restarting in the same app instance reuses the same slotId.
+    core.startDaemonSync(timerStub);
+    assert.equal(
+      core.getDaemonClient()?._slotId,
+      firstSlotId,
+      "same app instance preserves slotId across startDaemonSync restarts"
+    );
+    core.stopDaemonSync({ disconnect: true });
+
+    // A separate Herdr app instance (fresh shared store) gets a distinct slotId.
+    resetHost();
+    core.startDaemonSync(timerStub);
+    const secondAppSlotId = core.getDaemonClient()?._slotId;
+    assert.ok(
+      typeof secondAppSlotId === "string" && secondAppSlotId !== firstSlotId,
+      "separate app instance must use distinct slotId so instances do not evict each other"
+    );
     core.stopDaemonSync({ disconnect: true });
   }
 

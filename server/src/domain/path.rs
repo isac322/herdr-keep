@@ -87,7 +87,7 @@ pub(crate) fn verified_folder_key(raw: &str) -> Option<String> {
     .ok()?;
     let raw_disp = clean_display_path(&native);
     let key = normalize_folder(&raw_disp);
-    if key == raw_disp {
+    if native.to_str().is_some_and(|s| s == key) {
         Some(key)
     } else {
         fs::canonicalize(&key)
@@ -228,6 +228,27 @@ mod tests {
         assert_eq!(
             canonical_folder_key("/tmp/nonexistent-legacy-proj/"),
             Some("/tmp/nonexistent-legacy-proj".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_folder_key_rejects_symlink_to_non_utf8_target() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let tmp = TempDir::new().unwrap();
+        let bad_dir = tmp
+            .path()
+            .join(OsString::from_vec(vec![b'b', b'a', b'd', 0xff]));
+        fs::create_dir(&bad_dir).unwrap();
+        let utf8_link = tmp.path().join("utf8-link");
+        std::os::unix::fs::symlink(&bad_dir, &utf8_link).unwrap();
+
+        assert_eq!(
+            verified_folder_key(utf8_link.to_str().unwrap()),
+            None,
+            "lossy non-UTF-8 canonical target must not skip canonicalize round-trip"
         );
     }
 }

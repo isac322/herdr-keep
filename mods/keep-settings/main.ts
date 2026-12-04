@@ -132,7 +132,7 @@ export default class KeepSettings extends View {
   copiedLogin!: string | null;
   copiedKeepdPrompt!: string | null;
   _syncingLocInputs!: boolean;
-  _locInputTimers!: Map<string, () => void>;
+  _pendingLocEdits!: Map<string, { targetMachine: string | null; value: string; cancel: () => void }>;
   _mkLocInput!: (key: string, placeholder: string, val?: string) => InputState;
   projectsDirInput!: InputState;
   worktreeDirInput!: InputState;
@@ -162,42 +162,43 @@ export default class KeepSettings extends View {
     this.copiedLogin = null;
     this.copiedKeepdPrompt = null;
     this._syncingLocInputs = false;
-    this._locInputTimers = new Map();
+    this._pendingLocEdits = new Map();
     const initMs = getMachineSettings(this.targetMachine);
     const mkLocInput = (key: string, placeholder: string, val: string = initMs[key] || ""): InputState => {
       const inp = trackInputFocus(InputState.new({ value: val, placeholder }));
       const flushLocInput = (notifyCx: KeepCx | Record<string, any> | null) => {
         if (this._syncingLocInputs || this._closed) return;
-        const prevCancel = this._locInputTimers.get(key);
-        if (prevCancel) {
-          prevCancel();
-          this._locInputTimers.delete(key);
-        }
+        this.cancelPendingLocEdit(key);
         updateMachineSettings(this.targetMachine, { [key]: inp.value().trim() });
         notifyCx?.notify?.();
       };
       inp.on("change", (_e, c2) => {
         if (this._syncingLocInputs || this._closed) return;
-        const prevCancel = this._locInputTimers.get(key);
-        if (prevCancel) {
-          prevCancel();
-          this._locInputTimers.delete(key);
-        }
-        const cancel =
+        const targetMachine = this.targetMachine ?? null;
+        const value = inp.value().trim();
+        this.cancelPendingLocEdit(key);
+        let cancel: (() => void) | null = null;
+        const pendingEntry: { targetMachine: string | null; value: string; cancel: () => void } = {
+          targetMachine,
+          value,
+          cancel: () => {},
+        };
+        cancel =
           this._scope?.after(
             300,
             () => {
-              this._locInputTimers.delete(key);
-              if (this._closed) return;
-              updateMachineSettings(this.targetMachine, { [key]: inp.value().trim() });
-              this._scope?.notify?.();
+              if (this._pendingLocEdits.get(key) !== pendingEntry) return;
+              this._pendingLocEdits.delete(key);
+              updateMachineSettings(targetMachine, { [key]: value });
+              if (!this._closed) this._scope?.notify?.();
             },
             c2
           ) ?? null;
         if (cancel) {
-          this._locInputTimers.set(key, cancel);
+          pendingEntry.cancel = cancel;
+          this._pendingLocEdits.set(key, pendingEntry);
         } else {
-          updateMachineSettings(this.targetMachine, { [key]: inp.value().trim() });
+          updateMachineSettings(targetMachine, { [key]: value });
         }
         c2?.notify?.();
       });
@@ -263,7 +264,34 @@ export default class KeepSettings extends View {
     }
   }
 
+  cancelPendingLocEdit(key?: string): void {
+    if (typeof key === "string") {
+      const prev = this._pendingLocEdits?.get(key);
+      if (prev) {
+        this._pendingLocEdits.delete(key);
+        prev.cancel?.();
+      }
+      return;
+    }
+    for (const [k, entry] of [...(this._pendingLocEdits?.entries() || [])]) {
+      this._pendingLocEdits.delete(k);
+      entry.cancel?.();
+    }
+  }
+
+  flushPendingLocEdits(notifyCx: KeepCx | Record<string, any> | null = null): void {
+    if (!this._pendingLocEdits || this._pendingLocEdits.size === 0) return;
+    const entries = [...this._pendingLocEdits.entries()];
+    this._pendingLocEdits.clear();
+    for (const [key, entry] of entries) {
+      entry.cancel?.();
+      updateMachineSettings(entry.targetMachine, { [key]: entry.value });
+    }
+    notifyCx?.notify?.();
+  }
+
   selectTargetMachine(machineName: string | null, cx: KeepCx | null = null): void {
+    this.flushPendingLocEdits();
     this.targetMachine = machineName || null;
     this.browsingLoc = null;
     this.syncLocationInputsForMachine();
@@ -299,9 +327,8 @@ export default class KeepSettings extends View {
   }
 
   close(): void {
+    this.flushPendingLocEdits();
     this._closed = true;
-    for (const cancel of this._locInputTimers?.values() || []) cancel?.();
-    this._locInputTimers?.clear();
     this._scope?.close();
     this._scope = null;
     this.projectsDirInput?.release();
@@ -365,6 +392,7 @@ export default class KeepSettings extends View {
     val: string | null | undefined,
     cx: KeepCx | null = null
   ): void {
+    this.cancelPendingLocEdit(key);
     const clean = String(val || "").trim();
     updateMachineSettings(this.targetMachine, { [key]: clean });
     this._syncingLocInputs = true;
@@ -462,6 +490,7 @@ export default class KeepSettings extends View {
                   size: "xs",
                   flush: true,
                   onClick: (_e, c2) => {
+                    this.cancelPendingLocEdit();
                     resetMachineSettings(this.targetMachine);
                     this.syncLocationInputsForMachine();
                     c2?.notify?.();
@@ -1197,6 +1226,7 @@ export default class KeepSettings extends View {
           resetAction: isMod
             ? (_e, c2) => {
                 if (this.targetMachine) {
+                  this.cancelPendingLocEdit(key);
                   resetMachineSettings(this.targetMachine, key);
                   this.syncLocationInputsForMachine();
                   (c2 || cx)?.notify?.();

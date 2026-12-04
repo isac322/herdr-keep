@@ -418,12 +418,25 @@ export default class KeepSidebar extends View {
     this.topScroll = null;
     for (const handle of Object.values(this.shelfScrolls || {})) handle?.release?.();
     this.shelfScrolls = {};
-    for (const cancels of this._moveTimers?.values() || []) {
+    this.clearMoves();
+    this._motionPrev = null;
+  }
+
+  cancelMove(tabId: string): void {
+    const cancels = this._moveTimers?.get(tabId);
+    if (cancels) {
+      this._moveTimers.delete(tabId);
+      for (const cancel of cancels) cancel?.();
+    }
+    this._moves?.delete(tabId);
+  }
+
+  clearMoves(): void {
+    for (const cancels of [...(this._moveTimers?.values() || [])]) {
       for (const cancel of cancels) cancel?.();
     }
     this._moveTimers?.clear();
     this._moves?.clear();
-    this._motionPrev = null;
   }
 
   syncWorkingTimer(workingItems: ClassifiedThread[], now: number, cx: Context) {
@@ -1656,7 +1669,7 @@ export default class KeepSidebar extends View {
     if (isSidebarHidden()) {
       this.syncWorkingTimer([], now, cx);
       this._motionPrev = null;
-      this._moves.clear();
+      this.clearMoves();
       return div();
     }
 
@@ -2455,7 +2468,7 @@ export default class KeepSidebar extends View {
     ].join("|");
     if (useFlowTop || checking()) {
       this._motionPrev = null;
-      this._moves.clear();
+      this.clearMoves();
     } else {
       // Container geometry this frame, from the live scroll offsets.
       const canMeasure = typeof this.topScroll?.offset === "function";
@@ -2517,7 +2530,7 @@ export default class KeepSidebar extends View {
       }
 
       const ctxSame = motionCtx === this._motionCtx;
-      if (!ctxSame) this._moves.clear();
+      if (!ctxSame) this.clearMoves();
       // Last frame's rows, placed where they were on screen just before this layout: in last
       // frame's viewport, moved by any native scrolling since (scrolling repaints without a
       // render). An empty last frame is a baseline only after rows were seen once (not at startup).
@@ -2554,14 +2567,14 @@ export default class KeepSidebar extends View {
       // Moves follow this frame's layout. A move whose row went somewhere else since it was
       // planned (or an exit whose row came back) is dropped rather than finished in the wrong
       // place, and so is a flight whose destination can no longer be measured.
-      for (const [tabId, move] of this._moves) {
+      for (const [tabId, move] of [...this._moves]) {
         const latest = slots.get(tabId);
         if (move.kind === "exit") {
-          if (latest) this._moves.delete(tabId);
+          if (latest) this.cancelMove(tabId);
         } else if (!latest || latest.container !== move.to?.container || latest.hidden !== move.to?.hidden) {
-          this._moves.delete(tabId);
+          this.cancelMove(tabId);
         } else if (move.kind === "glide" && move.step < 3 && latest.unmeasured) {
-          this._moves.delete(tabId);
+          this.cancelMove(tabId);
         } else {
           move.to = latest;
           move.toItem = slotItems.get(tabId) ?? move.toItem;

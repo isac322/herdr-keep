@@ -490,8 +490,7 @@ impl LiveTerminalForest {
         }
 
         let mut new_last_seen: HashMap<String, ChildAgentView> = HashMap::new();
-        let proj_index =
-            (!snap.terminals.is_empty()).then(|| ProjectLookupIndex::new(projects, git_cache));
+        let mut proj_index: Option<ProjectLookupIndex> = None;
 
         for term in snap.terminals.values() {
             // Standalone / promoted pane terminals belong to their own tab, not as sub-agent tabs.
@@ -565,14 +564,18 @@ impl LiveTerminalForest {
             let status = effective_terminal_status(term, None);
             let branch = resolve_git_branch(&child_cwd, git_cache)
                 .or_else(|| term.labels.get("git.branch").cloned());
-            let project_name = proj_index.as_ref().and_then(|idx| {
-                idx.resolve_for_cwd(
-                    &child_cwd,
-                    child_common.as_deref(),
-                    child_proj_id.as_deref(),
-                    child_cwd_canon.as_deref(),
-                )
-            });
+            let project_name = if child_cwd.is_empty() {
+                None
+            } else {
+                proj_index
+                    .get_or_insert_with(|| ProjectLookupIndex::new(projects, git_cache))
+                    .resolve_for_cwd(
+                        &child_cwd,
+                        child_common.as_deref(),
+                        child_proj_id.as_deref(),
+                        child_cwd_canon.as_deref(),
+                    )
+            };
             let view = ChildAgentView {
                 address: term.address.clone(),
                 parent: Some(parent_addr.clone()),

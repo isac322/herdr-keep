@@ -46,6 +46,126 @@ pub(crate) async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+fn is_idempotent_core_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "hello" | "machine.list" | "terminal.list" | "terminal.get" | "terminal.read" | "doc.get"
+    )
+}
+
+#[derive(Default)]
+struct TermBgState {
+    need_all: bool,
+    need_machines: bool,
+    fetch_addrs: BTreeMap<String, (u64, u64)>,
+    closed: bool,
+}
+
+/// Lossless coalescing background work queue for `run_terminal_subscription`.
+/// Unlike a bounded channel that drops `RefreshAll` when `try_send` overflows, full refreshes and
+/// per-terminal fetches coalesce in state and cap `fetch_addrs` by upgrading to `need_all`.
+type TermBgWork = (bool, bool, Vec<(String, (u64, u64))>);
+
+struct TermBgQueue {
+    state: std::sync::Mutex<TermBgState>,
+    notify: tokio::sync::Notify,
+}
+
+impl TermBgQueue {
+    const MAX_PENDING_FETCHES: usize = 128;
+
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(TermBgState::default()),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn enqueue_refresh_all(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.need_all = true;
+        st.fetch_addrs.clear();
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    fn enqueue_refresh_machines(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.need_machines = true;
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    fn enqueue_fetch_terminal(&self, addr: &str, rev: (u64, u64)) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.need_all {
+            return;
+        }
+        if st.fetch_addrs.len() >= Self::MAX_PENDING_FETCHES && !st.fetch_addrs.contains_key(addr) {
+            st.need_all = true;
+            st.fetch_addrs.clear();
+        } else {
+            st.fetch_addrs.insert(addr.to_string(), rev);
+        }
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    fn poll_take(&self) -> Result<Option<TermBgWork>, ()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.need_all && !st.need_machines && st.fetch_addrs.is_empty() {
+            return if st.closed { Err(()) } else { Ok(None) };
+        }
+        let need_all = std::mem::take(&mut st.need_all);
+        let need_machines = std::mem::take(&mut st.need_machines);
+        let fetches: Vec<(String, (u64, u64))> =
+            std::mem::take(&mut st.fetch_addrs).into_iter().collect();
+        Ok(Some((need_all, need_machines, fetches)))
+    }
+
+    async fn take_next(&self) -> Option<TermBgWork> {
+        loop {
+            let notified = self.notify.notified();
+            match self.poll_take() {
+                Ok(Some(work)) => return Some(work),
+                Ok(None) => notified.await,
+                Err(()) => return None,
+            }
+        }
+    }
+}
+
+struct TermBgCloseGuard(Arc<TermBgQueue>);
+
+impl Drop for TermBgCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+async fn apply_fetched_terminal_if_current(
+    client: &CoreClient,
+    addr: &str,
+    term: CoreTerminal,
+    expected_rev: (u64, u64),
+) -> bool {
+    let mut guard = client.snapshot.write().await;
+    if client.terminal_rev(addr) != expected_rev {
+        return false;
+    }
+    Arc::make_mut(&mut *guard)
+        .terminals
+        .insert(term.address.clone(), term);
+    true
+}
+
 fn spawn_core_line_reader(
     mut reader: BufReader<LocalClientReadHalf>,
 ) -> mpsc::Receiver<Result<String, String>> {
@@ -218,6 +338,9 @@ pub struct CoreClient {
     push_commands: std::sync::Mutex<HashMap<String, (i64, Option<i64>)>>,
     /// Last title each terminal reported: a repeated title (a reconnect replaying state) is not a new command.
     last_titles: std::sync::Mutex<HashMap<String, String>>,
+    /// Monotonic `(epoch, per-address revision)` incremented whenever `snapshot.terminals` is replaced
+    /// wholesale or updated for a terminal so delayed detached fetches cannot resurrect stale state.
+    terminal_revs: std::sync::Mutex<(u64, HashMap<String, u64>)>,
 }
 
 /// Whether a foreground argv or the words of a shell title (the typed command line, with `;` standing for any
@@ -423,7 +546,25 @@ impl CoreClient {
             control_updates,
             push_commands: std::sync::Mutex::new(HashMap::new()),
             last_titles: std::sync::Mutex::new(HashMap::new()),
+            terminal_revs: std::sync::Mutex::new((0, HashMap::new())),
         })
+    }
+
+    fn bump_terminal_epoch(&self) {
+        let mut revs = self.terminal_revs.lock().unwrap_or_else(|e| e.into_inner());
+        revs.0 = revs.0.saturating_add(1);
+        revs.1.clear();
+    }
+
+    fn bump_terminal_rev(&self, addr: &str) {
+        let mut revs = self.terminal_revs.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = revs.1.entry(addr.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn terminal_rev(&self, addr: &str) -> (u64, u64) {
+        let revs = self.terminal_revs.lock().unwrap_or_else(|e| e.into_inner());
+        (revs.0, revs.1.get(addr).copied().unwrap_or(0))
     }
 
     fn send_update(&self, update: CoreUpdate) {
@@ -535,8 +676,11 @@ impl CoreClient {
                     *guard = Some(conn);
                     Err(msg)
                 }
-                Err(RpcCallError::Transport(_)) => {
+                Err(RpcCallError::Transport(msg)) => {
                     drop(conn);
+                    if !is_idempotent_core_rpc(method) {
+                        return Err(msg);
+                    }
                     let mut fresh = RpcConn::connect(&self.sock_path).await?;
                     let val = fresh
                         .call(method, params)
@@ -620,6 +764,7 @@ impl CoreClient {
                 snap.connected = true;
                 if let Some(term_map) = term_map_opt {
                     snap.terminals = term_map;
+                    self.bump_terminal_epoch();
                     self.close_push_commands(
                         snap.terminals
                             .values()
@@ -909,6 +1054,7 @@ impl CoreClient {
             Arc::make_mut(&mut *guard)
                 .terminals
                 .insert(address.clone(), parsed);
+            self.bump_terminal_rev(&address);
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
             address: address.clone(),
@@ -961,6 +1107,7 @@ impl CoreClient {
                     entry.app.clear();
                     entry.agent = entry.program.clone();
                 }
+                self.bump_terminal_rev(terminal);
             }
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
@@ -980,6 +1127,7 @@ impl CoreClient {
             let mut guard = self.snapshot.write().await;
             if let Some(t) = Arc::make_mut(&mut *guard).terminals.get_mut(terminal) {
                 t.keep = Some(keep);
+                self.bump_terminal_rev(terminal);
             }
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
@@ -995,6 +1143,7 @@ impl CoreClient {
         {
             let mut guard = self.snapshot.write().await;
             Arc::make_mut(&mut *guard).terminals.remove(terminal);
+            self.bump_terminal_rev(terminal);
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
             address: terminal.to_string(),
@@ -1021,6 +1170,7 @@ impl CoreClient {
             let mut guard = self.snapshot.write().await;
             if let Some(entry) = Arc::make_mut(&mut *guard).terminals.get_mut(terminal) {
                 merge_labels(&mut entry.labels, &label_map, false);
+                self.bump_terminal_rev(terminal);
             }
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
@@ -1169,6 +1319,7 @@ async fn run_terminal_subscription(
         snap.connected = true;
         if let Some(term_map) = parsed_terminals {
             snap.terminals = term_map;
+            client.bump_terminal_epoch();
             // A (re)connect may have missed events and replays the current titles: rebaseline.
             client.close_push_commands(
                 snap.terminals
@@ -1189,50 +1340,28 @@ async fn run_terminal_subscription(
     }
     client.send_update(CoreUpdate::Synced);
 
-    #[derive(Clone, Debug)]
-    enum TermBgCmd {
-        RefreshAll,
-        RefreshMachines,
-        FetchTerminal(String),
-    }
-
-    let (bg_tx, mut bg_rx) = mpsc::channel::<TermBgCmd>(64);
+    let bg_queue = TermBgQueue::new();
+    let _bg_close_guard = TermBgCloseGuard(Arc::clone(&bg_queue));
+    let bg_worker_queue = Arc::clone(&bg_queue);
     let bg_client = Arc::clone(client);
     tokio::spawn(async move {
-        while let Some(cmd) = bg_rx.recv().await {
-            let mut need_all = matches!(cmd, TermBgCmd::RefreshAll);
-            let mut need_machines = matches!(cmd, TermBgCmd::RefreshMachines);
-            let mut fetch_addrs = Vec::new();
-            if let TermBgCmd::FetchTerminal(addr) = cmd {
-                fetch_addrs.push(addr);
-            }
-            while let Ok(more) = bg_rx.try_recv() {
-                match more {
-                    TermBgCmd::RefreshAll => need_all = true,
-                    TermBgCmd::RefreshMachines => need_machines = true,
-                    TermBgCmd::FetchTerminal(addr) => {
-                        if !fetch_addrs.contains(&addr) {
-                            fetch_addrs.push(addr);
-                        }
-                    }
-                }
-            }
+        while let Some((need_all, need_machines, fetch_reqs)) = bg_worker_queue.take_next().await {
             if need_all {
                 let _ = bg_client.refresh_all().await;
             } else if need_machines {
                 let _ = bg_client.refresh_machines().await;
             }
-            for addr in fetch_addrs {
+            for (addr, expected_rev) in fetch_reqs {
                 if let Ok(tval) = bg_client.get_terminal(&addr).await {
                     let raw = tval.get("terminal").unwrap_or(&tval);
                     if let Some(t) = parse_terminal(raw) {
-                        let mut guard = bg_client.snapshot.write().await;
-                        Arc::make_mut(&mut *guard)
-                            .terminals
-                            .insert(t.address.clone(), t);
+                        if apply_fetched_terminal_if_current(&bg_client, &addr, t, expected_rev)
+                            .await
+                        {
+                            bg_client.send_update(CoreUpdate::TerminalChanged { address: addr });
+                        }
                     }
                 }
-                bg_client.send_update(CoreUpdate::TerminalChanged { address: addr });
             }
         }
     });
@@ -1250,7 +1379,7 @@ async fn run_terminal_subscription(
                 }
             }
             _ = machine_poll.tick() => {
-                let _ = bg_tx.try_send(TermBgCmd::RefreshMachines);
+                bg_queue.enqueue_refresh_machines();
             }
             maybe_line = line_rx.recv() => {
                 let raw = match maybe_line {
@@ -1274,16 +1403,16 @@ async fn run_terminal_subscription(
                             continue;
                         }
                         if kind == "missed" {
-                            let _ = bg_tx.try_send(TermBgCmd::RefreshAll);
+                            bg_queue.enqueue_refresh_all();
                             continue;
                         }
                         if apply_terminal_event_to_snapshot_with_fetcher(client, params, Some(&|addr: &str| {
-                            let _ = bg_tx.try_send(TermBgCmd::FetchTerminal(addr.to_string()));
+                            bg_queue.enqueue_fetch_terminal(addr, client.terminal_rev(addr));
                         })).await {
                             continue;
                         }
                         if kind == "machine" || kind.starts_with("machine.") {
-                            let _ = bg_tx.try_send(TermBgCmd::RefreshMachines);
+                            bg_queue.enqueue_refresh_machines();
                         }
                     }
                 } else if method == "missed" {
@@ -1298,6 +1427,7 @@ async fn run_terminal_subscription(
                             let mut guard = client.snapshot.write().await;
                             let snap = Arc::make_mut(&mut *guard);
                             snap.terminals = term_map;
+                            client.bump_terminal_epoch();
                             client.close_push_commands(
                                 snap.terminals
                                     .values()
@@ -1306,7 +1436,7 @@ async fn run_terminal_subscription(
                         }
                         client.send_update(CoreUpdate::Synced);
                     } else {
-                        let _ = bg_tx.try_send(TermBgCmd::RefreshAll);
+                        bg_queue.enqueue_refresh_all();
                     }
                 }
             }
@@ -1586,6 +1716,7 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                     let snap = Arc::make_mut(&mut *guard);
                     if kind == "removed" || kind == "lost" {
                         snap.terminals.remove(&addr);
+                        client.bump_terminal_rev(&addr);
                         None
                     } else {
                         let cmp = if kind == "title" {
@@ -1599,6 +1730,7 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                             None
                         };
                         snap.terminals.insert(addr.clone(), t);
+                        client.bump_terminal_rev(&addr);
                         cmp
                     }
                 };
@@ -1621,6 +1753,7 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                 {
                     let mut guard = client.snapshot.write().await;
                     Arc::make_mut(&mut *guard).terminals.remove(addr);
+                    client.bump_terminal_rev(addr);
                 }
                 let _ = client.updates.send(CoreUpdate::TerminalChanged {
                     address: addr.to_string(),
@@ -1638,6 +1771,7 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                     Arc::make_mut(&mut *guard)
                         .terminals
                         .insert(addr.to_string(), v);
+                    client.bump_terminal_rev(addr);
                     drop(guard);
                     let _ = client.updates.send(CoreUpdate::TerminalChanged {
                         address: addr.to_string(),
@@ -1856,6 +1990,7 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                 }
                 let title_cmp =
                     prev_title.map(|prev_t| (prev_t, entry.title.clone(), entry.cwd.clone()));
+                client.bump_terminal_rev(addr);
                 drop(guard);
                 let skip_title_notify = title_cmp.is_some_and(|(prev_t, cur_t, cwd)| {
                     cur_t == prev_t
@@ -1875,9 +2010,11 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
 
             if let Some(rec) = data.and_then(|d| d.get("record")).and_then(parse_terminal) {
                 let mut guard = client.snapshot.write().await;
+                let rec_addr = rec.address.clone();
                 Arc::make_mut(&mut *guard)
                     .terminals
-                    .insert(rec.address.clone(), rec);
+                    .insert(rec_addr.clone(), rec);
+                client.bump_terminal_rev(&rec_addr);
                 drop(guard);
                 let _ = client.updates.send(CoreUpdate::TerminalChanged {
                     address: addr.to_string(),
@@ -1889,19 +2026,21 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                 enqueue_fetch(addr);
                 return true;
             }
+            let expected_rev = client.terminal_rev(addr);
+            let mut applied = false;
             if let Ok(tval) = client.get_terminal(addr).await {
                 let raw = tval.get("terminal").unwrap_or(&tval);
                 if let Some(t) = parse_terminal(raw) {
-                    let mut guard = client.snapshot.write().await;
-                    Arc::make_mut(&mut *guard)
-                        .terminals
-                        .insert(t.address.clone(), t);
+                    applied =
+                        apply_fetched_terminal_if_current(client, addr, t, expected_rev).await;
                 }
             }
-            client.send_update(CoreUpdate::TerminalChanged {
-                address: addr.to_string(),
-            });
-            return true;
+            if applied {
+                client.send_update(CoreUpdate::TerminalChanged {
+                    address: addr.to_string(),
+                });
+            }
+            return applied;
         }
     }
 
@@ -3444,5 +3583,139 @@ mod tests {
             "transient machine.list error must preserve previously known machines"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn non_idempotent_rpc_not_replayed_while_idempotent_read_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "rpc-retry.sock");
+        let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let drop_first_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let calls_srv = Arc::clone(&calls);
+        let drop_read_srv = Arc::clone(&drop_first_read);
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let calls_c = Arc::clone(&calls_srv);
+                let drop_c = Arc::clone(&drop_read_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        calls_c.lock().unwrap().push(method.to_string());
+                        if method == "terminal.run" {
+                            // Simulate server having received `terminal.run` and then dying before replying.
+                            break;
+                        }
+                        if method == "machine.list"
+                            && drop_c.swap(false, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            break;
+                        }
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "id": id, "ok": true, "result": { "core": { "id": "core-retry" } } })
+                            }
+                            "machine.list" => {
+                                json!({ "id": id, "ok": true, "result": { "machines": [] } })
+                            }
+                            _ => json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        // Idempotent read must reconnect and retry once.
+        let read_res = client.call_rpc("machine.list", json!({})).await;
+        assert!(read_res.is_ok(), "idempotent read should succeed on retry");
+        // Non-idempotent mutation must NOT be replayed after transport failure.
+        let run_err = client
+            .call_rpc("terminal.run", json!({ "line": "echo hi" }))
+            .await
+            .expect_err("terminal.run EOF must fail without replay");
+        assert!(run_err.contains("EOF"));
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|m| m.as_str() == "machine.list")
+                .count(),
+            2,
+            "idempotent read should have been attempted twice: {recorded:?}"
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|m| m.as_str() == "terminal.run")
+                .count(),
+            1,
+            "non-idempotent terminal.run must never be replayed: {recorded:?}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_terminal_fetch_discarded_after_removal_and_queue_preserves_resync() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = CoreClient::new(dir.path().join("unused.sock"));
+
+        // 1. Capture revision before removal, then remove via subscription event.
+        let rev_before = client.terminal_rev("t-race");
+        let removed_ev = json!({
+            "type": "removed",
+            "terminal": "t-race"
+        });
+        assert!(apply_terminal_event_to_snapshot_with_fetcher(&client, &removed_ev, None).await);
+        let stale_term = CoreTerminal {
+            address: "t-race".into(),
+            title: "stale".into(),
+            ..Default::default()
+        };
+        assert!(
+            !apply_fetched_terminal_if_current(&client, "t-race", stale_term, rev_before).await,
+            "delayed terminal.get must not resurrect concurrently removed terminal"
+        );
+        assert!(!client.snapshot().await.terminals.contains_key("t-race"));
+
+        // 2. Same check across wholesale snapshot epoch replacement.
+        let rev_epoch0 = client.terminal_rev("t-ep");
+        {
+            let mut guard = client.snapshot.write().await;
+            Arc::make_mut(&mut *guard).terminals.clear();
+            client.bump_terminal_epoch();
+        }
+        let stale_epoch_term = CoreTerminal {
+            address: "t-ep".into(),
+            ..Default::default()
+        };
+        assert!(
+            !apply_fetched_terminal_if_current(&client, "t-ep", stale_epoch_term, rev_epoch0).await
+        );
+
+        // 3. Coalescing queue must never drop RefreshAll under >64 pending fetches.
+        let q = TermBgQueue::new();
+        for i in 0..80 {
+            q.enqueue_fetch_terminal(&format!("t-{i}"), (0, 0));
+        }
+        q.enqueue_refresh_all();
+        let (need_all, need_machines, fetches) = q.take_next().await.unwrap();
+        assert!(need_all, "RefreshAll must never be dropped");
+        assert!(!need_machines);
+        assert!(fetches.is_empty());
     }
 }

@@ -192,6 +192,7 @@ pub struct Hub {
     pub events: EventBus,
     pub tab_locks: Arc<TabLockRegistry>,
     local_core_id: RwLock<String>,
+    local_core_id_tx: watch::Sender<String>,
     cid_holder: Arc<std::sync::RwLock<String>>,
     scheduler_notify: Arc<Notify>,
     peer_conns: Mutex<BTreeMap<String, PeerConnection>>,
@@ -241,6 +242,8 @@ impl Hub {
             Arc::new(move || cid_holder_git.read().unwrap().clone()),
         );
 
+        let (local_core_id_tx, _) = watch::channel(initial_cid.clone());
+
         let hub = Arc::new(Self {
             paths: paths.clone(),
             store: Arc::clone(&store),
@@ -249,6 +252,7 @@ impl Hub {
             events: events.clone(),
             tab_locks: Arc::clone(&tab_locks),
             local_core_id: RwLock::new(initial_cid.clone()),
+            local_core_id_tx,
             cid_holder: Arc::clone(&cid_holder),
             scheduler_notify: Arc::clone(&scheduler_notify),
             peer_conns: Mutex::new(BTreeMap::new()),
@@ -306,7 +310,15 @@ impl Hub {
                                 if let Some(ref cid) = cs.core_id {
                                     if let Ok(resolved) = hub_peer_mgr.store.ensure_local_core_id(Some(cid)) {
                                         *hub_peer_mgr.cid_holder.write().unwrap() = resolved.clone();
-                                        *hub_peer_mgr.local_core_id.write().await = resolved;
+                                        *hub_peer_mgr.local_core_id.write().await = resolved.clone();
+                                        hub_peer_mgr.local_core_id_tx.send_if_modified(|cur| {
+                                            if *cur != resolved {
+                                                *cur = resolved.clone();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
                                     }
                                 }
                                 hub_peer_mgr.reconcile_peers().await;
@@ -359,6 +371,24 @@ impl Hub {
 
     pub async fn local_core_id(&self) -> String {
         self.local_core_id.read().await.clone()
+    }
+
+    pub fn subscribe_local_core_id(&self) -> watch::Receiver<String> {
+        self.local_core_id_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_local_core_id_for_test(&self, resolved: String) {
+        *self.cid_holder.write().unwrap() = resolved.clone();
+        *self.local_core_id.write().await = resolved.clone();
+        self.local_core_id_tx.send_if_modified(|cur| {
+            if *cur != resolved {
+                *cur = resolved.clone();
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn shutdown(&self) {
@@ -4336,6 +4366,7 @@ impl Hub {
         events: EventBus,
     ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let (local_core_id_tx, _) = watch::channel("core-local".to_string());
         Self {
             paths,
             store,
@@ -4344,6 +4375,7 @@ impl Hub {
             events,
             tab_locks: Arc::new(TabLockRegistry::new()),
             local_core_id: RwLock::new("core-local".into()),
+            local_core_id_tx,
             cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
             scheduler_notify: Arc::new(Notify::new()),
             peer_conns: Mutex::new(BTreeMap::new()),
@@ -4730,6 +4762,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut paths = DaemonPaths::resolve(Some("test"), Some(0));
         paths.app_home = tmp.path().to_path_buf();
+        let (local_core_id_tx, _) = watch::channel("core-local".to_string());
         let hub = Arc::new(Hub {
             paths,
             store: Arc::clone(&store),
@@ -4738,6 +4771,7 @@ mod tests {
             events,
             tab_locks: Arc::new(TabLockRegistry::new()),
             local_core_id: RwLock::new("core-local".into()),
+            local_core_id_tx,
             cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
             scheduler_notify: Arc::new(Notify::new()),
             peer_conns: Mutex::new(BTreeMap::new()),
@@ -4836,6 +4870,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut paths = DaemonPaths::resolve(Some("test"), Some(0));
         paths.app_home = tmp.path().to_path_buf();
+        let (local_core_id_tx, _) = watch::channel("core-local".to_string());
         let hub = Arc::new(Hub {
             paths,
             store: Arc::clone(&store),
@@ -4844,6 +4879,7 @@ mod tests {
             events,
             tab_locks: Arc::new(TabLockRegistry::new()),
             local_core_id: RwLock::new("core-local".into()),
+            local_core_id_tx,
             cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
             scheduler_notify: Arc::new(Notify::new()),
             peer_conns: Mutex::new(BTreeMap::new()),
