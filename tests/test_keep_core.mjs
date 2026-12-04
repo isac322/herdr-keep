@@ -6891,6 +6891,245 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         Date.now = realDateNow;
       }
     }
+
+    // QA-17 (haechibot P2 #1a): Switch away to tb-other, then RETURN to tb-det while tb-det is still in spaces(), then remove tb-det -> selects parentTab
+    {
+      let releaseRpc;
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                  "tb-other": { id: "tb-other", spaceId: "sp1", title: "Other" },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          await new Promise((r) => {
+            releaseRpc = r;
+          });
+          return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-other" }), mkTab({ id: "tb-parent" }), mkTab({ id: "tb-det" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      const pending = core.reattachThread("tb-det");
+      await new Promise((r) => setTimeout(r, 15));
+      // Switch away to tb-other
+      host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      // Return to tb-det while still listed
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      // Remove tb-det and bounce to tb-other
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-other" }), mkTab({ id: "tb-parent" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      host.runs.length = 0;
+      releaseRpc();
+      assert.equal(await pending, true);
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+        "returning to detached tab before removal clears switch-away latch and selects parentTab"
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-18 (haechibot note): Fallback renders first after removal, then user natively switches to tb-other before RPC reply -> preserves tb-other
+    {
+      let releaseRpc;
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-fb": { id: "tb-fb", spaceId: "sp1", title: "Fallback" },
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                  "tb-other": { id: "tb-other", spaceId: "sp1", title: "Other" },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          await new Promise((r) => {
+            releaseRpc = r;
+          });
+          return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [
+            mkTab({ id: "tb-fb" }),
+            mkTab({ id: "tb-parent" }),
+            mkTab({ id: "tb-det" }),
+            mkTab({ id: "tb-other" }),
+          ],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      const pending = core.reattachThread("tb-det");
+      await new Promise((r) => setTimeout(r, 15));
+      // Automatic fallback lands on tb-fb first
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-fb" }), mkTab({ id: "tb-parent" }), mkTab({ id: "tb-other" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-fb", pane: "p-fb" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      // User natively switches from tb-fb to tb-other before RPC resolves
+      host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      host.runs.length = 0;
+      releaseRpc();
+      assert.equal(await pending, true);
+      assert.equal(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+        false,
+        "native move after automatic fallback preserves user selection"
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-19 (haechibot note): Legacy v0.2.1 terminal mismatch follows pane-less ancestor's herdr.tab label
+    {
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {},
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+              "core-peer": {
+                machine: "qa-peer",
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent-a": { id: "tb-parent-a", spaceId: "sp-p", title: "Parent A" },
+                  "tb-parent-b": { id: "tb-parent-b", spaceId: "sp-p", title: "Parent B" },
+                  "tb-det": { id: "tb-det", spaceId: "sp-p", title: "Detached" },
+                },
+                liveViews: {
+                  "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent-b", detachedTerminal: "t-det-2" },
+                },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [
+              {
+                core_id: "core-peer",
+                name: "qa-peer",
+                target: "qa-peer",
+                via: false,
+                state: "connected",
+                protocol_mismatch: false,
+              },
+            ],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          return { reattached: true, terminal: "t-det-1" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "qa-peer/sp-p",
+          name: "peer-repo",
+          folder: "/tmp/peer",
+          machine: "qa-peer",
+          tabs: [
+            mkTab({ id: "qa-peer/tb-parent-a" }),
+            mkTab({ id: "qa-peer/tb-parent-b" }),
+            mkTab({ id: "qa-peer/tb-det" }),
+          ],
+        },
+      ];
+      host.panes = [
+        { pane: "qa-peer/p-pb", tab: "qa-peer/tb-parent-b", terminal: "qa-peer/t-pb" },
+        { pane: "qa-peer/p-d1", tab: "qa-peer/tb-det", terminal: "qa-peer/t-det-1" },
+        { pane: "qa-peer/p-d2", tab: "qa-peer/tb-det", terminal: "qa-peer/t-det-2" },
+      ];
+      host.terminals = [
+        // Pane-less ancestor t-anc-a with no parent, identified only via herdr.tab label
+        { address: "qa-peer/t-anc-a", labels: { "herdr.tab": "tb-parent-a" } },
+        { address: "qa-peer/t-pb" },
+        { address: "qa-peer/t-det-1", parent: "qa-peer/t-anc-a" },
+        { address: "qa-peer/t-det-2", parent: "qa-peer/t-pb" },
+      ];
+      host.focused = { space: "qa-peer/sp-p", tab: "qa-peer/tb-det", pane: "qa-peer/p-d1" };
+      host.runs.length = 0;
+      assert.equal(await core.reattachThread("qa-peer/tb-det"), true);
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-parent-a"),
+        "legacy v0.2.1 terminal mismatch resolves pane-less ancestor via herdr.tab label"
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
   } finally {
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;

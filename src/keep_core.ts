@@ -2031,12 +2031,14 @@ export function reconcileFocusRetain(
   const track = trackObservedFocus(activeFocused, allSpaces, curPanes, curTerms);
   if (_reattachingTabs.size > 0 && activeFocused?.tab) {
     for (const flight of _reattachingTabs.values()) {
-      if (flight.userSwitchedAway) continue;
-      if (activeFocused.tab === flight.tabId || activeFocused.tab === flight.metaKey) continue;
       const sourceInSpaces = allSpaces.some((sp) =>
         sp.tabs?.some((tb: any) => tb.id === flight.tabId || tb.id === flight.metaKey)
       );
       if (sourceInSpaces) {
+        flight.userSwitchedAway = activeFocused.tab !== flight.tabId && activeFocused.tab !== flight.metaKey;
+      } else if (flight.fallbackTab === null) {
+        flight.fallbackTab = activeFocused.tab;
+      } else if (activeFocused.tab !== flight.fallbackTab) {
         flight.userSwitchedAway = true;
       }
     }
@@ -2136,6 +2138,7 @@ type ReattachFlight = {
   tabId: string;
   metaKey: string;
   startedAt: number;
+  fallbackTab: string | null;
   userSwitchedAway: boolean;
 };
 const _resumingTabs = new Map<string, number>();
@@ -7677,9 +7680,16 @@ function resolveLegacyParentTabFromSnapshot(
   detachedTabId: string,
   detachedMetaKey: string,
   machine: string | null,
+  preSpaces: any[],
   prePanes: any[],
   preTerms: any[]
 ): string | null {
+  const liveTabIds = new Set<string>();
+  for (const sp of preSpaces) {
+    for (const tb of sp?.tabs || []) {
+      if (tb?.id) liveTabIds.add(tb.id);
+    }
+  }
   const termByAddr = new Map<string, any>();
   for (const t of preTerms) {
     if (t?.address) termByAddr.set(t.address, t);
@@ -7699,16 +7709,24 @@ function resolveLegacyParentTabFromSnapshot(
   while (cur && !visited.has(cur)) {
     visited.add(cur);
     const ownerTab = tabByTerm.get(cur);
-    if (ownerTab && ownerTab !== detachedTabId && ownerTab !== detachedMetaKey) {
-      return ownerTab;
+    if (ownerTab) {
+      return ownerTab !== detachedTabId && ownerTab !== detachedMetaKey && liveTabIds.has(ownerTab) ? ownerTab : null;
     }
     const rec = termByAddr.get(cur);
-    cur =
-      typeof rec?.parent === "string" && rec.parent
-        ? machine
-          ? remoteScopedTabKey(machine, rec.parent)
-          : rec.parent
-        : null;
+    if (!rec) return null;
+    if (typeof rec.parent === "string" && rec.parent) {
+      cur = machine ? remoteScopedTabKey(machine, rec.parent) : rec.parent;
+      continue;
+    }
+    const rawTabLbl =
+      typeof rec.labels?.["herdr.tab"] === "string" && rec.labels["herdr.tab"] ? rec.labels["herdr.tab"] : null;
+    if (rawTabLbl) {
+      const scopedTab = machine ? remoteScopedTabKey(machine, rawTabLbl) : rawTabLbl;
+      if (scopedTab !== detachedTabId && scopedTab !== detachedMetaKey && liveTabIds.has(scopedTab)) {
+        return scopedTab;
+      }
+    }
+    return null;
   }
   return null;
 }
@@ -7766,10 +7784,11 @@ export async function reattachThread(
       ? remoteScopedTabKey(machine, rawFallbackDetTerm)
       : rawFallbackDetTerm
     : null;
+  const preSpaces = typeof spaces === "function" ? spaces() : [];
   const prePanes = typeof panes === "function" ? panes() : [];
   const preTerms = typeof terminals === "function" ? terminals() : [];
 
-  const flight: ReattachFlight = { tabId, metaKey, startedAt, userSwitchedAway: false };
+  const flight: ReattachFlight = { tabId, metaKey, startedAt, fallbackTab: null, userSwitchedAway: false };
   _reattachingTabs.set(metaKey, flight);
   if (tabId !== metaKey) _reattachingTabs.set(tabId, flight);
   markKeepDocWrite({ machine });
@@ -7793,7 +7812,15 @@ export async function reattachThread(
       if (!movedTerminal || !fallbackDetachedTerminal || movedTerminal === fallbackDetachedTerminal) {
         parentTab = fallbackParentTab;
       } else {
-        parentTab = resolveLegacyParentTabFromSnapshot(movedTerminal, tabId, metaKey, machine, prePanes, preTerms);
+        parentTab = resolveLegacyParentTabFromSnapshot(
+          movedTerminal,
+          tabId,
+          metaKey,
+          machine,
+          preSpaces,
+          prePanes,
+          preTerms
+        );
       }
     }
 

@@ -3316,6 +3316,11 @@ pub(crate) fn scrub_doc_after_tab_removed(
     );
 }
 
+fn tab_machine_prefix(id: &str) -> Option<&str> {
+    let idx = id.find('/')?;
+    (idx > 0).then_some(&id[..idx])
+}
+
 pub(crate) fn scrub_doc_after_tab_removed_with_focus(
     val: &mut Value,
     removed_tab_id: &str,
@@ -3326,6 +3331,7 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
     let bare_tab = normalize_tab_id(removed_tab_id);
     let preferred_target = preferred_focus_tab.and_then(|pref| {
         let pref_bare = normalize_tab_id(pref);
+        let pref_machine = tab_machine_prefix(pref);
         let spaces = val.get("spaces")?.as_array()?;
         for sp in spaces {
             let Some(sp_id) = sp.get("id").and_then(|v| v.as_str()) else {
@@ -3334,14 +3340,31 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
             if let Some(tabs) = sp.get("tabs").and_then(|v| v.as_array()) {
                 for tb in tabs {
                     if let Some(tid) = tb.get("id").and_then(|v| v.as_str()) {
-                        if tid == pref || normalize_tab_id(tid) == pref_bare {
+                        if tid == pref {
                             return Some((sp_id.to_string(), tid.to_string()));
                         }
                     }
                 }
             }
         }
-        None
+        let mut norm_matches: Vec<(String, String)> = Vec::new();
+        for sp in spaces {
+            let Some(sp_id) = sp.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Some(tabs) = sp.get("tabs").and_then(|v| v.as_array()) {
+                for tb in tabs {
+                    if let Some(tid) = tb.get("id").and_then(|v| v.as_str()) {
+                        if tab_machine_prefix(tid) == pref_machine
+                            && normalize_tab_id(tid) == pref_bare
+                        {
+                            norm_matches.push((sp_id.to_string(), tid.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        (norm_matches.len() == 1).then(|| norm_matches.remove(0))
     });
 
     let has_focused_tab_key = val.get("focused_tab").is_some_and(|v| !v.is_null())
@@ -3353,10 +3376,12 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
             .and_then(|v| v.as_str())
             .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab)
     });
-    let focused_space_matches = removed_space_id.is_some_and(|rem_sp| {
-        ["focused_space", "focusedSpace"]
-            .iter()
-            .any(|key| val.get(*key).and_then(|v| v.as_str()) == Some(rem_sp))
+    let focused_space_matches = ["focused_space", "focusedSpace"].iter().any(|key| {
+        val.get(*key).and_then(|v| v.as_str()).is_some_and(|s| {
+            removed_space_id == Some(s)
+                || (removed_meta.removed_from_space_id == Some(s)
+                    && removed_meta.removed_tab_was_active == Some(true))
+        })
     });
     let spaces_had_active = val
         .get("spaces")
@@ -3440,6 +3465,9 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
             {
                 sp["active"] = json!(is_pref_sp);
             }
+            let removed_active_from_this_space = removed_meta.removed_from_space_id
+                == Some(sp_id.as_str())
+                && removed_meta.removed_tab_was_active == Some(true);
             if let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut()) {
                 let tabs_had_active = tabs.iter().any(|t| t.get("active").is_some());
                 if let (true, Some((_, ref pref_tab))) = (is_pref_sp, apply_preferred.as_ref()) {
@@ -3449,8 +3477,14 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
                                 tb.get("id").and_then(|v| v.as_str()) == Some(pref_tab.as_str());
                             tb["active"] = json!(is_pref_tb);
                         }
+                    } else if removed_meta.removed_tab_was_active == Some(true) {
+                        if let Some(pref_tb) = tabs.iter_mut().find(|tb| {
+                            tb.get("id").and_then(|v| v.as_str()) == Some(pref_tab.as_str())
+                        }) {
+                            pref_tb["active"] = json!(true);
+                        }
                     }
-                } else if tabs_had_active
+                } else if (tabs_had_active || removed_active_from_this_space)
                     && !tabs.is_empty()
                     && !tabs
                         .iter()
@@ -8880,5 +8914,113 @@ mod tests {
             tab_active_same["spaces"][0]["tabs"][1]["active"],
             json!(true)
         );
+
+        // 5. Sparse tab-level `active`: removed child carried the only `active: true` key in same space
+        let mut sparse_tab_active = json!({
+            "spaces": [{
+                "id": "sp-parent",
+                "tabs": [
+                    { "id": "tb-p0" },
+                    { "id": "tb-parent" }
+                ]
+            }]
+        });
+        scrub_doc_after_tab_removed_with_focus(
+            &mut sparse_tab_active,
+            "tb-det",
+            None,
+            Some("tb-parent"),
+            RemovedTabFocusMeta {
+                removed_from_space_id: Some("sp-parent"),
+                removed_tab_was_active: Some(true),
+                removed_space_was_active: Some(false),
+            },
+        );
+        assert!(sparse_tab_active["spaces"][0]["tabs"][0]
+            .get("active")
+            .is_none());
+        assert_eq!(
+            sparse_tab_active["spaces"][0]["tabs"][1]["active"],
+            json!(true)
+        );
+
+        // 6. Split markers (`focusedSpace` without `focusedTab`) with active child & sibling remaining
+        let mut split_focused_space = json!({
+            "focusedSpace": "sp-child",
+            "spaces": [
+                {
+                    "id": "sp-child",
+                    "active": true,
+                    "tabs": [{ "id": "tb-child-sib", "active": false }]
+                },
+                {
+                    "id": "sp-parent",
+                    "active": false,
+                    "tabs": [
+                        { "id": "tb-p0", "active": true },
+                        { "id": "tb-parent", "active": false }
+                    ]
+                }
+            ]
+        });
+        scrub_doc_after_tab_removed_with_focus(
+            &mut split_focused_space,
+            "tb-det",
+            None,
+            Some("tb-parent"),
+            RemovedTabFocusMeta {
+                removed_from_space_id: Some("sp-child"),
+                removed_tab_was_active: Some(true),
+                removed_space_was_active: Some(true),
+            },
+        );
+        assert_eq!(split_focused_space["focusedSpace"], json!("sp-parent"));
+        assert_eq!(split_focused_space["spaces"][0]["active"], json!(false));
+        assert_eq!(split_focused_space["spaces"][1]["active"], json!(true));
+        assert_eq!(
+            split_focused_space["spaces"][1]["tabs"][0]["active"],
+            json!(false)
+        );
+        assert_eq!(
+            split_focused_space["spaces"][1]["tabs"][1]["active"],
+            json!(true)
+        );
+
+        // 7. Mixed machine layout: peer/tb-parent listed before local tb-parent must not win local match
+        let mut mixed_machine = json!({
+            "focused_space": "sp-local",
+            "focused_tab": "tb-det",
+            "spaces": [
+                {
+                    "id": "sp-peer",
+                    "active": false,
+                    "tabs": [{ "id": "peer/tb-parent", "active": true }]
+                },
+                {
+                    "id": "sp-local",
+                    "active": true,
+                    "tabs": [
+                        { "id": "tb-first", "active": false },
+                        { "id": "tb-parent", "active": false }
+                    ]
+                }
+            ]
+        });
+        scrub_doc_after_tab_removed_with_focus(
+            &mut mixed_machine,
+            "tb-det",
+            None,
+            Some("tb-parent"),
+            RemovedTabFocusMeta {
+                removed_from_space_id: Some("sp-local"),
+                removed_tab_was_active: Some(true),
+                removed_space_was_active: Some(true),
+            },
+        );
+        assert_eq!(mixed_machine["focused_space"], json!("sp-local"));
+        assert_eq!(mixed_machine["focused_tab"], json!("tb-parent"));
+        assert_eq!(mixed_machine["spaces"][0]["active"], json!(false));
+        assert_eq!(mixed_machine["spaces"][1]["active"], json!(true));
+        assert_eq!(mixed_machine["spaces"][1]["tabs"][1]["active"], json!(true));
     }
 }
