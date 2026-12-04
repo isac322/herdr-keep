@@ -8996,8 +8996,38 @@ for (const { view, props: p } of activeViews) {
           assert.equal(view.cwd, "/tmp/beta", `${name}: focus on another root shows that root`);
           assert.equal(calls.files, beforeFocus + 1, `${name}: only the new root is listed`);
           assert.equal(calls.filesCwd, "/tmp/beta", `${name}: no relist of the folder left behind`);
+
+          // A change queued just before hiding survives a brief focus change while hidden.
+          const onBeta = host.panes;
+          host.watches.at(-1).fire(["beta.ts"]);
+          await new Promise((r) => setTimeout(r, 20));
+          host.window = { ...savedWinVis, visible: false };
+          host.panes = host.panes.map((p) => (p.pane === "p1" ? { ...p, cwd: "/tmp/gamma" } : p));
+          await settle();
+          host.panes = onBeta;
+          host.window = { ...savedWinVis, visible: true };
+          const beforeBack = calls.files;
+          view.render(cx);
+          await settle();
+          assert.equal(calls.files, beforeBack + 1, `${name}: returning focus relists the held change`);
+          assert.equal(calls.filesCwd, "/tmp/beta", `${name}: the held relist targets the folder on screen`);
         } finally {
           host.panes = savedPanesFocus;
+        }
+      } else {
+        // Focus moving before the debounce wakes: the new location's render makes the only request.
+        const savedPanesDiff = host.panes;
+        host.watches.at(-1).fire(["vis.ts"]);
+        await new Promise((r) => setTimeout(r, 20));
+        const beforeMove = calls.diff;
+        host.panes = host.panes.map((p) => (p.pane === "p1" ? { ...p, cwd: "/tmp/beta" } : p));
+        try {
+          await settle();
+          view.render(cx);
+          await settle();
+          assert.equal(calls.diff, beforeMove + 1, `${name}: one request for the new location`);
+        } finally {
+          host.panes = savedPanesDiff;
         }
       }
     } finally {

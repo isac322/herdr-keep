@@ -369,11 +369,11 @@ export default class KeepFiles extends View {
       // Superseded, or the folder it was queued for was left.
       if (this.reloadTimer !== timer || isClosed() || !this.cwd) return;
       this.reloadTimer = null;
-      // Focus moved to another workspace root: render lists that root instead.
+      // Hidden: render relists once the window shows. Loading: that listing may predate the change.
+      // Focus on another root: hold it; render either returns here and relists or lists that root.
       const loc = this.activeLoc();
-      if (`${loc.on || "local"}::${loc.cwd || ""}` !== this.rootKey) return;
-      if (!isWindowVisible() || this._loader.loading) {
-        // Hidden: render relists once the window shows. Loading: that listing may predate the change.
+      const away = `${loc.on || "local"}::${loc.cwd || ""}` !== this.rootKey;
+      if (away || !isWindowVisible() || this._loader.loading) {
         this.pendingReload = true;
         return;
       }

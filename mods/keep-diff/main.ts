@@ -102,8 +102,11 @@ export default class KeepDiff extends View {
       // Superseded, or the location it was queued for was left.
       if (this.reloadTimer !== timer || isClosed()) return;
       this.reloadTimer = null;
-      if (!isWindowVisible() || this._loader.loading) {
-        // Hidden: render refreshes once the window shows. Loading: that fetch may predate the change.
+      // Hidden: render refreshes once the window shows. Loading: that fetch may predate the change.
+      // Focus elsewhere: hold it; render either returns here and refreshes or takes the new location.
+      const live = this.activeLoc();
+      const away = this.diffLocKey(live.cwd, live.on) !== this.diffLocKey(this.cwd, this.machine);
+      if (away || !isWindowVisible() || this._loader.loading) {
         this.pendingReload = true;
         return;
       }
