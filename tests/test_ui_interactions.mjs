@@ -8875,6 +8875,10 @@ for (const { view, props: p } of activeViews) {
       await settle();
       assert.equal(calls[key], base + 1, `${name}: a render while still hidden runs no reload`);
 
+      // A change that lands while hidden and the window showing inside its debounce still adds no reload.
+      host.watches.at(-1).fire(["vis3.ts"]);
+      await new Promise((r) => setTimeout(r, 20));
+
       // Shown: herdr-app re-renders the mod, which reloads exactly once.
       host.window = { ...savedWinVis, visible: true };
       view.render(cx);

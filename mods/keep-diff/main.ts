@@ -101,9 +101,12 @@ export default class KeepDiff extends View {
           this.watcher = w;
           const paths = await w;
           if (isClosed() || this.watchGen !== gen || !paths?.length) break;
-          await c2.sleep(250);
+          // Judge a change by when it arrived: one from a hidden window belongs to the single
+          // refresh render runs on show, even if the window shows during the debounce.
+          const hiddenAtChange = !isWindowVisible();
+          if (!hiddenAtChange) await c2.sleep(250);
           if (isClosed() || this.watchGen !== gen) break;
-          if (!isWindowVisible()) {
+          if (hiddenAtChange || !isWindowVisible()) {
             // Nobody sees the panel: skip git but keep waiting, so the folder's queued changes
             // keep draining here. The window showing again re-renders this mod, which refreshes once.
             this.staleWhileHidden = true;
