@@ -1549,9 +1549,27 @@ def main() -> int:
                             rollback.track_dir(backup_path.parent)
                             rollback.snapshot_file(backup_path)
                             write_owner_only_json_atomic(backup_path, prev_backup)
+                        elif ledger_path.is_file():
+                            updated_prev_ledger = dict(prev_ledger)
+                            updated_prev_ledger["layoutPreviewBackup"] = prev_backup
+                            rollback.snapshot_file(ledger_path)
+                            write_json(ledger_path, updated_prev_ledger, mode=0o600)
+                            prev_ledger = updated_prev_ledger
                     if restore_layout_preview_backup(app_home, prev_preview, prev_backup, rollback):
                         if existing_durable is not None and durable_path == prev_preview:
                             pending_durable_retire = True
+                        elif (
+                            isinstance(prev_backup, dict)
+                            and prev_backup.get("path") == prev_preview
+                            and ledger_path.is_file()
+                        ):
+                            released_inline = {**prev_backup, "released": True}
+                            updated_prev_ledger = dict(prev_ledger)
+                            updated_prev_ledger["layoutPreviewBackup"] = released_inline
+                            rollback.snapshot_file(ledger_path)
+                            write_json(ledger_path, updated_prev_ledger, mode=0o600)
+                            prev_ledger = updated_prev_ledger
+                            prev_backup = released_inline
                     else:
                         old_preview_path = app_home / Path(*prev_posix.parts)
                         if (old_preview_path.is_file() or old_preview_path.is_symlink()) and is_installer_owned_preview(
