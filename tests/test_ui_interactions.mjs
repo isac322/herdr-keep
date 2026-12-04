@@ -3027,8 +3027,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     [`${repo}/a b.py`]: "def f():\n    if x:\n        return 1\n    return 2\n",
     [`${repo}/tabs.go`]: "func f() {\n\tif x {\n\t\treturn\n\t}\n}\n",
     [`${repo}/plain.txt`]: "no indentation here\n",
-    [`${repo}/README.md`]: "# Title\n\nSee [docs](https://example.com/docs) and [local](file:///etc/passwd).\n",
+    [`${repo}/deref.c`]: "/*\n * Doc.\n */\nvoid f(int *ptr) {\n    *ptr = 0;\n}\n",
+    [`${repo}/README.md`]: "# Title\n\n![badge](https://example.com/b.svg)\n",
     [`${repo}/huge.md`]: `# Big\n\n${"x".repeat(200001)}`,
+    // 70,000 Hangul syllables: under the limit in UTF-16 units, over it in UTF-8 bytes.
+    [`${repo}/hangul.md`]: `# 한글\n\n${"가".repeat(70000)}`,
   };
   const savedFolder = host.spaces[0].folder;
   const savedPaneCwd = host.panes[0].cwd;
@@ -3078,6 +3081,43 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     ]);
     view.machine = null;
 
+    // A machine switch publishes the new machine only with its listing, never on the old rows.
+    let releaseListing;
+    host.rpcHandler = async (method) => {
+      if (method !== "fs.files") return { error: "daemon read unavailable" };
+      await new Promise((res) => {
+        releaseListing = res;
+      });
+      return { cwd: "/srv/peer", entries: ["remote.txt"], total: 1, hasMore: false, partial: false };
+    };
+    const savedActiveLoc = view.activeLoc;
+    view.activeLoc = () => ({ cwd: "/srv/peer", on: "peer-b" });
+    const switching = view.loadFiles(null, cx);
+    await flushAsync();
+    tree = view.render(cx);
+    assert.deepEqual(
+      plain(findById(tree, "files-row-a b.py").node?._meta.props.drag_paths),
+      [[`${repo}/a b.py`], { on: null }],
+      "rows listed from the old machine keep their machine while the new listing loads"
+    );
+    releaseListing();
+    await switching;
+    tree = view.render(cx);
+    assert.deepEqual(plain(findById(tree, "files-row-remote.txt").node._meta.props.drag_paths), [
+      ["/srv/peer/remote.txt"],
+      { on: "peer-b" },
+    ]);
+    view.activeLoc = savedActiveLoc;
+    host.rpcHandler = async (method) => {
+      if (method === "fs.files") {
+        return { cwd: repo, entries: ["docs/", "a b.py", "README.md"], total: 3, hasMore: false, partial: false };
+      }
+      return { error: "daemon read unavailable" };
+    };
+    await view.loadFiles(null, cx);
+    assert.equal(view.machine, null);
+    assert.equal(view.cwd, repo);
+
     // Indent unit follows the file; options stay within what every supported herdr-app accepts.
     await view.openPreview("a b.py", cx);
     const pyEditor = view.editorState;
@@ -3089,6 +3129,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.deepEqual(view.editorState.calls, [["set_tab_size", 4, true]], "tab-indented files use hard tabs");
     await view.openPreview("plain.txt", cx);
     assert.deepEqual(view.editorState.calls, [["set_tab_size", 2, false]], "no indentation keeps the editor default");
+    await view.openPreview("deref.c", cx);
+    assert.deepEqual(
+      view.editorState.calls,
+      [["set_tab_size", 4, false]],
+      "comment lines are skipped but a *ptr statement counts as code"
+    );
+    await view.openPreview("plain.txt", cx);
 
     // Soft wrap toggles live on the same editor, and the choice carries to the next file.
     tree = view.render(cx);
@@ -3104,41 +3151,54 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
     // Escape gives the keyboard back; closing blurs before releasing.
     const runsBefore = host.runs.length;
+    const escEditor = view.editorState;
+    const escCalls = escEditor.calls.length;
     const ecx = pressEscape(view, cx);
     assert.equal(ecx._stopped, true, "Escape is consumed by the preview");
-    assert.deepEqual(view.editorState.calls.at(-1), ["blur"]);
+    assert.deepEqual(escEditor.calls.slice(escCalls), [["blur"]]);
     assert.equal(host.runs.length, runsBefore, "blur() hands focus back without a pane.focus round trip");
-    const closingEditor = view.editorState;
+    const closeCalls = escEditor.calls.length;
     clickElement(view.render(cx), "files-preview-close");
-    assert.deepEqual(closingEditor.calls.at(-1), ["blur"], "closing blurs before release");
-    assert.equal(closingEditor.released, true);
+    assert.deepEqual(escEditor.calls.slice(closeCalls), [["blur"]], "closing blurs before release");
+    assert.equal(escEditor.released, true);
 
-    // Markdown renders by default; links only open http(s); the toggle shows the highlighted source.
+    // Markdown opens as source: rendering fetches remote images, so it waits for the user's toggle.
     await view.openPreview("README.md", cx);
     tree = view.render(cx);
-    const md = findById(tree, `files-md-${view.previewGen}`).node;
-    assert.equal(md?._meta?.tag, "TextView", "Markdown files render through TextView");
-    assert.equal(md._meta.props.markdown, files[`${repo}/README.md`]);
-    assert.equal(findById(tree, "files-preview-wrap").node, null, "soft wrap toggle hides while Markdown renders");
-    const opened = [];
-    const linkCx = { open_url: (u) => opened.push(u) };
-    md._meta.props.on_link_click("file:///etc/passwd", linkCx);
-    md._meta.props.on_link_click("vscode://open?x", linkCx);
-    md._meta.props.on_link_click("https://example.com/docs", linkCx);
-    assert.deepEqual(opened, ["https://example.com/docs"]);
-    pressEscape(view, cx);
-    assert.deepEqual(
-      plain(host.runs.at(-1)),
-      { cmd: "pane.focus", args: { pane: "p1" } },
-      "Escape in Markdown focuses the tab terminal"
-    );
-    clickElement(tree, "files-preview-markdown");
-    tree = view.render(cx);
-    assert.equal(findById(tree, `files-md-${view.previewGen}`).node, null);
+    assert.equal(view.previewMarkdown, true);
+    assert.equal(findById(tree, `files-md-${view.previewGen}`).node, null, "Markdown is not rendered until asked");
     assert.ok(findById(tree, "files-preview-wrap").node, "source view offers soft wrap");
     clickElement(tree, "files-preview-markdown");
+    tree = view.render(cx);
+    const md = findById(tree, `files-md-${view.previewGen}`).node;
+    assert.equal(md?._meta?.tag, "TextView", "the toggle renders through TextView");
+    assert.equal(md._meta.props.markdown, files[`${repo}/README.md`]);
+    assert.equal(findById(tree, "files-preview-wrap").node, null, "soft wrap toggle hides while Markdown renders");
+
+    // Escape from rendered Markdown returns to the pane focused() still names, keeping its shown terminal.
+    const savedFocused = host.focused;
+    host.focused = { space: "sp1", tab: "tb1", pane: "p4", terminal: "term4", shown: "term9" };
+    let runsAt = host.runs.length;
+    pressEscape(view, cx);
+    assert.deepEqual(plain(host.runs.slice(runsAt)), [
+      { cmd: "pane.focus", args: { pane: "p4" } },
+      { cmd: "terminal.show", args: { terminal: "term9", pane: "p4" } },
+    ]);
+    host.focused = { space: "sp1", tab: "tb1", pane: null, terminal: "term2", shown: null };
+    runsAt = host.runs.length;
+    pressEscape(view, cx);
+    assert.deepEqual(
+      plain(host.runs.slice(runsAt)),
+      [{ cmd: "pane.focus", args: { terminal: "term2" } }],
+      "a focused layout terminal block is restored by terminal"
+    );
+    host.focused = savedFocused;
+    clickElement(view.render(cx), "files-preview-markdown");
+    assert.equal(findById(view.render(cx), `files-md-${view.previewGen}`).node, null, "toggle returns to source");
     await view.openPreview("huge.md", cx);
     assert.equal(view.previewMarkdown, false, "oversized Markdown opens as source");
+    await view.openPreview("hangul.md", cx);
+    assert.equal(view.previewMarkdown, false, "the Markdown size limit counts UTF-8 bytes");
     view.close();
 
     // herdr-app 0.1.17: strict options and no live setters or blur(); every path still works.
@@ -3154,12 +3214,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(oldView.editorState.opts.soft_wrap, false);
     clickElement(oldView.render(oldCx), "files-preview-wrap");
     assert.equal(oldView.editorState.opts.soft_wrap, true);
+    host.focused = { space: "sp1", tab: "tb1", pane: "p1", terminal: "term1", shown: null };
+    runsAt = host.runs.length;
     pressEscape(oldView, oldCx);
     assert.deepEqual(
-      plain(host.runs.at(-1)),
-      { cmd: "pane.focus", args: { pane: "p1" } },
-      "0.1.17 Escape focuses the terminal"
+      plain(host.runs.slice(runsAt)),
+      [{ cmd: "pane.focus", args: { pane: "p1" } }],
+      "0.1.17 Escape focuses the last focused pane"
     );
+    host.focused = savedFocused;
     oldView.close();
     assert.equal(oldView.editorState, null);
   } finally {

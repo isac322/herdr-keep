@@ -56,7 +56,7 @@ const LANG: Record<string, string> = {
 const FILES_PAGE_LIMIT = 120;
 const PREVIEW_CHAR_LIMIT = 400000;
 const MARKDOWN_EXTS: Record<string, true> = { md: true, markdown: true, mdown: true, mkd: true };
-// Rendering is slower than highlighting; larger documents open as source.
+// Rendering is slower than highlighting; larger documents (in UTF-8 bytes) open as source.
 const MARKDOWN_RENDER_LIMIT = 200000;
 const INDENT_SAMPLE_LINES = 2000;
 // The editor's own default when a file shows no indentation style.
@@ -65,7 +65,8 @@ const DEFAULT_INDENT = { size: 2, hardTabs: false };
 const HARD_TAB_SIZE = 4;
 
 // Viewer preferences outlive a single view so reopening the panel keeps them.
-const viewerPrefs = { softWrap: true, renderMarkdown: true };
+// TextView fetches a document's remote images while rendering, so Markdown rendering is opt-in.
+const viewerPrefs = { softWrap: true, renderMarkdown: false };
 
 interface EditorSpec {
   language: string;
@@ -74,9 +75,25 @@ interface EditorSpec {
   indent: { size: number; hardTabs: boolean };
 }
 
+// The daemon reports `/`-separated paths, so only `/` is a separator here; POSIX names may end in `\`.
 function childPath(dir: string, name: string): string {
-  const base = dir === "/" ? "" : dir.replace(/[\\/]+$/, "");
+  const base = dir === "/" ? "" : dir.replace(/\/+$/, "");
   return `${base}/${name.replace(/\/$/, "")}`;
+}
+
+/** UTF-8 size of `text`, counted only until it passes `cap`. */
+function utf8Size(text: string, cap: number): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length && bytes <= cap; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code < 0xdc00) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
+  }
+  return bytes;
 }
 
 /** Infers the indent unit from leading whitespace, like editors do for files without config. */
@@ -100,8 +117,10 @@ function detectIndent(text: string): { size: number; hardTabs: boolean } {
       continue;
     }
     const width = i - lineStart;
-    // Block-comment continuation lines (" * ...") sit one column off the code indent.
-    if (width > 0 && ch === "*") continue;
+    // Block-comment continuation lines (" * text", " */") sit one column off the code indent;
+    // a dereference like "*ptr" is code.
+    const next = text[i + 1];
+    if (width > 0 && ch === "*" && (i + 1 >= end || next === " " || next === "/" || next === "\r")) continue;
     if (width > 0) spaceLines++;
     const delta = Math.abs(width - prev);
     if (delta > 0 && delta <= 16) deltas.set(delta, (deltas.get(delta) || 0) + 1);
@@ -248,16 +267,22 @@ export default class KeepFiles extends View {
     cx.notify();
   }
 
-  /** Escape leaves the preview: the editor gives up the keyboard, else the tab's terminal takes it. */
+  /** Escape leaves the preview: the editor gives up the keyboard, else the last focused terminal takes it. */
   returnFocus(): void {
     const es = this.editorState;
     if (es && !this.showingMarkdown() && typeof es.blur === "function") {
       es.blur();
       return;
     }
-    const tab = focused()?.tab;
-    const pane = tab ? panes().find((p) => p.tab === tab && p.terminal)?.pane : null;
-    if (pane) run("pane.focus", { pane });
+    // focused() still names the pane the user left while the preview holds the keyboard.
+    const f = focused();
+    if (f?.pane) {
+      run("pane.focus", { pane: f.pane });
+      // pane.focus drops a terminal.show replacement; put it back.
+      if (f.shown) run("terminal.show", { terminal: f.shown, pane: f.pane });
+    } else if (f?.terminal) {
+      run("pane.focus", { terminal: f.terminal });
+    }
   }
 
   stopWatch(): void {
@@ -336,11 +361,12 @@ export default class KeepFiles extends View {
       this.stopWatch();
       return;
     }
-    this.machine = on;
     await this._loader.run(
       async (isStale) => {
         const res = await listMachineFiles(dir, on, { offset: 0, limit: FILES_PAGE_LIMIT });
         if (isStale() || this._closed) return null;
+        // Publish machine, directory and entries together so rows never pair one machine's paths with another's name.
+        this.machine = on;
         this.cwd = res.cwd || dir;
         this.entries = res.entries || [];
         this.total = Number.isFinite(res.total) ? res.total : this.entries.length;
@@ -449,7 +475,10 @@ export default class KeepFiles extends View {
       indent: detectIndent(value),
     };
     this.editorSpec = spec;
-    this.previewMarkdown = MARKDOWN_EXTS[ext] === true && value.length <= MARKDOWN_RENDER_LIMIT;
+    this.previewMarkdown =
+      MARKDOWN_EXTS[ext] === true &&
+      !this.fileTruncated &&
+      utf8Size(value, MARKDOWN_RENDER_LIMIT) <= MARKDOWN_RENDER_LIMIT;
     this.buildEditor(spec);
     cx.notify();
   }
@@ -833,10 +862,6 @@ export default class KeepFiles extends View {
                               TextView.markdown(`files-md-${this.previewGen}`, this.editorSpec.value)
                                 .selectable(true)
                                 .scrollable(true)
-                                .on_link_click((url, c3) => {
-                                  // Repository text is untrusted: never hand other URL schemes to the desktop.
-                                  if (/^https?:\/\//i.test(url)) c3.open_url(url);
-                                })
                                 .size_full()
                             )
                         : this.editorState
