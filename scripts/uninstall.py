@@ -7,9 +7,26 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from install import (  # noqa: E402
+    durable_preview_backup_path,
+    ensure_preview_recovery_guard,
+    is_canonical_rel_posix,
+    is_installer_owned_preview,
+    load_durable_preview_backup,
+    preserve_legacy_recovery_candidate,
+    remove_durable_preview_backup,
+    restore_layout_preview_backup,
+    write_owner_only_json_atomic,
+)
 
 ABSENT = "__ABSENT__"
 LEDGER_NAME = ".herdr-keep-install.json"
@@ -37,11 +54,26 @@ def load_json(path: Path, fallback):
         return json.load(f)
 
 
-def write_text_atomic(path: Path, text: str) -> None:
+def write_text_atomic(path: Path, text: str, *, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() and not path.is_symlink() else None
+    target_mode = mode if mode is not None else existing_mode
     tmp = path.parent / f".tmp-{os.getpid()}-{path.name}"
     try:
-        tmp.write_text(text, encoding="utf-8")
+        if target_mode is not None:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.chmod(tmp, target_mode)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(text)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        else:
+            tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -51,8 +83,8 @@ def write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
-def write_json(path: Path, data) -> None:
-    write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+def write_json(path: Path, data, *, mode: int | None = None) -> None:
+    write_text_atomic(path, json.dumps(data, indent=2) + "\n", mode=mode)
 
 
 def restore_sections(file_path: Path, backups: list, existed_flag) -> None:
@@ -158,8 +190,114 @@ def main() -> int:
 
         (app_home / "layouts" / f"{layout_name}.json").unlink(missing_ok=True)
         (app_home / "layouts" / ".state" / f"{layout_name}.json").unlink(missing_ok=True)
+        durable_backup = load_durable_preview_backup(app_home)
+        durable_released = isinstance(durable_backup, dict) and durable_backup.get("released") is True
+        durable_raw_path = (
+            durable_backup.get("path")
+            if isinstance(durable_backup, dict) and isinstance(durable_backup.get("path"), str)
+            else None
+        )
+        durable_path = durable_raw_path if (durable_raw_path is not None and not durable_released) else None
+        durable_gen = (
+            durable_backup.get("gen")
+            if isinstance(durable_backup, dict) and isinstance(durable_backup.get("gen"), str)
+            else None
+        )
+        ledger_preview = ledger.get("layoutPreview")
+        ledger_preview = ledger_preview if isinstance(ledger_preview, str) and ledger_preview else None
+        ledger_gen = ledger.get("layoutPreviewBackupGen")
+        ledger_gen = ledger_gen if isinstance(ledger_gen, str) and ledger_gen else None
+
+        retire_durable = durable_released
+        reconciled_ledger_preview = False
+
+        if durable_released and (
+            (durable_gen is not None and ledger_gen is not None and durable_gen == ledger_gen)
+            or (ledger_preview is not None and durable_raw_path == ledger_preview)
+        ):
+            # Interrupted post-commit release already restored or relinquished the preview; keep target intact.
+            reconciled_ledger_preview = True
+
+        if isinstance(durable_path, str) and is_canonical_rel_posix(durable_path) is not None:
+            guarded_durable, guard_changed = ensure_preview_recovery_guard(
+                app_home,
+                durable_path,
+                durable_backup,
+                ledger.get("layoutPreviewSha256s") if ledger_preview == durable_path else None,
+            )
+            if guard_changed and guarded_durable is not None:
+                durable_backup = guarded_durable
+                write_owner_only_json_atomic(durable_preview_backup_path(app_home), durable_backup)
+            if restore_layout_preview_backup(app_home, durable_path, durable_backup):
+                retire_durable = True
+                durable_backup = {**durable_backup, "released": True}
+                write_owner_only_json_atomic(durable_preview_backup_path(app_home), durable_backup)
+                durable_released = True
+                if ledger_preview == durable_path:
+                    reconciled_ledger_preview = True
+
+        if ledger_preview is not None and not reconciled_ledger_preview:
+            posix_rel = is_canonical_rel_posix(ledger_preview)
+            if posix_rel is not None:
+                target_preview = app_home / Path(*posix_rel.parts)
+                inline_backup = ledger.get("layoutPreviewBackup")
+                inline_released = (
+                    isinstance(inline_backup, dict)
+                    and inline_backup.get("released") is True
+                    and inline_backup.get("path") == ledger_preview
+                )
+                if not inline_released:
+                    guarded_inline, inline_guard_changed = ensure_preview_recovery_guard(
+                        app_home,
+                        ledger_preview,
+                        inline_backup,
+                        ledger.get("layoutPreviewSha256s"),
+                    )
+                    if inline_guard_changed and guarded_inline is not None:
+                        inline_backup = guarded_inline
+                        ledger["layoutPreviewBackup"] = inline_backup
+                        if ledger_path.is_file():
+                            write_json(ledger_path, ledger, mode=0o600)
+                    if restore_layout_preview_backup(app_home, ledger_preview, inline_backup):
+                        if isinstance(inline_backup, dict) and inline_backup.get("path") == ledger_preview:
+                            ledger["layoutPreviewBackup"] = {**inline_backup, "released": True}
+                            if ledger_path.is_file():
+                                write_json(ledger_path, ledger, mode=0o600)
+                    elif is_installer_owned_preview(target_preview, ledger.get("layoutPreviewSha256s")):
+                        if not ledger.get("layoutPreviewSha256s") and (
+                            target_preview.is_file() or target_preview.is_symlink()
+                        ):
+                            preserve_legacy_recovery_candidate(
+                                app_home,
+                                ledger_preview,
+                                target_preview,
+                                {},
+                                "",
+                                reason="unverified-legacy-pre-unlink",
+                                committed=True,
+                            )
+                        target_preview.unlink(missing_ok=True)
+                reconciled_ledger_preview = True
+
         for theme_name in theme_names:
             (app_home / "themes" / f"{theme_name}.json").unlink(missing_ok=True)
+
+        if reconciled_ledger_preview or retire_durable:
+            # Mark durable backup released first, clear ledger preview fields, then remove the backup file.
+            if retire_durable and isinstance(durable_backup, dict) and not durable_released:
+                write_owner_only_json_atomic(durable_preview_backup_path(app_home), {**durable_backup, "released": True})
+            for k in (
+                "layoutPreview",
+                "layoutPreviewSha256s",
+                "layoutPreviewBackup",
+                "layoutPreviewBackupFile",
+                "layoutPreviewBackupGen",
+            ):
+                ledger.pop(k, None)
+            if ledger_path.is_file():
+                write_json(ledger_path, ledger)
+            if retire_durable:
+                remove_durable_preview_backup(app_home)
 
     shutil.rmtree(app_home / "agent-hooks" / "claude-plugin", ignore_errors=True)
     hooks_dir = app_home / "agent-hooks"

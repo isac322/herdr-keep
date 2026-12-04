@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import filecmp
 import hashlib
 import json
@@ -17,10 +18,14 @@ import tarfile
 import tempfile
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ABSENT = "__ABSENT__"
 LEDGER_NAME = ".herdr-keep-install.json"
+PREVIEW_BACKUP_DIR_NAME = ".herdr-keep-backups"
+PREVIEW_BACKUP_FILE_NAME = "layout-preview-backup.json"
+PREVIEW_RECOVERY_CANDIDATE_FILE_NAME = "layout-preview-recovery-candidate.json"
+PREVIEW_BACKUP_REL = f"{PREVIEW_BACKUP_DIR_NAME}/{PREVIEW_BACKUP_FILE_NAME}"
 
 
 def repo_root() -> Path:
@@ -61,11 +66,26 @@ def ensure_owner_writable(path: Path) -> None:
         path.chmod(mode | stat.S_IWUSR)
 
 
-def write_text_atomic(path: Path, text: str) -> None:
+def write_text_atomic(path: Path, text: str, *, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() and not path.is_symlink() else None
+    target_mode = mode if mode is not None else existing_mode
     tmp = path.parent / f".tmp-{os.getpid()}-{path.name}"
     try:
-        tmp.write_text(text, encoding="utf-8")
+        if target_mode is not None:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.chmod(tmp, target_mode)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(text)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        else:
+            tmp.write_text(text, encoding="utf-8")
         if path.exists() and not path.is_symlink():
             ensure_owner_writable(path)
         os.replace(tmp, path)
@@ -77,8 +97,8 @@ def write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
-def write_json(path: Path, data) -> None:
-    write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+def write_json(path: Path, data, *, mode: int | None = None) -> None:
+    write_text_atomic(path, json.dumps(data, indent=2) + "\n", mode=mode)
 
 
 def copy_file_atomic(src: Path, dest: Path) -> None:
@@ -133,6 +153,361 @@ def collect_layout_constraints(node, out=None) -> dict:
         for child in node.get("children") or []:
             collect_layout_constraints(child, out)
     return out
+
+
+def resolve_layout_preview_rel(layout_data: dict) -> Path | None:
+    raw = layout_data.get("preview")
+    if raw is None:
+        return None
+    posix_rel = is_canonical_rel_posix(raw)
+    if posix_rel is None:
+        raise ValueError(f"layout 'preview' must be a canonical relative POSIX/native-safe path: {raw!r}")
+    return Path(*posix_rel.parts)
+
+
+def is_canonical_rel_posix(raw: object) -> PurePosixPath | None:
+    """Validate that raw is a canonical relative POSIX path safe on both POSIX and Windows."""
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        return None
+    if "\\" in raw or ":" in raw or "\x00" in raw or raw.startswith("/") or raw.endswith("/"):
+        return None
+    posix_rel = PurePosixPath(raw)
+    if (
+        posix_rel.is_absolute()
+        or posix_rel.as_posix() != raw
+        or ".." in posix_rel.parts
+        or "." in posix_rel.parts
+        or posix_rel.parts in ((), (".",))
+    ):
+        return None
+    win_rel = PureWindowsPath(raw)
+    if win_rel.is_absolute() or win_rel.drive or win_rel.root:
+        return None
+    return posix_rel
+
+
+def durable_preview_backup_path(app_home: Path) -> Path:
+    return app_home / PREVIEW_BACKUP_DIR_NAME / PREVIEW_BACKUP_FILE_NAME
+
+
+def preview_recovery_candidate_path(app_home: Path) -> Path:
+    return app_home / PREVIEW_BACKUP_DIR_NAME / PREVIEW_RECOVERY_CANDIDATE_FILE_NAME
+
+
+def build_preview_backup_payload(
+    preview_rel_str: str,
+    src: Path,
+    installed_hashes: list[str],
+    gen: str | None = None,
+) -> dict | None:
+    backup_gen = gen if isinstance(gen, str) and gen else os.urandom(8).hex()
+    if src.is_symlink():
+        return {
+            "path": preview_rel_str,
+            "symlink": os.readlink(src),
+            "installedSha256s": installed_hashes,
+            "gen": backup_gen,
+        }
+    if src.is_file():
+        return {
+            "path": preview_rel_str,
+            "b64": base64.b64encode(src.read_bytes()).decode("ascii"),
+            "mode": stat.S_IMODE(src.stat().st_mode),
+            "installedSha256s": installed_hashes,
+            "gen": backup_gen,
+        }
+    return None
+
+
+def ensure_preview_recovery_guard(
+    app_home: Path,
+    preview_rel_str: str,
+    backup: object,
+    extra_hashes: object = None,
+    rollback: "RollbackManager | None" = None,
+) -> tuple[dict | None, bool]:
+    """Ensure a legacy backup carries a recovery digest guard and preserves unverified bytes before first restore."""
+    if not isinstance(backup, dict) or backup.get("path") != preview_rel_str or backup.get("released") is True:
+        return None, False
+    existing = backup.get("installedSha256s")
+    if isinstance(existing, list) and existing:
+        return backup, False
+    guard = _merged_hashes(extra_hashes)
+    if not guard:
+        posix_rel = is_canonical_rel_posix(preview_rel_str)
+        if posix_rel is not None:
+            target = app_home / Path(*posix_rel.parts)
+            if target.is_file() and not target.is_symlink():
+                preserve_legacy_recovery_candidate(
+                    app_home,
+                    preview_rel_str,
+                    target,
+                    backup,
+                    "",
+                    rollback=rollback,
+                    reason="unverified-legacy-pre-restore",
+                    committed=True,
+                )
+                guard = [sha256_bytes(target.read_bytes())]
+    if not guard:
+        guard = ["__legacy-restored__"]
+    return {**backup, "installedSha256s": guard}, True
+
+
+def load_preview_recovery_candidate(app_home: Path) -> dict | None:
+    candidate_path = preview_recovery_candidate_path(app_home)
+    if not candidate_path.is_file() or candidate_path.is_symlink():
+        return None
+    try:
+        data = json.loads(candidate_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def mark_legacy_recovery_candidate_committed(
+    app_home: Path,
+    preview_rel_str: str,
+    rollback: "RollbackManager | None" = None,
+) -> None:
+    candidate_path = preview_recovery_candidate_path(app_home)
+    existing = load_preview_recovery_candidate(app_home)
+    if not isinstance(existing, dict) or existing.get("path") != preview_rel_str or existing.get("committed") is True:
+        return
+    updated = {**existing, "committed": True}
+    if rollback is not None:
+        rollback.track_dir(candidate_path.parent)
+        rollback.snapshot_file(candidate_path)
+    write_owner_only_json_atomic(candidate_path, updated)
+
+
+def _candidate_matches_payload(candidate: dict, payload: dict) -> bool:
+    if isinstance(candidate.get("symlink"), str) and isinstance(payload.get("symlink"), str):
+        return candidate["symlink"] == payload["symlink"]
+    if isinstance(candidate.get("b64"), str) and isinstance(payload.get("b64"), str):
+        return candidate["b64"] == payload["b64"]
+    return False
+
+
+def preserve_legacy_recovery_candidate(
+    app_home: Path,
+    preview_rel_str: str,
+    dst_preview: Path,
+    src_backup: dict,
+    bundled_sha: str,
+    rollback: "RollbackManager | None" = None,
+    reason: str = "unverified-legacy-pre-upgrade",
+    committed: bool = False,
+) -> None:
+    """Save unverified legacy on-disk preview bytes before overwriting during upgrade or restore without clobbering uncommitted candidates."""
+    candidate_path = preview_recovery_candidate_path(app_home)
+    existing = load_preview_recovery_candidate(app_home)
+
+    current_payload: dict | None = None
+    if dst_preview.is_symlink() or dst_preview.is_file():
+        matches_src = False
+        if dst_preview.is_symlink():
+            matches_src = isinstance(src_backup.get("symlink"), str) and os.readlink(dst_preview) == src_backup["symlink"]
+        else:
+            on_disk_bytes = dst_preview.read_bytes()
+            matches_src = (bool(bundled_sha) and sha256_bytes(on_disk_bytes) == bundled_sha) or (
+                isinstance(src_backup.get("b64"), str) and on_disk_bytes == base64.b64decode(src_backup["b64"])
+            )
+        if not matches_src:
+            built = build_preview_backup_payload(preview_rel_str, dst_preview, [])
+            if built is not None:
+                built.pop("installedSha256s", None)
+                built.pop("gen", None)
+                built["reason"] = reason
+                current_payload = built
+
+    if isinstance(existing, dict) and existing.get("path") == preview_rel_str and existing.get("committed") is not True:
+        pending_shas = _merged_hashes(existing.get("pendingBundledSha256s"), [bundled_sha])
+        updated = {**existing, "pendingBundledSha256s": pending_shas}
+        if committed:
+            updated["committed"] = True
+        if current_payload is not None:
+            on_disk_is_pending_bundle = (
+                dst_preview.is_file()
+                and not dst_preview.is_symlink()
+                and sha256_bytes(dst_preview.read_bytes()) in _merged_hashes(existing.get("pendingBundledSha256s"))
+            )
+            if not on_disk_is_pending_bundle and not _candidate_matches_payload(existing, current_payload):
+                extras = [
+                    item
+                    for item in (existing.get("additionalCandidates") or [])
+                    if isinstance(item, dict)
+                ]
+                if not any(_candidate_matches_payload(item, current_payload) for item in extras):
+                    extras.append(current_payload)
+                updated["additionalCandidates"] = extras
+        if rollback is not None:
+            rollback.track_dir(candidate_path.parent)
+            rollback.snapshot_file(candidate_path)
+        write_owner_only_json_atomic(candidate_path, updated)
+        return
+
+    if current_payload is None:
+        return
+
+    candidate = {
+        **current_payload,
+        "pendingBundledSha256s": _merged_hashes([bundled_sha]),
+        "committed": committed,
+    }
+    if isinstance(existing, dict):
+        prev_entries = [item for item in (existing.get("previousCandidates") or []) if isinstance(item, dict)]
+        prev_snapshot = {
+            k: v
+            for k, v in existing.items()
+            if k not in ("previousCandidates", "additionalCandidates")
+        }
+        prev_entries.append(prev_snapshot)
+        for item in existing.get("additionalCandidates") or []:
+            if isinstance(item, dict) and not any(_candidate_matches_payload(p, item) for p in prev_entries):
+                prev_entries.append(item)
+        candidate["previousCandidates"] = prev_entries
+
+    if rollback is not None:
+        rollback.track_dir(candidate_path.parent)
+        rollback.snapshot_file(candidate_path)
+    write_owner_only_json_atomic(candidate_path, candidate)
+
+
+def write_owner_only_json_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.parent / f".tmp-{os.getpid()}-{path.name}"
+    text = json.dumps(data, indent=2) + "\n"
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def load_durable_preview_backup(app_home: Path) -> dict | None:
+    backup_path = durable_preview_backup_path(app_home)
+    if not backup_path.is_file() or backup_path.is_symlink():
+        return None
+    try:
+        data = json.loads(backup_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def remove_durable_preview_backup(app_home: Path, rollback: "RollbackManager | None" = None) -> None:
+    backup_path = durable_preview_backup_path(app_home)
+    if backup_path.is_file() or backup_path.is_symlink():
+        if rollback is not None:
+            rollback.snapshot_file(backup_path)
+        backup_path.unlink(missing_ok=True)
+    backup_dir = backup_path.parent
+    if backup_dir.is_dir() and not backup_dir.is_symlink() and not any(backup_dir.iterdir()):
+        try:
+            backup_dir.rmdir()
+        except OSError:
+            pass
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def is_installer_owned_preview(target: Path, hashes: object) -> bool:
+    """Return True when target still matches one of the bundled preview digests (or legacy untracked hashes)."""
+    if not isinstance(hashes, list) or not hashes:
+        return True
+    if target.is_symlink() or not target.is_file():
+        return False
+    return sha256_bytes(target.read_bytes()) in hashes
+
+
+def _merged_hashes(*sources: object) -> list[str]:
+    out: list[str] = []
+    for src in sources:
+        if isinstance(src, list):
+            for item in src:
+                if isinstance(item, str) and item and item not in out:
+                    out.append(item)
+    return out
+
+
+def restore_layout_preview_backup(
+    app_home: Path,
+    preview_rel_str: str,
+    backup: object,
+    rollback: "RollbackManager | None" = None,
+) -> bool:
+    if not isinstance(backup, dict) or backup.get("path") != preview_rel_str or backup.get("released") is True:
+        return False
+    posix_rel = is_canonical_rel_posix(preview_rel_str)
+    if posix_rel is None:
+        return False
+    if "symlink" not in backup and "b64" not in backup:
+        return False
+    target = app_home / Path(*posix_rel.parts)
+    if (
+        (target.exists() or target.is_symlink())
+        and isinstance(backup.get("installedSha256s"), list)
+        and backup["installedSha256s"]
+    ):
+        if not is_installer_owned_preview(target, backup["installedSha256s"]):
+            # Target already holds the user's restored or subsequently edited asset; do not overwrite it.
+            return True
+    if isinstance(backup.get("symlink"), str):
+        if rollback is not None:
+            rollback.snapshot_file(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_link = target.parent / f".tmp-{os.getpid()}-link-{target.name}"
+        try:
+            tmp_link.unlink(missing_ok=True)
+            os.symlink(backup["symlink"], tmp_link)
+            os.replace(tmp_link, target)
+        except OSError:
+            tmp_link.unlink(missing_ok=True)
+            raise
+        return True
+    if isinstance(backup.get("b64"), str):
+        raw_bytes = base64.b64decode(backup["b64"].encode("ascii"))
+        raw_mode = backup.get("mode")
+        mode = int(raw_mode) & 0o7777 if isinstance(raw_mode, int) and not isinstance(raw_mode, bool) else 0o644
+        if rollback is not None:
+            rollback.snapshot_file(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.parent / f".tmp-{os.getpid()}-{target.name}"
+        try:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw_bytes)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            os.chmod(tmp, mode)
+            if target.exists() and not target.is_symlink():
+                ensure_owner_writable(target)
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return True
+    return False
 
 
 def validate_or_clean_layout_state(
@@ -583,6 +958,10 @@ def preflight_install(
                 data = json.loads(lf.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     errors.append(f"layout must be a JSON object: {lf}")
+                else:
+                    preview_rel = resolve_layout_preview_rel(data)
+                    if preview_rel is not None and not (root / preview_rel).is_file():
+                        errors.append(f"missing layout preview file: {root / preview_rel}")
             except ValueError as exc:
                 errors.append(f"invalid layout JSON {lf}: {exc}")
 
@@ -1006,6 +1385,7 @@ def main() -> int:
     daemon_was_running = is_daemon_running(daemon_dest, daemon_env)
     skip_restart = args.no_restart_daemon or os.environ.get("HERDR_KEEP_NO_RESTART_DAEMON") == "1"
 
+    pending_durable_retire = False
     rollback = RollbackManager()
     try:
         rollback.track_dir(app_home)
@@ -1109,6 +1489,268 @@ def main() -> int:
             copy_file_tracked(root / "layouts" / f"{layout_name}.json", dst_layout, rollback)
             expected_mods = set(ledger["mods"])
             expected_layout = json.loads((root / "layouts" / f"{layout_name}.json").read_text(encoding="utf-8"))
+            preview_rel = resolve_layout_preview_rel(expected_layout)
+            preview_rel_str = preview_rel.as_posix() if preview_rel is not None else None
+            prev_preview = prev_ledger.get("layoutPreview")
+            prev_inline_backup = prev_ledger.get("layoutPreviewBackup")
+            if (
+                isinstance(prev_inline_backup, dict)
+                and prev_inline_backup.get("released") is True
+                and isinstance(prev_preview, str)
+                and prev_inline_backup.get("path") == prev_preview
+            ):
+                # Never replay or unlink an inline backup whose ownership was already released.
+                prev_preview = None
+                prev_inline_backup = None
+            raw_durable = load_durable_preview_backup(app_home)
+            if isinstance(raw_durable, dict) and raw_durable.get("released") is True:
+                # Never replay a durable backup whose preview ownership was already released.
+                pending_durable_retire = True
+                released_path = raw_durable.get("path") if isinstance(raw_durable.get("path"), str) else None
+                released_gen = raw_durable.get("gen") if isinstance(raw_durable.get("gen"), str) else None
+                existing_durable = None
+                if isinstance(prev_preview, str) and (
+                    prev_preview == released_path
+                    or (released_gen and prev_ledger.get("layoutPreviewBackupGen") == released_gen)
+                ):
+                    prev_preview = None
+            else:
+                existing_durable = raw_durable
+            durable_path = existing_durable.get("path") if isinstance(existing_durable, dict) else None
+            backup_path = durable_preview_backup_path(app_home)
+            retired_durable_payload = dict(existing_durable) if isinstance(existing_durable, dict) else None
+
+            # Reconcile any pending durable backup on its recorded path before applying a different preview declaration.
+            if isinstance(durable_path, str) and is_canonical_rel_posix(durable_path) is not None and durable_path != preview_rel_str:
+                guarded_durable, guard_changed = ensure_preview_recovery_guard(
+                    app_home,
+                    durable_path,
+                    existing_durable,
+                    prev_ledger.get("layoutPreviewSha256s") if prev_preview == durable_path else None,
+                    rollback=rollback,
+                )
+                if guard_changed and guarded_durable is not None:
+                    existing_durable = guarded_durable
+                    rollback.track_dir(backup_path.parent)
+                    rollback.snapshot_file(backup_path)
+                    write_owner_only_json_atomic(backup_path, existing_durable)
+                restored_durable = restore_layout_preview_backup(app_home, durable_path, existing_durable, rollback)
+                if restored_durable:
+                    pending_durable_retire = True
+                if prev_preview == durable_path:
+                    if preview_rel_str is not None and ledger_path.is_file():
+                        cleared = dict(prev_ledger)
+                        cleared.pop("layoutPreview", None)
+                        cleared.pop("layoutPreviewSha256s", None)
+                        cleared.pop("layoutPreviewBackupFile", None)
+                        cleared.pop("layoutPreviewBackup", None)
+                        cleared.pop("layoutPreviewBackupGen", None)
+                        write_json_tracked(ledger_path, cleared, rollback)
+                    if restored_durable:
+                        prev_preview = None
+                existing_durable = None
+
+            prev_backup = existing_durable if existing_durable is not None else prev_inline_backup
+            if isinstance(prev_preview, str) and prev_preview and prev_preview != preview_rel_str:
+                prev_posix = is_canonical_rel_posix(prev_preview)
+                if prev_posix is not None:
+                    guarded_prev, prev_guard_changed = ensure_preview_recovery_guard(
+                        app_home,
+                        prev_preview,
+                        prev_backup,
+                        prev_ledger.get("layoutPreviewSha256s"),
+                        rollback=rollback,
+                    )
+                    if prev_guard_changed and guarded_prev is not None:
+                        prev_backup = guarded_prev
+                        if existing_durable is not None and durable_path == prev_preview:
+                            rollback.track_dir(backup_path.parent)
+                            rollback.snapshot_file(backup_path)
+                            write_owner_only_json_atomic(backup_path, prev_backup)
+                        elif ledger_path.is_file():
+                            updated_prev_ledger = dict(prev_ledger)
+                            updated_prev_ledger["layoutPreviewBackup"] = prev_backup
+                            rollback.snapshot_file(ledger_path)
+                            write_json(ledger_path, updated_prev_ledger, mode=0o600)
+                            prev_ledger = updated_prev_ledger
+                    if restore_layout_preview_backup(app_home, prev_preview, prev_backup, rollback):
+                        if existing_durable is not None and durable_path == prev_preview:
+                            pending_durable_retire = True
+                        elif (
+                            isinstance(prev_backup, dict)
+                            and prev_backup.get("path") == prev_preview
+                            and ledger_path.is_file()
+                        ):
+                            released_inline = {**prev_backup, "released": True}
+                            updated_prev_ledger = dict(prev_ledger)
+                            updated_prev_ledger["layoutPreviewBackup"] = released_inline
+                            rollback.snapshot_file(ledger_path)
+                            write_json(ledger_path, updated_prev_ledger, mode=0o600)
+                            prev_ledger = updated_prev_ledger
+                            prev_backup = released_inline
+                    else:
+                        old_preview_path = app_home / Path(*prev_posix.parts)
+                        if (old_preview_path.is_file() or old_preview_path.is_symlink()) and is_installer_owned_preview(
+                            old_preview_path, prev_ledger.get("layoutPreviewSha256s")
+                        ):
+                            if not prev_ledger.get("layoutPreviewSha256s"):
+                                preserve_legacy_recovery_candidate(
+                                    app_home,
+                                    prev_preview,
+                                    old_preview_path,
+                                    {},
+                                    "",
+                                    rollback=rollback,
+                                    reason="unverified-legacy-pre-unlink",
+                                    committed=True,
+                                )
+                            rollback.snapshot_file(old_preview_path)
+                            old_preview_path.unlink(missing_ok=True)
+            if preview_rel is not None:
+                dst_preview = app_home / preview_rel
+                bundled_sha = sha256_bytes((root / preview_rel).read_bytes())
+                known_durable_hashes = (
+                    existing_durable.get("installedSha256s")
+                    if isinstance(existing_durable, dict) and existing_durable.get("path") == preview_rel_str
+                    else None
+                )
+                known_inline_hashes = (
+                    prev_backup.get("installedSha256s")
+                    if prev_preview == preview_rel_str
+                    and isinstance(prev_backup, dict)
+                    and prev_backup.get("path") == preview_rel_str
+                    else None
+                )
+                known_ledger_hashes = prev_ledger.get("layoutPreviewSha256s") if prev_preview == preview_rel_str else None
+                known_hashes = _merged_hashes(known_durable_hashes, known_inline_hashes, known_ledger_hashes)
+                tracked_hashes = _merged_hashes(known_ledger_hashes, [bundled_sha])
+                deferred_legacy_backup: dict | None = None
+
+                if (
+                    known_hashes
+                    and (dst_preview.is_file() or dst_preview.is_symlink())
+                    and not is_installer_owned_preview(dst_preview, known_hashes)
+                ):
+                    # Back up user edits made to a tracked preview before replacing it.
+                    backup_payload = build_preview_backup_payload(preview_rel_str, dst_preview, [bundled_sha])
+                    assert backup_payload is not None
+                    rollback.track_dir(backup_path.parent)
+                    rollback.snapshot_file(backup_path)
+                    write_owner_only_json_atomic(backup_path, backup_payload)
+                    pending_durable_retire = False
+                    tracked_hashes = [bundled_sha]
+                    ledger["layoutPreviewBackupFile"] = PREVIEW_BACKUP_REL
+                    ledger["layoutPreviewBackupGen"] = backup_payload["gen"]
+                    ledger.pop("layoutPreviewBackup", None)
+                elif isinstance(existing_durable, dict) and existing_durable.get("path") == preview_rel_str:
+                    pending_durable_retire = False
+                    backup_gen = (
+                        existing_durable["gen"]
+                        if isinstance(existing_durable.get("gen"), str) and existing_durable.get("gen")
+                        else os.urandom(8).hex()
+                    )
+                    if known_hashes:
+                        merged = _merged_hashes(existing_durable.get("installedSha256s"), known_hashes, [bundled_sha])
+                        if merged != existing_durable.get("installedSha256s") or backup_gen != existing_durable.get("gen"):
+                            updated_backup = {**existing_durable, "installedSha256s": merged, "gen": backup_gen}
+                            rollback.track_dir(backup_path.parent)
+                            rollback.snapshot_file(backup_path)
+                            write_owner_only_json_atomic(backup_path, updated_backup)
+                    else:
+                        preserve_legacy_recovery_candidate(
+                            app_home,
+                            preview_rel_str,
+                            dst_preview,
+                            existing_durable,
+                            bundled_sha,
+                            rollback,
+                        )
+                        deferred_legacy_backup = {
+                            **existing_durable,
+                            "installedSha256s": [bundled_sha],
+                            "gen": backup_gen,
+                        }
+                    ledger["layoutPreviewBackupFile"] = PREVIEW_BACKUP_REL
+                    ledger["layoutPreviewBackupGen"] = backup_gen
+                    ledger.pop("layoutPreviewBackup", None)
+                elif prev_preview == preview_rel_str:
+                    if isinstance(prev_backup, dict) and prev_backup.get("path") == preview_rel_str:
+                        backup_gen = (
+                            prev_backup["gen"]
+                            if isinstance(prev_backup.get("gen"), str) and prev_backup.get("gen")
+                            else os.urandom(8).hex()
+                        )
+                        pending_durable_retire = False
+                        if known_hashes:
+                            merged = _merged_hashes(prev_backup.get("installedSha256s"), known_hashes, [bundled_sha])
+                            migrated_backup = {**prev_backup, "installedSha256s": merged, "gen": backup_gen}
+                            rollback.track_dir(backup_path.parent)
+                            rollback.snapshot_file(backup_path)
+                            write_owner_only_json_atomic(backup_path, migrated_backup)
+                        else:
+                            preserve_legacy_recovery_candidate(
+                                app_home,
+                                preview_rel_str,
+                                dst_preview,
+                                prev_backup,
+                                bundled_sha,
+                                rollback,
+                            )
+                            deferred_legacy_backup = {
+                                **prev_backup,
+                                "installedSha256s": [bundled_sha],
+                                "gen": backup_gen,
+                            }
+                        ledger["layoutPreviewBackupFile"] = PREVIEW_BACKUP_REL
+                        ledger["layoutPreviewBackupGen"] = backup_gen
+                        ledger.pop("layoutPreviewBackup", None)
+                    elif not known_hashes and (dst_preview.is_symlink() or dst_preview.is_file()):
+                        # Legacy install had layoutPreview without digests or backup; back up before overwriting.
+                        backup_payload = build_preview_backup_payload(preview_rel_str, dst_preview, [bundled_sha])
+                        assert backup_payload is not None
+                        rollback.track_dir(backup_path.parent)
+                        rollback.snapshot_file(backup_path)
+                        write_owner_only_json_atomic(backup_path, backup_payload)
+                        pending_durable_retire = False
+                        ledger["layoutPreviewBackupFile"] = PREVIEW_BACKUP_REL
+                        ledger["layoutPreviewBackupGen"] = backup_payload["gen"]
+                        ledger.pop("layoutPreviewBackup", None)
+                    else:
+                        ledger.pop("layoutPreviewBackupFile", None)
+                        ledger.pop("layoutPreviewBackup", None)
+                        ledger.pop("layoutPreviewBackupGen", None)
+                elif dst_preview.is_symlink() or dst_preview.is_file():
+                    backup_payload = build_preview_backup_payload(preview_rel_str, dst_preview, [bundled_sha])
+                    assert backup_payload is not None
+                    rollback.track_dir(backup_path.parent)
+                    rollback.snapshot_file(backup_path)
+                    write_owner_only_json_atomic(backup_path, backup_payload)
+                    pending_durable_retire = False
+                    ledger["layoutPreviewBackupFile"] = PREVIEW_BACKUP_REL
+                    ledger["layoutPreviewBackupGen"] = backup_payload["gen"]
+                    ledger.pop("layoutPreviewBackup", None)
+                else:
+                    ledger.pop("layoutPreviewBackupFile", None)
+                    ledger.pop("layoutPreviewBackup", None)
+                    ledger.pop("layoutPreviewBackupGen", None)
+                rollback.track_dir(dst_preview.parent)
+                dst_preview.parent.mkdir(parents=True, exist_ok=True)
+                copy_file_tracked(root / preview_rel, dst_preview, rollback)
+                if deferred_legacy_backup is not None:
+                    rollback.track_dir(backup_path.parent)
+                    rollback.snapshot_file(backup_path)
+                    write_owner_only_json_atomic(backup_path, deferred_legacy_backup)
+                    mark_legacy_recovery_candidate_committed(app_home, preview_rel_str, rollback)
+                ledger["layoutPreview"] = preview_rel_str
+                ledger["layoutPreviewSha256s"] = tracked_hashes
+            else:
+                if existing_durable is not None:
+                    pending_durable_retire = True
+                ledger.pop("layoutPreview", None)
+                ledger.pop("layoutPreviewSha256s", None)
+                ledger.pop("layoutPreviewBackupFile", None)
+                ledger.pop("layoutPreviewBackup", None)
+                ledger.pop("layoutPreviewBackupGen", None)
             validate_or_clean_layout_state(
                 app_home,
                 layout_name,
@@ -1421,6 +2063,12 @@ def main() -> int:
                     git_hooks=args.git_hooks == "on" and has_daemon and platform != "windows",
                 )
 
+        if not args.daemon_only and pending_durable_retire:
+            retired_payload = retired_durable_payload or load_durable_preview_backup(app_home)
+            if isinstance(retired_payload, dict) and retired_payload.get("released") is not True:
+                rollback.snapshot_file(backup_path)
+                write_owner_only_json_atomic(backup_path, {**retired_payload, "released": True})
+
         write_json_tracked(ledger_path, ledger, rollback)
     except BaseException as exc:
         rollback.rollback()
@@ -1428,6 +2076,12 @@ def main() -> int:
         return 1
     finally:
         rollback.close()
+
+    if pending_durable_retire:
+        try:
+            remove_durable_preview_backup(app_home)
+        except OSError as exc:
+            print(f"WARN: could not remove retired preview backup: {exc}", file=sys.stderr)
 
     if args.daemon_only:
         print(f"Configured herdr-keepd daemon ({hook_daemon_cmd}) and agent hooks at {app_home}")

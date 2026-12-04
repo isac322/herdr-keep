@@ -1032,7 +1032,7 @@ export default class KeepNewThread extends View {
                   zedFloatCard(c, {
                     id: "nt-agent-popover",
                     width: 204,
-                    radius: 8,
+                    radius: 0,
                     bg: c.popover,
                     elevation: "popup",
                     child: v_flex()

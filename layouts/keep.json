@@ -1,6 +1,143 @@
 {
   "id": "root",
   "type": "row",
+  "title": "Herdr Keep",
+  "preview": "layouts/keep.svg",
+  "options": {
+    "pane_gaps": {
+      "kind": "choice",
+      "label": "Pane gaps",
+      "description": "Space and border between split panes.",
+      "default": "4",
+      "choices": [
+        { "value": "off", "label": "Off" },
+        { "value": "4", "label": "4" },
+        { "value": "8", "label": "8" },
+        { "value": "12", "label": "12" }
+      ],
+      "set": {
+        "off": {
+          "active-tab": {
+            "content": {
+              "pane": {
+                "gap": 0,
+                "radius": 0,
+                "border": {
+                  "width": 1,
+                  "color": "border"
+                }
+              }
+            }
+          }
+        },
+        "8": {
+          "active-tab": {
+            "content": {
+              "pane": {
+                "gap": 8,
+                "radius": 8,
+                "border": {
+                  "width": 1,
+                  "color": "border"
+                }
+              }
+            }
+          }
+        },
+        "12": {
+          "active-tab": {
+            "content": {
+              "pane": {
+                "gap": 12,
+                "radius": 10,
+                "border": {
+                  "width": 1,
+                  "color": "border"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "pane_header": {
+      "kind": "choice",
+      "label": "Pane header",
+      "description": "When split pane headers are shown.",
+      "default": "hover",
+      "choices": [
+        { "value": "hover", "label": "On hover" },
+        { "value": "always", "label": "Always" }
+      ],
+      "set": {
+        "always": {
+          "active-tab": {
+            "content": {
+              "pane": {
+                "header": {
+                  "reveal": "always"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "inactive_pane_dim": {
+      "kind": "choice",
+      "label": "Dim inactive panes",
+      "description": "Fade unfocused split panes.",
+      "default": "off",
+      "choices": [
+        { "value": "off", "label": "Off" },
+        { "value": "subtle", "label": "Subtle" },
+        { "value": "strong", "label": "Strong" }
+      ],
+      "set": {
+        "subtle": {
+          "active-tab": {
+            "content": {
+              "pane": {
+                "veil": 0.15
+              }
+            }
+          }
+        },
+        "strong": {
+          "active-tab": {
+            "content": {
+              "pane": {
+                "veil": 0.3
+              }
+            }
+          }
+        }
+      }
+    },
+    "terminal_padding": {
+      "kind": "choice",
+      "label": "Terminal padding",
+      "description": "Inner padding around terminal content.",
+      "default": "default",
+      "choices": [
+        { "value": "compact", "label": "Compact" },
+        { "value": "default", "label": "Default" },
+        { "value": "relaxed", "label": "Relaxed" }
+      ],
+      "set": {
+        "compact": {
+          "root": {
+            "terminal_padding": [8, 6]
+          }
+        },
+        "relaxed": {
+          "root": {
+            "terminal_padding": [20, 16]
+          }
+        }
+      }
+    }
+  },
   "titlebar": "none",
   "traffic_lights": [12, 17],
   "toast": "keep-toast",

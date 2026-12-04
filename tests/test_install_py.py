@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -103,6 +104,11 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             for req in ("mod.json", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_i18n.js", "keep_schema_version.js", "main.js"):
                 self.assertTrue((mod_dir / req).is_file(), f"Missing {req} in {mod_name}")
 
+        # Layout preview SVG is installed and recorded in the ledger
+        self.assertTrue((self.app_home / "layouts" / "keep.svg").is_file())
+        ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger.get("layoutPreview"), "layouts/keep.svg")
+
         # Set-diff pruning removed stale JS and SVG files
         self.assertFalse(stale_js.exists())
         self.assertFalse(stale_svg.exists())
@@ -130,6 +136,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
         self.assertFalse((self.app_home / "mods" / "keep-sidebar").exists())
         self.assertFalse((self.app_home / "layouts" / "keep.json").exists())
+        self.assertFalse((self.app_home / "layouts" / "keep.svg").exists())
         self.assertFalse(state_file.exists())
         self.assertFalse((self.app_home / "agent-hooks" / "claude-plugin").exists())
         self.assertEqual(herdr_toml.read_text(encoding="utf-8"), "theme = 'user-custom'\n")
@@ -333,6 +340,1256 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(len(EXPECTED_MODS), 19)
         self.assertIn("keep-subtabs", EXPECTED_MODS)
 
+    def test_legacy_existing_preview_is_backed_up_and_restored_on_uninstall(self):
+        # Legacy install without layoutPreview ledger entry, but user-authored layouts/keep.svg
+        self.app_home.mkdir(parents=True, exist_ok=True)
+        user_svg_bytes = b"<svg><!-- user-authored preview --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(user_svg_bytes)
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        # Upgrade install backs up pre-existing preview and preserves backup across re-install
+        for _ in range(2):
+            proc = run_script(
+                INSTALL_PY,
+                ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+                home_dir=self.fake_home,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(preview_path.read_bytes(), (REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+
+        ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger.get("layoutPreview"), "layouts/keep.svg")
+        self.assertEqual(ledger.get("layoutPreviewBackupFile"), ".herdr-keep-backups/layout-preview-backup.json")
+        self.assertNotIn("layoutPreviewBackup", ledger)
+        backup_file = self.app_home / ".herdr-keep-backups" / "layout-preview-backup.json"
+        self.assertTrue(backup_file.is_file())
+        self.assertEqual(json.loads(backup_file.read_text(encoding="utf-8")).get("path"), "layouts/keep.svg")
+
+        # Uninstall restores exact pre-existing user bytes instead of deleting
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+        self.assertFalse(backup_file.exists())
+
+    def test_private_preview_permissions_preserved_across_backup_and_restore(self):
+        old_umask = os.umask(0o022)
+        try:
+            user_svg_bytes = b"<svg><!-- secret 0600 svg --></svg>\n"
+            preview_path = self.app_home / "layouts" / "keep.svg"
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            preview_path.write_bytes(user_svg_bytes)
+            os.chmod(preview_path, 0o600)
+
+            proc = run_script(
+                INSTALL_PY,
+                ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+                home_dir=self.fake_home,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            ledger_text = (self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8")
+            self.assertNotIn("b64", ledger_text)
+            backup_dir = self.app_home / ".herdr-keep-backups"
+            backup_file = backup_dir / "layout-preview-backup.json"
+            self.assertEqual(stat.S_IMODE(backup_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(backup_file.stat().st_mode), 0o600)
+
+            un_proc = run_script(
+                UNINSTALL_PY,
+                ["--app-home", str(self.app_home), "--no-restart-daemon"],
+                home_dir=self.fake_home,
+            )
+            self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+            self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+            self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        finally:
+            os.umask(old_umask)
+
+    def test_interrupted_upgrade_retains_durable_backup_across_retry_and_uninstall(self):
+        import base64
+
+        # Simulate SIGTERM interruption after durable backup + SVG overwrite but BEFORE ledger write.
+        user_svg_bytes = b"<svg><!-- pre-sigterm user svg --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+
+        inst = load_install_module()
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(user_svg_bytes).decode("ascii"),
+                "mode": 0o600,
+            },
+        )
+        # Legacy ledger before layoutPreview was recorded
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        # Retrying install must NOT overwrite durable backup with the bundled SVG
+        retry_proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(retry_proc.returncode, 0, retry_proc.stderr)
+        saved_backup = json.loads(backup_file.read_text(encoding="utf-8"))
+        self.assertEqual(base64.b64decode(saved_backup["b64"]), user_svg_bytes)
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+
+    def test_windows_drive_and_backslash_preview_paths_are_rejected(self):
+        inst = load_install_module()
+        for bad_path in ("layouts/C:foo.svg", "C:/layouts/keep.svg", r"layouts\keep.svg", "/layouts/keep.svg", "layouts/../keep.svg"):
+            self.assertIsNone(inst.is_canonical_rel_posix(bad_path), bad_path)
+            with self.assertRaises(ValueError):
+                inst.resolve_layout_preview_rel({"preview": bad_path})
+
+        # Uninstaller must refuse poisoned Windows/drive layoutPreview paths without touching target
+        outside_file = self.root / "outside.svg"
+        outside_file.write_bytes(b"keep-me")
+        self.app_home.mkdir(parents=True, exist_ok=True)
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "layoutPreview": f"{outside_file.as_posix()}"}),
+            encoding="utf-8",
+        )
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertTrue(outside_file.is_file())
+        self.assertEqual(outside_file.read_bytes(), b"keep-me")
+
+        # Also test C:/ poison in ledger directly
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "layoutPreview": "C:/layouts/keep.svg", "layoutPreviewBackup": {"path": "C:/layouts/keep.svg", "b64": "eA=="}}),
+            encoding="utf-8",
+        )
+        un_win = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_win.returncode, 0, un_win.stderr)
+
+    def test_uninstall_retains_backup_across_mid_uninstall_theme_failure(self):
+        import shutil as _shutil
+
+        user_svg_bytes = b"<svg><!-- mid-uninstall retry svg --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(user_svg_bytes)
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Force uninstall to fail right after preview restoration by turning themes/keep.json into a non-empty dir
+        theme_file = self.app_home / "themes" / "keep.json"
+        theme_file.unlink()
+        theme_file.mkdir(parents=True, exist_ok=True)
+        (theme_file / "keepalive").write_text("x", encoding="utf-8")
+
+        fail_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertNotEqual(fail_un.returncode, 0)
+        # User SVG was restored AND durable backup remains intact until ownership release completes
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
+        # Clear the obstructing directory and retry uninstall
+        _shutil.rmtree(theme_file)
+        ok_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(ok_un.returncode, 0, ok_un.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
+    def test_interrupted_upgrade_retried_without_preview_restores_pending_backup(self):
+        import base64
+        import shutil as _shutil
+
+        staged_repo = self.root / "staged-repo"
+        _shutil.copytree(
+            REPO_ROOT,
+            staged_repo,
+            ignore=_shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        # Drop `preview` from the layout in the staged repo
+        layout_path = staged_repo / "layouts" / "keep.json"
+        layout_data = json.loads(layout_path.read_text(encoding="utf-8"))
+        layout_data.pop("preview", None)
+        layout_path.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        user_svg_bytes = b"<svg><!-- pending backup before no-preview retry --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+
+        inst = load_install_module()
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(user_svg_bytes).decode("ascii"),
+                "mode": 0o600,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        retry_proc = run_script(
+            staged_repo / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(retry_proc.returncode, 0, retry_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        self.assertFalse(backup_file.exists())
+
+    def test_completed_upgrade_to_layout_without_preview_preserves_restored_user_svg(self):
+        import shutil as _shutil
+
+        user_svg_bytes = b"<svg><!-- completed install user svg --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(user_svg_bytes)
+        os.chmod(preview_path, 0o600)
+
+        first_proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(first_proc.returncode, 0, first_proc.stderr)
+
+        staged_repo = self.root / "staged-no-preview"
+        _shutil.copytree(
+            REPO_ROOT,
+            staged_repo,
+            ignore=_shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        layout_path = staged_repo / "layouts" / "keep.json"
+        layout_data = json.loads(layout_path.read_text(encoding="utf-8"))
+        layout_data.pop("preview", None)
+        layout_path.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        up_proc = run_script(
+            staged_repo / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(up_proc.returncode, 0, up_proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        inst = load_install_module()
+        self.assertFalse(inst.durable_preview_backup_path(self.app_home).exists())
+
+    def test_uninstall_reconciles_durable_backup_and_inline_ledger_backup_by_own_paths(self):
+        import base64
+
+        svg_a = self.app_home / "layouts" / "a.svg"
+        svg_b = self.app_home / "layouts" / "b.svg"
+        svg_a.parent.mkdir(parents=True, exist_ok=True)
+        svg_a.write_bytes(b"bundled-a")
+        svg_b.write_bytes(b"bundled-b")
+
+        inst = load_install_module()
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/b.svg",
+                "b64": base64.b64encode(b"user-b").decode("ascii"),
+                "mode": 0o600,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "layoutPreview": "layouts/a.svg",
+                    "layoutPreviewBackup": {
+                        "path": "layouts/a.svg",
+                        "b64": base64.b64encode(b"user-a").decode("ascii"),
+                        "mode": 0o640,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(svg_a.read_bytes(), b"user-a")
+        self.assertEqual(svg_b.read_bytes(), b"user-b")
+        self.assertEqual(stat.S_IMODE(svg_b.stat().st_mode), 0o600)
+        self.assertFalse(backup_file.exists())
+
+    def test_released_durable_backup_is_not_replayed_over_later_user_edits(self):
+        import base64
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        newer_user_svg = b"<svg><!-- edited after ownership release --></svg>\n"
+        preview_path.write_bytes(newer_user_svg)
+
+        inst = load_install_module()
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(b"<svg><!-- stale older bytes --></svg>\n").decode("ascii"),
+                "mode": 0o600,
+                "released": True,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), newer_user_svg)
+        self.assertFalse(backup_file.exists())
+
+    def test_uninstall_retry_after_ledger_clear_and_edit_preserves_edited_svg(self):
+        import base64
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        user_edited_svg = b"<svg><!-- user edited right after uninstall ledger clear --></svg>\n"
+        preview_path.write_bytes(user_edited_svg)
+
+        inst = load_install_module()
+        bundled_sha = inst.sha256_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(b"<svg><!-- original pre-install --></svg>\n").decode("ascii"),
+                "mode": 0o600,
+                "installedSha256s": [bundled_sha],
+            },
+        )
+        # Simulate crash AFTER uninstall cleared preview keys from ledger BEFORE writing released=True
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        retry_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(retry_un.returncode, 0, retry_un.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_edited_svg)
+        self.assertFalse(backup_file.exists())
+
+    def test_uninstall_after_install_released_marker_and_stale_ledger_preserves_restored_svg(self):
+        import base64
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        restored_user_svg = b"<svg><!-- restored user svg --></svg>\n"
+        preview_path.write_bytes(restored_user_svg)
+
+        inst = load_install_module()
+        bundled_sha = inst.sha256_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        # Simulate crash AFTER install wrote released=True BEFORE ledger write removed layoutPreview
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(restored_user_svg).decode("ascii"),
+                "mode": 0o600,
+                "installedSha256s": [bundled_sha],
+                "released": True,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewSha256s": [bundled_sha],
+                    "layoutPreviewBackupFile": ".herdr-keep-backups/layout-preview-backup.json",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), restored_user_svg)
+        self.assertFalse(backup_file.exists())
+
+    def test_missing_installed_preview_restores_original_on_uninstall(self) -> None:
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        user_svg = b"<svg><!-- user-original --></svg>\n"
+        preview_path.write_bytes(user_svg)
+
+        proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        preview_path.unlink()
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), user_svg)
+
+    def test_legacy_same_path_upgrade_preserves_candidate_and_finalizes_digest_after_copy(self) -> None:
+        import base64
+
+        inst = load_install_module()
+        old_unverified_svg = b"<svg><!-- old-unverified-v1 --></svg>\n"
+        user_svg = b"<svg><!-- user-original --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(old_unverified_svg)
+
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(user_svg).decode("ascii"),
+                "mode": 0o644,
+            },
+        )
+        ledger_file = self.app_home / ".herdr-keep-install.json"
+        ledger_file.write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewBackupFile": inst.PREVIEW_BACKUP_REL,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        updated_backup = json.loads(backup_file.read_text(encoding="utf-8"))
+        unverified_sha = inst.sha256_bytes(old_unverified_svg)
+        bundled_sha = inst.sha256_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+        # Legacy migration must not treat unverified on-disk bytes as installer-owned; only new bundled digest is trusted.
+        self.assertNotIn(unverified_sha, updated_backup.get("installedSha256s", []))
+        self.assertEqual(updated_backup.get("installedSha256s"), [bundled_sha])
+
+        # Unverified on-disk bytes were preserved as a 0600 recovery candidate.
+        candidate_file = inst.preview_recovery_candidate_path(self.app_home)
+        self.assertTrue(candidate_file.is_file())
+        self.assertEqual(stat.S_IMODE(candidate_file.stat().st_mode), 0o600)
+        candidate = json.loads(candidate_file.read_text(encoding="utf-8"))
+        self.assertEqual(base64.b64decode(candidate["b64"]), old_unverified_svg)
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg)
+        self.assertTrue(candidate_file.is_file())
+
+    def test_legacy_uninstall_retry_after_theme_failure_preserves_post_restore_edit(self) -> None:
+        import base64
+        import shutil as _shutil
+
+        inst = load_install_module()
+        user_svg = b"<svg><!-- legacy-user-original --></svg>\n"
+        old_bundled_svg = b"<svg><!-- legacy-bundled --></svg>\n"
+        post_restore_edit = b"<svg><!-- edited-after-first-restore --></svg>\n"
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(old_bundled_svg)
+        theme_file = self.app_home / "themes" / "keep.json"
+        theme_file.parent.mkdir(parents=True, exist_ok=True)
+        # Obstruct theme cleanup with a non-empty directory so first uninstall fails right after restoring SVG.
+        theme_file.mkdir(parents=True, exist_ok=True)
+        (theme_file / "keepalive").write_text("x", encoding="utf-8")
+
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(user_svg).decode("ascii"),
+                "mode": 0o600,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewBackupFile": inst.PREVIEW_BACKUP_REL,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        fail_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertNotEqual(fail_un.returncode, 0)
+        self.assertEqual(preview_path.read_bytes(), user_svg)
+
+        # User edits the restored preview, clears obstruction, and retries uninstall.
+        preview_path.write_bytes(post_restore_edit)
+        _shutil.rmtree(theme_file)
+        ok_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(ok_un.returncode, 0, ok_un.stderr)
+        self.assertEqual(preview_path.read_bytes(), post_restore_edit)
+        self.assertFalse(backup_file.exists())
+
+    def test_reinstall_over_edited_tracked_preview_preserves_edit_on_uninstall(self) -> None:
+        inst = load_install_module()
+        initial_user_svg = b"<svg><!-- initial-user --></svg>\n"
+        edited_svg = b"<svg><!-- user-edited-tracked --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(initial_user_svg)
+
+        proc1 = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc1.returncode, 0, proc1.stderr)
+
+        # User edits the tracked preview on disk, then reinstalls.
+        preview_path.write_bytes(edited_svg)
+        os.chmod(preview_path, 0o600)
+        proc2 = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+
+        # Uninstall must restore user's edited preview (with 0600 mode), not overwrite it with older initial_user_svg.
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), edited_svg)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+
+        # Also test fresh tracked install (no initial backup) -> user edits -> reinstall -> uninstall keeps edit.
+        preview_path.unlink()
+        proc3 = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc3.returncode, 0, proc3.stderr)
+        preview_path.write_bytes(edited_svg)
+        proc4 = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc4.returncode, 0, proc4.stderr)
+        self.assertTrue(inst.durable_preview_backup_path(self.app_home).is_file())
+        un_proc2 = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc2.returncode, 0, un_proc2.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), edited_svg)
+
+    def test_released_inline_backup_survives_subsequent_no_preview_install(self) -> None:
+        import base64
+
+        user_svg = b"<svg><!-- inline-user-original --></svg>\n"
+        bundled_svg = b"<svg><!-- inline-bundled --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(bundled_svg)
+
+        theme_file = self.app_home / "themes" / "keep.json"
+        theme_file.mkdir(parents=True, exist_ok=True)
+        (theme_file / "obstruct").write_text("x", encoding="utf-8")
+
+        ledger_file = self.app_home / ".herdr-keep-install.json"
+        ledger_file.write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewBackup": {
+                        "path": "layouts/keep.svg",
+                        "b64": base64.b64encode(user_svg).decode("ascii"),
+                        "mode": 0o600,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(ledger_file, 0o600)
+
+        fail_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertNotEqual(fail_un.returncode, 0)
+        self.assertEqual(preview_path.read_bytes(), user_svg)
+        mid_ledger = json.loads(ledger_file.read_text(encoding="utf-8"))
+        self.assertTrue(mid_ledger.get("layoutPreviewBackup", {}).get("released"))
+
+        # Next command installs a layout without a preview declaration; restored SVG must stay intact.
+        shutil.rmtree(theme_file)
+        src_no_preview = self.root / "src-no-preview-inline"
+        shutil.copytree(
+            REPO_ROOT,
+            src_no_preview,
+            ignore=shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        (src_no_preview / "layouts" / "keep.svg").unlink()
+        layout_json = src_no_preview / "layouts" / "keep.json"
+        layout_data = json.loads(layout_json.read_text(encoding="utf-8"))
+        layout_data.pop("preview", None)
+        layout_json.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        inst_proc = run_script(
+            src_no_preview / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(inst_proc.returncode, 0, inst_proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), user_svg)
+
+    def test_legacy_inline_uninstall_preserves_private_ledger_mode_under_umask_022(self) -> None:
+        import base64
+
+        user_svg = b"<svg><!-- private-inline-user --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(b"<svg><!-- legacy-bundled --></svg>\n")
+
+        theme_file = self.app_home / "themes" / "keep.json"
+        theme_file.mkdir(parents=True, exist_ok=True)
+        (theme_file / "obstruct").write_text("x", encoding="utf-8")
+
+        ledger_file = self.app_home / ".herdr-keep-install.json"
+        ledger_file.write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewBackup": {
+                        "path": "layouts/keep.svg",
+                        "b64": base64.b64encode(user_svg).decode("ascii"),
+                        "mode": 0o600,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(ledger_file, 0o600)
+
+        env = dict(os.environ)
+        env["HOME"] = str(self.fake_home)
+        env["XDG_CONFIG_HOME"] = str(self.fake_home / ".config")
+        env.pop("GIT_CONFIG_GLOBAL", None)
+        old_umask = os.umask(0o022)
+        try:
+            fail_un = subprocess.run(
+                [sys.executable, str(UNINSTALL_PY), "--app-home", str(self.app_home), "--no-restart-daemon"],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                preexec_fn=lambda: os.umask(0o022),
+            )
+        finally:
+            os.umask(old_umask)
+        self.assertNotEqual(fail_un.returncode, 0)
+        self.assertEqual(stat.S_IMODE(ledger_file.stat().st_mode), 0o600)
+        self.assertTrue(json.loads(ledger_file.read_text(encoding="utf-8"))["layoutPreviewBackup"].get("released"))
+
+        shutil.rmtree(theme_file)
+        ok_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(ok_un.returncode, 0, ok_un.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg)
+
+    def test_interrupted_legacy_upgrade_retry_with_different_bundle_preserves_candidate(self) -> None:
+        import base64
+
+        inst = load_install_module()
+        user_svg = b"<svg><!-- user-original-legacy --></svg>\n"
+        edited_svg = b"<svg><!-- user-edited-before-upgrade --></svg>\n"
+        bundle_a = b"<svg><!-- bundle-a --></svg>\n"
+        bundle_b = b"<svg><!-- bundle-b --></svg>\n"
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(edited_svg)
+        os.chmod(preview_path, 0o600)
+
+        legacy_backup = {
+            "path": "layouts/keep.svg",
+            "b64": base64.b64encode(user_svg).decode("ascii"),
+            "mode": 0o600,
+        }
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(backup_file, legacy_backup)
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewBackupFile": inst.PREVIEW_BACKUP_REL,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Model interruption after candidate write and bundle A copy, BEFORE backup/ledger digest commit.
+        sha_a = inst.sha256_bytes(bundle_a)
+        inst.preserve_legacy_recovery_candidate(
+            self.app_home,
+            "layouts/keep.svg",
+            preview_path,
+            legacy_backup,
+            sha_a,
+        )
+        preview_path.write_bytes(bundle_a)
+
+        # Retry upgrade with bundle B; existing uncommitted candidate E must NOT be overwritten by bundle A.
+        src_b = self.root / "src-bundle-b"
+        shutil.copytree(
+            REPO_ROOT,
+            src_b,
+            ignore=shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        (src_b / "layouts" / "keep.svg").write_bytes(bundle_b)
+        proc_b = run_script(
+            src_b / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc_b.returncode, 0, proc_b.stderr)
+
+        candidate_file = inst.preview_recovery_candidate_path(self.app_home)
+        self.assertTrue(candidate_file.is_file())
+        self.assertEqual(stat.S_IMODE(candidate_file.stat().st_mode), 0o600)
+        candidate_data = json.loads(candidate_file.read_text(encoding="utf-8"))
+        self.assertEqual(base64.b64decode(candidate_data["b64"]), edited_svg)
+        self.assertTrue(candidate_data.get("committed"))
+
+        sha_b = inst.sha256_bytes(bundle_b)
+        final_backup = json.loads(backup_file.read_text(encoding="utf-8"))
+        self.assertEqual(final_backup.get("installedSha256s"), [sha_b])
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg)
+        self.assertEqual(base64.b64decode(json.loads(candidate_file.read_text(encoding="utf-8"))["b64"]), edited_svg)
+
+    def test_interrupted_inline_preview_removal_retry_preserves_intervening_edit(self) -> None:
+        import base64
+
+        inst = load_install_module()
+        user_svg = b"<svg><!-- inline-user-original --></svg>\n"
+        old_bundled_svg = b"<svg><!-- inline-old-bundled --></svg>\n"
+        intervening_edit = b"<svg><!-- edited-after-installer-restore --></svg>\n"
+
+        src_no_preview = self.root / "src-no-preview-inline-guard"
+        shutil.copytree(
+            REPO_ROOT,
+            src_no_preview,
+            ignore=shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        (src_no_preview / "layouts" / "keep.svg").unlink()
+        layout_json = src_no_preview / "layouts" / "keep.json"
+        layout_data = json.loads(layout_json.read_text(encoding="utf-8"))
+        layout_data.pop("preview", None)
+        layout_json.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        for idx, (retry_cmd, include_released) in enumerate(
+            [
+                ("install", False),
+                ("uninstall", False),
+                ("install", True),
+                ("uninstall", True),
+            ]
+        ):
+            app_home = self.root / f"app-inline-retry-{idx}"
+            preview_path = app_home / "layouts" / "keep.svg"
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            preview_path.write_bytes(old_bundled_svg)
+
+            ledger_file = app_home / ".herdr-keep-install.json"
+            legacy_inline = {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(user_svg).decode("ascii"),
+                "mode": 0o600,
+            }
+            ledger_data = {
+                "layout": "keep",
+                "mods": ["keep-sidebar"],
+                "layoutPreview": "layouts/keep.svg",
+                "layoutPreviewBackup": legacy_inline,
+            }
+            ledger_file.write_text(json.dumps(ledger_data), encoding="utf-8")
+            os.chmod(ledger_file, 0o600)
+
+            # Model installer persisting the guard before restoring, restoring U, and crashing before final ledger write.
+            guarded, changed = inst.ensure_preview_recovery_guard(app_home, "layouts/keep.svg", legacy_inline)
+            self.assertTrue(changed)
+            assert guarded is not None
+            ledger_data["layoutPreviewBackup"] = guarded
+            old_umask = os.umask(0o022)
+            try:
+                inst.write_json(ledger_file, ledger_data, mode=0o600)
+                self.assertEqual(stat.S_IMODE(ledger_file.stat().st_mode), 0o600)
+                self.assertTrue(inst.restore_layout_preview_backup(app_home, "layouts/keep.svg", guarded))
+                if include_released:
+                    ledger_data["layoutPreviewBackup"] = {**guarded, "released": True}
+                    inst.write_json(ledger_file, ledger_data, mode=0o600)
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(stat.S_IMODE(ledger_file.stat().st_mode), 0o600)
+            self.assertEqual(preview_path.read_bytes(), user_svg)
+
+            # User edits the restored file before retrying with either install or uninstall.
+            preview_path.write_bytes(intervening_edit)
+            if retry_cmd == "install":
+                proc = run_script(
+                    src_no_preview / "scripts" / "install.py",
+                    ["--app-home", str(app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+                    home_dir=self.fake_home,
+                )
+            else:
+                proc = run_script(
+                    UNINSTALL_PY,
+                    ["--app-home", str(app_home), "--no-restart-daemon"],
+                    home_dir=self.fake_home,
+                )
+            self.assertEqual(proc.returncode, 0, f"case={idx} ({retry_cmd}, released={include_released}): {proc.stderr}")
+            self.assertTrue(preview_path.is_file(), f"case={idx}")
+            self.assertEqual(preview_path.read_bytes(), intervening_edit, f"case={idx}")
+
+        # Verify actual install.py path persists guard + released under umask 022 when interrupted before final ledger commit.
+        real_app_home = self.root / "app-inline-real-interrupt"
+        real_preview = real_app_home / "layouts" / "keep.svg"
+        real_preview.parent.mkdir(parents=True, exist_ok=True)
+        real_preview.write_bytes(old_bundled_svg)
+        real_ledger = real_app_home / ".herdr-keep-install.json"
+        real_ledger.write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewBackup": {
+                        "path": "layouts/keep.svg",
+                        "b64": base64.b64encode(user_svg).decode("ascii"),
+                        "mode": 0o600,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(real_ledger, 0o600)
+
+        # Simulate hard kill in restore_layout_preview_backup's caller right after restore returns True (before ledger commit)
+        probe_code = (
+            "import importlib.util, os, sys; "
+            "os.umask(0o022); "
+            f"spec = importlib.util.spec_from_file_location('staged_inst', {str(src_no_preview / 'scripts' / 'install.py')!r}); "
+            "mod = importlib.util.module_from_spec(spec); "
+            "spec.loader.exec_module(mod); "
+            "orig_validate = mod.validate_or_clean_layout_state; "
+            "mod.validate_or_clean_layout_state = lambda *a, **kw: os._exit(99); "
+            f"sys.argv = ['install.py', '--app-home', {str(real_app_home)!r}, '--no-native', '--no-check', '--gemini-hooks=off', '--git-hooks=off']; "
+            "mod.main()"
+        )
+        probe_env = dict(os.environ)
+        probe_env["HOME"] = str(self.fake_home)
+        probe_env["XDG_CONFIG_HOME"] = str(self.fake_home / ".config")
+        probe_env.pop("GIT_CONFIG_GLOBAL", None)
+        probe = subprocess.run([sys.executable, "-c", probe_code], env=probe_env, capture_output=True, text=True)
+        self.assertEqual(probe.returncode, 99, probe.stderr)
+        self.assertEqual(stat.S_IMODE(real_ledger.stat().st_mode), 0o600)
+        self.assertEqual(real_preview.read_bytes(), user_svg)
+        interrupted_ledger = json.loads(real_ledger.read_text(encoding="utf-8"))
+        self.assertTrue(interrupted_ledger["layoutPreviewBackup"].get("installedSha256s"))
+        self.assertTrue(interrupted_ledger["layoutPreviewBackup"].get("released"))
+
+        real_preview.write_bytes(intervening_edit)
+        retry_real = run_script(
+            src_no_preview / "scripts" / "install.py",
+            ["--app-home", str(real_app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(retry_real.returncode, 0, retry_real.stderr)
+        self.assertEqual(real_preview.read_bytes(), intervening_edit)
+
+    def test_first_legacy_restore_preserves_preexisting_edit_in_recovery_candidate(self) -> None:
+        import base64
+
+        inst = load_install_module()
+        user_svg = b"<svg><!-- legacy-original --></svg>\n"
+        edited_svg = b"<svg><!-- pre-existing-user-edit --></svg>\n"
+
+        src_no_preview = self.root / "src-no-preview-first-restore"
+        shutil.copytree(
+            REPO_ROOT,
+            src_no_preview,
+            ignore=shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        (src_no_preview / "layouts" / "keep.svg").unlink()
+        layout_json = src_no_preview / "layouts" / "keep.json"
+        layout_data = json.loads(layout_json.read_text(encoding="utf-8"))
+        layout_data.pop("preview", None)
+        layout_json.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        for mode in ("install", "uninstall"):
+            app_home = self.root / f"app-legacy-edit-{mode}"
+            preview_path = app_home / "layouts" / "keep.svg"
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            preview_path.write_bytes(edited_svg)
+            os.chmod(preview_path, 0o600)
+
+            ledger_file = app_home / ".herdr-keep-install.json"
+            ledger_file.write_text(
+                json.dumps(
+                    {
+                        "layout": "keep",
+                        "mods": ["keep-sidebar"],
+                        "layoutPreview": "layouts/keep.svg",
+                        "layoutPreviewBackup": {
+                            "path": "layouts/keep.svg",
+                            "b64": base64.b64encode(user_svg).decode("ascii"),
+                            "mode": 0o600,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(ledger_file, 0o600)
+
+            if mode == "install":
+                proc = run_script(
+                    src_no_preview / "scripts" / "install.py",
+                    ["--app-home", str(app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+                    home_dir=self.fake_home,
+                )
+            else:
+                proc = run_script(
+                    UNINSTALL_PY,
+                    ["--app-home", str(app_home), "--no-restart-daemon"],
+                    home_dir=self.fake_home,
+                )
+            self.assertEqual(proc.returncode, 0, f"{mode}: {proc.stderr}")
+            self.assertEqual(preview_path.read_bytes(), user_svg, mode)
+
+            candidate_file = inst.preview_recovery_candidate_path(app_home)
+            self.assertTrue(candidate_file.is_file(), mode)
+            self.assertEqual(stat.S_IMODE(candidate_file.stat().st_mode), 0o600, mode)
+            candidate_data = json.loads(candidate_file.read_text(encoding="utf-8"))
+            self.assertEqual(base64.b64decode(candidate_data["b64"]), edited_svg, mode)
+            self.assertEqual(candidate_data.get("mode"), 0o600, mode)
+            self.assertTrue(candidate_data.get("committed"), mode)
+
+        # Hashless layoutPreview without any backup also preserves edited SVG before unlinking on uninstall.
+        app_unlink = self.root / "app-legacy-edit-no-backup"
+        unlink_preview = app_unlink / "layouts" / "keep.svg"
+        unlink_preview.parent.mkdir(parents=True, exist_ok=True)
+        unlink_preview.write_bytes(edited_svg)
+        os.chmod(unlink_preview, 0o600)
+        (app_unlink / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"], "layoutPreview": "layouts/keep.svg"}),
+            encoding="utf-8",
+        )
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(app_unlink), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        candidate_unlink = inst.preview_recovery_candidate_path(app_unlink)
+        self.assertTrue(candidate_unlink.is_file())
+        self.assertEqual(stat.S_IMODE(candidate_unlink.stat().st_mode), 0o600)
+        self.assertEqual(base64.b64decode(json.loads(candidate_unlink.read_text(encoding="utf-8"))["b64"]), edited_svg)
+
+    def test_preview_path_change_does_not_carry_old_sha_into_new_target(self) -> None:
+        inst = load_install_module()
+        old_preview_bytes = b"<svg><!-- preview-a --></svg>\n"
+        new_preview_bytes = b"<svg><!-- preview-b --></svg>\n"
+
+        src_a = self.root / "src-preview-a"
+        shutil.copytree(
+            REPO_ROOT,
+            src_a,
+            ignore=shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        (src_a / "layouts" / "keep.svg").write_bytes(old_preview_bytes)
+        proc_a = run_script(
+            src_a / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc_a.returncode, 0, proc_a.stderr)
+
+        src_b = self.root / "src-preview-b"
+        shutil.copytree(
+            REPO_ROOT,
+            src_b,
+            ignore=shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        (src_b / "layouts" / "keep.svg").unlink()
+        (src_b / "layouts" / "keep-alt.svg").write_bytes(new_preview_bytes)
+        layout_json = src_b / "layouts" / "keep.json"
+        layout_data = json.loads(layout_json.read_text(encoding="utf-8"))
+        layout_data["preview"] = "layouts/keep-alt.svg"
+        layout_json.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        proc_b = run_script(
+            src_b / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc_b.returncode, 0, proc_b.stderr)
+
+        ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))
+        old_sha = inst.sha256_bytes(old_preview_bytes)
+        self.assertNotIn(old_sha, ledger.get("layoutPreviewSha256s", []))
+
+        # User replaces keep-alt.svg with content matching old preview-a; uninstall must keep it.
+        installed_b = self.app_home / "layouts" / "keep-alt.svg"
+        installed_b.write_bytes(old_preview_bytes)
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertTrue(installed_b.is_file())
+        self.assertEqual(installed_b.read_bytes(), old_preview_bytes)
+
+    def test_released_durable_backup_with_stale_ledger_and_equal_bytes_preserves_file(self) -> None:
+        import base64
+
+        inst = load_install_module()
+        bundled_bytes = (REPO_ROOT / "layouts" / "keep.svg").read_bytes()
+        bundled_sha = inst.sha256_bytes(bundled_bytes)
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(bundled_bytes)
+        os.chmod(preview_path, 0o600)
+
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(bundled_bytes).decode("ascii"),
+                "mode": 0o600,
+                "installedSha256s": [bundled_sha],
+                "gen": "deadbeef12345678",
+                "released": True,
+            },
+        )
+        ledger_file = self.app_home / ".herdr-keep-install.json"
+        ledger_file.write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewSha256s": [bundled_sha],
+                    "layoutPreviewBackupFile": inst.PREVIEW_BACKUP_REL,
+                    "layoutPreviewBackupGen": "deadbeef12345678",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Next upgrade without a preview must not replay stale pre-release ownership.
+        src_no_preview = self.root / "src-no-preview"
+        shutil.copytree(
+            REPO_ROOT,
+            src_no_preview,
+            ignore=shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        (src_no_preview / "layouts" / "keep.svg").unlink()
+        layout_json = src_no_preview / "layouts" / "keep.json"
+        layout_data = json.loads(layout_json.read_text(encoding="utf-8"))
+        layout_data.pop("preview", None)
+        layout_json.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        proc = run_script(
+            src_no_preview / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), bundled_bytes)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+
+        # Also verify uninstall directly when durable released backup + stale ledger exist.
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(bundled_bytes).decode("ascii"),
+                "mode": 0o600,
+                "installedSha256s": [bundled_sha],
+                "gen": "cafebabe12345678",
+                "released": True,
+            },
+        )
+        ledger_data = json.loads(ledger_file.read_text(encoding="utf-8"))
+        ledger_data["layoutPreview"] = "layouts/keep.svg"
+        ledger_data["layoutPreviewSha256s"] = [bundled_sha]
+        ledger_data["layoutPreviewBackupFile"] = inst.PREVIEW_BACKUP_REL
+        ledger_data["layoutPreviewBackupGen"] = "cafebabe12345678"
+        ledger_file.write_text(json.dumps(ledger_data), encoding="utf-8")
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), bundled_bytes)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        self.assertFalse(backup_file.exists())
+
+    def test_untracked_preview_survives_uninstall_with_legacy_or_missing_ledger(self):
+        user_svg_bytes = b"<svg><!-- untracked user svg --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Case 1: legacy ledger without layoutPreview
+        preview_path.write_bytes(user_svg_bytes)
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep"}),
+            encoding="utf-8",
+        )
+        un_legacy = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_legacy.returncode, 0, un_legacy.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
+        # Case 2: missing ledger entirely
+        un_missing = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_missing.returncode, 0, un_missing.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
 def load_install_module():
     import importlib.util
 
@@ -520,6 +1777,81 @@ class TestGitPushHook(unittest.TestCase):
         self.assertIsNone(self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger))
         self.assertNotIn("gitHookInclude", ledger)
         self.assertEqual(self.git("config", "--global", "--get-all", "include.path").stdout, "")
+
+    def test_keep_layout_options_and_preview_contract(self):
+        layout_doc = json.loads((REPO_ROOT / "layouts" / "keep.json").read_text(encoding="utf-8"))
+        self.assertTrue(isinstance(layout_doc.get("title"), str) and layout_doc["title"].strip())
+        self.assertEqual(layout_doc.get("preview"), "layouts/keep.svg")
+        self.assertTrue((REPO_ROOT / "layouts" / "keep.svg").is_file())
+
+        node_ids: set[str] = set()
+
+        def collect_ids(node):
+            if isinstance(node, dict):
+                nid = node.get("id")
+                if isinstance(nid, str) and nid:
+                    node_ids.add(nid)
+                for ch in node.get("children") or []:
+                    collect_ids(ch)
+
+        collect_ids(layout_doc)
+
+        options = layout_doc.get("options")
+        self.assertIsInstance(options, dict)
+        self.assertGreater(len(options), 0)
+
+        key_re = re.compile(r"^[a-z_][a-z0-9_]*$")
+        protected_nodes = {"sidebar", "panel", "banner", "sub-tabs"}
+
+        for opt_key, opt in options.items():
+            self.assertRegex(opt_key, key_re)
+            self.assertNotEqual(opt_key, "__proto__")
+            self.assertIsInstance(opt.get("label"), str)
+            self.assertTrue(opt["label"].strip())
+            kind = opt.get("kind")
+            self.assertIn(kind, ("switch", "choice"))
+            if kind == "switch":
+                self.assertIsInstance(opt.get("default"), bool)
+                valid_values = {"off", "on"}
+            else:
+                choices = opt.get("choices")
+                self.assertIsInstance(choices, list)
+                self.assertGreaterEqual(len(choices), 2)
+                self.assertLessEqual(len(choices), 6)
+                values = [c["value"] for c in choices]
+                self.assertEqual(len(values), len(set(values)))
+                self.assertIn(opt.get("default"), values)
+                valid_values = set(values)
+
+            set_map = opt.get("set") or {}
+            self.assertIsInstance(set_map, dict)
+            for val_key, node_patches in set_map.items():
+                self.assertIn(val_key, valid_values)
+                self.assertIsInstance(node_patches, dict)
+                for target_id, patch in node_patches.items():
+                    self.assertIn(target_id, node_ids, f"Unknown set target {target_id!r} in option {opt_key!r}")
+                    if target_id in protected_nodes and isinstance(patch, dict):
+                        self.assertNotIn("hidden", patch)
+                        self.assertNotIn("size", patch)
+
+    def test_resolve_layout_preview_rel_rejects_noncanonical_paths(self):
+        self.assertEqual(self.inst.resolve_layout_preview_rel({"preview": "layouts/keep.svg"}), Path("layouts/keep.svg"))
+        self.assertIsNone(self.inst.resolve_layout_preview_rel({}))
+        for bad in (
+            "",
+            "   ",
+            " layouts/keep.svg",
+            "layouts/keep.svg ",
+            "./layouts/keep.svg",
+            "layouts//keep.svg",
+            "layouts\\keep.svg",
+            "/layouts/keep.svg",
+            "../keep.svg",
+            "layouts/../keep.svg",
+            123,
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
+                self.inst.resolve_layout_preview_rel({"preview": bad})
 
 
 

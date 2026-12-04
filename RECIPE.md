@@ -123,7 +123,7 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 ## Watch out
 
 - Never copy `mods/keep-*` without building via `bun run build` and running `scripts/install.py` — mods depend on per-folder compiled copies of `keep_core.js`, `keep_client.js`, `keep_schema_version.js`, `keep_i18n.js`, `mod.json`, and `keep-sidebar/icons/`.
-- Requires **Herdr `0.1.17+`**.
+- Requires **Herdr `0.1.17+`** (`Settings → Look` layout options `pane_gaps`, `pane_header`, `inactive_pane_dim`, and `terminal_padding` apply on **Herdr App `0.1.19+`**; on `0.1.17`–`0.1.18`, the layout loads normally and ignores `options`).
 - Client requires `herdr-keepd` running locally (installed automatically by `scripts/install.py`); any remote `herdr-core` host that should sync projects/threads/diffs/PRs also needs `herdr-keepd` (`--daemon-only`). If a remote lacks it, the banner and **Settings → Machines** report `"keepd not installed"` with a one-click install prompt copy button.
 - `scripts/install.py` validates cached `layouts/.state/keep.json` and recreates it if corrupted or duplicated (or when `--reset-layout-state` is passed).
 
