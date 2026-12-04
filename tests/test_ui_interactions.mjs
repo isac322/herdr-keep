@@ -432,6 +432,7 @@ const host = {
   openedUrls: [],
   boundKeys: [],
   asyncTasks: [],
+  watches: [],
   notifications: [],
 };
 
@@ -605,6 +606,20 @@ const herdrMock = {
         resFn?.([]);
       }
     };
+    // A watch that reports changes is spent, like the host's: it counts as released.
+    const handle = {
+      fire(paths) {
+        if (!canceled) {
+          canceled = true;
+          stats.watchCanceled++;
+          resFn?.(paths);
+        }
+      },
+      get settled() {
+        return canceled;
+      },
+    };
+    host.watches.push(handle);
     return p;
   },
   pickFolder: async () => host.pickFolderResult,
@@ -1726,6 +1741,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       },
     },
   };
+  const savedWinTick = host.window;
   try {
     view._cancelWorkTick?.();
     view._cancelWorkTick = null;
@@ -1746,8 +1762,21 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       cleanupsBeforeTick - 1,
       "Fired one-shot timer removes itself from view scope cleanups"
     );
+
+    // Hidden window (herdr-app 0.1.18+ window().visible === false): the tick neither notifies nor
+    // re-arms; the re-render herdr-app runs when the window shows again restarts it.
+    host.window = { ...savedWinTick, visible: false };
+    view.render(timerCx);
+    assert.equal(scheduledWorkTimers.length, 2, "Render arms one tick while the window is hidden");
+    scheduledWorkTimers[1].fn(timerCx);
+    assert.equal(workNotifyCount, 1, "Tick firing while the window is hidden does not notify");
+    assert.equal(view.workTickScheduled, false, "Tick firing while the window is hidden does not re-arm");
+    host.window = { ...savedWinTick, visible: true };
+    view.render(timerCx);
+    assert.equal(view.workTickScheduled, true, "Render after the window shows restarts the tick");
   } finally {
     cx.notify = origCxNotify;
+    host.window = savedWinTick;
   }
 
   resetLayout({ sideHidden: true });
@@ -8775,6 +8804,85 @@ for (const { view, props: p } of activeViews) {
     core.mutateState((d) => {
       delete d.threads["tb-1e-dorm"];
     });
+  }
+}
+
+// Window visibility pause (herdr-app 0.1.18+ window().visible): a hidden window's diff/files panel
+// drops its watcher on the next change instead of reloading, and render reloads and re-arms it
+// once the window shows again.
+{
+  const savedWinVis = host.window;
+  const savedRpcVis = host.rpcHandler;
+  const savedWsVis = host.wsMockActive;
+  const calls = { diff: 0, files: 0 };
+  const settle = async () => {
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 300));
+    await flushAsync();
+  };
+  seedWorkspace();
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    if (method === "fs.diff") {
+      calls.diff++;
+      return {
+        cwd: params.cwd,
+        repoRoot: params.cwd,
+        statusLines: [" M vis.ts"],
+        diffLines: [{ kind: "+", text: "+VIS_LINE" }],
+        truncated: false,
+      };
+    }
+    if (method === "fs.files") {
+      calls.files++;
+      return { cwd: params.cwd, entries: ["vis.ts"], total: 1, hasMore: false, partial: false, error: null };
+    }
+    return {};
+  };
+  const checkPanel = async (name, panelTab, key) => {
+    resetLayout({ panelTab });
+    host.window = { ...savedWinVis, visible: true };
+    const { view, cx } = mountView(name);
+    try {
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], 1, `${name}: first show loads once`);
+      const first = host.watches.at(-1);
+      assert.ok(first && !first.settled, `${name}: shown panel arms a folder watch`);
+
+      first.fire(["vis.ts"]);
+      await settle();
+      assert.equal(calls[key], 2, `${name}: change while the window is visible reloads`);
+      const rearmed = host.watches.at(-1);
+      assert.ok(rearmed !== first && !rearmed.settled, `${name}: visible reload re-arms the watch`);
+
+      host.window = { ...savedWinVis, visible: false };
+      rearmed.fire(["vis.ts"]);
+      await settle();
+      assert.equal(calls[key], 2, `${name}: change while the window is hidden runs no reload`);
+      assert.equal(host.watches.at(-1), rearmed, `${name}: hidden window arms no new watch`);
+      assert.equal(view.watcher, null, `${name}: hidden window holds no watch`);
+
+      host.window = { ...savedWinVis, visible: true };
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], 3, `${name}: showing the window reloads once`);
+      const resumed = host.watches.at(-1);
+      assert.ok(resumed !== rearmed && !resumed.settled, `${name}: showing the window re-arms the watch`);
+      assert.ok(collectText(view.render(cx)).join("\n").includes("vis.ts"), `${name}: rows survive the pause`);
+    } finally {
+      view.close();
+    }
+  };
+  try {
+    await checkPanel("keep-diff", "diff", "diff");
+    await checkPanel("keep-files", "files", "files");
+    console.log("PASS window-visibility: hidden diff/files panels pause watch reloads and resume on show");
+  } finally {
+    host.window = savedWinVis;
+    host.rpcHandler = savedRpcVis;
+    host.wsMockActive = savedWsVis;
+    resetLayout();
   }
 }
 

@@ -34,6 +34,7 @@ import {
   listMachineFiles,
   readMachineFile,
   isWindowsDriveRoot,
+  isWindowVisible,
   zedIconBtn,
   zedBtn,
   normalizeKey,
@@ -367,6 +368,13 @@ export default class KeepFiles extends View {
           if (isClosed() || this.watchGen !== gen || !paths?.length) break;
           await c2.sleep(250);
           if (isClosed() || this.watchGen !== gen) break;
+          if (!isWindowVisible()) {
+            // Nobody sees the panel: drop the watcher instead of relisting per change. The window
+            // showing again re-renders this mod, and render's first-show path reloads and re-arms it.
+            this.stopWatch();
+            this.wasVisible = false;
+            break;
+          }
           await this.loadFiles(this.cwd, c2);
           if (!isClosed() && this.watchGen === gen) c2.notify();
         }

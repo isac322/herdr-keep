@@ -18,6 +18,7 @@ import {
   resolveShownTerminalContext,
   fetchGitDiff,
   isWindowsDriveRoot,
+  isWindowVisible,
   zedBtn,
   zedIconBtn,
   t,
@@ -100,6 +101,13 @@ export default class KeepDiff extends View {
           if (isClosed() || this.watchGen !== gen || !paths?.length) break;
           await c2.sleep(250);
           if (isClosed() || this.watchGen !== gen) break;
+          if (!isWindowVisible()) {
+            // Nobody sees the panel: drop the watcher instead of running git per change. The window
+            // showing again re-renders this mod, and render's first-show path refreshes and re-arms it.
+            this.stopWatch();
+            this.wasVisible = false;
+            break;
+          }
           await this.refresh(c2);
         }
       } catch {

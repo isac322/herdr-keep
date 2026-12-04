@@ -165,6 +165,16 @@ export function isMacPlatform(): boolean {
   return (hostWindow()?.platform || "macos") === "macos";
 }
 
+/**
+ * Whether the platform presents the Herdr window (`window().visible`, herdr-app 0.1.18+).
+ * Only an explicit `false` means hidden: no window (`herdr-app check`) or a host without the
+ * field keeps work running. Mods that read `window()` re-render when it changes, so a timer
+ * that pauses on `false` resumes from `render` once the window shows again.
+ */
+export function isWindowVisible(): boolean {
+  return hostWindow()?.visible !== false;
+}
+
 export function titlebarLeftPadding(): number {
   const w = hostWindow() as Record<string, any> | null;
   const root = layout() as Record<string, any> | null;

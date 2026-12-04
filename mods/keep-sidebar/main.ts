@@ -10,7 +10,6 @@ import {
   machines,
   layout,
   settings as hostSettings,
-  window as hostWindow,
   home,
   checking,
   run,
@@ -29,6 +28,7 @@ import {
   middleTruncate,
   refreshLocalHostLabel,
   getLocalHostLabel,
+  isWindowVisible,
   formatLocalMachineScope,
   isTwoLineCard,
   SCRATCH_PROJECT_KEY,
@@ -471,7 +471,7 @@ export default class KeepSidebar extends View {
         () => {
           this._cancelWorkTick = null;
           this.workTickScheduled = false;
-          if (this._closed || hostWindow?.()?.visible === false) return;
+          if (this._closed || !isWindowVisible()) return;
           this._scope?.notify?.();
         },
         cx
