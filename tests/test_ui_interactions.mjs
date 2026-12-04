@@ -9043,6 +9043,7 @@ console.log(
     assert.equal(subView.scroll.scrollToCalls.at(-1), 5, "stepScroll(1) jumps directly to first clipped tab index 5");
 
     // Horizontal wheel timer uses retained ViewScope AsyncContext (not expired event c2)
+    // and keeps retrying until initial scroll movement is observed (> 48ms)
     let subNotifyCalls = 0;
     const origSubNotify = subCx.notify;
     subCx.notify = () => {
@@ -9055,13 +9056,22 @@ console.log(
         throw new Error("horizontal wheel refresh must not invoke expired event Context");
       },
     };
+    const origScrollOffset = subView.scroll.offset.bind(subView.scroll);
+    let wheelOffsetReads = 0;
+    subView.scroll.offset = () => {
+      wheelOffsetReads++;
+      // Reads 1..3 (wheel handler + first 16ms + second 32ms checks) still see pre-layout x=0;
+      // 3rd check (64ms+) observes published x=220 and updates overflow controls.
+      return wheelOffsetReads <= 3 ? { x: 0, y: 0 } : { x: 220, y: 0 };
+    };
     const stripUnequal = findById(treeUnequal, "keep-subtabs-strip")?.node;
     stripUnequal._meta.handlers.scroll_wheel({ delta: { x: -24, y: 0 }, delta_lines: { x: 0, y: 0 } }, expiredWheelCx);
-    subView.scroll._mockOffset = { x: 220, y: 0 };
     await flushAsync();
+    subView.scroll.offset = origScrollOffset;
+    subView.scroll._mockOffset = { x: 220, y: 0 };
     assert.ok(
-      subNotifyCalls >= 1,
-      "horizontal wheel refresh notifies via retained ViewScope without throwing on expired c2"
+      wheelOffsetReads >= 4 && subNotifyCalls >= 1,
+      `horizontal wheel keeps polling past 48ms until initial offset arrives (reads=${wheelOffsetReads}, notify=${subNotifyCalls})`
     );
     subCx.notify = origSubNotify;
 
@@ -9412,15 +9422,15 @@ console.log(
       { address: "t-loc", state: "running", status: "idle", cwd: "/tmp/local" },
       { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
     ];
-    host.layout.children[2].hidden = false;
+    host.layout.children[2].hidden = true;
     host.focused = { space: "sp-local", tab: "tb-wt", pane: "p-loc", shown: null };
     host.runs.length = 0;
     hdrView.render(hdrCx);
-    assert.ok(
-      host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "sub-tabs"),
-      "local bare focus hides sub-tabs when local tab has no children"
+    assert.equal(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+      false,
+      "local bare focus leaves sub-tabs hidden when local tab has no children"
     );
-    host.layout.children[2].hidden = true;
     host.spaces[0].active = false;
     host.spaces[1].active = true;
     host.focused = { space: "mbp/sp1", tab: "tb-wt", pane: "mbp/p1", shown: null };
@@ -9428,7 +9438,7 @@ console.log(
     hdrView.render(hdrCx);
     assert.ok(
       host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-      "keep-header syncSig shows sub-tabs on space switch with identical bare focused().tab"
+      "keep-header syncSig shows sub-tabs on space switch with identical bare focused().tab and constant sub-tabs.hidden"
     );
 
     subView.close?.();

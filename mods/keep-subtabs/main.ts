@@ -256,7 +256,12 @@ export default class KeepSubtabs extends View {
     }
 
     const POST_SCROLL_DELAYS_MS = [16, 32, 64, 128, 256, 512] as const;
-    const schedulePostScrollRefresh = (baselineOffX: number, attemptIdx = 0, settleOnStop = false): void => {
+    const schedulePostScrollRefresh = (
+      baselineOffX: number,
+      attemptIdx = 0,
+      settleOnStop = false,
+      seenMovement = false
+    ): void => {
       if (!this._scope || attemptIdx >= POST_SCROLL_DELAYS_MS.length) return;
       this._cancelWheelRefresh?.();
       this._cancelWheelRefresh = this._scope.after(POST_SCROLL_DELAYS_MS[attemptIdx], () => {
@@ -269,9 +274,10 @@ export default class KeepSubtabs extends View {
           this._scope?.notify();
         }
         const offsetMoved = Math.abs(nextM.offX - baselineOffX) > 0.5;
-        const shouldContinue = settleOnStop ? offsetMoved || attemptIdx === 0 : !offsetMoved;
+        const hasMoved = seenMovement || offsetMoved;
+        const shouldContinue = settleOnStop ? !hasMoved || offsetMoved : !offsetMoved;
         if (shouldContinue && attemptIdx + 1 < POST_SCROLL_DELAYS_MS.length) {
-          schedulePostScrollRefresh(nextM.offX, attemptIdx + 1, settleOnStop);
+          schedulePostScrollRefresh(nextM.offX, attemptIdx + 1, settleOnStop, hasMoved);
         }
       });
     };
