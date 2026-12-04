@@ -5157,9 +5157,9 @@ export function formatStatusAge(since: number | null | undefined, nowMs = Date.n
 }
 
 // Herdr Core moves AgentInfo.since only when an agent's raw state changes, not when a blocked report
-// switches kind (permission -> question -> plan). Remember which status each time dated, per thread. Once a
-// switch shows up under the same time, that time no longer dates any status (switching back included) until
-// Core reports a new one.
+// switches kind (permission -> question -> plan). Remember which status each time dated, per terminal, before
+// panes are ranked. Once a switch shows up under the same time, that time no longer dates any status (switching
+// back included, or after another pane briefly wins) until Core reports a new one.
 const _datedStatus = new Map<string, { status: string; since: number; switched: boolean }>();
 
 export function datedStatusSince(
@@ -5313,7 +5313,8 @@ export function pickHighestStatus(
     }
     const r = norm ? STATUS_RANK[norm] || 0 : 0;
     // An exit code says the process ended; the agent's last report time is not when that happened.
-    const paneSince = norm === "failed" && st !== "error" ? null : agentStateSince(agent);
+    const paneSince =
+      norm === "failed" && st !== "error" ? null : datedStatusSince(p.terminal, norm, agentStateSince(agent));
     if (r > bestRank) {
       bestRank = r;
       best = norm;
@@ -7349,7 +7350,7 @@ export function classifyThread(
     status: liveStatus,
     agentKind: liveAgent,
     maxTurn,
-    since: reportedSince,
+    since: statusSince,
   } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
   const statusKind = meta?.statusKind || null;
   if (liveStatus === "pending_approval" && (statusKind === "question" || statusKind === "awaiting_input")) {
@@ -7362,7 +7363,6 @@ export function classifyThread(
           : "pending_approval"
         : meta.lastStatus;
   }
-  const statusSince = datedStatusSince(tab?.id || meta?.id, liveStatus, reportedSince);
 
   const snapValidAgent = meta?.snapshot?.agent && meta.snapshot.agent !== "shell" ? meta.snapshot.agent : null;
   const liveValidAgent = liveAgent && liveAgent !== "shell" ? liveAgent : null;

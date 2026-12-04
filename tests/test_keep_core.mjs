@@ -553,6 +553,27 @@ const t0 = 1_700_000_000_000;
     "a new raw state dates the thread again"
   );
 
+  // Another pane winning for a while must not erase pane A's observed switch.
+  const twoPane = (aKind, bStatus, bSince) =>
+    core.pickHighestStatus(
+      [pane("ka", "blocked"), pane("kb", bStatus)],
+      termsOf(
+        ["ka", "blocked", { report: { app: "claude", state: "blocked", kind: aKind } }],
+        ["kb", bStatus, { report: { app: "codex", state: bStatus, kind: "permission" } }]
+      ),
+      agentsOf(["ka", "blocked", t0 - 600_000], ["kb", bStatus, bSince])
+    );
+  assert.equal(twoPane("permission", "idle", t0 - 900_000).since, t0 - 600_000);
+  assert.equal(twoPane("question", "idle", t0 - 900_000).since, null, "pane A switched kind: undated");
+  const bWins = twoPane("question", "blocked", t0 - 5_000);
+  assert.equal(bWins.status, "pending_approval");
+  assert.equal(bWins.since, t0 - 5_000, "pane B dates its own approval");
+  assert.equal(
+    twoPane("question", "idle", t0 - 1_000).since,
+    null,
+    "after B resolves, A's switched time stays undated"
+  );
+
   // An unread mark over an idle agent shows Completed; the idle time is not when it completed.
   const unreadIdle = core.classifyThread(
     mkTab({ id: "tb-unread", active: false }),
@@ -560,10 +581,10 @@ const t0 = 1_700_000_000_000;
     { id: "tb-unread", lastStatus: "idle", settled: false, unread: true },
     baseSettings,
     baseSt,
-    [{ ...pane("a", "idle"), tab: "tb-unread" }],
-    termsOf(["a", "idle"]),
+    [{ ...pane("u", "idle"), tab: "tb-unread" }],
+    termsOf(["u", "idle"]),
     t0,
-    agentsOf(["a", "idle", t0 - 120_000])
+    agentsOf(["u", "idle", t0 - 120_000])
   );
   assert.equal(unreadIdle.badge?.id, "completed");
   assert.equal(core.threadStateSince(unreadIdle), null, "a synthetic Completed badge is undated");
@@ -573,10 +594,10 @@ const t0 = 1_700_000_000_000;
     { id: "tb-done", lastStatus: "done", settled: false },
     baseSettings,
     baseSt,
-    [{ ...pane("a", "done"), tab: "tb-done" }],
-    termsOf(["a", "done"]),
+    [{ ...pane("d", "done"), tab: "tb-done" }],
+    termsOf(["d", "done"]),
     t0,
-    agentsOf(["a", "done", t0 - 120_000])
+    agentsOf(["d", "done", t0 - 120_000])
   );
   assert.equal(done.badge?.id, "completed");
   assert.equal(core.threadStateSince(done), t0 - 120_000, "a live Completed state keeps its time");
