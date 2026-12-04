@@ -491,10 +491,16 @@ impl LiveTerminalForest {
         }
 
         // Track detached tabs whose lead terminal still has `parent` pointing to another live tab.
+        // The lead is the tab's first pane with a terminal, the same one `thread.reattach_child`
+        // moves back, so a later pane holding another parent's child cannot change the parent.
+        let mut lead_seen: HashSet<&str> = HashSet::new();
         for p in &snap.panes {
             let Some(ref tid) = p.terminal else {
                 continue;
             };
+            if !lead_seen.insert(p.tab.as_str()) {
+                continue;
+            }
             let Some(term) = snap.terminals.get(tid) else {
                 continue;
             };
@@ -1480,5 +1486,67 @@ mod tests {
         term.title = "π ⠋".into();
         term.agent_title = String::new();
         assert_eq!(child_display_name(&term, "omp"), "omp");
+    }
+
+    #[test]
+    fn detached_parent_follows_the_lead_pane_reattach_moves() {
+        let mut snap = mk_snap();
+        snap.spaces[0].tabs.push(CoreTab {
+            id: "tb2".into(),
+            space_id: "sp1".into(),
+            index: 2,
+            name: "Other".into(),
+            ..Default::default()
+        });
+        snap.spaces[0].tabs.push(CoreTab {
+            id: "tb3".into(),
+            space_id: "sp1".into(),
+            index: 3,
+            name: "Promoted".into(),
+            ..Default::default()
+        });
+        for (pane, tab, term, parent) in [
+            ("p2", "tb2", "t-lead2", None),
+            ("p3", "tb3", "t-a", Some("t-lead")),
+            ("p4", "tb3", "t-b", Some("t-lead2")),
+        ] {
+            snap.panes.push(CorePane {
+                pane: pane.into(),
+                tab: tab.into(),
+                space: "sp1".into(),
+                terminal: Some(term.into()),
+                cwd: "/tmp/repo".into(),
+                ..Default::default()
+            });
+            snap.terminals.insert(
+                term.into(),
+                CoreTerminal {
+                    address: term.into(),
+                    parent: parent.map(Into::into),
+                    status: "idle".into(),
+                    term_state: "live".into(),
+                    cwd: "/tmp/repo".into(),
+                    program: "codex".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(
+            &snap,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            1_000,
+        );
+        assert_eq!(
+            forest.detached_from_tab.get("tb3"),
+            Some(&("tb1".to_string(), "t-a".to_string())),
+            "a later pane's child of tb2 must not replace the lead pane's parent"
+        );
+        assert_eq!(
+            detached_parent_tab_in_snapshot(&snap, "tb3", "t-a").as_deref(),
+            Some("tb1")
+        );
     }
 }

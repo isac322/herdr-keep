@@ -7748,8 +7748,16 @@ export async function reattachThread(
     );
     return ok;
   } finally {
-    // The delegated runner also restores: the caller already moved to the parent.
-    if (!ok && parentKey) selectThread(tabId);
+    // The delegated runner also restores: the caller already moved to the parent. Only while
+    // focus is still on that parent and the child tab is still open, so a newer selection wins.
+    if (
+      !ok &&
+      parentKey &&
+      focused()?.tab === parentKey &&
+      spaces().some((sp) => sp.tabs?.some((tb) => tb.id === tabId))
+    ) {
+      selectThread(tabId);
+    }
   }
 }
 
