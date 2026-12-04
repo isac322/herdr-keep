@@ -1716,6 +1716,15 @@ try {
         },
       ]);
       qjsCore.emit("event", { type: "created", terminal: "t-child-det", data: { record: detTerm } });
+      const detDl = Date.now() + 3000;
+      let detView = null;
+      while (Date.now() < detDl) {
+        await sleep(50);
+        const s = await cQjs.getSnapshot(null);
+        detView = s.machines[s.local_core_id]?.liveViews?.["tb-det"];
+        if (detView?.detachedFromTab === "tb-parent") break;
+      }
+      assert.equal(detView?.detachedFromTab, "tb-parent", "daemon observes tb-det parent before reattach");
       const reattachRes = await cQjs.reattachChild("tb-det");
       assert.equal(reattachRes?.reattached, true, "reattachChild returns reattached=true");
       assert.equal(reattachRes?.terminal, "t-child-det", "reattachChild returns lead terminal");

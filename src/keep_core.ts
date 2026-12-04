@@ -7839,13 +7839,25 @@ export async function reattachThread(
     const curSpaces = typeof spaces === "function" ? spaces() : [];
     const tabStillInSpaces = curSpaces.some((sp) => sp.tabs?.some((tb) => tb.id === tabId || tb.id === metaKey));
     const postFocusedTab = typeof focused === "function" ? focused()?.tab || null : null;
+    const awayWhilePresent = Boolean(
+      tabStillInSpaces &&
+        postFocusedTab &&
+        postFocusedTab !== tabId &&
+        postFocusedTab !== metaKey &&
+        postFocusedTab !== parentTab
+    );
+    const awayAfterFallback = Boolean(
+      !tabStillInSpaces &&
+        flight.fallbackTab &&
+        postFocusedTab &&
+        postFocusedTab !== flight.fallbackTab &&
+        postFocusedTab !== parentTab
+    );
     const nativelySwitchedAway = Boolean(
-      flight.userSwitchedAway ||
-        (tabStillInSpaces &&
-          postFocusedTab &&
-          postFocusedTab !== tabId &&
-          postFocusedTab !== metaKey &&
-          postFocusedTab !== parentTab)
+      awayWhilePresent ||
+        awayAfterFallback ||
+        (!tabStillInSpaces && flight.userSwitchedAway) ||
+        (tabStillInSpaces && !postFocusedTab && flight.userSwitchedAway)
     );
 
     if (

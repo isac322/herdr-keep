@@ -1277,6 +1277,9 @@ impl Hub {
                             ));
                         };
                         let parent_still_exists = spaces.iter().any(|sp| {
+                            if crate::workers::reconciler::space_machine(sp).is_some() {
+                                return false;
+                            }
                             sp.get("tabs")
                                 .and_then(|v| v.as_array())
                                 .is_some_and(|tabs| {
@@ -1299,6 +1302,9 @@ impl Hub {
                         let mut removed_tab_was_active = false;
                         let mut removed_space_was_active = false;
                         spaces.retain_mut(|sp| {
+                            if crate::workers::reconciler::space_machine(sp).is_some() {
+                                return true;
+                            }
                             let sp_id = sp
                                 .get("id")
                                 .and_then(|v| v.as_str())

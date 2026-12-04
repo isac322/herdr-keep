@@ -7130,6 +7130,146 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       );
       core.stopDaemonSync({ disconnect: true });
     }
+
+    // QA-20 (haechibot P2): Returning to still-listed detached tab right before RPC reply WITHOUT intermediate render still selects parentTab
+    {
+      let releaseRpc;
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                  "tb-other": { id: "tb-other", spaceId: "sp1", title: "Other" },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          await new Promise((r) => {
+            releaseRpc = r;
+          });
+          return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-other" }), mkTab({ id: "tb-parent" }), mkTab({ id: "tb-det" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      const pending = core.reattachThread("tb-det");
+      await new Promise((r) => setTimeout(r, 15));
+      // Switch away (latches flight.userSwitchedAway = true during render)
+      host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      // User returns to tb-det while still in spaces(), RPC completes BEFORE next render
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      host.runs.length = 0;
+      releaseRpc();
+      assert.equal(await pending, true);
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+        "fresh focus on still-listed detached tab overrides stale switch-away latch"
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-21 (haechibot P2): Native move after automatic fallback WITHOUT intermediate render before RPC reply preserves user selection
+    {
+      let releaseRpc;
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-fb": { id: "tb-fb", spaceId: "sp1", title: "Fallback" },
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                  "tb-other": { id: "tb-other", spaceId: "sp1", title: "Other" },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          await new Promise((r) => {
+            releaseRpc = r;
+          });
+          return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [
+            mkTab({ id: "tb-fb" }),
+            mkTab({ id: "tb-parent" }),
+            mkTab({ id: "tb-det" }),
+            mkTab({ id: "tb-other" }),
+          ],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      const pending = core.reattachThread("tb-det");
+      await new Promise((r) => setTimeout(r, 15));
+      // Automatic fallback lands on tb-fb during render (records flight.fallbackTab = "tb-fb")
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-fb" }), mkTab({ id: "tb-parent" }), mkTab({ id: "tb-other" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-fb", pane: "p-fb" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      // User switches natively to tb-other and RPC completes BEFORE next render
+      host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+      host.runs.length = 0;
+      releaseRpc();
+      assert.equal(await pending, true);
+      assert.equal(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+        false,
+        "pre-render native move away from recorded fallback tab is preserved on RPC completion"
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
   } finally {
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;
