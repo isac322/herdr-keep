@@ -2026,6 +2026,9 @@ export function reconcileFocusRetain(
   if (typeof checking === "function" && checking()) {
     return { active: false, restoring: false, suppressMarkSeen: false };
   }
+  if (_reattachingTabs.size > 0) {
+    return { active: true, restoring: false, suppressMarkSeen: true };
+  }
   const curPanes = Array.isArray(allPanes) ? allPanes : typeof panes === "function" ? panes() : [];
   const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const track = trackObservedFocus(activeFocused, allSpaces, curPanes, curTerms);
@@ -2111,6 +2114,7 @@ export function reconcileFocusRetain(
 }
 const _resumingTabs = new Map<string, number>();
 const _unloadingTabs = new Map<string, number>();
+const _reattachingTabs = new Set<string>();
 const LOCAL_FLIGHT_TTL_MS = 30000;
 const ACTION_QUEUE_SHARED_KEY = "keep.rpcActions";
 const ACTION_QUEUE_MAX_ENTRIES = 50;
@@ -2757,6 +2761,7 @@ function forceResetTransientRpcState(): void {
   clearTransientIdleTimer();
   _resumingTabs.clear();
   _unloadingTabs.clear();
+  _reattachingTabs.clear();
   _activeRpcDispatchCount = 0;
   notifyRpcIdleWaiters();
   const stale = _daemonClient;
@@ -3073,7 +3078,20 @@ function normalizeLiveViewChild(child: ChildAgentRef, machine: string | null): C
   if (!child) return child;
   const address = child.address;
   if (machine && typeof address === "string" && address) {
-    return { ...child, machine, address: remoteScopedTabKey(machine, address), wireAddress: address };
+    const rootTabId =
+      typeof child.rootTabId === "string" && child.rootTabId
+        ? remoteScopedTabKey(machine, child.rootTabId)
+        : child.rootTabId;
+    const parent =
+      typeof child.parent === "string" && child.parent ? remoteScopedTabKey(machine, child.parent) : child.parent;
+    return {
+      ...child,
+      machine,
+      address: remoteScopedTabKey(machine, address),
+      wireAddress: address,
+      ...(rootTabId !== undefined ? { rootTabId } : {}),
+      ...(parent !== undefined ? { parent } : {}),
+    };
   }
   return child.machine === machine ? child : { ...child, machine };
 }
@@ -3090,10 +3108,20 @@ function normalizeLiveViewsMap(
     if (!view || typeof view !== "object") continue;
     if (!isSparseLiveViewWorthKeeping(view)) continue;
     const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, view.tabId || rawId);
+    const detachedFromTab =
+      !isLocal && mAlias && typeof view.detachedFromTab === "string" && view.detachedFromTab
+        ? remoteScopedTabKey(mAlias, view.detachedFromTab)
+        : view.detachedFromTab;
+    const detachedTerminal =
+      !isLocal && mAlias && typeof view.detachedTerminal === "string" && view.detachedTerminal
+        ? remoteScopedTabKey(mAlias, view.detachedTerminal)
+        : view.detachedTerminal;
     out[tabKey] = {
       ...view,
       tabId: tabKey,
       machine: isLocal ? (view.machine ?? null) : (view.machine ?? mAlias),
+      ...(detachedFromTab !== undefined ? { detachedFromTab } : {}),
+      ...(detachedTerminal !== undefined ? { detachedTerminal } : {}),
       ...(view.children?.items && {
         children: {
           ...view.children,
@@ -4376,6 +4404,8 @@ const ATTENTION_LIVE_STATUSES: Record<string, true> = {
 type ChildAgentRef =
   | {
       address?: string;
+      parent?: string | null;
+      rootTabId?: string;
       name?: string;
       title?: string;
       agent?: string;
@@ -7623,10 +7653,50 @@ export async function reattachThread(
   }
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const metaKey = existing?.id || tabId;
+  if (_reattachingTabs.has(metaKey) || _reattachingTabs.has(tabId)) return false;
   const machine = getTabMachine(metaKey);
-  return Boolean(
-    await sendDaemonRpc((c) => c.reattachChild(wireTabIdForMachine(metaKey, machine), resolveDaemonTarget(machine)))
-  );
+  const curFocusedTab = typeof focused === "function" ? focused()?.tab || null : null;
+  const wasFocused = Boolean(curFocusedTab && (curFocusedTab === tabId || curFocusedTab === metaKey));
+  const fallbackParent =
+    getEffectiveThreadView(metaKey)?.detachedFromTab || getEffectiveThreadView(tabId)?.detachedFromTab || null;
+  const preSel =
+    typeof shared === "function" ? (shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null) : null;
+  const preSelAt = Number(preSel?.at || 0);
+  const preSelTab = preSel?.tabId || null;
+  const startedAt = Date.now();
+  _reattachingTabs.add(metaKey);
+  try {
+    const res = await sendDaemonRpc((c) =>
+      c.reattachChild(wireTabIdForMachine(metaKey, machine), resolveDaemonTarget(machine))
+    );
+    if (!res?.reattached) return false;
+    const rawParent = typeof res.parentTab === "string" && res.parentTab ? res.parentTab : null;
+    const scopedParent = rawParent ? (machine ? remoteScopedTabKey(machine, rawParent) : rawParent) : null;
+    const targetParent = scopedParent || fallbackParent;
+    if (wasFocused && targetParent) {
+      const lastSel =
+        typeof shared === "function" ? (shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null) : null;
+      const lastSelAt = Number(lastSel?.at || 0);
+      const selChangedDuringRpc =
+        Boolean(lastSel?.tabId) &&
+        (lastSelAt > preSelAt || (lastSelAt === preSelAt && lastSel?.tabId !== preSelTab)) &&
+        lastSelAt >= startedAt;
+      const userSwitchedElsewhere =
+        selChangedDuringRpc &&
+        lastSel?.tabId !== tabId &&
+        lastSel?.tabId !== metaKey &&
+        lastSel?.tabId !== targetParent;
+      if (!userSwitchedElsewhere) {
+        selectThread(targetParent);
+      }
+    }
+    return true;
+  } catch (err: any) {
+    showToast(err?.message || String(err || "Re-attach failed"));
+    return false;
+  } finally {
+    _reattachingTabs.delete(metaKey);
+  }
 }
 
 export function snoozeThread(tabId: string, untilMs: number): void {

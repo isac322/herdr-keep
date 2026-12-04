@@ -6073,3 +6073,187 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "PASS Part Q: TCP NDJSON chunk UTF-8/EINTR/hb/slot_id/fallback, WS<=4 RPC slot timeout, stateRev & buffering fixes"
   );
 }
+
+// ---------------------------------------------------------------------------
+// Part R: Issue #23 — reattachThread focus handoff & SSH peer liveView scoping
+// ---------------------------------------------------------------------------
+{
+  const origWs = host.wsMockActive;
+  const origRpcHandler = host.rpcHandler;
+  const origSpaces = host.spaces;
+  const origFocused = host.focused;
+  const origRuns = host.runs.length;
+  const origNotifs = host.notifications.length;
+  try {
+    host.wsMockActive = true;
+    host.spaces = [
+      {
+        id: "sp-local",
+        name: "alpha",
+        folder: "/tmp/alpha",
+        active: false,
+        tabs: [
+          { id: "tb-0", name: "t1", active: true },
+          { id: "tb-parent", name: "parent-local", active: false },
+          { id: "tb-det", name: "worker-local", active: false },
+        ],
+      },
+      {
+        id: "box-a/sp-peer",
+        name: "peer-alpha",
+        machine: "box-a",
+        folder: "/home/qa/alpha",
+        active: true,
+        tabs: [
+          { id: "box-a/tb-p0", name: "t1", active: false },
+          { id: "box-a/tb-pparent", name: "parent-peer", active: false },
+          { id: "box-a/tb-pdet", name: "worker-peer", active: true },
+        ],
+      },
+    ];
+    let resolveInflight = null;
+    host.rpcHandler = async (method, params) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "c-r",
+          machines: {
+            "c-r": {
+              head_seq: 1,
+              projects: {},
+              threads: {
+                "tb-0": { id: "tb-0", spaceId: "sp-local", unread: true, lastTurn: 1, seenTurn: 0 },
+                "tb-parent": { id: "tb-parent", spaceId: "sp-local" },
+                "tb-det": { id: "tb-det", spaceId: "sp-local" },
+              },
+              settings: {},
+            },
+          },
+          peers: [{ core_id: "c-peer", name: "box-a", state: "connected", protocol_version: 2 }],
+        };
+      }
+      if (method === "thread.reattach_child") {
+        if (params?.tab_id === "tb-det-err") {
+          throw new Error("parent missing");
+        }
+        if (params?.tab_id === "tb-det-slow") {
+          return await new Promise((r) => {
+            resolveInflight = r;
+          });
+        }
+        if (params?.machine === "box-a" && params?.tab_id === "tb-pdet") {
+          return { reattached: true, terminal: "t3", parentTab: "tb-pparent" };
+        }
+        if (params?.tab_id === "tb-det-legacy") {
+          return { reattached: true, terminal: "t4" };
+        }
+        return { reattached: true, terminal: "t2", parentTab: "tb-parent" };
+      }
+      return { ok: true };
+    };
+    core.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1) SSH peer live.updated prefixes detachedFromTab, detachedTerminal, children[].rootTabId & parent
+    host.pushWsEvent({
+      type: "event",
+      event: "live.updated",
+      core_id: "c-peer",
+      data: {
+        machine: "box-a",
+        threads: {
+          "tb-pdet": {
+            tabId: "tb-pdet",
+            detachedFromTab: "tb-pparent",
+            detachedTerminal: "t3",
+            children: { total: 0, items: [] },
+          },
+          "tb-pparent": {
+            tabId: "tb-pparent",
+            children: {
+              total: 1,
+              working: 1,
+              attention: 0,
+              failed: 0,
+              items: [{ address: "t3", parent: "t2", rootTabId: "tb-pparent", status: "working", termState: "live" }],
+            },
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    const lvPeerDet = core.getState().liveViews?.["box-a/tb-pdet"];
+    const lvPeerPar = core.getState().liveViews?.["box-a/tb-pparent"];
+    assert.equal(lvPeerDet?.detachedFromTab, "box-a/tb-pparent");
+    assert.equal(lvPeerDet?.detachedTerminal, "box-a/t3");
+    assert.equal(lvPeerPar?.children?.items?.[0]?.address, "box-a/t3");
+    assert.equal(lvPeerPar?.children?.items?.[0]?.parent, "box-a/t2");
+    assert.equal(lvPeerPar?.children?.items?.[0]?.rootTabId, "box-a/tb-pparent");
+
+    // 2) SSH peer reattach selects remote-scoped parentTab
+    host.runs.length = 0;
+    host.focused = { space: "box-a/sp-peer", tab: "box-a/tb-pdet", pane: "p-pdet" };
+    assert.equal(await core.reattachThread("box-a/tb-pdet"), true);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "box-a/tb-pparent"),
+      "SSH peer reattach selects box-a/tb-pparent"
+    );
+
+    // 3) Local reattach selects local parentTab
+    host.runs.length = 0;
+    host.focused = { space: "sp-local", tab: "tb-det", pane: "p-det" };
+    assert.equal(await core.reattachThread("tb-det"), true);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+      "local reattach selects tb-parent"
+    );
+
+    // 4) Legacy peer omitting parentTab falls back to detachedFromTab
+    core.mutateState((d) => {
+      d.liveViews["tb-det-legacy"] = { tabId: "tb-det-legacy", detachedFromTab: "tb-parent" };
+    });
+    host.runs.length = 0;
+    host.focused = { space: "sp-local", tab: "tb-det-legacy", pane: "p-leg" };
+    assert.equal(await core.reattachThread("tb-det-legacy"), true);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+      "legacy reattach falls back to detachedFromTab"
+    );
+
+    // 5) Concurrent duplicate click guard + suppressMarkSeen while in-flight + no hijack if user switches away
+    host.runs.length = 0;
+    host.focused = { space: "sp-local", tab: "tb-det-slow", pane: "p-slow" };
+    const pSlow1 = core.reattachThread("tb-det-slow");
+    const pSlow2 = core.reattachThread("tb-det-slow");
+    assert.equal(await pSlow2, false, "concurrent reattachThread on same tab is ignored");
+    const chromeWhileInFlight = core.syncHostChrome(core.getState(), { space: "sp-local", tab: "tb-0" }, host.spaces);
+    assert.equal(
+      chromeWhileInFlight.suppressMarkSeen,
+      true,
+      "in-flight reattach suppresses markTabSeen on fallback tab"
+    );
+    core.selectThread("tb-0");
+    host.runs.length = 0;
+    resolveInflight?.({ reattached: true, terminal: "t-slow", parentTab: "tb-parent" });
+    assert.equal(await pSlow1, true);
+    assert.ok(
+      !host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+      "must not hijack focus if user explicitly switched tabs while RPC was in flight"
+    );
+
+    // 6) Error surfaces toast
+    core.clearToast();
+    assert.equal(await core.reattachThread("tb-det-err"), false);
+    assert.ok(String(core.getUi().toast?.message || "").includes("parent missing"), "failed reattach surfaces toast");
+    core.clearToast();
+
+    core.stopDaemonSync({ disconnect: true });
+  } finally {
+    host.wsMockActive = origWs;
+    host.rpcHandler = origRpcHandler;
+    host.spaces = origSpaces;
+    host.focused = origFocused;
+    host.runs.length = origRuns;
+    host.notifications.length = origNotifs;
+  }
+  console.log("PASS Part R: reattachThread focus handoff & SSH peer liveView scoping");
+}

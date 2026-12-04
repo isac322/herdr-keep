@@ -3300,18 +3300,111 @@ pub(crate) fn scrub_doc_after_tab_removed(
     removed_tab_id: &str,
     removed_space_id: Option<&str>,
 ) {
+    scrub_doc_after_tab_removed_with_focus(val, removed_tab_id, removed_space_id, None);
+}
+
+pub(crate) fn scrub_doc_after_tab_removed_with_focus(
+    val: &mut Value,
+    removed_tab_id: &str,
+    removed_space_id: Option<&str>,
+    preferred_focus_tab: Option<&str>,
+) {
     let bare_tab = normalize_tab_id(removed_tab_id);
+    let preferred_target: Option<(usize, String, String)> = preferred_focus_tab.and_then(|pref| {
+        let pref_bare = normalize_tab_id(pref);
+        val.get("spaces")
+            .and_then(|v| v.as_array())
+            .and_then(|spaces| {
+                spaces.iter().enumerate().find_map(|(idx, sp)| {
+                    let sp_id = sp.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let tab_id = sp.get("tabs").and_then(|v| v.as_array()).and_then(|tabs| {
+                        tabs.iter().find_map(|tb| {
+                            tb.get("id").and_then(|v| v.as_str()).and_then(|s| {
+                                (s == pref || normalize_tab_id(s) == pref_bare)
+                                    .then(|| s.to_string())
+                            })
+                        })
+                    })?;
+                    Some((idx, sp_id.to_string(), tab_id))
+                })
+            })
+    });
+
+    let focused_tab_matched = ["focused_tab", "focusedTab"].iter().any(|k| {
+        val.get(*k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab)
+    });
+    let removed_space_matched_focus = removed_space_id.is_some_and(|rem_sp| {
+        ["focused_space", "focusedSpace"]
+            .iter()
+            .any(|k| val.get(*k).and_then(|v| v.as_str()) == Some(rem_sp))
+    });
+    let (removed_active_space, removed_active_tab_in_active_space) = val
+        .get("spaces")
+        .and_then(|v| v.as_array())
+        .map(|spaces| {
+            let spaces_len = spaces.len();
+            let spaces_had_active = spaces.iter().any(|s| s.get("active").is_some());
+            let rem_active_sp = spaces_had_active
+                && !spaces.is_empty()
+                && !spaces
+                    .iter()
+                    .any(|s| s.get("active").and_then(|v| v.as_bool()).unwrap_or(false));
+            let rem_active_tab = spaces.iter().any(|sp| {
+                let is_active_sp = sp
+                    .get("active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!spaces_had_active && spaces_len == 1);
+                is_active_sp
+                    && sp
+                        .get("tabs")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|tabs| {
+                            tabs.iter().any(|t| t.get("active").is_some())
+                                && !tabs.is_empty()
+                                && !tabs.iter().any(|t| {
+                                    t.get("active").and_then(|v| v.as_bool()).unwrap_or(false)
+                                })
+                        })
+            });
+            (rem_active_sp, rem_active_tab)
+        })
+        .unwrap_or((false, false));
+
+    let should_focus_preferred = preferred_target.is_some()
+        && (focused_tab_matched
+            || removed_space_matched_focus
+            || removed_active_space
+            || removed_active_tab_in_active_space);
+
     let mut first_rem_space: Option<String> = None;
     let mut first_rem_tab: Option<String> = None;
     if let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut()) {
         let spaces_had_active = spaces.iter().any(|s| s.get("active").is_some());
-        for sp in spaces.iter_mut() {
+        for (idx, sp) in spaces.iter_mut().enumerate() {
+            if should_focus_preferred && spaces_had_active {
+                if let Some((pref_sp_idx, _, _)) = preferred_target {
+                    sp["active"] = json!(idx == pref_sp_idx);
+                }
+            }
             if first_rem_space.is_none() {
                 first_rem_space = sp.get("id").and_then(|v| v.as_str()).map(str::to_string);
             }
             if let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut()) {
                 let tabs_had_active = tabs.iter().any(|t| t.get("active").is_some());
-                if tabs_had_active
+                if should_focus_preferred
+                    && tabs_had_active
+                    && preferred_target
+                        .as_ref()
+                        .is_some_and(|(pref_sp_idx, _, _)| *pref_sp_idx == idx)
+                {
+                    let pref_tab_id = preferred_target.as_ref().unwrap().2.as_str();
+                    for t in tabs.iter_mut() {
+                        let is_pref = t.get("id").and_then(|v| v.as_str()) == Some(pref_tab_id);
+                        t["active"] = json!(is_pref);
+                    }
+                } else if tabs_had_active
                     && !tabs.is_empty()
                     && !tabs
                         .iter()
@@ -3339,26 +3432,47 @@ pub(crate) fn scrub_doc_after_tab_removed(
         }
     }
 
-    for key in ["focused_tab", "focusedTab"] {
-        let matches = val
-            .get(key)
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab);
-        if matches {
-            if let Some(ref rep) = first_rem_tab {
-                val[key] = json!(rep);
-            } else {
-                val[key] = Value::Null;
+    if should_focus_preferred {
+        if let Some((_, ref pref_sp_id, ref pref_tab_id)) = preferred_target {
+            for key in ["focused_tab", "focusedTab"] {
+                let matches = val
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab);
+                if matches {
+                    val[key] = json!(pref_tab_id);
+                }
+            }
+            if removed_space_matched_focus || focused_tab_matched {
+                for key in ["focused_space", "focusedSpace"] {
+                    if val.get(key).is_some_and(|v| !v.is_null()) {
+                        val[key] = json!(pref_sp_id);
+                    }
+                }
             }
         }
-    }
-    if let Some(rem_sp) = removed_space_id {
-        for key in ["focused_space", "focusedSpace"] {
-            if val.get(key).and_then(|v| v.as_str()) == Some(rem_sp) {
-                if let Some(ref rep) = first_rem_space {
+    } else {
+        for key in ["focused_tab", "focusedTab"] {
+            let matches = val
+                .get(key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab);
+            if matches {
+                if let Some(ref rep) = first_rem_tab {
                     val[key] = json!(rep);
                 } else {
                     val[key] = Value::Null;
+                }
+            }
+        }
+        if let Some(rem_sp) = removed_space_id {
+            for key in ["focused_space", "focusedSpace"] {
+                if val.get(key).and_then(|v| v.as_str()) == Some(rem_sp) {
+                    if let Some(ref rep) = first_rem_space {
+                        val[key] = json!(rep);
+                    } else {
+                        val[key] = Value::Null;
+                    }
                 }
             }
         }
@@ -8433,5 +8547,90 @@ mod tests {
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].core_id.as_deref(), Some("core-a"));
         assert_eq!(persisted[0].tids, vec!["t-from-a".to_string()]);
+    }
+
+    #[test]
+    fn scrub_doc_after_tab_removed_with_focus_selects_preferred_parent_and_respects_background() {
+        // 1) Same-space focused detached tab -> focuses preferred parent instead of tabs[0]
+        let mut same_space = json!({
+            "focused_space": "sp1",
+            "focused_tab": "tb-det",
+            "spaces": [{
+                "id": "sp1",
+                "active": true,
+                "tabs": [
+                    { "id": "tb-0", "active": false },
+                    { "id": "tb-parent", "active": false }
+                ]
+            }]
+        });
+        scrub_doc_after_tab_removed_with_focus(&mut same_space, "tb-det", None, Some("tb-parent"));
+        assert_eq!(same_space["focused_tab"], json!("tb-parent"));
+        assert_eq!(same_space["focused_space"], json!("sp1"));
+        assert_eq!(same_space["spaces"][0]["tabs"][0]["active"], json!(false));
+        assert_eq!(same_space["spaces"][0]["tabs"][1]["active"], json!(true));
+
+        // 2) Cross-space empty space removed -> switches active space & focus to parent's space/tab
+        let mut cross_space = json!({
+            "focused_space": "sp-det",
+            "focused_tab": "tb-det",
+            "spaces": [
+                {
+                    "id": "sp-other",
+                    "active": false,
+                    "tabs": [{ "id": "tb-other", "active": true }]
+                },
+                {
+                    "id": "sp-parent",
+                    "active": false,
+                    "tabs": [
+                        { "id": "tb-0", "active": true },
+                        { "id": "tb-parent", "active": false }
+                    ]
+                }
+            ]
+        });
+        scrub_doc_after_tab_removed_with_focus(
+            &mut cross_space,
+            "tb-det",
+            Some("sp-det"),
+            Some("tb-parent"),
+        );
+        assert_eq!(cross_space["focused_space"], json!("sp-parent"));
+        assert_eq!(cross_space["focused_tab"], json!("tb-parent"));
+        assert_eq!(cross_space["spaces"][0]["active"], json!(false));
+        assert_eq!(cross_space["spaces"][1]["active"], json!(true));
+        assert_eq!(cross_space["spaces"][1]["tabs"][0]["active"], json!(false));
+        assert_eq!(cross_space["spaces"][1]["tabs"][1]["active"], json!(true));
+
+        // 3) Background removal must NOT hijack current focus
+        let mut bg_doc = json!({
+            "focused_space": "sp-other",
+            "focused_tab": "tb-other",
+            "spaces": [
+                { "id": "sp-other", "active": true, "tabs": [{ "id": "tb-other", "active": true }] },
+                { "id": "sp-parent", "active": false, "tabs": [{ "id": "tb-parent", "active": false }] }
+            ]
+        });
+        scrub_doc_after_tab_removed_with_focus(&mut bg_doc, "tb-det", None, Some("tb-parent"));
+        assert_eq!(bg_doc["focused_space"], json!("sp-other"));
+        assert_eq!(bg_doc["focused_tab"], json!("tb-other"));
+        assert_eq!(bg_doc["spaces"][0]["active"], json!(true));
+
+        // 4) Focus-less doc must NOT inject focused_tab/focused_space keys
+        let mut focusless = json!({
+            "spaces": [{
+                "id": "sp1",
+                "active": true,
+                "tabs": [
+                    { "id": "tb-0", "active": false },
+                    { "id": "tb-parent", "active": false }
+                ]
+            }]
+        });
+        scrub_doc_after_tab_removed_with_focus(&mut focusless, "tb-det", None, Some("tb-parent"));
+        assert!(focusless.get("focused_tab").is_none());
+        assert!(focusless.get("focused_space").is_none());
+        assert_eq!(focusless["spaces"][0]["tabs"][1]["active"], json!(true));
     }
 }

@@ -1323,10 +1323,11 @@ impl Hub {
                             true
                         });
                         if changed {
-                            crate::workers::reconciler::scrub_doc_after_tab_removed(
+                            crate::workers::reconciler::scrub_doc_after_tab_removed_with_focus(
                                 val,
                                 &tab_id,
                                 removed_space_id.as_deref(),
+                                Some(&parent_tab),
                             );
                         }
                         Ok(((), changed))
@@ -1347,7 +1348,11 @@ impl Hub {
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 self.publish_local_live_views(&core_id).await;
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "reattached": true, "terminal": lead_term_id }))
+                Ok(json!({
+                    "reattached": true,
+                    "terminal": lead_term_id,
+                    "parentTab": parent_tab,
+                }))
             }
             DomainRequest::ThreadSnooze {
                 tab_id,
@@ -6276,6 +6281,7 @@ mod tests {
             .await
             .expect("valid reattach succeeds");
         assert_eq!(ok_res["reattached"], json!(true));
+        assert_eq!(ok_res["parentTab"], json!("tb-parent"));
         assert!(store.get_thread("tb-det").unwrap().is_none());
         assert_eq!(
             mock.state.lock().unwrap().terminals["t-det"]["keep"],
@@ -6288,6 +6294,83 @@ mod tests {
             .filter_map(|t| t["id"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         assert!(!doc_tabs.iter().any(|t| t == "tb-det"));
+    }
+
+    #[tokio::test]
+    async fn test_reattach_child_focuses_parent_tab_across_spaces() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "focused_space": "sp-det",
+                "focused_tab": "tb-det",
+                "spaces": [
+                    {
+                        "id": "sp-parent",
+                        "name": "parent-repo",
+                        "active": false,
+                        "folder": tmp.path().to_string_lossy(),
+                        "tabs": [
+                            {
+                                "id": "tb-first",
+                                "name": "First",
+                                "active": true,
+                                "root": { "id": "p0", "type": "block", "content": { "terminal": "t-first" } }
+                            },
+                            {
+                                "id": "tb-parent",
+                                "name": "Parent",
+                                "active": false,
+                                "root": { "id": "p1", "type": "block", "content": { "terminal": "t-parent" } }
+                            }
+                        ]
+                    },
+                    {
+                        "id": "sp-det",
+                        "name": "child-repo",
+                        "active": true,
+                        "folder": tmp.path().to_string_lossy(),
+                        "tabs": [
+                            {
+                                "id": "tb-det",
+                                "name": "Detached",
+                                "active": true,
+                                "root": { "id": "p2", "type": "block", "content": { "terminal": "t-det" } }
+                            }
+                        ]
+                    }
+                ]
+            }),
+            vec![
+                json!({ "address": "t-first", "status": "idle", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-parent", "status": "idle", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-det", "parent": "t-parent", "status": "working", "state": "live", "keep": true, "cwd": tmp.path().to_string_lossy() }),
+            ],
+        );
+        core_client.refresh_all().await.expect("refresh mock core");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec2 = codec_for(2).expect("v2");
+
+        let res = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadReattachChild {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-det".into(),
+                },
+            )
+            .await
+            .expect("cross-space reattach succeeds");
+        assert_eq!(res["reattached"], json!(true));
+        assert_eq!(res["parentTab"], json!("tb-parent"));
+        let st = mock.state.lock().unwrap();
+        assert_eq!(st.doc["focused_tab"], json!("tb-parent"));
+        assert_eq!(st.doc["focused_space"], json!("sp-parent"));
+        assert_eq!(st.doc["spaces"].as_array().unwrap().len(), 1);
+        assert_eq!(st.doc["spaces"][0]["tabs"][1]["active"], json!(true));
     }
 
     #[tokio::test]

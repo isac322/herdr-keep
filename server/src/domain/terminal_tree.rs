@@ -504,7 +504,8 @@ impl LiveTerminalForest {
                 {
                     if root_tab != p.tab {
                         self.detached_from_tab
-                            .insert(p.tab.clone(), (root_tab, tid.clone()));
+                            .entry(p.tab.clone())
+                            .or_insert((root_tab, tid.clone()));
                     }
                 }
             }
@@ -1480,5 +1481,107 @@ mod tests {
         term.title = "π ⠋".into();
         term.agent_title = String::new();
         assert_eq!(child_display_name(&term, "omp"), "omp");
+    }
+
+    #[test]
+    fn detached_from_tab_prefers_first_lead_pane() {
+        let mut snap = CoreSnapshot {
+            spaces: vec![crate::core_client::CoreSpace {
+                id: "sp1".into(),
+                name: "repo".into(),
+                folder: "/tmp/repo".into(),
+                tabs: vec![
+                    CoreTab {
+                        id: "tb-pa".into(),
+                        space_id: "sp1".into(),
+                        index: 1,
+                        name: "Parent A".into(),
+                        ..Default::default()
+                    },
+                    CoreTab {
+                        id: "tb-pb".into(),
+                        space_id: "sp1".into(),
+                        index: 2,
+                        name: "Parent B".into(),
+                        ..Default::default()
+                    },
+                    CoreTab {
+                        id: "tb-det".into(),
+                        space_id: "sp1".into(),
+                        index: 3,
+                        name: "Detached".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            panes: vec![
+                CorePane {
+                    pane: "p-pa".into(),
+                    tab: "tb-pa".into(),
+                    space: "sp1".into(),
+                    terminal: Some("t-pa".into()),
+                    cwd: "/tmp/repo".into(),
+                    ..Default::default()
+                },
+                CorePane {
+                    pane: "p-pb".into(),
+                    tab: "tb-pb".into(),
+                    space: "sp1".into(),
+                    terminal: Some("t-pb".into()),
+                    cwd: "/tmp/repo".into(),
+                    ..Default::default()
+                },
+                CorePane {
+                    pane: "p-det-1".into(),
+                    tab: "tb-det".into(),
+                    space: "sp1".into(),
+                    terminal: Some("t-det-1".into()),
+                    cwd: "/tmp/repo".into(),
+                    ..Default::default()
+                },
+                CorePane {
+                    pane: "p-det-2".into(),
+                    tab: "tb-det".into(),
+                    space: "sp1".into(),
+                    terminal: Some("t-det-2".into()),
+                    cwd: "/tmp/repo".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        for (addr, parent) in [
+            ("t-pa", None),
+            ("t-pb", None),
+            ("t-det-1", Some("t-pa")),
+            ("t-det-2", Some("t-pb")),
+        ] {
+            snap.terminals.insert(
+                addr.into(),
+                CoreTerminal {
+                    address: addr.into(),
+                    parent: parent.map(str::to_string),
+                    term_state: "live".into(),
+                    cwd: "/tmp/repo".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            "tb-det".into(),
+            ThreadRecord {
+                id: "tb-det".into(),
+                space_id: "sp1".into(),
+                last_status: "idle".into(),
+                ..Default::default()
+            },
+        );
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 1_000);
+        let view = forest.project_thread("tb-det", &threads["tb-det"], &json!({}), 1_000);
+        assert_eq!(view.detached_from_tab.as_deref(), Some("tb-pa"));
+        assert_eq!(view.detached_terminal.as_deref(), Some("t-det-1"));
     }
 }

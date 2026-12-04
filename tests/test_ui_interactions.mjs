@@ -8600,6 +8600,85 @@ console.log(
     assert.ok(hdrIds.includes("hdr-reattach"), "keep-header shows hdr-reattach when detachedFromTab is present");
     assert.ok(hdrIds.includes("hdr-panel-toggle"), "keep-header renders unified hdr-panel-toggle");
 
+    // Clicking hdr-reattach calls reattachChild, selects parent tab, and keep-subtabs shows the re-attached child
+    {
+      const savedWs = host.wsMockActive;
+      const savedRpc = host.rpcHandler;
+      const savedSpaces = host.spaces;
+      const savedRunsLen = host.runs.length;
+      try {
+        host.wsMockActive = true;
+        host.spaces = [
+          {
+            id: "sp1",
+            name: "proj-a",
+            tabs: [
+              { id: "tb-0", name: "First", active: false },
+              { id: "tb-parent-0", name: "Parent", active: false },
+              { id: "tb1", name: "Detached", active: true },
+            ],
+          },
+        ];
+        host.focused = { space: "sp1", tab: "tb1", pane: "p1" };
+        host.rpcHandler = async (method, params) => {
+          if (method === "state.snapshot") {
+            return {
+              local_core_id: "c-ui",
+              machines: { "c-ui": { head_seq: 1, projects: {}, threads: {}, settings: {} } },
+              peers: [],
+            };
+          }
+          if (method === "thread.reattach_child" && params?.tab_id === "tb1") {
+            return { reattached: true, terminal: "t-det", parentTab: "tb-parent-0" };
+          }
+          return { ok: true };
+        };
+        core.startDaemonSync(hdrCx);
+        await new Promise((r) => setTimeout(r, 30));
+        core.mutateState((d) => {
+          d.liveViews.tb1 = { tabId: "tb1", detachedFromTab: "tb-parent-0", children: { total: 0, items: [] } };
+        });
+        host.runs.length = 0;
+        const hdrTreeNow = hdrView.render(hdrCx);
+        clickElement(hdrTreeNow, "hdr-reattach");
+        await new Promise((r) => setTimeout(r, 30));
+        assert.ok(
+          host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent-0"),
+          "clicking hdr-reattach selects tb-parent-0"
+        );
+        host.focused = { space: "sp1", tab: "tb-parent-0", pane: "p-parent" };
+        core.mutateState((d) => {
+          d.liveViews["tb-parent-0"] = {
+            tabId: "tb-parent-0",
+            ownStatus: "idle",
+            children: {
+              total: 1,
+              working: 1,
+              attention: 0,
+              failed: 0,
+              items: [
+                {
+                  address: "t-det",
+                  rootTabId: "tb-parent-0",
+                  name: "worker-reattached",
+                  status: "working",
+                  termState: "live",
+                },
+              ],
+            },
+          };
+        });
+        const parentSubIds = collectIds(subView.render(subCx));
+        assert.ok(parentSubIds.includes("subtab-child-0"), "keep-subtabs renders re-attached child on parent tab");
+        core.stopDaemonSync({ disconnect: true });
+      } finally {
+        host.wsMockActive = savedWs;
+        host.rpcHandler = savedRpc;
+        host.spaces = savedSpaces;
+        host.runs.length = savedRunsLen;
+      }
+    }
+
     // Swapping background attention child from one terminal to another with identical effectiveStatus & counts triggers new child notice
     host.focused = { space: "sp-other", tab: "tb-other", pane: "p-other" };
     core.mutateState((d) => {
