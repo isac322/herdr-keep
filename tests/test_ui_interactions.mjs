@@ -2267,6 +2267,41 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       "Closed keep-files ignores late openPreview resolution without creating EditorState"
     );
     assert.equal(flClosedView.editorState, null);
+
+    // Late remote-fallback openPreview resolution after switching root / opening another file must not overwrite or leak EditorState
+    let resolveFallback;
+    let fallbackCall = 0;
+    host.readTextFileImpl = (fpath) => {
+      fallbackCall++;
+      if (fallbackCall === 1) {
+        return new Promise((res) => {
+          resolveFallback = res;
+        });
+      }
+      return Promise.resolve(`new content for ${fpath}`);
+    };
+    const { view: raceView, cx: raceCx } = mountView("keep-files");
+    raceView.render(raceCx);
+    await flushAsync();
+    host.wsMockActive = true;
+    host.rpcHandler = async () => ({ error: "remote read failed" });
+    raceView.machine = "peer-a";
+    raceView.cwd = "/srv/a";
+    raceView.rootKey = "peer-a::/srv/a";
+    const firstPromise = raceView.openPreview("same.ts", raceCx);
+    await flushAsync();
+    // User switches root & opens same filename before fallback 1 resolves
+    raceView.machine = null;
+    raceView.cwd = tmpFilesDir;
+    raceView.rootKey = `local::${tmpFilesDir}`;
+    await raceView.openPreview("same.ts", raceCx);
+    assert.ok(raceView.editorState, "new preview EditorState created");
+    const preStaleCreated = stats.editorCreated;
+    resolveFallback?.("STALE PEER CONTENT");
+    await firstPromise;
+    await flushAsync();
+    assert.equal(stats.editorCreated, preStaleCreated, "stale preview fallback creates zero extra EditorState");
+    raceView.close();
   } finally {
     core.stopDaemonSync({ disconnect: true });
     core.clearToast();
@@ -2659,7 +2694,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     };
     const { view: npBrowseView, cx: npBrowseCx } = mountView("keep-new-project", { openBrowser: true });
     await flushAsync();
-    let npTree = npBrowseView.render(npBrowseCx);
+    const npTree = npBrowseView.render(npBrowseCx);
     assert.equal(npBrowseView.browser.hasMore, true, "FolderBrowserController paginates > 100 subdirs");
     const fbList = findById(npTree, "fb-dir-list").node;
     assert.ok(fbList?._meta?.handlers?.item_click, "fb-dir-list virtual list wired");
@@ -3501,7 +3536,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     spaceId: alphaProj.spaceIds?.[0] || "sp1",
     color: alphaProj.color,
   });
-  let cmProjTree = cmProjView.render(cmProjCx);
+  const cmProjTree = cmProjView.render(cmProjCx);
   assert.ok(collectIds(cmProjTree).includes("cm-proj-col-2"), "Project menu renders 8 OKLCH swatches");
   clickElement(cmProjTree, "cm-proj-col-2");
   assert.equal(core.getAllProjects().find((p) => p.folder === alphaProj.folder).color, core.PROJECT_QUICK_SWATCHES[2]);
@@ -3534,6 +3569,26 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.ok(
     dmRemText.includes("/srv/my-remote-repo") && dmRemText.includes("Remote Dormant Task"),
     "keep-dormant displays embedded snapshot folder and title"
+  );
+
+  // keep-dormant preserves explicit manual title starting with "π"
+  core.mutateState((d) => {
+    d.threads["tb-pi-manual"] = {
+      id: "tb-pi-manual",
+      spaceId: "sp1",
+      title: "π calculations",
+      titleSource: "manual",
+    };
+  });
+  const { view: dmPiView, cx: dmPiCx } = mountView("keep-dormant", {
+    tabId: "tb-pi-manual",
+    snapshot: { cwd: "/tmp/alpha", title: "Thread 3" },
+  });
+  const dmPiText = collectText(dmPiView.render(dmPiCx)).join(" ");
+  assert.ok(dmPiText.includes("π calculations"), "keep-dormant preserves manual title starting with pi");
+  assert.ok(
+    !dmPiText.includes("Thread 3"),
+    "keep-dormant does not fall back to placeholder when manual title starts with pi"
   );
 
   // keep-header hides duplicate hdr-settle icon when uxGroupAttention promotes hdr-primary-act (Settle/Un-settle)
@@ -7283,6 +7338,47 @@ console.log(
     const hdrIds = collectIds(hdrView.render(hdrCx));
     assert.ok(hdrIds.includes("hdr-reattach"), "keep-header shows hdr-reattach when detachedFromTab is present");
     assert.ok(hdrIds.includes("hdr-panel-toggle"), "keep-header renders unified hdr-panel-toggle");
+
+    // Swapping background attention child from one terminal to another with identical effectiveStatus & counts triggers new child notice
+    host.focused = { space: "sp-other", tab: "tb-other", pane: "p-other" };
+    core.mutateState((d) => {
+      d.liveViews.tb1 = {
+        ...d.liveViews.tb1,
+        effectiveStatus: "pending_approval",
+        attentionSource: "child",
+        children: {
+          total: 1,
+          working: 0,
+          attention: 1,
+          failed: 0,
+          items: [{ address: "t-child-a", status: "pending_approval", title: "Child A" }],
+        },
+      };
+    });
+    hdrView.render(hdrCx);
+    host.shared.set("keep.sessionNoticeSeen", { tb1: "child:pending_approval:t-child-a" });
+    core.mutateState((d) => {
+      d.liveViews.tb1 = {
+        ...d.liveViews.tb1,
+        effectiveStatus: "pending_approval",
+        attentionSource: "child",
+        children: {
+          total: 1,
+          working: 0,
+          attention: 1,
+          failed: 0,
+          items: [{ address: "t-child-b", status: "pending_approval", title: "Child B" }],
+        },
+      };
+    });
+    const preNotifyCount = host.notifications.length;
+    hdrView.render(hdrCx);
+    assert.ok(
+      host.notifications.length > preNotifyCount,
+      "keep-header re-runs syncSessionNotices when attention child address changes despite identical counts"
+    );
+    assert.equal(host.notifications.at(-1)?.action?.args?.terminal, "t-child-b");
+    assert.equal(host.shared.get("keep.sessionNoticeSeen")?.tb1, "child:pending_approval:t-child-b");
 
     subView.close?.();
     cfView.close?.();

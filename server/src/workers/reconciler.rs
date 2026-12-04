@@ -42,6 +42,8 @@ use std::path::Path;
 use std::time::Duration;
 use tracing::Instrument;
 
+const AUTO_TITLE_SETTLE_DEBOUNCE_MS: i64 = 600;
+
 pub struct ReconcileState {
     pub last_git_sweep_at: i64,
     last_project_alias_scan_at: i64,
@@ -60,6 +62,7 @@ pub struct ReconcileState {
     pub live_claim_checked_at: HashMap<String, (i64, u32)>,
     pub did_startup_reclaim: bool,
     pub last_live_views: BTreeMap<String, EffectiveThreadView>,
+    pub pending_auto_title_by_tab: HashMap<String, (String, i64)>,
 }
 
 impl Default for ReconcileState {
@@ -79,6 +82,7 @@ impl Default for ReconcileState {
             live_claim_checked_at: HashMap::new(),
             did_startup_reclaim: false,
             last_live_views: BTreeMap::new(),
+            pending_auto_title_by_tab: HashMap::new(),
         }
     }
 }
@@ -88,6 +92,7 @@ pub struct ReconcileOutcome {
     pub shell_cleanup_due_at: Option<i64>,
     pub missing_prune_due_at: Option<i64>,
     pub live_claim_due_at: Option<i64>,
+    pub title_settle_due_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1361,6 +1366,7 @@ pub async fn reconcile_local_with_forest(
     );
     async move {
         let now = now_ms();
+        let start_write_epoch = store.write_epoch();
         let snap = core_client.snapshot().await;
         if snap.connected && !state.did_startup_reclaim {
             state.did_startup_reclaim = true;
@@ -1387,6 +1393,12 @@ pub async fn reconcile_local_with_forest(
         let mut local_spaces = 0_i64;
         let mut total_tabs = 0_i64;
         let mut threads_written = 0_i64;
+        let mut did_local_mutate = false;
+
+        if aliases_scanned {
+            // Reconciling aliases may have updated projects/threads before snapshot.
+            did_local_mutate = true;
+        }
 
         let hysteresis_ms = settings
             .get("workingHysteresisMs")
@@ -1426,6 +1438,7 @@ pub async fn reconcile_local_with_forest(
                 .is_ok()
             {
                 cur_projects.remove(&pkey);
+                did_local_mutate = true;
             }
         }
 
@@ -1468,6 +1481,7 @@ pub async fn reconcile_local_with_forest(
         let mut shell_cleanup_due_at: Option<i64> = None;
         let mut missing_prune_due_at: Option<i64> = None;
         let mut live_claim_due_at: Option<i64> = None;
+        let mut title_settle_due_at: Option<i64> = None;
 
         // Only reconcile local spaces on this daemon (remote machines own their own SQLite)
         for sp in &snap.spaces {
@@ -1563,6 +1577,7 @@ pub async fn reconcile_local_with_forest(
                             ) {
                                 Ok((Some(rec), Some(_))) => {
                                     cur_projects.insert(pkey, rec);
+                                    did_local_mutate = true;
                                 }
                                 Ok(_) | Err(StoreMutationError::Domain(DomainError::ProjectDeleted(_))) => {}
                                 Err(e) => {
@@ -1578,6 +1593,11 @@ pub async fn reconcile_local_with_forest(
                 // Record live presence BEFORE try_lock so in-flight ops never trigger missing-tab/cache pruning.
                 active_tab_ids.insert(tab.id.clone());
                 let Some(_tab_guard) = tab_locks.try_lock(&tab.id) else {
+                    if let Some((_, since_ms)) = state.pending_auto_title_by_tab.get(&tab.id) {
+                        let due = (*since_ms + AUTO_TITLE_SETTLE_DEBOUNCE_MS).max(now + 100);
+                        title_settle_due_at =
+                            Some(title_settle_due_at.map(|c| c.min(due)).unwrap_or(due));
+                    }
                     continue;
                 };
                 if !cur_threads.contains_key(&tab.id) && deleted_tabs.contains(&tab.id) {
@@ -1649,6 +1669,9 @@ pub async fn reconcile_local_with_forest(
                         })
                         .await
                     {
+                        if !doc_tids.is_empty() {
+                            did_local_mutate = true;
+                        }
                         for tid_rm in doc_tids {
                             let _ = core_client.rm_terminal(&tid_rm).await;
                         }
@@ -1744,6 +1767,9 @@ pub async fn reconcile_local_with_forest(
                 }
 
                 // Re-read final snapshot only if label cleanup actually mutated labels.
+                if mutated_labels {
+                    did_local_mutate = true;
+                }
                 let final_tab_snap = if eff_snap.connected && mutated_labels {
                     Some(core_client.snapshot().await)
                 } else {
@@ -1781,86 +1807,23 @@ pub async fn reconcile_local_with_forest(
                     .any(|p| p.mod_name.as_deref() == Some("keep-dormant"));
                 let all_panes_detached = cur_panes.iter().all(|p| p.terminal.is_none());
 
-                let mut did_finish = false;
-                let mut was_created = false;
-                let tx_res = store.transition_thread(
-                    core_id,
-                    &tab.id,
-                    MutationPolicy::UpsertIfNotDeleted,
-                    Some(events),
-                    |opt| {
-                        let is_new = opt.is_none();
-                        was_created = is_new;
-                        let has_live_term = cur_panes.iter().any(|p| {
-                            p.terminal
-                                .as_deref()
-                                .and_then(|addr| tab_snap.terminals.get(addr))
-                                .is_some_and(|t| t.term_state != "finished")
-                        });
+                let has_live_term_tab = cur_panes.iter().any(|p| {
+                    p.terminal
+                        .as_deref()
+                        .and_then(|addr| tab_snap.terminals.get(addr))
+                        .is_some_and(|t| t.term_state != "finished")
+                });
+                let child_sig = child_signals_by_tab
+                    .get(&tab.id)
+                    .cloned()
+                    .unwrap_or_default();
 
-                        let base_state = match opt {
-                            Some(st) => st,
-                            None => {
-                                let mut st = ThreadState::new_default(&tab.id, now);
-                                st.space_id = sp.id.clone();
-                                st.last_activity_at = tab.changed_at.unwrap_or(now);
-                                st.activity = live_sum.activity.clone();
-                                st.last_turn = live_sum.max_turn;
-                                st.seen_turn = if tab.active {
-                                    live_sum.max_turn
-                                } else {
-                                    0
-                                };
-                                st.last_known_agent = live_sum
-                                    .best_agent
-                                    .clone()
-                                    .filter(|s| !s.is_empty() && s != "shell");
-                                st
-                            }
-                        };
-
-                        let mut clear_jsonl_title = false;
-                        if !is_new
-                            && base_state.title_source != "manual"
-                            && !base_state.dormant.is_unloaded()
-                            && dormant_pane.is_none()
-                            && has_live_term
-                            && !base_state.jsonl_title.is_empty()
-                            && live_sum.max_turn == 0
-                            && live_sum.status == "idle"
-                        {
-                            if let Some((_, lead_term, sid, sfile)) = resolve_lead_agent_info(
-                                &cur_panes,
-                                &tab_snap.terminals,
-                                live_sum.best_agent.as_deref(),
-                                None,
-                                base_state.snapshot.as_ref(),
-                            ) {
-                                if lead_term.is_some_and(|t| t.term_state != "finished")
-                                    && sid.is_empty()
-                                    && sfile.is_empty()
-                                {
-                                    clear_jsonl_title = true;
-                                }
-                            }
-                        }
-
-                        let recovered_snapshot = if !has_live_term && base_state.snapshot.is_none()
-                        {
-                            dormant_pane.and_then(|dp| {
-                                parse_dormant_pane_snapshot(
-                                    &tab.id,
-                                    dp.props.as_ref(),
-                                    &sp.folder,
-                                    &base_state.title,
-                                    now,
-                                )
-                            })
-                        } else {
-                            None
-                        };
-
-                        let desired_title = if !cur_tab_name.is_empty()
+                let compute_raw_desired_title =
+                    |base_state: &ThreadState,
+                     is_new: bool,
+                     clear_jsonl_title: bool,
+                     recovered_snapshot: Option<&crate::protocol::domain::ThreadSnapshot>| {
+                        if !cur_tab_name.is_empty()
                             && (is_new || cur_tab_name != base_state.last_seen_tab_name)
                             && !is_auto_tab_placeholder(&cur_tab_name, &sp.name)
                         {
@@ -1872,9 +1835,9 @@ pub async fn reconcile_local_with_forest(
                                 || base_state
                                     .snapshot
                                     .as_ref()
-                                    .or(recovered_snapshot.as_ref())
+                                    .or(recovered_snapshot)
                                     .is_some_and(|s| s.agent == "agy");
-                            let effective_unloaded = if has_live_term {
+                            let effective_unloaded = if has_live_term_tab {
                                 false
                             } else {
                                 base_state.dormant.is_unloaded() || dormant_pane.is_some()
@@ -1883,7 +1846,7 @@ pub async fn reconcile_local_with_forest(
                                 base_state
                                     .snapshot
                                     .as_ref()
-                                    .or(recovered_snapshot.as_ref())
+                                    .or(recovered_snapshot)
                                     .map(|s| s.title.trim())
                                     .filter(|s| {
                                         !s.is_empty() && !is_auto_tab_placeholder(s, &sp.name)
@@ -1926,6 +1889,63 @@ pub async fn reconcile_local_with_forest(
                                 fallback
                             };
                             Some((chosen, "auto".to_string()))
+                        }
+                    };
+
+                let build_runtime_tick_event =
+                    |base_state: &ThreadState,
+                     is_new: bool,
+                     debounced_override: Option<&Option<(String, String)>>| {
+                        let mut clear_jsonl_title = false;
+                        if !is_new
+                            && base_state.title_source != "manual"
+                            && !base_state.dormant.is_unloaded()
+                            && dormant_pane.is_none()
+                            && has_live_term_tab
+                            && !base_state.jsonl_title.is_empty()
+                            && live_sum.max_turn == 0
+                            && live_sum.status == "idle"
+                        {
+                            if let Some((_, lead_term, sid, sfile)) = resolve_lead_agent_info(
+                                &cur_panes,
+                                &tab_snap.terminals,
+                                live_sum.best_agent.as_deref(),
+                                None,
+                                base_state.snapshot.as_ref(),
+                            ) {
+                                if lead_term.is_some_and(|t| t.term_state != "finished")
+                                    && sid.is_empty()
+                                    && sfile.is_empty()
+                                {
+                                    clear_jsonl_title = true;
+                                }
+                            }
+                        }
+
+                        let recovered_snapshot = if !has_live_term_tab
+                            && base_state.snapshot.is_none()
+                        {
+                            dormant_pane.and_then(|dp| {
+                                parse_dormant_pane_snapshot(
+                                    &tab.id,
+                                    dp.props.as_ref(),
+                                    &sp.folder,
+                                    &base_state.title,
+                                    now,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+
+                        let desired_title = match debounced_override {
+                            Some(over) => over.clone(),
+                            None => compute_raw_desired_title(
+                                base_state,
+                                is_new,
+                                clear_jsonl_title,
+                                recovered_snapshot.as_ref(),
+                            ),
                         };
 
                         let last_seen_opt =
@@ -1943,122 +1963,259 @@ pub async fn reconcile_local_with_forest(
                                     .is_some_and(|new_ag| !new_ag.is_empty() && new_ag != old_ag)
                             });
 
-                        let child_sig = child_signals_by_tab
-                            .get(&tab.id)
-                            .cloned()
-                            .unwrap_or_default();
-
-                        let out = apply_event(
-                            &base_state,
-                            ThreadEvent::RuntimeTick(RuntimeTickInput {
-                                space_id: sp.id.clone(),
-                                tab_active: tab.active,
-                                live_activity: if is_new {
-                                    None
-                                } else {
-                                    Some(live_sum.activity.clone())
-                                },
-                                max_turn: live_sum.max_turn,
-                                turn_started,
-                                has_live_term,
-                                has_dormant_pane: dormant_pane.is_some(),
-                                has_keep_dormant,
-                                all_panes_detached,
-                                recovered_snapshot,
-                                desired_title,
-                                last_seen_tab_name: last_seen_opt,
-                                clear_jsonl_title,
-                                last_known_agent: live_sum.best_agent.clone(),
-                                live_claim: None,
-                                clear_live_claim,
-                                has_active_children: child_sig.has_active_children,
-                                has_attention_children: child_sig.has_attention_children,
-                                has_new_unsettled_child: child_sig.has_new_unsettled_child,
-                                child_failed: child_sig.child_failed,
-                            }),
-                            &tctx,
-                        )?;
-                        if out.effects.contains(&ThreadEffect::FinishedWorking) {
-                            did_finish = true;
-                        }
-                        Ok((out.next, out.changed || is_new))
-                    },
-                );
-
-                match tx_res {
-                    Ok((rec, ev_opt)) => {
-                        state.turn_obs_by_term.extend(turn_obs);
-                        if ev_opt.is_some() {
-                            threads_written += 1;
-                        }
-                        if did_finish {
-                            finished_tabs.push((tab.id.clone(), sp.folder.clone()));
-                        }
-                        if rec.live_session_id.is_some()
-                            || matches!(live_sum.best_agent.as_deref(), None | Some("shell"))
-                        {
-                            state.live_claim_checked_at.remove(&tab.id);
-                        }
-                        enqueue_tab_probes(
-                            &tab.id,
-                            &cur_panes,
-                            &tab_snap.terminals,
-                            &sp.folder,
-                            (!was_created).then_some(&rec),
-                            if was_created {
+                        ThreadEvent::RuntimeTick(RuntimeTickInput {
+                            space_id: sp.id.clone(),
+                            tab_active: tab.active,
+                            live_activity: if is_new {
                                 None
                             } else {
-                                rec.snapshot.as_ref()
+                                Some(live_sum.activity.clone())
                             },
-                            &rec.title_source,
-                            &live_pane_title,
-                            live_sum.best_agent.as_deref(),
-                            &live_sum.status,
-                            live_sum.max_turn,
-                            rec.created_at,
-                            rec.agent_started_at_ms,
-                            &claimed_by_tab,
-                            if was_created {
-                                0
-                            } else {
-                                rec.jsonl_title_checked_at
-                            },
-                            if was_created {
-                                0
-                            } else {
-                                rec.session_discovery_checked_at
-                            },
-                            !rec.unloaded && !cur_panes.is_empty(),
-                            now,
-                            state,
-                            &mut pending_enrich,
-                        );
-                        if let Some(&(checked_at, attempts)) = state.live_claim_checked_at.get(&tab.id)
+                            max_turn: live_sum.max_turn,
+                            turn_started,
+                            has_live_term: has_live_term_tab,
+                            has_dormant_pane: dormant_pane.is_some(),
+                            has_keep_dormant,
+                            all_panes_detached,
+                            recovered_snapshot,
+                            desired_title,
+                            last_seen_tab_name: last_seen_opt,
+                            clear_jsonl_title,
+                            last_known_agent: live_sum.best_agent.clone(),
+                            live_claim: None,
+                            clear_live_claim,
+                            has_active_children: child_sig.has_active_children,
+                            has_attention_children: child_sig.has_attention_children,
+                            has_new_unsettled_child: child_sig.has_new_unsettled_child,
+                            child_failed: child_sig.child_failed,
+                        })
+                    };
+
+                // Compute 600ms auto-title settle debounce & run pure pre-eval for existing tabs
+                // to avoid locking SQLite + opening BEGIN IMMEDIATE transactions on no-op ticks.
+                let mut pre_debounced_override: Option<Option<(String, String)>> = None;
+                let mut skip_transition_rec: Option<ThreadRecord> = None;
+                if let Some(existing_rec) = cur_threads.get(&tab.id) {
+                    let pre_base = ThreadState::from_record(existing_rec);
+                    let (clear_jl, raw_title_opt) = {
+                        let clear_jl = pre_base.title_source != "manual"
+                            && !pre_base.dormant.is_unloaded()
+                            && dormant_pane.is_none()
+                            && has_live_term_tab
+                            && !pre_base.jsonl_title.is_empty()
+                            && live_sum.max_turn == 0
+                            && live_sum.status == "idle"
+                            && resolve_lead_agent_info(
+                                &cur_panes,
+                                &tab_snap.terminals,
+                                live_sum.best_agent.as_deref(),
+                                None,
+                                pre_base.snapshot.as_ref(),
+                            )
+                            .is_some_and(|(_, lt, sid, sf)| {
+                                lt.is_some_and(|t| t.term_state != "finished")
+                                    && sid.is_empty()
+                                    && sf.is_empty()
+                            });
+                        let rec_snap = if !has_live_term_tab && pre_base.snapshot.is_none() {
+                            dormant_pane.and_then(|dp| {
+                                parse_dormant_pane_snapshot(
+                                    &tab.id,
+                                    dp.props.as_ref(),
+                                    &sp.folder,
+                                    &pre_base.title,
+                                    now,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        (
+                            clear_jl,
+                            compute_raw_desired_title(&pre_base, false, clear_jl, rec_snap.as_ref()),
+                        )
+                    };
+                    let debounced = match raw_title_opt {
+                        Some((chosen, src))
+                            if src == "auto"
+                                && !clear_jl
+                                && !live_pane_title.is_empty()
+                                && chosen == live_pane_title
+                                && !existing_rec.title.is_empty()
+                                && !is_auto_tab_placeholder(&existing_rec.title, &sp.name)
+                                && chosen != existing_rec.title =>
                         {
-                            if rec.live_session_id.is_none()
-                                && live_sum
-                                    .best_agent
-                                    .as_deref()
-                                    .is_some_and(|a| !a.is_empty() && a != "shell")
-                            {
-                                let retry_ms = if attempts <= 3 { 1_500 } else { 5_000 };
-                                let due = checked_at + retry_ms;
-                                live_claim_due_at = Some(
-                                    live_claim_due_at.map(|c| c.min(due)).unwrap_or(due),
+                            let entry = state
+                                .pending_auto_title_by_tab
+                                .entry(tab.id.clone())
+                                .or_insert_with(|| (chosen.clone(), now));
+                            if entry.0 != chosen {
+                                *entry = (chosen, now);
+                            }
+                            let since_ms = entry.1;
+                            if now - since_ms >= AUTO_TITLE_SETTLE_DEBOUNCE_MS {
+                                let settled_chosen = entry.0.clone();
+                                state.pending_auto_title_by_tab.remove(&tab.id);
+                                Some((settled_chosen, "auto".to_string()))
+                            } else {
+                                let due = since_ms + AUTO_TITLE_SETTLE_DEBOUNCE_MS;
+                                title_settle_due_at = Some(
+                                    title_settle_due_at.map(|c| c.min(due)).unwrap_or(due),
                                 );
+                                None
                             }
                         }
-                        cur_threads.insert(rec.id.clone(), rec);
+                        other => {
+                            state.pending_auto_title_by_tab.remove(&tab.id);
+                            other
+                        }
+                    };
+                    let pre_ev = build_runtime_tick_event(&pre_base, false, Some(&debounced));
+                    if let Ok(pre_out) = apply_event(&pre_base, pre_ev, &tctx) {
+                        if !pre_out.changed {
+                            skip_transition_rec = Some(existing_rec.clone());
+                        }
                     }
-                    Err(StoreMutationError::Domain(DomainError::ThreadDeleted)) => {
-                        cur_threads.remove(&tab.id);
+                    pre_debounced_override = Some(debounced);
+                } else {
+                    state.pending_auto_title_by_tab.remove(&tab.id);
+                }
+
+                let (post_rec, post_was_created, post_did_finish) =
+                    if let Some(rec) = skip_transition_rec {
+                        (Some(rec), false, false)
+                    } else {
+                        let mut did_finish = false;
+                        let mut was_created = false;
+                        let tx_res = store.transition_thread(
+                            core_id,
+                            &tab.id,
+                            MutationPolicy::UpsertIfNotDeleted,
+                            Some(events),
+                            |opt| {
+                                let is_new = opt.is_none();
+                                was_created = is_new;
+                                let base_state = match opt {
+                                    Some(st) => st,
+                                    None => {
+                                        let mut st = ThreadState::new_default(&tab.id, now);
+                                        st.space_id = sp.id.clone();
+                                        st.last_activity_at = tab.changed_at.unwrap_or(now);
+                                        st.activity = live_sum.activity.clone();
+                                        st.last_turn = live_sum.max_turn;
+                                        st.seen_turn = if tab.active {
+                                            live_sum.max_turn
+                                        } else {
+                                            0
+                                        };
+                                        st.last_known_agent = live_sum
+                                            .best_agent
+                                            .clone()
+                                            .filter(|s| !s.is_empty() && s != "shell");
+                                        st
+                                    }
+                                };
+                                let ev = build_runtime_tick_event(
+                                    &base_state,
+                                    is_new,
+                                    if is_new {
+                                        None
+                                    } else {
+                                        pre_debounced_override.as_ref()
+                                    },
+                                );
+                                let out = apply_event(&base_state, ev, &tctx)?;
+                                if out.effects.contains(&ThreadEffect::FinishedWorking) {
+                                    did_finish = true;
+                                }
+                                Ok((out.next, out.changed || is_new))
+                            },
+                        );
+
+                        match tx_res {
+                            Ok((rec, ev_opt)) => {
+                                if ev_opt.is_some() {
+                                    threads_written += 1;
+                                }
+                                (Some(rec), was_created, did_finish)
+                            }
+                            Err(StoreMutationError::Domain(DomainError::ThreadDeleted)) => {
+                                cur_threads.remove(&tab.id);
+                                (None, false, false)
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, tab_id = %tab.id, "reconcile thread transition failed");
+                                (None, false, false)
+                            }
+                        }
+                    };
+
+                if let Some(rec) = post_rec {
+                    state.turn_obs_by_term.extend(turn_obs);
+                    if post_did_finish {
+                        finished_tabs.push((tab.id.clone(), sp.folder.clone()));
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, tab_id = %tab.id, "reconcile thread transition failed");
+                    if rec.live_session_id.is_some()
+                        || matches!(live_sum.best_agent.as_deref(), None | Some("shell"))
+                    {
+                        state.live_claim_checked_at.remove(&tab.id);
                     }
+                    enqueue_tab_probes(
+                        &tab.id,
+                        &cur_panes,
+                        &tab_snap.terminals,
+                        &sp.folder,
+                        (!post_was_created).then_some(&rec),
+                        if post_was_created {
+                            None
+                        } else {
+                            rec.snapshot.as_ref()
+                        },
+                        &rec.title_source,
+                        &live_pane_title,
+                        live_sum.best_agent.as_deref(),
+                        &live_sum.status,
+                        live_sum.max_turn,
+                        rec.created_at,
+                        rec.agent_started_at_ms,
+                        &claimed_by_tab,
+                        if post_was_created {
+                            0
+                        } else {
+                            rec.jsonl_title_checked_at
+                        },
+                        if post_was_created {
+                            0
+                        } else {
+                            rec.session_discovery_checked_at
+                        },
+                        !rec.unloaded && !cur_panes.is_empty(),
+                        now,
+                        state,
+                        &mut pending_enrich,
+                    );
+                    if let Some(&(checked_at, attempts)) = state.live_claim_checked_at.get(&tab.id) {
+                        if rec.live_session_id.is_none()
+                            && live_sum
+                                .best_agent
+                                .as_deref()
+                                .is_some_and(|a| !a.is_empty() && a != "shell")
+                        {
+                            let retry_ms = if attempts <= 3 { 1_500 } else { 5_000 };
+                            let due = checked_at + retry_ms;
+                            live_claim_due_at = Some(
+                                live_claim_due_at.map(|c| c.min(due)).unwrap_or(due),
+                            );
+                        }
+                    }
+                    cur_threads.insert(rec.id.clone(), rec);
                 }
             }
         }
+
+        state
+            .pending_auto_title_by_tab
+            .retain(|tid, _| active_tab_ids.contains(tid));
 
         if snap.connected && !deleted_tabs.is_empty() {
             let _ = store.prune_deleted_tabs_with_grace(&active_tab_ids, state.tombstone_prune_grace_ms);
@@ -2089,6 +2246,7 @@ pub async fn reconcile_local_with_forest(
                             threads_written += 1;
                         }
                         cur_threads.remove(&tid);
+                        did_local_mutate = true;
                         state.first_missing_at_by_tab.remove(&tid);
                         forest.write().await.remove_tab_state(&tid);
                     }
@@ -2607,9 +2765,21 @@ pub async fn reconcile_local_with_forest(
         }
 
         let fresh_snap = core_client.snapshot().await;
-        let fresh_threads = store.list_threads().unwrap_or(cur_threads);
-        let fresh_projects = store.list_projects().unwrap_or(cur_projects);
-        let fresh_git_cache = store.list_git_cache().unwrap_or(git_cache);
+        let need_rebuild = did_local_mutate
+            || threads_written > 0
+            || did_enrich_io
+            || did_git_pr_io
+            || store.write_epoch() != start_write_epoch
+            || fresh_snap != snap;
+        let (fresh_threads, fresh_projects, fresh_git_cache) = if need_rebuild {
+            (
+                store.list_threads().unwrap_or(cur_threads),
+                store.list_projects().unwrap_or(cur_projects),
+                store.list_git_cache().unwrap_or(git_cache),
+            )
+        } else {
+            (cur_threads, cur_projects, git_cache)
+        };
         let fresh_now = now_ms();
         let settings_val = serde_json::Value::Object(settings.clone());
         let next_live_views = {
@@ -2619,13 +2789,15 @@ pub async fn reconcile_local_with_forest(
                     f.clear_settled_children(tid);
                 }
             }
-            f.rebuild(
-                &fresh_snap,
-                &fresh_threads,
-                &fresh_projects,
-                &fresh_git_cache,
-                fresh_now,
-            );
+            if need_rebuild {
+                f.rebuild(
+                    &fresh_snap,
+                    &fresh_threads,
+                    &fresh_projects,
+                    &fresh_git_cache,
+                    fresh_now,
+                );
+            }
             f.build_all_views(&fresh_threads, &settings_val, fresh_now)
         };
         if next_live_views != state.last_live_views {
@@ -2655,6 +2827,7 @@ pub async fn reconcile_local_with_forest(
             shell_cleanup_due_at,
             missing_prune_due_at,
             live_claim_due_at,
+            title_settle_due_at,
         }
     }
     .instrument(span)
@@ -7251,5 +7424,60 @@ mod tests {
                 .child_signals_for_tab("tb1")
                 .has_active_children
         );
+    }
+
+    #[tokio::test]
+    async fn skipped_locked_tab_with_pending_auto_title_preserves_wake_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": dir.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Original",
+                        "active": true,
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } }
+                    }]
+                }]
+            }),
+            vec![json!({ "address": "t1", "status": "idle", "state": "live", "title": "Pending" })],
+        );
+        core_client.refresh_all().await.unwrap();
+        let store = std::sync::Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(16);
+        let tab_locks = TabLockRegistry::default();
+        let forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+        let mut rstate = ReconcileState::default();
+        rstate
+            .pending_auto_title_by_tab
+            .insert("tb1".into(), ("Pending".into(), now_ms() - 100));
+        let _held = tab_locks.lock("tb1").await;
+        let outcome = reconcile_local_with_forest(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+            &forest,
+        )
+        .await;
+        assert!(
+            outcome.title_settle_due_at.is_some(),
+            "locked tab with pending auto-title must keep wake deadline"
+        );
+        assert!(rstate.pending_auto_title_by_tab.contains_key("tb1"));
     }
 }

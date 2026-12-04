@@ -1569,7 +1569,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(stAfter.threads.b.id, bBefore.id);
     assert.equal(stAfter.threads.b.title, bBefore.title);
 
-    let gitCalls = [];
+    const gitCalls = [];
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
@@ -3495,7 +3495,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       // F-37 transient sendDaemonRpc auto-start retry on daemon_offline / connect_failed + formatDaemonError masking
       core.stopDaemonSync({ disconnect: true });
       host.shared.delete("keep.daemonStatus");
-      let offlineAttempts = 0;
+      const offlineAttempts = 0;
       host.execImpl = async (cmd, args) => {
         if (cmd.endsWith("herdr-keepd") && args.includes("--daemon")) {
           host.wsMockActive = true;
@@ -3579,7 +3579,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   };
 
   // 1. KeepClient operates with NO global setTimeout/clearTimeout/TextDecoder and decodes UTF-8 Uint8Array frames
-  let rawHangIds = new Set();
+  const rawHangIds = new Set();
   const rawWsMod = {
     WebSocket: {
       connect: async () => {
@@ -4436,7 +4436,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const relLuminance = (hex) => {
     const [r, g, b] = parseHexRgb(hex).map((c) => {
       const s = c / 255;
-      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
@@ -5095,5 +5095,647 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   console.log(
     "PASS Part P: liveViews, terminal.show, Cascade Settle, archive guard, sub-tabs layout sync & setAgentOrder"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Part Q: TCP NDJSON framing/EINTR/hb/replace_slot, WS RPC cap, keep.stateRev,
+//         _syncBuffering early-return, sync.reset_required queue & slim state
+// ---------------------------------------------------------------------------
+{
+  // 1. connectTcp: chunked 0x0A UTF-8 split across boundaries, EINTR retry, hb skip & replace_slot rules
+  const tcpHellos = [];
+  const tcpWrites = [];
+  const recvEvents = [];
+  const mkTcpClient = (opts = {}) => {
+    let curPushRaw = () => {};
+    let curSock = null;
+    let curClosed = false;
+    const mkSock = () => {
+      curClosed = false;
+      const rawChunks = [];
+      let nextWaiter = null;
+      const push = (item) => {
+        if (nextWaiter) {
+          const w = nextWaiter;
+          nextWaiter = null;
+          if (item instanceof Error) w.reject(item);
+          else w.resolve(item);
+        } else {
+          rawChunks.push(item);
+        }
+      };
+      curPushRaw = push;
+      curSock = {
+        async read() {
+          if (rawChunks.length > 0) {
+            const v = rawChunks.shift();
+            if (v instanceof Error) throw v;
+            return v;
+          }
+          return new Promise((resolve, reject) => {
+            nextWaiter = { resolve, reject };
+          });
+        },
+        async write(data) {
+          tcpWrites.push(data);
+          const parsed = JSON.parse(String(data).trim());
+          if (parsed.type === "hello") {
+            tcpHellos.push(parsed);
+            push(
+              Buffer.from(
+                `${JSON.stringify({
+                  type: "welcome",
+                  id: parsed.id,
+                  ok: true,
+                  negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+                  server_schema_range: { min: 1, max: 2 },
+                  server_version: "0.2.0",
+                  local_core_id: "c-tcp",
+                })}\n`,
+                "utf8"
+              )
+            );
+          }
+        },
+        close() {
+          curClosed = true;
+          push(null);
+        },
+      };
+      return curSock;
+    };
+    const c = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41001/ws", token: "t" }),
+      connectTcp: async () => mkSock(),
+      autoReconnect: false,
+      ...opts,
+    });
+    return {
+      c,
+      pushRaw: (item) => curPushRaw(item),
+      get sock() {
+        return curSock;
+      },
+      isClosed: () => curClosed,
+    };
+  };
+
+  const { c: appTcp, pushRaw } = mkTcpClient({ clientKind: "herdr-app", subscribeEvents: true, replaceSlot: true });
+  appTcp.onEvent((ev) => recvEvents.push(ev));
+  await appTcp.connect({ timeoutMs: 2000 });
+  assert.equal(tcpHellos.at(-1)?.replace_slot, true, "explicit replaceSlot requests replace_slot");
+  const slot1 = tcpHellos.at(-1)?.slot_id;
+  assert.ok(typeof slot1 === "string" && slot1.length > 0, "replaceSlot sends per-instance slot_id");
+  assert.ok(tcpWrites.at(-1)?.endsWith("\n"), "TCP NDJSON writes append newline");
+  await appTcp.disconnect();
+
+  // Reconnecting the same instance reuses the same slot_id; a distinct instance sends a different slot_id
+  await appTcp.connect({ timeoutMs: 2000 });
+  assert.equal(tcpHellos.at(-1)?.slot_id, slot1, "reconnect of same KeepClient reuses identical slot_id");
+  const { c: appTcp2 } = mkTcpClient({ clientKind: "herdr-app", subscribeEvents: true, replaceSlot: true });
+  await appTcp2.connect({ timeoutMs: 2000 });
+  assert.notEqual(tcpHellos.at(-1)?.slot_id, slot1, "separate KeepClient instance generates a distinct slot_id");
+  await appTcp2.disconnect();
+
+  // Push EINTR error (must retry without closing), hb frame, and UTF-8 multibyte frame split mid-codepoint!
+  const utf8Msg = Buffer.from(
+    `${JSON.stringify({ type: "event", event: "state.patch", data: { text: "한국어⠸⠋⣠⡆" } })}\n`,
+    "utf8"
+  );
+  const hbLine = Buffer.from('{"type":"hb"}\n', "utf8");
+  const eintrErr = Object.assign(new Error("Interrupted system call"), { code: "EINTR" });
+  pushRaw(hbLine);
+  pushRaw(eintrErr);
+  // Split right inside multi-byte UTF-8 sequence
+  const cut = utf8Msg.indexOf(0xed) + 1;
+  pushRaw(utf8Msg.subarray(0, cut));
+  pushRaw(utf8Msg.subarray(cut));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(appTcp.isConnected(), true, "EINTR on TCP read does not disconnect socket");
+  assert.equal(recvEvents.length, 1, "hb consumed silently and split UTF-8 frame assembled once");
+  assert.equal(recvEvents[0].data.text, "한국어⠸⠋⣠⡆", "split multibyte UTF-8 decoded cleanly without U+FFFD");
+  await appTcp.disconnect();
+
+  // Default KeepClient and transient herdr-mod-rpc must NOT request replace_slot
+  const { c: defTcp } = mkTcpClient({ clientKind: "herdr-app", subscribeEvents: true });
+  await defTcp.connect({ timeoutMs: 2000 });
+  assert.equal(tcpHellos.at(-1)?.replace_slot, false, "default KeepClient never evicts sibling clients");
+  await defTcp.disconnect();
+  const { c: modTcp } = mkTcpClient({ clientKind: "herdr-mod-rpc", subscribeEvents: false, replaceSlot: true });
+  await modTcp.connect({ timeoutMs: 2000 });
+  assert.equal(tcpHellos.at(-1)?.replace_slot, false, "transient mod RPC never sends replace_slot");
+  await modTcp.disconnect();
+
+  // 2. WebSocket fallback caps in-flight RPCs at <= 4
+  let maxObservedInflight = 0;
+  let curInflight = 0;
+  const wsQueue = [];
+  let wsWaiter = null;
+  const wsPush = (obj) => {
+    const raw = JSON.stringify(obj);
+    if (wsWaiter) {
+      const w = wsWaiter;
+      wsWaiter = null;
+      w(raw);
+    } else {
+      wsQueue.push(raw);
+    }
+  };
+  const wsCapClient = new clientMod.KeepClient({
+    readWsConfig: async () => ({ url: "ws://127.0.0.1:41002/ws", token: "t" }),
+    connectSocket: async () => ({
+      read: async () => (wsQueue.length ? wsQueue.shift() : new Promise((r) => (wsWaiter = r))),
+      write: async (data) => {
+        const parsed = JSON.parse(data);
+        if (parsed.type === "hello") {
+          wsPush({
+            type: "welcome",
+            id: parsed.id,
+            ok: true,
+            negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+            server_schema_range: { min: 1, max: 2 },
+            server_version: "0.2.0",
+            local_core_id: "c-ws",
+          });
+        } else if (parsed.type === "req") {
+          curInflight++;
+          maxObservedInflight = Math.max(maxObservedInflight, curInflight);
+          setTimeout(() => {
+            curInflight--;
+            wsPush({ type: "res", id: parsed.id, ok: true, result: { id: parsed.id } });
+          }, 15);
+        }
+      },
+      close: async () => wsPush(null),
+    }),
+    autoReconnect: false,
+  });
+  await wsCapClient.connect({ timeoutMs: 2000 });
+  await Promise.all(Array.from({ length: 8 }, (_, i) => wsCapClient.request("protocol.describe", { i })));
+  assert.ok(maxObservedInflight <= 4, `WS fallback caps concurrent in-flight RPCs <= 4 (saw ${maxObservedInflight})`);
+  await wsCapClient.disconnect();
+
+  // 3. startup keep.daemonReconnectReq seed, secondaryPanes/paneLayout stripping + previewLines preserved + keep.stateRev
+  resetHost();
+  host.shared.set("keep.daemonReconnectReq", { ts: Date.now() - 5000 });
+  let snapDelayCalls = 0;
+  let notifyCount = 0;
+  let syncedBeforeForceFull = 0;
+  const origWsConnect = host.wsMockActive;
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "state.snapshot") {
+      snapDelayCalls++;
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        local_core_id: "local-1",
+        peers: [],
+        machines: {
+          "local-1": {
+            core_id: "local-1",
+            head_seq: snapDelayCalls,
+            projects: {},
+            threads: {
+              "tb-q": {
+                id: "tb-q",
+                spaceId: "sp1",
+                title: "Q Thread",
+                snapshot: {
+                  title: "Q Thread",
+                  previewLines: ["line-1"],
+                  secondaryPanes: [{ agent: "shell" }],
+                  paneLayout: { root: {} },
+                },
+              },
+            },
+            liveViews: {
+              "tb-idle": {
+                tabId: "tb-idle",
+                ownStatus: "idle",
+                effectiveStatus: "idle",
+                effectiveShelf: "active",
+                children: { total: 0 },
+                guards: { canArchive: true, canAutoUnload: true, canAutoSettle: true },
+              },
+              "tb-active": {
+                tabId: "tb-active",
+                ownStatus: "working",
+                effectiveStatus: "working",
+                effectiveShelf: "active",
+                children: { total: 1 },
+              },
+            },
+            settings: {},
+          },
+        },
+      };
+    }
+    return {};
+  };
+  core.startDaemonSync({ notify: () => notifyCount++ });
+  await new Promise((r) => setTimeout(r, 10));
+  // Calling checkPendingDaemonReconnect right after startup must NOT reconnect for stale persisted ts!
+  const beforeReconnectClient = core.getDaemonClient();
+  core.checkPendingDaemonReconnect();
+  assert.equal(core.getDaemonClient(), beforeReconnectClient, "stale daemonReconnectReq ts seeded cleanly on boot");
+
+  // Push buffered events during syncSnapshotFromDaemon in-flight: must NOT trigger early notify, AND sync.reset_required must queue!
+  const midNotifyBefore = notifyCount;
+  host.pushWsEvent({ type: "event", event: "cleanup.status", data: { cleanup: { running: true } } });
+  assert.equal(notifyCount, midNotifyBefore, "_syncBuffering suppresses early notify for buffered events");
+  syncedBeforeForceFull = snapDelayCalls;
+  host.pushWsEvent({ type: "event", event: "sync.reset_required", data: { reason: "lag" } });
+  await new Promise((r) => setTimeout(r, 110));
+  assert.ok(snapDelayCalls > syncedBeforeForceFull, "in-flight sync.reset_required queues follow-up full snapshot");
+
+  const storedRaw = host.shared.get("keep.state");
+  assert.ok(Number(host.shared.get("keep.stateRev")) > 0, "keep.stateRev bumped on commit");
+  assert.deepEqual(storedRaw.threads["tb-q"].snapshot.previewLines, ["line-1"], "previewLines preserved in keep.state");
+  assert.equal(
+    "secondaryPanes" in storedRaw.threads["tb-q"].snapshot,
+    false,
+    "secondaryPanes stripped from keep.state"
+  );
+  assert.equal("paneLayout" in storedRaw.threads["tb-q"].snapshot, false, "paneLayout stripped from keep.state");
+  assert.equal(Boolean(storedRaw.liveViews["tb-idle"]), false, "idle default liveView omitted");
+  assert.equal(Boolean(storedRaw.liveViews["tb-active"]), true, "working liveView preserved");
+
+  // Verify rawDomainState cache hit via keep.stateRev without re-reading host.shared
+  const realShared = host.shared.get("keep.state");
+  host.shared.set("keep.state", { ...realShared, threads: {} });
+  assert.equal(core.getState().threads["tb-q"].title, "Q Thread", "keep.stateRev cache serves cached domain state");
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = origWsConnect;
+
+  // Verify WS slot-admission timeout does not invalidate a healthy socket holding 4 slow RPCs
+  {
+    const slotWsQueue = [];
+    let slotWsWaiter = null;
+    const slotWsPush = (obj) => {
+      const raw = JSON.stringify(obj);
+      if (slotWsWaiter) {
+        const w = slotWsWaiter;
+        slotWsWaiter = null;
+        w(raw);
+      } else {
+        slotWsQueue.push(raw);
+      }
+    };
+    const slotClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41008/ws", token: "t" }),
+      connectSocket: async () => ({
+        read: async () => (slotWsQueue.length ? slotWsQueue.shift() : new Promise((r) => (slotWsWaiter = r))),
+        write: async (data) => {
+          const parsed = JSON.parse(data);
+          if (parsed.type === "hello") {
+            slotWsPush({
+              type: "welcome",
+              id: parsed.id,
+              ok: true,
+              negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+              server_schema_range: { min: 1, max: 2 },
+              server_version: "0.2.0",
+              local_core_id: "c-slot",
+            });
+          } else if (parsed.type === "req") {
+            const delay = parsed.method === "slow.op" ? 120 : 5;
+            setTimeout(() => slotWsPush({ type: "res", id: parsed.id, ok: true, result: { ok: true } }), delay);
+          }
+        },
+        close: async () => slotWsPush(null),
+      }),
+      autoReconnect: false,
+    });
+    await slotClient.connect({ timeoutMs: 2000 });
+    const slowReqs = Array.from({ length: 4 }, (_, i) => slotClient.request("slow.op", { i }, { timeoutMs: 1000 }));
+    const queuedShort = slotClient.request("queued.op", {}, { timeoutMs: 25 }).catch((e) => e);
+    const shortErr = await queuedShort;
+    assert.equal(shortErr?.code, "timeout");
+    assert.equal(shortErr?.isSlotAdmissionTimeout, true);
+    assert.equal(slotClient.isConnected(), true, "slot admission timeout never drops healthy socket");
+    await Promise.all(slowReqs);
+
+    // Also exercise the health ping itself hitting a WS slot admission timeout after an in-flight RPC expires
+    let healthPingErr = null;
+    const origPing = slotClient.ping.bind(slotClient);
+    slotClient.ping = (ms) =>
+      origPing(Math.min(ms, 40)).catch((err) => {
+        healthPingErr = err;
+        throw err;
+      });
+    const holdThree = Array.from({ length: 3 }, (_, i) => slotClient.request("slow.op", { i }, { timeoutMs: 1000 }));
+    const shortInflight = slotClient.request("slow.op", { short: true }, { timeoutMs: 25 }).catch((e) => e);
+    const queuedFifth = slotClient.request("slow.op", { fifth: true }, { timeoutMs: 1000 });
+    const inflightTimeoutErr = await shortInflight;
+    assert.equal(inflightTimeoutErr?.code, "timeout");
+    assert.notEqual(inflightTimeoutErr?.isSlotAdmissionTimeout, true);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(healthPingErr?.code, "timeout", "health ping times out in saturated WS queue");
+    assert.equal(healthPingErr?.isSlotAdmissionTimeout, true, "health ping carries isSlotAdmissionTimeout");
+    assert.equal(slotClient.isConnected(), true, "health ping slot timeout never invalidates healthy socket");
+    await Promise.all([...holdThree, queuedFifth]);
+    await slotClient.disconnect();
+  }
+
+  // Verify commitDomainStateToShared binds _lastWrittenStateJson to its revision across external writes
+  {
+    resetHost();
+    core.mutateState((d) => {
+      d.threads["tb-rev"] = { id: "tb-rev", title: "State A" };
+    });
+    assert.equal(core.getState().threads["tb-rev"].title, "State A");
+    const extRev = (Number(host.shared.get("keep.stateRev")) || 0) + 1;
+    const stB = JSON.parse(JSON.stringify(host.shared.get("keep.state")));
+    stB.threads["tb-rev"].title = "State B";
+    host.shared.set("keep.state", stB);
+    host.shared.set("keep.stateRev", extRev);
+    assert.equal(core.getState().threads["tb-rev"].title, "State B", "reads external mod write State B");
+    core.mutateState((d) => {
+      d.threads["tb-rev"] = { id: "tb-rev", title: "State A" };
+    });
+    assert.equal(
+      host.shared.get("keep.state").threads["tb-rev"].title,
+      "State A",
+      "reverting back to earlier State A writes through when another mod bumped stateRev"
+    );
+  }
+
+  // Verify pre-welcome TCP EOF falls back cleanly to WebSocket and scopes unsupported cache to (url, token)
+  {
+    let tcpCalled = 0;
+    let wsCalled = 0;
+    let curToken = "tok-v1";
+    const fbClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41009/ws", token: curToken }),
+      connectTcp: async () => {
+        tcpCalled++;
+        let eofPending = false;
+        let eofWait = null;
+        const triggerEof = () => {
+          eofPending = true;
+          if (eofWait) {
+            const w = eofWait;
+            eofWait = null;
+            w(null);
+          }
+        };
+        return {
+          read: async () => {
+            if (eofPending) return null;
+            return new Promise((r) => (eofWait = r));
+          },
+          write: async () => triggerEof(),
+          close: async () => triggerEof(),
+        };
+      },
+      connectSocket: async () => {
+        wsCalled++;
+        const q = [];
+        let w = null;
+        const push = (o) => {
+          const s = JSON.stringify(o);
+          if (w) {
+            const r = w;
+            w = null;
+            r(s);
+          } else q.push(s);
+        };
+        return {
+          read: async () => (q.length ? q.shift() : new Promise((r) => (w = r))),
+          write: async (d) => {
+            const m = JSON.parse(d);
+            if (m.type === "hello") {
+              push({
+                type: "welcome",
+                id: m.id,
+                ok: true,
+                negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+                server_schema_range: { min: 1, max: 2 },
+                server_version: "0.2.0",
+                local_core_id: "c-fb",
+              });
+            }
+          },
+          close: async () => push(null),
+        };
+      },
+      autoReconnect: false,
+    });
+    const stFb1 = await fbClient.connect({ timeoutMs: 2000 });
+    assert.equal(stFb1.status, "connected");
+    assert.equal(tcpCalled, 1, "initial connect attempts TCP before WS fallback");
+    assert.equal(wsCalled, 1, "pre-welcome TCP EOF falls back to WS");
+    await fbClient.disconnect();
+
+    // Same (url, token) skips TCP within TTL and goes straight to WS
+    const stFb2 = await fbClient.connect({ timeoutMs: 2000 });
+    assert.equal(stFb2.status, "connected");
+    assert.equal(tcpCalled, 1, "cached TCP-unsupported (url, token) skips TCP retry within TTL");
+    assert.equal(wsCalled, 2);
+    await fbClient.disconnect();
+
+    // New daemon boot token on same URL invalidates cache key and re-probes TCP
+    curToken = "tok-v2";
+    const stFb3 = await fbClient.connect({ timeoutMs: 2000 });
+    assert.equal(stFb3.status, "connected");
+    assert.equal(tcpCalled, 2, "token rotation on same URL retries TCP discovery");
+    assert.equal(wsCalled, 3);
+    await fbClient.disconnect();
+  }
+
+  // Verify late pre-welcome fallback rejection never clears a newer generation's active socket
+  {
+    let rejectSlowWs = null;
+    let wsAttempt = 0;
+    let sock2Closed = false;
+    const sock2Queue = [];
+    let sock2Waiter = null;
+    const sock2Push = (obj) => {
+      const s = obj === null ? null : JSON.stringify(obj);
+      if (sock2Waiter) {
+        const w = sock2Waiter;
+        sock2Waiter = null;
+        w(s);
+      } else {
+        sock2Queue.push(s);
+      }
+    };
+    const sock2 = {
+      read: async () => (sock2Queue.length ? sock2Queue.shift() : new Promise((r) => (sock2Waiter = r))),
+      write: async (d) => {
+        const m = JSON.parse(d);
+        if (m.type === "hello") {
+          setTimeout(() => {
+            sock2Push({
+              type: "welcome",
+              id: m.id,
+              ok: true,
+              negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+              server_schema_range: { min: 1, max: 2 },
+              server_version: "0.2.0",
+              local_core_id: "c-new",
+            });
+          }, 5);
+        }
+      },
+      close: async () => {
+        sock2Closed = true;
+        sock2Push(null);
+      },
+    };
+    const raceClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41010/ws", token: "t" }),
+      connectTcp: async () => ({
+        read: async () => null,
+        write: async () => {
+          throw new Error("tcp write failed");
+        },
+        close() {},
+      }),
+      connectSocket: async () => {
+        wsAttempt++;
+        if (wsAttempt === 1) {
+          return new Promise((_, rej) => {
+            rejectSlowWs = rej;
+          });
+        }
+        return sock2;
+      },
+      autoReconnect: false,
+    });
+    const p1 = raceClient.connect({ timeoutMs: 2000 }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 15));
+    const st2 = await raceClient.reconnect();
+    assert.equal(st2.status, "connected");
+    assert.equal(raceClient._ws, sock2);
+    rejectSlowWs?.(new Error("late fallback connectSocket rejection"));
+    await p1;
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(raceClient.isConnected(), true, "late fallback failure from superseded gen keeps client connected");
+    assert.equal(raceClient._ws, sock2, "late fallback failure does not null newer _ws");
+    assert.equal(sock2Closed, false, "late fallback failure never closes newer socket");
+    await raceClient.disconnect();
+  }
+
+  // Verify pre-welcome TCP read error falls back within the same connect() attempt (even with autoReconnect: false),
+  // whereas explicit hello_error (unauthorized) does NOT fall back to WS.
+  {
+    let tcpReadErrCalled = 0;
+    let wsReadErrCalled = 0;
+    let failedTcpClosed = false;
+    const errClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41011/ws", token: "t" }),
+      connectTcp: async () => {
+        tcpReadErrCalled++;
+        let helloSent = false;
+        let readWait = null;
+        return {
+          read: async () => {
+            if (helloSent) throw new Error("ECONNRESET");
+            return new Promise((_, rej) => (readWait = rej));
+          },
+          write: async () => {
+            helloSent = true;
+            readWait?.(new Error("ECONNRESET"));
+            readWait = null;
+          },
+          close: () => {
+            failedTcpClosed = true;
+            readWait?.(new Error("closed"));
+          },
+        };
+      },
+      connectSocket: async () => {
+        wsReadErrCalled++;
+        const q = [];
+        let w = null;
+        const push = (o) => {
+          const s = JSON.stringify(o);
+          if (w) {
+            const r = w;
+            w = null;
+            r(s);
+          } else q.push(s);
+        };
+        return {
+          read: async () => (q.length ? q.shift() : new Promise((r) => (w = r))),
+          write: async (d) => {
+            const m = JSON.parse(d);
+            if (m.type === "hello") {
+              push({
+                type: "welcome",
+                id: m.id,
+                ok: true,
+                negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+                server_schema_range: { min: 1, max: 2 },
+                server_version: "0.2.0",
+                local_core_id: "c-readerr-ws",
+              });
+            }
+          },
+          close: async () => push(null),
+        };
+      },
+      autoReconnect: false,
+    });
+    const stReadErr = await errClient.connect({ timeoutMs: 2000 });
+    assert.equal(stReadErr.status, "connected", "pre-welcome TCP read error falls back inside the same connect()");
+    assert.equal(tcpReadErrCalled, 1);
+    assert.equal(wsReadErrCalled, 1);
+    assert.equal(failedTcpClosed, true, "failed TCP socket is closed before WS fallback");
+    await errClient.disconnect();
+
+    let wsAuthCalls = 0;
+    const authErrClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41012/ws", token: "bad" }),
+      connectTcp: async () => {
+        let waiter = null;
+        let pendingFrame = null;
+        return {
+          read: async () => {
+            if (pendingFrame) {
+              const f = pendingFrame;
+              pendingFrame = null;
+              return f;
+            }
+            return new Promise((r) => (waiter = r));
+          },
+          write: async (d) => {
+            const m = JSON.parse(String(d).trim());
+            const frame = Buffer.from(
+              `${JSON.stringify({
+                type: "hello_error",
+                id: m.id,
+                ok: false,
+                code: "unauthorized",
+                message: "bad token",
+                server_schema_range: { min: 1, max: 2 },
+              })}\n`,
+              "utf8"
+            );
+            if (waiter) {
+              const r = waiter;
+              waiter = null;
+              r(frame);
+            } else pendingFrame = frame;
+          },
+          close: () => waiter?.(null),
+        };
+      },
+      connectSocket: async () => {
+        wsAuthCalls++;
+        throw new Error("should not reach WS on unauthorized hello_error");
+      },
+      autoReconnect: false,
+    });
+    const authFail = await authErrClient.connect({ timeoutMs: 2000 }).catch((e) => e);
+    assert.equal(authFail?.code, "unauthorized");
+    assert.equal(wsAuthCalls, 0, "explicit hello_error does not fall back to WS");
+    await authErrClient.disconnect();
+  }
+
+  console.log(
+    "PASS Part Q: TCP NDJSON chunk UTF-8/EINTR/hb/slot_id/fallback, WS<=4 RPC slot timeout, stateRev & buffering fixes"
   );
 }

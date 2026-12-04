@@ -182,19 +182,33 @@ pub fn detect_agent_from_argv(argv: &[String]) -> String {
     String::new()
 }
 
+fn is_spinner_prefix_char(c: char) -> bool {
+    c.is_whitespace()
+        || ('\u{2800}'..='\u{28FF}').contains(&c)
+        || "✳✶✻✽✦✧✓✔✕✖✗✘⚙\u{fe0f}●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~".contains(c)
+}
+
 fn strip_spinner_prefixes(s: &str) -> &str {
-    s.trim_start_matches(|c: char| {
-        c.is_whitespace() || "✳✶✻✽✦✧⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✓✔✕✖✗✘⚙\u{fe0f}●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~".contains(c)
-    })
-    .trim()
+    s.trim_start_matches(is_spinner_prefix_char).trim()
 }
 
 fn strip_harness_prefix(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix("π") {
-        let trimmed_kw = rest.trim_start();
-        if let Some(ch) = trimmed_kw.chars().next() {
+        if rest.is_empty() {
+            return "";
+        }
+        if rest.starts_with(char::is_whitespace) {
+            let trimmed_kw = rest.trim_start();
+            if let Some(ch) = trimmed_kw.chars().next() {
+                if matches!(ch, '>' | ':' | '|' | '·' | '-') {
+                    return trimmed_kw[ch.len_utf8()..].trim();
+                }
+            }
+            return trimmed_kw;
+        }
+        if let Some(ch) = rest.chars().next() {
             if matches!(ch, '>' | ':' | '|' | '·' | '-') {
-                return trimmed_kw[ch.len_utf8()..].trim();
+                return rest[ch.len_utf8()..].trim();
             }
         }
     }
@@ -246,6 +260,7 @@ fn is_generic_title_token(low: &str) -> bool {
             | "omo"
             | "omo-native"
             | "opencode"
+            | "π"
     ) {
         return true;
     }
@@ -294,7 +309,8 @@ fn folder_leaf(p: &str) -> String {
     trimmed.rsplit('/').next().unwrap_or("").to_string()
 }
 
-pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
+/// Cleans harness/spinner/cwd noise using purely lexical operations without truncating.
+fn clean_harness_title_lexical_untruncated(raw: &str, cwd: &str, space_folder: &str) -> String {
     let mut s = raw
         .replace(['\r', '\n', '\t'], " ")
         .split_whitespace()
@@ -344,11 +360,27 @@ pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
     {
         return String::new();
     }
+    trimmed.to_string()
+}
+
+/// Cleans harness/spinner/cwd noise using purely lexical operations (no filesystem syscalls).
+pub fn clean_harness_title_lexical(raw: &str, cwd: &str, space_folder: &str) -> String {
+    clean_harness_title_lexical_untruncated(raw, cwd, space_folder)
+        .chars()
+        .take(120)
+        .collect()
+}
+
+pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
+    let lexical = clean_harness_title_lexical_untruncated(raw, cwd, space_folder);
+    if lexical.is_empty() {
+        return lexical;
+    }
     if let Some(exp) = expand_tilde_nonempty(cwd) {
         let canon = clean_display_path(&canonical_path(&exp));
         let canon_leaf = folder_leaf(&canon);
-        if (!canon.is_empty() && trimmed == canon.trim_end_matches('/'))
-            || (!canon_leaf.is_empty() && trimmed == canon_leaf)
+        if (!canon.is_empty() && lexical == canon.trim_end_matches('/'))
+            || (!canon_leaf.is_empty() && lexical == canon_leaf)
         {
             return String::new();
         }
@@ -356,13 +388,13 @@ pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
     if let Some(exp) = expand_tilde_nonempty(space_folder) {
         let canon = clean_display_path(&canonical_path(&exp));
         let canon_leaf = folder_leaf(&canon);
-        if (!canon.is_empty() && trimmed == canon.trim_end_matches('/'))
-            || (!canon_leaf.is_empty() && trimmed == canon_leaf)
+        if (!canon.is_empty() && lexical == canon.trim_end_matches('/'))
+            || (!canon_leaf.is_empty() && lexical == canon_leaf)
         {
             return String::new();
         }
     }
-    trimmed.chars().take(120).collect()
+    lexical.chars().take(120).collect()
 }
 
 pub fn is_auto_placeholder_title(name: &str, space_name: &str) -> bool {
@@ -374,6 +406,10 @@ pub fn is_auto_placeholder_title(name: &str, space_name: &str) -> bool {
         return true;
     }
     if strip_spinner_prefixes(tr) != tr {
+        return true;
+    }
+    let after_harness = strip_harness_prefix(tr);
+    if after_harness != tr && strip_spinner_prefixes(after_harness) != after_harness {
         return true;
     }
     clean_harness_title(tr, "", space_name).is_empty()
@@ -2025,5 +2061,43 @@ mod tests {
         }
         // A count git would reject is left alone rather than made worse.
         assert!(includes("x").is_empty());
+    }
+
+    #[test]
+    fn clean_harness_title_and_placeholder_handle_pi_and_all_braille_spinners() {
+        assert_eq!(
+            clean_harness_title("π ⠸ 󰾆 TASK1", "/tmp/w", "/tmp/w"),
+            "󰾆 TASK1"
+        );
+        assert_eq!(clean_harness_title("π ⣠ TASK3", "", ""), "TASK3");
+        assert_eq!(
+            clean_harness_title("⣾⣽⣻⢿⡿⣟⣯⣷ Build server", "", ""),
+            "Build server"
+        );
+        assert_eq!(clean_harness_title("π", "", ""), "");
+        assert_eq!(clean_harness_title("πr^2 formula", "", ""), "πr^2 formula");
+        assert!(is_auto_placeholder_title("π ⠸ Fix bug", ""));
+        assert!(is_auto_placeholder_title("π", ""));
+        assert_eq!(
+            clean_harness_title_lexical("π ⠸ repo", "/nonexistent/mount/repo", ""),
+            ""
+        );
+        assert_eq!(
+            clean_harness_title_lexical("π ⠸ Fix bug", "/nonexistent/mount/repo", ""),
+            "Fix bug"
+        );
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let long_leaf = "x".repeat(125);
+            let real_dir = tmp.path().join(&long_leaf);
+            let link_dir = tmp.path().join("s");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            assert_eq!(
+                clean_harness_title(&long_leaf, &link_dir.to_string_lossy(), ""),
+                ""
+            );
+        }
     }
 }

@@ -1195,7 +1195,7 @@ pub fn spawn_background_loop(
                 trigger = trigger,
                 force_git = force_git
             );
-            let (shell_due, missing_due, live_claim_due, next_dl) = async {
+            let (shell_due, missing_due, live_claim_due, title_settle_due, next_dl) = async {
                 let outcome = reconcile_local_with_forest(
                     &store,
                     &core_client,
@@ -1212,6 +1212,7 @@ pub fn spawn_background_loop(
                 let s_due = outcome.shell_cleanup_due_at;
                 let m_due = outcome.missing_prune_due_at;
                 let lc_due = outcome.live_claim_due_at;
+                let ts_due = outcome.title_settle_due_at;
                 // After the reconcile ingested `pre-push` hook labels, so hook-recorded pushes are skipped.
                 attribute_observed_pushes(
                     &store,
@@ -1232,7 +1233,7 @@ pub fn spawn_background_loop(
                     outcome.shared_ctx,
                 )
                 .await;
-                (s_due, m_due, lc_due, dl)
+                (s_due, m_due, lc_due, ts_due, dl)
             }
             .instrument(cycle_span)
             .await;
@@ -1274,6 +1275,7 @@ pub fn spawn_background_loop(
                 shell_due,
                 missing_due,
                 live_claim_due,
+                title_settle_due,
             ]
             .into_iter()
             .flatten()

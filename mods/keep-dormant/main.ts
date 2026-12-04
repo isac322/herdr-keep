@@ -113,8 +113,8 @@ export default class KeepDormant extends View {
         /^(?:tab\s+\d+|Thread(?:\s+\d+)?|New thread|keep-dormant|No project)$/i.test(trimmed)
       )
         return true;
-      // biome-ignore lint/suspicious/noMisleadingCharacterClass: matches spinner symbols individually
-      if (/^[\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*/.test(trimmed)) return true;
+      // biome-ignore lint/suspicious/noMisleadingCharacterClass: matches spinner/harness prefixes individually
+      if (/^(?:π(?:\s+|[>:|·-]|$)|[\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*)/.test(trimmed)) return true;
       if (sp?.name && trimmed === sp.name.trim()) return true;
       return false;
     };
@@ -122,13 +122,15 @@ export default class KeepDormant extends View {
       candidates.find((v): v is string => !isPlaceholderTitle(v)) ||
       candidates.find((v): v is string => typeof v === "string" && Boolean(v.trim())) ||
       t("common.thread");
+    const manualMetaTitle =
+      meta?.titleSource === "manual" && typeof meta?.title === "string" && meta.title.trim() ? meta.title.trim() : null;
     const snap = {
       ...propSnap,
       ...metaSnap,
       machine: effMachine,
       cwd: effCwd,
       branch: metaSnap.branch || propSnap.branch || sp?.branch || spGit?.branch || null,
-      title: pickTitle(metaSnap.title, meta?.title, propSnap.title, tabObj?.name, sp?.name),
+      title: manualMetaTitle || pickTitle(metaSnap.title, meta?.title, propSnap.title, tabObj?.name, sp?.name),
       agent:
         (metaSnap.agent && metaSnap.agent !== "shell" ? metaSnap.agent : null) ||
         (propSnap.agent && propSnap.agent !== "shell" ? propSnap.agent : null) ||

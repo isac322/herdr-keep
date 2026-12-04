@@ -301,7 +301,6 @@ export default class KeepHeader extends View {
       flushDaemonRpcOutbox(cx);
       flushDaemonRpcActions(cx);
       syncToastTimer(cx);
-      syncSessionNotices();
       const dStatus = getDaemonStatus();
       const dPeers = getDaemonPeers();
       const fRetain = shared("keep.focusRetain") as Record<string, any> | null;
@@ -327,18 +326,19 @@ export default class KeepHeader extends View {
         Object.entries(st.threads || {})
           .map(
             ([id, m]) =>
-              `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.turnStarts || 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}`
+              `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.turnStarts || 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}:${m.archivedAt ?? ""}`
           )
           .join(";"),
         Object.entries(st.liveViews || {})
           .map(
             ([id, v]) =>
-              `${id}:${v?.effectiveStatus || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${v?.detachedFromTab || ""}`
+              `${id}:${v?.effectiveStatus || ""}:${v?.attentionSource || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${(v?.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${(v?.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${v?.detachedFromTab || ""}`
           )
           .join(";"),
       ].join("||");
       if (syncSig !== this._lastSyncSig) {
         this._lastSyncSig = syncSig;
+        syncSessionNotices();
         const chromeRes = syncHostChrome(st, f, allSpaces, allPanes, allTerms);
         this._focusHoldActive = Boolean(chromeRes?.focusActive);
         if (chromeRes?.focusActive) {
@@ -362,6 +362,9 @@ export default class KeepHeader extends View {
         const curTabForSeen = f?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
         this._scope?.spawn(async (c2, isClosed) => {
           if (isClosed()) return;
+          const prevRev = Number(shared("keep.stateRev")) || 0;
+          const prevOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
+          const prevResuming = JSON.stringify((shared("keep.ui") as Record<string, any> | null)?.resumingByTab || {});
           sweepUiFlightHints();
           if (!chromeRes?.suppressMarkSeen && curTabForSeen && getState().threads?.[curTabForSeen]?.unread) {
             markTabSeen(curTabForSeen);
@@ -370,7 +373,12 @@ export default class KeepHeader extends View {
           // workspace's selected tab is not being looked at. While focus is in transition,
           // treat every tab as unfocused so baselines keep up.
           dismissWokeOnNewTurn(chromeRes?.suppressMarkSeen ? null : f?.tab || null);
-          c2?.notify?.();
+          const nextRev = Number(shared("keep.stateRev")) || 0;
+          const nextOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
+          const nextResuming = JSON.stringify((shared("keep.ui") as Record<string, any> | null)?.resumingByTab || {});
+          if (nextRev !== prevRev || nextOutbox !== prevOutbox || nextResuming !== prevResuming) {
+            c2?.notify?.();
+          }
         });
       } else if (!fRetain?.tabId && !this._focusHoldActive && this._cancelFocusRetainTimer) {
         this._cancelFocusRetainTimer();

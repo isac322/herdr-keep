@@ -73,10 +73,12 @@ export default class KeepFiles extends View {
   loading!: boolean;
   loadingMore!: boolean;
   loadQueued!: boolean;
+  _pendingRootKey!: string | null;
   wasVisible!: boolean;
   watchedDir!: string | null;
   watcher!: FolderWatch | null;
   watchGen!: number;
+  previewGen!: number;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
@@ -99,10 +101,13 @@ export default class KeepFiles extends View {
     this.loading = false;
     this.loadingMore = false;
     this.loadQueued = false;
+    this._queuedDirOverride = null;
+    this._pendingRootKey = null;
     this.wasVisible = false;
     this.watchedDir = null;
     this.watcher = null;
     this.watchGen = 0;
+    this.previewGen = 0;
   }
 
   close(): void {
@@ -114,6 +119,7 @@ export default class KeepFiles extends View {
   }
 
   releasePreview(): void {
+    this.previewGen++;
     this.editorState?.release();
     this.editorState = null;
     this.fileError = null;
@@ -255,17 +261,26 @@ export default class KeepFiles extends View {
 
   async openPreview(name: string, cx: KeepCx): Promise<void> {
     if (!this.cwd || !name || name.endsWith("/")) return;
-    const base = this.cwd === "/" ? "" : this.cwd.replace(/[\\/]+$/, "");
+    const reqCwd = this.cwd;
+    const reqMachine = this.machine;
+    const base = reqCwd === "/" ? "" : reqCwd.replace(/[\\/]+$/, "");
     const full = `${base}/${name}`;
     this.selectedFile = name;
     this.releasePreview();
+    const reqGen = this.previewGen;
+    const isStalePreview = (): boolean =>
+      this._closed ||
+      this.previewGen !== reqGen ||
+      this.selectedFile !== name ||
+      this.cwd !== reqCwd ||
+      this.machine !== reqMachine;
     cx.notify();
 
     let raw: string | null = null;
     let isBinary = false;
     let daemonErr: string | null = null;
-    const daemonRes = await readMachineFile(full, this.machine).catch(() => null);
-    if (this._closed || this.selectedFile !== name) return;
+    const daemonRes = await readMachineFile(full, reqMachine).catch(() => null);
+    if (isStalePreview()) return;
     if (daemonRes && daemonRes.ok) {
       isBinary = Boolean(daemonRes.binary);
       this.fileTruncated = isBinary ? false : Boolean(daemonRes.truncated);
@@ -273,11 +288,9 @@ export default class KeepFiles extends View {
     } else {
       this.fileTruncated = false;
       daemonErr = daemonRes?.error || null;
-      if (!this.machine) {
-        raw = await readTextFile(full).catch(() => null);
-        if (this._closed || this.selectedFile !== name) return;
-        if (raw !== null && raw.includes("\0")) isBinary = true;
-      }
+      raw = await readTextFile(full, reqMachine ? { on: reqMachine } : undefined).catch(() => null);
+      if (isStalePreview()) return;
+      if (raw !== null && raw.includes("\0")) isBinary = true;
     }
 
     if (isBinary) {
@@ -298,6 +311,7 @@ export default class KeepFiles extends View {
     const value = clipped ? raw.slice(0, 400000) : raw;
     const rawHsFont = hostSettings()?.font_family;
     const hsFont = typeof rawHsFont === "string" ? rawHsFont : "";
+    this.editorState?.release();
     this.editorState = EditorState.new({
       language: LANG[ext] ?? ext,
       readonly: true,
@@ -332,10 +346,15 @@ export default class KeepFiles extends View {
 
     const { cwd, on } = this.activeLoc();
     const k = `${on || "local"}::${cwd || ""}`;
-    if ((!this.wasVisible || k !== this.rootKey) && !checking()) {
+    if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
       this.wasVisible = true;
+      this._pendingRootKey = k;
       cx.spawn(async (c2) => {
-        await this.loadFiles(null, c2);
+        try {
+          await this.loadFiles(null, c2);
+        } finally {
+          if (this._pendingRootKey === k) this._pendingRootKey = null;
+        }
         c2.notify();
       });
     }

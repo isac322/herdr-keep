@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing::Instrument;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[allow(dead_code)]
 pub struct CoreTerminal {
     pub address: String,
@@ -48,7 +48,7 @@ pub struct CoreTerminal {
     pub signal: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[allow(dead_code)]
 pub struct CorePane {
     pub pane: String,
@@ -68,7 +68,7 @@ pub struct CorePane {
     pub focused: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[allow(dead_code)]
 pub struct CoreTab {
     pub id: String,
@@ -80,7 +80,7 @@ pub struct CoreTab {
     pub working_since: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[allow(dead_code)]
 pub struct CoreSpace {
     pub id: String,
@@ -92,7 +92,7 @@ pub struct CoreSpace {
     pub tabs: Vec<CoreTab>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CoreSnapshot {
     pub core_id: Option<String>,
     pub core_name: Option<String>,
@@ -848,12 +848,23 @@ impl CoreClient {
         Ok(())
     }
 
-    pub async fn terminal_keep(&self, terminal: &str, place: &str) -> Result<Value, String> {
-        self.call_rpc(
-            "terminal.keep",
-            json!({ "terminal": terminal, "place": place }),
-        )
-        .await
+    pub async fn terminal_keep(&self, terminal: &str, keep: bool) -> Result<Value, String> {
+        let res = self
+            .call_rpc(
+                "terminal.keep",
+                json!({ "terminal": terminal, "keep": keep }),
+            )
+            .await?;
+        {
+            let mut snap = self.snapshot.write().await;
+            if let Some(t) = snap.terminals.get_mut(terminal) {
+                t.keep = Some(keep);
+            }
+        }
+        let _ = self.updates.send(CoreUpdate::TerminalChanged {
+            address: terminal.to_string(),
+        });
+        Ok(res)
     }
 
     pub async fn rm_terminal(&self, terminal: &str) -> Result<(), String> {
@@ -1368,18 +1379,39 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
         if term_val.is_object() {
             if let Some(t) = parse_terminal(term_val) {
                 let addr = t.address.clone();
-                {
+                let title_cmp: Option<(String, String, String)> = {
                     let mut snap = client.snapshot.write().await;
                     if kind == "removed" || kind == "lost" {
                         snap.terminals.remove(&addr);
+                        None
                     } else {
+                        let cmp = if kind == "title" {
+                            snap.terminals.get(&addr).and_then(|prev| {
+                                let mut prev_with_new_title = prev.clone();
+                                prev_with_new_title.title = t.title.clone();
+                                (prev_with_new_title == t)
+                                    .then(|| (prev.title.clone(), t.title.clone(), t.cwd.clone()))
+                            })
+                        } else {
+                            None
+                        };
                         snap.terminals.insert(addr.clone(), t);
+                        cmp
                     }
+                };
+                let skip_title_notify = title_cmp.is_some_and(|(prev_t, cur_t, cwd)| {
+                    prev_t == cur_t
+                        || crate::workers::sessions::clean_harness_title_lexical(&prev_t, &cwd, "")
+                            == crate::workers::sessions::clean_harness_title_lexical(
+                                &cur_t, &cwd, "",
+                            )
+                });
+                if !skip_title_notify {
+                    let _ = client
+                        .updates
+                        .send(CoreUpdate::TerminalChanged { address: addr });
                 }
-                let _ = client
-                    .updates
-                    .send(CoreUpdate::TerminalChanged { address: addr });
-                return true;
+                return !skip_title_notify;
             }
         } else if let Some(addr) = term_val.as_str() {
             if kind == "removed" || kind == "lost" {
@@ -1518,6 +1550,26 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                 if let Some(keep_v) = payload.get("keep").and_then(|v| v.as_bool()) {
                     entry.keep = Some(keep_v);
                 }
+                let had_non_title_mutation = payload.get("status").is_some()
+                    || payload.get("reported").is_some()
+                    || payload.get("records").is_some()
+                    || payload.get("first_message").is_some()
+                    || payload.get("keep").is_some()
+                    || payload.get("name").is_some()
+                    || payload.get("parent").is_some()
+                    || payload.get("reason").is_some()
+                    || payload.get("signal").is_some()
+                    || payload.get("turn").is_some()
+                    || payload.get("created_ms").is_some()
+                    || payload.get("program").is_some()
+                    || payload.get("labels").is_some()
+                    || kind != "title";
+                let prev_title = if !had_non_title_mutation {
+                    Some(entry.title.clone())
+                } else {
+                    None
+                };
+
                 if let Some(title) = payload.get("title").and_then(|v| v.as_str()) {
                     entry.title = title.to_string();
                 }
@@ -1596,11 +1648,22 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                     entry.app.clear();
                     entry.agent = entry.program.clone();
                 }
+                let title_cmp =
+                    prev_title.map(|prev_t| (prev_t, entry.title.clone(), entry.cwd.clone()));
                 drop(snap);
-                let _ = client.updates.send(CoreUpdate::TerminalChanged {
-                    address: addr.to_string(),
+                let skip_title_notify = title_cmp.is_some_and(|(prev_t, cur_t, cwd)| {
+                    cur_t == prev_t
+                        || crate::workers::sessions::clean_harness_title_lexical(&prev_t, &cwd, "")
+                            == crate::workers::sessions::clean_harness_title_lexical(
+                                &cur_t, &cwd, "",
+                            )
                 });
-                return true;
+                if !skip_title_notify {
+                    let _ = client.updates.send(CoreUpdate::TerminalChanged {
+                        address: addr.to_string(),
+                    });
+                }
+                return !skip_title_notify;
             }
             drop(snap);
 
@@ -2437,6 +2500,20 @@ pub(crate) mod test_mock {
                                         }
                                         Ok(json!({ "ok": true }))
                                     }
+                                    "terminal.keep" => {
+                                        let addr = params
+                                            .get("terminal")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let keep = params
+                                            .get("keep")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false);
+                                        if let Some(t) = guard.terminals.get_mut(addr) {
+                                            t["keep"] = json!(keep);
+                                        }
+                                        Ok(json!({ "ok": true }))
+                                    }
                                     _ => Ok(json!({ "ok": true })),
                                 }
                             };
@@ -3017,5 +3094,50 @@ mod tests {
             is_push_command(&refs),
             "an escaped backslash does not escape `;`"
         );
+    }
+
+    #[test]
+    fn noop_spinner_title_event_skips_terminal_changed_broadcast() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+            let mut rx = client.subscribe_updates();
+            client.snapshot.write().await.terminals.insert(
+                "t-spin".into(),
+                CoreTerminal {
+                    address: "t-spin".into(),
+                    title: "π ⠸ Fix bug".into(),
+                    cwd: "/tmp/repo".into(),
+                    ..Default::default()
+                },
+            );
+
+            let notified1 = apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "title",
+                    "terminal": "t-spin",
+                    "title": "π ⠋ Fix bug"
+                }),
+            )
+            .await;
+            assert!(!notified1, "spinner-only title change should be suppressed");
+            assert!(rx.try_recv().is_err());
+
+            let notified2 = apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "title",
+                    "terminal": "t-spin",
+                    "title": "π ⠋ New Real Title"
+                }),
+            )
+            .await;
+            assert!(notified2, "semantic title change must broadcast");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(CoreUpdate::TerminalChanged { address }) if address == "t-spin"
+            ));
+        });
     }
 }

@@ -463,7 +463,12 @@ export function markKeepDocWrite({
   version?: number | string | null;
 } = {}): void {
   try {
-    setShared("keep.lastDocWrite", { at: Date.now(), machine, version });
+    const now = Date.now();
+    const cur = shared("keep.lastDocWrite") as { at?: number; machine?: string | null } | null | undefined;
+    if (cur?.at && (cur.machine ?? null) === (machine ?? null) && now - Number(cur.at) < 2000) {
+      return;
+    }
+    setShared("keep.lastDocWrite", { at: now, machine, version });
   } catch {}
 }
 
@@ -687,7 +692,7 @@ export function oklchToHex(L: number, CVal: number, hDeg: number): Color {
   const lb = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
   const toSrgb = (x: number): number => {
     const cl = Math.max(0, Math.min(1, x));
-    return cl <= 0.0031308 ? 12.92 * cl : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
+    return cl <= 0.0031308 ? 12.92 * cl : 1.055 * cl ** (1 / 2.4) - 0.055;
   };
   const byteHex = (v: number): string =>
     Math.round(toSrgb(v) * 255)
@@ -1744,7 +1749,7 @@ export function resetMachineSettings(
     const iso = remoteMachineIsolatedDefaults();
     if (!key) {
       effMap[mk] = { ...effMap[mk], ...iso };
-    } else if (Object.prototype.hasOwnProperty.call(iso, key)) {
+    } else if (Object.hasOwn(iso, key)) {
       effMap[mk] = { ...effMap[mk], [key]: iso[key] };
     }
     setShared("keep.remoteMachineEffective", effMap);
@@ -1775,6 +1780,19 @@ let _cancelTransientIdleTimer: (() => void) | null = null;
 let _outboxRetryBackoffMs = 1500;
 let _syncBuffering = false;
 let _bufferedSyncEvents: KeepRpcEvent[] = [];
+let _pendingForceFullResync = false;
+let _liveCoalesceCancel: (() => void) | null = null;
+let _liveCoalesceWindowUntil = 0;
+let _livePendingEvents: KeepRpcEvent[] = [];
+let _livePendingCx: KeepCx | Record<string, any> | null = null;
+let _stateBatchDepth = 0;
+let _stateBatchDraft: KeepDomainState | null = null;
+let _cachedStateRev = 0;
+let _cachedDomainState: KeepDomainState | null = null;
+let _lastWrittenStateJson: string | null = null;
+let _lastWrittenStateRev = 0;
+let _nextStateRev = 0;
+const LIVE_COALESCE_WINDOW_MS = 16;
 const _daemonHomeCache = new Map<string, string>();
 const _daemonHomePending = new Map<string, Promise<string>>();
 const _lastSeqByCore = new Map<string, number>();
@@ -2699,7 +2717,7 @@ function ensureRpcClient(): KeepClient | null {
 }
 
 let _activeRpcDispatchCount = 0;
-let _rpcIdleWaiters: Array<(ok: boolean) => void> = [];
+const _rpcIdleWaiters: Array<(ok: boolean) => void> = [];
 
 function notifyRpcIdleWaiters(): void {
   if (_activeRpcDispatchCount > 0 || _rpcIdleWaiters.length === 0) return;
@@ -3017,6 +3035,37 @@ function normalizeDeletedProjectKey(rawKey: unknown, mAlias: string | null): str
   return mAlias && s.startsWith("local::") ? `${mAlias}::${s.slice(7)}` : s;
 }
 
+function compactThreadSnapshot(snap: any): any {
+  if (!snap || typeof snap !== "object") return snap;
+  if (!("secondaryPanes" in snap) && !("paneLayout" in snap)) return snap;
+  const { secondaryPanes: _sp, paneLayout: _pl, ...rest } = snap;
+  return rest;
+}
+
+function isSparseLiveViewWorthKeeping(view: any): boolean {
+  if (!view || typeof view !== "object") return false;
+  if (Number(view.children?.total) > 0) return true;
+  if (Array.isArray(view.recentFailedChildren) && view.recentFailedChildren.length > 0) return true;
+  if (view.detachedFromTab) return true;
+  if (view.ownStatus && view.ownStatus !== "idle") return true;
+  if (view.effectiveStatus && view.effectiveStatus !== "idle") return true;
+  if (view.effectiveShelf && view.effectiveShelf !== "active" && view.effectiveShelf !== "") return true;
+  if (view.attentionSource && view.attentionSource !== "none") return true;
+  if (Number(view.urgency) > 0) return true;
+  const g = view.guards;
+  if (
+    g &&
+    (g.canArchive === false ||
+      g.canAutoUnload === false ||
+      g.canAutoSettle === false ||
+      Boolean(g.settleNeedsCascadeConfirm) ||
+      Number(g.activeChildCount) > 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function normalizeLiveViewsMap(
   rawMap: Record<string, any> | null | undefined,
   isLocal: boolean,
@@ -3026,6 +3075,7 @@ function normalizeLiveViewsMap(
   if (!rawMap || typeof rawMap !== "object") return out;
   for (const [rawId, view] of Object.entries(rawMap)) {
     if (!view || typeof view !== "object") continue;
+    if (!isSparseLiveViewWorthKeeping(view)) continue;
     const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, view.tabId || rawId);
     out[tabKey] = {
       ...view,
@@ -3043,7 +3093,7 @@ function applyLiveUpdatedEvent(ev: Record<string, any>): void {
   const mAlias: string | null = isLocal ? null : data.machine || null;
   const nextForHost = normalizeLiveViewsMap(data.threads || {}, isLocal, mAlias);
   mutateState((d) => {
-    const liveViews = (d.liveViews || {}) as Record<string, any>;
+    const liveViews = { ...(d.liveViews || {}) } as Record<string, any>;
     if (isLocal) {
       for (const k of Object.keys(liveViews)) {
         if (!k.includes("/")) delete liveViews[k];
@@ -3105,9 +3155,10 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
     for (const [rawId, tRec] of Object.entries((mSnap.threads || {}) as Record<string, any>)) {
       if (!tRec) continue;
       const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, tRec.id || rawId);
-      const snapObj = tRec.snapshot
-        ? { ...tRec.snapshot, machine: isLocal ? (tRec.snapshot.machine ?? null) : (tRec.snapshot.machine ?? mAlias) }
-        : tRec.snapshot;
+      const baseSnap = compactThreadSnapshot(tRec.snapshot);
+      const snapObj = baseSnap
+        ? { ...baseSnap, machine: isLocal ? (baseSnap.machine ?? null) : (baseSnap.machine ?? mAlias) }
+        : baseSnap;
       mergedThreads[tabKey] = { ...tRec, id: tabKey, snapshot: snapObj };
       hostThreadKeys.add(tabKey);
     }
@@ -3265,9 +3316,8 @@ function applySingleMachineSnapshot(coreId: string, mSnap: Record<string, any> |
     for (const [rawId, tRec] of Object.entries((mSnap.threads || {}) as Record<string, any>)) {
       if (!tRec) continue;
       const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, tRec.id || rawId);
-      const snapObj = tRec.snapshot
-        ? { ...tRec.snapshot, machine: isLocal ? (tRec.snapshot.machine ?? null) : mAlias }
-        : tRec.snapshot;
+      const baseSnap = compactThreadSnapshot(tRec.snapshot);
+      const snapObj = baseSnap ? { ...baseSnap, machine: isLocal ? (baseSnap.machine ?? null) : mAlias } : baseSnap;
       const mergedRec = { ...tRec, id: tabKey, snapshot: snapObj };
       d.threads[tabKey] = mergedRec;
       updatedHostThreads[tabKey] = mergedRec;
@@ -3366,9 +3416,8 @@ function applyStatePatchEvent(ev: Record<string, any>): void {
       delete d.projects[remKey];
       delete d.projects[entityId];
     } else if (kind === "upsert_thread" && payload && tabKey) {
-      const snapObj = payload.snapshot
-        ? { ...payload.snapshot, machine: mAlias ?? payload.snapshot.machine ?? null }
-        : payload.snapshot;
+      const baseSnap = compactThreadSnapshot(payload.snapshot);
+      const snapObj = baseSnap ? { ...baseSnap, machine: mAlias ?? baseSnap.machine ?? null } : baseSnap;
       d.threads[tabKey] = { ...payload, id: tabKey, snapshot: snapObj };
       if (_pendingDeletedTabs.delete(tabKey)) publishPendingDeletedTabs();
     } else if (kind === "delete_thread" && tabKey) {
@@ -3444,23 +3493,35 @@ async function syncSnapshotFromDaemon(
           const deltaRes = (await _daemonClient.syncSince(null, lastSeq)) as Record<string, any> | null;
           if (deltaRes?.mode === "delta" && Array.isArray(deltaRes.events)) {
             const evCid = deltaRes.core_id || localCid;
-            for (const ev of deltaRes.events) {
-              applyStatePatchEvent({
-                type: "event",
-                event: "state.patch",
-                core_id: evCid,
-                seq: ev.seq,
-                data: { ...ev, machine: null },
-              });
-            }
-            if (Number.isFinite(deltaRes.head_seq)) {
-              _lastSeqByCore.set(evCid, deltaRes.head_seq);
-            }
-            if (Array.isArray(deltaRes.machines)) {
-              mutateState((d) => {
-                d.machines = deltaRes.machines;
-              });
-            }
+            withStateBatch(() => {
+              for (const ev of deltaRes.events) {
+                applyStatePatchEvent({
+                  type: "event",
+                  event: "state.patch",
+                  core_id: evCid,
+                  seq: ev.seq,
+                  data: { ...ev, machine: null },
+                });
+              }
+              if (Number.isFinite(deltaRes.head_seq)) {
+                _lastSeqByCore.set(evCid, deltaRes.head_seq);
+              }
+              const deltaLiveViews = deltaRes.liveViews || deltaRes.live_views;
+              if (deltaLiveViews && typeof deltaLiveViews === "object") {
+                mutateState((d) => {
+                  const nextLv = { ...(d.liveViews || {}) };
+                  for (const k of Object.keys(nextLv)) {
+                    if (!k.includes("/")) delete nextLv[k];
+                  }
+                  d.liveViews = { ...nextLv, ...normalizeLiveViewsMap(deltaLiveViews, true, null) };
+                });
+              }
+              if (Array.isArray(deltaRes.machines)) {
+                mutateState((d) => {
+                  d.machines = deltaRes.machines;
+                });
+              }
+            });
             _syncedMachines.add("local");
             didDeltaLocal = true;
           } else if (deltaRes?.mode === "snapshot" && deltaRes.snapshot) {
@@ -3501,53 +3562,61 @@ async function syncSnapshotFromDaemon(
         _syncedMachines.add("local");
       }
 
-      // Drain buffered live events in sequence order; any gap triggers one bounded full resync.
+      // Drain buffered live events in sequence order inside one state batch; any gap triggers one bounded full resync.
       const pendingEvents = _bufferedSyncEvents;
       _bufferedSyncEvents = [];
       _syncBuffering = false;
       let gapDetected = false;
-      for (const ev of pendingEvents) {
-        if (ev.event === "sync.reset_required") {
-          gapDetected = true;
-          break;
-        }
-        if (ev.event === "doc.synced") {
-          markKeepDocWrite({ machine: ev.data?.machine ?? null, version: ev.data?.version ?? null });
-          continue;
-        }
-        if (ev.event === "state.snapshot") {
-          applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
-          continue;
-        }
-        if (ev.event === "live.updated") {
-          applyLiveUpdatedEvent(ev);
-          continue;
-        }
-        if (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) {
-          mutateState((d) => {
-            d.machines = ev.data.machines;
-          });
-          continue;
-        }
-        if (ev.event !== "state.patch") continue;
-        if (
-          ev.data?.kind === "delete_thread" ||
-          (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled))
-        ) {
-          markKeepDocWrite({ machine: ev.data?.machine ?? null });
-        }
-        const cid = ev.core_id || ev.data?.core_id || null;
-        const seq = Number.isFinite(ev.seq) ? ev.seq : ev.data?.seq;
-        const prevSeq = cid ? _lastSeqByCore.get(cid) : undefined;
-        if (prevSeq != null && Number.isFinite(seq)) {
-          if (seq <= prevSeq) continue;
-          if (seq > prevSeq + 1) {
+      withStateBatch(() => {
+        for (const ev of pendingEvents) {
+          if (ev.event === "sync.reset_required") {
             gapDetected = true;
             break;
           }
+          if (ev.event === "doc.synced") {
+            markKeepDocWrite({ machine: ev.data?.machine ?? null, version: ev.data?.version ?? null });
+            continue;
+          }
+          if (ev.event === "state.snapshot") {
+            applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+            continue;
+          }
+          if (ev.event === "live.updated") {
+            applyLiveUpdatedEvent(ev);
+            continue;
+          }
+          if (ev.event === "cleanup.status" && ev.data?.cleanup) {
+            mutateState((d) => {
+              d.cleanup = { ...(d.cleanup || {}), ...ev.data.cleanup };
+            });
+            continue;
+          }
+          if (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) {
+            mutateState((d) => {
+              d.machines = ev.data.machines;
+            });
+            continue;
+          }
+          if (ev.event !== "state.patch") continue;
+          if (
+            ev.data?.kind === "delete_thread" ||
+            (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled))
+          ) {
+            markKeepDocWrite({ machine: ev.data?.machine ?? null });
+          }
+          const cid = ev.core_id || ev.data?.core_id || null;
+          const seq = Number.isFinite(ev.seq) ? ev.seq : ev.data?.seq;
+          const prevSeq = cid ? _lastSeqByCore.get(cid) : undefined;
+          if (prevSeq != null && Number.isFinite(seq)) {
+            if (seq <= prevSeq) continue;
+            if (seq > prevSeq + 1) {
+              gapDetected = true;
+              break;
+            }
+          }
+          applyStatePatchEvent(ev);
         }
-        applyStatePatchEvent(ev);
-      }
+      });
       if (gapDetected && _daemonClient && _daemonClient.isConnected()) {
         const resyncSnap = (await _daemonClient.getSnapshot(null).catch(() => null)) as Record<string, any> | null;
         if (resyncSnap) applyServerFullSnapshot(resyncSnap);
@@ -3561,9 +3630,14 @@ async function syncSnapshotFromDaemon(
       cx?.notify?.();
     } catch {
     } finally {
+      const rerunFull = _pendingForceFullResync;
+      _pendingForceFullResync = false;
       _syncBuffering = false;
       _bufferedSyncEvents = [];
       _daemonSnapshotPromise = null;
+      if (rerunFull && _daemonSyncOwner && _daemonClient?.isConnected()) {
+        syncSnapshotFromDaemon(cx, { forceFull: true }).catch(() => {});
+      }
     }
   })();
   return _daemonSnapshotPromise;
@@ -3669,10 +3743,56 @@ export async function maybeAutoStartLocalDaemon({
   return await _localStartPromise;
 }
 
+function applySingleLiveBurstEvent(ev: KeepRpcEvent, cx: KeepCx | Record<string, any> | null): void {
+  if (ev.event === "state.patch") {
+    applyStatePatchEvent(ev);
+  } else if (ev.event === "live.updated") {
+    applyLiveUpdatedEvent(ev);
+  }
+  void cx;
+}
+
+function flushLiveCoalesceQueue(): void {
+  _liveCoalesceCancel = null;
+  if (_livePendingEvents.length === 0) return;
+  const queued = _livePendingEvents;
+  const cx = _livePendingCx;
+  _livePendingEvents = [];
+  _livePendingCx = null;
+  // Keep only latest live.updated per (core_id, machine), preserving relative order with state.patch.
+  const compacted: KeepRpcEvent[] = [];
+  for (const ev of queued) {
+    if (ev.event === "live.updated") {
+      const kCore = ev.core_id || "";
+      const kMach = ev.data?.machine ?? "";
+      for (let i = compacted.length - 1; i >= 0; i--) {
+        if (
+          compacted[i].event === "live.updated" &&
+          (compacted[i].core_id || "") === kCore &&
+          (compacted[i].data?.machine ?? "") === kMach
+        ) {
+          compacted.splice(i, 1);
+        }
+      }
+    }
+    compacted.push(ev);
+  }
+  withStateBatch(() => {
+    for (const ev of compacted) {
+      applySingleLiveBurstEvent(ev, cx);
+    }
+  });
+  _liveCoalesceWindowUntil = Date.now() + LIVE_COALESCE_WINDOW_MS;
+  sweepUiFlightHints();
+  syncHostChrome();
+  cx?.notify?.();
+}
+
 export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null): void {
   if (typeof checking === "function" && checking()) return;
   stopDaemonSync({ disconnect: true });
   _daemonSyncOwner = true;
+  _lastHandledReconnectTs = Number((shared("keep.daemonReconnectReq") as { ts?: number } | null)?.ts) || 0;
   setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
   _syncedMachines.clear();
   _localStartAttemptedAt = 0;
@@ -3682,12 +3802,14 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
   _outboxRetryBackoffMs = OUTBOX_RETRY_MIN_MS;
   _syncBuffering = false;
   _bufferedSyncEvents = [];
+  _pendingForceFullResync = false;
   clearOutboxRetryTimer();
   setSyncTimerProviderFromCx(cx);
   _daemonClient = new KeepClient({
     clientKind: "herdr-app",
     clientName: "herdr-keep",
     subscribeEvents: true,
+    replaceSlot: true,
     autoReconnect: true,
   });
 
@@ -3716,34 +3838,81 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       return;
     }
     if (ev.event === "sync.reset_required") {
+      if (_liveCoalesceCancel) {
+        _liveCoalesceCancel();
+        _liveCoalesceCancel = null;
+      }
+      _livePendingEvents = [];
+      _livePendingCx = null;
+      if (_daemonSnapshotPromise) {
+        _pendingForceFullResync = true;
+        return;
+      }
       syncSnapshotFromDaemon(cx, { forceFull: true });
       return;
     }
-    if (ev.event === "state.snapshot") {
-      if (_syncBuffering) {
-        _bufferedSyncEvents.push(ev);
-      } else {
-        applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
-        flushDaemonRpcOutbox(cx).catch(() => {});
-      }
-    } else if (ev.event === "state.patch") {
+    if (_syncBuffering) {
       if (
-        ev.data?.kind === "delete_thread" ||
-        (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled))
+        ev.event === "state.snapshot" ||
+        ev.event === "state.patch" ||
+        ev.event === "live.updated" ||
+        (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) ||
+        (ev.event === "cleanup.status" && ev.data?.cleanup)
+      ) {
+        if (
+          ev.event === "state.patch" &&
+          (ev.data?.kind === "delete_thread" ||
+            (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled)))
+        ) {
+          markKeepDocWrite({ machine: ev.data?.machine ?? null });
+        }
+        _bufferedSyncEvents.push(ev);
+        return;
+      }
+    }
+    if (ev.event === "state.snapshot") {
+      if (_liveCoalesceCancel) {
+        _liveCoalesceCancel();
+        _liveCoalesceCancel = null;
+      }
+      _livePendingEvents = _livePendingEvents.filter((item) => item.core_id !== ev.core_id);
+      if (_livePendingEvents.length > 0) {
+        flushLiveCoalesceQueue();
+      } else {
+        _livePendingCx = null;
+      }
+      applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+      flushDaemonRpcOutbox(cx).catch(() => {});
+    } else if (ev.event === "state.patch" || ev.event === "live.updated") {
+      if (
+        ev.event === "state.patch" &&
+        (ev.data?.kind === "delete_thread" ||
+          (ev.data?.kind === "upsert_thread" && (ev.data?.payload?.unloaded || ev.data?.payload?.settled)))
       ) {
         markKeepDocWrite({ machine: ev.data?.machine ?? null });
       }
-      if (_syncBuffering) {
-        _bufferedSyncEvents.push(ev);
-      } else {
-        applyStatePatchEvent(ev);
+      const now = Date.now();
+      if (now < _liveCoalesceWindowUntil && hasLiveTimerProvider()) {
+        _livePendingEvents.push(ev);
+        _livePendingCx = cx;
+        if (!_liveCoalesceCancel) {
+          const delayMs = Math.max(1, _liveCoalesceWindowUntil - now);
+          _liveCoalesceCancel = scheduleSafeTimer(delayMs, flushLiveCoalesceQueue);
+        }
+        return;
       }
-    } else if (ev.event === "live.updated") {
-      if (_syncBuffering) {
-        _bufferedSyncEvents.push(ev);
-      } else {
-        applyLiveUpdatedEvent(ev);
+      if (_livePendingEvents.length > 0) {
+        _livePendingEvents.push(ev);
+        _livePendingCx = cx;
+        if (_liveCoalesceCancel) {
+          _liveCoalesceCancel();
+          _liveCoalesceCancel = null;
+        }
+        flushLiveCoalesceQueue();
+        return;
       }
+      _liveCoalesceWindowUntil = now + LIVE_COALESCE_WINDOW_MS;
+      applySingleLiveBurstEvent(ev, cx);
     } else if (ev.event === "peer.status" && ev.data) {
       const peers = [...getDaemonPeers()];
       const idx = peers.findIndex((p) => p.core_id === ev.data.core_id || p.name === ev.data.name);
@@ -3756,13 +3925,9 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
         flushDaemonRpcOutbox(cx).catch(() => {});
       }
     } else if (ev.event === "machines.updated" && Array.isArray(ev.data?.machines)) {
-      if (_syncBuffering) {
-        _bufferedSyncEvents.push(ev);
-      } else {
-        mutateState((d) => {
-          d.machines = ev.data.machines;
-        });
-      }
+      mutateState((d) => {
+        d.machines = ev.data.machines;
+      });
     } else if (ev.event === "cleanup.status" && ev.data?.cleanup) {
       mutateState((d) => {
         d.cleanup = { ...(d.cleanup || {}), ...ev.data.cleanup };
@@ -3778,6 +3943,20 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
 
 export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } = {}): void {
   _daemonSyncOwner = false;
+  if (_liveCoalesceCancel) {
+    _liveCoalesceCancel();
+    _liveCoalesceCancel = null;
+  }
+  _livePendingEvents = [];
+  _livePendingCx = null;
+  _liveCoalesceWindowUntil = 0;
+  _pendingForceFullResync = false;
+  _stateBatchDepth = 0;
+  _stateBatchDraft = null;
+  _cachedStateRev = 0;
+  _cachedDomainState = null;
+  _lastWrittenStateJson = null;
+  _lastWrittenStateRev = 0;
   setShared(HEADER_OWNER_SHARED_KEY, null);
   setShared(ACTION_QUEUE_SHARED_KEY, []);
   _resumingTabs.clear();
@@ -3888,7 +4067,7 @@ export function mutateUi(fn: (draft: KeepUiState) => KeepUiState | void): KeepUi
   return next;
 }
 
-function rawDomainState(): {
+type KeepDomainState = {
   threads: Record<string, ThreadMeta>;
   liveViews: Record<string, any>;
   projects: Record<string, ProjectMeta>;
@@ -3896,8 +4075,9 @@ function rawDomainState(): {
   prCache: Record<string, any>;
   gitCache: Record<string, any>;
   machines: any[];
-} {
-  const raw = shared("keep.state") as Record<string, any> | null | undefined;
+};
+
+function sanitizeDomainStateShape(raw: any): KeepDomainState {
   if (raw && typeof raw === "object") {
     return {
       threads: raw.threads && typeof raw.threads === "object" ? raw.threads : {},
@@ -3918,6 +4098,66 @@ function rawDomainState(): {
     gitCache: {},
     machines: [],
   };
+}
+
+function rawDomainState(): KeepDomainState {
+  if (_stateBatchDepth > 0 && _stateBatchDraft) {
+    return _stateBatchDraft;
+  }
+  const rev = Number(shared("keep.stateRev")) || 0;
+  if (rev > 0 && rev === _cachedStateRev && _cachedDomainState !== null) {
+    return _cachedDomainState;
+  }
+  const parsed = sanitizeDomainStateShape(shared("keep.state"));
+  if (rev > 0) {
+    _cachedStateRev = rev;
+    _cachedDomainState = parsed;
+  }
+  return parsed;
+}
+
+function commitDomainStateToShared(cleanState: KeepDomainState): void {
+  const serialized = JSON.stringify(cleanState);
+  const curRev = Number(shared("keep.stateRev")) || 0;
+  if (serialized === _lastWrittenStateJson && curRev > 0 && curRev === _lastWrittenStateRev) {
+    return;
+  }
+  const nextRev = Math.max(curRev, _nextStateRev) + 1;
+  _nextStateRev = nextRev;
+  _cachedStateRev = nextRev;
+  _cachedDomainState = cleanState;
+  _lastWrittenStateJson = serialized;
+  _lastWrittenStateRev = nextRev;
+  setShared("keep.state", cleanState);
+  setShared("keep.stateRev", nextRev);
+}
+
+function withStateBatch(fn: () => void): void {
+  if (_stateBatchDepth === 0) {
+    const raw = rawDomainState();
+    _stateBatchDraft = {
+      threads: cloneThreadsMap(raw.threads),
+      liveViews: cloneShallowMap(raw.liveViews),
+      projects: cloneShallowMap(raw.projects),
+      cleanup: { ...(raw.cleanup || {}) },
+      prCache: { ...(raw.prCache || {}) },
+      gitCache: { ...(raw.gitCache || {}) },
+      machines: Array.isArray(raw.machines) ? [...raw.machines] : [],
+    };
+  }
+  _stateBatchDepth++;
+  try {
+    fn();
+  } finally {
+    _stateBatchDepth--;
+    if (_stateBatchDepth === 0) {
+      const finished = _stateBatchDraft;
+      _stateBatchDraft = null;
+      if (finished) {
+        commitDomainStateToShared(sanitizeDomainStateShape(finished));
+      }
+    }
+  }
 }
 
 export function getState(): KeepState {
@@ -3979,16 +4219,12 @@ export function mutateState(fn: (draft: KeepState) => KeepState | void): KeepSta
   if (next.ui && JSON.stringify(next.ui) !== uiSnapshot) {
     setShared("keep.ui", normalizeUiState(next.ui));
   }
-  const cleanState = {
-    threads: next.threads && typeof next.threads === "object" ? next.threads : {},
-    liveViews: next.liveViews && typeof next.liveViews === "object" ? next.liveViews : {},
-    projects: next.projects && typeof next.projects === "object" ? next.projects : {},
-    cleanup: { lastRun: null, running: false, ...(next.cleanup || {}) },
-    prCache: next.prCache && typeof next.prCache === "object" ? next.prCache : {},
-    gitCache: next.gitCache && typeof next.gitCache === "object" ? next.gitCache : {},
-    machines: Array.isArray(next.machines) ? next.machines : [],
-  };
-  setShared("keep.state", cleanState);
+  const cleanState = sanitizeDomainStateShape(next);
+  if (_stateBatchDepth > 0) {
+    _stateBatchDraft = cleanState;
+    return { ...cleanState, ui: getUi() };
+  }
+  commitDomainStateToShared(cleanState);
   return { ...cleanState, ui: getUi() };
 }
 

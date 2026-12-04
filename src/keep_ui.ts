@@ -1514,7 +1514,7 @@ export function zedSeg<T extends string = string>(
   return box.children(
     options.map((opt) => {
       const on = opt.value === value;
-      let cell = div()
+      const cell = div()
         .id(`${idPrefix}-${opt.value}`)
         .h_full()
         .px(12)

@@ -181,7 +181,7 @@ function isSectionCollapsed(
   key: string
 ): boolean {
   const map = st?.ui?.collapsedSections || {};
-  return Object.prototype.hasOwnProperty.call(map, key) ? Boolean(map[key]) : DEFAULT_COLLAPSED_SHELVES.has(key);
+  return Object.hasOwn(map, key) ? Boolean(map[key]) : DEFAULT_COLLAPSED_SHELVES.has(key);
 }
 
 export default class KeepSidebar extends View {
@@ -511,7 +511,7 @@ export default class KeepSidebar extends View {
     }
 
     let railColor: Color = attnRail;
-    let bg: Color = isSel ? c.selected : attnBg;
+    const bg: Color = isSel ? c.selected : attnBg;
     let borderTopColor: Color | null = null;
     let borderBottomColor: Color | null = null;
 
@@ -1630,9 +1630,16 @@ export default class KeepSidebar extends View {
   }
 
   render(cx: Context): Element {
+    const now = Date.now();
+    if (isSidebarHidden()) {
+      this.syncWorkingTimer([], now, cx);
+      this._motionPrev = null;
+      this._moves.clear();
+      return div();
+    }
+
     const s = getSettings();
     const st = getState();
-    const now = Date.now();
     const allSpaces = spaces();
     const allPanes = panes();
     const allTerms = terminals();
@@ -1693,13 +1700,6 @@ export default class KeepSidebar extends View {
         .join(","),
       st.ui?.toast?.id || "",
     ].join("||");
-
-    if (isSidebarHidden()) {
-      this.syncWorkingTimer([], now, cx);
-      this._motionPrev = null;
-      this._moves.clear();
-      return div();
-    }
 
     const activeLocale = getActiveLocale();
     if (!checking() && activeLocale !== this._searchLocale && !this._localeSyncPending) {
@@ -2993,7 +2993,7 @@ export default class KeepSidebar extends View {
                         const issues: string[] = [];
                         if (dStatus.status === "incompatible") {
                           issues.push(`${formatLocalMachineScope()}: ${dStatus.errorCode || "incompatible"}`);
-                        } else if (dStatus.status === "disconnected" && Boolean(dStatus.errorCode)) {
+                        } else if (dStatus.status === "disconnected" && dStatus.errorCode) {
                           issues.push(`${formatLocalMachineScope()}: ${t("settings.machineStateOffline")}`);
                         }
                         const seenNames = new Set<string>();

@@ -1690,6 +1690,140 @@ try {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // E2E-18: Multiplexed TCP NDJSON on same port (peek(1), hello/welcome, RPC, hb, replace_slot)
+  // -------------------------------------------------------------------------
+  {
+    const connectRawTcpNdjson = (host, port) =>
+      new Promise((resolve, reject) => {
+        let buf = Buffer.alloc(0);
+        const lines = [];
+        const waiters = [];
+        let closed = false;
+        const deliver = (val) => {
+          if (waiters.length > 0) waiters.shift()(val);
+          else lines.push(val);
+        };
+        Bun.connect({
+          hostname: host,
+          port,
+          socket: {
+            open(s) {
+              resolve({
+                send(obj) {
+                  s.write(`${JSON.stringify(obj)}\n`);
+                },
+                nextLine(timeoutMs = 3000) {
+                  if (lines.length > 0) return Promise.resolve(lines.shift());
+                  if (closed) return Promise.resolve(null);
+                  return new Promise((res, rej) => {
+                    const t = setTimeout(() => rej(new Error("TCP nextLine timeout")), timeoutMs);
+                    waiters.push((v) => {
+                      clearTimeout(t);
+                      res(v);
+                    });
+                  });
+                },
+                close() {
+                  s.end();
+                },
+              });
+            },
+            data(_s, chunk) {
+              buf = Buffer.concat([buf, Buffer.from(chunk)]);
+              for (let nl = buf.indexOf(0x0a); nl !== -1; nl = buf.indexOf(0x0a)) {
+                const line = buf.subarray(0, nl).toString("utf8").trim();
+                buf = buf.subarray(nl + 1);
+                if (line) deliver(JSON.parse(line));
+              }
+            },
+            close() {
+              closed = true;
+              deliver(null);
+            },
+            error(_s, err) {
+              closed = true;
+              reject(err);
+            },
+          },
+        }).catch(reject);
+      });
+
+    await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env, timeout: 20000 });
+    const tcpCfg = JSON.parse(await waitForFile(wsJsonPath));
+    const tcpHost = tcpCfg.host || "127.0.0.1";
+    const tcpPort = Number(tcpCfg.port);
+    const tc1 = await connectRawTcpNdjson(tcpHost, tcpPort);
+    try {
+      tc1.send({
+        type: "hello",
+        id: "tcp-h1",
+        token: tcpCfg.token,
+        replace_slot: true,
+        slot_id: "e2e-slot-1",
+        client: { kind: "herdr-app", name: "e2e-tcp-1", version: "0.2.0", schema_version: 2, subscribe_events: true },
+      });
+      const tw1 = await tc1.nextLine();
+      assert.equal(tw1?.type, "welcome", "TCP NDJSON peek(1) accepted on same port as WS");
+      assert.equal(tw1?.ok, true);
+
+      tc1.send({ type: "hb" });
+      tc1.send({ type: "req", id: "tcp-r1", method: "protocol.describe", params: {} });
+      const tr1 = await tc1.nextLine();
+      assert.equal(tr1?.type, "res");
+      assert.equal(tr1?.id, "tcp-r1");
+      assert.equal(tr1?.ok, true);
+
+      // Independent instance with distinct slot_id must NOT evict tc1
+      const tcOther = await connectRawTcpNdjson(tcpHost, tcpPort);
+      tcOther.send({
+        type: "hello",
+        id: "tcp-h-other",
+        token: tcpCfg.token,
+        replace_slot: true,
+        slot_id: "e2e-slot-other",
+        client: {
+          kind: "herdr-app",
+          name: "e2e-tcp-other",
+          version: "0.2.0",
+          schema_version: 2,
+          subscribe_events: true,
+        },
+      });
+      const twOther = await tcOther.nextLine();
+      assert.equal(twOther?.type, "welcome");
+
+      // 2nd connection with matching slot_id evicts tc1 cleanly while tcOther stays intact
+      const tc2 = await connectRawTcpNdjson(tcpHost, tcpPort);
+      tc2.send({
+        type: "hello",
+        id: "tcp-h2",
+        token: tcpCfg.token,
+        replace_slot: true,
+        slot_id: "e2e-slot-1",
+        client: { kind: "herdr-app", name: "e2e-tcp-2", version: "0.2.0", schema_version: 2, subscribe_events: true },
+      });
+      const tw2 = await tc2.nextLine();
+      assert.equal(tw2?.type, "welcome");
+      const evictedEof = await tc1.nextLine();
+      assert.equal(evictedEof, null, "replace_slot with matching slot_id evicts previous connection cleanly");
+      tcOther.send({ type: "req", id: "tcp-r-other", method: "protocol.describe", params: {} });
+      const trOther = await tcOther.nextLine();
+      assert.equal(trOther?.id, "tcp-r-other");
+      assert.equal(trOther?.ok, true, "distinct slot_id connection stays connected");
+      tcOther.close();
+      tc2.close();
+      console.log("PASS E2E-18: multiplexed TCP NDJSON handshake, hb, RPC round-trip & replace_slot eviction");
+    } finally {
+      try {
+        tc1.close();
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env, timeout: 20000 });
+      } catch {}
+    }
+  }
+
   console.log("\nALL E2E HERDR-KEEPD DAEMON TESTS PASSED!");
 } finally {
   try {

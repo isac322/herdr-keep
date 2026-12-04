@@ -13,6 +13,7 @@ import type {
   KeepSchemaRange,
   KeepSocketLike,
   KeepTarget,
+  KeepTcpSocket,
   KeepWsConfig,
   ScheduleTimerOpts,
   TimerProvider,
@@ -27,6 +28,7 @@ export type {
   KeepSchemaRange,
   KeepSocketLike,
   KeepTarget,
+  KeepTcpSocket,
   KeepWsConfig,
   ScheduleTimerOpts,
   TimerProvider,
@@ -36,6 +38,77 @@ const SLOW_RETRY_INCOMPATIBLE_MS = 15000;
 const MIN_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
+const TCP_READ_CHUNK_BYTES = 65536;
+const WS_MAX_INFLIGHT_RPCS = 4;
+const TCP_UNSUPPORTED_TTL_MS = 60_000;
+
+type TcpConnectFn = (host: string, port: number) => Promise<KeepTcpSocket>;
+type Utf8DecoderFn = (bytes: Uint8Array) => string;
+
+let _cachedNetConnect: TcpConnectFn | null | undefined;
+let _cachedUtf8Decoder: Utf8DecoderFn | null | undefined;
+
+function isBunRuntime(): boolean {
+  try {
+    const p = (globalThis as Record<string, any>).process;
+    return Boolean(p && typeof p === "object" && p.versions?.bun);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveDynamicNetConnect(): Promise<TcpConnectFn | null> {
+  if (_cachedNetConnect !== undefined) return _cachedNetConnect;
+  if (isBunRuntime()) {
+    _cachedNetConnect = null;
+    return null;
+  }
+  try {
+    const mod = await import("net");
+    _cachedNetConnect = typeof mod?.connect === "function" ? (mod.connect as TcpConnectFn) : null;
+  } catch {
+    _cachedNetConnect = null;
+  }
+  return _cachedNetConnect;
+}
+
+async function resolveDynamicUtf8Decoder(): Promise<Utf8DecoderFn | null> {
+  if (_cachedUtf8Decoder !== undefined) return _cachedUtf8Decoder;
+  try {
+    const mod = await import("buffer");
+    const Buf = mod?.Buffer;
+    _cachedUtf8Decoder =
+      typeof Buf?.from === "function" ? (bytes: Uint8Array) => Buf.from(bytes).toString("utf8") : null;
+  } catch {
+    _cachedUtf8Decoder = null;
+  }
+  return _cachedUtf8Decoder;
+}
+
+function concatUint8(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.length === 0) return b;
+  if (b.length === 0) return a;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function parseLoopbackHostPort(url: string): { host: string; port: number } | null {
+  const m = /^ws:\/\/(\[::1\]|127\.0\.0\.1|localhost):(\d+)(?:\/|$)/i.exec(String(url || "").trim());
+  if (!m) return null;
+  const host = m[1] === "[::1]" ? "::1" : m[1];
+  const port = Number(m[2]);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  return { host, port };
+}
+
+function isInterruptedError(err: any): boolean {
+  if (!err) return false;
+  if (err.code === "EINTR") return true;
+  const msg = String(err.message || err || "");
+  return /interrupted|eintr/i.test(msg);
+}
 
 type LiveTimerResolver = () => TimerProvider | Array<TimerProvider | null | undefined> | null | undefined;
 
@@ -317,7 +390,9 @@ function isClosedSocketError(err: any): boolean {
   if (!err) return false;
   if (err.code === "disconnected") return true;
   const msg = String(err.message || err || "");
-  return /websocket.*closed|connection.*closed|actor stopped/i.test(msg);
+  return /websocket.*closed|connection.*closed|actor stopped|broken pipe|connection reset|socket closed|timed out|\beof\b/i.test(
+    msg
+  );
 }
 
 function wsUrlFromCfg(cfg: KeepWsConfig | null | undefined): string {
@@ -350,9 +425,20 @@ export class KeepClient {
   subscribeEvents: boolean;
   readWsConfig: () => Promise<KeepWsConfig>;
   connectSocket: (url: string) => Promise<KeepSocketLike>;
+  connectTcp: TcpConnectFn | null;
+  _hasCustomSocketConnector: boolean;
+  _replaceSlot: boolean;
+  readonly _slotId: string;
   autoReconnect: boolean;
   timerProvider: TimerProvider | null;
   _ws: KeepSocketLike | null;
+  _isTcp: boolean;
+  _lastReadAt: number;
+  _tcpUnsupportedUntil: Map<string, number>;
+  _eventQueue: Array<{ gen: number; ev: KeepRpcEvent }>;
+  _eventDrainScheduled: boolean;
+  _wsInFlightCount: number;
+  _wsSlotWaiters: Array<(granted: boolean) => void>;
   _closed: boolean;
   _gen: number;
   _nextId: number;
@@ -381,11 +467,25 @@ export class KeepClient {
         : CLIENT_SCHEMA_VERSION;
     this.subscribeEvents = opts.subscribeEvents !== false;
     this.readWsConfig = opts.readWsConfig || (() => defaultReadWsConfig(this.session));
+    this._hasCustomSocketConnector = typeof opts.connectSocket === "function";
     this.connectSocket = opts.connectSocket || ((url: string) => WebSocket.connect(url));
+    this.connectTcp = typeof opts.connectTcp === "function" ? opts.connectTcp : null;
+    this._replaceSlot = Boolean(opts.replaceSlot) && this.subscribeEvents && this.clientKind === "herdr-app";
+    this._slotId =
+      typeof opts.slotId === "string" && opts.slotId.trim()
+        ? opts.slotId.trim()
+        : `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     this.autoReconnect = opts.autoReconnect !== false;
     this.timerProvider = opts.timerProvider || null;
 
     this._ws = null;
+    this._isTcp = false;
+    this._lastReadAt = 0;
+    this._tcpUnsupportedUntil = new Map();
+    this._eventQueue = [];
+    this._eventDrainScheduled = false;
+    this._wsInFlightCount = 0;
+    this._wsSlotWaiters = [];
     this._closed = false;
     this._gen = 0;
     this._nextId = 1;
@@ -512,6 +612,20 @@ export class KeepClient {
     }
   }
 
+  _isTcpUnsupported(cacheKey: string): boolean {
+    const until = this._tcpUnsupportedUntil.get(cacheKey);
+    if (until === undefined) return false;
+    if (Date.now() >= until) {
+      this._tcpUnsupportedUntil.delete(cacheKey);
+      return false;
+    }
+    return true;
+  }
+
+  _markTcpUnsupported(cacheKey: string): void {
+    this._tcpUnsupportedUntil.set(cacheKey, Date.now() + TCP_UNSUPPORTED_TTL_MS);
+  }
+
   _rejectAllPending(code: string, message: string): void {
     for (const [, p] of this._pending) {
       p.cancelTimer?.();
@@ -521,13 +635,52 @@ export class KeepClient {
     this._notifyPendingWaiters();
   }
 
+  _flushWsSlotWaiters(forceReject = false): void {
+    if (forceReject) {
+      while (this._wsSlotWaiters.length > 0) {
+        const wake = this._wsSlotWaiters.shift();
+        wake?.(false);
+      }
+      return;
+    }
+    while (this._wsInFlightCount < WS_MAX_INFLIGHT_RPCS && this._wsSlotWaiters.length > 0) {
+      const wake = this._wsSlotWaiters.shift();
+      if (!wake) continue;
+      this._wsInFlightCount++;
+      wake(true);
+    }
+  }
+
+  _scheduleEventDrain(): void {
+    if (this._eventDrainScheduled) return;
+    this._eventDrainScheduled = true;
+    Promise.resolve().then(() => {
+      this._eventDrainScheduled = false;
+      const batch = this._eventQueue.splice(0, this._eventQueue.length);
+      for (const item of batch) {
+        if (this._closed || item.gen !== this._gen) continue;
+        for (const fn of this._eventListeners) {
+          try {
+            fn(item.ev);
+          } catch {}
+        }
+      }
+      if (this._eventQueue.length > 0 && !this._closed) {
+        this._scheduleEventDrain();
+      }
+    });
+  }
+
   _invalidateBrokenSocket(ws: KeepSocketLike | null, err: any): void {
     if (!ws || this._ws !== ws) return;
     this._gen++;
     this._ws = null;
+    this._isTcp = false;
+    this._eventQueue.length = 0;
     this._writeChain = Promise.resolve();
     const msg = err?.message || "Connection closed";
     this._rejectAllPending("disconnected", msg);
+    this._flushWsSlotWaiters(true);
     this._resolveConnectWaiters(new KeepClientError("disconnected", msg));
     this._setStatus({
       status: "disconnected",
@@ -542,12 +695,14 @@ export class KeepClient {
   }
 
   _enqueueWrite(ws: KeepSocketLike, obj: string | Record<string, unknown>, writeTimeoutMs = 8000): Promise<void> {
-    const line = typeof obj === "string" ? obj : JSON.stringify(obj);
+    const rawLine = typeof obj === "string" ? obj : JSON.stringify(obj);
+    const isTcp = this._isTcp;
+    const wireLine = isTcp && !rawLine.endsWith("\n") ? `${rawLine}\n` : rawLine;
     const next = this._writeChain
       .catch(() => {})
       .then(async () => {
-        if (this._ws !== ws) throw new KeepClientError("disconnected", "WebSocket replaced");
-        const writePromise = Promise.resolve(ws.write(line));
+        if (this._ws !== ws) throw new KeepClientError("disconnected", "Socket replaced");
+        const writePromise = Promise.resolve(ws.write(wireLine));
         if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
           await writePromise;
           return;
@@ -559,7 +714,7 @@ export class KeepClient {
             new Promise<never>((_, reject) => {
               cancelTimer = scheduleSafeTimer(
                 writeTimeoutMs,
-                () => reject(new KeepClientError("disconnected", "WebSocket write timed out")),
+                () => reject(new KeepClientError("disconnected", "Socket write timed out")),
                 this.timerProvider
               );
             }),
@@ -639,8 +794,11 @@ export class KeepClient {
     this._authFailureKey = null;
     const ws = this._ws;
     this._ws = null;
+    this._isTcp = false;
+    this._eventQueue.length = 0;
     this._writeChain = Promise.resolve();
     this._rejectAllPending("disconnected", "Client disconnected");
+    this._flushWsSlotWaiters(true);
     this._resolveConnectWaiters(new KeepClientError("disconnected", "Client disconnected"));
     if (keepReconnectFalse) {
       this._setStatus({
@@ -690,34 +848,83 @@ export class KeepClient {
       return;
     }
 
-    let ws: KeepSocketLike;
-    try {
-      ws = await this.connectSocket(url);
-    } catch (e: any) {
-      if (this._closed || gen !== this._gen) return;
-      const msg = e?.message || `Failed to connect to ${url}`;
-      const failure: KeepFailureInfo = { status: "disconnected", errorCode: "connect_failed", message: msg };
-      this._setStatus({ ...failure, lastFailure: failure });
-      this._resolveConnectWaiters(new KeepClientError("connect_failed", msg));
-      this._scheduleRetry(gen, this._backoffMs);
-      return;
+    const loopback = parseLoopbackHostPort(url);
+    const tcpCacheKey = `${url}\0${token}`;
+    const canFallbackToWs = !this.connectTcp || this._hasCustomSocketConnector;
+    const canTryTcp =
+      Boolean(loopback) &&
+      !this._isTcpUnsupported(tcpCacheKey) &&
+      (Boolean(this.connectTcp) || !this._hasCustomSocketConnector);
+
+    let ws: KeepSocketLike | null = null;
+    let isTcp = false;
+    let tcpRxBuf: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+    let utf8Decode: Utf8DecoderFn = decodeUtf8BytesFallback;
+
+    const closeRawSocket = (sock: KeepSocketLike | null): Promise<void> =>
+      sock ? closeSocketWithTimeout(sock, 500, this.timerProvider) : Promise.resolve();
+
+    const tryOpenTcp = async (): Promise<KeepSocketLike | null> => {
+      if (!canTryTcp || !loopback) return null;
+      const tcpFn = this.connectTcp || (await resolveDynamicNetConnect());
+      if (!tcpFn) return null;
+      const bufDec = await resolveDynamicUtf8Decoder();
+      if (bufDec) utf8Decode = bufDec;
+      let sock: KeepTcpSocket | null = null;
+      try {
+        sock = await tcpFn(loopback.host, loopback.port);
+      } catch {
+        return null;
+      }
+      if (!sock || typeof sock.read !== "function" || typeof sock.write !== "function") {
+        try {
+          sock?.close?.();
+        } catch {}
+        return null;
+      }
+      return {
+        read: () => sock!.read(TCP_READ_CHUNK_BYTES),
+        write: (d: string | Uint8Array) => sock!.write(typeof d === "string" ? d : utf8Decode(d)),
+        close: () => sock!.close(),
+      };
+    };
+
+    if (canTryTcp) {
+      ws = await tryOpenTcp();
+      if (ws) isTcp = true;
+    }
+
+    if (!ws) {
+      try {
+        ws = await this.connectSocket(url);
+        isTcp = false;
+      } catch (e: any) {
+        if (this._closed || gen !== this._gen) return;
+        const msg = e?.message || `Failed to connect to ${url}`;
+        const failure: KeepFailureInfo = { status: "disconnected", errorCode: "connect_failed", message: msg };
+        this._setStatus({ ...failure, lastFailure: failure });
+        this._resolveConnectWaiters(new KeepClientError("connect_failed", msg));
+        this._scheduleRetry(gen, this._backoffMs);
+        return;
+      }
     }
 
     if (this._closed || gen !== this._gen) {
-      await closeSocketWithTimeout(ws, 500, this.timerProvider);
+      await closeRawSocket(ws);
       return;
     }
 
-    this._ws = ws;
-    this._writeChain = Promise.resolve();
-
-    // Frame 1 MUST be version-first hello handshake (never send token in headers)
-    const helloId = `hello-${this._nextId++}`;
-    try {
-      await this._enqueueWrite(ws, {
+    const sendHelloAndSetup = async (sock: KeepSocketLike, tcpMode: boolean): Promise<boolean> => {
+      this._ws = sock;
+      this._isTcp = tcpMode;
+      this._writeChain = Promise.resolve();
+      const replaceSlot = this._replaceSlot;
+      const helloId = `hello-${this._nextId++}`;
+      const helloPayload: Record<string, any> = {
         type: "hello",
         id: helloId,
         token,
+        replace_slot: replaceSlot,
         client: {
           kind: this.clientKind,
           name: this.clientName,
@@ -725,28 +932,153 @@ export class KeepClient {
           schema_version: this.schemaVersion,
           subscribe_events: this.subscribeEvents,
         },
-      });
+      };
+      if (replaceSlot) {
+        helloPayload.slot_id = this._slotId;
+      }
+      await this._enqueueWrite(sock, helloPayload);
+      return true;
+    };
+
+    // Frame 1 MUST be version-first hello handshake (never send token in headers)
+    try {
+      await sendHelloAndSetup(ws, isTcp);
     } catch (e: any) {
-      this._ws = null;
-      await closeSocketWithTimeout(ws, 500, this.timerProvider);
+      const failedSock = ws;
+      if (this._ws === failedSock) {
+        this._ws = null;
+        this._isTcp = false;
+      }
+      await closeRawSocket(failedSock);
       if (this._closed || gen !== this._gen) return;
-      const msg = e?.message || "Send failed";
-      const failure: KeepFailureInfo = { status: "disconnected", errorCode: "handshake_failed", message: msg };
-      this._setStatus({ ...failure, lastFailure: failure });
-      this._resolveConnectWaiters(new KeepClientError("handshake_failed", msg));
-      this._scheduleRetry(gen, this._backoffMs);
-      return;
+      if (isTcp && canFallbackToWs) {
+        this._markTcpUnsupported(tcpCacheKey);
+        isTcp = false;
+        tcpRxBuf = new Uint8Array(0);
+        let fallbackWs: KeepSocketLike | null = null;
+        try {
+          fallbackWs = await this.connectSocket(url);
+          if (this._closed || gen !== this._gen) {
+            await closeRawSocket(fallbackWs);
+            return;
+          }
+          ws = fallbackWs;
+          await sendHelloAndSetup(ws, false);
+        } catch (fallbackErr: any) {
+          if (fallbackWs && this._ws === fallbackWs) {
+            this._ws = null;
+            this._isTcp = false;
+          }
+          await closeRawSocket(fallbackWs);
+          if (this._closed || gen !== this._gen) return;
+          const msg = fallbackErr?.message || "Send failed";
+          const failure: KeepFailureInfo = { status: "disconnected", errorCode: "handshake_failed", message: msg };
+          this._setStatus({ ...failure, lastFailure: failure });
+          this._resolveConnectWaiters(new KeepClientError("handshake_failed", msg));
+          this._scheduleRetry(gen, this._backoffMs);
+          return;
+        }
+      } else {
+        const msg = e?.message || "Send failed";
+        const failure: KeepFailureInfo = { status: "disconnected", errorCode: "handshake_failed", message: msg };
+        this._setStatus({ ...failure, lastFailure: failure });
+        this._resolveConnectWaiters(new KeepClientError("handshake_failed", msg));
+        this._scheduleRetry(gen, this._backoffMs);
+        return;
+      }
     }
 
-    // Strict single outstanding ws.read() loop
+    const nextTcpLine = async (sock: KeepSocketLike): Promise<string | null> => {
+      while (!this._closed && gen === this._gen && this._ws === sock) {
+        const nl = tcpRxBuf.indexOf(0x0a);
+        if (nl !== -1) {
+          let end = nl;
+          if (end > 0 && tcpRxBuf[end - 1] === 0x0d) end--;
+          const lineBytes = tcpRxBuf.subarray(0, end);
+          tcpRxBuf = tcpRxBuf.subarray(nl + 1);
+          return utf8Decode(lineBytes);
+        }
+        let chunk: string | Uint8Array | null | undefined;
+        try {
+          chunk = await sock.read();
+        } catch (err: any) {
+          if (isInterruptedError(err)) continue;
+          throw err;
+        }
+        if (chunk === null || chunk === undefined) {
+          if (tcpRxBuf.length > 0) {
+            const tail = utf8Decode(tcpRxBuf);
+            tcpRxBuf = new Uint8Array(0);
+            return tail;
+          }
+          return null;
+        }
+        if (typeof chunk === "string") return chunk;
+        if (chunk.length === 0) continue;
+        tcpRxBuf = concatUint8(tcpRxBuf, chunk);
+      }
+      return null;
+    };
+
+    // Strict single outstanding read() loop
     let incompatible = false;
     let authTerminal = false;
     let otherTerminalError = false;
+    let sawServerHandshakeReply = false;
     try {
       while (!this._closed && gen === this._gen && this._ws === ws) {
-        const raw = await ws.read();
-        if (raw === null || raw === undefined) break;
-        const txt = decodeMessageText(raw).trim();
+        let txtRaw: string | null = null;
+        let tcpPreWelcomeReadErr: any = null;
+        if (isTcp) {
+          try {
+            txtRaw = await nextTcpLine(ws);
+          } catch (readErr: any) {
+            if (!sawServerHandshakeReply && canFallbackToWs && !this._closed && gen === this._gen) {
+              tcpPreWelcomeReadErr = readErr;
+            } else {
+              throw readErr;
+            }
+          }
+        } else {
+          const raw = await ws.read();
+          txtRaw = raw === null || raw === undefined ? null : decodeMessageText(raw);
+        }
+        if (tcpPreWelcomeReadErr !== null || txtRaw === null || txtRaw === undefined) {
+          if (isTcp && !sawServerHandshakeReply && canFallbackToWs && !this._closed && gen === this._gen) {
+            // Peer daemon rejected NDJSON hello or closed/errored pre-welcome: fall back to WebSocket in this attempt.
+            this._markTcpUnsupported(tcpCacheKey);
+            const failedTcp = ws;
+            if (this._ws === failedTcp) {
+              this._ws = null;
+              this._isTcp = false;
+            }
+            isTcp = false;
+            tcpRxBuf = new Uint8Array(0);
+            await closeRawSocket(failedTcp);
+            if (this._closed || gen !== this._gen) break;
+            let fallbackWs: KeepSocketLike | null = null;
+            try {
+              fallbackWs = await this.connectSocket(url);
+              if (this._closed || gen !== this._gen) {
+                await closeRawSocket(fallbackWs);
+                break;
+              }
+              ws = fallbackWs;
+              await sendHelloAndSetup(ws, false);
+            } catch (fbErr: any) {
+              if (fallbackWs && this._ws === fallbackWs) {
+                this._ws = null;
+                this._isTcp = false;
+              }
+              await closeRawSocket(fallbackWs);
+              throw fbErr;
+            }
+            continue;
+          }
+          break;
+        }
+        this._lastReadAt = Date.now();
+        const txt = txtRaw.trim();
         if (!txt) continue;
         let msg: any;
         try {
@@ -755,7 +1087,12 @@ export class KeepClient {
           continue;
         }
 
+        if (msg.type === "hb") {
+          continue;
+        }
+
         if (msg.type === "welcome") {
+          sawServerHandshakeReply = true;
           const sRange = msg.server_schema_range || { min: 0, max: 0 };
           // Defensive client check: refuse lower server max schema
           if (
@@ -806,6 +1143,7 @@ export class KeepClient {
         }
 
         if (msg.type === "hello_error") {
+          sawServerHandshakeReply = true;
           const code = msg.code || "incompatible";
           const isVersion = code === "server_too_old" || code === "client_too_old";
           if (isVersion) incompatible = true;
@@ -875,14 +1213,14 @@ export class KeepClient {
         }
 
         if (msg.type === "event") {
-          for (const fn of this._eventListeners) {
-            try {
-              fn(msg as KeepRpcEvent);
-            } catch {}
-          }
+          this._eventQueue.push({ gen, ev: msg as KeepRpcEvent });
+          this._scheduleEventDrain();
         }
       }
     } catch (e: any) {
+      if (isTcp && !sawServerHandshakeReply && canFallbackToWs && !this._closed && gen === this._gen) {
+        this._markTcpUnsupported(tcpCacheKey);
+      }
       if (!this._closed && gen === this._gen && this.statusInfo.status === "connecting") {
         this._resolveConnectWaiters(
           new KeepClientError("disconnected", e?.message || "Connection closed during handshake")
@@ -900,8 +1238,12 @@ export class KeepClient {
       }
       if (this._ws === ws) {
         this._ws = null;
+        this._isTcp = false;
       }
-      this._rejectAllPending("disconnected", "Connection closed");
+      if (gen === this._gen) {
+        this._rejectAllPending("disconnected", "Connection closed");
+        this._flushWsSlotWaiters(true);
+      }
       if (!this._closed && gen === this._gen) {
         if (authTerminal) {
           this._scheduleAuthProbe(gen, endpointKey);
@@ -912,7 +1254,12 @@ export class KeepClient {
             const failure = this.statusInfo.lastFailure || { status: "disconnected", errorCode: errCode, message: msg };
             this._setStatus({ status: "disconnected", errorCode: errCode, message: msg, lastFailure: failure });
           }
-          this._scheduleRetry(gen, incompatible ? SLOW_RETRY_INCOMPATIBLE_MS : this._backoffMs);
+          const retryDelay = incompatible
+            ? SLOW_RETRY_INCOMPATIBLE_MS
+            : isTcp && !sawServerHandshakeReply && canFallbackToWs
+              ? 0
+              : this._backoffMs;
+          this._scheduleRetry(gen, retryDelay);
         }
       }
     }
@@ -1010,51 +1357,109 @@ export class KeepClient {
           this.statusInfo.message || "Not connected"
         );
       }
-      const id = `r-${this._nextId++}`;
-      const writeTimeoutMs = Math.min(Math.max(timeoutMs, 1000), 8000);
-      return await new Promise((resolve, reject) => {
-        const cancelTimer = scheduleSafeTimer(
-          timeoutMs,
-          () => {
-            this._pending.delete(id);
-            this._notifyPendingWaiters();
-            if (method !== "protocol.describe" && this._ws === ws && !this._closed) {
-              this.ping(2500).catch((pingErr) => {
-                if (this._ws === ws && (isClosedSocketError(pingErr) || pingErr?.code === "timeout")) {
-                  this._invalidateBrokenSocket(ws, pingErr);
+      let heldWsSlot = false;
+      if (!this._isTcp) {
+        if (this._wsInFlightCount < WS_MAX_INFLIGHT_RPCS) {
+          this._wsInFlightCount++;
+          heldWsSlot = true;
+        } else {
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            let cancelSlotTimer: (() => void) | null = null;
+            const wake = (granted: boolean): void => {
+              if (settled) {
+                if (granted) {
+                  this._wsInFlightCount = Math.max(0, this._wsInFlightCount - 1);
+                  this._flushWsSlotWaiters();
                 }
-              });
-            }
-            reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
-          },
-          {
-            provider: this.timerProvider,
-            onCancel: () => {
-              if (this._pending.has(id)) {
-                this._pending.delete(id);
-                this._notifyPendingWaiters();
-                reject(new KeepClientError("disconnected", `Request ${method} cancelled on teardown`));
-              }
-            },
-          }
-        );
-        this._pending.set(id, { resolve, reject, cancelTimer });
-        this._enqueueWrite(ws, { type: "req", id, method, params }, writeTimeoutMs).catch((err) => {
-          if (this._pending.has(id)) {
-            cancelTimer();
-            this._pending.delete(id);
-            this._notifyPendingWaiters();
-            if (isClosedSocketError(err)) {
-              this._invalidateBrokenSocket(ws, err);
-              if (!_retried && !this._closed) {
-                resolve(this.request(method, params, { timeoutMs, _retried: true }));
                 return;
               }
+              settled = true;
+              cancelSlotTimer?.();
+              if (!granted || this._closed || this._ws !== ws) {
+                if (granted) {
+                  this._wsInFlightCount = Math.max(0, this._wsInFlightCount - 1);
+                  this._flushWsSlotWaiters();
+                }
+                reject(new KeepClientError("disconnected", "Connection closed while waiting for RPC slot"));
+                return;
+              }
+              heldWsSlot = true;
+              resolve();
+            };
+            cancelSlotTimer = scheduleSafeTimer(
+              timeoutMs,
+              () => {
+                if (settled) return;
+                settled = true;
+                const idx = this._wsSlotWaiters.indexOf(wake);
+                if (idx >= 0) this._wsSlotWaiters.splice(idx, 1);
+                const slotErr = new KeepClientError("timeout", `Request ${method} timed out waiting for WS slot`);
+                (slotErr as any).isSlotAdmissionTimeout = true;
+                reject(slotErr);
+              },
+              this.timerProvider
+            );
+            this._wsSlotWaiters.push(wake);
+          });
+        }
+      }
+      const id = `r-${this._nextId++}`;
+      const writeTimeoutMs = Math.min(Math.max(timeoutMs, 1000), 8000);
+      try {
+        return await new Promise((resolve, reject) => {
+          const cancelTimer = scheduleSafeTimer(
+            timeoutMs,
+            () => {
+              this._pending.delete(id);
+              this._notifyPendingWaiters();
+              if (method !== "protocol.describe" && this._ws === ws && !this._closed) {
+                this.ping(2500).catch((pingErr) => {
+                  if (
+                    this._ws === ws &&
+                    !pingErr?.isSlotAdmissionTimeout &&
+                    (isClosedSocketError(pingErr) || pingErr?.code === "timeout")
+                  ) {
+                    this._invalidateBrokenSocket(ws, pingErr);
+                  }
+                });
+              }
+              reject(new KeepClientError("timeout", `Request ${method} timed out after ${timeoutMs}ms`));
+            },
+            {
+              provider: this.timerProvider,
+              onCancel: () => {
+                if (this._pending.has(id)) {
+                  this._pending.delete(id);
+                  this._notifyPendingWaiters();
+                  reject(new KeepClientError("disconnected", `Request ${method} cancelled on teardown`));
+                }
+              },
             }
-            reject(err);
-          }
+          );
+          this._pending.set(id, { resolve, reject, cancelTimer });
+          this._enqueueWrite(ws, { type: "req", id, method, params }, writeTimeoutMs).catch((err) => {
+            if (this._pending.has(id)) {
+              cancelTimer();
+              this._pending.delete(id);
+              this._notifyPendingWaiters();
+              if (isClosedSocketError(err)) {
+                this._invalidateBrokenSocket(ws, err);
+                if (!_retried && !this._closed) {
+                  resolve(this.request(method, params, { timeoutMs, _retried: true }));
+                  return;
+                }
+              }
+              reject(err);
+            }
+          });
         });
-      });
+      } finally {
+        if (heldWsSlot) {
+          this._wsInFlightCount = Math.max(0, this._wsInFlightCount - 1);
+          this._flushWsSlotWaiters();
+        }
+      }
     } finally {
       this._activeRequestCount = Math.max(0, this._activeRequestCount - 1);
       this._notifyPendingWaiters();
