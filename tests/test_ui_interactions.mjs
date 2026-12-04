@@ -8523,7 +8523,10 @@ console.log(
     assert.equal(revClosed?._meta?.props?.w, 0, "unhovered reveal wrapper starts at w(0)");
     assert.equal(revClosed?._meta?.props?.opacity, 0, "unhovered reveal wrapper starts at opacity(0)");
     assert.equal(revClosed?._meta?.props?.spring?.[0], "width", "reveal wrapper carries spring('width')");
-    assert.ok(revClosed?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"), "reveal wrapper carries transition('opacity')");
+    assert.ok(
+      revClosed?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"),
+      "reveal wrapper carries transition('opacity')"
+    );
     assert.ok(!subIds.includes("subtab-child-1") && !subIds.includes("subtab-detach-1"));
 
     host.runs.length = 0;
@@ -8533,10 +8536,7 @@ console.log(
       "clicking child subtab calls terminal.show"
     );
     clickElement(subTree, "subtab-detach-0");
-    assert.ok(
-      !host.runs.some((r) => r.cmd === "terminal.keep"),
-      "unhovered w(0) action button ignores stray clicks"
-    );
+    assert.ok(!host.runs.some((r) => r.cmd === "terminal.keep"), "unhovered w(0) action button ignores stray clicks");
     clickElement(subTree, "subtab-main");
     assert.ok(
       host.runs.some((r) => r.cmd === "terminal.show" && !r.args?.terminal),
@@ -8549,7 +8549,11 @@ console.log(
     const revOpen = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
     assert.equal(revOpen?._meta?.props?.w, 44, "hovered reveal wrapper expands to w(44)");
     assert.equal(revOpen?._meta?.props?.opacity, 1, "hovered reveal wrapper fades to opacity(1)");
-    assert.equal(findById(subTree, "subtab-actions-0")?.node?._meta?.props?.w, 44, "inner action row locks width at 44px");
+    assert.equal(
+      findById(subTree, "subtab-actions-0")?.node?._meta?.props?.w,
+      44,
+      "inner action row locks width at 44px"
+    );
     clickElement(subTree, "subtab-detach-0");
     assert.ok(
       host.runs.some((r) => r.cmd === "terminal.keep" && r.args?.terminal === "sub-a" && r.args?.place === "tab"),
@@ -8885,9 +8889,7 @@ console.log(
         tabs: [{ id: "mbp/tb-wt", name: "Main", active: true }],
       },
     ];
-    host.panes = [
-      { tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true },
-    ];
+    host.panes = [{ tab: "mbp/tb-wt", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true }];
     host.terminals = [
       { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
       ...wtNames.map((name, i) => ({
@@ -8921,7 +8923,10 @@ console.log(
     // subtab-main is pinned anchor outside keep-subtabs-strip; initial Main render does not scroll child strip
     const strip0 = findById(tree0, "keep-subtabs-strip")?.node;
     assert.ok(!findById(strip0, "subtab-main")?.node, "subtab-main lives outside scrollable keep-subtabs-strip");
-    assert.ok(findById(tree0, "subtab-main")?.node && findById(tree0, "subtabs-anchor-divider")?.node, "pinned main anchor + divider exist");
+    assert.ok(
+      findById(tree0, "subtab-main")?.node && findById(tree0, "subtabs-anchor-divider")?.node,
+      "pinned main anchor + divider exist"
+    );
     assert.deepEqual(subView.scroll.scrollToCalls, [], "initial Main render does not scroll child strip");
 
     // Option A zero-jitter animated hover invariant: uniform LTI spring('width') + single w(44) target regardless of active tab
@@ -8929,15 +8934,27 @@ console.log(
       wtNames.map((_, i) => findById(tree, `subtab-actions-reveal-mbp/t-sub-${i + 1}`)?.node?._meta?.props?.w);
     host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-2" };
     let tActiveB = subView.render(subCx);
-    assert.deepEqual(revealWidths(tActiveB), [0, 0, 0, 0, 0, 0], "active tab alone leaves every reveal wrapper at w(0)");
+    assert.deepEqual(
+      revealWidths(tActiveB),
+      [0, 0, 0, 0, 0, 0],
+      "active tab alone leaves every reveal wrapper at w(0)"
+    );
     hoverElement(tActiveB, "subtab-child-1", true);
     let tHoverB = subView.render(subCx);
-    assert.deepEqual(revealWidths(tHoverB), [0, 44, 0, 0, 0, 0], "hovering active child B sets only B reveal wrapper to w(44)");
+    assert.deepEqual(
+      revealWidths(tHoverB),
+      [0, 44, 0, 0, 0, 0],
+      "hovering active child B sets only B reveal wrapper to w(44)"
+    );
     const revB = findById(tHoverB, "subtab-actions-reveal-mbp/t-sub-2")?.node;
     assert.equal(revB?._meta?.props?.spring?.[0], "width", "B uses unified LTI spring width");
     assert.equal(revB?._meta?.props?.spring?.[1]?.response, 150, "B spring response = 150");
     assert.equal(revB?._meta?.props?.spring?.[1]?.damping, 1, "B spring damping = 1");
-    assert.equal(findById(tHoverB, "subtab-actions-1")?.node?._meta?.props?.w, 44, "B inner slot has constant width 44px");
+    assert.equal(
+      findById(tHoverB, "subtab-actions-1")?.node?._meta?.props?.w,
+      44,
+      "B inner slot has constant width 44px"
+    );
     hoverElement(tHoverB, "subtab-child-2", true);
     let tHoverC = subView.render(subCx);
     assert.deepEqual(
@@ -8969,7 +8986,9 @@ console.log(
     host.runs.length = 0;
     clickElement(tree0, "subtab-child-5");
     assert.ok(
-      host.runs.some((r) => r.cmd === "terminal.show" && r.args?.terminal === "mbp/t-sub-6" && r.args?.pane === "mbp/p1"),
+      host.runs.some(
+        (r) => r.cmd === "terminal.show" && r.args?.terminal === "mbp/t-sub-6" && r.args?.pane === "mbp/p1"
+      ),
       "clicking 6th remote subtab calls terminal.show with mbp/t-sub-6"
     );
     host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-6" };
@@ -8991,14 +9010,14 @@ console.log(
     const steppedRightIdx = subView.scroll.scrollToCalls.at(-1);
     strip._meta.handlers.scroll_wheel({ delta: { x: 0, y: -40 }, delta_lines: { x: 0, y: -1 } }, subCx);
     const scrolledRightIdx = subView.scroll.scrollToCalls.at(-1);
-    assert.ok(scrolledRightIdx >= steppedRightIdx && scrolledRightIdx >= 2, `wheel down targets overflowing tab index (got ${scrolledRightIdx})`);
+    assert.ok(
+      scrolledRightIdx >= steppedRightIdx && scrolledRightIdx >= 2,
+      `wheel down targets overflowing tab index (got ${scrolledRightIdx})`
+    );
     subView.scroll._mockOffset = { x: 420, y: 0 };
     const treeOvScrolled = subView.render(subCx);
     clickElement(treeOvScrolled, "subtabs-scroll-left");
-    assert.ok(
-      subView.scroll.scrollToCalls.at(-1) < scrolledRightIdx,
-      "clicking scroll-left scrolls backward cleanly"
-    );
+    assert.ok(subView.scroll.scrollToCalls.at(-1) < scrolledRightIdx, "clicking scroll-left scrolls backward cleanly");
 
     // keep-header syncSig reacts to sub-tabs.hidden flip & child termState transition
     host.layout = {

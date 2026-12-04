@@ -3115,7 +3115,9 @@ function applyLiveUpdatedEvent(ev: Record<string, any>): void {
   const knownLocalIds = new Set([_lastSyncedLocalCoreId, _daemonClient?.statusInfo?.localCoreId].filter(Boolean));
   const peerAlias =
     data.machine == null && ev?.core_id && !knownLocalIds.has(ev.core_id)
-      ? getDaemonPeers().find((p) => p?.core_id === ev.core_id)?.name?.trim() || null
+      ? getDaemonPeers()
+          .find((p) => p?.core_id === ev.core_id)
+          ?.name?.trim() || null
       : null;
   const isLocal =
     data.machine == null && !peerAlias && (!ev?.core_id || knownLocalIds.size === 0 || knownLocalIds.has(ev.core_id));
@@ -7019,7 +7021,8 @@ export function resolveSubtabChildren(
     const address = tabMachine && !rawAddr.includes("/") ? remoteScopedTabKey(tabMachine, rawAddr) : rawAddr;
     if (seen.has(address)) continue;
     seen.add(address);
-    const wireAddress = tabMachine && address.startsWith(`${tabMachine}/`) ? address.slice(tabMachine.length + 1) : rawAddr;
+    const wireAddress =
+      tabMachine && address.startsWith(`${tabMachine}/`) ? address.slice(tabMachine.length + 1) : rawAddr;
     const tProg = readProgramMeta(tm.program);
     const agent =
       detectAgentKind(tm.report?.app) ||
@@ -7125,7 +7128,8 @@ export function showSubAgent(tabId: string | null | undefined, terminalAddress: 
   let candidatePanes = ctx.panes.length > 0 ? ctx.panes : [];
   if (candidatePanes.length === 0) {
     const activeSpace = allSpaces.find((x) => x.id === f?.space) || allSpaces.find((x) => x.active) || null;
-    const activeTab = activeSpace?.tabs?.find((tb: any) => tb.id === f?.tab) || activeSpace?.tabs?.find((tb: any) => tb.active) || null;
+    const activeTab =
+      activeSpace?.tabs?.find((tb: any) => tb.id === f?.tab) || activeSpace?.tabs?.find((tb: any) => tb.active) || null;
     const fallbackTabId =
       activeTab && (activeTab.id === sTabId || normalizeTabId(activeTab.id) === normTab) ? activeTab.id : sTabId;
     const exactPanes = allPanes.filter((p) => p && (p.tab === sTabId || p.tab === fallbackTabId));

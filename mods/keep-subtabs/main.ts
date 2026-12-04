@@ -151,9 +151,7 @@ export default class KeepSubtabs extends View {
     const overflowing = contW > viewW + 1 && viewW > 0 && totalItems > 0;
     const canScrollLeft = overflowing && offX > 1;
     const canScrollRight = overflowing && offX + viewW < contW - 1;
-    const estHidden = overflowing
-      ? Math.max(1, totalItems - Math.max(1, Math.floor((viewW / contW) * totalItems)))
-      : 0;
+    const estHidden = overflowing ? Math.max(1, totalItems - Math.max(1, Math.floor((viewW / contW) * totalItems))) : 0;
 
     const stepScroll = (dir: number, cxNotify?: Context | null): void => {
       if (!this.scroll || totalItems <= 1) return;
@@ -164,7 +162,10 @@ export default class KeepSubtabs extends View {
       let nextIdx: number;
       if (curContW > curViewW + 1 && curViewW > 0) {
         if (dir > 0) {
-          const estRight = Math.min(totalItems - 1, Math.max(1, Math.ceil(((curOffX + curViewW) / curContW) * totalItems)));
+          const estRight = Math.min(
+            totalItems - 1,
+            Math.max(1, Math.ceil(((curOffX + curViewW) / curContW) * totalItems))
+          );
           nextIdx =
             this._lastWheelDir === 1 && curOffX === this._lastWheelOffsetX
               ? Math.min(totalItems - 1, this._wheelIdx + 1)
