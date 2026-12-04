@@ -372,7 +372,7 @@ export default class KeepFiles extends View {
       // Hidden: render relists once the window shows. Loading: that listing may predate the change.
       // Focus on another root: hold it; render either returns here and relists or lists that root.
       const loc = this.activeLoc();
-      const away = `${loc.on || "local"}::${loc.cwd || ""}` !== this.rootKey;
+      const away = rootKeyFor(loc.on, loc.cwd) !== this.rootKey;
       if (away || !isWindowVisible() || this._loader.loading) {
         this.pendingReload = true;
         return;
