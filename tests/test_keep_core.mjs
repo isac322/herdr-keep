@@ -2841,6 +2841,80 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       });
     }
     assert.equal(detachCalls.length, 1, "same-space and unresolved detach use native Keep as Tab");
+
+    // #23: Re-attach selects the parent before the daemon drops the child tab, so
+    // herdr-app never falls back to an unrelated tab; a failed re-attach returns to the child.
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "live.updated",
+      data: { machine: "remote-a", threads: { "tb-rchild": { detachedFromTab: "tb-ra1" } } },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const reattachOrder = [];
+    const prevRpc = host.rpcHandler;
+    const prevFocusedRa = host.focused;
+    let reattachFails = false;
+    // What the user selects while the RPC is in flight; null keeps herdr-app on the last tab.select.
+    let switchTo = null;
+    host.spaces = [
+      { id: "remote-a/sp-a", machine: "remote-a", tabs: [{ id: "remote-a/tb-ra1" }, { id: "remote-a/tb-rchild" }] },
+    ];
+    host.rpcHandler = async (method, params) => {
+      if (method === "thread.reattach_child") {
+        const selected = host.runs.filter((r) => r.cmd === "tab.select").at(-1)?.args?.id;
+        reattachOrder.push({ rpc: params.tab_id, selected });
+        host.focused = { space: "remote-a/sp-a", tab: switchTo || selected || host.focused?.tab, pane: null };
+        if (reattachFails) throw new Error("parent closed");
+        return { reattached: true };
+      }
+      return prevRpc(method, params);
+    };
+    host.runs.length = 0;
+    assert.equal(await core.reattachThread("remote-a/tb-rchild"), true);
+    assert.deepEqual(
+      reattachOrder,
+      [{ rpc: "tb-rchild", selected: "remote-a/tb-ra1" }],
+      "parent selected before removal"
+    );
+    reattachFails = true;
+    host.runs.length = 0;
+    await assert.rejects(core.reattachThread("remote-a/tb-rchild"), /parent closed/);
+    assert.deepEqual(
+      host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id),
+      ["remote-a/tb-ra1", "remote-a/tb-rchild"],
+      "failed re-attach goes back to the child tab"
+    );
+    // The sync owner running a delegated re-attach restores the child too (the caller pre-selected the parent).
+    host.runs.length = 0;
+    host.focused = { space: "remote-a/sp-a", tab: "remote-a/tb-ra1", pane: null };
+    await assert.rejects(core.reattachThread("remote-a/tb-rchild", { _delegatedFromUi: true }), /parent closed/);
+    assert.deepEqual(
+      host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id),
+      ["remote-a/tb-rchild"],
+      "delegated runner does not pre-select, but restores the child on failure"
+    );
+    // A tab the user picked while the RPC was pending wins over the rollback.
+    switchTo = "remote-a/tb-other";
+    host.runs.length = 0;
+    await assert.rejects(core.reattachThread("remote-a/tb-rchild"), /parent closed/);
+    assert.deepEqual(
+      host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id),
+      ["remote-a/tb-ra1"],
+      "failed re-attach keeps a newer selection"
+    );
+    // A child tab that is already gone is not selected again.
+    switchTo = null;
+    host.spaces = [{ id: "remote-a/sp-a", machine: "remote-a", tabs: [{ id: "remote-a/tb-ra1" }] }];
+    host.runs.length = 0;
+    await assert.rejects(core.reattachThread("remote-a/tb-rchild"), /parent closed/);
+    assert.deepEqual(
+      host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id),
+      ["remote-a/tb-ra1"],
+      "failed re-attach does not select a closed child tab"
+    );
+    host.focused = prevFocusedRa;
+    host.rpcHandler = prevRpc;
     host.spaces = [];
     host.panes = [];
     host.terminals = [];

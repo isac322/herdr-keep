@@ -7729,15 +7729,36 @@ export async function reattachThread(
   internalOpts: { _delegatedFromUi?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId) return false;
-  if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
-    return enqueueDaemonAction({ kind: "reattach_child", tabId, dedupeKey: `reattach_child:${tabId}` });
-  }
   const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
   const metaKey = existing?.id || tabId;
   const machine = getTabMachine(metaKey);
-  return Boolean(
-    await sendDaemonRpc((c) => c.reattachChild(wireTabIdForMachine(metaKey, machine), resolveDaemonTarget(machine)))
-  );
+  // herdr-app keeps the selected tab in memory, not in its layout doc. If the child tab is
+  // still selected when the daemon drops it from the doc, herdr-app falls back to another tab.
+  // Selecting the parent first leaves nothing to fall back from.
+  const rawParent = getEffectiveThreadView(tabId)?.detachedFromTab;
+  const parentKey = typeof rawParent === "string" && rawParent ? remoteScopedTabKey(machine, rawParent) : null;
+  if (!internalOpts?._delegatedFromUi && parentKey) selectThread(parentKey);
+  if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
+    return enqueueDaemonAction({ kind: "reattach_child", tabId, dedupeKey: `reattach_child:${tabId}` });
+  }
+  let ok = false;
+  try {
+    ok = Boolean(
+      await sendDaemonRpc((c) => c.reattachChild(wireTabIdForMachine(metaKey, machine), resolveDaemonTarget(machine)))
+    );
+    return ok;
+  } finally {
+    // The delegated runner also restores: the caller already moved to the parent. Only while
+    // focus is still on that parent and the child tab is still open, so a newer selection wins.
+    if (
+      !ok &&
+      parentKey &&
+      focused()?.tab === parentKey &&
+      spaces().some((sp) => sp.tabs?.some((tb) => tb.id === tabId))
+    ) {
+      selectThread(tabId);
+    }
+  }
 }
 
 export function snoozeThread(tabId: string, untilMs: number): void {
