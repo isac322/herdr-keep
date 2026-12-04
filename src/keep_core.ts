@@ -2040,6 +2040,15 @@ export function reconcileFocusRetain(
       prevTab &&
       activeFocused?.tab &&
       activeFocused.tab !== prevTab &&
+      hasLocalReattaching(prevTab) &&
+      !userSelectedCurrent
+    ) {
+      return { active: false, restoring: false, suppressMarkSeen: true };
+    }
+    if (
+      prevTab &&
+      activeFocused?.tab &&
+      activeFocused.tab !== prevTab &&
       track?.prevTabVanished &&
       !pendingDel.has(prevTab) &&
       !userSelectedCurrent
@@ -2111,6 +2120,7 @@ export function reconcileFocusRetain(
 }
 const _resumingTabs = new Map<string, number>();
 const _unloadingTabs = new Map<string, number>();
+const _reattachingTabs = new Map<string, number>();
 const LOCAL_FLIGHT_TTL_MS = 30000;
 const ACTION_QUEUE_SHARED_KEY = "keep.rpcActions";
 const ACTION_QUEUE_MAX_ENTRIES = 50;
@@ -2143,6 +2153,9 @@ const clearLocalResuming = (key: string | null | undefined): void => clearLocalF
 const hasLocalUnloading = (key: string | null | undefined): boolean => hasLocalFlight(_unloadingTabs, key);
 const markLocalUnloading = (key: string | null | undefined): void => markLocalFlight(_unloadingTabs, key);
 const clearLocalUnloading = (key: string | null | undefined): void => clearLocalFlight(_unloadingTabs, key);
+const hasLocalReattaching = (key: string | null | undefined): boolean => hasLocalFlight(_reattachingTabs, key);
+const markLocalReattaching = (key: string | null | undefined): void => markLocalFlight(_reattachingTabs, key);
+const clearLocalReattaching = (key: string | null | undefined): void => clearLocalFlight(_reattachingTabs, key);
 
 function snapshotUnloadedMap(threadsMap: Record<string, ThreadMeta> | null | undefined): Map<string, boolean> {
   const out = new Map<string, boolean>();
@@ -2574,7 +2587,10 @@ export async function flushDaemonRpcActions(cx: KeepCx | Record<string, any> | n
       );
     }
     if (entry.kind === "reattach_child") {
-      return reattachThread(entry.tabId, { _delegatedFromUi: true }).catch(() => false);
+      return reattachThread(entry.tabId, {
+        _delegatedFromUi: true,
+        ...(typeof entry.wasFocused === "boolean" ? { wasFocused: entry.wasFocused } : {}),
+      }).catch(() => false);
     }
     if (entry.kind === "compound_shelf") {
       if (entry.action === "pin")
@@ -3072,8 +3088,20 @@ function isSparseLiveViewWorthKeeping(view: any): boolean {
 function normalizeLiveViewChild(child: ChildAgentRef, machine: string | null): ChildAgentRef {
   if (!child) return child;
   const address = child.address;
-  if (machine && typeof address === "string" && address) {
-    return { ...child, machine, address: remoteScopedTabKey(machine, address), wireAddress: address };
+  if (machine) {
+    return {
+      ...child,
+      machine,
+      ...(typeof address === "string" && address
+        ? { address: remoteScopedTabKey(machine, address), wireAddress: address }
+        : {}),
+      ...(typeof child.rootTabId === "string" && child.rootTabId
+        ? { rootTabId: remoteScopedTabKey(machine, child.rootTabId) }
+        : {}),
+      ...(typeof child.parent === "string" && child.parent
+        ? { parent: remoteScopedTabKey(machine, child.parent) }
+        : {}),
+    };
   }
   return child.machine === machine ? child : { ...child, machine };
 }
@@ -3090,10 +3118,20 @@ function normalizeLiveViewsMap(
     if (!view || typeof view !== "object") continue;
     if (!isSparseLiveViewWorthKeeping(view)) continue;
     const tabKey = isLocal ? rawId : remoteScopedTabKey(mAlias, view.tabId || rawId);
+    const detachedFromTab =
+      !isLocal && mAlias && typeof view.detachedFromTab === "string" && view.detachedFromTab
+        ? remoteScopedTabKey(mAlias, view.detachedFromTab)
+        : view.detachedFromTab;
+    const detachedTerminal =
+      !isLocal && mAlias && typeof view.detachedTerminal === "string" && view.detachedTerminal
+        ? remoteScopedTabKey(mAlias, view.detachedTerminal)
+        : view.detachedTerminal;
     out[tabKey] = {
       ...view,
       tabId: tabKey,
       machine: isLocal ? (view.machine ?? null) : (view.machine ?? mAlias),
+      ...(detachedFromTab !== undefined ? { detachedFromTab } : {}),
+      ...(detachedTerminal !== undefined ? { detachedTerminal } : {}),
       ...(view.children?.items && {
         children: {
           ...view.children,
@@ -4383,6 +4421,8 @@ type ChildAgentRef =
       isCrossProject?: boolean;
       cwd?: string;
       machine?: string | null;
+      parent?: string | null;
+      rootTabId?: string;
       status?: string;
       termState?: string;
       wireAddress?: string;
@@ -7615,18 +7655,106 @@ export async function detachChild(
 
 export async function reattachThread(
   tabId: string,
-  internalOpts: { _delegatedFromUi?: boolean } | null = null
+  internalOpts: { _delegatedFromUi?: boolean; wasFocused?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId) return false;
-  if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
-    return enqueueDaemonAction({ kind: "reattach_child", tabId, dedupeKey: `reattach_child:${tabId}` });
-  }
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
-  const metaKey = existing?.id || tabId;
+  if (typeof checking === "function" && checking()) return false;
+  const st = getState();
+  const existing = tabId.includes("/")
+    ? st.threads[tabId] || null
+    : lookupThreadMeta(st.threads, tabId) || st.threads[tabId] || null;
+  const metaKey = tabId.includes("/") ? tabId : existing?.id || tabId;
   const machine = getTabMachine(metaKey);
-  return Boolean(
-    await sendDaemonRpc((c) => c.reattachChild(wireTabIdForMachine(metaKey, machine), resolveDaemonTarget(machine)))
-  );
+  const curFocusedTab = typeof focused === "function" ? focused()?.tab || null : null;
+  const wasFocused =
+    typeof internalOpts?.wasFocused === "boolean"
+      ? internalOpts.wasFocused
+      : Boolean(!curFocusedTab || curFocusedTab === tabId || curFocusedTab === metaKey);
+
+  if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
+    markKeepDocWrite({ machine });
+    return enqueueDaemonAction({
+      kind: "reattach_child",
+      tabId,
+      wasFocused,
+      dedupeKey: `reattach_child:${tabId}`,
+    });
+  }
+  if (hasLocalReattaching(metaKey) || hasLocalReattaching(tabId)) return false;
+
+  const startedAt = Date.now();
+  const prevUserSel = shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null | undefined;
+  const prevUserSelAt = Number(prevUserSel?.at || 0);
+  const prevUserSelTab = prevUserSel?.tabId || null;
+  const preLiveView = getEffectiveThreadView(metaKey) || (metaKey !== tabId ? getEffectiveThreadView(tabId) : null);
+  const rawFallbackParent =
+    typeof preLiveView?.detachedFromTab === "string" && preLiveView.detachedFromTab
+      ? preLiveView.detachedFromTab
+      : null;
+  const fallbackParentTab = rawFallbackParent
+    ? machine
+      ? remoteScopedTabKey(machine, rawFallbackParent)
+      : rawFallbackParent
+    : null;
+
+  markLocalReattaching(metaKey);
+  if (tabId !== metaKey) markLocalReattaching(tabId);
+  markKeepDocWrite({ machine });
+  try {
+    const res = (await sendDaemonRpc((c) =>
+      c.reattachChild(wireTabIdForMachine(metaKey, machine), resolveDaemonTarget(machine))
+    )) as Record<string, any> | null;
+    if (!res || res.reattached === false) return false;
+    markKeepDocWrite({ machine });
+
+    const rawParent =
+      (typeof res.parentTab === "string" && res.parentTab) ||
+      (typeof res.parent_tab === "string" && res.parent_tab) ||
+      fallbackParentTab;
+    const parentTab = rawParent ? (machine ? remoteScopedTabKey(machine, rawParent) : rawParent) : null;
+
+    const curUserSel = shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null | undefined;
+    const curUserSelAt = Number(curUserSel?.at || 0);
+    const curUserSelTab = curUserSel?.tabId || null;
+    const userSelectedOther = Boolean(
+      curUserSelTab &&
+        curUserSelTab !== tabId &&
+        curUserSelTab !== metaKey &&
+        curUserSelTab !== parentTab &&
+        curUserSelAt >= startedAt &&
+        (curUserSelAt !== prevUserSelAt || curUserSelTab !== prevUserSelTab)
+    );
+
+    const curSpaces = typeof spaces === "function" ? spaces() : [];
+    const tabStillInSpaces = curSpaces.some((sp) => sp.tabs?.some((tb) => tb.id === tabId || tb.id === metaKey));
+    const postFocusedTab = typeof focused === "function" ? focused()?.tab || null : null;
+    const nativelySwitchedAway = Boolean(
+      tabStillInSpaces &&
+        postFocusedTab &&
+        postFocusedTab !== tabId &&
+        postFocusedTab !== metaKey &&
+        postFocusedTab !== parentTab
+    );
+
+    if (
+      wasFocused &&
+      parentTab &&
+      parentTab !== tabId &&
+      parentTab !== metaKey &&
+      !userSelectedOther &&
+      !nativelySwitchedAway
+    ) {
+      selectThread(parentTab);
+    }
+    syncHostChrome();
+    return true;
+  } catch (err: any) {
+    showToast(formatDaemonError(err, machine));
+    return false;
+  } finally {
+    clearLocalReattaching(metaKey);
+    if (tabId !== metaKey) clearLocalReattaching(tabId);
+  }
 }
 
 export function snoozeThread(tabId: string, untilMs: number): void {

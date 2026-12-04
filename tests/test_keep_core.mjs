@@ -6073,3 +6073,548 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "PASS Part Q: TCP NDJSON chunk UTF-8/EINTR/hb/slot_id/fallback, WS<=4 RPC slot timeout, stateRev & buffering fixes"
   );
 }
+
+// ---------------------------------------------------------------------------
+// Part R: Re-attach focus selection, SSH-peer liveView scoping & edge cases (Issue #23)
+// ---------------------------------------------------------------------------
+{
+  const setupSyncForReattach = async (snapshotHandler) => {
+    resetHost();
+    host.notifications.length = 0;
+    host.wsMockActive = true;
+    host.rpcHandler = snapshotHandler;
+    core.startDaemonSync();
+    await new Promise((r) => setTimeout(r, 35));
+  };
+
+  try {
+    // QA-04: normalizeLiveViewsMap qualifies detachedFromTab, detachedTerminal, children[].rootTabId & children[].parent on peers
+    await setupSyncForReattach(async (method) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: {
+            "local-1": {
+              machine: null,
+              head_seq: 1,
+              projects: {},
+              threads: {
+                "tb-local-parent": { id: "tb-local-parent", spaceId: "sp-l", title: "Local Parent" },
+                "tb-local-det": { id: "tb-local-det", spaceId: "sp-l", title: "Local Det" },
+              },
+              liveViews: {
+                "tb-local-det": {
+                  tabId: "tb-local-det",
+                  detachedFromTab: "tb-local-parent",
+                  detachedTerminal: "t-local-det",
+                  children: {
+                    total: 1,
+                    items: [{ address: "t-sub-l", rootTabId: "tb-local-det", parent: "t-local-det" }],
+                  },
+                },
+              },
+              git_cache: {},
+              pr_cache: {},
+              settings: {},
+            },
+            "core-peer": {
+              machine: "qa-peer",
+              head_seq: 1,
+              projects: {},
+              threads: {
+                "tb-parent": { id: "tb-parent", spaceId: "sp-p", title: "Peer Parent" },
+                "tb-det": { id: "tb-det", spaceId: "sp-p", title: "Peer Det" },
+              },
+              liveViews: {
+                "tb-det": {
+                  tabId: "tb-det",
+                  detachedFromTab: "tb-parent",
+                  detachedTerminal: "t-det",
+                  children: {
+                    total: 1,
+                    items: [{ address: "t-sub", rootTabId: "tb-det", parent: "t-det" }],
+                  },
+                },
+              },
+              git_cache: {},
+              pr_cache: {},
+              settings: {},
+            },
+          },
+          peers: [
+            {
+              core_id: "core-peer",
+              name: "qa-peer",
+              target: "qa-peer",
+              via: false,
+              state: "connected",
+              protocol_mismatch: false,
+            },
+          ],
+        };
+      }
+      return { ok: true };
+    });
+
+    const st0 = core.getState();
+    assert.equal(st0.liveViews["tb-local-det"]?.detachedFromTab, "tb-local-parent");
+    assert.equal(st0.liveViews["tb-local-det"]?.detachedTerminal, "t-local-det");
+    assert.equal(st0.liveViews["tb-local-det"]?.children?.items?.[0]?.rootTabId, "tb-local-det");
+    assert.equal(st0.liveViews["tb-local-det"]?.children?.items?.[0]?.parent, "t-local-det");
+    assert.equal(st0.liveViews["qa-peer/tb-det"]?.detachedFromTab, "qa-peer/tb-parent");
+    assert.equal(st0.liveViews["qa-peer/tb-det"]?.detachedTerminal, "qa-peer/t-det");
+    assert.equal(st0.liveViews["qa-peer/tb-det"]?.children?.items?.[0]?.rootTabId, "qa-peer/tb-det");
+    assert.equal(st0.liveViews["qa-peer/tb-det"]?.children?.items?.[0]?.parent, "qa-peer/t-det");
+
+    // Also verify live.updated event normalizes remote detachedFromTab / detachedTerminal and keeps null untouched
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-peer",
+      event: "live.updated",
+      data: {
+        machine: "qa-peer",
+        threads: {
+          "tb-det": {
+            tabId: "tb-det",
+            detachedFromTab: "tb-parent",
+            detachedTerminal: "t-det",
+            children: {
+              total: 1,
+              items: [{ address: "t-sub-2", rootTabId: "tb-det", parent: "t-det" }],
+            },
+          },
+          "tb-parent": {
+            tabId: "tb-parent",
+            ownStatus: "working",
+            detachedFromTab: null,
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const stAfterEv = core.getState();
+    assert.equal(stAfterEv.liveViews["qa-peer/tb-det"]?.detachedFromTab, "qa-peer/tb-parent");
+    assert.equal(stAfterEv.liveViews["qa-peer/tb-det"]?.detachedTerminal, "qa-peer/t-det");
+    assert.equal(stAfterEv.liveViews["qa-peer/tb-parent"]?.detachedFromTab, null);
+    core.stopDaemonSync({ disconnect: true });
+
+    // QA-05: Local reattachThread selects parentTab across Ordering A (doc/patch before RPC) & preserves fallback unread
+    await setupSyncForReattach(async (method) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "local-1",
+          machines: {
+            "local-1": {
+              machine: null,
+              head_seq: 1,
+              projects: {},
+              threads: {
+                "tb-fallback": { id: "tb-fallback", spaceId: "sp1", title: "Fallback", unread: true },
+                "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+              },
+              liveViews: {
+                "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" },
+              },
+              git_cache: {},
+              pr_cache: {},
+              settings: {},
+            },
+          },
+          peers: [],
+        };
+      }
+      if (method === "thread.reattach_child") {
+        // Ordering A: doc removal & delete_thread land BEFORE RPC resolves, bouncing focus to tb-fallback
+        host.spaces = [
+          {
+            id: "sp1",
+            name: "repo",
+            folder: "/tmp/repo",
+            machine: null,
+            tabs: [mkTab({ id: "tb-fallback", active: true }), mkTab({ id: "tb-parent", active: false })],
+          },
+        ];
+        host.focused = { space: "sp1", tab: "tb-fallback", pane: "p-fb" };
+        host.pushWsEvent({
+          type: "event",
+          seq: 2,
+          core_id: "local-1",
+          event: "state.patch",
+          data: { seq: 2, kind: "delete_thread", entity_id: "tb-det", payload: null },
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        const chromeBounce = core.syncHostChrome(
+          core.getState(),
+          host.focused,
+          host.spaces,
+          host.panes,
+          host.terminals
+        );
+        assert.equal(
+          chromeBounce.suppressMarkSeen,
+          true,
+          "in-flight reattach suppresses markTabSeen on bounced fallback tab"
+        );
+        return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+      }
+      return { ok: true };
+    });
+    host.spaces = [
+      {
+        id: "sp1",
+        name: "repo",
+        folder: "/tmp/repo",
+        machine: null,
+        tabs: [
+          mkTab({ id: "tb-fallback", active: false }),
+          mkTab({ id: "tb-parent", active: false }),
+          mkTab({ id: "tb-det", active: true }),
+        ],
+      },
+    ];
+    host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+    core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+    host.runs.length = 0;
+    const okOrdA = await core.reattachThread("tb-det");
+    assert.equal(okOrdA, true);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+      "Ordering A selects parentTab after RPC resolves"
+    );
+    assert.equal(host.shared.get("keep.lastUserSelect")?.tabId, "tb-parent");
+    assert.ok(Number(host.shared.get("keep.lastDocWrite")?.at) > 0, "marks keep.lastDocWrite on reattach");
+    assert.equal(core.getState().threads["tb-fallback"]?.unread, true, "fallback tab stays unread");
+    core.stopDaemonSync({ disconnect: true });
+
+    // QA-06: Remote SSH-peer reattachThread handles qualification, v0.2.1 fallback (no parentTab) & bare-ID collision
+    for (const includeParentField of [true, false]) {
+      const rpcCalls = [];
+      await setupSyncForReattach(async (method, params) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                // Colliding local bare tab ID "tb-det"
+                threads: { "tb-det": { id: "tb-det", spaceId: "sp-l", title: "Local Collision" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+              "core-peer": {
+                machine: "qa-peer",
+                head_seq: 1,
+                projects: {},
+                // Deliberately omit qa-peer/tb-det from threads map to test bare-ID collision guard
+                threads: { "tb-parent": { id: "tb-parent", spaceId: "sp-p", title: "Peer Parent" } },
+                liveViews: {
+                  "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" },
+                },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [
+              {
+                core_id: "core-peer",
+                name: "qa-peer",
+                target: "qa-peer",
+                via: false,
+                state: "connected",
+                protocol_mismatch: false,
+              },
+            ],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          rpcCalls.push(params);
+          return includeParentField
+            ? { reattached: true, terminal: "t-det", parentTab: "tb-parent" }
+            : { reattached: true, terminal: "t-det" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "qa-peer/sp-p",
+          name: "peer-repo",
+          folder: "/tmp/peer",
+          machine: "qa-peer",
+          tabs: [mkTab({ id: "qa-peer/tb-parent" }), mkTab({ id: "qa-peer/tb-det", active: true })],
+        },
+      ];
+      host.focused = { space: "qa-peer/sp-p", tab: "qa-peer/tb-det", pane: "qa-peer/p-det" };
+      host.runs.length = 0;
+      const okPeer = await core.reattachThread("qa-peer/tb-det");
+      assert.equal(okPeer, true);
+      assert.equal(rpcCalls[0]?.machine, "qa-peer");
+      assert.equal(rpcCalls[0]?.tab_id, "tb-det");
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-parent"),
+        `Remote reattach (includeParentField=${includeParentField}) selects qa-peer/tb-parent`
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-07: Does NOT steal focus on background reattach, concurrent user selectThread, or native tab switch
+    for (const mode of ["background", "user-select", "native-switch"]) {
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                  "tb-other": { id: "tb-other", spaceId: "sp1", title: "Other" },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          if (mode === "user-select") {
+            core.selectThread("tb-other");
+            host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+          } else if (mode === "native-switch") {
+            host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+          }
+          return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-parent" }), mkTab({ id: "tb-det" }), mkTab({ id: "tb-other" })],
+        },
+      ];
+      host.focused =
+        mode === "background"
+          ? { space: "sp1", tab: "tb-other", pane: "p-other" }
+          : { space: "sp1", tab: "tb-det", pane: "p-det" };
+      host.runs.length = 0;
+      const okBg = await core.reattachThread("tb-det");
+      assert.equal(okBg, true);
+      assert.equal(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+        false,
+        `mode=${mode} must NOT select parentTab`
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-08: Failure catches cleanly with toast and zero tab.select; rapid double-click deduplicates
+    {
+      let reattachCount = 0;
+      let releaseRpc;
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          reattachCount++;
+          if (reattachCount === 1) {
+            await new Promise((r) => {
+              releaseRpc = r;
+            });
+            return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+          }
+          throw Object.assign(new Error("parent is no longer open"), { code: "invalid_params" });
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-parent" }), mkTab({ id: "tb-det" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      host.runs.length = 0;
+      const p1 = core.reattachThread("tb-det");
+      const p2 = core.reattachThread("tb-det");
+      await new Promise((r) => setTimeout(r, 15));
+      releaseRpc();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1, true);
+      assert.equal(r2, false, "concurrent double-click deduplicated in-flight");
+      assert.equal(reattachCount, 1);
+
+      host.runs.length = 0;
+      const failRes = await core.reattachThread("tb-det");
+      assert.equal(failRes, false, "failed reattach returns false instead of throwing");
+      assert.equal(
+        host.runs.some((r) => r.cmd === "tab.select"),
+        false,
+        "failed reattach never calls tab.select"
+      );
+      assert.ok(core.getState().ui?.toast?.message, "failed reattach displays error toast");
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-09: Delegated call from non-header isolate via flushDaemonRpcActions selects parentTab
+    // QA-10: Settled vs active parent updates ui.viewingSettledTab properly
+    for (const settledParent of [true, false]) {
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent", settled: settledParent },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached", settled: !settledParent },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-parent" }), mkTab({ id: "tb-det" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      if (!settledParent) core.setUi({ viewingSettledTab: "tb-det" });
+      host.runs.length = 0;
+      const okDelegated = await core.reattachThread("tb-det", { _delegatedFromUi: true });
+      assert.equal(okDelegated, true);
+      assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"));
+      assert.equal(
+        core.getState().ui?.viewingSettledTab,
+        settledParent ? "tb-parent" : null,
+        `viewingSettledTab updated for settledParent=${settledParent}`
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // Also test real non-owner enqueue -> flushDaemonRpcActions delegation path
+    {
+      resetHost();
+      host.wsMockActive = true;
+      host.rpcHandler = async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+        }
+        return { ok: true };
+      };
+      host.layout = { id: "root", children: [{ id: "header", mod: "keep-header" }] };
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-parent" }), mkTab({ id: "tb-det" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      // Simulate non-owner isolate reading connected status while keep-header owns sync
+      core.startDaemonSync();
+      await new Promise((r) => setTimeout(r, 30));
+      host.shared.set("keep.headerOwnerAlive", true);
+      host.shared.set("keep.rpcActions", [
+        {
+          id: "act-reattach-1",
+          kind: "reattach_child",
+          tabId: "tb-det",
+          wasFocused: true,
+          dedupeKey: "reattach_child:tb-det",
+          createdAt: Date.now(),
+        },
+      ]);
+      host.runs.length = 0;
+      const flushed = await core.flushDaemonRpcActions();
+      assert.equal(flushed, 1);
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+        "flushDaemonRpcActions preserves wasFocused and selects parentTab"
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+    resetHost();
+  }
+
+  console.log("PASS Part R: Re-attach focus selection, SSH-peer liveView scoping & edge cases (Issue #23)");
+}

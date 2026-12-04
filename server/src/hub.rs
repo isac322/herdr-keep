@@ -1323,10 +1323,11 @@ impl Hub {
                             true
                         });
                         if changed {
-                            crate::workers::reconciler::scrub_doc_after_tab_removed(
+                            crate::workers::reconciler::scrub_doc_after_tab_removed_with_focus(
                                 val,
                                 &tab_id,
                                 removed_space_id.as_deref(),
+                                Some(&parent_tab),
                             );
                         }
                         Ok(((), changed))
@@ -1347,7 +1348,7 @@ impl Hub {
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 self.publish_local_live_views(&core_id).await;
                 self.scheduler_notify.notify_one();
-                Ok(json!({ "reattached": true, "terminal": lead_term_id }))
+                Ok(json!({ "reattached": true, "terminal": lead_term_id, "parentTab": parent_tab }))
             }
             DomainRequest::ThreadSnooze {
                 tab_id,
@@ -6276,6 +6277,7 @@ mod tests {
             .await
             .expect("valid reattach succeeds");
         assert_eq!(ok_res["reattached"], json!(true));
+        assert_eq!(ok_res["parentTab"], json!("tb-parent"));
         assert!(store.get_thread("tb-det").unwrap().is_none());
         assert_eq!(
             mock.state.lock().unwrap().terminals["t-det"]["keep"],
@@ -6288,6 +6290,115 @@ mod tests {
             .filter_map(|t| t["id"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         assert!(!doc_tabs.iter().any(|t| t == "tb-det"));
+    }
+
+    #[tokio::test]
+    async fn test_reattach_child_returns_parent_tab_and_handles_nested_grandchild() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "focused_space": "sp-det",
+                "focused_tab": "tb-grand",
+                "spaces": [
+                    {
+                        "id": "sp-parent",
+                        "name": "parent-repo",
+                        "active": false,
+                        "folder": tmp.path().to_string_lossy(),
+                        "tabs": [
+                            {
+                                "id": "tb-first",
+                                "name": "First",
+                                "active": true,
+                                "root": { "id": "p0", "type": "block", "content": { "terminal": "t-first" } }
+                            },
+                            {
+                                "id": "tb-root",
+                                "name": "Root",
+                                "active": false,
+                                "root": { "id": "p1", "type": "block", "content": { "terminal": "t-root" } }
+                            }
+                        ]
+                    },
+                    {
+                        "id": "sp-det",
+                        "name": "child-repo",
+                        "active": true,
+                        "folder": tmp.path().to_string_lossy(),
+                        "tabs": [
+                            {
+                                "id": "tb-mid",
+                                "name": "Mid",
+                                "active": false,
+                                "root": { "id": "p2", "type": "block", "content": { "terminal": "t-mid" } }
+                            },
+                            {
+                                "id": "tb-grand",
+                                "name": "Grand",
+                                "active": true,
+                                "root": { "id": "p3", "type": "block", "content": { "terminal": "t-grand" } }
+                            }
+                        ]
+                    }
+                ]
+            }),
+            vec![
+                json!({ "address": "t-first", "status": "idle", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-root", "status": "idle", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-mid", "parent": "t-root", "status": "working", "state": "live", "keep": true, "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-grand", "parent": "t-mid", "status": "working", "state": "live", "keep": true, "cwd": tmp.path().to_string_lossy() }),
+            ],
+        );
+        core_client.refresh_all().await.expect("refresh mock core");
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec2 = codec_for(2).expect("v2");
+
+        // Reattaching grandchild while mid is still detached targets tb-mid and moves focus to tb-mid.
+        let res1 = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadReattachChild {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-grand".into(),
+                },
+            )
+            .await
+            .expect("grandchild reattach to mid succeeds");
+        assert_eq!(res1["reattached"], json!(true));
+        assert_eq!(res1["terminal"], json!("t-grand"));
+        assert_eq!(res1["parentTab"], json!("tb-mid"));
+        {
+            let st = mock.state.lock().unwrap();
+            assert_eq!(st.doc["focused_tab"], json!("tb-mid"));
+            assert_eq!(st.doc["focused_space"], json!("sp-det"));
+        }
+
+        // Now reattaching tb-mid across spaces deletes empty sp-det and selects tb-root in sp-parent (not tb-first).
+        let res2 = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadReattachChild {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-mid".into(),
+                },
+            )
+            .await
+            .expect("mid reattach to root succeeds");
+        assert_eq!(res2["reattached"], json!(true));
+        assert_eq!(res2["terminal"], json!("t-mid"));
+        assert_eq!(res2["parentTab"], json!("tb-root"));
+        {
+            let st = mock.state.lock().unwrap();
+            assert_eq!(st.doc["focused_tab"], json!("tb-root"));
+            assert_eq!(st.doc["focused_space"], json!("sp-parent"));
+            assert_eq!(st.doc["spaces"][0]["tabs"][0]["active"], json!(false));
+            assert_eq!(st.doc["spaces"][0]["tabs"][1]["active"], json!(true));
+        }
     }
 
     #[tokio::test]

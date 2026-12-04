@@ -1663,6 +1663,87 @@ try {
         "thread.kill_child invokes terminal.kill"
       );
 
+      // QA-12: E2E thread.reattach_child returns parentTab, updates doc focus, and emits live.updated with child on parent
+      const detTerm = {
+        address: "t-child-det",
+        parent: "t-parent",
+        name: "worker-det",
+        pid: 103,
+        cwd: qjsProj,
+        status: "working",
+        state: "live",
+        keep: true,
+        agent: "codex",
+      };
+      qjsCore.setTerminals([pTerm, detTerm]);
+      qjsCore.setSpaces([
+        {
+          id: "sp-qjs-settle",
+          name: "qjs-proj",
+          folder: qjsProj,
+          tabs: [
+            {
+              id: "tb-first",
+              name: "First",
+              active: false,
+              root: {
+                type: "row",
+                id: "tb-first",
+                children: [{ id: "p-first", type: "block", content: { terminal: "t-first" } }],
+              },
+            },
+            {
+              id: "tb-parent",
+              name: "Parent",
+              active: false,
+              root: {
+                type: "row",
+                id: "tb-parent",
+                children: [{ id: "p-parent", type: "block", content: { terminal: "t-parent" } }],
+              },
+            },
+            {
+              id: "tb-det",
+              name: "Detached",
+              active: true,
+              root: {
+                type: "row",
+                id: "tb-det",
+                children: [{ id: "p-det", type: "block", content: { terminal: "t-child-det" } }],
+              },
+            },
+          ],
+        },
+      ]);
+      qjsCore.emit("event", { type: "created", terminal: "t-child-det", data: { record: detTerm } });
+      const reattachRes = await cQjs.reattachChild("tb-det");
+      assert.equal(reattachRes?.reattached, true, "reattachChild returns reattached=true");
+      assert.equal(reattachRes?.terminal, "t-child-det", "reattachChild returns lead terminal");
+      assert.equal(reattachRes?.parentTab, "tb-parent", "reattachChild returns parentTab");
+      const docAfterReattach = qjsCore.getDoc().value;
+      assert.equal(
+        docAfterReattach.spaces[0].tabs.some((tb) => tb.id === "tb-det"),
+        false,
+        "detached tab removed from doc"
+      );
+      assert.equal(
+        docAfterReattach.spaces[0].tabs.find((tb) => tb.id === "tb-parent")?.active,
+        true,
+        "doc active flag shifts to tb-parent instead of tb-first"
+      );
+      const reDl = Date.now() + 3000;
+      let parentAfterReattach = null;
+      while (Date.now() < reDl) {
+        await sleep(50);
+        const s = await cQjs.getSnapshot(null);
+        parentAfterReattach = s.machines[s.local_core_id]?.liveViews?.["tb-parent"];
+        if (parentAfterReattach?.children?.items?.some((c) => c.address === "t-child-det")) break;
+      }
+      assert.ok(
+        parentAfterReattach?.children?.items?.some((c) => c.address === "t-child-det"),
+        "liveViews restores reattached child under tb-parent"
+      );
+
       // v1 client connects cleanly alongside v2 server & receives no liveViews
       const qjsWsCfg = JSON.parse(fs.readFileSync(qjsWsPath, "utf8"));
       const v1Hello = await rawWsProbe(qjsWsCfg.url, {

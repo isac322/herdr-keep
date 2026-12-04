@@ -8678,6 +8678,170 @@ console.log(
     sbView.close?.();
     hdrView.close?.();
     console.log("PASS (18): keep-subtabs, 3-button Cascade Settle confirm, Distilled V2 sidebar & hdr-reattach");
+
+    // QA-11: Clicking hdr-reattach on detached tab selects parent tab, hides hdr-reattach, and reveals child in keep-subtabs
+    {
+      const savedWsUi = host.wsMockActive;
+      const savedRpcUi = host.rpcHandler;
+      const savedSpacesUi = host.spaces;
+      const savedLayoutUi = host.layout;
+      let qa11HdrView = null;
+      let qa11SubView = null;
+      try {
+        host.wsMockActive = true;
+        host.layout = {
+          id: "root",
+          children: [
+            { id: "banner", hidden: true },
+            { id: "sub-tabs", hidden: true, content: { mod: "keep-subtabs" } },
+            { id: "active-tab", children: [] },
+          ],
+        };
+        host.spaces = [
+          {
+            id: "sp1",
+            name: "proj",
+            folder: "/tmp/proj-a",
+            machine: null,
+            tabs: [
+              { id: "tb-first", name: "1", active: false },
+              { id: "tb-parent", name: "Parent", active: false },
+              { id: "tb-det", name: "Detached", active: true },
+            ],
+          },
+        ];
+        host.panes = [
+          { pane: "p-f", tab: "tb-first", terminal: "t-f", cwd: "/tmp/proj-a" },
+          { pane: "p-p", tab: "tb-parent", terminal: "t-p", cwd: "/tmp/proj-a" },
+          { pane: "p-d", tab: "tb-det", terminal: "t-det", cwd: "/tmp/proj-a" },
+        ];
+        host.terminals = [
+          { address: "t-f", cwd: "/tmp/proj-a", status: "idle", state: "running" },
+          { address: "t-p", cwd: "/tmp/proj-a", status: "idle", state: "running" },
+          { address: "t-det", parent: "t-p", cwd: "/tmp/proj-a", status: "working", state: "running" },
+        ];
+        host.focused = { space: "sp1", tab: "tb-det", pane: "p-d" };
+        host.rpcHandler = async (method) => {
+          if (method === "state.snapshot") {
+            return {
+              local_core_id: "local-1",
+              machines: {
+                "local-1": {
+                  machine: null,
+                  head_seq: 1,
+                  projects: {},
+                  threads: {
+                    "tb-first": { id: "tb-first", spaceId: "sp1", title: "First" },
+                    "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                    "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                  },
+                  liveViews: {
+                    "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" },
+                  },
+                  git_cache: {},
+                  pr_cache: {},
+                  settings: {},
+                },
+              },
+              peers: [],
+            };
+          }
+          if (method === "thread.reattach_child") {
+            return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+          }
+          return { ok: true };
+        };
+        core.startDaemonSync(makeCx());
+        await new Promise((r) => setTimeout(r, 35));
+
+        const mountedHdr = mountView("keep-header");
+        qa11HdrView = mountedHdr.view;
+        const mountedSub = mountView("keep-subtabs");
+        qa11SubView = mountedSub.view;
+
+        const detHdrTree = qa11HdrView.render(mountedHdr.cx);
+        assert.ok(collectIds(detHdrTree).includes("hdr-reattach"), "hdr-reattach visible on detached tab");
+        host.runs.length = 0;
+        clickElement(detHdrTree, "hdr-reattach");
+        await new Promise((r) => setTimeout(r, 35));
+        assert.ok(
+          host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+          "clicking hdr-reattach selects tb-parent"
+        );
+
+        host.spaces = [
+          {
+            id: "sp1",
+            name: "proj",
+            folder: "/tmp/proj-a",
+            machine: null,
+            tabs: [
+              { id: "tb-first", name: "1", active: false },
+              { id: "tb-parent", name: "Parent", active: true },
+            ],
+          },
+        ];
+        host.panes = [
+          { pane: "p-f", tab: "tb-first", terminal: "t-f", cwd: "/tmp/proj-a" },
+          { pane: "p-p", tab: "tb-parent", terminal: "t-p", cwd: "/tmp/proj-a" },
+        ];
+        host.focused = { space: "sp1", tab: "tb-parent", pane: "p-p" };
+        host.pushWsEvent({
+          type: "event",
+          core_id: "local-1",
+          event: "live.updated",
+          data: {
+            machine: null,
+            threads: {
+              "tb-parent": {
+                tabId: "tb-parent",
+                ownStatus: "idle",
+                effectiveStatus: "working",
+                children: {
+                  total: 1,
+                  working: 1,
+                  attention: 0,
+                  failed: 0,
+                  items: [
+                    {
+                      address: "t-det",
+                      rootTabId: "tb-parent",
+                      name: "worker-det",
+                      agent: "codex",
+                      status: "working",
+                      termState: "running",
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        });
+        await new Promise((r) => setTimeout(r, 25));
+
+        host.runs.length = 0;
+        const parentHdrTree = qa11HdrView.render(mountedHdr.cx);
+        assert.equal(collectIds(parentHdrTree).includes("hdr-reattach"), false, "hdr-reattach absent on parent tab");
+        assert.ok(
+          host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
+          "sub-tabs layout node is shown on parent tab after reattach"
+        );
+        const parentSubTree = qa11SubView.render(mountedSub.cx);
+        assert.ok(
+          collectIds(parentSubTree).includes("subtab-child-0"),
+          "reattached child renders in keep-subtabs strip"
+        );
+        console.log("PASS QA-11: hdr-reattach selects parent tab and reveals child in keep-subtabs");
+      } finally {
+        qa11HdrView?.close?.();
+        qa11SubView?.close?.();
+        core.stopDaemonSync({ disconnect: true });
+        host.wsMockActive = savedWsUi;
+        host.rpcHandler = savedRpcUi;
+        host.spaces = savedSpacesUi;
+        host.layout = savedLayoutUi;
+      }
+    }
   } finally {
     host.terminals = savedTerminals;
     host.panes = savedPanes;
