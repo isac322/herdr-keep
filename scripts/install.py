@@ -1152,6 +1152,7 @@ def main() -> int:
     daemon_was_running = is_daemon_running(daemon_dest, daemon_env)
     skip_restart = args.no_restart_daemon or os.environ.get("HERDR_KEEP_NO_RESTART_DAEMON") == "1"
 
+    pending_durable_retire = False
     rollback = RollbackManager()
     try:
         rollback.track_dir(app_home)
@@ -1259,23 +1260,39 @@ def main() -> int:
             preview_rel_str = preview_rel.as_posix() if preview_rel is not None else None
             prev_preview = prev_ledger.get("layoutPreview")
             existing_durable = load_durable_preview_backup(app_home)
+            durable_path = existing_durable.get("path") if isinstance(existing_durable, dict) else None
+            backup_path = durable_preview_backup_path(app_home)
+
+            # Reconcile any pending durable backup on its recorded path before applying a different preview declaration.
+            if isinstance(durable_path, str) and is_canonical_rel_posix(durable_path) is not None and durable_path != preview_rel_str:
+                if restore_layout_preview_backup(app_home, durable_path, existing_durable, rollback):
+                    pending_durable_retire = True
+                if prev_preview == durable_path and preview_rel_str is not None and ledger_path.is_file():
+                    cleared = dict(prev_ledger)
+                    cleared.pop("layoutPreview", None)
+                    cleared.pop("layoutPreviewBackupFile", None)
+                    cleared.pop("layoutPreviewBackup", None)
+                    write_json_tracked(ledger_path, cleared, rollback)
+                    prev_preview = None
+                existing_durable = None
+
             prev_backup = existing_durable if existing_durable is not None else prev_ledger.get("layoutPreviewBackup")
             if isinstance(prev_preview, str) and prev_preview and prev_preview != preview_rel_str:
                 prev_posix = is_canonical_rel_posix(prev_preview)
                 if prev_posix is not None:
                     if restore_layout_preview_backup(app_home, prev_preview, prev_backup, rollback):
-                        remove_durable_preview_backup(app_home, rollback=rollback)
-                        existing_durable = None
+                        if existing_durable is not None and durable_path == prev_preview:
+                            pending_durable_retire = True
                     else:
                         old_preview_path = app_home / Path(*prev_posix.parts)
                         if old_preview_path.is_file() or old_preview_path.is_symlink():
                             rollback.snapshot_file(old_preview_path)
                             old_preview_path.unlink(missing_ok=True)
-            backup_path = durable_preview_backup_path(app_home)
             if preview_rel is not None:
                 dst_preview = app_home / preview_rel
                 if isinstance(existing_durable, dict) and existing_durable.get("path") == preview_rel_str:
                     # Preserve an already-persisted pre-upgrade backup (e.g., retry after interrupted upgrade).
+                    pending_durable_retire = False
                     ledger["layoutPreviewBackupFile"] = PREVIEW_BACKUP_REL
                     ledger.pop("layoutPreviewBackup", None)
                 elif prev_preview == preview_rel_str:
@@ -1283,6 +1300,7 @@ def main() -> int:
                         rollback.track_dir(backup_path.parent)
                         rollback.snapshot_file(backup_path)
                         write_owner_only_json_atomic(backup_path, prev_backup)
+                        pending_durable_retire = False
                         ledger["layoutPreviewBackupFile"] = PREVIEW_BACKUP_REL
                         ledger.pop("layoutPreviewBackup", None)
                     else:
@@ -1296,6 +1314,7 @@ def main() -> int:
                     rollback.track_dir(backup_path.parent)
                     rollback.snapshot_file(backup_path)
                     write_owner_only_json_atomic(backup_path, backup_payload)
+                    pending_durable_retire = False
                     ledger["layoutPreviewBackupFile"] = PREVIEW_BACKUP_REL
                     ledger.pop("layoutPreviewBackup", None)
                 elif dst_preview.is_file():
@@ -1307,6 +1326,7 @@ def main() -> int:
                     rollback.track_dir(backup_path.parent)
                     rollback.snapshot_file(backup_path)
                     write_owner_only_json_atomic(backup_path, backup_payload)
+                    pending_durable_retire = False
                     ledger["layoutPreviewBackupFile"] = PREVIEW_BACKUP_REL
                     ledger.pop("layoutPreviewBackup", None)
                 else:
@@ -1318,7 +1338,7 @@ def main() -> int:
                 ledger["layoutPreview"] = preview_rel_str
             else:
                 if existing_durable is not None:
-                    remove_durable_preview_backup(app_home, rollback=rollback)
+                    pending_durable_retire = True
                 ledger.pop("layoutPreview", None)
                 ledger.pop("layoutPreviewBackupFile", None)
                 ledger.pop("layoutPreviewBackup", None)
@@ -1635,6 +1655,8 @@ def main() -> int:
                 )
 
         write_json_tracked(ledger_path, ledger, rollback)
+        if pending_durable_retire:
+            remove_durable_preview_backup(app_home)
     except BaseException as exc:
         rollback.rollback()
         print(f"ERROR: install failed and rolled back cleanly: {exc}", file=sys.stderr)

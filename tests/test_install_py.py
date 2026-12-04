@@ -495,6 +495,96 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(un_win.returncode, 0, un_win.stderr)
 
+    def test_uninstall_retains_backup_across_mid_uninstall_theme_failure(self):
+        import shutil as _shutil
+
+        user_svg_bytes = b"<svg><!-- mid-uninstall retry svg --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(user_svg_bytes)
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Force uninstall to fail right after preview restoration by turning themes/keep.json into a non-empty dir
+        theme_file = self.app_home / "themes" / "keep.json"
+        theme_file.unlink()
+        theme_file.mkdir(parents=True, exist_ok=True)
+        (theme_file / "keepalive").write_text("x", encoding="utf-8")
+
+        fail_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertNotEqual(fail_un.returncode, 0)
+        # User SVG was restored AND durable backup remains intact until ownership release completes
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
+        # Clear the obstructing directory and retry uninstall
+        _shutil.rmtree(theme_file)
+        ok_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(ok_un.returncode, 0, ok_un.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
+    def test_interrupted_upgrade_retried_without_preview_restores_pending_backup(self):
+        import base64
+        import shutil as _shutil
+
+        staged_repo = self.root / "staged-repo"
+        _shutil.copytree(
+            REPO_ROOT,
+            staged_repo,
+            ignore=_shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        # Drop `preview` from the layout in the staged repo
+        layout_path = staged_repo / "layouts" / "keep.json"
+        layout_data = json.loads(layout_path.read_text(encoding="utf-8"))
+        layout_data.pop("preview", None)
+        layout_path.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        user_svg_bytes = b"<svg><!-- pending backup before no-preview retry --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+
+        inst = load_install_module()
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(user_svg_bytes).decode("ascii"),
+                "mode": 0o600,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        retry_proc = run_script(
+            staged_repo / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(retry_proc.returncode, 0, retry_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        self.assertFalse(backup_file.exists())
+
     def test_untracked_preview_survives_uninstall_with_legacy_or_missing_ledger(self):
         user_svg_bytes = b"<svg><!-- untracked user svg --></svg>\n"
         preview_path = self.app_home / "layouts" / "keep.svg"

@@ -177,6 +177,7 @@ def main() -> int:
             if isinstance(durable_path, str) and durable_path:
                 preview_rel = durable_path
 
+        retire_preview_backup = False
         if preview_rel is not None:
             posix_rel = is_canonical_rel_posix(preview_rel)
             if posix_rel is not None:
@@ -187,11 +188,19 @@ def main() -> int:
                     else ledger.get("layoutPreviewBackup")
                 )
                 if restore_layout_preview_backup(app_home, preview_rel, backup):
-                    remove_durable_preview_backup(app_home)
+                    retire_preview_backup = isinstance(durable_backup, dict)
                 elif ledger_preview == preview_rel:
                     target_preview.unlink(missing_ok=True)
         for theme_name in theme_names:
             (app_home / "themes" / f"{theme_name}.json").unlink(missing_ok=True)
+
+        if retire_preview_backup:
+            # Release preview ownership in the ledger before deleting the durable recovery record.
+            for k in ("layoutPreview", "layoutPreviewBackup", "layoutPreviewBackupFile"):
+                ledger.pop(k, None)
+            if ledger_path.is_file():
+                write_json(ledger_path, ledger)
+            remove_durable_preview_backup(app_home)
 
     shutil.rmtree(app_home / "agent-hooks" / "claude-plugin", ignore_errors=True)
     hooks_dir = app_home / "agent-hooks"

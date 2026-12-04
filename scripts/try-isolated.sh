@@ -11,6 +11,7 @@ NO_BUILD=0
 NO_PRESTART_DAEMON=0
 KEEP_SANDBOX=0
 PREBUILT_BIN=""
+APP_BIN=""
 
 usage() {
   cat <<'EOF'
@@ -26,6 +27,7 @@ Options:
                            keep-header may still auto-start an installed daemon from PATH
                            inside the isolated sandbox HOME
   --prebuilt-bin <path>    Use a specific schema-compatible herdr-keepd binary
+  --app-bin <path>         Use a specific native herdr-app binary or macOS .app executable
   --keep-sandbox           Preserve temp sandbox dir after exit for inspection
   -h, --help               Show this help
 EOF
@@ -52,6 +54,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --prebuilt-bin=*)
       PREBUILT_BIN="${1#*=}"
+      shift
+      ;;
+    --app-bin)
+      [[ $# -ge 2 ]] || { echo "ERROR: --app-bin requires a path" >&2; exit 2; }
+      APP_BIN="$2"
+      shift 2
+      ;;
+    --app-bin=*)
+      APP_BIN="${1#*=}"
       shift
       ;;
     -h|--help)
@@ -105,7 +116,26 @@ for cmd in herdr-app hc python3 git; do
   fi
 done
 
-HERDR_VER_OUT="$(herdr-app --version 2>/dev/null || true)"
+resolve_cli_bin() {
+  python3 - "$1" <<'PY'
+import os, shutil, sys
+raw = os.path.expanduser(sys.argv[1])
+has_sep = (os.sep in raw) or (os.altsep and os.altsep in raw)
+resolved = os.path.abspath(raw) if has_sep else (shutil.which(raw) or os.path.abspath(raw))
+print(resolved)
+PY
+}
+
+RESOLVED_APP_BIN=""
+if [[ -n "$APP_BIN" ]]; then
+  RESOLVED_APP_BIN="$(resolve_cli_bin "$APP_BIN")"
+  if [[ ! -x "$RESOLVED_APP_BIN" ]]; then
+    echo "ERROR: --app-bin is not executable: $APP_BIN (resolved: $RESOLVED_APP_BIN)" >&2
+    exit 1
+  fi
+fi
+
+HERDR_VER_OUT="$("${RESOLVED_APP_BIN:-herdr-app}" --version 2>/dev/null || true)"
 HERDR_VER="$(echo "$HERDR_VER_OUT" | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n1)"
 echo "herdr-app: ${HERDR_VER_OUT:-unknown}"
 if [[ -n "$HERDR_VER" ]]; then
@@ -171,14 +201,7 @@ RESOLVED_DAEMON_BIN=""
 if [[ "$NO_PRESTART_DAEMON" -eq 0 ]]; then
   if [[ -n "$PREBUILT_BIN" ]]; then
     # Resolve explicit path or bare PATH name before validating executable and schema.
-    RESOLVED_PREBUILT="$(python3 - "$PREBUILT_BIN" <<'PY'
-import os, shutil, sys
-raw = os.path.expanduser(sys.argv[1])
-has_sep = (os.sep in raw) or (os.altsep and os.altsep in raw)
-resolved = os.path.abspath(raw) if has_sep else (shutil.which(raw) or os.path.abspath(raw))
-print(resolved)
-PY
-)"
+    RESOLVED_PREBUILT="$(resolve_cli_bin "$PREBUILT_BIN")"
     if [[ ! -x "$RESOLVED_PREBUILT" ]]; then
       echo "ERROR: --prebuilt-bin is not executable: $PREBUILT_BIN (resolved: $RESOLVED_PREBUILT)" >&2
       exit 1
@@ -299,19 +322,26 @@ mkdir -p \
 # Suppress zsh's first-run interactive wizard when opening a fresh sandbox terminal.
 : > "$FAKE_HOME/.zshrc"
 
-# Create a clean git repo inside the sandbox without inheriting caller GIT_* repo overrides.
+# Create a clean git repo inside the sandbox independent of caller repository selectors, config, templates, or signing.
+EMPTY_GIT_TMPL="$SANDBOX/git-empty-template"
+mkdir -p "$EMPTY_GIT_TMPL"
 (
   cd "$SAMPLE_REPO"
   unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
         GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX \
-        GIT_SUPER_PREFIX GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT \
-        GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
-  git init -q -b main
-  git config user.name "Herdr Keep Sandbox"
-  git config user.email "sandbox@example.invalid"
+        GIT_SUPER_PREFIX GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+  export HOME="$FAKE_HOME"
+  export XDG_CONFIG_HOME="$FAKE_HOME/.config"
+  export GIT_CONFIG_NOSYSTEM=1
+  export GIT_CONFIG_GLOBAL=/dev/null
+  export GIT_CONFIG_SYSTEM=/dev/null
+  export GIT_TEMPLATE_DIR="$EMPTY_GIT_TMPL"
+  git init -q --template="$EMPTY_GIT_TMPL" -b main
+  git -c commit.gpgsign=false -c tag.gpgsign=false config user.name "Herdr Keep Sandbox"
+  git -c commit.gpgsign=false -c tag.gpgsign=false config user.email "sandbox@example.invalid"
   printf '# Sample Sandbox Repo\n\nSafe to edit or discard.\n' > README.md
   git add README.md
-  git commit -q -m "chore: initial sandbox commit"
+  git -c commit.gpgsign=false -c tag.gpgsign=false commit -q -m "chore: initial sandbox commit"
 )
 
 # Isolate herdr-core / herdr-keepd / herdr-app / HOME+XDG while keeping display server vars intact.
@@ -394,58 +424,99 @@ if [[ "$NO_PRESTART_DAEMON" -eq 0 ]]; then
     "$SANDBOX_DAEMON_BIN" serve --session default >/dev/null 2>&1 &
     DAEMON_PID=$!
     WS_JSON="$FAKE_HOME/.local/state/herdr-keepd/default/ws.json"
+    DAEMON_READY=0
     for _ in $(seq 1 50); do
-      [[ -f "$WS_JSON" ]] && break
+      if [[ -f "$WS_JSON" ]] && "$SANDBOX_DAEMON_BIN" status --session default --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("running") and (d.get("ws") or {}).get("port") else 1)' 2>/dev/null; then
+        DAEMON_READY=1
+        break
+      fi
       kill -0 "$DAEMON_PID" 2>/dev/null || break
       sleep 0.1
     done
-    if [[ ! -f "$WS_JSON" ]]; then
-      echo "ERROR: isolated herdr-keepd did not create $WS_JSON" >&2
+    if [[ "$DAEMON_READY" -ne 1 ]]; then
+      echo "ERROR: isolated herdr-keepd did not become ready at $WS_JSON" >&2
       exit 1
     fi
-    STATUS_JSON="$("$SANDBOX_DAEMON_BIN" status --session default --json 2>/dev/null || true)"
-    python3 - "$STATUS_JSON" <<'PY'
+    # Stream status JSON via stdin into python3 -c so ws.json credentials never enter stdout or argv.
+    "$SANDBOX_DAEMON_BIN" status --session default --json 2>/dev/null | python3 -c '
 import json, sys
-d = json.loads(sys.argv[1]) if sys.argv[1].strip() else {}
+d = json.load(sys.stdin)
 ws = d.get("ws") or {}
+if not d.get("running"):
+    raise SystemExit("ERROR: isolated herdr-keepd reported running=False")
 print(
-    f"herdr-keepd ready: running={bool(d.get('running'))}, "
-    f"version={d.get('version')}, pid={d.get('pid')}, "
-    f"session={d.get('session')}, port={ws.get('port')}"
+    f"herdr-keepd ready: running={bool(d.get('\''running'\''))}, "
+    f"version={d.get('\''version'\'')}, pid={d.get('\''pid'\'')}, "
+    f"session={d.get('\''session'\'')}, port={ws.get('\''port'\'')}"
 )
-PY
+'
   else
     echo "WARN: herdr-keepd unavailable; continuing without prestarted sandbox daemon." >&2
   fi
 fi
 
-# 5. Keep herdr-app's self-update target inside the sandbox (never point at the real install dir).
+# 5. Keep herdr-app's self-update target inside the sandbox (resolve wrappers cleanly or fail closed).
 prepare_sandbox_herdr_app() {
-  local raw_bin real_bin real_dir
-  raw_bin="$(command -v herdr-app)"
+  local raw_bin real_bin
+  raw_bin="${RESOLVED_APP_BIN:-$(command -v herdr-app)}"
   real_bin="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$raw_bin")"
-  real_dir="$(dirname "$real_bin")"
 
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    if [[ "$real_bin" == *.app/Contents/MacOS/* ]]; then
-      local app_bundle rel_exe
-      app_bundle="${real_bin%/Contents/MacOS/*}"
-      rel_exe="${real_bin#${app_bundle}/}"
-      cp -cR "$app_bundle" "$SANDBOX/Herdr.app" 2>/dev/null || cp -R "$app_bundle" "$SANDBOX/Herdr.app"
-      echo "$SANDBOX/Herdr.app/$rel_exe"
-      return 0
+  local candidate="$real_bin"
+  # If a wrapper script (#!) delegates via exec, resolve the wrapped target executable once.
+  if python3 -c 'import sys; sys.exit(0 if open(sys.argv[1],"rb").read(2)==b"#!" else 1)' "$candidate"; then
+    local wrapped
+    wrapped="$(python3 - "$candidate" <<'PY'
+import os, re, shlex, sys
+text = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
+target = ""
+for line in text.splitlines():
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    if re.search(r'(^|[;&|]\s*)exec\b', s):
+        try:
+            tokens = shlex.split(s)
+        except ValueError:
+            continue
+        if "exec" in tokens:
+            idx = tokens.index("exec") + 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] == "-a" and idx + 1 < len(tokens):
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < len(tokens) and os.path.isabs(tokens[idx]) and os.path.isfile(tokens[idx]):
+                target = os.path.realpath(tokens[idx])
+                break
+print(target)
+PY
+)"
+    if [[ -n "$wrapped" && -x "$wrapped" ]]; then
+      candidate="$wrapped"
+    else
+      echo "ERROR: herdr-app resolved to a shell wrapper ($real_bin) whose target executable could not be isolated; pass --app-bin /path/to/native/herdr-app." >&2
+      return 1
     fi
   fi
 
-  # Copy native binaries (without herdr-app.svg) so find_root() returns None and updates cannot target the real install.
-  if python3 -c 'import sys; data=open(sys.argv[1],"rb").read(2); sys.exit(1 if data==b"#!" else 0)' "$real_bin"; then
-    cp -f "$real_bin" "$SANDBOX_BIN_DIR/herdr-app"
+  if [[ "$(uname -s)" == "Darwin" && "$candidate" == *.app/Contents/MacOS/* ]]; then
+    local app_bundle rel_exe
+    app_bundle="${candidate%/Contents/MacOS/*}"
+    rel_exe="${candidate#${app_bundle}/}"
+    cp -cR "$app_bundle" "$SANDBOX/Herdr.app" 2>/dev/null || cp -R "$app_bundle" "$SANDBOX/Herdr.app"
+    echo "$SANDBOX/Herdr.app/$rel_exe"
+    return 0
+  fi
+
+  if python3 -c 'import sys; data=open(sys.argv[1],"rb").read(2); sys.exit(1 if data==b"#!" else 0)' "$candidate"; then
+    cp -f "$candidate" "$SANDBOX_BIN_DIR/herdr-app"
     chmod +x "$SANDBOX_BIN_DIR/herdr-app" 2>/dev/null || true
     echo "$SANDBOX_BIN_DIR/herdr-app"
     return 0
   fi
 
-  echo "$real_bin"
+  echo "ERROR: herdr-app executable ($candidate) is still a script wrapper; pass --app-bin /path/to/native/herdr-app." >&2
+  return 1
 }
 
 SANDBOX_HERDR_APP="$(prepare_sandbox_herdr_app)"
@@ -460,7 +531,7 @@ cat <<EOF
   HC_SOCKET      : $CORE_SOCK
   SAMPLE_REPO    : $SAMPLE_REPO
   Cleanup        : automatic on window close / Ctrl+C
-  Force cleanup  : env -u HC_TERMINAL_ID -u HC_TERMINAL_SOCKET -u HC_SCOPE HC_SOCKET="$CORE_SOCK" HOME="$FAKE_HOME" XDG_STATE_HOME="$FAKE_HOME/.local/state" HC_SESSION="$SANDBOX_SESSION" sh -c 'kill "\$1" 2>/dev/null || true; hc server stop 2>/dev/null || true' _ "${DAEMON_PID:-}" && rm -rf "$SANDBOX"
+  Force cleanup  : env -u HC_TERMINAL_ID -u HC_TERMINAL_SOCKET -u HC_SCOPE HOME="$FAKE_HOME" XDG_STATE_HOME="$FAKE_HOME/.local/state" HC_SESSION="$SANDBOX_SESSION" HC_SOCKET="$CORE_SOCK" sh -c 'if [ -x "\$1" ]; then "\$1" stop --session default >/dev/null 2>&1 || true; fi; hc server stop >/dev/null 2>&1 || true; rm -rf "\$2"' _ "${SANDBOX_DAEMON_BIN:-}" "$SANDBOX"
 
 EOF
 
