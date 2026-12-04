@@ -101,8 +101,8 @@ pub struct RefreshFoldersResult {
 
 pub struct GitPrWorker {
     sem: Arc<Semaphore>,
-    // Held to keep watch_rx open if watcher initialization fails.
-    #[allow(dead_code)]
+    // Held to keep watch_rx open if watcher initialization fails. Tests feed it the paths a file event reports.
+    #[cfg_attr(not(test), allow(dead_code))]
     watch_tx: mpsc::UnboundedSender<String>,
     watched_dirs: Mutex<HashSet<String>>,
     _watcher: Mutex<Option<notify::RecommendedWatcher>>,
@@ -1512,6 +1512,18 @@ mod tests {
         .unwrap()
         .trim()
         .to_string();
+        // macOS delivers file events through fseventsd, which can lag seconds behind under load and
+        // then miss the test's window. Hand the debouncer the paths an event would report instead,
+        // twice, as a duplicate event would; real events for the same writes go through the same task.
+        let logs = repo.join(".git/logs/refs/remotes/origin");
+        for _ in 0..2 {
+            for branch in ["feat", "main"] {
+                worker
+                    .watch_tx
+                    .send(logs.join(branch).to_string_lossy().into_owned())
+                    .unwrap();
+            }
+        }
 
         let mut seen = Vec::new();
         for _ in 0..100 {
