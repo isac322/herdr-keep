@@ -761,11 +761,6 @@ impl CoreClient {
         *self.snapshot.write().await = Arc::new(next);
     }
 
-    #[cfg(test)]
-    pub(crate) async fn reset_rpc_conn_for_test(&self) {
-        *self.rpc_conn.lock().await = None;
-    }
-
     async fn call_rpc_with_core_check(
         &self,
         expected_core_id: Option<&str>,
@@ -777,22 +772,34 @@ impl CoreClient {
             let mut guard = self.rpc_conn.lock().await;
             // Take ownership before awaiting so an external future abort drops the socket cleanly instead of
             // leaving a half-read/half-written stream in `self.rpc_conn`.
-            let mut conn = match guard.take() {
-                Some(c) => c,
-                None => RpcConn::connect(&self.sock_path)
-                    .await
-                    .map_err(ScopedCallError::Transport)?,
+            let (mut conn, was_cached) = match guard.take() {
+                Some(c) => (c, true),
+                None => (
+                    RpcConn::connect(&self.sock_path)
+                        .await
+                        .map_err(ScopedCallError::Transport)?,
+                    false,
+                ),
             };
-            let conn_cid = conn.core_id().map(str::to_string);
             if let Some(expected) = expected_core_id {
-                if conn_cid.as_deref() != Some(expected) {
-                    *guard = Some(conn);
-                    return Err(ScopedCallError::CoreMismatch {
-                        expected: expected.to_string(),
-                        actual: conn_cid,
-                    });
+                if conn.core_id() != Some(expected) {
+                    if was_cached {
+                        drop(conn);
+                        conn = RpcConn::connect(&self.sock_path)
+                            .await
+                            .map_err(ScopedCallError::Transport)?;
+                    }
+                    if conn.core_id() != Some(expected) {
+                        let actual = conn.core_id().map(str::to_string);
+                        *guard = Some(conn);
+                        return Err(ScopedCallError::CoreMismatch {
+                            expected: expected.to_string(),
+                            actual,
+                        });
+                    }
                 }
             }
+            let conn_cid = conn.core_id().map(str::to_string);
             match conn.call(method, params.clone()).await {
                 Ok(val) => {
                     *guard = Some(conn);
@@ -1264,7 +1271,18 @@ impl CoreClient {
         ))
     }
 
-    pub async fn terminal_run(&self, opts: TerminalRunOpts) -> Result<String, String> {
+    #[cfg(test)]
+    pub(crate) async fn terminal_run(&self, opts: TerminalRunOpts) -> Result<String, String> {
+        self.terminal_run_with_core(opts, None)
+            .await
+            .map(|(tid, _)| tid)
+    }
+
+    pub async fn terminal_run_with_core(
+        &self,
+        opts: TerminalRunOpts,
+        expected_core_id: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
         let mut params = serde_json::Map::new();
         if let Some(ref argv) = opts.argv {
             if !argv.is_empty() {
@@ -1301,7 +1319,16 @@ impl CoreClient {
             }
         }
 
-        let res = self.call_rpc("terminal.run", Value::Object(params)).await?;
+        let (conn_cid, res) = self
+            .call_rpc_with_core_check(expected_core_id, "terminal.run", Value::Object(params))
+            .await
+            .map_err(|e| match e {
+                ScopedCallError::CoreMismatch { expected, actual } => {
+                    CoreScopedRpcError::CoreMismatch { expected, actual }.to_string()
+                }
+                ScopedCallError::Transport(msg)
+                | ScopedCallError::Protocol { message: msg, .. } => msg,
+            })?;
         let address = res
             .get("terminal")
             .and_then(|v| v.as_str())
@@ -1365,7 +1392,7 @@ impl CoreClient {
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
             address: address.clone(),
         });
-        Ok(address)
+        Ok((address, conn_cid))
     }
 
     pub async fn list_machines(&self) -> Result<Vec<Value>, String> {

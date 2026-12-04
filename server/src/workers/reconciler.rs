@@ -3578,111 +3578,128 @@ async fn cleanup_spawned_after_doc_update_err(
     store: &Store,
     core_client: &CoreClient,
     tab_id: &str,
-    spawned_tids: &[String],
+    spawned_terms: &[(String, Option<String>)],
     err: &crate::core_client::DocUpdateError,
 ) {
-    if spawned_tids.is_empty() {
+    if spawned_terms.is_empty() {
         return;
     }
     let snap = core_client.snapshot().await;
-    let doc_res = core_client
-        .referenced_doc_terminals_with_core(snap.core_id.as_deref())
-        .await;
-    match err {
-        crate::core_client::DocUpdateError::Definitive(_) => match doc_res {
-            Ok((conn_cid, _, referenced)) => {
-                let owner_cid = snap.core_id.clone().or(conn_cid);
-                let orphaned: Vec<String> = spawned_tids
-                    .iter()
-                    .filter(|tid| !referenced.contains(tid.as_str()))
-                    .cloned()
-                    .collect();
-                if !orphaned.is_empty() {
-                    let failed = kill_and_rm_terminals_returning_failed(
-                        core_client,
-                        Some(&snap),
-                        &orphaned,
-                        owner_cid.as_deref(),
-                    )
-                    .await;
-                    persist_deferred_orphan_cleanup(store, core_client, None, owner_cid, failed);
+    let mut by_owner: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+    for (tid, owner_cid) in spawned_terms {
+        by_owner
+            .entry(owner_cid.clone())
+            .or_default()
+            .push(tid.clone());
+    }
+    for (owner_cid, tids) in by_owner {
+        let doc_res = core_client
+            .referenced_doc_terminals_with_core(owner_cid.as_deref())
+            .await;
+        match err {
+            crate::core_client::DocUpdateError::Definitive(_) => match doc_res {
+                Ok((conn_cid, _, referenced)) => {
+                    let effective_owner = owner_cid.clone().or(conn_cid);
+                    let orphaned: Vec<String> = tids
+                        .iter()
+                        .filter(|tid| !referenced.contains(tid.as_str()))
+                        .cloned()
+                        .collect();
+                    if !orphaned.is_empty() {
+                        let failed = kill_and_rm_terminals_returning_failed(
+                            core_client,
+                            Some(&snap),
+                            &orphaned,
+                            effective_owner.as_deref(),
+                        )
+                        .await;
+                        persist_deferred_orphan_cleanup(
+                            store,
+                            core_client,
+                            None,
+                            effective_owner,
+                            failed,
+                        );
+                    }
                 }
-            }
-            Err(doc_err) => {
-                tracing::warn!(
-                    tab_id,
-                    %doc_err,
-                    "retaining spawned terminals for retry because authoritative doc could not be read"
-                );
-                persist_deferred_orphan_cleanup(
-                    store,
-                    core_client,
-                    None,
-                    snap.core_id.clone(),
-                    spawned_tids.to_vec(),
-                );
-            }
-        },
-        crate::core_client::DocUpdateError::Uncertain {
-            pre_write_version, ..
-        } => match doc_res {
-            Ok((conn_cid, Some(observed_ver), referenced)) if observed_ver > *pre_write_version => {
-                let owner_cid = snap.core_id.clone().or(conn_cid);
-                let orphaned: Vec<String> = spawned_tids
-                    .iter()
-                    .filter(|tid| !referenced.contains(tid.as_str()))
-                    .cloned()
-                    .collect();
-                if !orphaned.is_empty() {
-                    let failed = kill_and_rm_terminals_returning_failed(
-                        core_client,
-                        Some(&snap),
-                        &orphaned,
-                        owner_cid.as_deref(),
-                    )
-                    .await;
-                    persist_deferred_orphan_cleanup(store, core_client, None, owner_cid, failed);
+                Err(doc_err) => {
+                    tracing::warn!(
+                        tab_id,
+                        %doc_err,
+                        "retaining spawned terminals for retry because authoritative doc could not be read"
+                    );
+                    persist_deferred_orphan_cleanup(store, core_client, None, owner_cid, tids);
                 }
-            }
-            Ok((conn_cid, observed_ver, referenced)) => {
-                let owner_cid = snap.core_id.clone().or(conn_cid);
-                let remaining: Vec<String> = spawned_tids
-                    .iter()
-                    .filter(|tid| !referenced.contains(tid.as_str()))
-                    .cloned()
-                    .collect();
-                if !remaining.is_empty() {
+            },
+            crate::core_client::DocUpdateError::Uncertain {
+                pre_write_version, ..
+            } => match doc_res {
+                Ok((conn_cid, Some(observed_ver), referenced))
+                    if observed_ver > *pre_write_version =>
+                {
+                    let effective_owner = owner_cid.clone().or(conn_cid);
+                    let orphaned: Vec<String> = tids
+                        .iter()
+                        .filter(|tid| !referenced.contains(tid.as_str()))
+                        .cloned()
+                        .collect();
+                    if !orphaned.is_empty() {
+                        let failed = kill_and_rm_terminals_returning_failed(
+                            core_client,
+                            Some(&snap),
+                            &orphaned,
+                            effective_owner.as_deref(),
+                        )
+                        .await;
+                        persist_deferred_orphan_cleanup(
+                            store,
+                            core_client,
+                            None,
+                            effective_owner,
+                            failed,
+                        );
+                    }
+                }
+                Ok((conn_cid, observed_ver, referenced)) => {
+                    let effective_owner = owner_cid.clone().or(conn_cid);
+                    let remaining: Vec<String> = tids
+                        .iter()
+                        .filter(|tid| !referenced.contains(tid.as_str()))
+                        .cloned()
+                        .collect();
+                    if !remaining.is_empty() {
+                        tracing::warn!(
+                            tab_id,
+                            pre_write_version,
+                            ?observed_ver,
+                            "retaining spawned terminals for retry until Core advances past pre_write_version"
+                        );
+                        persist_deferred_orphan_cleanup(
+                            store,
+                            core_client,
+                            Some(*pre_write_version),
+                            effective_owner,
+                            remaining,
+                        );
+                    }
+                }
+                Err(doc_err) => {
                     tracing::warn!(
                         tab_id,
                         pre_write_version,
-                        ?observed_ver,
-                        "retaining spawned terminals for retry until Core advances past pre_write_version"
+                        %doc_err,
+                        "retaining spawned terminals for retry because authoritative doc could not be read"
                     );
                     persist_deferred_orphan_cleanup(
                         store,
                         core_client,
                         Some(*pre_write_version),
                         owner_cid,
-                        remaining,
+                        tids,
                     );
                 }
-            }
-            Err(doc_err) => {
-                tracing::warn!(
-                    tab_id,
-                    pre_write_version,
-                    %doc_err,
-                    "retaining spawned terminals for retry because authoritative doc could not be read"
-                );
-                persist_deferred_orphan_cleanup(
-                    store,
-                    core_client,
-                    Some(*pre_write_version),
-                    snap.core_id.clone(),
-                    spawned_tids.to_vec(),
-                );
-            }
-        },
+            },
+        }
     }
 }
 
@@ -3712,8 +3729,9 @@ pub(crate) async fn flush_deferred_orphan_cleanups_batch(
     {
         return OrphanFlushOutcome::PendingWait;
     }
-    let Ok((live_core_id, observed_ver, referenced)) =
-        core_client.referenced_doc_terminals_with_core(None).await
+    let Ok((live_core_id, observed_ver, referenced)) = core_client
+        .referenced_doc_terminals_with_core(snap.core_id.as_deref())
+        .await
     else {
         return OrphanFlushOutcome::PendingWait;
     };
@@ -5028,23 +5046,48 @@ pub async fn resume_local_thread_locked(
 
     // Stage 2: Spawn terminals (keep: true, rm: false) WITHOUT pre-attach herdr.space/herdr.tab
     // or sticky keep.agent labels so herdr-app never auto-adopts before doc CAS lands (F-11).
-    let mut spawned_tids: Vec<String> = Vec::with_capacity(slot_snaps.len());
+    let mut spawned_terms: Vec<(String, Option<String>)> = Vec::with_capacity(slot_snaps.len());
+    let mut spawn_core_id: Option<String> = None;
     for slot_snap in &slot_snaps {
         let argv = build_resume_command(slot_snap, app_home);
         match core_client
-            .terminal_run(TerminalRunOpts {
-                argv: Some(argv),
-                cwd: Some(slot_snap.cwd.clone()),
-                keep: true,
-                rm: false,
-                labels: BTreeMap::new(),
-                ..Default::default()
-            })
+            .terminal_run_with_core(
+                TerminalRunOpts {
+                    argv: Some(argv),
+                    cwd: Some(slot_snap.cwd.clone()),
+                    keep: true,
+                    rm: false,
+                    labels: BTreeMap::new(),
+                    ..Default::default()
+                },
+                spawn_core_id.as_deref(),
+            )
             .await
         {
-            Ok(tid) => spawned_tids.push(tid),
+            Ok((tid, conn_cid)) => {
+                if spawn_core_id.is_none() {
+                    spawn_core_id = conn_cid.clone();
+                }
+                spawned_terms.push((tid, conn_cid));
+            }
             Err(e) => {
-                kill_and_rm_terminals(core_client, None, &spawned_tids).await;
+                let mut by_owner: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+                for (tid, owner_cid) in &spawned_terms {
+                    by_owner
+                        .entry(owner_cid.clone())
+                        .or_default()
+                        .push(tid.clone());
+                }
+                for (owner_cid, tids) in by_owner {
+                    let failed = kill_and_rm_terminals_returning_failed(
+                        core_client,
+                        None,
+                        &tids,
+                        owner_cid.as_deref(),
+                    )
+                    .await;
+                    persist_deferred_orphan_cleanup(store, core_client, None, owner_cid, failed);
+                }
                 return Err(check_core_disconnect_err(
                     core_client.snapshot().await.connected,
                     e,
@@ -5052,6 +5095,7 @@ pub async fn resume_local_thread_locked(
             }
         }
     }
+    let spawned_tids: Vec<String> = spawned_terms.iter().map(|(tid, _)| tid.clone()).collect();
 
     // Stage 3: Atomically swap keep-dormant -> live panes (or recreate space+tab for F-06) via doc CAS.
     let layout_opt = merged.pane_layout.clone();
@@ -5170,7 +5214,7 @@ pub async fn resume_local_thread_locked(
         .await;
 
     if let Err(e) = doc_res {
-        cleanup_spawned_after_doc_update_err(store, core_client, tab_id, &spawned_tids, &e).await;
+        cleanup_spawned_after_doc_update_err(store, core_client, tab_id, &spawned_terms, &e).await;
         return Err(check_core_disconnect_err(
             core_client.snapshot().await.connected,
             e.into_message(),
@@ -7929,7 +7973,7 @@ mod tests {
             let mut g = mock.state.lock().unwrap();
             g.doc_version = 1;
         }
-        let spawned = vec!["t-spawn-unc".to_string()];
+        let spawned = vec![("t-spawn-unc".to_string(), None)];
         let err = crate::core_client::DocUpdateError::Uncertain {
             pre_write_version: 1,
             message: "EOF from herdr-core".into(),
@@ -8336,18 +8380,58 @@ mod tests {
             "terminal.rm must NOT be issued against Core B connection: {calls:?}"
         );
 
-        // Once Core A is reachable again on a fresh connection, cleanup proceeds and clears entry.
+        // Once Core A is reachable again on the endpoint (even while Core B's stale socket
+        // was cached), snapshot core_id causes automatic reconnect to Core A without manual reset.
         {
             let mut st = mock.state.lock().unwrap();
             st.hello_core_id = "core-a".into();
             st.fail_rm_terminals.clear();
         }
-        core_client.reset_rpc_conn_for_test().await;
         assert_eq!(
             flush_deferred_orphan_cleanups_batch(&store, &core_client, 4).await,
             OrphanFlushOutcome::Idle
         );
         assert!(!store.has_deferred_orphan_cleanups());
         assert!(!mock.state.lock().unwrap().terminals.contains_key("t-swap"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_spawned_after_doc_update_err_preserves_spawning_core_owner_when_snapshot_switches(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [] }),
+            Vec::new(),
+        );
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.hello_core_id = "core-b".into();
+            st.fail_rm_terminals
+                .insert("t-from-a".into(), "terminal not found".into());
+        }
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                connected: true,
+                core_id: Some("core-b".into()),
+                ..Default::default()
+            })
+            .await;
+
+        let spawned_terms = vec![("t-from-a".to_string(), Some("core-a".to_string()))];
+        let err = crate::core_client::DocUpdateError::Definitive("tab vanished".into());
+        cleanup_spawned_after_doc_update_err(&store, &core_client, "tb-1", &spawned_terms, &err)
+            .await;
+
+        let calls = mock.state.lock().unwrap().calls.clone();
+        assert!(
+            !calls.iter().any(|(m, _)| m == "terminal.rm"),
+            "terminal.rm must NOT run against Core B for a terminal spawned on Core A: {calls:?}"
+        );
+        let persisted = store.list_deferred_orphan_cleanups().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].core_id.as_deref(), Some("core-a"));
+        assert_eq!(persisted[0].tids, vec!["t-from-a".to_string()]);
     }
 }
