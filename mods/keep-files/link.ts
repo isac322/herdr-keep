@@ -7,9 +7,17 @@ import { FILE_LINK_REQUEST_KEY, resolveFileLink } from "../../src/keep_links.ts"
 interface LayoutNode {
   id?: string;
   type?: string;
+  active?: string;
   hidden?: boolean;
   content?: { mod?: string };
   children?: LayoutNode[];
+}
+
+function stackActiveChild(node: LayoutNode): LayoutNode | null {
+  const kids = node.children || [];
+  if (kids.length === 0) return null;
+  if (node.active) return kids.find((c) => c?.id === node.active) || null;
+  return kids[0] || null;
 }
 
 function findVisibleNode(
@@ -20,7 +28,9 @@ function findVisibleNode(
   if (!node || typeof node !== "object") return null;
   if (node.id === id) return allowTargetHidden || node.hidden !== true ? node : null;
   if (node.hidden === true) return null;
-  for (const child of node.children || []) {
+  const branch =
+    node.type === "stack" ? [stackActiveChild(node)].filter((c): c is LayoutNode => Boolean(c)) : node.children || [];
+  for (const child of branch) {
     const hit = findVisibleNode(child, id, allowTargetHidden);
     if (hit) return hit;
   }
@@ -34,7 +44,11 @@ export async function handleLink(click: LinkClick): Promise<"handled" | "pass"> 
   let panelBody: LayoutNode | null = null;
   if (panel?.id === "panel-body") panelBody = panel.hidden !== true ? panel : null;
   else if (panel) {
-    for (const child of panel.children || []) {
+    const panelChildren =
+      panel.type === "stack"
+        ? [stackActiveChild(panel)].filter((c): c is LayoutNode => Boolean(c))
+        : panel.children || [];
+    for (const child of panelChildren) {
       panelBody = findVisibleNode(child, "panel-body", false);
       if (panelBody) break;
     }

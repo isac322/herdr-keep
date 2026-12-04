@@ -217,6 +217,37 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         finally:
             rb.close()
 
+        # If mod.json rollback fails with OSError, keep link.js and keep_links.js so manifest doesn't point to missing scripts.
+        rb_fail_home = self.root / "rollback-fail-app"
+        rb_fail_files = rb_fail_home / "mods" / "keep-files"
+        rb_fail_files.mkdir(parents=True, exist_ok=True)
+        (rb_fail_files / "mod.json").write_text('{"place":"none"}', encoding="utf-8")
+        rb2 = probe_mod.RollbackManager()
+        try:
+            rb2.snapshot_tree(rb_fail_files)
+            (rb_fail_files / "keep_links.js").write_text("export {};\n", encoding="utf-8")
+            rb2.snapshot_file(rb_fail_files / "keep_links.js")
+            rb2.snapshot_file(rb_fail_files / "link.js")
+            rb2.snapshot_file(rb_fail_files / "mod.json")
+            (rb_fail_files / "link.js").write_text("export function handleLink() {}\n", encoding="utf-8")
+            (rb_fail_files / "mod.json").write_text('{"place":"none","link_handlers":[{"kind":"file"}]}', encoding="utf-8")
+            orig_copy_atomic = probe_mod.copy_file_atomic
+
+            def fail_mod_json(src, dst):
+                if dst == rb_fail_files / "mod.json":
+                    raise OSError("simulated mod.json restore failure")
+                return orig_copy_atomic(src, dst)
+
+            probe_mod.copy_file_atomic = fail_mod_json
+            try:
+                rb2.rollback()
+            finally:
+                probe_mod.copy_file_atomic = orig_copy_atomic
+            self.assertTrue((rb_fail_files / "link.js").is_file(), "link.js must remain when mod.json restore fails")
+            self.assertTrue((rb_fail_files / "keep_links.js").is_file(), "keep_links.js must remain when mod.json restore fails")
+        finally:
+            rb2.close()
+
         # Set-diff pruning removed stale JS and SVG files
         self.assertFalse(stale_js.exists())
         self.assertFalse(stale_svg.exists())

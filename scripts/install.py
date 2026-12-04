@@ -841,7 +841,18 @@ class RollbackManager:
         # Restore/remove manifests and layouts before deleting companion handler scripts they reference.
         first_pass = [r for r in rev if r[0].name == "mod.json" or r[0].parent.name == "layouts"]
         second_pass = [r for r in rev if not (r[0].name == "mod.json" or r[0].parent.name == "layouts")]
+        failed_mod_dirs: set[Path] = set()
+        failed_layout_rollback = False
         for key, kind, payload in [*first_pass, *second_pass]:
+            if (
+                kind == "absent"
+                and not (key.name == "mod.json" or key.parent.name == "layouts")
+                and (
+                    key.parent in failed_mod_dirs
+                    or (failed_layout_rollback and key.name in ("link.js", "keep_links.js"))
+                )
+            ):
+                continue
             try:
                 if kind == "absent":
                     if key.is_symlink() or key.exists():
@@ -859,7 +870,10 @@ class RollbackManager:
                 elif kind == "file" and isinstance(payload, Path):
                     copy_file_atomic(payload, key)
             except OSError:
-                pass
+                if key.name == "mod.json":
+                    failed_mod_dirs.add(key.parent)
+                elif key.parent.name == "layouts":
+                    failed_layout_rollback = True
         for d in reversed(self._created_dirs):
             try:
                 if d.is_dir() and not any(d.iterdir()):

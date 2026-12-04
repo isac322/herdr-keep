@@ -491,6 +491,8 @@ export default class KeepFiles extends View {
       this.hasMore = false;
       this.partial = false;
       this.loadError = null;
+      this.selectedFile = null;
+      this.releasePreview();
       this.stopWatch();
       this.leaveFolder();
       return myGen;
@@ -504,7 +506,11 @@ export default class KeepFiles extends View {
         committed = true;
         // Publish machine, directory and entries together so rows never pair one machine's paths with another's name.
         const nextCwd = res.cwd || dir;
-        if (nextCwd !== this.cwd || (on ?? null) !== (this.machine ?? null)) this.leaveFolder();
+        if (nextCwd !== this.cwd || (on ?? null) !== (this.machine ?? null)) {
+          this.leaveFolder();
+          this.selectedFile = null;
+          this.releasePreview();
+        }
         this.machine = on;
         this.cwd = nextCwd;
         this.entries = res.entries || [];
@@ -588,7 +594,8 @@ export default class KeepFiles extends View {
     let raw: string | null = null;
     let isBinary = false;
     let daemonErr: string | null = null;
-    const daemonRes = await readMachineFile(full, reqMachine).catch(() => null);
+    const preserveWhitespace = full !== full.trim();
+    const daemonRes = preserveWhitespace ? null : await readMachineFile(full, reqMachine).catch(() => null);
     if (isStalePreview()) return;
     if (daemonRes && daemonRes.ok) {
       isBinary = Boolean(daemonRes.binary);
@@ -603,8 +610,18 @@ export default class KeepFiles extends View {
         cx.notify();
         return "dir";
       }
-      raw = await readTextFile(full, reqMachine ? { on: reqMachine } : undefined).catch(() => null);
+      let readErrMsg: string | null = null;
+      raw = await readTextFile(full, reqMachine ? { on: reqMachine } : undefined).catch((e: any) => {
+        readErrMsg = String(e?.message || e || "");
+        return null;
+      });
       if (isStalePreview()) return;
+      if (raw === null && readErrMsg && /is a directory|eisdir/i.test(readErrMsg)) {
+        this.selectedFile = null;
+        this.releasePreview();
+        cx.notify();
+        return "dir";
+      }
       if (raw !== null && raw.includes("\0")) isBinary = true;
     }
 

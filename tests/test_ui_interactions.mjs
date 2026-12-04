@@ -3491,6 +3491,35 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(host.shared.get("keep.panelAnim"), "open", "a pending close animation is cancelled");
     assert.equal(host.shared.get("keep.fileLinkRequest").openedPanel, false);
     assert.ok(!host.runs.some((r) => r.cmd === "layout.show"));
+
+    // An inactive ancestor stack containing panel/panel-body/files must pass rather than claim clicks.
+    host.layout = {
+      id: "root",
+      children: [
+        {
+          id: "outer-stack",
+          type: "stack",
+          active: "other-pane",
+          children: [
+            { id: "other-pane", hidden: false },
+            {
+              id: "panel",
+              hidden: false,
+              children: [
+                { id: "panel-body", type: "stack", children: [{ id: "files", content: { mod: "keep-files" } }] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    host.shared.delete("keep.fileLinkRequest");
+    assert.equal(
+      await linkJs.handleLink(withPath("/w/src/inactive.ts")),
+      "pass",
+      "panel inside inactive ancestor stack must pass"
+    );
+    assert.equal(host.shared.get("keep.fileLinkRequest"), undefined);
   } finally {
     host.layout = savedLayout;
     host.shared.delete("keep.fileLinkRequest");
@@ -3753,6 +3782,65 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     );
     assert.equal(view.fileError, null, "directory read leaves no stuck loading or error state");
 
+    // Clicking an old row while folder navigation is pending clears stale preview/loading once the new folder commits.
+    let releaseNavListing = null;
+    let releaseOldRead = null;
+    host.spaces[0].machine = null;
+    host.spaces[0].folder = `${tmpLinkDir}/src`;
+    host.panes[0].cwd = `${tmpLinkDir}/src`;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.files" && params.path === `${tmpLinkDir}/src/nested`) {
+        await new Promise((res) => {
+          releaseNavListing = res;
+        });
+      }
+      if (method === "fs.read" && params.path === `${tmpLinkDir}/src/a.ts`) {
+        await new Promise((res) => {
+          releaseOldRead = res;
+        });
+        return { ok: true, text: "old-a-contents", binary: false, truncated: false };
+      }
+      return realRpc(method, params);
+    };
+    await view.loadFiles(`${tmpLinkDir}/src`, cx, null);
+    view.selectedFile = null;
+    view.releasePreview();
+    // Case A: old row read completes BEFORE new folder listing commits -> listing commit clears stale content.
+    const pendingNavA = view.loadFiles(`${tmpLinkDir}/src/nested`, cx, null);
+    await flushAsync();
+    const oldReadA = view.openPreview("a.ts", cx);
+    await flushAsync();
+    releaseOldRead?.();
+    await oldReadA;
+    assert.equal(view.selectedFile, "a.ts");
+    releaseNavListing?.();
+    await pendingNavA;
+    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`);
+    assert.equal(view.selectedFile, null, "committing a new folder clears stale preview from old folder");
+    assert.equal(view.editorState, null);
+    // Case B: new folder listing commits BEFORE old row read resolves -> no stuck Loading file or stale editor.
+    releaseNavListing = null;
+    releaseOldRead = null;
+    await view.loadFiles(`${tmpLinkDir}/src`, cx, null);
+    const pendingNavB = view.loadFiles(`${tmpLinkDir}/src/nested`, cx, null);
+    await flushAsync();
+    const oldReadB = view.openPreview("a.ts", cx);
+    await flushAsync();
+    releaseNavListing?.();
+    await pendingNavB;
+    assert.equal(view.selectedFile, null, "new folder clears pending Loading state immediately on commit");
+    releaseOldRead?.();
+    await oldReadB;
+    assert.equal(view.selectedFile, null, "late read for prior folder is ignored");
+    assert.equal(view.editorState, null);
+    // Case C: refreshing the SAME folder keeps the current preview.
+    host.rpcHandler = realRpc;
+    await view.loadFiles(`${tmpLinkDir}/src`, cx, null);
+    await view.openPreview("a.ts", cx);
+    assert.equal(view.selectedFile, "a.ts");
+    await view.loadFiles(`${tmpLinkDir}/src`, cx, null);
+    assert.equal(view.selectedFile, "a.ts", "same-location refresh preserves preview");
+
     // Ordinary row openPreview returning 'dir' also clears selectedFile cleanly.
     host.rpcHandler = async (method, params) => {
       if (method === "fs.read") return { ok: false, error: "Path is a directory" };
@@ -3791,6 +3879,37 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       assert.deepEqual(readPaths, [bsPath]);
       assert.equal(view.editorState?.opts?.value, "backslash ok\n");
       host.rpcHandler = realRpc;
+
+      // POSIX filename ending in trailing space (%20 in file URI) reads exact file instead of trimmed sibling.
+      const trimmedPath = `${tmpLinkDir}/note.txt`;
+      const spacePath = `${tmpLinkDir}/note.txt `;
+      fs.writeFileSync(trimmedPath, "trimmed-sibling\n");
+      fs.writeFileSync(spacePath, "trailing-space-file\n");
+      const savedReadImpl = host.readTextFileImpl;
+      const rpcReadsForSpace = [];
+      host.readTextFileImpl = async (p) => fs.readFileSync(p, "utf8");
+      host.rpcHandler = async (method, params) => {
+        if (method === "fs.read") rpcReadsForSpace.push(params.path);
+        return realRpc(method, params);
+      };
+      try {
+        host.shared.set("keep.fileLinkRequest", {
+          id: "req-trailing-space",
+          at: Date.now(),
+          path: spacePath,
+          machine: null,
+          line: 1,
+        });
+        view.render(cx);
+        await flushAsync();
+        await flushAsync();
+        assert.equal(view.selectedFile, "note.txt ");
+        assert.deepEqual(rpcReadsForSpace, [], "trailing-space filename bypasses trimming readMachineFile RPC");
+        assert.equal(view.editorState?.opts?.value, "trailing-space-file\n");
+      } finally {
+        host.readTextFileImpl = savedReadImpl;
+        host.rpcHandler = realRpc;
+      }
     }
     host.spaces[0].machine = savedSpaceMachine;
     host.readTextFileImpl = async () => "line 1\nline 2";
