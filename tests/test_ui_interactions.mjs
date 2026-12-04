@@ -596,8 +596,10 @@ const herdrMock = {
     stats.watchCreated++;
     let canceled = false;
     let resFn = null;
-    const p = new Promise((res) => {
+    let rejFn = null;
+    const p = new Promise((res, rej) => {
       resFn = res;
+      rejFn = rej;
     });
     p.cancel = () => {
       if (!canceled) {
@@ -613,6 +615,14 @@ const herdrMock = {
           canceled = true;
           stats.watchCanceled++;
           resFn?.(paths);
+        }
+      },
+      // The host ends a wait with an error when the folder's watcher fails (e.g. Linux watch limits).
+      fail(err) {
+        if (!canceled) {
+          canceled = true;
+          stats.watchCanceled++;
+          rejFn?.(err);
         }
       },
       get settled() {
@@ -8903,6 +8913,32 @@ for (const { view, props: p } of activeViews) {
       await settle();
       assert.equal(calls[key], base + 3, `${name}: changes after showing reload again`);
 
+      // A visible change's debounce that wakes after the window shows, before the restored render,
+      // also covers a change delivered while hidden: one request.
+      host.watches.at(-1).fire(["vis.ts"]);
+      await new Promise((r) => setTimeout(r, 20));
+      host.window = { ...savedWinVis, visible: false };
+      host.watches.at(-1).fire(["vis5.ts"]);
+      await new Promise((r) => setTimeout(r, 20));
+      host.window = { ...savedWinVis, visible: true };
+      await settle();
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], base + 4, `${name}: debounce waking after show consumes the hidden change`);
+
+      // A change delivered while hidden survives the watch failing afterwards.
+      host.window = { ...savedWinVis, visible: false };
+      host.watches.at(-1).fire(["vis6.ts"]);
+      await new Promise((r) => setTimeout(r, 20));
+      host.watches.at(-1).fail(new Error("watch limit"));
+      await settle();
+      assert.equal(view.watcher, null, `${name}: a failed watch is dropped`);
+      host.window = { ...savedWinVis, visible: true };
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], base + 5, `${name}: restore reloads a change from before the watch failed`);
+      assert.ok(view.watcher && !host.watches.at(-1).settled, `${name}: that reload re-arms the watch`);
+
       if (key === "files") {
         // The old folder's watch firing while hidden must not undo a navigation still loading on restore.
         host.window = { ...savedWinVis, visible: false };
@@ -8922,6 +8958,18 @@ for (const { view, props: p } of activeViews) {
         assert.equal(view.cwd, "/tmp/alpha/other", `${name}: restore keeps the navigation`);
         assert.equal(calls.files, beforeNav, `${name}: restore does not relist the folder left behind`);
         assert.equal(calls.filesCwd, "/tmp/alpha/other", `${name}: last listing is the new folder`);
+      }
+
+      if (key === "files") {
+        // A debounce still pending for one folder must not swallow the next folder's change.
+        host.watches.at(-1).fire(["vis.ts"]);
+        await new Promise((r) => setTimeout(r, 20));
+        const beforeThird = calls.files;
+        await view.loadFiles("/tmp/alpha/third", cx);
+        host.watches.at(-1).fire(["third.ts"]);
+        await settle();
+        assert.equal(calls.files, beforeThird + 2, `${name}: the new folder's change still relists`);
+        assert.equal(calls.filesCwd, "/tmp/alpha/third", `${name}: the relist targets the new folder`);
       }
     } finally {
       view.close();

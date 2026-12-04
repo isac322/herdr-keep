@@ -218,8 +218,8 @@ export default class KeepFiles extends View {
   watchedDir!: string | null;
   watcher!: FolderWatch | null;
   watchGen!: number;
-  pendingReload!: boolean;
-  reloadQueued!: boolean;
+  pendingReload!: string | null;
+  reloadKey!: string | null;
   previewGen!: number;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -252,8 +252,8 @@ export default class KeepFiles extends View {
     this.watchedDir = null;
     this.watcher = null;
     this.watchGen = 0;
-    this.pendingReload = false;
-    this.reloadQueued = false;
+    this.pendingReload = null;
+    this.reloadKey = null;
     this.previewGen = 0;
   }
 
@@ -348,37 +348,44 @@ export default class KeepFiles extends View {
 
   stopWatch(): void {
     this.watchGen++;
-    this.pendingReload = false;
     this.watcher?.cancel();
     this.watcher = null;
     this.watchedDir = null;
   }
 
-  /** Relists after the watch debounce, so changes that land meanwhile share one listing. */
-  queueReload(): void {
-    if (this.reloadQueued) return;
-    this.reloadQueued = true;
-    const gen = this.watchGen;
+  /** A listed folder; held relists belong to it, not to a watch that may stop. */
+  folderKey(dir: string | null): string {
+    return `${this.machine || "local"}::${dir || ""}`;
+  }
+
+  /** Relists `key`'s folder after the watch debounce, so changes that land meanwhile share one listing. */
+  queueReload(key: string): void {
+    if (this.reloadKey === key) return;
+    this.reloadKey = key;
     this._scope?.spawn(async (c2, isClosed) => {
       await c2.sleep(250);
-      this.reloadQueued = false;
-      // Only the folder this watch covers: a navigation may have replaced it.
-      if (isClosed() || this.watchGen !== gen || !this.cwd || this.watchedDir !== this.cwd) return;
+      if (this.reloadKey === key) this.reloadKey = null;
+      // Only the folder on screen: a navigation may have replaced it.
+      if (isClosed() || !this.cwd || this.folderKey(this.cwd) !== key) return;
       if (!isWindowVisible() || this._loader.loading) {
         // Hidden: render relists once the window shows. Loading: that listing may predate the change.
-        this.pendingReload = true;
+        this.pendingReload = key;
         return;
       }
+      // Consumed as the request starts: a change landing during it holds a follow-up.
+      this.pendingReload = null;
       await this.loadFiles(this.cwd, c2);
     });
   }
 
   /** Runs a relist held back while hidden or loading, once the window shows and the panel is idle. */
   resumePendingReload(): void {
-    if (this.pendingReload && !this._loader.loading && isWindowVisible()) {
-      this.pendingReload = false;
-      this.queueReload();
+    if (this.pendingReload === null) return;
+    if (this.pendingReload !== this.folderKey(this.cwd)) {
+      this.pendingReload = null;
+      return;
     }
+    if (!this._loader.loading && isWindowVisible()) this.queueReload(this.pendingReload);
   }
 
   ensureWatch(dir: string, on: string | null, _cx: KeepCx): void {
@@ -400,8 +407,8 @@ export default class KeepFiles extends View {
           if (isClosed() || this.watchGen !== gen || !paths?.length) break;
           // Nobody sees the panel: skip the relist but keep waiting, so the folder's queued changes
           // keep draining here. The window showing again re-renders this mod, which relists once.
-          if (isWindowVisible()) this.queueReload();
-          else this.pendingReload = true;
+          if (isWindowVisible()) this.queueReload(this.folderKey(dir));
+          else this.pendingReload = this.folderKey(dir);
         }
       } catch {
         if (!isClosed() && this.watchGen === gen) this.stopWatch();
@@ -592,7 +599,7 @@ export default class KeepFiles extends View {
     const dragSafe = fileDragSafe();
     if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
       this.wasVisible = true;
-      this.pendingReload = false;
+      this.pendingReload = null;
       this._pendingRootKey = k;
       this._scope?.spawn(async (c2, isClosed) => {
         try {
