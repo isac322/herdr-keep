@@ -231,7 +231,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // macOS APFS rejects non-UTF-8 byte filenames with EILSEQ at creation time.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn verified_folder_key_rejects_symlink_to_non_utf8_target() {
         use std::ffi::OsString;
