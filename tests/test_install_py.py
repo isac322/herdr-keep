@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -103,6 +104,11 @@ class TestInstallerAndUninstaller(unittest.TestCase):
             for req in ("mod.json", "keep_ui.js", "keep_core.js", "keep_client.js", "keep_i18n.js", "keep_schema_version.js", "main.js"):
                 self.assertTrue((mod_dir / req).is_file(), f"Missing {req} in {mod_name}")
 
+        # Layout preview SVG is installed and recorded in the ledger
+        self.assertTrue((self.app_home / "layouts" / "keep.svg").is_file())
+        ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger.get("layoutPreview"), "layouts/keep.svg")
+
         # Set-diff pruning removed stale JS and SVG files
         self.assertFalse(stale_js.exists())
         self.assertFalse(stale_svg.exists())
@@ -130,6 +136,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
         self.assertFalse((self.app_home / "mods" / "keep-sidebar").exists())
         self.assertFalse((self.app_home / "layouts" / "keep.json").exists())
+        self.assertFalse((self.app_home / "layouts" / "keep.svg").exists())
         self.assertFalse(state_file.exists())
         self.assertFalse((self.app_home / "agent-hooks" / "claude-plugin").exists())
         self.assertEqual(herdr_toml.read_text(encoding="utf-8"), "theme = 'user-custom'\n")
@@ -520,6 +527,62 @@ class TestGitPushHook(unittest.TestCase):
         self.assertIsNone(self.inst.install_git_hook(self.app_home, "herdr-keepd", ledger))
         self.assertNotIn("gitHookInclude", ledger)
         self.assertEqual(self.git("config", "--global", "--get-all", "include.path").stdout, "")
+
+    def test_keep_layout_options_and_preview_contract(self):
+        layout_doc = json.loads((REPO_ROOT / "layouts" / "keep.json").read_text(encoding="utf-8"))
+        self.assertTrue(isinstance(layout_doc.get("title"), str) and layout_doc["title"].strip())
+        self.assertEqual(layout_doc.get("preview"), "layouts/keep.svg")
+        self.assertTrue((REPO_ROOT / "layouts" / "keep.svg").is_file())
+
+        node_ids: set[str] = set()
+
+        def collect_ids(node):
+            if isinstance(node, dict):
+                nid = node.get("id")
+                if isinstance(nid, str) and nid:
+                    node_ids.add(nid)
+                for ch in node.get("children") or []:
+                    collect_ids(ch)
+
+        collect_ids(layout_doc)
+
+        options = layout_doc.get("options")
+        self.assertIsInstance(options, dict)
+        self.assertGreater(len(options), 0)
+
+        key_re = re.compile(r"^[a-z_][a-z0-9_]*$")
+        protected_nodes = {"sidebar", "panel", "banner", "sub-tabs"}
+
+        for opt_key, opt in options.items():
+            self.assertRegex(opt_key, key_re)
+            self.assertNotEqual(opt_key, "__proto__")
+            self.assertIsInstance(opt.get("label"), str)
+            self.assertTrue(opt["label"].strip())
+            kind = opt.get("kind")
+            self.assertIn(kind, ("switch", "choice"))
+            if kind == "switch":
+                self.assertIsInstance(opt.get("default"), bool)
+                valid_values = {"off", "on"}
+            else:
+                choices = opt.get("choices")
+                self.assertIsInstance(choices, list)
+                self.assertGreaterEqual(len(choices), 2)
+                self.assertLessEqual(len(choices), 6)
+                values = [c["value"] for c in choices]
+                self.assertEqual(len(values), len(set(values)))
+                self.assertIn(opt.get("default"), values)
+                valid_values = set(values)
+
+            set_map = opt.get("set") or {}
+            self.assertIsInstance(set_map, dict)
+            for val_key, node_patches in set_map.items():
+                self.assertIn(val_key, valid_values)
+                self.assertIsInstance(node_patches, dict)
+                for target_id, patch in node_patches.items():
+                    self.assertIn(target_id, node_ids, f"Unknown set target {target_id!r} in option {opt_key!r}")
+                    if target_id in protected_nodes and isinstance(patch, dict):
+                        self.assertNotIn("hidden", patch)
+                        self.assertNotIn("size", patch)
 
 
 

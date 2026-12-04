@@ -1366,7 +1366,7 @@ export function zedFloatCard(
     height = null,
     maxW = null,
     maxH = null,
-    radius = 8,
+    radius = 0,
     bg = null,
     elevation = "dialog",
     stopProp = true,
@@ -1457,7 +1457,7 @@ export function zedDialogFrame(
           if (!modal && onClose) onClose(cx);
         })
     )
-    .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 8, bg: c.popover, stopProp: true, child }));
+    .child(zedFloatCard(c, { id, width, height, maxW: "96%", maxH, radius: 0, bg: c.popover, stopProp: true, child }));
 }
 
 export function bindPopupEscapeKey(cx: KeepCx | null | undefined): void {

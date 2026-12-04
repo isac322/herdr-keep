@@ -4272,6 +4272,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const npCard = findCardProps(npCompactView.render(npCompactCx), "keep-new-project-card");
     assert.equal(npCard?.w, 520, "keep-new-project compact width === 520");
     assert.equal(npCard?.h, 400, "keep-new-project compact height === 400");
+    assert.equal(npCard?.rounded, 0, "keep-new-project card uses square corners (rounded 0)");
 
     clickElement(npCompactView.render(npCompactCx), "np-browse");
     await flushAsync();
@@ -4330,6 +4331,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const ntCard = findCardProps(ntCompactView.render(ntCompactCx), "keep-new-thread-card");
     assert.equal(ntCard?.w, 520, "keep-new-thread compact width === 520");
     assert.equal(ntCard?.h, 412, "keep-new-thread compact height === 412");
+    assert.equal(ntCard?.rounded, 0, "keep-new-thread card uses square corners (rounded 0)");
+    ntCompactView.showAgents = true;
+    const ntPopoverCard = findCardProps(ntCompactView.render(ntCompactCx), "nt-agent-popover");
+    assert.equal(ntPopoverCard?.rounded, 0, "nt-agent-popover uses square corners (rounded 0)");
     ntCompactView.close?.();
 
     // 3. keep-confirm compact card (420x184)
@@ -4341,6 +4346,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const cfCard = findCardProps(cfCompactView.render(cfCompactCx), "keep-confirm-card");
     assert.equal(cfCard?.w, 420, "keep-confirm compact width === 420");
     assert.equal(cfCard?.h, 184, "keep-confirm compact height === 184");
+    assert.equal(cfCard?.rounded, 0, "keep-confirm card uses square corners (rounded 0)");
     cfCompactView.close?.();
 
     // 4. keep-prs compact card (660x470)
@@ -4349,6 +4355,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const prCard = findCardProps(prCompactView.render(prCompactCx), "keep-prs-card");
     assert.equal(prCard?.w, 660, "keep-prs compact width === 660");
     assert.equal(prCard?.h, 470, "keep-prs compact height === 470");
+    assert.equal(prCard?.rounded, 0, "keep-prs card uses square corners (rounded 0)");
     prCompactView.close?.();
 
     // 5. keep-settings compact card (800x560)
@@ -4357,6 +4364,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const stCard = findCardProps(stCompactView.render(stCompactCx), "keep-settings-card");
     assert.equal(stCard?.w, 800, "keep-settings compact width === 800");
     assert.equal(stCard?.h, 560, "keep-settings compact height === 560");
+    assert.equal(stCard?.rounded, 0, "keep-settings card uses square corners (rounded 0)");
     stCompactView.close?.();
 
     // 6. keep-banner mount & close() cleanup + sidebar toast auto-dismiss without global setTimeout

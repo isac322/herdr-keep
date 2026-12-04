@@ -135,6 +135,19 @@ def collect_layout_constraints(node, out=None) -> dict:
     return out
 
 
+def resolve_layout_preview_rel(layout_data: dict) -> Path | None:
+    raw = layout_data.get("preview")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("layout 'preview' must be a non-empty relative path string")
+    norm = raw.strip().replace("\\", "/")
+    rel = Path(norm)
+    if rel.is_absolute() or norm.startswith("/") or ".." in rel.parts or rel.parts in ((), (".",)):
+        raise ValueError(f"layout 'preview' must be a safe relative path: {raw!r}")
+    return rel
+
+
 def validate_or_clean_layout_state(
     app_home: Path,
     layout_name: str,
@@ -583,6 +596,10 @@ def preflight_install(
                 data = json.loads(lf.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     errors.append(f"layout must be a JSON object: {lf}")
+                else:
+                    preview_rel = resolve_layout_preview_rel(data)
+                    if preview_rel is not None and not (root / preview_rel).is_file():
+                        errors.append(f"missing layout preview file: {root / preview_rel}")
             except ValueError as exc:
                 errors.append(f"invalid layout JSON {lf}: {exc}")
 
@@ -1109,6 +1126,30 @@ def main() -> int:
             copy_file_tracked(root / "layouts" / f"{layout_name}.json", dst_layout, rollback)
             expected_mods = set(ledger["mods"])
             expected_layout = json.loads((root / "layouts" / f"{layout_name}.json").read_text(encoding="utf-8"))
+            preview_rel = resolve_layout_preview_rel(expected_layout)
+            preview_rel_str = preview_rel.as_posix() if preview_rel is not None else None
+            prev_preview = prev_ledger.get("layoutPreview")
+            if isinstance(prev_preview, str) and prev_preview and prev_preview != preview_rel_str:
+                prev_norm = prev_preview.strip().replace("\\", "/")
+                prev_rel = Path(prev_norm)
+                if (
+                    not prev_rel.is_absolute()
+                    and not prev_norm.startswith("/")
+                    and ".." not in prev_rel.parts
+                    and prev_rel.parts not in ((), (".",))
+                ):
+                    old_preview_path = app_home / prev_rel
+                    if old_preview_path.is_file() or old_preview_path.is_symlink():
+                        rollback.snapshot_file(old_preview_path)
+                        old_preview_path.unlink(missing_ok=True)
+            if preview_rel is not None:
+                dst_preview = app_home / preview_rel
+                rollback.track_dir(dst_preview.parent)
+                dst_preview.parent.mkdir(parents=True, exist_ok=True)
+                copy_file_tracked(root / preview_rel, dst_preview, rollback)
+                ledger["layoutPreview"] = preview_rel_str
+            else:
+                ledger.pop("layoutPreview", None)
             validate_or_clean_layout_state(
                 app_home,
                 layout_name,

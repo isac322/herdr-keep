@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 92">
+  <rect width="144" height="92" rx="8" fill="#0e1016"/>
+  <rect x="38" y="0" width="106" height="92" fill="#13161e"/>
+  <rect x="38" y="15" width="106" height="77" fill="#10131a"/>
+  <!-- Sidebar -->
+  <path fill="#ffffff" opacity=".28" d="M6 6h5v3H6zm19 0h7v3h-7z"/>
+  <path fill="#ffffff" opacity=".16" d="M5 18h18v2.5H5z"/>
+  <rect x="3" y="24" width="32" height="10" rx="2.5" fill="#3b82f6" fill-opacity=".16"/>
+  <rect x="3" y="25" width="2" height="8" rx="1" fill="#3b82f6"/>
+  <rect x="8" y="27.5" width="19" height="3" rx="1.5" fill="#ffffff" fill-opacity=".8"/>
+  <path fill="#ffffff" opacity=".28" d="M8 39h22v2.5H8zm0 7h17v2.5H8zm0 11h14v2H8zm0 6h21v2.5H8zm0 7h16v2.5H8zm0 7h19v2.5H8z"/>
+  <!-- Header -->
+  <rect x="44" y="6" width="26" height="3" rx="1.5" fill="#ffffff" fill-opacity=".68"/>
+  <rect x="74" y="5.5" width="14" height="4" rx="2" fill="#3b82f6" fill-opacity=".35"/>
+  <path fill="#ffffff" opacity=".24" d="M116 5.5h8v4h-8zm11 0h11v4h-11z"/>
+  <!-- Split panes -->
+  <rect x="43" y="19" width="46" height="68" rx="4" fill="#08090b" stroke="#3b82f6" stroke-opacity=".85" stroke-width="1"/>
+  <rect x="93" y="19" width="46" height="68" rx="4" fill="#08090b" stroke="#242936" stroke-width="1"/>
+  <!-- Terminal lines -->
+  <path fill="#ffffff" opacity=".32" d="M48 26h24v2H48zm0 6h31v2H48zm0 6h18v2H48zm0 10h28v2H48zm0 6h22v2H48zm0 6h27v2H48z"/>
+  <path fill="#ffffff" opacity=".24" d="M98 26h22v2H98zm0 6h29v2H98zm0 6h16v2H98zm0 10h25v2H98zm0 6h19v2H98z"/>
+</svg>

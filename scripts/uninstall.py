@@ -157,7 +157,19 @@ def main() -> int:
             shutil.rmtree(app_home / "mods" / mod_name, ignore_errors=True)
 
         (app_home / "layouts" / f"{layout_name}.json").unlink(missing_ok=True)
+        (app_home / "layouts" / f"{layout_name}.svg").unlink(missing_ok=True)
         (app_home / "layouts" / ".state" / f"{layout_name}.json").unlink(missing_ok=True)
+        preview_rel = ledger.get("layoutPreview")
+        if isinstance(preview_rel, str) and preview_rel.strip():
+            norm_preview = preview_rel.strip().replace("\\", "/")
+            rel_path = Path(norm_preview)
+            if (
+                not rel_path.is_absolute()
+                and not norm_preview.startswith("/")
+                and ".." not in rel_path.parts
+                and rel_path.parts not in ((), (".",))
+            ):
+                (app_home / rel_path).unlink(missing_ok=True)
         for theme_name in theme_names:
             (app_home / "themes" / f"{theme_name}.json").unlink(missing_ok=True)
 
