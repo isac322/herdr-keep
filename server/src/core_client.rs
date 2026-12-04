@@ -2356,8 +2356,10 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                 if let Some(title) = payload.get("title").and_then(|v| v.as_str()) {
                     entry.title = title.to_string();
                 }
-                if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
-                    entry.name = name.trim().to_string();
+                if kind != "foreground" {
+                    if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
+                        entry.name = name.trim().to_string();
+                    }
                 }
                 if let Some(p_val) = payload.get("parent") {
                     entry.parent = p_val
@@ -3812,6 +3814,114 @@ mod tests {
         }))
         .unwrap();
         assert!(!cold.agent_at_exit);
+    }
+
+    #[tokio::test]
+    async fn foreground_event_preserves_terminal_name_while_updating_program() {
+        let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+        let named = parse_terminal(&json!({
+            "address": "t-named",
+            "name": "worker-codex",
+            "title": "CODEX: Worker Codex",
+            "cwd": "/tmp/repo",
+            "program": { "key": "codex", "name": "Codex", "shell": false, "agent": true }
+        }))
+        .unwrap();
+        let unnamed = parse_terminal(&json!({
+            "address": "t-unnamed",
+            "title": "CODEX: Unnamed Worker",
+            "cwd": "/tmp/repo"
+        }))
+        .unwrap();
+        {
+            let mut guard = client.snapshot.write().await;
+            let snap = Arc::make_mut(&mut *guard);
+            snap.terminals.insert("t-named".into(), named);
+            snap.terminals.insert("t-unnamed".into(), unnamed);
+        }
+
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "foreground",
+                    "terminal": "t-named",
+                    "data": {
+                        "pid": 641,
+                        "name": "python3",
+                        "cwd": "/tmp/repo/sub",
+                        "argv": ["python3", "/usr/local/bin/codex"]
+                    }
+                }),
+            )
+            .await
+        );
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "foreground",
+                    "terminal": "t-unnamed",
+                    "data": {
+                        "pid": 642,
+                        "name": "python3",
+                        "cwd": "/tmp/repo/sub",
+                        "argv": ["python3", "/usr/local/bin/codex"]
+                    }
+                }),
+            )
+            .await
+        );
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "renamed",
+                    "terminal": "t-unnamed",
+                    "data": { "name": "renamed-worker" }
+                }),
+            )
+            .await
+        );
+
+        let snap = client.snapshot().await;
+        let t_named = snap.terminals.get("t-named").expect("t-named present");
+        assert_eq!(t_named.name, "worker-codex");
+        assert_eq!(t_named.program, "python3");
+        assert_eq!(t_named.cwd, "/tmp/repo/sub");
+
+        let t_unnamed = snap.terminals.get("t-unnamed").expect("t-unnamed present");
+        assert_eq!(t_unnamed.name, "renamed-worker");
+
+        // Also ensure unnamed stays empty right after foreground if not renamed
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "created",
+                    "terminal": "t-unnamed-2",
+                    "data": {
+                        "address": "t-unnamed-2",
+                        "title": "CODEX: Worker Two",
+                        "cwd": "/tmp/repo"
+                    }
+                }),
+            )
+            .await
+        );
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "foreground",
+                    "terminal": "t-unnamed-2",
+                    "data": { "pid": 643, "name": "python3", "cwd": "/tmp/repo", "argv": ["python3"] }
+                }),
+            )
+            .await
+        );
+        let snap2 = client.snapshot().await;
+        assert_eq!(snap2.terminals.get("t-unnamed-2").unwrap().name, "");
     }
 
     #[tokio::test]

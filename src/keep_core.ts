@@ -4375,6 +4375,11 @@ const ATTENTION_LIVE_STATUSES: Record<string, true> = {
 type ChildAgentRef =
   | {
       address?: string;
+      name?: string;
+      title?: string;
+      agent?: string;
+      projectName?: string;
+      isCrossProject?: boolean;
       cwd?: string;
       machine?: string | null;
       status?: string;
@@ -4403,6 +4408,8 @@ const SUBAGENT_TOAST_KEY: Partial<Record<SessionToastStatus, string>> = {
 export interface SessionToast {
   tabId: string;
   title: string;
+  parentTitle?: string | null;
+  isSubAgent?: boolean;
   status: SessionToastStatus;
   phrase: string;
   place: string;
@@ -4456,13 +4463,92 @@ export function hostAlertStatus(
   return { status: "approve", settled };
 }
 
+function findChildInLiveView(view: any, address: string): ChildAgentRef {
+  if (!view || !address) return null;
+  return (
+    view?.children?.items?.find((c: ChildAgentRef) => c?.address === address) ||
+    view?.recentFailedChildren?.find((c: ChildAgentRef) => c?.address === address) ||
+    null
+  );
+}
+
 function findTabForTerminal(address: string): string | null {
   const pane = panes().find((p) => p.terminal === address);
   if (pane?.tab) return pane.tab;
   for (const view of Object.values(rawDomainState().liveViews)) {
-    if (view?.children?.items?.some((c: ChildAgentRef) => c?.address === address)) return view.tabId || null;
+    if (findChildInLiveView(view, address)) return view.tabId || null;
   }
   return null;
+}
+
+function resolveChildToastIdentity({
+  view,
+  terminal,
+  termMap,
+  agentMap,
+  childName,
+  childAgent,
+}: {
+  view: any;
+  terminal: string | null;
+  termMap: Map<string, any>;
+  agentMap: Map<string, any>;
+  childName: string | null;
+  childAgent: string | null;
+}): { child: ChildAgentRef; name: string; agent: AgentDef } | null {
+  const child = terminal ? findChildInLiveView(view, terminal) : null;
+  const term = terminal ? termMap.get(terminal) : null;
+  const agentRec = terminal ? agentMap.get(terminal) : null;
+  const tProg = readProgramMeta(term?.program);
+
+  const kind =
+    detectAgentKind(child?.agent) ||
+    detectAgentKind(term?.report?.app) ||
+    detectAgentKind(agentRec?.app) ||
+    detectAgentKind(agentRec?.program?.key) ||
+    detectAgentKind(tProg.agent ? tProg.name || tProg.key : "") ||
+    detectAgentKind(term?.labels?.["keep.agent"]) ||
+    detectAgentKind(term?.agent) ||
+    detectAgentKind(tProg.name || tProg.key) ||
+    detectAgentKind(childAgent) ||
+    (child?.agent === "shell" || tProg.shell || childAgent === "shell" ? "shell" : null);
+
+  const normalizeName = (raw: unknown): string | null => {
+    const s = String(raw || "").trim();
+    if (!s || s.toLowerCase() === "shell") return null;
+    if (kind && AGENT_DEFS[kind] && s.toLowerCase() === kind) return AGENT_DEFS[kind].name;
+    return s;
+  };
+
+  const liveName =
+    normalizeName(child?.name) ||
+    normalizeName(child?.title) ||
+    normalizeName(term?.name) ||
+    normalizeName(cleanHarnessTitle(term?.title, { cwd: term?.cwd })) ||
+    normalizeName(cleanHarnessTitle(term?.report?.title, { cwd: term?.cwd })) ||
+    normalizeName(term?.labels?.name);
+
+  const wireAddr = child?.wireAddress || (terminal ? terminal.split("/").pop() || terminal : "");
+  const snapName = normalizeName(childName);
+  const usableSnapName = snapName && snapName !== wireAddr && snapName !== "Terminal" ? snapName : null;
+
+  let name = liveName || usableSnapName || (kind && AGENT_DEFS[kind] ? AGENT_DEFS[kind].name : null);
+  if (!name) {
+    const reportApp = normalizeName(term?.report?.app);
+    if (reportApp) {
+      name = reportApp;
+    } else if (!tProg.shell && tProg.name && tProg.name !== "shell") {
+      name = tProg.name;
+    } else if (kind === "shell") {
+      name = "Terminal";
+    } else if (snapName) {
+      name = snapName;
+    }
+  }
+
+  if (!name && !kind) return null;
+  const agent = agentMeta(kind);
+  return { child, name: name || agent.name, agent };
 }
 
 /** Session title, colored status phrase, project (plus machine when remote) and agent for a toast. */
@@ -4471,11 +4557,15 @@ export function describeSessionToast({
   tabId = null,
   status,
   subAgent = false,
+  childName = null,
+  childAgent = null,
 }: {
   terminal?: string | null;
   tabId?: string | null;
   status: SessionToastStatus;
   subAgent?: boolean;
+  childName?: string | null;
+  childAgent?: string | null;
 }): SessionToast | null {
   const id = tabId || (terminal ? findTabForTerminal(terminal) : null);
   if (!id) return null;
@@ -4492,10 +4582,49 @@ export function describeSessionToast({
   const projectName = proj.isScratch ? t("common.noProject") : String(proj.name || sp.name || "");
   const genericTitle =
     !info.title || info.title === projectName || info.title === sp.name || /^Thread \d+$/.test(info.title);
-  const statusKey = subAgent ? SUBAGENT_TOAST_KEY[status] || SESSION_TOAST_KEY[status] : SESSION_TOAST_KEY[status];
+  const parentTitle = genericTitle ? t("toast.newSession", { agent: info.agent.name }) : info.title;
+  const view = rawDomainState().liveViews?.[id];
+  const isChild =
+    Boolean(subAgent) ||
+    (Boolean(terminal) &&
+      !tabPanes.some((p) => p.terminal === terminal) &&
+      Boolean(findChildInLiveView(view, terminal!)));
+  const statusKey = isChild ? SUBAGENT_TOAST_KEY[status] || SESSION_TOAST_KEY[status] : SESSION_TOAST_KEY[status];
+
+  if (isChild) {
+    const childIdentity = resolveChildToastIdentity({
+      view,
+      terminal,
+      termMap,
+      agentMap,
+      childName,
+      childAgent,
+    });
+    if (childIdentity) {
+      const childProj =
+        childIdentity.child?.isCrossProject && childIdentity.child?.projectName
+          ? childIdentity.child.projectName
+          : projectName;
+      const machine = childIdentity.child?.machine ?? info.machine;
+      return {
+        tabId: id,
+        title: childIdentity.name,
+        parentTitle: childIdentity.name !== parentTitle ? parentTitle : null,
+        isSubAgent: true,
+        status,
+        phrase: t(statusKey),
+        place: machine ? `${childProj} · ${machine}` : childProj,
+        agent: childIdentity.agent,
+        colorKey: SESSION_TOAST_COLOR[status],
+      };
+    }
+  }
+
   return {
     tabId: id,
-    title: genericTitle ? t("toast.newSession", { agent: info.agent.name }) : info.title,
+    title: parentTitle,
+    parentTitle: null,
+    isSubAgent: false,
     status,
     phrase: t(statusKey),
     place: info.machine ? `${projectName} · ${info.machine}` : projectName,
@@ -4572,21 +4701,36 @@ export function syncSessionNotices(): void {
   const looking = hostWindow()?.active !== false;
   for (const n of notices) {
     if (looking && f?.tab === n.tabId) continue;
+    const view = raw.liveViews?.[n.tabId];
+    const childAddr =
+      n.terminal ||
+      (n.subAgent
+        ? view?.recentFailedChildren?.find((c: ChildAgentRef) => c?.status === view?.effectiveStatus)?.address || null
+        : null);
     // The daemon's child rollup says "pending_approval" for any blocked child; the host record knows the kind.
     // Until that record says blocked, leave "approve" so the toast keeps reading it.
-    const term = n.subAgent && n.status === "approve" ? terminals().find((tm) => tm.address === n.terminal) : null;
+    const term =
+      n.subAgent && n.status === "approve" && n.terminal ? terminals().find((tm) => tm.address === n.terminal) : null;
     const refined = term ? hostAlertStatus("error", term) : null;
     const status = refined?.settled ? refined.status : n.status;
-    const d = describeSessionToast({ ...n, status });
+    const d = describeSessionToast({ tabId: n.tabId, terminal: childAddr, status, subAgent: n.subAgent });
     if (!d) continue;
+    const hasChildIdentity = Boolean(n.subAgent && d.isSubAgent);
     const note = {
-      title: d.title,
+      title: d.parentTitle ? `${d.title} · ${d.parentTitle}` : d.title,
       body: `${d.phrase} · ${d.place}`,
       level: status === "fail" ? "error" : "warning",
       action: n.terminal
         ? { name: "terminal.show", args: { terminal: n.terminal } }
         : { name: "tab.select", args: { id: n.tabId } },
-      keep: { tabId: n.tabId, status, subAgent: n.subAgent },
+      keep: {
+        tabId: n.tabId,
+        status,
+        subAgent: n.subAgent,
+        ...(hasChildIdentity && childAddr ? { terminal: childAddr } : {}),
+        ...(hasChildIdentity && d.title ? { childName: d.title } : {}),
+        ...(hasChildIdentity && d.agent?.id ? { childAgent: d.agent.id } : {}),
+      },
     };
     // Host notifications carry extra fields through to the toast mod's props; `keep` tells keep-toast which session.
     notify(note as unknown as Parameters<typeof notify>[0]);
