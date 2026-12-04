@@ -170,37 +170,43 @@ def main() -> int:
         (app_home / "layouts" / f"{layout_name}.json").unlink(missing_ok=True)
         (app_home / "layouts" / ".state" / f"{layout_name}.json").unlink(missing_ok=True)
         durable_backup = load_durable_preview_backup(app_home)
+        durable_path = (
+            durable_backup.get("path")
+            if isinstance(durable_backup, dict) and isinstance(durable_backup.get("path"), str)
+            else None
+        )
         ledger_preview = ledger.get("layoutPreview")
-        preview_rel = ledger_preview if isinstance(ledger_preview, str) and ledger_preview else None
-        if preview_rel is None and isinstance(durable_backup, dict):
-            durable_path = durable_backup.get("path")
-            if isinstance(durable_path, str) and durable_path:
-                preview_rel = durable_path
+        ledger_preview = ledger_preview if isinstance(ledger_preview, str) and ledger_preview else None
 
-        retire_preview_backup = False
-        if preview_rel is not None:
-            posix_rel = is_canonical_rel_posix(preview_rel)
+        retire_durable = False
+        reconciled_ledger_preview = False
+
+        if isinstance(durable_path, str) and is_canonical_rel_posix(durable_path) is not None:
+            if restore_layout_preview_backup(app_home, durable_path, durable_backup):
+                retire_durable = True
+                if ledger_preview == durable_path:
+                    reconciled_ledger_preview = True
+
+        if ledger_preview is not None and not reconciled_ledger_preview:
+            posix_rel = is_canonical_rel_posix(ledger_preview)
             if posix_rel is not None:
                 target_preview = app_home / Path(*posix_rel.parts)
-                backup = (
-                    durable_backup
-                    if isinstance(durable_backup, dict) and durable_backup.get("path") == preview_rel
-                    else ledger.get("layoutPreviewBackup")
-                )
-                if restore_layout_preview_backup(app_home, preview_rel, backup):
-                    retire_preview_backup = isinstance(durable_backup, dict)
-                elif ledger_preview == preview_rel:
+                inline_backup = ledger.get("layoutPreviewBackup")
+                if not restore_layout_preview_backup(app_home, ledger_preview, inline_backup):
                     target_preview.unlink(missing_ok=True)
+                reconciled_ledger_preview = True
+
         for theme_name in theme_names:
             (app_home / "themes" / f"{theme_name}.json").unlink(missing_ok=True)
 
-        if retire_preview_backup:
-            # Release preview ownership in the ledger before deleting the durable recovery record.
+        if reconciled_ledger_preview or retire_durable:
+            # Release preview ownership in the ledger before retiring the durable recovery record.
             for k in ("layoutPreview", "layoutPreviewBackup", "layoutPreviewBackupFile"):
                 ledger.pop(k, None)
             if ledger_path.is_file():
                 write_json(ledger_path, ledger)
-            remove_durable_preview_backup(app_home)
+            if retire_durable:
+                remove_durable_preview_backup(app_home)
 
     shutil.rmtree(app_home / "agent-hooks" / "claude-plugin", ignore_errors=True)
     hooks_dir = app_home / "agent-hooks"

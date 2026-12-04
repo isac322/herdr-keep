@@ -585,6 +585,90 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
         self.assertFalse(backup_file.exists())
 
+    def test_completed_upgrade_to_layout_without_preview_preserves_restored_user_svg(self):
+        import shutil as _shutil
+
+        user_svg_bytes = b"<svg><!-- completed install user svg --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(user_svg_bytes)
+        os.chmod(preview_path, 0o600)
+
+        first_proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(first_proc.returncode, 0, first_proc.stderr)
+
+        staged_repo = self.root / "staged-no-preview"
+        _shutil.copytree(
+            REPO_ROOT,
+            staged_repo,
+            ignore=_shutil.ignore_patterns("node_modules", ".git", "server", "tests", ".venv"),
+        )
+        layout_path = staged_repo / "layouts" / "keep.json"
+        layout_data = json.loads(layout_path.read_text(encoding="utf-8"))
+        layout_data.pop("preview", None)
+        layout_path.write_text(json.dumps(layout_data, indent=2) + "\n", encoding="utf-8")
+
+        up_proc = run_script(
+            staged_repo / "scripts" / "install.py",
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(up_proc.returncode, 0, up_proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        inst = load_install_module()
+        self.assertFalse(inst.durable_preview_backup_path(self.app_home).exists())
+
+    def test_uninstall_reconciles_durable_backup_and_inline_ledger_backup_by_own_paths(self):
+        import base64
+
+        svg_a = self.app_home / "layouts" / "a.svg"
+        svg_b = self.app_home / "layouts" / "b.svg"
+        svg_a.parent.mkdir(parents=True, exist_ok=True)
+        svg_a.write_bytes(b"bundled-a")
+        svg_b.write_bytes(b"bundled-b")
+
+        inst = load_install_module()
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/b.svg",
+                "b64": base64.b64encode(b"user-b").decode("ascii"),
+                "mode": 0o600,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "layoutPreview": "layouts/a.svg",
+                    "layoutPreviewBackup": {
+                        "path": "layouts/a.svg",
+                        "b64": base64.b64encode(b"user-a").decode("ascii"),
+                        "mode": 0o640,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(svg_a.read_bytes(), b"user-a")
+        self.assertEqual(svg_b.read_bytes(), b"user-b")
+        self.assertEqual(stat.S_IMODE(svg_b.stat().st_mode), 0o600)
+        self.assertFalse(backup_file.exists())
+
     def test_untracked_preview_survives_uninstall_with_legacy_or_missing_ledger(self):
         user_svg_bytes = b"<svg><!-- untracked user svg --></svg>\n"
         preview_path = self.app_home / "layouts" / "keep.svg"

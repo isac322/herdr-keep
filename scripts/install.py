@@ -1265,15 +1265,18 @@ def main() -> int:
 
             # Reconcile any pending durable backup on its recorded path before applying a different preview declaration.
             if isinstance(durable_path, str) and is_canonical_rel_posix(durable_path) is not None and durable_path != preview_rel_str:
-                if restore_layout_preview_backup(app_home, durable_path, existing_durable, rollback):
+                restored_durable = restore_layout_preview_backup(app_home, durable_path, existing_durable, rollback)
+                if restored_durable:
                     pending_durable_retire = True
-                if prev_preview == durable_path and preview_rel_str is not None and ledger_path.is_file():
-                    cleared = dict(prev_ledger)
-                    cleared.pop("layoutPreview", None)
-                    cleared.pop("layoutPreviewBackupFile", None)
-                    cleared.pop("layoutPreviewBackup", None)
-                    write_json_tracked(ledger_path, cleared, rollback)
-                    prev_preview = None
+                if prev_preview == durable_path:
+                    if preview_rel_str is not None and ledger_path.is_file():
+                        cleared = dict(prev_ledger)
+                        cleared.pop("layoutPreview", None)
+                        cleared.pop("layoutPreviewBackupFile", None)
+                        cleared.pop("layoutPreviewBackup", None)
+                        write_json_tracked(ledger_path, cleared, rollback)
+                    if restored_durable:
+                        prev_preview = None
                 existing_durable = None
 
             prev_backup = existing_durable if existing_durable is not None else prev_ledger.get("layoutPreviewBackup")
@@ -1655,14 +1658,18 @@ def main() -> int:
                 )
 
         write_json_tracked(ledger_path, ledger, rollback)
-        if pending_durable_retire:
-            remove_durable_preview_backup(app_home)
     except BaseException as exc:
         rollback.rollback()
         print(f"ERROR: install failed and rolled back cleanly: {exc}", file=sys.stderr)
         return 1
     finally:
         rollback.close()
+
+    if pending_durable_retire:
+        try:
+            remove_durable_preview_backup(app_home)
+        except OSError as exc:
+            print(f"WARN: could not remove retired preview backup: {exc}", file=sys.stderr)
 
     if args.daemon_only:
         print(f"Configured herdr-keepd daemon ({hook_daemon_cmd}) and agent hooks at {app_home}")
