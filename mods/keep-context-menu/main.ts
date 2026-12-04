@@ -70,6 +70,7 @@ type MenuActionItem = {
   keepOpen?: boolean;
   opensPopup?: boolean;
   directAsync?: boolean;
+  disabled?: boolean;
   run: (cx?: KeepCx | null) => unknown;
 };
 
@@ -171,7 +172,7 @@ export default class KeepContextMenu extends View {
   }
 
   invokeItem(item: MenuActionItem | undefined, cx: KeepCx | null | undefined) {
-    if (!item || this._busy) return;
+    if (!item || this._busy || item.disabled) return;
     const popupProps = props();
     if (item.keepOpen) {
       item.run(cx);
@@ -247,6 +248,13 @@ export default class KeepContextMenu extends View {
       !hasLiveTerm &&
       (Boolean(meta?.unloaded) || tabPanes.some((x) => x.mod === "keep-dormant" || x.mod === "t3-dormant"));
     const isUnread = Boolean(meta?.unread);
+    const memBusyLabel = meta?.checkingResult
+      ? t("toast.checkingResult")
+      : meta?.resuming
+        ? t("ctx.memResuming")
+        : meta?.unloading
+          ? t("ctx.memUnloading")
+          : null;
     const autoResumes = Boolean(isUnloaded && getMachineSettings(spaceMachine(tabId)).autoResumeOnUnsettle);
 
     return {
@@ -291,9 +299,10 @@ export default class KeepContextMenu extends View {
         },
         {
           id: "mem",
-          label: isUnloaded ? t("ctx.memResume") : t("ctx.memUnload"),
-          shortLabel: isUnloaded ? t("common.resume") : t("common.unload"),
+          label: memBusyLabel ?? (isUnloaded ? t("ctx.memResume") : t("ctx.memUnload")),
+          shortLabel: memBusyLabel ?? (isUnloaded ? t("common.resume") : t("common.unload")),
           icon: isUnloaded ? "play" : "cpu",
+          disabled: memBusyLabel != null,
           directAsync: true,
           run: () => (isUnloaded ? resumeThread(tabId) : unloadThread(tabId)),
         },
@@ -365,21 +374,24 @@ export default class KeepContextMenu extends View {
   }
 
   renderMenuRow(c: ThemePalette, item: MenuActionItem, idx: number, actIdx: number): Element {
-    const sel = actIdx === this.at;
+    const sel = !item.disabled && actIdx === this.at;
+    const fg = item.disabled ? c.dim : item.danger ? c.error : sel ? c.fg : c.muted;
     return zedRailRow(c, {
       id: `cm-${item.id}-${idx}`,
       h: 28,
       px: 9,
       railColor: sel ? (item.danger ? c.error : c.selRail) : "#00000000",
       bg: sel ? (item.danger ? c.errorSurface : c.selected) : idx % 2 === 1 ? c.rowAlt : "#00000000",
-      hoverBg: item.danger ? c.errorSurface : c.hover,
+      hoverBg: item.disabled ? undefined : item.danger ? c.errorSurface : c.hover,
       onHover: (hov, cx) => {
+        if (item.disabled) return;
         if (hov && this.at !== actIdx) {
           this.at = actIdx;
           cx.notify();
         }
       },
       onClick: (_e, c2) => {
+        if (item.disabled) return;
         this.invokeItem(item, c2);
       },
       child: h_flex()
@@ -393,18 +405,12 @@ export default class KeepContextMenu extends View {
             .gap(6)
             .items_center()
             .min_w(0)
-            .child(
-              svg(I(item.icon))
-                .w(14)
-                .h(14)
-                .flex_none()
-                .text_color(item.danger ? c.error : sel ? c.fg : c.muted)
-            )
+            .child(svg(I(item.icon)).w(14).h(14).flex_none().text_color(fg))
             .child(
               flexTruncateText(item.label, {
                 size: UI.fsControl,
                 weight: "medium",
-                color: item.danger ? c.error : sel ? c.fg : c.muted,
+                color: fg,
               })
             )
         )
@@ -742,15 +748,21 @@ export default class KeepContextMenu extends View {
           if (anyInputFocused([this.renameInput], c2)) return;
         }
         if (nk.key === "escape" && nk.unmodified) return closePopupAction(props(), "escape");
-        if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
-          this.at = (this.at + 1) % actionable.length;
-          c2.notify();
-        } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified) {
-          this.at = (this.at - 1 + actionable.length) % actionable.length;
+        const down = nk.key === "down" || nk.key === "arrowdown";
+        const up = nk.key === "up" || nk.key === "arrowup";
+        if ((down || up) && nk.unmodified) {
+          const n = actionable.length;
+          const step = down ? 1 : -1;
+          for (let i = 1; i <= n; i++) {
+            const idx = (this.at + i * step + n) % n;
+            if (!actionable[idx]?.disabled) {
+              this.at = idx;
+              break;
+            }
+          }
           c2.notify();
         } else if (nk.key === "enter" && nk.unmodified) {
-          const item = actionable[this.at];
-          this.invokeItem(item, c2);
+          this.invokeItem(actionable[this.at], c2);
         }
       },
       child: v_flex()
@@ -817,7 +829,7 @@ export default class KeepContextMenu extends View {
                       .children(
                         triageItems.slice(start, start + 2).map((it, colIdx) => {
                           const actIdx = actionable.indexOf(it);
-                          const sel = actIdx === this.at;
+                          const sel = !it.disabled && actIdx === this.at;
                           const altCell = (start === 0 ? 0 : 1) ^ (colIdx % 2);
                           return h_flex()
                             .id(`cm-grid-${it.id}`)
@@ -828,15 +840,16 @@ export default class KeepContextMenu extends View {
                             .items_center()
                             .justify_between()
                             .bg(sel ? c.selected : altCell ? c.chrome : c.raised)
-                            .cursor_pointer()
-                            .hover((sh) => sh.bg(c.hover))
+                            .when(!it.disabled, (el) => el.cursor_pointer().hover((sh) => sh.bg(c.hover)))
                             .on_hover((hov, cx2) => {
+                              if (it.disabled) return;
                               if (hov && this.at !== actIdx) {
                                 this.at = actIdx;
                                 cx2.notify();
                               }
                             })
                             .on_click((_e, c2) => {
+                              if (it.disabled) return;
                               this.invokeItem(it, c2);
                             })
                             .child(

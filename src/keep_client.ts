@@ -1470,6 +1470,8 @@ export class KeepClient {
                   resolve(this.request(method, params, { timeoutMs, _retried: true }));
                   return;
                 }
+                reject(new KeepClientError("disconnected", err?.message));
+                return;
               }
               reject(err);
             }

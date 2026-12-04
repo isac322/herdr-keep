@@ -565,20 +565,12 @@ impl Hub {
                 target.machine = Some("local".to_string());
             }
             let req_id = format!("fwd-{}", self.next_fwd_id.fetch_add(1, Ordering::Relaxed));
-            let (tx, rx) = oneshot::channel();
-            req_tx
-                .send((req_id, fwd, tx))
-                .await
-                .map_err(|_| RpcErr::new("target_offline", "Peer request channel closed"))?;
             let wait_timeout = if is_connected {
                 Duration::from_secs(120)
             } else {
                 Duration::from_secs(15)
             };
-            let mut res = tokio::time::timeout(wait_timeout, rx)
-                .await
-                .map_err(|_| RpcErr::new("target_offline", "Remote peer request timed out"))?
-                .map_err(|_| RpcErr::new("target_offline", "Remote peer dropped response"))??;
+            let mut res = exchange_peer_request(&req_tx, req_id, fwd, wait_timeout).await?;
 
             stamp_forwarded_response(&mut res, &alias);
             Ok(res)
@@ -3263,6 +3255,33 @@ fn build_remote_connect_script(session: Option<&str>) -> String {
     )
 }
 
+async fn exchange_peer_request(
+    req_tx: &mpsc::Sender<PeerRpcRequest>,
+    id: String,
+    req: DomainRequest,
+    wait_timeout: Duration,
+) -> Result<Value, RpcErr> {
+    let (tx, rx) = oneshot::channel();
+    req_tx
+        .send((id, req, tx))
+        .await
+        .map_err(|_| RpcErr::new("target_offline", "Peer request channel closed"))?;
+    // After admission the peer loop may already have handed the frame to the SSH writer.
+    tokio::time::timeout(wait_timeout, rx)
+        .await
+        .map_err(|_| RpcErr::new("timeout", "Remote peer request timed out"))?
+        .map_err(|_| RpcErr::new("disconnected", "Remote peer dropped response"))?
+}
+
+fn fail_pending_peer_requests(
+    pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>>,
+    msg: &str,
+) {
+    for (_, tx) in pending {
+        let _ = tx.send(Err(RpcErr::new("disconnected", msg)));
+    }
+}
+
 fn drain_queued_peer_requests(req_rx: &mut mpsc::Receiver<PeerRpcRequest>, code: &str, msg: &str) {
     while let Ok((_, _, tx)) = req_rx.try_recv() {
         let _ = tx.send(Err(RpcErr::new(code, msg)));
@@ -4037,6 +4056,9 @@ async fn run_ssh_peer_loop(
                     }
                 }
                 Some((id, req, tx)) = req_rx.recv() => {
+                    if tx.is_closed() {
+                        continue;
+                    }
                     if pending.len() >= 128 {
                         pending.retain(|_, t| !t.is_closed());
                     }
@@ -4045,12 +4067,16 @@ async fn run_ssh_peer_loop(
                         continue;
                     };
                     let (method, params) = codec.encode_request(&req);
-                    pending.insert(id.clone(), tx);
                     let frame = json!({ "type": "req", "id": id, "method": method, "params": params });
                     let mut out = serde_json::to_string(&frame).unwrap_or_default();
                     out.push('\n');
-                    if out_tx.send(out).await.is_err() {
+                    let Ok(permit) = out_tx.reserve().await else {
+                        let _ = tx.send(Err(RpcErr::new("target_offline", "Peer writer closed")));
                         break;
+                    };
+                    if !tx.is_closed() {
+                        permit.send(out);
+                        pending.insert(id, tx);
                     }
                 }
                 msg_opt = in_rx.recv() => {
@@ -4328,17 +4354,9 @@ async fn run_ssh_peer_loop(
 
         reader_task.abort();
         writer_task.abort();
-        for (_, tx) in pending.drain() {
-            let _ = tx.send(Err(RpcErr::new(
-                "target_offline",
-                format!("Remote peer '{}' disconnected", local_alias),
-            )));
-        }
-        drain_queued_peer_requests(
-            &mut req_rx,
-            "target_offline",
-            &format!("Remote peer '{}' disconnected", local_alias),
-        );
+        let msg = format!("Remote peer '{}' disconnected", local_alias);
+        fail_pending_peer_requests(pending, &msg);
+        drain_queued_peer_requests(&mut req_rx, "target_offline", &msg);
         let _ = child.kill().await;
         let _ = child.wait().await;
         if stop_requested {
@@ -4382,11 +4400,13 @@ async fn run_ssh_peer_loop(
         backoff_ms = (backoff_ms * 2).min(30_000);
     }
 
-    drain_queued_peer_requests(
-        &mut req_rx,
-        "target_offline",
-        "Peer connection loop stopped",
-    );
+    req_rx.close();
+    while let Some((_, _, tx)) = req_rx.recv().await {
+        let _ = tx.send(Err(RpcErr::new(
+            "target_offline",
+            "Peer connection loop stopped",
+        )));
+    }
     let mut conns = hub.peer_conns.lock().await;
     if conns
         .get(&core_id)
@@ -5375,6 +5395,77 @@ mod tests {
             "expected lead + secondary terminal.run calls, got {}",
             run_count
         );
+    }
+
+    fn peer_snapshot_request() -> DomainRequest {
+        DomainRequest::StateSnapshot {
+            target: TargetSpec::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_request_not_written_reports_target_offline() {
+        let (req_tx, mut req_rx) = mpsc::channel(1);
+        let (result, ()) = tokio::join!(
+            exchange_peer_request(
+                &req_tx,
+                "queued".into(),
+                peer_snapshot_request(),
+                Duration::from_secs(1)
+            ),
+            async {
+                // Leave the frame in req_rx: it never reaches the writer.
+                tokio::task::yield_now().await;
+                drain_queued_peer_requests(&mut req_rx, "target_offline", "Peer disconnected");
+            }
+        );
+        assert_eq!(result.unwrap_err().code, "target_offline");
+
+        drop(req_rx);
+        let err = exchange_peer_request(
+            &req_tx,
+            "rejected".into(),
+            peer_snapshot_request(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "target_offline");
+    }
+
+    #[tokio::test]
+    async fn peer_request_handed_to_writer_reports_unknown_delivery() {
+        for (fail, expected) in [
+            ("timeout", "timeout"),
+            ("drop", "disconnected"),
+            ("disconnect", "disconnected"),
+        ] {
+            let (req_tx, mut req_rx) = mpsc::channel(1);
+            let (result, ()) = tokio::join!(
+                exchange_peer_request(
+                    &req_tx,
+                    "written".into(),
+                    peer_snapshot_request(),
+                    if fail == "timeout" {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(1)
+                    }
+                ),
+                async {
+                    let (id, _, mut tx) = req_rx.recv().await.unwrap();
+                    match fail {
+                        "timeout" => tx.closed().await,
+                        "disconnect" => fail_pending_peer_requests(
+                            HashMap::from([(id, tx)]),
+                            "Peer disconnected",
+                        ),
+                        _ => drop(tx),
+                    }
+                }
+            );
+            assert_eq!(result.unwrap_err().code, expected, "{fail}");
+        }
     }
 
     #[test]

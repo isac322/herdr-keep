@@ -3800,12 +3800,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       );
 
       const remaining = host.shared.get("keep.rpcOutbox") || [];
-      assert.equal(remaining.length, 1, "Failed remote outbox entry stays queued while local entries flush");
-      assert.equal(remaining[0].params?.machine, "rem-down");
       assert.equal(
+        remaining.length,
+        0,
+        "peer_offline after handoff drops the remote entry; local entries still flushed"
+      );
+      assert.notEqual(
         core.getState().threads["rem-down/tb-rem1"]?.pinnedAt > 0,
         true,
-        "applyPendingOutboxOverlay keeps pending optimistic thread mutation across stale snapshot"
+        "dropped remote entry rolls the optimistic pin back"
       );
 
       // 3) F-37 Auto-start candidate probing + --managed-by-app + 10s cooldown + transient sendDaemonRpc retry
@@ -4114,7 +4117,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     coreOutbox.clearToast();
     unbind();
 
-    // 3. Outbox handling: permanent/JS error drops entry + toasts + resyncs; transient peer_offline/target_offline stays queued & flushes on peer.status/state.snapshot
+    // 3. Outbox handling: permanent/JS error drops entry + toasts + resyncs; peer_offline/target_offline after handoff is not retried
     host.spaces = [
       {
         id: "sp-k",
@@ -4127,6 +4130,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.wsMockActive = true;
     const seenMethods = [];
     let failMode = "permanent";
+    let releaseHeldSettle;
     host.rpcHandler = async (method, params) => {
       seenMethods.push({ method, params });
       if (method === "state.snapshot") {
@@ -4161,10 +4165,34 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         err.code = "target_offline";
         throw err;
       }
+      if (
+        method === "thread.settle" &&
+        params?.machine === "gpu-remote" &&
+        params.tab_id === "lane-a" &&
+        params.settled
+      ) {
+        if (failMode === "hold")
+          await new Promise((resolve) => {
+            releaseHeldSettle = resolve;
+          });
+        if (failMode === "timeout") await new Promise(() => {});
+      }
       return { ok: true };
     };
 
+    const rpcDeadlines = new Set();
     const unbindSync = coreOutbox.bindModTimerContext({
+      timer: {
+        after(ms, fn) {
+          if (ms === 20000) {
+            rpcDeadlines.add(fn);
+            return { cancel: () => rpcDeadlines.delete(fn) };
+          }
+          const timer = setTimeout(fn, ms);
+          if (ms >= 500) timer.unref?.();
+          return { cancel: () => clearTimeout(timer) };
+        },
+      },
       spawn(fn) {
         fn({
           sleep: (ms) =>
@@ -4224,7 +4252,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "Bare JS Error surfaces toast"
     );
 
-    // Transient peer_offline keeps entry queued, then peer.status=connected flushes it
+    // Transient peer_offline after request() is known-unwritten: drop, do not retry on peer.status
     coreOutbox.clearToast();
     failMode = "peer_offline";
     host.shared.set("keep.rpcOutbox", [
@@ -4233,11 +4261,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         createdAt: Date.now(),
         method: "thread.settle",
         params: { machine: "gpu-remote", tab_id: "tb-rem", settled: true },
+        threadKey: "gpu-remote/tb-rem",
+        patch: { settled: true },
+        dedupeKey: null,
+        projectKey: null,
+        projectPatch: null,
+        projectRemove: false,
       },
     ]);
     await coreOutbox.flushDaemonRpcOutbox();
-    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 1, "peer_offline keeps outbox entry queued");
-    assert.equal(coreOutbox.getState().ui.toast, null, "Transient peer_offline emits no false error toast");
+    assert.equal(
+      (host.shared.get("keep.rpcOutbox") || []).length,
+      0,
+      "peer_offline after handoff drops the outbox entry"
+    );
+    assert.equal(
+      coreOutbox.getState().ui.toast?.message,
+      "Not sent",
+      "peer_offline toasts that the mutation was not sent"
+    );
 
     failMode = "ok";
     seenMethods.length = 0;
@@ -4247,14 +4289,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       data: { core_id: "rem-gpu", name: "gpu-remote", state: "connected" },
     });
     await new Promise((r) => setTimeout(r, 30));
+    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "dropped peer_offline entry is not retried");
     assert.equal(
-      (host.shared.get("keep.rpcOutbox") || []).length,
-      0,
-      "peer.status connected flushes queued outbox immediately"
+      seenMethods.some((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-rem"),
+      false,
+      "peer.status connected does not resend a handed-off failure"
     );
-    assert.ok(seenMethods.some((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-rem"));
 
-    // Transient target_offline stays queued, then state.snapshot flushes it once recovered
+    coreOutbox.clearToast();
     failMode = "target_offline";
     host.shared.set("keep.rpcOutbox", [
       {
@@ -4262,10 +4304,21 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         createdAt: Date.now(),
         method: "thread.pin",
         params: { machine: "gpu-remote", tab_id: "tb-rem2", pinned: true },
+        threadKey: "gpu-remote/tb-rem2",
+        patch: { pinnedAt: Date.now() },
+        dedupeKey: null,
+        projectKey: null,
+        projectPatch: null,
+        projectRemove: false,
       },
     ]);
     await coreOutbox.flushDaemonRpcOutbox();
-    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 1, "target_offline keeps outbox entry queued");
+    assert.equal(
+      (host.shared.get("keep.rpcOutbox") || []).length,
+      0,
+      "target_offline after handoff drops the outbox entry"
+    );
+    assert.equal(coreOutbox.getState().ui.toast?.message, "Not sent");
 
     failMode = "ok";
     seenMethods.length = 0;
@@ -4279,9 +4332,88 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(
       (host.shared.get("keep.rpcOutbox") || []).length,
       0,
-      "state.snapshot flushes queued target_offline outbox"
+      "snapshot does not resend a dropped target_offline entry"
     );
-    assert.ok(seenMethods.some((c) => c.method === "thread.pin" && c.params?.tab_id === "tb-rem2"));
+    assert.equal(
+      seenMethods.some((c) => c.method === "thread.pin" && c.params?.tab_id === "tb-rem2"),
+      false
+    );
+
+    const laneA = "gpu-remote/lane-a";
+    const laneB = "gpu-remote/lane-b";
+    const remoteSnapshot = (settled) => ({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "rem-gpu",
+      data: {
+        snapshot: {
+          machine: "gpu-remote",
+          threads: { "lane-a": { id: "lane-a", settled }, "lane-b": { id: "lane-b", settled: false } },
+          projects: {},
+        },
+      },
+    });
+    const nextTurn = () => new Promise((resolve) => setTimeout(resolve, 10));
+    const settleCalls = () =>
+      seenMethods
+        .filter(({ method }) => method === "thread.settle")
+        .map(({ params }) => [params.machine || "local", params.tab_id, params.settled]);
+    host._activeWsPush?.(remoteSnapshot(false));
+    await nextTurn();
+    failMode = "hold";
+    seenMethods.length = 0;
+    coreOutbox.settleThread(laneA);
+    await nextTurn();
+    assert.equal(typeof releaseHeldSettle, "function");
+    coreOutbox.unsettleThread(laneA, { skipAutoResume: true });
+    coreOutbox.settleThread(laneB);
+    coreOutbox.settleThread("lane-local");
+    await nextTurn();
+    assert.deepEqual(
+      settleCalls(),
+      [
+        ["gpu-remote", "lane-a", true],
+        ["gpu-remote", "lane-b", true],
+        ["local", "lane-local", true],
+      ],
+      "late arrivals on other lanes reach the wire while remote A is held"
+    );
+    releaseHeldSettle();
+    await nextTurn();
+    assert.deepEqual(settleCalls().at(-1), ["gpu-remote", "lane-a", false], "same-tab Unsettle waits for Settle");
+    assert.equal(settleCalls().length, 4);
+
+    for (const settled of [true, false]) {
+      coreOutbox.clearToast();
+      failMode = "timeout";
+      seenMethods.length = 0;
+      coreOutbox.settleThread(laneA);
+      await nextTurn();
+      assert.equal(rpcDeadlines.size, 1, "one 20s mutation deadline");
+      for (const expire of [...rpcDeadlines]) {
+        rpcDeadlines.delete(expire);
+        expire();
+      }
+      await nextTurn();
+      assert.equal(coreOutbox.getState().ui.checkingResult, true, "timeout shows the non-final checking state");
+      assert.equal(coreOutbox.getState().ui.toast, null);
+      assert.equal(coreOutbox.getState().threads[laneA].settled, true, "timeout preserves the optimistic projection");
+      assert.equal(coreOutbox.getState().threads[laneB].settled, false);
+      host._activeWsPush?.({
+        type: "event",
+        event: "state.patch",
+        core_id: "rem-gpu",
+        data: { machine: "gpu-remote", kind: "upsert_thread", entity_id: "lane-b", payload: { id: "lane-b" } },
+      });
+      await nextTurn();
+      assert.equal(coreOutbox.getState().ui.checkingResult, true, "an unrelated peer patch cannot settle A");
+      host._activeWsPush?.(remoteSnapshot(settled));
+      await nextTurn();
+      assert.equal(coreOutbox.getState().ui.checkingResult, false);
+      assert.equal(coreOutbox.getState().threads[laneA].settled, settled);
+      assert.equal(coreOutbox.getState().ui.toast?.message ?? null, settled ? null : "Result unknown — check");
+      assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]], "the mutation is never resent");
+    }
 
     unbindSync();
   } finally {
