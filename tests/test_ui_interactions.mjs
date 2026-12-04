@@ -6234,6 +6234,417 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       setViews({});
       host.shared.set("keep.sessionNoticeSeen", null);
       host.notifications.length = 0;
+
+      // Sub-agent toast identity regression suite (issue #22: QA-01..QA-09)
+      const collectIconSrcs = (tree) => {
+        const acc = [];
+        walkTree(tree, (node) => {
+          const tag = node._meta?.tag;
+          if ((tag === "svg" || tag === "image") && node._meta?.props?.src) {
+            acc.push(String(node._meta.props.src));
+          }
+        });
+        return acc;
+      };
+
+      const savedSpacesForSub = host.spaces;
+      const savedPanesForSub = host.panes;
+      const savedTermsForSub = host.terminals;
+      const savedAgentsForSub = host.agents;
+      const savedFocusedForSub = host.focused;
+      try {
+        host.spaces = [
+          {
+            id: "sp-parent",
+            name: "alpha",
+            folder: "/tmp/alpha",
+            active: true,
+            tabs: [{ id: "tb-parent", name: "Parent Alpha", active: true }],
+          },
+          {
+            id: "sp-peer",
+            name: "alpha",
+            folder: "/tmp/alpha",
+            machine: "peer",
+            active: false,
+            tabs: [{ id: "peer/tb-peer", name: "Peer Parent", active: false }],
+          },
+          {
+            id: "sp-other",
+            name: "beta-app",
+            folder: "/tmp/beta-app",
+            active: false,
+            tabs: [{ id: "tb-other", name: "Focused Beta", active: false }],
+          },
+        ];
+        host.panes = [
+          { pane: "p-parent", tab: "tb-parent", terminal: "t-parent", active: true },
+          { pane: "peer/p-peer", tab: "peer/tb-peer", terminal: "peer/t-peer", active: true },
+          { pane: "p-other", tab: "tb-other", terminal: "t-other", active: true },
+        ];
+        host.terminals = [
+          {
+            address: "t-parent",
+            cwd: "/tmp/alpha",
+            state: "live",
+            status: "done",
+            program: { key: "claude", name: "Claude Code", shell: false, agent: true },
+          },
+          {
+            address: "t-child-codex",
+            parent: "t-parent",
+            cwd: "/tmp/alpha",
+            state: "live",
+            status: "blocked",
+            name: "worker-codex",
+            report: { app: "codex", state: "blocked", kind: "question" },
+            program: { key: "codex", name: "Codex", shell: false, agent: true },
+          },
+          {
+            address: "peer/t-peer",
+            cwd: "/tmp/alpha",
+            state: "live",
+            status: "done",
+            program: { key: "claude", name: "Claude Code", shell: false, agent: true },
+          },
+          {
+            address: "peer/t-peer-codex",
+            parent: "peer/t-peer",
+            cwd: "/tmp/alpha",
+            state: "live",
+            status: "blocked",
+            name: "peer-worker",
+            report: { app: "codex", state: "blocked", kind: "question" },
+            program: { key: "codex", name: "Codex", shell: false, agent: true },
+          },
+          {
+            address: "t-other",
+            cwd: "/tmp/beta-app",
+            state: "live",
+            status: "idle",
+          },
+        ];
+        host.agents = [
+          { address: "t-parent", app: "claude", status: "done" },
+          { address: "peer/t-peer", app: "claude", status: "done" },
+        ];
+        host.focused = { space: "sp-other", tab: "tb-other", pane: "p-other" };
+        core.mutateState((d) => {
+          d.threads = {
+            "tb-parent": { id: "tb-parent", title: "Parent Alpha", lastKnownAgent: "claude" },
+            "peer/tb-peer": { id: "peer/tb-peer", title: "Peer Parent", lastKnownAgent: "claude" },
+            "tb-other": { id: "tb-other", title: "Focused Beta", lastKnownAgent: "shell" },
+          };
+        });
+
+        // Baseline sync
+        host.shared.set("keep.sessionNoticeSeen", null);
+        host.notifications.length = 0;
+        setViews({
+          "tb-parent": {
+            tabId: "tb-parent",
+            effectiveStatus: "working",
+            attentionSource: "none",
+            children: { items: [] },
+          },
+          "peer/tb-peer": {
+            tabId: "peer/tb-peer",
+            effectiveStatus: "working",
+            attentionSource: "none",
+            children: { items: [] },
+          },
+        });
+        core.syncSessionNotices();
+        assert.equal(host.notifications.length, 0);
+
+        // QA-01: Local live sub-agent shows sub-agent name + parent title + sub-agent icon
+        setViews({
+          "tb-parent": {
+            tabId: "tb-parent",
+            effectiveStatus: "pending_approval",
+            attentionSource: "child",
+            children: {
+              items: [
+                {
+                  address: "t-child-codex",
+                  name: "worker-codex",
+                  agent: "codex",
+                  status: "pending_approval",
+                  projectName: "alpha",
+                  machine: null,
+                },
+              ],
+            },
+          },
+          "peer/tb-peer": {
+            tabId: "peer/tb-peer",
+            effectiveStatus: "working",
+            attentionSource: "none",
+            children: { items: [] },
+          },
+        });
+        core.syncSessionNotices();
+        assert.equal(host.notifications.length, 1);
+        const localNote = host.notifications[0];
+        assert.equal(
+          localNote.title,
+          "worker-codex · Parent Alpha",
+          "QA-01: notification title names sub-agent and parent"
+        );
+        assert.equal(localNote.body, "Sub-agent has a question · alpha");
+        assert.equal(localNote.keep.childName, "worker-codex");
+        assert.equal(localNote.keep.childAgent, "codex");
+
+        const localView = mountView("keep-toast", { overlay: "ov-qa01", ...JSON.parse(JSON.stringify(localNote)) });
+        const localTree = localView.view.render(localView.cx);
+        const localTxt = collectText(localTree).join(" ");
+        const localIcons = collectIconSrcs(localTree);
+        assert.ok(localTxt.includes("worker-codex") && localTxt.includes("Parent Alpha"), `QA-01 text: ${localTxt}`);
+        assert.ok(
+          localTxt.includes("Sub-agent has a question") && localTxt.includes("alpha"),
+          `QA-01 body: ${localTxt}`
+        );
+        assert.ok(
+          localIcons.some((s) => s.includes("harness-codex")),
+          `QA-01 must show codex icon, got ${JSON.stringify(localIcons)}`
+        );
+        assert.ok(
+          !localIcons.some((s) => s.includes("harness-claude")),
+          `QA-01 must NOT show parent claude icon, got ${JSON.stringify(localIcons)}`
+        );
+        localView.view.close?.();
+
+        // QA-02: SSH-peer live sub-agent + cross-project place + click focus
+        setViews({
+          "tb-parent": {
+            tabId: "tb-parent",
+            effectiveStatus: "pending_approval",
+            attentionSource: "child",
+            children: {
+              items: [{ address: "t-child-codex", name: "worker-codex", agent: "codex", status: "pending_approval" }],
+            },
+          },
+          "peer/tb-peer": {
+            tabId: "peer/tb-peer",
+            effectiveStatus: "awaiting_input",
+            attentionSource: "child",
+            children: {
+              items: [
+                {
+                  address: "peer/t-peer-codex",
+                  name: "peer-worker",
+                  agent: "codex",
+                  status: "awaiting_input",
+                  projectName: "alpha",
+                  machine: "peer",
+                },
+              ],
+            },
+          },
+        });
+        core.syncSessionNotices();
+        assert.equal(host.notifications.length, 2);
+        const peerNote = host.notifications[1];
+        assert.equal(peerNote.title, "peer-worker · Peer Parent");
+        assert.equal(peerNote.body, "Sub-agent has a question · alpha · peer");
+        const peerQa = mountView("keep-toast", { overlay: "ov-qa02", ...JSON.parse(JSON.stringify(peerNote)) });
+        const peerTree = peerQa.view.render(peerQa.cx);
+        assert.ok(collectIconSrcs(peerTree).some((s) => s.includes("harness-codex")));
+        const runsBeforePeer = host.runs.length;
+        clickElement(peerTree, "keep-toast");
+        assert.deepEqual(JSON.parse(JSON.stringify(host.runs.slice(runsBeforePeer))), [
+          { cmd: "tab.select", args: { id: "peer/tb-peer" } },
+          { cmd: "terminal.show", args: { terminal: "peer/t-peer-codex", pane: "peer/p-peer" } },
+        ]);
+        peerQa.view.close?.();
+
+        // QA-03: Ended failed child preserves tab.select action AND names the failed sub-agent
+        setViews({
+          "tb-parent": {
+            tabId: "tb-parent",
+            effectiveStatus: "failed",
+            attentionSource: "child",
+            children: { items: [] },
+            recentFailedChildren: [
+              {
+                address: "t-child-ended-omp",
+                name: "worker-omp",
+                agent: "omp",
+                status: "failed",
+                termState: "finished",
+              },
+            ],
+          },
+        });
+        core.syncSessionNotices();
+        assert.equal(host.notifications.length, 3);
+        const endedNote = host.notifications[2];
+        assert.equal(endedNote.title, "worker-omp · Parent Alpha");
+        assert.equal(endedNote.body, "Sub-agent failed · alpha");
+        assert.deepEqual(JSON.parse(JSON.stringify(endedNote.action)), {
+          name: "tab.select",
+          args: { id: "tb-parent" },
+        });
+        assert.equal(endedNote.keep.terminal, "t-child-ended-omp");
+        assert.equal(endedNote.keep.childName, "worker-omp");
+        assert.equal(endedNote.keep.childAgent, "omp");
+        const endedQa = mountView("keep-toast", { overlay: "ov-qa03", ...JSON.parse(JSON.stringify(endedNote)) });
+        const endedTree = endedQa.view.render(endedQa.cx);
+        assert.ok(collectIconSrcs(endedTree).some((s) => s.includes("harness-omp.png")));
+        const runsBeforeEndedClick = host.runs.length;
+        clickElement(endedTree, "keep-toast");
+        assert.deepEqual(JSON.parse(JSON.stringify(host.runs.slice(runsBeforeEndedClick))), [
+          { cmd: "tab.select", args: { id: "tb-parent" } },
+        ]);
+        endedQa.view.close?.();
+
+        // QA-04 + QA-05: Delayed host terminal arrival upgrades icon/name, then disappearing state keeps cached identity
+        setViews({
+          "tb-parent": {
+            tabId: "tb-parent",
+            effectiveStatus: "pending_approval",
+            attentionSource: "child",
+            children: { items: [{ address: "t-delayed", status: "pending_approval" }] },
+          },
+        });
+        const delayedView = mountView("keep-toast", {
+          overlay: "ov-qa05",
+          action: { name: "terminal.show", args: { terminal: "t-delayed" } },
+          keep: { tabId: "tb-parent", status: "approve", subAgent: true },
+        });
+        assert.ok(collectText(delayedView.view.render(delayedView.cx)).join(" ").includes("Sub-agent needs approval"));
+        host.terminals = [
+          ...host.terminals,
+          {
+            address: "t-delayed",
+            parent: "t-parent",
+            status: "blocked",
+            report: { app: "omp", state: "blocked", kind: "question" },
+          },
+        ];
+        const upgradedTree = delayedView.view.render(delayedView.cx);
+        const upgradedTxt = collectText(upgradedTree).join(" ");
+        assert.ok(
+          upgradedTxt.includes("oh-my-pi") &&
+            upgradedTxt.includes("Parent Alpha") &&
+            upgradedTxt.includes("Sub-agent has a question"),
+          `QA-05 upgraded toast: ${upgradedTxt}`
+        );
+        assert.ok(collectIconSrcs(upgradedTree).some((s) => s.includes("harness-omp.png")));
+        // Now clear both liveViews and terminals while toast stays open (QA-04)
+        setViews({});
+        host.terminals = [];
+        const survivedTree = delayedView.view.render(delayedView.cx);
+        const survivedTxt = collectText(survivedTree).join(" ");
+        assert.ok(
+          survivedTxt.includes("oh-my-pi") && survivedTxt.includes("Parent Alpha"),
+          `QA-04 survived disappearance: ${survivedTxt}`
+        );
+        assert.ok(collectIconSrcs(survivedTree).some((s) => s.includes("harness-omp.png")));
+        delayedView.view.close?.();
+
+        // QA-06: Unnamed harness, bare shell (not lowercase "shell", no parent icon leak), same name, and line-1 truncation
+        setViews({
+          "tb-parent": {
+            tabId: "tb-parent",
+            effectiveStatus: "plan_ready",
+            attentionSource: "child",
+            children: {
+              items: [
+                { address: "t-unnamed-codex", name: "codex", agent: "codex", status: "plan_ready" },
+                { address: "t-bare-shell", name: "shell", agent: "shell", status: "failed" },
+                { address: "t-same-name", name: "Parent Alpha", agent: "claude", status: "awaiting_input" },
+                {
+                  address: "t-long-name",
+                  name: "Very Long Subagent Worker Name For Truncation Check",
+                  agent: "codex",
+                  status: "pending_approval",
+                  isCrossProject: true,
+                  projectName: "beta-app",
+                },
+              ],
+            },
+          },
+        });
+        const unnamedDesc = core.describeSessionToast({
+          tabId: "tb-parent",
+          terminal: "t-unnamed-codex",
+          status: "plan",
+          subAgent: true,
+        });
+        assert.equal(unnamedDesc?.title, "Codex");
+        assert.equal(unnamedDesc?.parentTitle, "Parent Alpha");
+        assert.equal(unnamedDesc?.agent?.id, "codex");
+
+        const bareShellDesc = core.describeSessionToast({
+          tabId: "tb-parent",
+          terminal: "t-bare-shell",
+          status: "fail",
+          subAgent: true,
+        });
+        assert.equal(bareShellDesc?.title, "Terminal", "QA-06: bare shell must not display lowercase 'shell'");
+        assert.equal(bareShellDesc?.agent?.id, "shell");
+        assert.ok(
+          String(bareShellDesc?.agent?.icon || "").includes("terminal"),
+          "QA-06: bare shell uses terminal icon"
+        );
+
+        const sameNameDesc = core.describeSessionToast({
+          tabId: "tb-parent",
+          terminal: "t-same-name",
+          status: "input",
+          subAgent: true,
+        });
+        assert.equal(sameNameDesc?.title, "Parent Alpha");
+        assert.equal(sameNameDesc?.parentTitle, null, "QA-06: omits duplicate parentTitle");
+
+        // QA-07: Cross-project child place
+        const crossProjDesc = core.describeSessionToast({
+          tabId: "tb-parent",
+          terminal: "t-long-name",
+          status: "approve",
+          subAgent: true,
+        });
+        assert.equal(crossProjDesc?.place, "beta-app", "QA-07: cross-project child uses its own projectName");
+
+        // QA-08: Host agent.focus toast targeting a child terminal
+        const hostFocusView = mountView("keep-toast", {
+          overlay: "ov-qa08",
+          level: "error",
+          title: "Codex needs you",
+          body: "alpha / 1",
+          action: { name: "agent.focus", args: { terminal: "t-unnamed-codex" } },
+        });
+        const hostFocusTree = hostFocusView.view.render(hostFocusView.cx);
+        const hostFocusTxt = collectText(hostFocusTree).join(" ");
+        assert.ok(
+          hostFocusTxt.includes("Codex") && hostFocusTxt.includes("Parent Alpha") && hostFocusTxt.includes("Sub-agent"),
+          `QA-08 host focus child: ${hostFocusTxt}`
+        );
+        assert.ok(collectIconSrcs(hostFocusTree).some((s) => s.includes("harness-codex")));
+        hostFocusView.view.close?.();
+
+        // QA-09: fitHeight + max_w(180) only applied when parentTitle is set
+        const fitView = mountView("keep-toast", {
+          overlay: "ov-qa09",
+          fitHeight: true,
+          action: { name: "terminal.show", args: { terminal: "t-long-name" } },
+          keep: { tabId: "tb-parent", status: "approve", subAgent: true },
+        });
+        const fitTree = fitView.view.render(fitView.cx);
+        assert.ok(findById(fitTree, "toast-subagent-name").node, "Line 1 splits subagent name when parentTitle is set");
+        assert.ok(findById(fitTree, "toast-parent-title").node, "Line 1 renders parent title when parentTitle is set");
+        fitView.view.close?.();
+      } finally {
+        host.spaces = savedSpacesForSub;
+        host.panes = savedPanesForSub;
+        host.terminals = savedTermsForSub;
+        host.agents = savedAgentsForSub;
+        host.focused = savedFocusedForSub;
+        setViews({});
+        host.shared.set("keep.sessionNoticeSeen", null);
+        host.notifications.length = 0;
+      }
     }
 
     host.shared.set("keep.lastDocWrite", null);

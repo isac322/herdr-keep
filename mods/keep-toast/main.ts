@@ -42,6 +42,7 @@ export default class KeepToast extends View {
   _suppressed!: boolean;
   _pendingCheck!: boolean;
   _alertStatus!: SessionToastStatus | null;
+  _childIdentity!: { title: string; parentTitle: string | null; agentId: string } | null;
   copied!: boolean;
 
   init(_props: Record<string, any> | undefined, cx: Context) {
@@ -49,6 +50,7 @@ export default class KeepToast extends View {
     this._suppressed = false;
     this._pendingCheck = false;
     this._alertStatus = null;
+    this._childIdentity = null;
     this.copied = false;
     const p = (props() ?? {}) as Record<string, any>;
     if (p.title === "Layout changed elsewhere") {
@@ -89,26 +91,45 @@ export default class KeepToast extends View {
     const fromKeep = Boolean(
       ref && typeof ref === "object" && typeof ref.tabId === "string" && SESSION_STATUSES[ref.status]
     );
-    const terminal = actionTerminal(p);
-    if (!fromKeep && !terminal) return null;
+    const hostTerminal = actionTerminal(p);
+    const childTerminal = hostTerminal || (typeof ref?.terminal === "string" && ref.terminal ? ref.terminal : null);
+    if (!fromKeep && !hostTerminal) return null;
     let status: SessionToastStatus = fromKeep ? ref.status : "approve";
     // A blocked agent's kind (question, plan) lives on the host's terminal record, which can be
     // published after the toast opens: keep reading until the record agrees, then hold it.
-    if (terminal && (!fromKeep || (ref.subAgent && ref.status === "approve"))) {
+    if (hostTerminal && (!fromKeep || (ref.subAgent && ref.status === "approve"))) {
       if (this._alertStatus) {
         status = this._alertStatus;
       } else {
         const alert = hostAlertStatus(
           fromKeep ? "error" : p.level,
-          terminals().find((tm) => tm.address === terminal)
+          terminals().find((tm) => tm.address === hostTerminal)
         );
         status = alert.status;
         if (alert.settled) this._alertStatus = status;
       }
     }
-    return fromKeep
-      ? describeSessionToast({ tabId: ref.tabId, status, subAgent: Boolean(ref.subAgent) })
-      : describeSessionToast({ terminal, status });
+    const cachedName = this._childIdentity?.title || (typeof ref?.childName === "string" ? ref.childName : null);
+    const cachedAgent = this._childIdentity?.agentId || (typeof ref?.childAgent === "string" ? ref.childAgent : null);
+    const desc = fromKeep
+      ? describeSessionToast({
+          tabId: ref.tabId,
+          terminal: childTerminal,
+          status,
+          subAgent: Boolean(ref.subAgent),
+          childName: cachedName,
+          childAgent: cachedAgent,
+        })
+      : describeSessionToast({
+          terminal: hostTerminal,
+          status,
+          childName: cachedName,
+          childAgent: cachedAgent,
+        });
+    if (desc?.isSubAgent) {
+      this._childIdentity = { title: desc.title, parentTitle: desc.parentTitle ?? null, agentId: desc.agent.id };
+    }
+    return desc;
   }
 
   frame(c: ThemePalette, p: Record<string, any>): Element {
@@ -157,7 +178,35 @@ export default class KeepToast extends View {
           .flex_1()
           .min_w(0)
           .overflow_hidden()
-          .child(div().truncate().font_semibold().text_size(UI.fsBody).text_color(c.fg).child(s.title))
+          .child(
+            s.parentTitle
+              ? h_flex()
+                  .id("toast-session-title")
+                  .min_w(0)
+                  .overflow_hidden()
+                  .text_size(UI.fsBody)
+                  .child(
+                    div()
+                      .id("toast-subagent-name")
+                      .flex_initial()
+                      .min_w(0)
+                      .max_w(180)
+                      .truncate()
+                      .font_semibold()
+                      .text_color(c.fg)
+                      .child(s.title)
+                  )
+                  .child(
+                    div()
+                      .id("toast-parent-title")
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .text_color(c.muted)
+                      .child(` · ${s.parentTitle}`)
+                  )
+              : div().truncate().font_semibold().text_size(UI.fsBody).text_color(c.fg).child(s.title)
+          )
           .child(
             h_flex()
               .min_w(0)
