@@ -774,6 +774,26 @@ export default class KeepSettings extends View {
           }
         )
       )
+      .child(
+        this.row(
+          c,
+          "set-filelinks",
+          t("settings.fileLinksTitle"),
+          t("settings.fileLinksDesc"),
+          zedSwitch(c, "set-filelinks", s.openFileLinksInPanel !== false, () =>
+            updateSettings({ openFileLinksInPanel: !(s.openFileLinksInPanel !== false) })
+          ),
+          {
+            modified: (s.openFileLinksInPanel !== false) !== DEFAULT_SETTINGS.openFileLinksInPanel,
+            dimOff: s.openFileLinksInPanel === false,
+            highlightNeeds: hl,
+            resetAction:
+              (s.openFileLinksInPanel !== false) !== DEFAULT_SETTINGS.openFileLinksInPanel
+                ? () => resetSettingKey("openFileLinksInPanel")
+                : null,
+          }
+        )
+      )
       .child(zedColHead(c, t("settings.secSidebar"), null, true))
       .child(
         this.row(

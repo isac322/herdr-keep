@@ -14,6 +14,7 @@ const RUNTIME_SRC_MODULES = [
   "keep_ui",
   "keep_core",
   "keep_folder_browser",
+  "keep_links",
 ];
 
 const transpiler = new Bun.Transpiler({
@@ -80,10 +81,13 @@ function main(): void {
   }
 
   for (const modName of modNames) {
-    const srcPath = path.join(REPO_ROOT, "mods", modName, "main.ts");
-    const outPath = path.join(DIST_MODS, modName, "main.js");
-    buildFile(srcPath, outPath);
-    count += 1;
+    // main.ts is the view; link.ts, when present, is the terminal link handler.
+    for (const entry of ["main", "link"]) {
+      const srcPath = path.join(REPO_ROOT, "mods", modName, `${entry}.ts`);
+      if (entry === "link" && !fs.existsSync(srcPath)) continue;
+      buildFile(srcPath, path.join(DIST_MODS, modName, `${entry}.js`));
+      count += 1;
+    }
   }
 
   const ms = (performance.now() - t0).toFixed(1);

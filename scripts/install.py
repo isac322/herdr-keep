@@ -936,6 +936,10 @@ def preflight_install(
                 main_js = js_root / "mods" / entry["name"] / "main.js"
                 if not main_js.is_file():
                     errors.append(f"missing mod entrypoint: {main_js}")
+                if entry.get("linkHandler"):
+                    for link_req in (js_root / "mods" / entry["name"] / "link.js", js_root / "src" / "keep_links.js"):
+                        if not link_req.is_file():
+                            errors.append(f"missing link handler file: {link_req}")
 
         for theme_name in manifest.get("themes", []):
             tf = root / "themes" / f"{theme_name}.json"
@@ -1444,6 +1448,7 @@ def main() -> int:
             core_src = js_root / "src" / "keep_core.js"
             i18n_src = js_root / "src" / "keep_i18n.js"
             browser_src = js_root / "src" / "keep_folder_browser.js"
+            links_src = js_root / "src" / "keep_links.js"
             rollback.track_dir(mods_dir)
             mods_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1457,6 +1462,8 @@ def main() -> int:
                 expected_js = {"main.js", "keep_schema_version.js", "keep_client.js", "keep_ui.js", "keep_core.js", "keep_i18n.js"}
                 if entry.get("folderBrowser"):
                     expected_js.add("keep_folder_browser.js")
+                if entry.get("linkHandler"):
+                    expected_js.update({"keep_links.js", "link.js"})
                 for existing_js in mod_dest.glob("*.js"):
                     if existing_js.name not in expected_js:
                         existing_js.unlink(missing_ok=True)
@@ -1473,6 +1480,9 @@ def main() -> int:
                     copy_file_tracked(i18n_src, mod_dest / "keep_i18n.js", rollback)
                 if entry.get("folderBrowser") and browser_src.is_file():
                     copy_file_tracked(browser_src, mod_dest / "keep_folder_browser.js", rollback)
+                if entry.get("linkHandler"):
+                    copy_file_tracked(links_src, mod_dest / "keep_links.js", rollback)
+                    copy_file_tracked(js_root / "mods" / mod_name / "link.js", mod_dest / "link.js", rollback)
                 copy_file_tracked(js_root / "mods" / mod_name / "main.js", mod_dest / "main.js", rollback)
 
             # 3. Themes, layout, and cached layout state validation AFTER all mods are installed

@@ -109,6 +109,16 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))
         self.assertEqual(ledger.get("layoutPreview"), "layouts/keep.svg")
 
+        # The terminal link handler ships with keep-files only, and its rules reach mod.json.
+        files_dir = self.app_home / "mods" / "keep-files"
+        for req in ("link.js", "keep_links.js"):
+            self.assertTrue((files_dir / req).is_file(), f"Missing {req} in keep-files")
+        files_manifest = json.loads((files_dir / "mod.json").read_text(encoding="utf-8"))
+        self.assertEqual(files_manifest["link_handlers"], [{"kind": "file", "pattern": "."}])
+        self.assertFalse((self.app_home / "mods" / "keep-diff" / "link.js").exists())
+        layout = json.loads((self.app_home / "layouts" / "keep.json").read_text(encoding="utf-8"))
+        self.assertEqual(layout["link_handlers"], ["keep-files"])
+
         # Set-diff pruning removed stale JS and SVG files
         self.assertFalse(stale_js.exists())
         self.assertFalse(stale_svg.exists())

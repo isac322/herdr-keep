@@ -121,7 +121,7 @@
             for m in dist/mods/*; do
               name=$(basename "$m")
               mkdir -p "$out/share/herdr-keep/mods/$name"
-              cp "$m/main.js" "$out/share/herdr-keep/mods/$name/main.js"
+              cp "$m"/*.js "$out/share/herdr-keep/mods/$name/"
             done
             rm -f "$out/share/herdr-keep/scripts/build.ts"
 

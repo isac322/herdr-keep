@@ -307,6 +307,7 @@ class MockEditorState {
     this.opts = opts;
     this.released = false;
     this.calls = [];
+    this.selections = [];
   }
   static new(opts) {
     if (inRender) throw new Error("EditorState.new() cannot be called during render");
@@ -330,6 +331,10 @@ class MockEditorState {
       this.released = true;
       stats.editorReleased++;
     }
+  }
+  set_selected_range(range) {
+    if (this.released) throw new Error("set_selected_range on a released EditorState");
+    this.selections.push(range);
   }
 }
 
@@ -871,11 +876,13 @@ const core = loadModuleFile(path.join(JS_ROOT, "src", "keep_core.js"), {
   "./keep_ui.js": uiMod,
 });
 const browserMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_folder_browser.js"), { "./keep_core.js": core });
+const linksMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_links.js"));
 const modClasses = {};
 for (const entry of manifest.mods) {
   const loaded = loadModuleFile(path.join(JS_ROOT, "mods", entry.name, "main.js"), {
     "./keep_core.js": core,
     "./keep_folder_browser.js": browserMod,
+    "./keep_links.js": linksMod,
     "./keep_i18n.js": i18nMod,
     "./keep_schema_version.js": schemaMod,
     "./keep_client.js": clientMod,
@@ -3059,6 +3066,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   }
 }
 
+<<<<<<< HEAD
 // --- (8b) keep-files viewer: drag_paths rows, indent detection, soft wrap, Markdown, Escape focus return ---
 {
   const repo = "/srv/repo";
@@ -3103,7 +3111,6 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const { view, cx } = mountView("keep-files");
     view.render(cx);
     await flushAsync();
-    let tree = view.render(cx);
 
     // File and folder rows are native drag sources carrying absolute paths and their machine.
     assert.deepEqual(plain(findById(tree, `files-row-:${repo}/a b.py`).node._meta.props.drag_paths), [
@@ -3312,6 +3319,261 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.panes[0].cwd = savedPaneCwd;
     host.readTextFileImpl = async () => "line 1\nline 2";
   }
+}
+
+// --- (8c) terminal file links: keep_links parsing, keep-files/link.js handleLink, panel open + line reveal ---
+{
+  // Results come from the module's vm realm; copy them so deepEqual compares plain values.
+  const plain = (v) => (v && typeof v === "object" ? JSON.parse(JSON.stringify(v)) : v);
+  const L = new Proxy(linksMod, {
+    get: (mod, key) => (typeof mod[key] === "function" ? (...args) => plain(mod[key](...args)) : mod[key]),
+  });
+  // Suffix stripping mirrors Herdr's without_suffix(raw, true) for remote links.
+  assert.equal(L.stripLinkSuffix("src/main.rs:12:5"), "src/main.rs");
+  assert.equal(L.stripLinkSuffix("src/main.rs:12"), "src/main.rs");
+  assert.equal(L.stripLinkSuffix("lib.ts#L5-L12"), "lib.ts");
+  assert.equal(L.stripLinkSuffix("lib.ts#L5"), "lib.ts");
+  assert.equal(L.stripLinkSuffix("lib.ts:5-12"), "lib.ts");
+  assert.equal(L.stripLinkSuffix("notes.md."), "notes.md");
+  assert.equal(L.stripLinkSuffix("/srv/app/a.ts"), "/srv/app/a.ts");
+  assert.equal(L.stripLinkSuffix("a.ts#Lx"), "a.ts#Lx", "an invalid anchor stays part of the name");
+  assert.equal(L.fileUriPath("file:///srv/my%20app/a.ts"), "/srv/my app/a.ts");
+  assert.equal(L.fileUriPath("file://box/srv/a.ts"), "/srv/a.ts");
+  assert.equal(L.fileUriPath("src/a.ts"), null);
+  assert.equal(L.joinLinkPath("/srv/app/", "../lib/./x.ts"), "/srv/lib/x.ts");
+  assert.equal(L.joinLinkPath("/srv", "/etc/hosts"), "/etc/hosts");
+  assert.equal(L.joinLinkPath("/", "../../x"), "/x");
+
+  const local = (link) => ({
+    link: { kind: "file", raw: link.path || "", ...link },
+    source: { machine: null, cwd: "/w" },
+  });
+  assert.deepEqual(L.resolveFileLink(local({ path: "/w/src/a.rs", line: 12, column: 5 })), {
+    path: "/w/src/a.rs",
+    machine: null,
+    line: 12,
+    column: 5,
+    dir: false,
+  });
+  assert.equal(L.resolveFileLink(local({ path: null, raw: "missing.rs:3", line: 3 })), null, "unresolved local passes");
+  assert.equal(L.resolveFileLink(local({ path: "/w/logo.png" })), null, "local image passes to the opener");
+  assert.equal(L.resolveFileLink(local({ path: "/w/logo.PNG", line: 2 }))?.line, 2, "a line number means text");
+  assert.equal(L.resolveFileLink({ link: { kind: "url", raw: "https://x", url: "https://x" }, source: {} }), null);
+  assert.deepEqual(
+    L.resolveFileLink(local({ path: "/w/a.ts", line: 0, column: 4 })),
+    { path: "/w/a.ts", machine: null, line: null, column: null, dir: false },
+    "invalid line drops the column too"
+  );
+  assert.deepEqual(L.resolveFileLink(local({ path: "/w/src/" })), {
+    path: "/w/src",
+    machine: null,
+    line: null,
+    column: null,
+    dir: true,
+  });
+  const remote = (raw, cwd = "/srv/app", extra = {}) => ({
+    link: { kind: "file", raw, path: null, ...extra },
+    source: { machine: "peer-a", cwd },
+  });
+  assert.deepEqual(L.resolveFileLink(remote("../lib/x.ts:3:9", "/srv/app", { line: 3, column: 9 })), {
+    path: "/srv/lib/x.ts",
+    machine: "peer-a",
+    line: 3,
+    column: 9,
+    dir: false,
+  });
+  assert.equal(L.resolveFileLink(remote("src/a.ts", null)), null, "relative remote link without cwd passes");
+  assert.equal(L.resolveFileLink(remote("~/notes.md:4", null, { line: 4 }))?.path, "~/notes.md");
+  assert.equal(L.resolveFileLink(remote("file://peer-a/srv/a%20b.ts"))?.path, "/srv/a b.ts");
+  assert.equal(L.resolveFileLink(remote("assets/logo.png"))?.path, "/srv/app/assets/logo.png", "remote has no opener");
+
+  const now = Date.now();
+  assert.equal(L.readFileLinkRequest({ id: "a", path: "/x", at: now - L.FILE_LINK_REQUEST_TTL_MS - 1 }, now), null);
+  assert.equal(L.readFileLinkRequest({ id: "", path: "/x", at: now }, now), null);
+  assert.equal(L.readFileLinkRequest(null, now), null);
+  assert.equal(L.readFileLinkRequest({ id: "a", path: "/x", at: now, line: 2, column: 3 }, now)?.column, 3);
+
+  const text = "one\r\ntwo\nthree\n";
+  assert.deepEqual(L.lineRevealRanges(text, 2, 1), { lead: { start: 9, end: 9 }, line: { start: 5, end: 8 } });
+  assert.deepEqual(L.lineRevealRanges(text, 99), { lead: { start: 9, end: 9 }, line: { start: 9, end: 14 } });
+  assert.deepEqual(L.lineRevealRanges("", 3), { lead: { start: 0, end: 0 }, line: { start: 0, end: 0 } });
+  assert.equal(L.formatLinkPlace(12, 5), ":12:5");
+  assert.equal(L.formatLinkPlace(12, null), ":12");
+  assert.equal(L.formatLinkPlace(null, 5), "");
+
+  // link.js: passes outside the keep layout, when turned off, and for links it can't open.
+  const linkJs = loadModuleFile(path.join(JS_ROOT, "mods", "keep-files", "link.js"), { "./keep_links.js": linksMod });
+  assert.equal(typeof linkJs.handleLink, "function", "keep-files/link.js exports handleLink");
+  const click = {
+    link: { kind: "file", raw: "src/a.ts:3:2", path: null, line: 3, column: 2 },
+    source: { terminal: "t1", machine: null, cwd: "/w", pane: "p1", tab: "t1", space: "sp1" },
+  };
+  const withPath = (p) => ({ ...click, link: { ...click.link, path: p } });
+  const savedLayout = host.layout;
+  const savedPanelAnim = host.shared.get("keep.panelAnim");
+  const savedPanelTab = core.getState().ui.rightPanelTab;
+  try {
+    host.shared.delete("keep.fileLinkRequest");
+    host.layout = { id: "root", children: [{ id: "active-tab" }] };
+    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "layouts without the Files panel pass");
+    resetLayout({ panelHidden: true });
+    host.layout.children[3].children[0].children = [{ id: "diff" }, { id: "files" }, { id: "details" }];
+    assert.equal(await linkJs.handleLink(click), "pass", "unresolved local link passes");
+    host.shared.set("keep.settings", { openFileLinksInPanel: false });
+    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "setting off passes");
+    host.shared.delete("keep.settings");
+    assert.equal(host.shared.has("keep.fileLinkRequest"), false, "passing leaves no request behind");
+
+    host.runs.length = 0;
+    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled");
+    const req = host.shared.get("keep.fileLinkRequest");
+    assert.equal(req.path, "/w/src/a.ts");
+    assert.equal(req.line, 3);
+    assert.equal(req.column, 2);
+    assert.equal(req.openedPanel, true);
+    assert.ok(host.runs.some((r) => r.cmd === "layout.select" && r.args?.child === "files"));
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "panel"),
+      "hidden panel is shown"
+    );
+
+    host.layout.children[3].hidden = false;
+    host.shared.set("keep.panelAnim", "closing");
+    host.runs.length = 0;
+    assert.equal(await linkJs.handleLink(withPath("/w/src/b.ts")), "handled");
+    assert.equal(host.shared.get("keep.panelAnim"), "open", "a pending close animation is cancelled");
+    assert.equal(host.shared.get("keep.fileLinkRequest").openedPanel, false);
+    assert.ok(!host.runs.some((r) => r.cmd === "layout.show"));
+  } finally {
+    host.layout = savedLayout;
+    host.shared.delete("keep.fileLinkRequest");
+    host.shared.set("keep.panelAnim", savedPanelAnim);
+  }
+
+  // keep-files consumes the request: lists the folder, previews the file and reveals the line.
+  const tmpLinkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-links-")));
+  fs.mkdirSync(path.join(tmpLinkDir, "src", "nested"), { recursive: true });
+  fs.writeFileSync(path.join(tmpLinkDir, "src", "a.ts"), "l1\nl2\nl3\nl4\n");
+  const fsCalls = [];
+  try {
+    host.spaces[0].folder = tmpLinkDir;
+    host.panes[0].cwd = tmpLinkDir;
+    core.stopDaemonSync({ disconnect: true });
+    await flushAsync();
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      fsCalls.push({ method, params });
+      if (method === "fs.files") {
+        if (!fs.existsSync(params.path)) return { cwd: params.path, entries: [], total: 0, error: "Not found" };
+        const ents = fs.readdirSync(params.path, { withFileTypes: true });
+        const entries = ents.map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).sort();
+        return { cwd: params.path, entries, total: entries.length, hasMore: false, partial: false, error: null };
+      }
+      if (method === "fs.read") {
+        if (fs.statSync(params.path).isDirectory()) return { ok: false, error: "Path is a directory" };
+        return { ok: true, text: fs.readFileSync(params.path, "utf8"), binary: false, truncated: false };
+      }
+      return {};
+    };
+    resetLayout({ panelTab: "files" });
+    const { view, cx } = mountView("keep-files");
+    view.render(cx);
+    await flushAsync();
+    assert.equal(view.cwd, tmpLinkDir, "keep-files starts at the terminal folder");
+
+    const filePath = path.join(tmpLinkDir, "src", "a.ts");
+    host.shared.set("keep.fileLinkRequest", {
+      id: "req-1",
+      at: Date.now(),
+      path: filePath,
+      machine: null,
+      line: 3,
+      column: 2,
+      dir: false,
+      openedPanel: false,
+    });
+    fsCalls.length = 0;
+    view.render(cx);
+    await flushAsync();
+    await flushAsync();
+    assert.equal(view.cwd, path.join(tmpLinkDir, "src"), "lists the link's folder");
+    assert.equal(view.selectedFile, "a.ts");
+    assert.ok(view.editorState, "preview EditorState created");
+    assert.deepEqual(
+      plain(view.editorState.selections.slice(-2)),
+      [
+        { start: 9, end: 9 },
+        { start: 6, end: 8 },
+      ],
+      "reveal moves past the line, then selects line 3"
+    );
+    assert.equal(host.shared.get("keep.fileLinkRequest"), null, "consumed request is cleared");
+    assert.equal(core.getState().ui.rightPanelTab, "files");
+    assert.ok(collectText(view.render(cx)).includes("a.ts:3:2"), "preview header shows the line and column");
+    view.render(cx);
+    await flushAsync();
+    assert.equal(view.cwd, path.join(tmpLinkDir, "src"), "render does not snap back to the terminal folder");
+    assert.ok(!fsCalls.some((c) => c.method === "fs.files" && c.params.path === tmpLinkDir));
+
+    // A folder link without a trailing slash still opens as a folder.
+    host.shared.set("keep.fileLinkRequest", {
+      id: "req-2",
+      at: Date.now(),
+      path: path.join(tmpLinkDir, "src", "nested"),
+      machine: null,
+      dir: false,
+    });
+    view.render(cx);
+    await flushAsync();
+    await flushAsync();
+    assert.equal(view.cwd, path.join(tmpLinkDir, "src", "nested"));
+    assert.equal(view.selectedFile, null);
+    assert.equal(view.editorState, null, "opening a folder releases the previous preview");
+
+    // A request left over from an earlier session is ignored.
+    host.shared.set("keep.fileLinkRequest", { id: "req-old", at: Date.now() - 60000, path: filePath });
+    view.render(cx);
+    await flushAsync();
+    assert.equal(view.cwd, path.join(tmpLinkDir, "src", "nested"));
+
+    // Remote links browse on the link's machine, and folder navigation stays there.
+    host.shared.set("keep.fileLinkRequest", {
+      id: "req-3",
+      at: Date.now(),
+      path: filePath,
+      machine: "peer-a",
+      line: 1,
+    });
+    view.render(cx);
+    await flushAsync();
+    await flushAsync();
+    assert.equal(view.machine, "peer-a");
+    assert.equal(view.selectedFile, "a.ts");
+    clickElement(view.render(cx), "files-up");
+    await flushAsync();
+    assert.equal(view.machine, "peer-a", "folder navigation keeps the link's machine");
+    assert.equal(view.cwd, tmpLinkDir);
+
+    // Closing with a reveal still scheduled must not touch the released editor.
+    host.shared.set("keep.fileLinkRequest", { id: "req-4", at: Date.now(), path: filePath, line: 2 });
+    view.render(cx);
+    await flushAsync();
+    const lastEditor = view.editorState;
+    view.close();
+    await flushAsync();
+    assert.equal(lastEditor?.released ?? true, true, "close releases the preview editor");
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+    host.spaces[0].folder = "/tmp/alpha";
+    host.panes[0].cwd = "/tmp/alpha";
+    host.shared.delete("keep.fileLinkRequest");
+    host.layout = savedLayout;
+    core.setUi({ rightPanelTab: savedPanelTab });
+    fs.rmSync(tmpLinkDir, { recursive: true, force: true });
+  }
+  console.log("PASS (8c): terminal file links parse, route through link.js and open keep-files at the line");
 }
 
 // --- (9) keep-context-menu, keep-snooze, keep-project-filter popups ---
@@ -4512,6 +4774,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(core.getSettings().showRepoFavicons, false, "set-fav toggles showRepoFavicons");
   clickElement(setView.render(setCx), "set-fav-reset");
   assert.equal(core.getSettings().showRepoFavicons, true, "set-fav-reset restores default true");
+  clickElement(setView.render(setCx), "set-filelinks");
+  assert.equal(core.getSettings().openFileLinksInPanel, false, "set-filelinks turns terminal file links off");
+  clickElement(setView.render(setCx), "set-filelinks-reset");
+  assert.equal(core.getSettings().openFileLinksInPanel, true, "set-filelinks-reset restores default true");
 
   clickElement(setView.render(setCx), "set-ux-attn");
   const modifiedGeneralTree = setView.render(setCx);

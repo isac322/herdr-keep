@@ -141,6 +141,7 @@
   "titlebar": "none",
   "traffic_lights": [12, 17],
   "toast": "keep-toast",
+  "link_handlers": ["keep-files"],
   "theme": {
     "dark": "keep",
     "light": "keep-light"
