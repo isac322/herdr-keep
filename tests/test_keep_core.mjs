@@ -6282,7 +6282,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
       "Ordering A selects parentTab after RPC resolves"
     );
-    assert.equal(host.shared.get("keep.lastUserSelect")?.tabId, "tb-parent");
+    assert.equal(
+      host.shared.get("keep.lastUserSelect"),
+      undefined,
+      "automatic parent selection does not write keep.lastUserSelect"
+    );
     assert.ok(Number(host.shared.get("keep.lastDocWrite")?.at) > 0, "marks keep.lastDocWrite on reattach");
     assert.equal(core.getState().threads["tb-fallback"]?.unread, true, "fallback tab stays unread");
     core.stopDaemonSync({ disconnect: true });
@@ -7267,6 +7271,197 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
         false,
         "pre-render native move away from recorded fallback tab is preserved on RPC completion"
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-22 (haechibot P2): Overlapping foreground Re-attach A -> fallback B -> click Re-attach B;
+    // both reply orders (A then B, B then A) end on parent B and automatic selection never writes keep.lastUserSelect.
+    for (const order of ["a_first", "b_first"]) {
+      let releaseA;
+      let releaseB;
+      await setupSyncForReattach(async (method, params) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-pa": { id: "tb-pa", spaceId: "sp1", title: "Parent A" },
+                  "tb-pb": { id: "tb-pb", spaceId: "sp1", title: "Parent B" },
+                  "tb-det-a": { id: "tb-det-a", spaceId: "sp1", title: "Detached A" },
+                  "tb-det-b": { id: "tb-det-b", spaceId: "sp1", title: "Detached B" },
+                },
+                liveViews: {
+                  "tb-det-a": { tabId: "tb-det-a", detachedFromTab: "tb-pa", detachedTerminal: "t-a" },
+                  "tb-det-b": { tabId: "tb-det-b", detachedFromTab: "tb-pb", detachedTerminal: "t-b" },
+                },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          if (params?.tab_id === "tb-det-a") {
+            await new Promise((r) => {
+              releaseA = r;
+            });
+            return { reattached: true, terminal: "t-a", parentTab: "tb-pa" };
+          }
+          await new Promise((r) => {
+            releaseB = r;
+          });
+          return { reattached: true, terminal: "t-b", parentTab: "tb-pb" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-pa" }), mkTab({ id: "tb-pb" }), mkTab({ id: "tb-det-a" }), mkTab({ id: "tb-det-b" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det-a", pane: "p-a" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      const reqA = core.reattachThread("tb-det-a");
+      await new Promise((r) => setTimeout(r, 15));
+      // A disappears, app falls back to tb-det-b, user clicks Re-attach B while A is still pending
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-pa" }), mkTab({ id: "tb-pb" }), mkTab({ id: "tb-det-b" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det-b", pane: "p-b" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      const reqB = core.reattachThread("tb-det-b");
+      await new Promise((r) => setTimeout(r, 15));
+      host.runs.length = 0;
+      const beforeUserSel = host.shared.get("keep.lastUserSelect") || null;
+      if (order === "a_first") {
+        releaseA();
+        assert.equal(await reqA, true);
+        releaseB();
+        assert.equal(await reqB, true);
+      } else {
+        releaseB();
+        assert.equal(await reqB, true);
+        releaseA();
+        assert.equal(await reqA, true);
+      }
+      const tabSelects = host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args?.id);
+      assert.deepEqual(
+        tabSelects,
+        ["tb-pb"],
+        `overlapping foreground reattach (${order}) only hands focus to latest foreground request B`
+      );
+      assert.deepEqual(
+        host.shared.get("keep.lastUserSelect") || null,
+        beforeUserSel,
+        `automatic parent selection (${order}) does not write keep.lastUserSelect`
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-23 (haechibot P2): Sidebar selection -> native return to tb-det -> removal selects parentTab (both with render & pre-render RPC completion);
+    // selecting sidebar again AFTER native return keeps user selection.
+    for (const mode of ["with_render", "pre_render", "sidebar_after_return"]) {
+      let releaseRpc;
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                  "tb-other": { id: "tb-other", spaceId: "sp1", title: "Other" },
+                  "tb-other-2": { id: "tb-other-2", spaceId: "sp1", title: "Other 2" },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          await new Promise((r) => {
+            releaseRpc = r;
+          });
+          return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [
+            mkTab({ id: "tb-other" }),
+            mkTab({ id: "tb-other-2" }),
+            mkTab({ id: "tb-parent" }),
+            mkTab({ id: "tb-det" }),
+          ],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      const pending = core.reattachThread("tb-det");
+      await new Promise((r) => setTimeout(r, 15));
+      // 1. User clicks tb-other in Keep sidebar while Re-attach is pending
+      core.selectThread("tb-other");
+      host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      // 2. User returns natively to still-listed tb-det
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      if (mode !== "pre_render") {
+        core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      }
+      if (mode === "with_render") {
+        // tb-det disappears and bounces back to tb-other before RPC finishes
+        host.spaces = [
+          {
+            id: "sp1",
+            name: "repo",
+            folder: "/tmp/repo",
+            machine: null,
+            tabs: [mkTab({ id: "tb-other" }), mkTab({ id: "tb-other-2" }), mkTab({ id: "tb-parent" })],
+          },
+        ];
+        host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+        core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      } else if (mode === "sidebar_after_return") {
+        core.selectThread("tb-other-2");
+        host.focused = { space: "sp1", tab: "tb-other-2", pane: "p-o2" };
+      }
+      host.runs.length = 0;
+      releaseRpc();
+      assert.equal(await pending, true);
+      assert.equal(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+        mode !== "sidebar_after_return",
+        `mixed sidebar + native return (${mode}) handles parent selection accurately`
       );
       core.stopDaemonSync({ disconnect: true });
     }

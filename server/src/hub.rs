@@ -35,9 +35,9 @@ use crate::workers::fs_api::{
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
     delete_local_thread_locked, evaluate_tab_live, is_home_folder, is_scratch_folder,
-    normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
-    resume_local_thread_locked, sync_tab_name_in_doc_value, unload_local_thread_locked,
-    CompoundResumeSpec, DeleteThreadError, ResumeError, TabLiveSummary,
+    normalize_folder, restore_closed_tab_dormant_locked, resume_local_thread_locked,
+    sync_tab_name_in_doc_value, unload_local_thread_locked, CompoundResumeSpec, DeleteThreadError,
+    ResumeError, TabLiveSummary,
 };
 use crate::workers::scheduler::{
     maybe_remove_worktree, run_storage_cleanup, spawn_background_loop,
@@ -1259,8 +1259,6 @@ impl Hub {
                             format!("Thread {} has no live parent thread to reattach to", tab_id),
                         )
                     })?;
-                let tid_bare = normalize_tab_id(&tab_id);
-                let parent_bare = normalize_tab_id(&parent_tab);
                 self.core_client
                     .update_herdr_app_doc(|existed, val| {
                         if !existed {
@@ -1285,7 +1283,11 @@ impl Hub {
                                 .is_some_and(|tabs| {
                                     tabs.iter().any(|tb| {
                                         tb.get("id").and_then(|v| v.as_str()).is_some_and(|s| {
-                                            s == parent_tab || normalize_tab_id(s) == parent_bare
+                                            crate::workers::reconciler::same_scoped_tab_id(
+                                                s,
+                                                None,
+                                                &parent_tab,
+                                            )
                                         })
                                     })
                                 })
@@ -1323,7 +1325,11 @@ impl Hub {
                                     .get("id")
                                     .and_then(|v| v.as_str())
                                     .is_some_and(|s| {
-                                        s == tab_id || normalize_tab_id(s) == tid_bare
+                                        crate::workers::reconciler::same_scoped_tab_id(
+                                            s,
+                                            None,
+                                            &tab_id,
+                                        )
                                     });
                                 if matches {
                                     sp_changed = true;
@@ -6496,6 +6502,95 @@ mod tests {
             mock.state.lock().unwrap().terminals["t-det"]["keep"],
             json!(true)
         );
+    }
+
+    #[tokio::test]
+    async fn test_reattach_child_rejects_peer_qualified_parent_in_untagged_space() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(16);
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "Root",
+                    "tabs": [
+                        {
+                            "id": "tb-parent",
+                            "name": "Parent",
+                            "root": { "id": "p1", "type": "block", "content": { "terminal": "t-parent" } }
+                        },
+                        {
+                            "id": "tb-det",
+                            "name": "Detached Child",
+                            "root": { "id": "p2", "type": "block", "content": { "terminal": "t-det" } }
+                        }
+                    ]
+                }]
+            }),
+            vec![
+                json!({ "address": "t-parent", "status": "idle", "state": "live", "keep": true }),
+                json!({ "address": "t-det", "parent": "t-parent", "status": "working", "state": "live", "keep": true }),
+            ],
+        );
+        core_client.refresh_all().await.expect("refresh mock core");
+        // In the latest CAS doc, local tb-parent has vanished and only an untagged-space peer/tb-parent remains.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.doc = json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "Root",
+                    "tabs": [
+                        {
+                            "id": "peer/tb-parent",
+                            "name": "Peer Parent",
+                            "root": { "id": "p1", "type": "block", "content": { "terminal": "t-peer" } }
+                        },
+                        {
+                            "id": "tb-det",
+                            "name": "Detached Child",
+                            "root": { "id": "p2", "type": "block", "content": { "terminal": "t-det" } }
+                        }
+                    ]
+                }]
+            });
+        }
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-det".into(),
+                space_id: "sp1".into(),
+                title: "Detached Child".into(),
+                last_status: "working".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec2 = codec_for(2).expect("v2");
+
+        let err = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadReattachChild {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-det".into(),
+                },
+            )
+            .await
+            .expect_err("peer/tb-parent in untagged space must not satisfy local parent check");
+        assert_eq!(err.code, "internal_error");
+        let st = mock.state.lock().unwrap();
+        let remaining: Vec<_> = st.doc["spaces"][0]["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert!(remaining.contains(&"tb-det"));
+        assert!(store.get_thread("tb-det").unwrap().is_some());
+        assert_eq!(st.terminals["t-det"]["keep"], json!(true));
     }
 
     #[tokio::test]

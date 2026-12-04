@@ -3317,8 +3317,9 @@ pub(crate) fn scrub_doc_after_tab_removed(
 }
 
 fn tab_machine_prefix(id: &str) -> Option<&str> {
-    let idx = id.find('/')?;
-    (idx > 0).then_some(&id[..idx])
+    let (left, _) = id.split_once('/')?;
+    let left = left.trim();
+    (!left.is_empty() && left != "local").then_some(left)
 }
 
 pub(crate) fn space_machine(sp: &Value) -> Option<&str> {
@@ -3328,6 +3329,19 @@ pub(crate) fn space_machine(sp: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty() && *s != "local")
 }
 
+pub(crate) fn same_scoped_tab_id(
+    candidate: &str,
+    candidate_space_machine: Option<&str>,
+    target: &str,
+) -> bool {
+    let target_machine = tab_machine_prefix(target);
+    let cand_machine = tab_machine_prefix(candidate).or(candidate_space_machine);
+    if cand_machine != target_machine {
+        return false;
+    }
+    candidate == target || normalize_tab_id(candidate) == normalize_tab_id(target)
+}
+
 pub(crate) fn scrub_doc_after_tab_removed_with_focus(
     val: &mut Value,
     removed_tab_id: &str,
@@ -3335,9 +3349,7 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
     preferred_focus_tab: Option<&str>,
     removed_meta: RemovedTabFocusMeta<'_>,
 ) {
-    let bare_tab = normalize_tab_id(removed_tab_id);
     let preferred_target = preferred_focus_tab.and_then(|pref| {
-        let pref_bare = normalize_tab_id(pref);
         let pref_machine = tab_machine_prefix(pref);
         let spaces = val.get("spaces")?.as_array()?;
         for sp in spaces {
@@ -3365,8 +3377,7 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
             if let Some(tabs) = sp.get("tabs").and_then(|v| v.as_array()) {
                 for tb in tabs {
                     if let Some(tid) = tb.get("id").and_then(|v| v.as_str()) {
-                        let eff_machine = tab_machine_prefix(tid).or(sp_machine);
-                        if eff_machine == pref_machine && normalize_tab_id(tid) == pref_bare {
+                        if same_scoped_tab_id(tid, sp_machine, pref) {
                             norm_matches.push((sp_id.to_string(), tid.to_string()));
                         }
                     }
@@ -3383,7 +3394,7 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
     let focused_tab_matches = ["focused_tab", "focusedTab"].iter().any(|key| {
         val.get(*key)
             .and_then(|v| v.as_str())
-            .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab)
+            .is_some_and(|s| same_scoped_tab_id(s, None, removed_tab_id))
     });
     let focused_space_matches = ["focused_space", "focusedSpace"].iter().any(|key| {
         val.get(*key).and_then(|v| v.as_str()).is_some_and(|s| {
@@ -3534,7 +3545,7 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
             let matches = val
                 .get(key)
                 .and_then(|v| v.as_str())
-                .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab);
+                .is_some_and(|s| same_scoped_tab_id(s, None, removed_tab_id));
             if matches {
                 if let Some(ref rep) = first_rem_tab {
                     val[key] = json!(rep);
@@ -3564,14 +3575,13 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
     if let Some(recent) = val.get_mut("recent").and_then(|v| v.as_array_mut()) {
         recent.retain(|item| {
             if let Some(s) = item.as_str() {
-                return s != removed_tab_id
-                    && normalize_tab_id(s) != bare_tab
-                    && removed_space_id != Some(s);
+                return !same_scoped_tab_id(s, None, removed_tab_id) && removed_space_id != Some(s);
             }
             if let Some(obj) = item.as_object() {
+                let item_machine = space_machine(item);
                 for tk in ["tab", "tab_id", "tabId", "id"] {
                     if let Some(s) = obj.get(tk).and_then(|v| v.as_str()) {
-                        if s == removed_tab_id || normalize_tab_id(s) == bare_tab {
+                        if same_scoped_tab_id(s, item_machine, removed_tab_id) {
                             return false;
                         }
                     }
@@ -9154,6 +9164,48 @@ mod tests {
         assert_eq!(
             mixed_bare_peer["spaces"][1]["tabs"][1]["active"],
             json!(true)
+        );
+
+        // 11. Scoped focus/recent cleanup: removing local `tb-det` must preserve `peer/tb-det`
+        // in `focusedTab` and `recent` (strings and objects), while removing local `tb-det`.
+        let mut scoped_peer_focus_recent = json!({
+            "focused_space": "sp-peer",
+            "focusedTab": "peer/tb-det",
+            "spaces": [
+                {
+                    "id": "sp-peer",
+                    "machine": "peer",
+                    "active": true,
+                    "tabs": [{ "id": "peer/tb-det", "active": true }]
+                },
+                {
+                    "id": "sp-local",
+                    "active": false,
+                    "tabs": [{ "id": "tb-parent", "active": false }]
+                }
+            ],
+            "recent": [
+                "peer/tb-det",
+                "tb-det",
+                { "tab": "tb-det", "machine": "peer" },
+                { "tab": "tb-det" }
+            ]
+        });
+        scrub_doc_after_tab_removed_with_focus(
+            &mut scoped_peer_focus_recent,
+            "tb-det",
+            None,
+            Some("tb-parent"),
+            RemovedTabFocusMeta {
+                removed_from_space_id: Some("sp-local"),
+                removed_tab_was_active: Some(true),
+                removed_space_was_active: Some(false),
+            },
+        );
+        assert_eq!(scoped_peer_focus_recent["focusedTab"], json!("peer/tb-det"));
+        assert_eq!(
+            scoped_peer_focus_recent["recent"],
+            json!(["peer/tb-det", { "tab": "tb-det", "machine": "peer" }])
         );
     }
 }

@@ -2030,12 +2030,30 @@ export function reconcileFocusRetain(
   const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const track = trackObservedFocus(activeFocused, allSpaces, curPanes, curTerms);
   if (_reattachingTabs.size > 0 && activeFocused?.tab) {
+    const curUserSel = shared("keep.lastUserSelect") as
+      | { tabId?: string; at?: number; seq?: number }
+      | null
+      | undefined;
+    const curUserSelAt = Number(curUserSel?.at || 0);
+    const curUserSelTab = curUserSel?.tabId || null;
+    const curUserSelSeq = Number(curUserSel?.seq || 0);
+    const seen = new Set<ReattachFlight>();
     for (const flight of _reattachingTabs.values()) {
+      if (seen.has(flight)) continue;
+      seen.add(flight);
       const sourceInSpaces = allSpaces.some((sp) =>
         sp.tabs?.some((tb: any) => tb.id === flight.tabId || tb.id === flight.metaKey)
       );
       if (sourceInSpaces) {
-        flight.userSwitchedAway = activeFocused.tab !== flight.tabId && activeFocused.tab !== flight.metaKey;
+        const isOnSource = activeFocused.tab === flight.tabId || activeFocused.tab === flight.metaKey;
+        if (isOnSource && flight.userSwitchedAway) {
+          flight.baselineUserSelAt = curUserSelAt;
+          flight.baselineUserSelTab = curUserSelTab;
+          flight.baselineUserSelSeq = curUserSelSeq;
+          flight.userSwitchedAway = false;
+        } else if (!isOnSource) {
+          flight.userSwitchedAway = true;
+        }
       } else if (flight.fallbackTab === null) {
         flight.fallbackTab = activeFocused.tab;
       } else if (activeFocused.tab !== flight.fallbackTab) {
@@ -2138,12 +2156,18 @@ type ReattachFlight = {
   tabId: string;
   metaKey: string;
   startedAt: number;
+  focusSeq: number;
+  baselineUserSelAt: number;
+  baselineUserSelTab: string | null;
+  baselineUserSelSeq: number;
   fallbackTab: string | null;
   userSwitchedAway: boolean;
 };
 const _resumingTabs = new Map<string, number>();
 const _unloadingTabs = new Map<string, number>();
 const _reattachingTabs = new Map<string, ReattachFlight>();
+let _reattachFocusSeq = 0;
+let _activeForegroundReattachSeq = 0;
 const LOCAL_FLIGHT_TTL_MS = 30000;
 const ACTION_QUEUE_SHARED_KEY = "keep.rpcActions";
 const ACTION_QUEUE_MAX_ENTRIES = 50;
@@ -7762,9 +7786,12 @@ export async function reattachThread(
   if (getLocalReattaching(metaKey) || getLocalReattaching(tabId)) return false;
 
   const startedAt = Date.now();
-  const prevUserSel = shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null | undefined;
+  const prevUserSel = shared("keep.lastUserSelect") as { tabId?: string; at?: number; seq?: number } | null | undefined;
   const prevUserSelAt = Number(prevUserSel?.at || 0);
   const prevUserSelTab = prevUserSel?.tabId || null;
+  const prevUserSelSeq = Number(prevUserSel?.seq || 0);
+  const focusSeq = wasFocused ? ++_reattachFocusSeq : 0;
+  if (wasFocused) _activeForegroundReattachSeq = focusSeq;
   const preLiveView = getEffectiveThreadView(metaKey) || (metaKey !== tabId ? getEffectiveThreadView(tabId) : null);
   const rawFallbackParent =
     typeof preLiveView?.detachedFromTab === "string" && preLiveView.detachedFromTab
@@ -7788,7 +7815,17 @@ export async function reattachThread(
   const prePanes = typeof panes === "function" ? panes() : [];
   const preTerms = typeof terminals === "function" ? terminals() : [];
 
-  const flight: ReattachFlight = { tabId, metaKey, startedAt, fallbackTab: null, userSwitchedAway: false };
+  const flight: ReattachFlight = {
+    tabId,
+    metaKey,
+    startedAt,
+    focusSeq,
+    baselineUserSelAt: prevUserSelAt,
+    baselineUserSelTab: prevUserSelTab,
+    baselineUserSelSeq: prevUserSelSeq,
+    fallbackTab: null,
+    userSwitchedAway: false,
+  };
   _reattachingTabs.set(metaKey, flight);
   if (tabId !== metaKey) _reattachingTabs.set(tabId, flight);
   markKeepDocWrite({ machine });
@@ -7824,21 +7861,37 @@ export async function reattachThread(
       }
     }
 
-    const curUserSel = shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null | undefined;
+    const curUserSel = shared("keep.lastUserSelect") as
+      | { tabId?: string; at?: number; seq?: number }
+      | null
+      | undefined;
     const curUserSelAt = Number(curUserSel?.at || 0);
     const curUserSelTab = curUserSel?.tabId || null;
+    const curUserSelSeq = Number(curUserSel?.seq || 0);
+    const curSpaces = typeof spaces === "function" ? spaces() : [];
+    const tabStillInSpaces = curSpaces.some((sp) => sp.tabs?.some((tb) => tb.id === tabId || tb.id === metaKey));
+    const postFocusedTab = typeof focused === "function" ? focused()?.tab || null : null;
+    const returnedPreRender = Boolean(
+      flight.userSwitchedAway && tabStillInSpaces && (postFocusedTab === tabId || postFocusedTab === metaKey)
+    );
+    if (returnedPreRender) {
+      flight.baselineUserSelAt = curUserSelAt;
+      flight.baselineUserSelTab = curUserSelTab;
+      flight.baselineUserSelSeq = curUserSelSeq;
+      flight.userSwitchedAway = false;
+    }
+
     const userSelectedOther = Boolean(
       curUserSelTab &&
         curUserSelTab !== tabId &&
         curUserSelTab !== metaKey &&
         curUserSelTab !== parentTab &&
         curUserSelAt >= startedAt &&
-        (curUserSelAt !== prevUserSelAt || curUserSelTab !== prevUserSelTab)
+        (curUserSelSeq !== flight.baselineUserSelSeq ||
+          curUserSelAt !== flight.baselineUserSelAt ||
+          curUserSelTab !== flight.baselineUserSelTab)
     );
 
-    const curSpaces = typeof spaces === "function" ? spaces() : [];
-    const tabStillInSpaces = curSpaces.some((sp) => sp.tabs?.some((tb) => tb.id === tabId || tb.id === metaKey));
-    const postFocusedTab = typeof focused === "function" ? focused()?.tab || null : null;
     const awayWhilePresent = Boolean(
       tabStillInSpaces &&
         postFocusedTab &&
@@ -7859,16 +7912,17 @@ export async function reattachThread(
         (!tabStillInSpaces && flight.userSwitchedAway) ||
         (tabStillInSpaces && !postFocusedTab && flight.userSwitchedAway)
     );
+    const ownsForegroundHandoff = Boolean(wasFocused && flight.focusSeq === _activeForegroundReattachSeq);
 
     if (
-      wasFocused &&
+      ownsForegroundHandoff &&
       parentTab &&
       parentTab !== tabId &&
       parentTab !== metaKey &&
       !userSelectedOther &&
       !nativelySwitchedAway
     ) {
-      selectThread(parentTab);
+      selectThread(parentTab, { recordUserSelect: false });
     }
     syncHostChrome();
     return true;
@@ -8152,7 +8206,7 @@ export async function deleteThread(
   return true;
 }
 
-export function selectThread(tabId: string): void {
+export function selectThread(tabId: string, opts?: { recordUserSelect?: boolean }): void {
   const st = getState();
   const meta = st.threads[tabId];
   const nextViewing = meta?.settled ? tabId : null;
@@ -8160,7 +8214,11 @@ export function selectThread(tabId: string): void {
     setUi({ viewingSettledTab: nextViewing });
   }
   if (!(typeof checking === "function" && checking())) {
-    setShared("keep.lastUserSelect", { tabId, at: Date.now() });
+    if (opts?.recordUserSelect !== false) {
+      const prevSel = shared("keep.lastUserSelect") as { seq?: number } | null | undefined;
+      const nextSeq = Number(prevSel?.seq || 0) + 1;
+      setShared("keep.lastUserSelect", { tabId, at: Date.now(), seq: nextSeq });
+    }
     const curRetain = shared("keep.focusRetain") as { tabId?: string } | null | undefined;
     if (curRetain?.tabId && curRetain.tabId !== tabId) {
       clearFocusRetain();
