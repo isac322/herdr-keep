@@ -7518,6 +7518,106 @@ export function unsettleThread(
   });
 }
 
+function isLiveTerminalBusyForSettle(term: Record<string, any>, agent: Record<string, any> | null): boolean {
+  const rawTermSt =
+    typeof term?.status === "object" && term?.status !== null
+      ? term.status.state
+      : (term?.status ?? term?.report?.state);
+  const raw = String(agent?.status ?? rawTermSt ?? "")
+    .trim()
+    .toLowerCase();
+  if (
+    raw === "working" ||
+    raw === "running" ||
+    raw === "busy" ||
+    raw === "pending_approval" ||
+    raw === "awaiting_input" ||
+    raw === "waiting" ||
+    raw === "input"
+  ) {
+    return true;
+  }
+  if (raw === "blocked" || raw === "approval") {
+    const kind = terminalStatusKind(term, agent);
+    return kind !== "plan" && kind !== "plan_ready";
+  }
+  return false;
+}
+
+function countLiveDescendantsFromCore(tabId: string, { busyOnly }: { busyOnly: boolean }): number {
+  if (!tabId) return 0;
+  const allSpaces = (typeof spaces === "function" ? spaces() : []) as Array<Record<string, any>>;
+  const allPanes = (typeof panes === "function" ? panes() : []) as Array<Record<string, any>>;
+  const allTerms = (typeof terminals === "function" ? terminals() : []) as Array<Record<string, any>>;
+  const allAgents = (typeof agents === "function" ? agents() : []) as Array<Record<string, any>>;
+
+  const liveTabIds = new Set<string>();
+  for (const sp of allSpaces) {
+    for (const tb of sp?.tabs || []) {
+      if (tb?.id) liveTabIds.add(tb.id);
+    }
+  }
+  const paneByTerm = new Map<string, string>();
+  for (const p of allPanes) {
+    if (p?.tab) liveTabIds.add(p.tab);
+    if (p?.terminal && p?.tab) paneByTerm.set(p.terminal, p.tab);
+  }
+  if (!liveTabIds.has(tabId)) return 0;
+
+  const termByAddr = new Map<string, Record<string, any>>();
+  for (const t of allTerms) {
+    if (t?.address) termByAddr.set(t.address, t);
+  }
+  const agentByAddr = new Map<string, Record<string, any>>();
+  for (const a of allAgents) {
+    if (a?.address) agentByAddr.set(a.address, a);
+  }
+
+  const resolveRootTab = (startParent: string): string | null => {
+    let cur: string | null = startParent;
+    const visited = new Set<string>();
+    for (let depth = 0; depth < 32 && cur; depth += 1) {
+      if (visited.has(cur)) return null;
+      visited.add(cur);
+      const directTab = paneByTerm.get(cur);
+      if (directTab) return liveTabIds.has(directTab) ? directTab : null;
+      const parentTerm = termByAddr.get(cur);
+      if (!parentTerm) return null;
+      if (parentTerm.parent) {
+        cur = String(parentTerm.parent);
+        continue;
+      }
+      const lblTab = parentTerm.labels?.["herdr.tab"];
+      if (typeof lblTab === "string" && lblTab) {
+        const termMachine = cur.includes("/") ? cur.slice(0, cur.indexOf("/")) : null;
+        const scopedTab = termMachine && !lblTab.includes("/") ? `${termMachine}/${lblTab}` : lblTab;
+        if (liveTabIds.has(scopedTab)) return scopedTab;
+      }
+      return null;
+    }
+    return null;
+  };
+
+  let count = 0;
+  for (const t of allTerms) {
+    if (!t?.address || !t?.parent) continue;
+    if (t.state === "finished") continue;
+    if (
+      String(t.reason || "")
+        .trim()
+        .toLowerCase() === "killed"
+    ) {
+      continue;
+    }
+    if (paneByTerm.has(t.address)) continue;
+    if (resolveRootTab(String(t.parent)) !== tabId) continue;
+    if (!busyOnly || isLiveTerminalBusyForSettle(t, agentByAddr.get(t.address) || null)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export function requestSettleThread(
   tabId: string,
   settled = true,
@@ -7525,9 +7625,11 @@ export function requestSettleThread(
 ): string | boolean | Promise<boolean> | void {
   if (!settled) return unsettleThread(tabId);
   const view = getEffectiveThreadView(tabId);
-  const activeCount =
-    Number(view?.guards?.activeChildCount || 0) || (view?.children?.working || 0) + (view?.children?.attention || 0);
-  if (view?.guards?.settleNeedsCascadeConfirm && activeCount > 0) {
+  const viewActiveCount = view?.guards?.settleNeedsCascadeConfirm
+    ? Number(view?.guards?.activeChildCount || 0) || (view?.children?.working || 0) + (view?.children?.attention || 0)
+    : 0;
+  const activeCount = Math.max(countLiveDescendantsFromCore(tabId, { busyOnly: true }), viewActiveCount);
+  if (activeCount > 0) {
     return openConfirmDialog({
       title: t("confirm.cascadeSettleTitle"),
       message: t("confirm.cascadeSettleMsg", { n: activeCount }),
@@ -7753,7 +7855,7 @@ export function archiveThread(tabId: string, skipConfirm = false): void {
     return;
   }
   const liveView = getEffectiveThreadView(tabId);
-  if (liveView?.guards?.canArchive === false) {
+  if (liveView?.guards?.canArchive === false || countLiveDescendantsFromCore(tabId, { busyOnly: false }) > 0) {
     notify({ title: t("notify.cannotArchiveTitle"), body: t("notify.cannotArchiveChildrenBody"), level: "warning" });
     return;
   }

@@ -812,42 +812,27 @@ impl Hub {
         .await
     }
 
-    async fn lookup_tab_in_core_doc(&self, tab_id: &str) -> Option<(String, String)> {
+    async fn ensure_fresh_core_snapshot_for_tab(&self, tab_id: &str) -> Arc<CoreSnapshot> {
         let cs = self.core_client.snapshot().await;
+        let has_tab = cs
+            .spaces
+            .iter()
+            .any(|sp| sp.machine.is_none() && sp.tabs.iter().any(|t| t.id == tab_id));
+        if cs.connected && (!cs.doc_loaded || !has_tab) {
+            let _ = self.core_client.refresh_all().await;
+            return self.core_client.snapshot().await;
+        }
+        cs
+    }
+
+    async fn lookup_tab_in_core_doc(&self, tab_id: &str) -> Option<(String, String)> {
+        let cs = self.ensure_fresh_core_snapshot_for_tab(tab_id).await;
         for sp in &cs.spaces {
             if sp.machine.is_some() {
                 continue;
             }
             if let Some(t) = sp.tabs.iter().find(|t| t.id == tab_id) {
                 return Some((sp.id.clone(), t.name.clone()));
-            }
-        }
-        if cs.connected {
-            if let Ok(Some((val, _))) = self.core_client.doc_get_raw("herdr-app").await {
-                if let Some(spaces) = val.get("spaces").and_then(|v| v.as_array()) {
-                    for sp in spaces {
-                        if sp.get("machine").is_some_and(|v| !v.is_null()) {
-                            continue;
-                        }
-                        let sp_id = sp
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if let Some(tabs) = sp.get("tabs").and_then(|v| v.as_array()) {
-                            for tb in tabs {
-                                if tb.get("id").and_then(|v| v.as_str()) == Some(tab_id) {
-                                    let tname = tb
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    return Some((sp_id, tname));
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
         None
@@ -1068,11 +1053,11 @@ impl Hub {
                 }
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
-                let cs = self.core_client.snapshot().await;
+                let mut cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
                 let (live_activity, live_turn, children_active) = if settled {
-                    let sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
+                    let mut sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
                     let tables = self.store.cached_tables_for_snapshot().ok();
-                    let active_addrs = {
+                    let mut active_addrs = {
                         let mut f = self.live_forest.write().await;
                         if let Some(ref tbl) = tables {
                             f.rebuild(
@@ -1086,6 +1071,25 @@ impl Hub {
                         f.clear_recent_failed(&tab_id);
                         f.active_child_addresses(&tab_id)
                     };
+                    if cascade.as_deref() == Some("kill_children")
+                        && active_addrs.is_empty()
+                        && cs.connected
+                        && self.core_client.refresh_all().await.is_ok()
+                    {
+                        cs = self.core_client.snapshot().await;
+                        sum = live_summary_for_tab(&cs, &tab_id, tctx.now_ms);
+                        let mut f = self.live_forest.write().await;
+                        if let Some(ref tbl) = tables {
+                            f.rebuild(
+                                &cs,
+                                &tbl.threads,
+                                &tbl.projects,
+                                &tbl.git_cache,
+                                tctx.now_ms,
+                            );
+                        }
+                        active_addrs = f.active_child_addresses(&tab_id);
+                    }
                     if cascade.as_deref() == Some("kill_children") {
                         for addr in active_addrs {
                             let _ = self.core_client.kill_terminal(&addr).await;
@@ -1793,7 +1797,7 @@ impl Hub {
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
                 let (live_activity, has_live_children) = if archived {
-                    let cs = self.core_client.snapshot().await;
+                    let cs = self.ensure_fresh_core_snapshot_for_tab(&tab_id).await;
                     let kids_live = cs.connected && has_live_descendants_in_snapshot(&cs, &tab_id);
                     let act = if cs.connected
                         && cs
@@ -6641,5 +6645,117 @@ mod tests {
             .unwrap()
             .live_views
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn thread_settle_cascade_and_archive_refresh_stale_core_snapshot() {
+        let store = Arc::new(Store::open_in_memory().expect("mem store"));
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Start MockCore with empty/null doc so initial snapshot has doc_loaded=true, spaces=[].
+        let (mock, core_client) =
+            crate::core_client::test_mock::MockCore::start(tmp.path(), Value::Null, vec![]);
+        let _ = core_client.refresh_all().await;
+        let hub = make_test_hub(
+            store.clone(),
+            core_client.clone(),
+            events.clone(),
+            tmp.path(),
+        );
+
+        // Now Core receives a tab and live parent + working child + idle child while Keep's snapshot is still stale/empty.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.doc = json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": tmp.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Parent",
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t-parent" } }
+                    }]
+                }]
+            });
+            st.doc_version = 1;
+            st.terminals.insert(
+                "t-parent".into(),
+                json!({ "address": "t-parent", "status": "idle", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+            );
+            st.terminals.insert(
+                "t-busy-child".into(),
+                json!({ "address": "t-busy-child", "parent": "t-parent", "status": "working", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+            );
+            st.terminals.insert(
+                "t-idle-child".into(),
+                json!({ "address": "t-idle-child", "parent": "t-parent", "status": "idle", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+            );
+        }
+
+        let codec2 = codec_for(2).expect("v2");
+        // Sibling ThreadArchive must refresh stale snapshot and reject with thread_busy.
+        let arch_err = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-test".into(),
+                DomainRequest::ThreadArchive {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    archived: true,
+                    resume_if_unloaded: None,
+                },
+            )
+            .await
+            .expect_err(
+                "stale snapshot archive must still see live child and fail with thread_busy",
+            );
+        assert_eq!(arch_err.code, "thread_busy");
+
+        // Now test ThreadSettle with cascade=kill_children when CoreSnapshot has stale spaces/terminals.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.calls.clear();
+        }
+        // Reset CoreSnapshot back to empty while Core holds the live doc & terminals.
+        core_client
+            .set_snapshot_for_test(crate::core_client::CoreSnapshot {
+                core_id: Some("core-test".into()),
+                connected: true,
+                doc_loaded: false,
+                ..Default::default()
+            })
+            .await;
+
+        let settle_res = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-test".into(),
+                DomainRequest::ThreadSettle {
+                    target: TargetSpec::default(),
+                    tab_id: "tb1".into(),
+                    settled: true,
+                    reason: Some("manual".into()),
+                    resume_if_unloaded: None,
+                    cascade: Some("kill_children".into()),
+                },
+            )
+            .await
+            .expect("cascade settle succeeds after refreshing snapshot");
+        assert_eq!(settle_res["thread"]["settled"], json!(true));
+
+        let st = mock.state.lock().unwrap();
+        assert!(
+            st.calls
+                .iter()
+                .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-busy-child")),
+            "cascade kill_children must kill live working child even when CoreSnapshot was stale"
+        );
+        assert!(
+            !st.calls
+                .iter()
+                .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-idle-child")),
+            "cascade kill_children must leave idle child alive"
+        );
     }
 }

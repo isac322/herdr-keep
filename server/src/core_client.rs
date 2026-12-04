@@ -1615,6 +1615,39 @@ impl CoreClient {
             }
         });
     }
+
+    pub async fn refresh_herdr_app_doc(&self) -> bool {
+        match self.doc_get_raw("herdr-app").await {
+            Ok(Some((val, ver))) => {
+                let applied = {
+                    let mut guard = self.snapshot.write().await;
+                    apply_doc_value_to_snapshot(Arc::make_mut(&mut *guard), &val, Some(ver), true)
+                };
+                if applied {
+                    self.send_update(CoreUpdate::DocChanged);
+                }
+                true
+            }
+            Ok(None) => {
+                let mut guard = self.snapshot.write().await;
+                let snap = Arc::make_mut(&mut *guard);
+                snap.spaces.clear();
+                snap.panes.clear();
+                snap.doc_loaded = true;
+                snap.doc_version = Some(snap.doc_version.unwrap_or(0));
+                drop(guard);
+                self.send_update(CoreUpdate::DocChanged);
+                true
+            }
+            Err(_) => {
+                let mut guard = self.snapshot.write().await;
+                let snap = Arc::make_mut(&mut *guard);
+                snap.doc_loaded = false;
+                snap.doc_version = None;
+                false
+            }
+        }
+    }
 }
 
 async fn run_terminal_subscription(
@@ -2557,84 +2590,67 @@ fn apply_doc_value_to_snapshot(
     true
 }
 
-async fn refresh_herdr_app_doc(client: &Arc<CoreClient>) {
-    match client.doc_get_raw("herdr-app").await {
-        Ok(Some((val, ver))) => {
-            let applied = {
-                let mut guard = client.snapshot.write().await;
-                apply_doc_value_to_snapshot(Arc::make_mut(&mut *guard), &val, Some(ver), true)
-            };
-            if applied {
-                client.send_update(CoreUpdate::DocChanged);
-            }
-        }
-        Ok(None) => {
-            let mut guard = client.snapshot.write().await;
-            let snap = Arc::make_mut(&mut *guard);
-            snap.spaces.clear();
-            snap.panes.clear();
-            snap.doc_loaded = true;
-            snap.doc_version = Some(snap.doc_version.unwrap_or(0));
-            drop(guard);
-            client.send_update(CoreUpdate::DocChanged);
-        }
-        Err(_) => {
-            let mut guard = client.snapshot.write().await;
-            let snap = Arc::make_mut(&mut *guard);
-            snap.doc_loaded = false;
-            snap.doc_version = None;
-        }
-    }
-}
-
 async fn run_doc_subscription(
     client: &Arc<CoreClient>,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     backoff_ms: &mut u64,
 ) -> Result<(), String> {
     let mut conn = RpcConn::connect(&client.sock_path).await?;
-    // Subscribe BEFORE initial doc.get so no edit between get and subscribe can be missed.
+    let conn_core_id = conn
+        .core_id()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // Subscribe BEFORE initial doc.get so no edit between subscribe and get is missed,
+    // and query doc.get over `client.doc_get_raw` (a separate RPC socket) because
+    // herdr-core turns the subscribed socket into a push-only stream.
     let _ = conn
         .call("events.subscribe", json!({ "docs": ["herdr-app"] }))
         .await
         .map_err(RpcCallError::into_message)?;
 
-    match conn.call("doc.get", json!({ "name": "herdr-app" })).await {
-        Ok(doc_res) => {
-            if let Some(val) = doc_res.get("value").filter(|v| !v.is_null()) {
-                let ver = doc_res.get("version").and_then(|v| v.as_u64()).or(Some(1));
-                let applied = {
-                    let mut guard = client.snapshot.write().await;
-                    apply_doc_value_to_snapshot(Arc::make_mut(&mut *guard), val, ver, true)
-                };
-                if applied {
-                    client.send_update(CoreUpdate::DocChanged);
-                }
-            } else {
+    match client.doc_get_raw("herdr-app").await {
+        Ok(Some((val, ver))) => {
+            let applied = {
                 let mut guard = client.snapshot.write().await;
                 let snap = Arc::make_mut(&mut *guard);
+                if let Some(ref cid) = conn_core_id {
+                    if snap.core_id.as_deref() != Some(cid.as_str()) {
+                        snap.doc_loaded = false;
+                        snap.doc_version = None;
+                        snap.core_id = Some(cid.clone());
+                    }
+                }
+                apply_doc_value_to_snapshot(snap, &val, Some(ver), true)
+            };
+            if applied {
+                client.send_update(CoreUpdate::DocChanged);
+            }
+        }
+        Ok(None) => {
+            let changed = {
+                let mut guard = client.snapshot.write().await;
+                let snap = Arc::make_mut(&mut *guard);
+                if let Some(ref cid) = conn_core_id {
+                    if snap.core_id.as_deref() != Some(cid.as_str()) {
+                        snap.doc_version = None;
+                        snap.core_id = Some(cid.clone());
+                    }
+                }
+                let had_content =
+                    !snap.spaces.is_empty() || !snap.panes.is_empty() || !snap.doc_loaded;
                 snap.spaces.clear();
                 snap.panes.clear();
                 snap.doc_loaded = true;
                 snap.doc_version = Some(snap.doc_version.unwrap_or(0));
+                had_content
+            };
+            if changed {
+                client.send_update(CoreUpdate::DocChanged);
             }
         }
         Err(err) => {
-            let low = err.into_message().to_ascii_lowercase();
-            let mut guard = client.snapshot.write().await;
-            let snap = Arc::make_mut(&mut *guard);
-            if low.contains("not found")
-                || low.contains("not_found")
-                || low.contains("does not exist")
-            {
-                snap.spaces.clear();
-                snap.panes.clear();
-                snap.doc_loaded = true;
-                snap.doc_version = Some(snap.doc_version.unwrap_or(0));
-            } else {
-                snap.doc_loaded = false;
-                snap.doc_version = None;
-            }
+            return Err(err);
         }
     }
 
@@ -2642,9 +2658,26 @@ async fn run_doc_subscription(
     let (doc_bg_tx, mut doc_bg_rx) = mpsc::channel::<()>(16);
     let doc_bg_client = Arc::clone(client);
     tokio::spawn(async move {
+        let mut retry_backoff_ms = 100u64;
         while doc_bg_rx.recv().await.is_some() {
             while doc_bg_rx.try_recv().is_ok() {}
-            refresh_herdr_app_doc(&doc_bg_client).await;
+            loop {
+                if doc_bg_client.refresh_herdr_app_doc().await {
+                    retry_backoff_ms = 100;
+                    break;
+                }
+                let wait = Duration::from_millis(retry_backoff_ms);
+                retry_backoff_ms = (retry_backoff_ms * 2).min(5_000);
+                tokio::select! {
+                    res = doc_bg_rx.recv() => {
+                        if res.is_none() {
+                            return;
+                        }
+                        while doc_bg_rx.try_recv().is_ok() {}
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
         }
     });
     let mut line_rx = spawn_core_line_reader(conn.reader);
@@ -2708,7 +2741,8 @@ async fn run_doc_subscription(
                                 .pointer("/data/name")
                                 .or_else(|| params.get("name"))
                                 .and_then(|v| v.as_str());
-                            if doc_val.is_some()
+                            if ev_kind == "missed"
+                                || doc_val.is_some()
                                 || (ev_kind == "doc" && doc_name.is_none_or(|n| n == "herdr-app"))
                             {
                                 let _ = doc_bg_tx.try_send(());
@@ -3200,12 +3234,18 @@ pub(crate) mod test_mock {
                         let (r, mut w) = split_server(stream);
                         let mut br = BufReader::new(r);
                         let mut line = String::new();
+                        let mut subscribed = false;
                         'conn_loop: while br.read_line(&mut line).await.unwrap_or(0) > 0 {
                             let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
                                 line.clear();
                                 continue;
                             };
                             line.clear();
+                            if subscribed {
+                                // Match herdr-core 0.1.23: once events.subscribe succeeds,
+                                // this socket only emits server-push events and ignores RPCs.
+                                continue;
+                            }
                             let id = req.get("id").cloned().unwrap_or(json!(1));
                             let method = req
                                 .get("method")
@@ -3225,10 +3265,13 @@ pub(crate) mod test_mock {
                                     "terminal.list" => Ok(json!({
                                         "terminals": guard.terminals.values().cloned().collect::<Vec<_>>()
                                     })),
-                                    "events.subscribe" => Ok(json!({
-                                        "seq": 1,
-                                        "terminals": guard.terminals.values().cloned().collect::<Vec<_>>()
-                                    })),
+                                    "events.subscribe" => {
+                                        subscribed = true;
+                                        Ok(json!({
+                                            "seq": 1,
+                                            "terminals": guard.terminals.values().cloned().collect::<Vec<_>>()
+                                        }))
+                                    }
                                     "doc.get" => {
                                         if guard.doc.is_null() {
                                             Err(
@@ -4638,6 +4681,510 @@ mod tests {
             client.refresh_all_checked().await.unwrap(),
             "recovery terminal.list must report Ok(true)"
         );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn doc_subscription_cold_start_picks_up_initial_doc_events_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "cold-doc-sub.sock");
+        let doc_state: Arc<std::sync::Mutex<Option<(Value, u64)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let doc_srv = Arc::clone(&doc_state);
+        let (doc_push_tx, _) = broadcast::channel::<String>(16);
+        let push_srv = doc_push_tx.clone();
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let doc_c = Arc::clone(&doc_srv);
+                let mut push_rx = push_srv.subscribe();
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let mut subscribed = false;
+                    loop {
+                        tokio::select! {
+                            read_res = br.read_line(&mut line) => {
+                                if read_res.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                    line.clear();
+                                    continue;
+                                };
+                                line.clear();
+                                if subscribed {
+                                    // Simulate herdr-core 0.1.23: subscribed sockets never answer RPCs.
+                                    continue;
+                                }
+                                let id = req.get("id").cloned().unwrap_or(json!(1));
+                                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let frame = match method {
+                                    "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-cold", "name": "cold" } } }),
+                                    "machine.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "machines": [] } }),
+                                    "terminal.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "terminals": [] } }),
+                                    "events.subscribe" => {
+                                        subscribed = true;
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0, "terminals": [] } })
+                                    }
+                                    "doc.get" => {
+                                        if let Some((ref val, ver)) = *doc_c.lock().unwrap() {
+                                            json!({ "jsonrpc": "2.0", "id": id, "result": { "value": val, "version": ver } })
+                                        } else {
+                                            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32004, "message": "doc not found" } })
+                                        }
+                                    }
+                                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                                };
+                                let s = format!("{frame}\n");
+                                if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ev_line) = push_rx.recv(), if subscribed => {
+                                if w.write_all(ev_line.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        let _ = client.refresh_all().await;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        client.spawn_listeners(stop_rx);
+
+        // Wait briefly for subscription to establish while doc is still missing.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(client.snapshot().await.doc_loaded);
+        assert!(client.snapshot().await.spaces.is_empty());
+
+        // Now herdr-app creates the doc and Core emits a valueless type="doc" event.
+        *doc_state.lock().unwrap() = Some((
+            json!({
+                "spaces": [{
+                    "id": "sp-cold",
+                    "name": "Cold",
+                    "folder": "/tmp/cold",
+                    "tabs": [{
+                        "id": "tb-cold",
+                        "name": "ColdParent",
+                        "root": { "id": "p-cold", "type": "block", "content": { "terminal": "t-cold" } }
+                    }]
+                }]
+            }),
+            1,
+        ));
+        let _ = doc_push_tx.send(format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": { "seq": 1, "type": "doc", "data": { "name": "herdr-app", "version": 1 } }
+            })
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = client.snapshot().await;
+            if snap.doc_loaded && snap.doc_version == Some(1) && snap.spaces.len() == 1 {
+                assert_eq!(snap.spaces[0].tabs.len(), 1);
+                assert_eq!(snap.spaces[0].tabs[0].id, "tb-cold");
+                assert_eq!(snap.panes.len(), 1);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cold-start doc subscription failed to pick up initial doc event within 2s (doc_loaded={}, doc_version={:?}, spaces={})",
+                snap.doc_loaded,
+                snap.doc_version,
+                snap.spaces.len()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let _ = stop_tx.send(true);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn doc_subscription_loads_preexisting_doc_over_rpc_without_clobbering() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "preexist-doc-sub.sock");
+        let doc_val = json!({
+            "spaces": [{
+                "id": "sp1",
+                "name": "Existing",
+                "folder": "/tmp/ex",
+                "tabs": [{ "id": "tb1", "name": "Tab1", "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } } }]
+            }]
+        });
+        let doc_srv = doc_val.clone();
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let d = doc_srv.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let mut subscribed = false;
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        if subscribed {
+                            continue;
+                        }
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-pre" } } })
+                            }
+                            "events.subscribe" => {
+                                subscribed = true;
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 1, "terminals": [] } })
+                            }
+                            "doc.get" => {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "value": d, "version": 1 } })
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        let (_stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let mut backoff = 500u64;
+        let client_clone = Arc::clone(&client);
+        let sub_task = tokio::spawn(async move {
+            let _ = run_doc_subscription(&client_clone, &mut stop_rx, &mut backoff).await;
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = client.snapshot().await;
+            if snap.doc_loaded && snap.doc_version == Some(1) && snap.spaces.len() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "run_doc_subscription blocked/failed loading preexisting doc over RPC"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sub_task.abort();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn doc_subscription_returns_error_on_initial_doc_get_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "err-doc-sub.sock");
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let mut subscribed = false;
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        if subscribed {
+                            continue;
+                        }
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-err" } } })
+                            }
+                            "events.subscribe" => {
+                                subscribed = true;
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 1 } })
+                            }
+                            "doc.get" => {
+                                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "transient backend failure" } })
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        let (_stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let mut backoff = 500u64;
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_doc_subscription(&client, &mut stop_rx, &mut backoff),
+        )
+        .await
+        .expect("run_doc_subscription must return promptly instead of hanging");
+        assert!(
+            res.is_err(),
+            "initial doc.get error must return Err for retry"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn doc_subscription_handles_missed_event_and_recovers_after_transient_doc_get_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "missed-doc-sub.sock");
+        let doc_get_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&doc_get_calls);
+        let (push_tx, _) = broadcast::channel::<String>(16);
+        let push_srv = push_tx.clone();
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let calls_c = Arc::clone(&calls_srv);
+                let mut push_rx = push_srv.subscribe();
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let mut subscribed = false;
+                    loop {
+                        tokio::select! {
+                            read_res = br.read_line(&mut line) => {
+                                if read_res.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                    line.clear();
+                                    continue;
+                                };
+                                line.clear();
+                                if subscribed {
+                                    continue;
+                                }
+                                let id = req.get("id").cloned().unwrap_or(json!(1));
+                                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let frame = match method {
+                                    "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": "c-miss" } } }),
+                                    "events.subscribe" => {
+                                        subscribed = true;
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 0 } })
+                                    }
+                                    "doc.get" => {
+                                        let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if n == 0 {
+                                            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32004, "message": "doc not found" } })
+                                        } else if n == 1 {
+                                            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "transient error" } })
+                                        } else {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "value": { "spaces": [{ "id": "sp-m", "name": "Missed", "folder": "/tmp/m", "tabs": [{ "id": "tb-m", "name": "M", "root": { "id": "p-m", "type": "block", "content": { "terminal": "t-m" } } }] }] },
+                                                    "version": 2
+                                                }
+                                            })
+                                        }
+                                    }
+                                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                                };
+                                let s = format!("{frame}\n");
+                                if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ev_line) = push_rx.recv(), if subscribed => {
+                                if w.write_all(ev_line.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        client.spawn_listeners(stop_rx);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Emit event-wrapped missed (as herdr-core can send inside method="event").
+        let _ = push_tx.send(format!(
+            "{}\n",
+            json!({ "jsonrpc": "2.0", "method": "event", "params": { "type": "missed", "seq": 1 } })
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = client.snapshot().await;
+            if snap.doc_loaded && snap.doc_version == Some(2) && snap.spaces.len() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "event-wrapped missed + transient doc.get retry did not recover within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = stop_tx.send(true);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn doc_and_terminal_subscriptions_coordinate_core_id_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "coreid-reconnect.sock");
+        let generation = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let gen_srv = Arc::clone(&generation);
+        let (drop_tx, _) = broadcast::channel::<()>(8);
+        let drop_srv = drop_tx.clone();
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let gen_c = Arc::clone(&gen_srv);
+                let mut drop_rx = drop_srv.subscribe();
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let mut subscribed = false;
+                    loop {
+                        tokio::select! {
+                            read_res = br.read_line(&mut line) => {
+                                if read_res.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                    line.clear();
+                                    continue;
+                                };
+                                line.clear();
+                                if subscribed {
+                                    continue;
+                                }
+                                let g = gen_c.load(std::sync::atomic::Ordering::SeqCst);
+                                let cid = if g == 1 { "core-gen-1" } else { "core-gen-2" };
+                                let ver = if g == 1 { 5 } else { 1 };
+                                let tab_id = if g == 1 { "tb-gen1" } else { "tb-gen2" };
+                                let id = req.get("id").cloned().unwrap_or(json!(1));
+                                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let frame = match method {
+                                    "hello" => json!({ "jsonrpc": "2.0", "id": id, "result": { "core": { "id": cid, "name": cid } } }),
+                                    "machine.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "machines": [] } }),
+                                    "terminal.list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "terminals": [] } }),
+                                    "events.subscribe" => {
+                                        // Delay terminal subscription slightly in gen 2 so doc subscription reconnects first.
+                                        let is_doc_sub = req.pointer("/params/docs").is_some();
+                                        if g == 2 && !is_doc_sub {
+                                            tokio::time::sleep(Duration::from_millis(80)).await;
+                                        }
+                                        subscribed = true;
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": { "seq": 1, "terminals": [] } })
+                                    }
+                                    "doc.get" => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "value": { "spaces": [{ "id": "sp", "name": "S", "folder": "/tmp/s", "tabs": [{ "id": tab_id, "name": "T", "root": { "id": "p", "type": "block", "content": { "terminal": "t" } } }] }] },
+                                            "version": ver
+                                        }
+                                    }),
+                                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                                };
+                                let s = format!("{frame}\n");
+                                if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = drop_rx.recv() => {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        client.spawn_listeners(stop_rx);
+
+        let dl1 = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = client.snapshot().await;
+            if snap.core_id.as_deref() == Some("core-gen-1")
+                && snap.doc_loaded
+                && snap.doc_version == Some(5)
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < dl1, "gen 1 did not sync");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Simulate herdr-core restart with new core_id="core-gen-2" and doc_version=1.
+        generation.store(2, std::sync::atomic::Ordering::SeqCst);
+        let _ = drop_tx.send(());
+
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = client.snapshot().await;
+            if snap.core_id.as_deref() == Some("core-gen-2")
+                && snap.doc_loaded
+                && snap.doc_version == Some(1)
+                && snap
+                    .spaces
+                    .iter()
+                    .flat_map(|s| &s.tabs)
+                    .any(|t| t.id == "tb-gen2")
+            {
+                // Stay stable briefly so slower terminal subscription cannot clobber doc_loaded.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let stable = client.snapshot().await;
+                assert!(
+                    stable.doc_loaded,
+                    "terminal subscription must not clobber doc_loaded"
+                );
+                assert_eq!(stable.doc_version, Some(1));
+                assert!(stable
+                    .spaces
+                    .iter()
+                    .flat_map(|s| &s.tabs)
+                    .any(|t| t.id == "tb-gen2"));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl2,
+                "gen 2 did not converge without clobbering (snap={:?})",
+                (snap.core_id.as_deref(), snap.doc_loaded, snap.doc_version)
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let _ = stop_tx.send(true);
         srv.abort();
     }
 }
