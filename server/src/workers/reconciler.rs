@@ -1593,6 +1593,11 @@ pub async fn reconcile_local_with_forest(
                 // Record live presence BEFORE try_lock so in-flight ops never trigger missing-tab/cache pruning.
                 active_tab_ids.insert(tab.id.clone());
                 let Some(_tab_guard) = tab_locks.try_lock(&tab.id) else {
+                    if let Some((_, since_ms)) = state.pending_auto_title_by_tab.get(&tab.id) {
+                        let due = (*since_ms + AUTO_TITLE_SETTLE_DEBOUNCE_MS).max(now + 100);
+                        title_settle_due_at =
+                            Some(title_settle_due_at.map(|c| c.min(due)).unwrap_or(due));
+                    }
                     continue;
                 };
                 if !cur_threads.contains_key(&tab.id) && deleted_tabs.contains(&tab.id) {
@@ -7419,5 +7424,60 @@ mod tests {
                 .child_signals_for_tab("tb1")
                 .has_active_children
         );
+    }
+
+    #[tokio::test]
+    async fn skipped_locked_tab_with_pending_auto_title_preserves_wake_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": dir.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Original",
+                        "active": true,
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } }
+                    }]
+                }]
+            }),
+            vec![json!({ "address": "t1", "status": "idle", "state": "live", "title": "Pending" })],
+        );
+        core_client.refresh_all().await.unwrap();
+        let store = std::sync::Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(16);
+        let tab_locks = TabLockRegistry::default();
+        let forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+        let mut rstate = ReconcileState::default();
+        rstate
+            .pending_auto_title_by_tab
+            .insert("tb1".into(), ("Pending".into(), now_ms() - 100));
+        let _held = tab_locks.lock("tb1").await;
+        let outcome = reconcile_local_with_forest(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+            &forest,
+        )
+        .await;
+        assert!(
+            outcome.title_settle_due_at.is_some(),
+            "locked tab with pending auto-title must keep wake deadline"
+        );
+        assert!(rstate.pending_auto_title_by_tab.contains_key("tb1"));
     }
 }

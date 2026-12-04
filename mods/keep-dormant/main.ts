@@ -122,13 +122,15 @@ export default class KeepDormant extends View {
       candidates.find((v): v is string => !isPlaceholderTitle(v)) ||
       candidates.find((v): v is string => typeof v === "string" && Boolean(v.trim())) ||
       t("common.thread");
+    const manualMetaTitle =
+      meta?.titleSource === "manual" && typeof meta?.title === "string" && meta.title.trim() ? meta.title.trim() : null;
     const snap = {
       ...propSnap,
       ...metaSnap,
       machine: effMachine,
       cwd: effCwd,
       branch: metaSnap.branch || propSnap.branch || sp?.branch || spGit?.branch || null,
-      title: pickTitle(metaSnap.title, meta?.title, propSnap.title, tabObj?.name, sp?.name),
+      title: manualMetaTitle || pickTitle(metaSnap.title, meta?.title, propSnap.title, tabObj?.name, sp?.name),
       agent:
         (metaSnap.agent && metaSnap.agent !== "shell" ? metaSnap.agent : null) ||
         (propSnap.agent && propSnap.agent !== "shell" ? propSnap.agent : null) ||

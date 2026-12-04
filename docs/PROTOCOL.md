@@ -33,7 +33,11 @@ For daemon-to-daemon SSH pipes (`ssh <target> herdr-keepd connect`), peers excha
 
 ## 3. Transports
 
-1. **Herdr App <-> Local Hub**: `ws://127.0.0.1:<port>/ws`. Port and per-boot 256-bit hex token are discovered from `~/.local/state/herdr-keepd/<session>/ws.json` (`0600`). Because Herdr's `WebSocket.connect` blocks `Authorization` headers, the token is sent inside Frame 1 (`hello.token`).
+1. **Herdr App <-> Local Hub (Preferred: Loopback TCP NDJSON with WebSocket Fallback)**: Both protocols share the same `127.0.0.1:<port>` listener advertised in `~/.local/state/herdr-keepd/<session>/ws.json` (`0600`). On accept, `herdr-keepd` calls `peek(1)` for up to 10s:
+   - If the first byte is `{`, the stream is dispatched as **TCP NDJSON** (`handle_tcp_ndjson_conn`), bypassing GPUI's native WebSocket receive queue (`INCOMING_QUEUE_LIMIT = 8`) while reusing Frame 1 `hello.token` constant-time auth and the `hello`/`welcome`/`req`/`res`/`event` framing. TCP NDJSON sends server `{"type":"hb"}\n` keepalives every 12s and accepts client `{"type":"hb"}\n` frames.
+   - Otherwise, it upgrades via WebSocket (`ws://127.0.0.1:<port>/ws`) with `WS_MAX_BATCH_FRAMES = 4` and a 60ms inter-batch pace after full batches so older hosts/fallbacks never overflow native WS queues.
+   - If a client's TCP pre-welcome `hello` fails or closes before `welcome` (e.g. an older WebSocket-only daemon), `KeepClient` falls back automatically to `WebSocket` and caches TCP-unsupported `(url, token)` pairs for 60s (and caps WebSocket in-flight RPCs at 4).
+   - `hello.replace_slot` (`true` on `KeepClient` with `subscribeEvents && clientKind === "herdr-app"` when `slot_id` is supplied) evicts any stale connection carrying the same `(client.kind, local_core_id, slot_id)` tuple on reconnect without disturbing distinct app instances. Because Herdr's `WebSocket.connect` blocks `Authorization` headers, the 256-bit hex token is always sent inside Frame 1 (`hello.token`).
 2. **Local CLI / Hooks <-> Local Daemon**: `~/.local/state/herdr-keepd/<session>/daemon.sock` (`0600` Unix domain socket) speaking the same NDJSON `hello`/`req`/`res`/`event` protocol (trusted local UID, no token needed).
 3. **Local Hub <-> Remote Daemon**: `ssh -T -o BatchMode=yes <target> herdr-keepd connect` speaking NDJSON over stdin/stdout (0 open remote ports).
 

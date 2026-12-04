@@ -326,13 +326,13 @@ export default class KeepHeader extends View {
         Object.entries(st.threads || {})
           .map(
             ([id, m]) =>
-              `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.turnStarts || 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}`
+              `${id}:${m.lastStatus || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.turnStarts || 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.unread ? 1 : 0}:${m.archivedAt ?? ""}`
           )
           .join(";"),
         Object.entries(st.liveViews || {})
           .map(
             ([id, v]) =>
-              `${id}:${v?.effectiveStatus || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${v?.detachedFromTab || ""}`
+              `${id}:${v?.effectiveStatus || ""}:${v?.attentionSource || ""}:${v?.children?.total || 0}:${v?.children?.working || 0}:${v?.children?.attention || 0}:${v?.children?.failed || 0}:${(v?.children?.items || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${(v?.recentFailedChildren || []).map((c: any) => `${c?.address || ""}:${c?.status || ""}`).join(",")}:${v?.detachedFromTab || ""}`
           )
           .join(";"),
       ].join("||");

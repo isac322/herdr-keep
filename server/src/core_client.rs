@@ -1379,33 +1379,33 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
         if term_val.is_object() {
             if let Some(t) = parse_terminal(term_val) {
                 let addr = t.address.clone();
-                let skip_title_notify = {
+                let title_cmp: Option<(String, String, String)> = {
                     let mut snap = client.snapshot.write().await;
                     if kind == "removed" || kind == "lost" {
                         snap.terminals.remove(&addr);
-                        false
+                        None
                     } else {
-                        let skip = if kind == "title" {
-                            snap.terminals.get(&addr).is_some_and(|prev| {
+                        let cmp = if kind == "title" {
+                            snap.terminals.get(&addr).and_then(|prev| {
                                 let mut prev_with_new_title = prev.clone();
                                 prev_with_new_title.title = t.title.clone();
-                                prev_with_new_title == t
-                                    && (prev.title == t.title
-                                        || crate::workers::sessions::clean_harness_title(
-                                            &prev.title,
-                                            &t.cwd,
-                                            "",
-                                        ) == crate::workers::sessions::clean_harness_title(
-                                            &t.title, &t.cwd, "",
-                                        ))
+                                (prev_with_new_title == t)
+                                    .then(|| (prev.title.clone(), t.title.clone(), t.cwd.clone()))
                             })
                         } else {
-                            false
+                            None
                         };
                         snap.terminals.insert(addr.clone(), t);
-                        skip
+                        cmp
                     }
                 };
+                let skip_title_notify = title_cmp.is_some_and(|(prev_t, cur_t, cwd)| {
+                    prev_t == cur_t
+                        || crate::workers::sessions::clean_harness_title_lexical(&prev_t, &cwd, "")
+                            == crate::workers::sessions::clean_harness_title_lexical(
+                                &cur_t, &cwd, "",
+                            )
+                });
                 if !skip_title_notify {
                     let _ = client
                         .updates
@@ -1648,15 +1648,16 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                     entry.app.clear();
                     entry.agent = entry.program.clone();
                 }
-                let skip_title_notify = if let Some(prev_t) = prev_title {
-                    let cur_t = &entry.title;
-                    cur_t == &prev_t
-                        || crate::workers::sessions::clean_harness_title(&prev_t, &entry.cwd, "")
-                            == crate::workers::sessions::clean_harness_title(cur_t, &entry.cwd, "")
-                } else {
-                    false
-                };
+                let title_cmp =
+                    prev_title.map(|prev_t| (prev_t, entry.title.clone(), entry.cwd.clone()));
                 drop(snap);
+                let skip_title_notify = title_cmp.is_some_and(|(prev_t, cur_t, cwd)| {
+                    cur_t == prev_t
+                        || crate::workers::sessions::clean_harness_title_lexical(&prev_t, &cwd, "")
+                            == crate::workers::sessions::clean_harness_title_lexical(
+                                &cur_t, &cwd, "",
+                            )
+                });
                 if !skip_title_notify {
                     let _ = client.updates.send(CoreUpdate::TerminalChanged {
                         address: addr.to_string(),

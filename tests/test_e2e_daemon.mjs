@@ -1760,6 +1760,7 @@ try {
         id: "tcp-h1",
         token: tcpCfg.token,
         replace_slot: true,
+        slot_id: "e2e-slot-1",
         client: { kind: "herdr-app", name: "e2e-tcp-1", version: "0.2.0", schema_version: 2, subscribe_events: true },
       });
       const tw1 = await tc1.nextLine();
@@ -1773,19 +1774,44 @@ try {
       assert.equal(tr1?.id, "tcp-r1");
       assert.equal(tr1?.ok, true);
 
-      // 2nd connection with replace_slot evicts tc1 cleanly
+      // Independent instance with distinct slot_id must NOT evict tc1
+      const tcOther = await connectRawTcpNdjson(tcpHost, tcpPort);
+      tcOther.send({
+        type: "hello",
+        id: "tcp-h-other",
+        token: tcpCfg.token,
+        replace_slot: true,
+        slot_id: "e2e-slot-other",
+        client: {
+          kind: "herdr-app",
+          name: "e2e-tcp-other",
+          version: "0.2.0",
+          schema_version: 2,
+          subscribe_events: true,
+        },
+      });
+      const twOther = await tcOther.nextLine();
+      assert.equal(twOther?.type, "welcome");
+
+      // 2nd connection with matching slot_id evicts tc1 cleanly while tcOther stays intact
       const tc2 = await connectRawTcpNdjson(tcpHost, tcpPort);
       tc2.send({
         type: "hello",
         id: "tcp-h2",
         token: tcpCfg.token,
         replace_slot: true,
+        slot_id: "e2e-slot-1",
         client: { kind: "herdr-app", name: "e2e-tcp-2", version: "0.2.0", schema_version: 2, subscribe_events: true },
       });
       const tw2 = await tc2.nextLine();
       assert.equal(tw2?.type, "welcome");
       const evictedEof = await tc1.nextLine();
-      assert.equal(evictedEof, null, "replace_slot evicts previous herdr-app TCP NDJSON connection cleanly");
+      assert.equal(evictedEof, null, "replace_slot with matching slot_id evicts previous connection cleanly");
+      tcOther.send({ type: "req", id: "tcp-r-other", method: "protocol.describe", params: {} });
+      const trOther = await tcOther.nextLine();
+      assert.equal(trOther?.id, "tcp-r-other");
+      assert.equal(trOther?.ok, true, "distinct slot_id connection stays connected");
+      tcOther.close();
       tc2.close();
       console.log("PASS E2E-18: multiplexed TCP NDJSON handshake, hb, RPC round-trip & replace_slot eviction");
     } finally {

@@ -1790,6 +1790,7 @@ let _stateBatchDraft: KeepDomainState | null = null;
 let _cachedStateRev = 0;
 let _cachedDomainState: KeepDomainState | null = null;
 let _lastWrittenStateJson: string | null = null;
+let _lastWrittenStateRev = 0;
 let _nextStateRev = 0;
 const LIVE_COALESCE_WINDOW_MS = 16;
 const _daemonHomeCache = new Map<string, string>();
@@ -3955,6 +3956,7 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _cachedStateRev = 0;
   _cachedDomainState = null;
   _lastWrittenStateJson = null;
+  _lastWrittenStateRev = 0;
   setShared(HEADER_OWNER_SHARED_KEY, null);
   setShared(ACTION_QUEUE_SHARED_KEY, []);
   _resumingTabs.clear();
@@ -4117,7 +4119,7 @@ function rawDomainState(): KeepDomainState {
 function commitDomainStateToShared(cleanState: KeepDomainState): void {
   const serialized = JSON.stringify(cleanState);
   const curRev = Number(shared("keep.stateRev")) || 0;
-  if (serialized === _lastWrittenStateJson && curRev > 0 && curRev === _cachedStateRev) {
+  if (serialized === _lastWrittenStateJson && curRev > 0 && curRev === _lastWrittenStateRev) {
     return;
   }
   const nextRev = Math.max(curRev, _nextStateRev) + 1;
@@ -4125,6 +4127,7 @@ function commitDomainStateToShared(cleanState: KeepDomainState): void {
   _cachedStateRev = nextRev;
   _cachedDomainState = cleanState;
   _lastWrittenStateJson = serialized;
+  _lastWrittenStateRev = nextRev;
   setShared("keep.state", cleanState);
   setShared("keep.stateRev", nextRev);
 }

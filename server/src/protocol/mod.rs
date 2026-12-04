@@ -223,6 +223,7 @@ pub enum HandshakeFrame {
         token: Option<String>,
         client: ClientIdentity,
         replace_slot: bool,
+        slot_id: Option<String>,
     },
     PeerHello {
         id: String,
@@ -271,11 +272,18 @@ pub fn parse_handshake_frame(
                 .get("replace_slot")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let slot_id = obj
+                .get("slot_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             Ok(HandshakeFrame::Hello {
                 id: fid,
                 token,
                 client,
                 replace_slot,
+                slot_id,
             })
         }
         "peer_hello" => {

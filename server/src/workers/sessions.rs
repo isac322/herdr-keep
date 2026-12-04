@@ -309,7 +309,8 @@ fn folder_leaf(p: &str) -> String {
     trimmed.rsplit('/').next().unwrap_or("").to_string()
 }
 
-pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
+/// Cleans harness/spinner/cwd noise using purely lexical operations (no filesystem syscalls).
+pub fn clean_harness_title_lexical(raw: &str, cwd: &str, space_folder: &str) -> String {
     let mut s = raw
         .replace(['\r', '\n', '\t'], " ")
         .split_whitespace()
@@ -359,11 +360,19 @@ pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
     {
         return String::new();
     }
+    trimmed.chars().take(120).collect()
+}
+
+pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
+    let lexical = clean_harness_title_lexical(raw, cwd, space_folder);
+    if lexical.is_empty() {
+        return lexical;
+    }
     if let Some(exp) = expand_tilde_nonempty(cwd) {
         let canon = clean_display_path(&canonical_path(&exp));
         let canon_leaf = folder_leaf(&canon);
-        if (!canon.is_empty() && trimmed == canon.trim_end_matches('/'))
-            || (!canon_leaf.is_empty() && trimmed == canon_leaf)
+        if (!canon.is_empty() && lexical == canon.trim_end_matches('/'))
+            || (!canon_leaf.is_empty() && lexical == canon_leaf)
         {
             return String::new();
         }
@@ -371,13 +380,13 @@ pub fn clean_harness_title(raw: &str, cwd: &str, space_folder: &str) -> String {
     if let Some(exp) = expand_tilde_nonempty(space_folder) {
         let canon = clean_display_path(&canonical_path(&exp));
         let canon_leaf = folder_leaf(&canon);
-        if (!canon.is_empty() && trimmed == canon.trim_end_matches('/'))
-            || (!canon_leaf.is_empty() && trimmed == canon_leaf)
+        if (!canon.is_empty() && lexical == canon.trim_end_matches('/'))
+            || (!canon_leaf.is_empty() && lexical == canon_leaf)
         {
             return String::new();
         }
     }
-    trimmed.chars().take(120).collect()
+    lexical
 }
 
 pub fn is_auto_placeholder_title(name: &str, space_name: &str) -> bool {
@@ -2061,5 +2070,13 @@ mod tests {
         assert_eq!(clean_harness_title("πr^2 formula", "", ""), "πr^2 formula");
         assert!(is_auto_placeholder_title("π ⠸ Fix bug", ""));
         assert!(is_auto_placeholder_title("π", ""));
+        assert_eq!(
+            clean_harness_title_lexical("π ⠸ repo", "/nonexistent/mount/repo", ""),
+            ""
+        );
+        assert_eq!(
+            clean_harness_title_lexical("π ⠸ Fix bug", "/nonexistent/mount/repo", ""),
+            "Fix bug"
+        );
     }
 }

@@ -5,7 +5,8 @@
   "description": "Schema-versioned JSON envelope protocol for herdr-keepd WebSocket, SSH stdio NDJSON, Unix domain socket, and Windows named pipe transports.",
   "schema_version": 1,
   "transport": [
-    "WebSocket (ws://127.0.0.1:<port>/ws, text frames, single reader, serialized writes)",
+    "Loopback TCP NDJSON multiplexed via first-byte '{' peek on 127.0.0.1:<port>",
+    "WebSocket (ws://127.0.0.1:<port>/ws, text frames, <= 4 frames per 60ms burst, single reader, serialized writes)",
     "NDJSON over stdin/stdout (ssh <target> herdr-keepd connect)",
     "NDJSON over Unix Domain Socket (~/.local/state/herdr-keepd/<session>/daemon.sock)",
     "NDJSON over Windows Named Pipe (\\\\.\\pipe\\herdr-keepd-<session>)"
@@ -80,7 +81,15 @@
         "id": { "type": "string" },
         "token": {
           "type": ["string", "null"],
-          "description": "Required on WebSocket; omitted on trusted 0600 local daemon socket / named pipe."
+          "description": "Required on TCP NDJSON and WebSocket; omitted on trusted 0600 local daemon socket / named pipe."
+        },
+        "replace_slot": {
+          "type": "boolean",
+          "description": "When true alongside a non-empty slot_id on subscribing herdr-app connections, evicts any prior connection matching (kind, local_core_id, slot_id)."
+        },
+        "slot_id": {
+          "type": ["string", "null"],
+          "description": "Per-instance client identity scoping replace_slot eviction across reconnects."
         },
         "client": {
           "type": "object",
@@ -227,6 +236,14 @@
         "seq": { "type": ["integer", "null"] },
         "data": { "type": "object" }
       }
+    },
+    "HeartbeatEnvelope": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "hb" }
+      },
+      "description": "Bidirectional keepalive envelope used on TCP NDJSON connections."
     }
   },
   "oneOf": [
@@ -237,6 +254,7 @@
     { "$ref": "#/$defs/PeerWelcomeEnvelope" },
     { "$ref": "#/$defs/ReqEnvelope" },
     { "$ref": "#/$defs/ResEnvelope" },
-    { "$ref": "#/$defs/EventEnvelope" }
+    { "$ref": "#/$defs/EventEnvelope" },
+    { "$ref": "#/$defs/HeartbeatEnvelope" }
   ]
 }

@@ -1210,11 +1210,17 @@ impl Hub {
                 self.core_client
                     .update_herdr_app_doc(|existed, val| {
                         if !existed {
-                            return Ok(((), false));
+                            return Err(format!(
+                                "Cannot reattach thread {}: herdr-app layout document is absent",
+                                tab_id
+                            ));
                         }
                         let Some(spaces) = val.get_mut("spaces").and_then(|v| v.as_array_mut())
                         else {
-                            return Ok(((), false));
+                            return Err(format!(
+                                "Cannot reattach thread {}: herdr-app layout document has no spaces array",
+                                tab_id
+                            ));
                         };
                         let parent_still_exists = spaces.iter().any(|sp| {
                             sp.get("tabs")
@@ -3586,7 +3592,7 @@ async fn run_ssh_peer_loop(
 
         const REMOTE_LIVE_THROTTLE: Duration = Duration::from_millis(200);
         let mut pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>> = HashMap::new();
-        let mut rbuf = String::new();
+        let mut lines = reader.lines();
         let mut synced_initial = false;
         let mut buffered_patches: Vec<(i64, String, String, Value)> = Vec::new();
         let mut pending_live_update: Option<BTreeMap<String, EffectiveThreadView>> = None;
@@ -3631,12 +3637,8 @@ async fn run_ssh_peer_loop(
                         break;
                     }
                 }
-                read_res = reader.read_line(&mut rbuf) => {
-                    let Ok(rn) = read_res else { break };
-                    if rn == 0 {
-                        break;
-                    }
-                    let raw = std::mem::take(&mut rbuf);
+                read_res = lines.next_line() => {
+                    let Ok(Some(raw)) = read_res else { break };
                     let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else { continue };
                     let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
                     if typ == "res" {
@@ -5705,5 +5707,72 @@ mod tests {
             .filter_map(|t| t["id"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         assert!(!doc_tabs.iter().any(|t| t == "tb-det"));
+    }
+
+    #[tokio::test]
+    async fn thread_reattach_child_rejects_missing_or_malformed_layout_without_side_effects() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(16);
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "Root",
+                    "tabs": [
+                        {
+                            "id": "tb-parent",
+                            "name": "Parent",
+                            "root": { "id": "p1", "type": "block", "content": { "terminal": "t-parent" } }
+                        },
+                        {
+                            "id": "tb-det",
+                            "name": "Detached Child",
+                            "root": { "id": "p2", "type": "block", "content": { "terminal": "t-det" } }
+                        }
+                    ]
+                }]
+            }),
+            vec![
+                json!({ "address": "t-parent", "status": "idle", "state": "live", "keep": true }),
+                json!({ "address": "t-det", "parent": "t-parent", "status": "working", "state": "live", "keep": true }),
+            ],
+        );
+        core_client.refresh_all().await.expect("refresh mock core");
+        // Simulate doc becoming absent/malformed between snapshot read and doc.get CAS update.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.doc = json!({ "unexpected": true });
+        }
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-det".into(),
+                space_id: "sp1".into(),
+                title: "Detached Child".into(),
+                last_status: "working".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let hub = make_test_hub(Arc::clone(&store), core_client, events, tmp.path());
+        let codec2 = codec_for(2).expect("v2");
+
+        let err = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadReattachChild {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-det".into(),
+                },
+            )
+            .await
+            .expect_err("malformed layout doc must reject reattach");
+        assert_eq!(err.code, "internal_error");
+        assert!(store.get_thread("tb-det").unwrap().is_some());
+        assert_eq!(
+            mock.state.lock().unwrap().terminals["t-det"]["keep"],
+            json!(true)
+        );
     }
 }

@@ -5,7 +5,8 @@
   "description": "Schema-versioned JSON envelope protocol v2 adding daemon-projected hierarchical sub-agent views (EffectiveThreadView / ChildrenRollup / ThreadGuards), cascade settle, child kill/detach/reattach RPCs, and live.updated events.",
   "schema_version": 2,
   "transport": [
-    "WebSocket (ws://127.0.0.1:<port>/ws, text frames, single reader, serialized writes)",
+    "Loopback TCP NDJSON multiplexed via first-byte '{' peek on 127.0.0.1:<port>",
+    "WebSocket (ws://127.0.0.1:<port>/ws, text frames, <= 4 frames per 60ms burst, single reader, serialized writes)",
     "NDJSON over stdin/stdout (ssh <target> herdr-keepd connect)",
     "NDJSON over Unix Domain Socket (~/.local/state/herdr-keepd/<session>/daemon.sock)",
     "NDJSON over Windows Named Pipe (\\\\.\\pipe\\herdr-keepd-<session>)"
@@ -142,6 +143,14 @@
         "seq": { "type": ["integer", "null"] },
         "data": { "type": "object" }
       }
+    },
+    "HeartbeatEnvelope": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "hb" }
+      },
+      "description": "Bidirectional keepalive envelope used on TCP NDJSON connections."
     }
   }
 }

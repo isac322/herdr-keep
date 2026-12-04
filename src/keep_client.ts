@@ -40,6 +40,7 @@ const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
 const TCP_READ_CHUNK_BYTES = 65536;
 const WS_MAX_INFLIGHT_RPCS = 4;
+const TCP_UNSUPPORTED_TTL_MS = 60_000;
 
 type TcpConnectFn = (host: string, port: number) => Promise<KeepTcpSocket>;
 type Utf8DecoderFn = (bytes: Uint8Array) => string;
@@ -427,12 +428,13 @@ export class KeepClient {
   connectTcp: TcpConnectFn | null;
   _hasCustomSocketConnector: boolean;
   _replaceSlot: boolean;
+  readonly _slotId: string;
   autoReconnect: boolean;
   timerProvider: TimerProvider | null;
   _ws: KeepSocketLike | null;
   _isTcp: boolean;
   _lastReadAt: number;
-  _tcpUnsupportedEndpoints: Set<string>;
+  _tcpUnsupportedUntil: Map<string, number>;
   _eventQueue: Array<{ gen: number; ev: KeepRpcEvent }>;
   _eventDrainScheduled: boolean;
   _wsInFlightCount: number;
@@ -469,13 +471,17 @@ export class KeepClient {
     this.connectSocket = opts.connectSocket || ((url: string) => WebSocket.connect(url));
     this.connectTcp = typeof opts.connectTcp === "function" ? opts.connectTcp : null;
     this._replaceSlot = Boolean(opts.replaceSlot) && this.subscribeEvents && this.clientKind === "herdr-app";
+    this._slotId =
+      typeof opts.slotId === "string" && opts.slotId.trim()
+        ? opts.slotId.trim()
+        : `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     this.autoReconnect = opts.autoReconnect !== false;
     this.timerProvider = opts.timerProvider || null;
 
     this._ws = null;
     this._isTcp = false;
     this._lastReadAt = 0;
-    this._tcpUnsupportedEndpoints = new Set();
+    this._tcpUnsupportedUntil = new Map();
     this._eventQueue = [];
     this._eventDrainScheduled = false;
     this._wsInFlightCount = 0;
@@ -604,6 +610,20 @@ export class KeepClient {
       this._authProbeTimer();
       this._authProbeTimer = null;
     }
+  }
+
+  _isTcpUnsupported(cacheKey: string): boolean {
+    const until = this._tcpUnsupportedUntil.get(cacheKey);
+    if (until === undefined) return false;
+    if (Date.now() >= until) {
+      this._tcpUnsupportedUntil.delete(cacheKey);
+      return false;
+    }
+    return true;
+  }
+
+  _markTcpUnsupported(cacheKey: string): void {
+    this._tcpUnsupportedUntil.set(cacheKey, Date.now() + TCP_UNSUPPORTED_TTL_MS);
   }
 
   _rejectAllPending(code: string, message: string): void {
@@ -829,9 +849,11 @@ export class KeepClient {
     }
 
     const loopback = parseLoopbackHostPort(url);
+    const tcpCacheKey = `${url}\0${token}`;
+    const canFallbackToWs = !this.connectTcp || this._hasCustomSocketConnector;
     const canTryTcp =
       Boolean(loopback) &&
-      !this._tcpUnsupportedEndpoints.has(url) &&
+      !this._isTcpUnsupported(tcpCacheKey) &&
       (Boolean(this.connectTcp) || !this._hasCustomSocketConnector);
 
     let ws: KeepSocketLike | null = null;
@@ -898,7 +920,7 @@ export class KeepClient {
       this._writeChain = Promise.resolve();
       const replaceSlot = this._replaceSlot;
       const helloId = `hello-${this._nextId++}`;
-      await this._enqueueWrite(sock, {
+      const helloPayload: Record<string, any> = {
         type: "hello",
         id: helloId,
         token,
@@ -910,7 +932,11 @@ export class KeepClient {
           schema_version: this.schemaVersion,
           subscribe_events: this.subscribeEvents,
         },
-      });
+      };
+      if (replaceSlot) {
+        helloPayload.slot_id = this._slotId;
+      }
+      await this._enqueueWrite(sock, helloPayload);
       return true;
     };
 
@@ -922,8 +948,8 @@ export class KeepClient {
       this._isTcp = false;
       await closeRawSocket(ws);
       if (this._closed || gen !== this._gen) return;
-      if (isTcp && !this.connectTcp) {
-        this._tcpUnsupportedEndpoints.add(url);
+      if (isTcp && canFallbackToWs) {
+        this._markTcpUnsupported(tcpCacheKey);
         isTcp = false;
         tcpRxBuf = new Uint8Array(0);
         try {
@@ -1002,9 +1028,9 @@ export class KeepClient {
           txtRaw = raw === null || raw === undefined ? null : decodeMessageText(raw);
         }
         if (txtRaw === null || txtRaw === undefined) {
-          if (isTcp && !sawServerHandshakeReply && !this.connectTcp && !this._closed && gen === this._gen) {
+          if (isTcp && !sawServerHandshakeReply && canFallbackToWs && !this._closed && gen === this._gen) {
             // Peer daemon rejected NDJSON hello (e.g. unpatched WS-only daemon): fall back immediately.
-            this._tcpUnsupportedEndpoints.add(url);
+            this._markTcpUnsupported(tcpCacheKey);
             this._ws = null;
             this._isTcp = false;
             isTcp = false;
@@ -1162,8 +1188,8 @@ export class KeepClient {
         }
       }
     } catch (e: any) {
-      if (isTcp && !sawServerHandshakeReply && !this.connectTcp && !this._closed && gen === this._gen) {
-        this._tcpUnsupportedEndpoints.add(url);
+      if (isTcp && !sawServerHandshakeReply && canFallbackToWs && !this._closed && gen === this._gen) {
+        this._markTcpUnsupported(tcpCacheKey);
       }
       if (!this._closed && gen === this._gen && this.statusInfo.status === "connecting") {
         this._resolveConnectWaiters(
@@ -1338,7 +1364,9 @@ export class KeepClient {
                 settled = true;
                 const idx = this._wsSlotWaiters.indexOf(wake);
                 if (idx >= 0) this._wsSlotWaiters.splice(idx, 1);
-                reject(new KeepClientError("timeout", `Request ${method} timed out waiting for WS slot`));
+                const slotErr = new KeepClientError("timeout", `Request ${method} timed out waiting for WS slot`);
+                (slotErr as any).isSlotAdmissionTimeout = true;
+                reject(slotErr);
               },
               this.timerProvider
             );
@@ -1357,7 +1385,11 @@ export class KeepClient {
               this._notifyPendingWaiters();
               if (method !== "protocol.describe" && this._ws === ws && !this._closed) {
                 this.ping(2500).catch((pingErr) => {
-                  if (this._ws === ws && (isClosedSocketError(pingErr) || pingErr?.code === "timeout")) {
+                  if (
+                    this._ws === ws &&
+                    !pingErr?.isSlotAdmissionTimeout &&
+                    (isClosedSocketError(pingErr) || pingErr?.code === "timeout")
+                  ) {
                     this._invalidateBrokenSocket(ws, pingErr);
                   }
                 });

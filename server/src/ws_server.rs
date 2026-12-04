@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::Instrument;
 
 const WS_MAX_BATCH_FRAMES: usize = 4;
+const WS_INTER_BATCH_PACE: std::time::Duration = std::time::Duration::from_millis(60);
 const LOCAL_MAX_BATCH_FRAMES: usize = 32;
 const MAX_BATCH_BYTES: usize = 256 * 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -50,16 +51,20 @@ impl Drop for SlotGuard {
 fn register_slot_if_requested(
     slots: &SlotRegistry,
     replace_slot: bool,
+    slot_id: Option<&str>,
     subscribe_events: bool,
     client_kind: &str,
     local_cid: &str,
 ) -> (Option<SlotGuard>, Option<watch::Receiver<bool>>) {
+    let Some(sid) = slot_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
     if !replace_slot || !subscribe_events || client_kind != "herdr-app" {
         return (None, None);
     }
     let (evict_tx, evict_rx) = watch::channel(false);
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let slot = format!("{}:{}", client_kind, local_cid);
+    let slot = format!("{}:{}:{}", client_kind, local_cid, sid);
     let prev_tx = {
         let mut map = slots.lock().unwrap();
         map.insert(slot.clone(), (conn_id, evict_tx))
@@ -436,12 +441,22 @@ impl Drop for AppClientGuard {
     }
 }
 
+type NegotiatedHandshake = (
+    Arc<dyn WireCodec>,
+    Value,
+    String,
+    bool,
+    String,
+    bool,
+    Option<String>,
+);
+
 async fn negotiate_first_frame(
     hub: &Hub,
     raw: &str,
     expected_token: Option<&str>,
     allow_peer_hello: bool,
-) -> Result<(Arc<dyn WireCodec>, Value, String, bool, String, bool), (Value, u16)> {
+) -> Result<NegotiatedHandshake, (Value, u16)> {
     let range = server_schema_range();
     let local_cid = hub.local_core_id().await;
 
@@ -451,6 +466,7 @@ async fn negotiate_first_frame(
             token,
             client,
             replace_slot,
+            slot_id,
         }) => {
             let span = tracing::Span::current();
             span.record("client.schema", client.schema_version as i64);
@@ -507,6 +523,7 @@ async fn negotiate_first_frame(
                         client.subscribe_events,
                         local_cid,
                         replace_slot,
+                        slot_id,
                     ))
                 }
                 Err(ne) => {
@@ -554,7 +571,15 @@ async fn negotiate_first_frame(
                         "local_version": SERVER_RELEASE_VERSION,
                         "schema_range": { "min": range.min, "max": range.max },
                     });
-                    Ok((codec, welcome, "peer".to_string(), true, local_cid, false))
+                    Ok((
+                        codec,
+                        welcome,
+                        "peer".to_string(),
+                        true,
+                        local_cid,
+                        false,
+                        None,
+                    ))
                 }
                 Err(ne) => {
                     let err = json!({
@@ -813,8 +838,11 @@ async fn handle_tcp_ndjson_conn(
             });
             let mut msg = serde_json::to_string(&err).unwrap_or_default();
             msg.push('\n');
-            let _ = writer.write_all(msg.as_bytes()).await;
-            let _ = writer.flush().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                writer.write_all(msg.as_bytes()).await?;
+                writer.flush().await
+            })
+            .await;
             return;
         }
     };
@@ -825,20 +853,27 @@ async fn handle_tcp_ndjson_conn(
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
-    let (codec, client_kind, subscribe_events, local_cid, replace_slot): (
+    let (codec, client_kind, subscribe_events, local_cid, replace_slot, slot_id): (
         Arc<dyn WireCodec>,
         String,
         bool,
         String,
         bool,
+        Option<String>,
     ) = match negotiate_first_frame(&hub, first_line.trim(), Some(&expected_token), false)
         .instrument(hs_span)
         .await
     {
-        Ok((codec, welcome, client_kind, subscribe_events, local_cid, replace_slot)) => {
+        Ok((codec, welcome, client_kind, subscribe_events, local_cid, replace_slot, slot_id)) => {
             let mut msg = serde_json::to_string(&welcome).unwrap_or_default();
             msg.push('\n');
-            if writer.write_all(msg.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+            let write_ok = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                writer.write_all(msg.as_bytes()).await?;
+                writer.flush().await
+            })
+            .await
+            .is_ok_and(|r| r.is_ok());
+            if !write_ok {
                 return;
             }
             (
@@ -847,13 +882,17 @@ async fn handle_tcp_ndjson_conn(
                 subscribe_events,
                 local_cid,
                 replace_slot,
+                slot_id,
             )
         }
         Err((err_json, _)) => {
             let mut msg = serde_json::to_string(&err_json).unwrap_or_default();
             msg.push('\n');
-            let _ = writer.write_all(msg.as_bytes()).await;
-            let _ = writer.flush().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                writer.write_all(msg.as_bytes()).await?;
+                writer.flush().await
+            })
+            .await;
             return;
         }
     };
@@ -862,6 +901,7 @@ async fn handle_tcp_ndjson_conn(
     let (_slot_guard, mut evict_rx) = register_slot_if_requested(
         &slots,
         replace_slot,
+        slot_id.as_deref(),
         subscribe_events,
         &client_kind,
         &local_cid,
@@ -872,8 +912,11 @@ async fn handle_tcp_ndjson_conn(
     let codec_ev = Arc::clone(&codec);
     let cid_ev = local_cid.clone();
     let mut writer_evict_rx = evict_rx.clone();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let mut writer_shutdown_rx = shutdown_rx.clone();
+    let writer_shutdown_tx = shutdown_tx.clone();
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut batch: Vec<OutFrame> = Vec::with_capacity(LOCAL_MAX_BATCH_FRAMES);
         let mut out_closed = false;
         let mut ev_closed = ev_rx.is_none();
@@ -889,7 +932,9 @@ async fn handle_tcp_ndjson_conn(
             if out_closed && ev_closed {
                 break;
             }
-            if writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            if *writer_shutdown_rx.borrow()
+                || writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow())
+            {
                 break;
             }
             tokio::select! {
@@ -906,6 +951,13 @@ async fn handle_tcp_ndjson_conn(
                         Err(_) => {
                             writer_evict_rx = None;
                         }
+                    }
+                }
+                sd_res = writer_shutdown_rx.changed() => {
+                    match sd_res {
+                        Ok(()) if *writer_shutdown_rx.borrow() => break,
+                        Ok(()) => {}
+                        Err(_) => break,
                     }
                 }
                 res = out_rx.recv(), if !out_closed => {
@@ -950,9 +1002,13 @@ async fn handle_tcp_ndjson_conn(
                     }
                 }
                 _ = hb_interval.tick() => {
-                    if writer.write_all(b"{\"type\":\"hb\"}\n").await.is_err()
-                        || writer.flush().await.is_err()
-                    {
+                    let hb_ok = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        writer.write_all(b"{\"type\":\"hb\"}\n").await?;
+                        writer.flush().await
+                    })
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    if !hb_ok {
                         break;
                     }
                     continue;
@@ -980,37 +1036,41 @@ async fn handle_tcp_ndjson_conn(
                     .filter(|f| matches!(f, OutFrame::Event(_)))
                     .count() as i64;
 
-                let send_res = if events_count > 0 {
+                let write_ok = if events_count > 0 {
                     let send_span = tracing::info_span!(
                         "tcp.broadcast_send",
                         bytes = tracing::field::Empty,
                         frames = frames,
                         events = events_count
                     );
-                    async {
-                        let mut total_bytes = 0usize;
-                        for frame in batch.drain(..) {
-                            match frame {
-                                OutFrame::Rpc(txt) => {
-                                    total_bytes = total_bytes.saturating_add(txt.len() + 1);
-                                    writer.write_all(txt.as_bytes()).await?;
-                                    writer.write_all(b"\n").await?;
-                                }
-                                OutFrame::Event(env) => {
-                                    let encoded = encode_unix_event(codec_ev.as_ref(), &env);
-                                    total_bytes = total_bytes.saturating_add(encoded.len());
-                                    writer.write_all(encoded.as_bytes()).await?;
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        async {
+                            let mut total_bytes = 0usize;
+                            for frame in batch.drain(..) {
+                                match frame {
+                                    OutFrame::Rpc(txt) => {
+                                        total_bytes = total_bytes.saturating_add(txt.len() + 1);
+                                        writer.write_all(txt.as_bytes()).await?;
+                                        writer.write_all(b"\n").await?;
+                                    }
+                                    OutFrame::Event(env) => {
+                                        let encoded = encode_unix_event(codec_ev.as_ref(), &env);
+                                        total_bytes = total_bytes.saturating_add(encoded.len());
+                                        writer.write_all(encoded.as_bytes()).await?;
+                                    }
                                 }
                             }
+                            writer.flush().await?;
+                            tracing::Span::current().record("bytes", total_bytes as i64);
+                            std::io::Result::Ok(())
                         }
-                        writer.flush().await?;
-                        tracing::Span::current().record("bytes", total_bytes as i64);
-                        std::io::Result::Ok(())
-                    }
-                    .instrument(send_span)
+                        .instrument(send_span),
+                    )
                     .await
+                    .is_ok_and(|r| r.is_ok())
                 } else {
-                    async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
                         for frame in batch.drain(..) {
                             if let OutFrame::Rpc(txt) = frame {
                                 writer.write_all(txt.as_bytes()).await?;
@@ -1019,11 +1079,11 @@ async fn handle_tcp_ndjson_conn(
                         }
                         writer.flush().await?;
                         std::io::Result::Ok(())
-                    }
+                    })
                     .await
+                    .is_ok_and(|r| r.is_ok())
                 };
-
-                if send_res.is_err() {
+                if !write_ok {
                     break;
                 }
             }
@@ -1031,12 +1091,13 @@ async fn handle_tcp_ndjson_conn(
                 break;
             }
         }
-        let _ = writer.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer.shutdown()).await;
+        let _ = writer_shutdown_tx.send(true);
     });
 
     let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
     loop {
-        if evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if *shutdown_rx.borrow() || evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
         tokio::select! {
@@ -1053,6 +1114,13 @@ async fn handle_tcp_ndjson_conn(
                     Err(_) => {
                         evict_rx = None;
                     }
+                }
+            }
+            sd_res = shutdown_rx.changed() => {
+                match sd_res {
+                    Ok(()) if *shutdown_rx.borrow() => break,
+                    Ok(()) => {}
+                    Err(_) => break,
                 }
             }
             res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
@@ -1076,9 +1144,15 @@ async fn handle_tcp_ndjson_conn(
             }
         }
     }
+    let _ = shutdown_tx.send(true);
     drop(dispatcher);
 
-    let _ = writer_task.await;
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 async fn handle_ws_conn(
@@ -1129,17 +1203,18 @@ async fn handle_ws_conn(
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
-    let (codec, client_kind, subscribe_events, local_cid, replace_slot): (
+    let (codec, client_kind, subscribe_events, local_cid, replace_slot, slot_id): (
         Arc<dyn WireCodec>,
         String,
         bool,
         String,
         bool,
+        Option<String>,
     ) = match negotiate_first_frame(&hub, &first_raw, Some(&expected_token), false)
         .instrument(hs_span)
         .await
     {
-        Ok((codec, welcome, client_kind, subscribe_events, local_cid, replace_slot)) => {
+        Ok((codec, welcome, client_kind, subscribe_events, local_cid, replace_slot, slot_id)) => {
             if ws_tx
                 .send(Message::Text(
                     serde_json::to_string(&welcome).unwrap_or_default().into(),
@@ -1155,6 +1230,7 @@ async fn handle_ws_conn(
                 subscribe_events,
                 local_cid,
                 replace_slot,
+                slot_id,
             )
         }
         Err((err_json, close_code)) => {
@@ -1183,6 +1259,7 @@ async fn handle_ws_conn(
     let (_slot_guard, mut evict_rx) = register_slot_if_requested(
         &slots,
         replace_slot,
+        slot_id.as_deref(),
         subscribe_events,
         &client_kind,
         &local_cid,
@@ -1194,13 +1271,17 @@ async fn handle_ws_conn(
     let codec_ev = Arc::clone(&codec);
     let cid_ev = local_cid.clone();
     let mut writer_evict_rx = evict_rx.clone();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let mut writer_shutdown_rx = shutdown_rx.clone();
+    let writer_shutdown_tx = shutdown_tx.clone();
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut batch: Vec<OutFrame> = Vec::with_capacity(WS_MAX_BATCH_FRAMES);
         let mut out_closed = false;
         let mut ev_closed = ev_rx.is_none();
         let mut pong_closed = false;
         let schema_version = codec_ev.schema_version();
+        let mut ws_pace_until: Option<tokio::time::Instant> = None;
 
         loop {
             batch.clear();
@@ -1208,9 +1289,12 @@ async fn handle_ws_conn(
             if out_closed && ev_closed {
                 break;
             }
-            if writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            if *writer_shutdown_rx.borrow()
+                || writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow())
+            {
                 break;
             }
+            let pace_active = ws_pace_until.is_some();
             tokio::select! {
                 biased;
                 evict_res = async {
@@ -1225,6 +1309,13 @@ async fn handle_ws_conn(
                         Err(_) => {
                             writer_evict_rx = None;
                         }
+                    }
+                }
+                sd_res = writer_shutdown_rx.changed() => {
+                    match sd_res {
+                        Ok(()) if *writer_shutdown_rx.borrow() => break,
+                        Ok(()) => {}
+                        Err(_) => break,
                     }
                 }
                 pong_res = pong_rx.recv(), if !pong_closed => {
@@ -1242,7 +1333,16 @@ async fn handle_ws_conn(
                         }
                     }
                 }
-                res = out_rx.recv(), if !out_closed => {
+                _ = async {
+                    match ws_pace_until {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if pace_active => {
+                    ws_pace_until = None;
+                    continue;
+                }
+                res = out_rx.recv(), if !out_closed && !pace_active => {
                     match res {
                         Some(txt) => {
                             initial_bytes = txt.len();
@@ -1258,7 +1358,7 @@ async fn handle_ws_conn(
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
-                }, if !ev_closed => {
+                }, if !ev_closed && !pace_active => {
                     match ev_res {
                         Ok(env) => {
                             if !should_deliver_event(schema_version, &env.event) {
@@ -1360,16 +1460,21 @@ async fn handle_ws_conn(
                 if send_res.is_err() {
                     break;
                 }
+                if frames >= WS_MAX_BATCH_FRAMES as i64 {
+                    ws_pace_until = Some(tokio::time::Instant::now() + WS_INTER_BATCH_PACE);
+                }
             }
             if out_closed && ev_closed {
                 break;
             }
         }
+        let _ = writer_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws_tx.close()).await;
     });
 
     let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
     loop {
-        if evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if *shutdown_rx.borrow() || evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
         tokio::select! {
@@ -1388,6 +1493,13 @@ async fn handle_ws_conn(
                     }
                 }
             }
+            sd_res = shutdown_rx.changed() => {
+                match sd_res {
+                    Ok(()) if *shutdown_rx.borrow() => break,
+                    Ok(()) => {}
+                    Err(_) => break,
+                }
+            }
             msg_res = ws_rx.next() => {
                 let Some(msg_res) = msg_res else { break };
                 match msg_res {
@@ -1403,9 +1515,15 @@ async fn handle_ws_conn(
             }
         }
     }
+    let _ = shutdown_tx.send(true);
     drop(dispatcher);
 
-    writer_task.abort();
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
@@ -1445,7 +1563,15 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
             .instrument(hs_span)
             .await
         {
-            Ok((codec, welcome, _client_kind, subscribe_events, local_cid, _replace_slot)) => {
+            Ok((
+                codec,
+                welcome,
+                _client_kind,
+                subscribe_events,
+                local_cid,
+                _replace_slot,
+                _slot_id,
+            )) => {
                 let mut s = serde_json::to_string(&welcome).unwrap_or_default();
                 s.push('\n');
                 if write_half.write_all(s.as_bytes()).await.is_err()
@@ -2023,7 +2149,7 @@ mod tests {
         let slots_srv = Arc::clone(&slots);
 
         let srv = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut peek = [0u8; 1];
                 assert_eq!(stream.peek(&mut peek).await.unwrap(), 1);
@@ -2045,6 +2171,7 @@ mod tests {
             "id": "h1",
             "token": tok,
             "replace_slot": true,
+            "slot_id": "inst-a",
             "client": {
                 "kind": "herdr-app",
                 "name": "hdr1",
@@ -2063,7 +2190,38 @@ mod tests {
         assert_eq!(w1_json["type"], json!("welcome"));
         assert_eq!(hub.active_app_client_count(), 1);
 
-        // Client hb + RPC works cleanly
+        // Independent instance with distinct slot_id must NOT evict c1.
+        let c_other = TcpStream::connect(addr).await.unwrap();
+        let (r_other, mut w_other) = c_other.into_split();
+        let mut r_other = BufReader::new(r_other);
+        let hello_other = json!({
+            "type": "hello",
+            "id": "h-other",
+            "token": tok,
+            "replace_slot": true,
+            "slot_id": "inst-b",
+            "client": {
+                "kind": "herdr-app",
+                "name": "hdr-other",
+                "version": "0.2.0",
+                "schema_version": 2,
+                "subscribe_events": true
+            }
+        });
+        w_other
+            .write_all(format!("{hello_other}\n").as_bytes())
+            .await
+            .unwrap();
+        w_other.flush().await.unwrap();
+        let mut l_other = String::new();
+        r_other.read_line(&mut l_other).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(l_other.trim()).unwrap()["type"],
+            json!("welcome")
+        );
+        assert_eq!(hub.active_app_client_count(), 2);
+
+        // Client hb + RPC works cleanly on c1 (not evicted by inst-b)
         w1.write_all(b"{\"type\":\"hb\"}\n").await.unwrap();
         w1.write_all(
             b"{\"type\":\"req\",\"id\":\"q1\",\"method\":\"protocol.describe\",\"params\":{}}\n",
@@ -2077,7 +2235,7 @@ mod tests {
         assert_eq!(rpc_json["id"], json!("q1"));
         assert_eq!(rpc_json["ok"], json!(true));
 
-        // Second connection with replace_slot=true evicts first connection cleanly without zeroing active_app_client_count
+        // Second connection with matching slot_id="inst-a" evicts c1 cleanly without touching inst-b or zeroing active_app_client_count
         let c2 = TcpStream::connect(addr).await.unwrap();
         let (r2, mut w2) = c2.into_split();
         let mut r2 = BufReader::new(r2);
@@ -2086,6 +2244,7 @@ mod tests {
             "id": "h2",
             "token": tok,
             "replace_slot": true,
+            "slot_id": "inst-a",
             "client": {
                 "kind": "herdr-app",
                 "name": "hdr2",
@@ -2103,7 +2262,7 @@ mod tests {
         let w2_json: Value = serde_json::from_str(l2.trim()).unwrap();
         assert_eq!(w2_json["type"], json!("welcome"));
 
-        // First socket must observe clean EOF from eviction, while app client count stays >= 1
+        // First socket must observe clean EOF from eviction, while app client count stays >= 2
         let mut eof_line = String::new();
         let n = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -2113,10 +2272,98 @@ mod tests {
         .expect("eviction timeout")
         .unwrap();
         assert_eq!(n, 0, "evicted TCP NDJSON connection should close cleanly");
-        assert!(hub.active_app_client_count() >= 1);
+        assert!(hub.active_app_client_count() >= 2);
 
+        // Shutting down only client write half on c2 tears down writer half cleanly so reader sees EOF.
         drop(w2);
+        let mut eof2 = String::new();
+        let n2 = tokio::time::timeout(std::time::Duration::from_secs(3), r2.read_line(&mut eof2))
+            .await
+            .expect("half-close teardown timeout")
+            .unwrap();
+        assert_eq!(n2, 0, "TCP half-close should close writer half promptly");
+
+        drop(w_other);
+        drop(r_other);
         drop(r2);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn ws_server_paces_back_to_back_sequenced_event_bursts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let tok = "ws-pace-secret".to_string();
+        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = tok.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let hello = json!({
+            "type": "hello",
+            "id": "hw1",
+            "token": tok,
+            "client": {
+                "kind": "herdr-app",
+                "name": "ws-test",
+                "version": "0.2.0",
+                "schema_version": 2,
+                "subscribe_events": true
+            }
+        });
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let welcome_msg = ws.next().await.unwrap().unwrap();
+        let welcome_txt = welcome_msg.into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&welcome_txt).unwrap()["type"],
+            json!("welcome")
+        );
+
+        let t0 = tokio::time::Instant::now();
+        for seq in 1..=12i64 {
+            let _ = hub.events.send(DomainEvent::StatePatch {
+                core_id: hub.local_core_id().await,
+                machine: None,
+                seq,
+                kind: "upsert_thread".into(),
+                entity_id: format!("t-{seq}"),
+                payload: json!({ "seq": seq }),
+            });
+        }
+
+        let mut received_seqs = Vec::new();
+        while received_seqs.len() < 12 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .expect("timed out waiting for paced WS event")
+                .expect("ws closed early")
+                .unwrap();
+            if let Message::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" && v["event"] == "state.patch" {
+                    received_seqs.push(v["seq"].as_i64().unwrap());
+                }
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(received_seqs, (1..=12).collect::<Vec<_>>());
+        assert!(
+            elapsed >= std::time::Duration::from_millis(100),
+            "12 sequenced events over WS must pace across multiple intervals (elapsed={elapsed:?})"
+        );
+
+        let _ = ws.close(None).await;
         let _ = srv.await;
     }
 }

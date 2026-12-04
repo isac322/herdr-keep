@@ -5108,70 +5108,95 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const tcpWrites = [];
   const recvEvents = [];
   const mkTcpClient = (opts = {}) => {
-    let closed = false;
-    const rawChunks = [];
-    let nextWaiter = null;
-    const pushRaw = (item) => {
-      if (nextWaiter) {
-        const w = nextWaiter;
-        nextWaiter = null;
-        if (item instanceof Error) w.reject(item);
-        else w.resolve(item);
-      } else {
-        rawChunks.push(item);
-      }
-    };
-    const sock = {
-      async read() {
-        if (rawChunks.length > 0) {
-          const v = rawChunks.shift();
-          if (v instanceof Error) throw v;
-          return v;
+    let curPushRaw = () => {};
+    let curSock = null;
+    let curClosed = false;
+    const mkSock = () => {
+      curClosed = false;
+      const rawChunks = [];
+      let nextWaiter = null;
+      const push = (item) => {
+        if (nextWaiter) {
+          const w = nextWaiter;
+          nextWaiter = null;
+          if (item instanceof Error) w.reject(item);
+          else w.resolve(item);
+        } else {
+          rawChunks.push(item);
         }
-        return new Promise((resolve, reject) => {
-          nextWaiter = { resolve, reject };
-        });
-      },
-      async write(data) {
-        tcpWrites.push(data);
-        const parsed = JSON.parse(String(data).trim());
-        if (parsed.type === "hello") {
-          tcpHellos.push(parsed);
-          pushRaw(
-            Buffer.from(
-              `${JSON.stringify({
-                type: "welcome",
-                id: parsed.id,
-                ok: true,
-                negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
-                server_schema_range: { min: 1, max: 2 },
-                server_version: "0.2.0",
-                local_core_id: "c-tcp",
-              })}\n`,
-              "utf8"
-            )
-          );
-        }
-      },
-      close() {
-        closed = true;
-        pushRaw(null);
-      },
+      };
+      curPushRaw = push;
+      curSock = {
+        async read() {
+          if (rawChunks.length > 0) {
+            const v = rawChunks.shift();
+            if (v instanceof Error) throw v;
+            return v;
+          }
+          return new Promise((resolve, reject) => {
+            nextWaiter = { resolve, reject };
+          });
+        },
+        async write(data) {
+          tcpWrites.push(data);
+          const parsed = JSON.parse(String(data).trim());
+          if (parsed.type === "hello") {
+            tcpHellos.push(parsed);
+            push(
+              Buffer.from(
+                `${JSON.stringify({
+                  type: "welcome",
+                  id: parsed.id,
+                  ok: true,
+                  negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+                  server_schema_range: { min: 1, max: 2 },
+                  server_version: "0.2.0",
+                  local_core_id: "c-tcp",
+                })}\n`,
+                "utf8"
+              )
+            );
+          }
+        },
+        close() {
+          curClosed = true;
+          push(null);
+        },
+      };
+      return curSock;
     };
     const c = new clientMod.KeepClient({
       readWsConfig: async () => ({ url: "ws://127.0.0.1:41001/ws", token: "t" }),
-      connectTcp: async () => sock,
+      connectTcp: async () => mkSock(),
       autoReconnect: false,
       ...opts,
     });
-    return { c, pushRaw, sock, isClosed: () => closed };
+    return {
+      c,
+      pushRaw: (item) => curPushRaw(item),
+      get sock() {
+        return curSock;
+      },
+      isClosed: () => curClosed,
+    };
   };
 
   const { c: appTcp, pushRaw } = mkTcpClient({ clientKind: "herdr-app", subscribeEvents: true, replaceSlot: true });
   appTcp.onEvent((ev) => recvEvents.push(ev));
   await appTcp.connect({ timeoutMs: 2000 });
   assert.equal(tcpHellos.at(-1)?.replace_slot, true, "explicit replaceSlot requests replace_slot");
+  const slot1 = tcpHellos.at(-1)?.slot_id;
+  assert.ok(typeof slot1 === "string" && slot1.length > 0, "replaceSlot sends per-instance slot_id");
   assert.ok(tcpWrites.at(-1)?.endsWith("\n"), "TCP NDJSON writes append newline");
+  await appTcp.disconnect();
+
+  // Reconnecting the same instance reuses the same slot_id; a distinct instance sends a different slot_id
+  await appTcp.connect({ timeoutMs: 2000 });
+  assert.equal(tcpHellos.at(-1)?.slot_id, slot1, "reconnect of same KeepClient reuses identical slot_id");
+  const { c: appTcp2 } = mkTcpClient({ clientKind: "herdr-app", subscribeEvents: true, replaceSlot: true });
+  await appTcp2.connect({ timeoutMs: 2000 });
+  assert.notEqual(tcpHellos.at(-1)?.slot_id, slot1, "separate KeepClient instance generates a distinct slot_id");
+  await appTcp2.disconnect();
 
   // Push EINTR error (must retry without closing), hb frame, and UTF-8 multibyte frame split mid-codepoint!
   const utf8Msg = Buffer.from(
@@ -5343,12 +5368,107 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   core.stopDaemonSync({ disconnect: true });
   host.wsMockActive = origWsConnect;
 
-  // Verify TCP pre-welcome EOF/rejection falls back cleanly to WebSocket on older daemons
-  // (using default dynamic net resolution bypassed in Bun or custom pre-welcome fallback check):
+  // Verify WS slot-admission timeout does not invalidate a healthy socket holding 4 slow RPCs
   {
+    const slotWsQueue = [];
+    let slotWsWaiter = null;
+    const slotWsPush = (obj) => {
+      const raw = JSON.stringify(obj);
+      if (slotWsWaiter) {
+        const w = slotWsWaiter;
+        slotWsWaiter = null;
+        w(raw);
+      } else {
+        slotWsQueue.push(raw);
+      }
+    };
+    const slotClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41008/ws", token: "t" }),
+      connectSocket: async () => ({
+        read: async () => (slotWsQueue.length ? slotWsQueue.shift() : new Promise((r) => (slotWsWaiter = r))),
+        write: async (data) => {
+          const parsed = JSON.parse(data);
+          if (parsed.type === "hello") {
+            slotWsPush({
+              type: "welcome",
+              id: parsed.id,
+              ok: true,
+              negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+              server_schema_range: { min: 1, max: 2 },
+              server_version: "0.2.0",
+              local_core_id: "c-slot",
+            });
+          } else if (parsed.type === "req") {
+            const delay = parsed.method === "slow.op" ? 120 : 5;
+            setTimeout(() => slotWsPush({ type: "res", id: parsed.id, ok: true, result: { ok: true } }), delay);
+          }
+        },
+        close: async () => slotWsPush(null),
+      }),
+      autoReconnect: false,
+    });
+    await slotClient.connect({ timeoutMs: 2000 });
+    const slowReqs = Array.from({ length: 4 }, (_, i) => slotClient.request("slow.op", { i }, { timeoutMs: 1000 }));
+    const queuedShort = slotClient.request("queued.op", {}, { timeoutMs: 25 }).catch((e) => e);
+    const shortErr = await queuedShort;
+    assert.equal(shortErr?.code, "timeout");
+    assert.equal(shortErr?.isSlotAdmissionTimeout, true);
+    assert.equal(slotClient.isConnected(), true, "slot admission timeout never drops healthy socket");
+    await Promise.all(slowReqs);
+    await slotClient.disconnect();
+  }
+
+  // Verify commitDomainStateToShared binds _lastWrittenStateJson to its revision across external writes
+  {
+    resetHost();
+    core.mutateState((d) => {
+      d.threads["tb-rev"] = { id: "tb-rev", title: "State A" };
+    });
+    assert.equal(core.getState().threads["tb-rev"].title, "State A");
+    const extRev = (Number(host.shared.get("keep.stateRev")) || 0) + 1;
+    const stB = JSON.parse(JSON.stringify(host.shared.get("keep.state")));
+    stB.threads["tb-rev"].title = "State B";
+    host.shared.set("keep.state", stB);
+    host.shared.set("keep.stateRev", extRev);
+    assert.equal(core.getState().threads["tb-rev"].title, "State B", "reads external mod write State B");
+    core.mutateState((d) => {
+      d.threads["tb-rev"] = { id: "tb-rev", title: "State A" };
+    });
+    assert.equal(
+      host.shared.get("keep.state").threads["tb-rev"].title,
+      "State A",
+      "reverting back to earlier State A writes through when another mod bumped stateRev"
+    );
+  }
+
+  // Verify pre-welcome TCP EOF falls back cleanly to WebSocket and scopes unsupported cache to (url, token)
+  {
+    let tcpCalled = 0;
     let wsCalled = 0;
+    let curToken = "tok-v1";
     const fbClient = new clientMod.KeepClient({
-      readWsConfig: async () => ({ url: "ws://127.0.0.1:41009/ws", token: "t" }),
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41009/ws", token: curToken }),
+      connectTcp: async () => {
+        tcpCalled++;
+        let eofPending = false;
+        let eofWait = null;
+        const triggerEof = () => {
+          eofPending = true;
+          if (eofWait) {
+            const w = eofWait;
+            eofWait = null;
+            w(null);
+          }
+        };
+        return {
+          read: async () => {
+            if (eofPending) return null;
+            return new Promise((r) => (eofWait = r));
+          },
+          write: async () => triggerEof(),
+          close: async () => triggerEof(),
+        };
+      },
       connectSocket: async () => {
         wsCalled++;
         const q = [];
@@ -5382,13 +5502,29 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
       autoReconnect: false,
     });
-    const stFb = await fbClient.connect({ timeoutMs: 2000 });
-    assert.equal(stFb.status, "connected");
-    assert.equal(wsCalled, 1);
+    const stFb1 = await fbClient.connect({ timeoutMs: 2000 });
+    assert.equal(stFb1.status, "connected");
+    assert.equal(tcpCalled, 1, "initial connect attempts TCP before WS fallback");
+    assert.equal(wsCalled, 1, "pre-welcome TCP EOF falls back to WS");
+    await fbClient.disconnect();
+
+    // Same (url, token) skips TCP within TTL and goes straight to WS
+    const stFb2 = await fbClient.connect({ timeoutMs: 2000 });
+    assert.equal(stFb2.status, "connected");
+    assert.equal(tcpCalled, 1, "cached TCP-unsupported (url, token) skips TCP retry within TTL");
+    assert.equal(wsCalled, 2);
+    await fbClient.disconnect();
+
+    // New daemon boot token on same URL invalidates cache key and re-probes TCP
+    curToken = "tok-v2";
+    const stFb3 = await fbClient.connect({ timeoutMs: 2000 });
+    assert.equal(stFb3.status, "connected");
+    assert.equal(tcpCalled, 2, "token rotation on same URL retries TCP discovery");
+    assert.equal(wsCalled, 3);
     await fbClient.disconnect();
   }
 
   console.log(
-    "PASS Part Q: TCP NDJSON chunk UTF-8/EINTR/hb/replace_slot, WS<=4 RPC cap, stateRev cache & buffering fixes"
+    "PASS Part Q: TCP NDJSON chunk UTF-8/EINTR/hb/slot_id/fallback, WS<=4 RPC slot timeout, stateRev & buffering fixes"
   );
 }

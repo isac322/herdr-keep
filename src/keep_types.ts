@@ -83,6 +83,7 @@ export interface KeepClientOpts {
   connectSocket?: (url: string) => Promise<KeepSocketLike>;
   connectTcp?: (host: string, port: number) => Promise<KeepTcpSocket>;
   replaceSlot?: boolean;
+  slotId?: string;
   autoReconnect?: boolean;
   timerProvider?: TimerProvider | null;
 }
