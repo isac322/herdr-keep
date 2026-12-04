@@ -61,6 +61,7 @@ import {
   handleUndoToast,
   clearToast,
   formatRelativeAge,
+  formatStatusAge,
   formatTimeLeft,
   buildShortcutMap,
   captureAnchorBounds,
@@ -439,8 +440,10 @@ export default class KeepSidebar extends View {
     this._moves?.clear();
   }
 
-  syncWorkingTimer(workingItems: ClassifiedThread[], now: number, cx: Context) {
-    if (checking() || this._closed || !workingItems || workingItems.length === 0) {
+  /** One tick for live row durations: every second while a working time still shows seconds, else at the
+   *  next whole minute of any waiting badge (or 15s for long runs). */
+  syncWorkingTimer(workingItems: ClassifiedThread[], waitingItems: ClassifiedThread[], now: number, cx: Context) {
+    if (checking() || this._closed || (workingItems.length === 0 && waitingItems.length === 0)) {
       if (this.workTickScheduled) {
         this._cancelWorkTick?.();
         this._cancelWorkTick = null;
@@ -449,10 +452,15 @@ export default class KeepSidebar extends View {
       return;
     }
     if (this.workTickScheduled) return;
-    const anyShowsSeconds = workingItems.some((item) => Math.max(0, now - item.workingSince) < 3600000);
-    const refSince = workingItems[0].workingSince;
-    const rem = Math.max(0, now - refSince) % 1000;
-    const delay = anyShowsSeconds ? Math.max(120, Math.min(1020, 1000 - rem + 25)) : 15000;
+    let delay = 60000;
+    if (workingItems.length > 0) {
+      const anyShowsSeconds = workingItems.some((item) => Math.max(0, now - item.workingSince) < 3600000);
+      const rem = Math.max(0, now - workingItems[0].workingSince) % 1000;
+      delay = anyShowsSeconds ? Math.max(120, Math.min(1020, 1000 - rem + 25)) : 15000;
+    }
+    for (const item of waitingItems) {
+      delay = Math.min(delay, Math.max(120, 60000 - (Math.max(0, now - item.statusSince) % 60000) + 25));
+    }
     this.workTickScheduled = true;
     this._cancelWorkTick =
       this._scope?.after(
@@ -1094,34 +1102,26 @@ export default class KeepSidebar extends View {
             .child(t("sidebar.childWorkingBadge", { n: item.children.working }))
         );
     } else if (item.badge && item.badge.id !== "sleeping") {
+      const needsYouSlot = (icon: string, color: Color, label: string) => {
+        const waitAge = formatStatusAge(item.statusSince, now);
+        return h_flex()
+          .h(20)
+          .gap(4)
+          .items_center()
+          .child(svg(I(icon)).w(12).h(12).flex_none().text_color(color))
+          .child(div().text_size(UI.fsSub).font_semibold().text_color(color).child(label))
+          .when(Boolean(waitAge), (el) =>
+            el.child(div().text_size(UI.fsSub).font_medium().text_color(color).opacity(0.72).child(waitAge))
+          );
+      };
       if (item.badge.id === "pending_approval") {
-        rightSlot = h_flex()
-          .h(20)
-          .gap(4)
-          .items_center()
-          .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
-          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.blocked).child(t("badge.shortApprove")));
+        rightSlot = needsYouSlot("alert-circle", c.blocked, t("badge.shortApprove"));
       } else if (item.badge.id === "awaiting_input") {
-        rightSlot = h_flex()
-          .h(20)
-          .gap(4)
-          .items_center()
-          .child(svg(I("edit")).w(12).h(12).flex_none().text_color(c.indigo))
-          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.indigo).child(t("badge.shortInput")));
+        rightSlot = needsYouSlot("edit", c.indigo, t("badge.shortInput"));
       } else if (item.badge.id === "plan_ready") {
-        rightSlot = h_flex()
-          .h(20)
-          .gap(4)
-          .items_center()
-          .child(svg(I("sparkles")).w(12).h(12).flex_none().text_color(c.violet))
-          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.violet).child(t("badge.shortPlan")));
+        rightSlot = needsYouSlot("sparkles", c.violet, t("badge.shortPlan"));
       } else if (item.badge.id === "failed") {
-        rightSlot = h_flex()
-          .h(20)
-          .gap(4)
-          .items_center()
-          .child(svg(I("x")).w(12).h(12).flex_none().text_color(c.error))
-          .child(div().text_size(UI.fsSub).font_semibold().text_color(c.error).child(t("badge.shortFail")));
+        rightSlot = needsYouSlot("x", c.error, t("badge.shortFail"));
       } else {
         rightSlot = h_flex()
           .h(20)
@@ -1667,7 +1667,7 @@ export default class KeepSidebar extends View {
   render(cx: Context): Element {
     const now = Date.now();
     if (isSidebarHidden()) {
-      this.syncWorkingTimer([], now, cx);
+      this.syncWorkingTimer([], [], now, cx);
       this._motionPrev = null;
       this.clearMoves();
       return div();
@@ -1722,7 +1722,7 @@ export default class KeepSidebar extends View {
           (t) => `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.turn || 0}:${t.state}`
         )
         .join(";"),
-      allAgents.map((a) => `${a.address}:${a.status}:${a.title || ""}`).join(";"),
+      allAgents.map((a) => `${a.address}:${a.status}:${a.title || ""}:${a.since || 0}`).join(";"),
       Object.entries(st.threads || {})
         .map(
           ([id, m]) =>
@@ -1970,10 +1970,16 @@ export default class KeepSidebar extends View {
       filterName,
     } = model;
     this._lastSearchFirstMatch = searchMatches[0] || null;
-    const activeWorkingItems = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows].filter(
-      (i) => i.isWorkingNow && i.workingSince
+    const liveRows = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows];
+    const activeWorkingItems = liveRows.filter((i) => i.isWorkingNow && i.workingSince);
+    // Rows whose needs-you badge shows how long it has waited (see needsYouSlot).
+    const waitingItems = liveRows.filter(
+      (i) =>
+        !i.isWorkingNow &&
+        i.statusSince &&
+        ["pending_approval", "awaiting_input", "plan_ready", "failed"].includes(i.badge?.id)
     );
-    this.syncWorkingTimer(activeWorkingItems, now, cx);
+    this.syncWorkingTimer(activeWorkingItems, waitingItems, now, cx);
 
     const shortcut = buildShortcutMap();
     const secCollapsed = (k: string) => isSectionCollapsed(st, k);

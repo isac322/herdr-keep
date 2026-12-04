@@ -220,6 +220,7 @@ const EN = {
   "header.reattachChild": "Reattach to parent",
   "header.threadActions": "Thread actions",
   "header.closeWindow": "Close window",
+  "header.statusSinceTip": "Since {time}",
 
   // Sub-agent strip
   "subtabs.parentTab": "Main",
@@ -298,6 +299,8 @@ const EN = {
   "details.stateMachine": "THREAD STATUS",
   "details.agentWorkspace": "AGENT & WORKSPACE",
   "details.badge": "Badge",
+  "details.since": "Since",
+  "details.sinceValue": "{time} · {dur}",
   "details.settled": "Settled",
   "details.settledYes": "Yes ({age})",
   "details.settledReason": "Settled Reason",
@@ -869,6 +872,7 @@ const KO = {
   "header.reattachChild": "상위 스레드에 다시 연결",
   "header.threadActions": "스레드 작업",
   "header.closeWindow": "창 닫기",
+  "header.statusSinceTip": "{time}부터",
 
   // Sub-agent strip
   "subtabs.parentTab": "메인",
@@ -947,6 +951,8 @@ const KO = {
   "details.stateMachine": "스레드 상태",
   "details.agentWorkspace": "에이전트 및 작업 공간",
   "details.badge": "배지",
+  "details.since": "시작",
+  "details.sinceValue": "{time}부터 · {dur}",
   "details.settled": "정리됨",
   "details.settledYes": "예 ({age})",
   "details.settledReason": "정리 사유",

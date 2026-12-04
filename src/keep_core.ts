@@ -5149,6 +5149,20 @@ export function formatRelativeAge(ts: number | null | undefined, fmt = "relative
   return t("time.month", { n: Math.floor(days / 30) });
 }
 
+/** How long a thread has waited in its state, for a badge that ticks once a minute: "" under a minute
+ *  or when the host gives no start time (herdr-app before 0.1.19). */
+export function formatStatusAge(since: number | null | undefined, nowMs = Date.now()): string {
+  if (!since || nowMs - since < 60000) return "";
+  return formatRelativeAge(since, "relative", nowMs);
+}
+
+/** When the thread entered the state its badge shows: the run start while working, else the deciding
+ *  agent's AgentInfo.since. Null when unknown (herdr-app before 0.1.19, sleeping or tab-only status). */
+export function threadStateSince(item: ClassifiedThread | null | undefined): number | null {
+  if (!item?.badge) return null;
+  return (item.badge.id === "working" ? item.workingSince : item.statusSince) || null;
+}
+
 export function formatTimeLeft(ms: number): string {
   if (ms <= 0) return t("time.min", { n: 0 });
   const mins = Math.ceil(ms / 60000);
@@ -5217,13 +5231,24 @@ export function readProgramMeta(raw: any): { key: string; name: string; shell: b
   return { key: s, name: base || s, shell: isShell, agent: Boolean(detectAgentKind(s)) };
 }
 
+/** AgentInfo.since (herdr-app 0.1.19+): epoch ms of the agent's last reported state change.
+ *  Null on older hosts, which omit the field, and when the core omits the initial time. */
+export function agentStateSince(agent: unknown): number | null {
+  if (!agent || typeof agent !== "object" || !("since" in agent)) return null;
+  const v = agent.since;
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+/** The tab's most urgent status, the agent kind to show, and `since`: when the deciding pane's agent
+ *  entered that status (the earliest among panes tied on it), or null when the host doesn't say. */
 export function pickHighestStatus(
   panesOfTab: any[],
   termMap: Map<string, any>,
   agentMap: Map<string, any> | null = null,
   tab: any = null
-): { status: string | null; agentKind: string | null; maxTurn: number } {
+): { status: string | null; agentKind: string | null; maxTurn: number; since: number | null } {
   let best: string | null = null;
+  let bestSince: number | null = null;
   let bestRank = 0;
   let bestAgent: string | null = null;
   let bestAgentPriority = -1;
@@ -5231,6 +5256,7 @@ export function pickHighestStatus(
   // The most urgent pane that needs the person and says why (approval, question, plan, error).
   let needsYou: string | null = null;
   let needsYouRank = 0;
+  let needsYouSince: number | null = null;
   for (const p of panesOfTab || []) {
     const term = p.terminal ? termMap?.get(p.terminal) : null;
     const agent = p.terminal && agentMap ? agentMap.get(p.terminal) : null;
@@ -5261,13 +5287,21 @@ export function pickHighestStatus(
       norm = "idle";
     }
     const r = norm ? STATUS_RANK[norm] || 0 : 0;
+    // An exit code says the process ended; the agent's last report time is not when that happened.
+    const paneSince = norm === "failed" && st !== "error" ? null : agentStateSince(agent);
     if (r > bestRank) {
       bestRank = r;
       best = norm;
+      bestSince = paneSince;
+    } else if (r > 0 && norm === best && paneSince != null && (bestSince == null || paneSince < bestSince)) {
+      bestSince = paneSince;
     }
     if (norm && NEEDS_YOU_STATUSES.has(norm) && r > needsYouRank) {
       needsYouRank = r;
       needsYou = norm;
+      needsYouSince = paneSince;
+    } else if (norm && norm === needsYou && paneSince != null && (needsYouSince == null || paneSince < needsYouSince)) {
+      needsYouSince = paneSince;
     }
     const pProg = readProgramMeta(p?.program);
     const tProg = readProgramMeta(term?.program);
@@ -5306,12 +5340,15 @@ export function pickHighestStatus(
       // even when a sibling pane is still working.
       bestRank = needsYouRank;
       best = needsYou;
+      bestSince = needsYouSince;
     } else if (tr > bestRank) {
+      // Only the tab says so: no pane's agent reports when it started.
       bestRank = tr;
       best = tabNorm;
+      bestSince = null;
     }
   }
-  return { status: best, agentKind: bestAgent, maxTurn };
+  return { status: best, agentKind: bestAgent, maxTurn, since: bestSince };
 }
 
 const NEEDS_YOU_STATUSES = new Set(["pending_approval", "awaiting_input", "plan_ready", "failed"]);
@@ -7283,7 +7320,12 @@ export function classifyThread(
   const hasLiveTermPane = panesOfTab.some((p) => p.terminal && termMap?.get(p.terminal)?.state !== "finished");
   const hasDormantPane = panesOfTab.some((p) => p.mod === "keep-dormant" || p.mod === "t3-dormant");
   const isUnloaded = !hasLiveTermPane && (Boolean(meta?.unloaded) || hasDormantPane);
-  let { status: liveStatus, agentKind: liveAgent, maxTurn } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
+  let {
+    status: liveStatus,
+    agentKind: liveAgent,
+    maxTurn,
+    since: statusSince,
+  } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
   const statusKind = meta?.statusKind || null;
   if (liveStatus === "pending_approval" && (statusKind === "question" || statusKind === "awaiting_input")) {
     liveStatus = "awaiting_input";
@@ -7414,7 +7456,9 @@ export function classifyThread(
   );
   const isWorktree = Boolean(gitInfo?.isWorktree);
   const machineLabel = machine || getLocalHostLabel();
-  const workingSince = meta?.workingSince || tab?.working_since || null;
+  // The daemon's run start survives reloads and spans brief idle gaps, so it leads; the host's own
+  // per-agent time (0.1.19+) covers a disconnected daemon on hosts whose tab lacks working_since.
+  const workingSince = meta?.workingSince || tab?.working_since || (isWorkingNow ? statusSince : null) || null;
 
   const isManualTitle = meta?.titleSource === "manual";
   const rawTabName = String(tab?.name || "").trim();
@@ -7482,6 +7526,7 @@ export function classifyThread(
     isWorkingNow,
     withinHysteresis,
     workingSince,
+    statusSince,
     isBlocked,
     unread,
     liveStatus,

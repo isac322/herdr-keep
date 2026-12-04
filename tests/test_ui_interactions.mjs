@@ -2140,6 +2140,53 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   resetLayout({ panelHidden: false });
 }
 
+// --- (6b) AgentInfo.since (herdr-app 0.1.19+): sidebar wait age, details "Since" row, header pill tooltip ---
+{
+  const prev = { panes: host.panes, terminals: host.terminals, agents: host.agents };
+  const blockedSince = Date.now() - 5 * 60_000 - 5_000;
+  const block = (since) => {
+    host.panes = prev.panes.map((p) => (p.pane === "p1" ? { ...p, status: "blocked" } : p));
+    host.terminals = prev.terminals.map((tm) => (tm.address === "term1" ? { ...tm, status: "blocked" } : tm));
+    host.agents = prev.agents.map((a) => (a.address === "term1" ? { ...a, status: "blocked", since } : a));
+  };
+  try {
+    resetLayout({ panelTab: "details", panelHidden: false });
+    const sb = mountView("keep-sidebar");
+    const dt = mountView("keep-details");
+    const hd = mountView("keep-header");
+    const sinceRow = core.t("details.since");
+
+    block(blockedSince);
+    const rowText = collectText(findById(sb.view.render(sb.cx), "th-item-tb1").node);
+    assert.ok(rowText.includes(core.t("badge.shortApprove")), `blocked row shows Approve: ${rowText}`);
+    assert.ok(rowText.includes("5m"), `blocked row shows how long it has waited: ${rowText}`);
+    assert.equal(sb.view.workTickScheduled, true, "a dated needs-you badge keeps the row timer running");
+    assert.ok(collectText(dt.view.render(dt.cx)).includes(sinceRow), "details shows when the state began");
+    const tip = collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill");
+    assert.ok(
+      typeof tip === "string" && tip.startsWith("Since "),
+      `header status pill tooltip dates the state: ${tip}`
+    );
+
+    // herdr-app 0.1.17/0.1.18 send no since: the badge, details and header fall back to undated.
+    block(undefined);
+    const legacyText = collectText(findById(sb.view.render(sb.cx), "th-item-tb1").node);
+    assert.ok(legacyText.includes(core.t("badge.shortApprove")), "legacy host still shows the badge");
+    assert.ok(!legacyText.includes("5m"), `legacy host shows no wait age: ${legacyText}`);
+    assert.ok(!collectText(dt.view.render(dt.cx)).includes(sinceRow), "legacy host omits the Since row");
+    assert.equal(
+      collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill"),
+      undefined,
+      "legacy host leaves the status pill without a tooltip"
+    );
+  } finally {
+    host.panes = prev.panes;
+    host.terminals = prev.terminals;
+    host.agents = prev.agents;
+    resetLayout({ panelTab: "diff", panelHidden: false });
+  }
+}
+
 // --- (7) keep-diff: async daemon RPC refresh, section toggle, virtual list, stopWatch on hidden ---
 {
   const diffCalls = [];

@@ -19,6 +19,8 @@ import {
   resumeThread,
   formatRelativeAge,
   formatTimeClock,
+  formatDurationCompact,
+  threadStateSince,
   copyToClipboard,
   middleTruncate,
   openExternalUrl,
@@ -147,6 +149,20 @@ export default class KeepDetails extends View {
     const stateRows: Array<(alt: boolean) => Element> = [];
     if (info.badge?.label) {
       stateRows.push((alt) => this.kv(c, t("details.badge"), info.badge.label, { valColor: info.badge.color, alt }));
+      const since = threadStateSince(info);
+      if (since) {
+        stateRows.push((alt) =>
+          this.kv(
+            c,
+            t("details.since"),
+            t("details.sinceValue", {
+              time: formatTimeClock(since, s.timestampFormat),
+              dur: formatDurationCompact(Math.max(0, Date.now() - since)),
+            }),
+            { alt }
+          )
+        );
+      }
     }
     if (info.settled) {
       stateRows.push((alt) =>

@@ -26,6 +26,8 @@ import {
   getSettings,
   getAllProjects,
   classifyThread,
+  threadStateSince,
+  formatTimeClock,
   resolveEffectiveProject,
   findLayoutNode,
   isPanelOpen,
@@ -737,15 +739,22 @@ export default class KeepHeader extends View {
                 })
               );
             })
-            .when(Boolean(info.badge), (el) =>
-              el.child(
+            .when(Boolean(info.badge), (el) => {
+              const since = threadStateSince(info);
+              const pill = {
+                id: "hdr-status-pill",
+                label: info.badge.label,
+                tone: badgeTone,
+                tooltip: since ? t("header.statusSinceTip", { time: formatTimeClock(since, s.timestampFormat) }) : null,
+              };
+              return el.child(
                 info.badge.id === "working"
-                  ? zedPill(c, { label: info.badge.label, tone: badgeTone, icon: "spinner", spin: true })
+                  ? zedPill(c, { ...pill, icon: "spinner", spin: true })
                   : info.badge.id === "pending_approval" || info.badge.id === "awaiting_input"
-                    ? zedPill(c, { label: info.badge.label, tone: badgeTone, dot: true, pulseDot: true })
-                    : zedPill(c, { label: info.badge.label, tone: badgeTone, dot: Boolean(info.badge.dot) })
-              )
-            )
+                    ? zedPill(c, { ...pill, dot: true, pulseDot: true })
+                    : zedPill(c, { ...pill, dot: Boolean(info.badge.dot) })
+              );
+            })
         )
         // Right: Zero-shift 28x28 icon toolbar
         .child(
