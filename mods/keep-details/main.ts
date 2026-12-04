@@ -43,12 +43,14 @@ export default class KeepDetails extends View {
   /** The Since row's start time while it is on screen, so its age can tick. */
   _shownSince!: number | null;
   _cancelSinceTick!: (() => void) | null;
+  _sinceTickAt!: number;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this.collapsed = { state: false, workspace: false };
     this._shownSince = null;
     this._cancelSinceTick = null;
+    this._sinceTickAt = 0;
   }
 
   close(): void {
@@ -62,15 +64,21 @@ export default class KeepDetails extends View {
     this._cancelSinceTick = null;
   }
 
-  /** Herdr redraws a mod only when its inputs change, so a visible Since age re-renders at each whole minute. */
-  syncSinceTick(cx: Context): void {
-    this.cancelSinceTick();
+  /** Herdr redraws a mod only when its inputs change, so a visible Since age re-renders at each whole minute.
+   *  The deadline comes from the clock the age was drawn with, and a pending tick for the same deadline stays. */
+  syncSinceTick(now: number, cx: Context): void {
     const since = this._shownSince;
-    if (since == null || checking() || !this._scope) return;
-    const delay = Math.max(120, 60000 - (Math.max(0, Date.now() - since) % 60000) + 25);
+    if (since == null || checking() || !this._scope) {
+      this.cancelSinceTick();
+      return;
+    }
+    const at = now + 60000 - (Math.max(0, now - since) % 60000) + 25;
+    if (this._cancelSinceTick && this._sinceTickAt === at) return;
+    this.cancelSinceTick();
+    this._sinceTickAt = at;
     this._cancelSinceTick =
       this._scope.after(
-        delay,
+        Math.max(25, at - Date.now()),
         () => {
           this._cancelSinceTick = null;
           this._scope?.notify?.();
@@ -140,13 +148,14 @@ export default class KeepDetails extends View {
   }
 
   render(cx: Context): Element {
+    const now = Date.now();
     this._shownSince = null;
-    const el = this.renderDetails();
-    this.syncSinceTick(cx);
+    const el = this.renderDetails(now);
+    this.syncSinceTick(now, cx);
     return el;
   }
 
-  renderDetails(): Element {
+  renderDetails(now: number): Element {
     const lTree = layout() as { root?: unknown } | null;
     const panelActive =
       findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
@@ -192,7 +201,7 @@ export default class KeepDetails extends View {
             t("details.since"),
             t("details.sinceValue", {
               time: formatTimeClock(since, s.timestampFormat),
-              age: formatRelativeAge(since, "relative"),
+              age: formatRelativeAge(since, "relative", now),
             }),
             { alt }
           )

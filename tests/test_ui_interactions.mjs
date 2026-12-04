@@ -2176,6 +2176,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
     assert.ok(collectText(dt.view.render(dt.cx)).includes(sinceRow), "details shows when the state began");
     assert.notEqual(dt.view._cancelSinceTick, null, "a visible Since row ticks its age");
+    assert.equal((dt.view._sinceTickAt - 25 - blockedSince) % 60_000, 0, "the tick lands on the age's next minute");
+    const pendingTick = dt.view._cancelSinceTick;
+    dt.view.render(dt.cx);
+    assert.equal(dt.view._cancelSinceTick, pendingTick, "a re-render for the same minute keeps the pending tick");
     const tip = collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill");
     assert.ok(
       typeof tip === "string" && tip.startsWith("Since "),
