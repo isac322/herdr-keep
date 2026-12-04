@@ -40,7 +40,7 @@ export default class KeepDiff extends View {
   loading!: boolean;
   truncated!: boolean;
   error!: string | null;
-  refreshQueued!: boolean;
+  loadedLocKey!: string | null;
   wasVisible!: boolean;
   lastTriggerKey!: string;
   watchedRoot!: string | null;
@@ -58,7 +58,7 @@ export default class KeepDiff extends View {
     this.loading = false;
     this.truncated = false;
     this.error = null;
-    this.refreshQueued = false;
+    this.loadedLocKey = null;
     this.wasVisible = false;
     this.lastTriggerKey = "";
     this.watchedRoot = null;
@@ -122,38 +122,76 @@ export default class KeepDiff extends View {
     return { cwd, on, tabId, tabPanes: tabId ? panes().filter((x) => x.tab === tabId) : [] };
   }
 
+  diffLocKey(cwd: string | null | undefined, on: string | null | undefined): string | null {
+    const dir = typeof cwd === "string" ? cwd.trim() : "";
+    if (!dir) return null;
+    return on ? `m:${on}::${dir}` : `local::${dir}`;
+  }
+
+  clearDiffData(): void {
+    this.lines = [];
+    this.statusLines = [];
+    this.truncated = false;
+    this.error = null;
+    this.loadedLocKey = null;
+  }
+
+  syncTargetLocation(dir: string | null, on: string | null): boolean {
+    const nextKey = this.diffLocKey(dir, on);
+    const prevKey = this.diffLocKey(this.cwd, this.machine);
+    if (nextKey === prevKey && (this.machine ?? null) === (on ?? null)) return false;
+    this._loader.cancel();
+    this.cwd = dir || null;
+    this.machine = on ?? null;
+    this.clearDiffData();
+    this.stopWatch();
+    return true;
+  }
+
   async refresh(cx: KeepCx | null = null): Promise<void> {
     const { cwd: dir, on } = this.activeLoc();
-    if (!dir) {
+    const targetLocKey = this.diffLocKey(dir, on);
+    if (!dir || !targetLocKey) {
       this._loader.cancel();
       this.cwd = null;
-      this.machine = on;
-      this.lines = [];
-      this.statusLines = [];
-      this.truncated = false;
-      this.error = null;
+      this.machine = on ?? null;
+      this.clearDiffData();
       this.stopWatch();
       if (!this._closed) cx?.notify();
       return;
     }
-    this.cwd = dir;
-    this.machine = on;
+    this.syncTargetLocation(dir, on);
     let repoRoot: string | null = null;
-    await this._loader.run(
+    const runRes = await this._loader.run(
       async (isStale) => {
         const diffRes = await fetchGitDiff(dir, on);
-        if (isStale() || this._closed) return null;
+        const cur = this.activeLoc();
+        if (isStale() || this._closed || this.diffLocKey(cur.cwd, cur.on) !== targetLocKey) return null;
         this.statusLines = Array.isArray(diffRes?.statusLines) ? diffRes.statusLines : [];
         this.lines = Array.isArray(diffRes?.diffLines) ? diffRes.diffLines : [];
         this.truncated = Boolean(diffRes?.truncated);
         repoRoot = diffRes?.repoRoot || null;
-        if (diffRes?.error) return { error: diffRes.error };
+        if (diffRes?.error) {
+          this.loadedLocKey = null;
+          return { error: diffRes.error };
+        }
+        this.loadedLocKey = targetLocKey;
         return null;
       },
       { cx, showLoadingDelayMs: 0 }
     );
-    if (this._closed) return;
-    if (cx && repoRoot && this.wasVisible) {
+    if (this._closed || runRes.stale) return;
+    const postLoc = this.activeLoc();
+    if (
+      this.diffLocKey(this.cwd, this.machine) !== targetLocKey ||
+      this.diffLocKey(postLoc.cwd, postLoc.on) !== targetLocKey
+    ) {
+      return;
+    }
+    if (runRes.error || this.error) {
+      this.loadedLocKey = null;
+      this.stopWatch();
+    } else if (cx && repoRoot && this.wasVisible) {
       this.ensureWatch(repoRoot, on, cx);
     } else if (!repoRoot) {
       this.stopWatch();
@@ -203,14 +241,17 @@ export default class KeepDiff extends View {
     const panelVisible = isPanelOpen("panel") && panelActive === "diff";
 
     if (!panelVisible) {
-      if (this.wasVisible || this.watcher) {
+      if (this.wasVisible || this.watcher || this._loader.loading) {
         this.wasVisible = false;
+        this._loader.cancel();
         this.stopWatch();
       }
       return div();
     }
 
     const { cwd, on, tabPanes } = this.activeLoc();
+    this.syncTargetLocation(cwd, on);
+    const targetLocKey = this.diffLocKey(cwd, on);
     const termMap = new Map(terminals().map((t) => [t.address, t]));
     const agentMap = new Map(agents().map((a) => [a.address, a]));
     const tabState = tabPanes
@@ -221,7 +262,7 @@ export default class KeepDiff extends View {
         return `${p.pane}:${stWord}:${t?.turn || 0}`;
       })
       .join(",");
-    const triggerKey = `${on || "local"}::${cwd || ""}::${tabState}`;
+    const triggerKey = `${targetLocKey || "none"}::${tabState}`;
     if ((!this.wasVisible || triggerKey !== this.lastTriggerKey) && !checking()) {
       this.wasVisible = true;
       this.lastTriggerKey = triggerKey;
@@ -238,6 +279,17 @@ export default class KeepDiff extends View {
     const filesOpen = !this.collapsed.files;
     const filesBodyH = Math.min(200, this.statusLines.length * 26 + 12);
     const diffOpen = !this.collapsed.diff;
+    const hasTarget = Boolean(targetLocKey);
+    const hasDataForLoc = hasTarget && this.loadedLocKey === targetLocKey;
+    const showError = Boolean(this.error) && (!this.loading || !hasDataForLoc);
+    const showTruncated = hasDataForLoc && this.truncated;
+    const showLoading =
+      hasTarget &&
+      !checking() &&
+      !this.error &&
+      (!hasDataForLoc || (this.loading && this.statusLines.length === 0 && this.lines.length === 0));
+    const showClean =
+      !showLoading && !this.error && hasDataForLoc && this.statusLines.length === 0 && this.lines.length === 0;
 
     return div()
       .size_full()
@@ -280,7 +332,7 @@ export default class KeepDiff extends View {
                 })
               )
           )
-          .when(Boolean(this.error), (el) =>
+          .when(showError, (el) =>
             el.child(
               h_flex()
                 .w_full()
@@ -291,7 +343,7 @@ export default class KeepDiff extends View {
                 .bg(c.errorSurface)
                 .items_center()
                 .justify_between()
-                .child(flexTruncateText(this.error, { size: UI.fsSub, color: c.error }))
+                .child(flexTruncateText(this.error || "", { size: UI.fsSub, color: c.error }))
                 .child(
                   zedBtn(c, {
                     id: "diff-retry",
@@ -302,7 +354,7 @@ export default class KeepDiff extends View {
                 )
             )
           )
-          .when(this.truncated, (el) =>
+          .when(showTruncated, (el) =>
             el.child(
               div()
                 .w_full()
@@ -315,13 +367,13 @@ export default class KeepDiff extends View {
                 .child(t("diff.truncatedNotice"))
             )
           )
-          .when(this.loading && !this.error && this.statusLines.length === 0 && this.lines.length === 0, (el) =>
+          .when(showLoading, (el) =>
             el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.loading")))
           )
-          .when(!this.loading && !this.error && this.statusLines.length === 0 && this.lines.length === 0, (el) =>
+          .when(showClean, (el) =>
             el.child(div().min_w(0).px(16).py(16).text_size(UI.fsControl).text_color(c.dim).child(t("diff.clean")))
           )
-          .when(this.statusLines.length > 0, (el) =>
+          .when(hasDataForLoc && this.statusLines.length > 0, (el) =>
             el.child(this.sectionHead(c, "files", t("diff.changedFiles"), `${this.statusLines.length}`)).child(
               v_flex()
                 .id("diff-sec-files")
@@ -353,7 +405,7 @@ export default class KeepDiff extends View {
                 )
             )
           )
-          .when(this.lines.length > 0, (el) =>
+          .when(hasDataForLoc && this.lines.length > 0, (el) =>
             el
               .child(this.sectionHead(c, "diff", t("diff.unifiedDiff"), t("diff.linesCount", { n: this.lines.length })))
               .when(diffOpen, (e2) =>

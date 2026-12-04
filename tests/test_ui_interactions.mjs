@@ -576,7 +576,7 @@ const herdrMock = {
   setWindowTitle: () => {},
   setBadge: () => {},
   setAgentOrder: () => {},
-  checking: () => false,
+  checking: () => Boolean(host.checking),
   props: () => host.props,
 };
 
@@ -2199,6 +2199,560 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       dfFbText.includes("staged.ts") && dfFbText.includes("unstaged.ts"),
       "keep-diff renders staged + unstaged diffs from fs.diff RPC"
     );
+    view.close?.();
+    dfFbView.close?.();
+
+    // Regression suite for #24: path/machine/null switches clear previous rows & show loading immediately
+    {
+      const savedSpaces24 = host.spaces;
+      const savedPanes24 = host.panes;
+      const savedTerms24 = host.terminals;
+      const savedAgents24 = host.agents;
+      const savedFocused24 = host.focused;
+      const savedChecking24 = host.checking;
+      const pendingByCwd = new Map();
+      const setDeferred = (cwdKey) => {
+        let resFn;
+        const p = new Promise((r) => {
+          resFn = r;
+        });
+        pendingByCwd.set(cwdKey, { promise: p, resolve: resFn });
+        return resFn;
+      };
+      host.rpcHandler = async (method, params) => {
+        if (method === "fs.diff") {
+          const k = `${params.machine || params.target_core || "local"}::${params.cwd}`;
+          if (pendingByCwd.has(k)) {
+            const entry = pendingByCwd.get(k);
+            pendingByCwd.delete(k);
+            return await entry.promise;
+          }
+          if (params.cwd === "/tmp/alpha") {
+            return {
+              cwd: "/tmp/alpha",
+              repoRoot: "/tmp/alpha",
+              statusLines: [" M alpha-only.txt"],
+              diffLines: [{ kind: "+", text: "+ALPHA_SENTINEL" }],
+              truncated: true,
+            };
+          }
+          if (params.cwd === "/tmp/alpha-wt") {
+            return {
+              cwd: "/tmp/alpha-wt",
+              repoRoot: "/tmp/alpha-wt",
+              statusLines: [" M wt-only.txt"],
+              diffLines: [{ kind: "+", text: "+WT_SENTINEL" }],
+              truncated: false,
+            };
+          }
+          return { cwd: params.cwd, repoRoot: params.cwd, statusLines: [], diffLines: [], truncated: false };
+        }
+        return {};
+      };
+
+      const { view: v24, cx: cx24 } = mountView("keep-diff");
+      try {
+        // QA-02a: initial mount Frame 0 shows loading and never flashes diff.clean
+        const resolveAlphaInit = setDeferred("local::/tmp/alpha");
+        const frame0Txt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(frame0Txt.includes(core.t("diff.loading")), "QA-02: Frame 0 shows diff.loading before refresh runs");
+        assert.ok(!frame0Txt.includes(core.t("diff.clean")), "QA-02: Frame 0 must not flash diff.clean");
+        await flushAsync();
+        const midInitTxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(midInitTxt.includes(core.t("diff.loading")), "QA-02: still loading while initial fs.diff is pending");
+        resolveAlphaInit({
+          cwd: "/tmp/alpha",
+          repoRoot: "/tmp/alpha",
+          statusLines: [" M alpha-only.txt"],
+          diffLines: [{ kind: "+", text: "+ALPHA_SENTINEL" }],
+          truncated: true,
+        });
+        await flushAsync();
+        const loadedATxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          loadedATxt.includes("/tmp/alpha") &&
+            loadedATxt.includes("alpha-only.txt") &&
+            loadedATxt.includes("+ALPHA_SENTINEL") &&
+            loadedATxt.includes(core.t("diff.truncatedNotice")),
+          "QA-01 setup: Path A diff + truncated notice loaded"
+        );
+
+        // QA-01: Path A -> Path B clears old rows/truncated immediately on Frame 0 and mid-flight
+        host.spaces = [
+          ...savedSpaces24,
+          {
+            id: "sp-wt",
+            name: "alpha-wt",
+            folder: "/tmp/alpha-wt",
+            machine: null,
+            active: true,
+            tabs: [{ id: "tb-wt", index: 1, name: "WT", named: true, active: true, settled: false }],
+          },
+        ];
+        host.panes = [
+          ...savedPanes24,
+          { pane: "p-wt", tab: "tb-wt", terminal: "term-wt", status: "idle", cwd: "/tmp/alpha-wt", program: "claude" },
+        ];
+        host.terminals = [...savedTerms24, { address: "term-wt", status: "idle", turn: 1 }];
+        host.agents = [...savedAgents24, { address: "term-wt", status: "idle" }];
+        host.focused = { space: "sp-wt", tab: "tb-wt", pane: "p-wt" };
+
+        const resolveWt = setDeferred("local::/tmp/alpha-wt");
+        const bFrame0Tree = v24.render(cx24);
+        const bFrame0Txt = collectText(bFrame0Tree).join("\n");
+        assert.ok(bFrame0Txt.includes("/tmp/alpha-wt"), "QA-01: Frame 0 header switches to Path B");
+        assert.ok(bFrame0Txt.includes(core.t("diff.loading")), "QA-01: Frame 0 shows diff.loading on path switch");
+        assert.ok(
+          !bFrame0Txt.includes("alpha-only.txt") &&
+            !bFrame0Txt.includes("+ALPHA_SENTINEL") &&
+            !bFrame0Txt.includes(core.t("diff.truncatedNotice")) &&
+            !bFrame0Txt.includes(core.t("diff.clean")) &&
+            !collectIds(bFrame0Tree).includes("diff-hdr-files"),
+          "QA-01: Frame 0 must not render previous path rows or truncated banner"
+        );
+        await flushAsync();
+        const bInFlightTree = v24.render(cx24);
+        const bInFlightTxt = collectText(bInFlightTree).join("\n");
+        assert.ok(
+          bInFlightTxt.includes("/tmp/alpha-wt") &&
+            bInFlightTxt.includes(core.t("diff.loading")) &&
+            !bInFlightTxt.includes("alpha-only.txt") &&
+            !bInFlightTxt.includes("+ALPHA_SENTINEL") &&
+            !bInFlightTxt.includes(core.t("diff.truncatedNotice")) &&
+            !bInFlightTxt.includes(core.t("diff.clean")),
+          "QA-01: In-flight Path B shows diff.loading and zero Path A rows"
+        );
+        resolveWt({
+          cwd: "/tmp/alpha-wt",
+          repoRoot: "/tmp/alpha-wt",
+          statusLines: [" M wt-only.txt"],
+          diffLines: [{ kind: "+", text: "+WT_SENTINEL" }],
+          truncated: false,
+        });
+        await flushAsync();
+        const bLoadedTxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          bLoadedTxt.includes("wt-only.txt") &&
+            bLoadedTxt.includes("+WT_SENTINEL") &&
+            !bLoadedTxt.includes("alpha-only.txt") &&
+            !bLoadedTxt.includes(core.t("diff.loading")),
+          "QA-01: Path B diff renders cleanly after resolve"
+        );
+
+        // QA-08 (Healthy control): same-location refresh keeps existing rows visible (no loading flash)
+        const resolveWtRefresh = setDeferred("local::/tmp/alpha-wt");
+        clickElement(v24.render(cx24), "diff-refresh");
+        await flushAsync();
+        const sameLocInFlightTree = v24.render(cx24);
+        const sameLocInFlightTxt = collectText(sameLocInFlightTree).join("\n");
+        assert.ok(
+          sameLocInFlightTxt.includes("wt-only.txt") &&
+            sameLocInFlightTxt.includes("+WT_SENTINEL") &&
+            !sameLocInFlightTxt.includes(core.t("diff.loading")) &&
+            collectIds(sameLocInFlightTree).includes("keep-diff-patch"),
+          "QA-08: same-location refresh preserves existing rows without diff.loading flash"
+        );
+        resolveWtRefresh({
+          cwd: "/tmp/alpha-wt",
+          repoRoot: "/tmp/alpha-wt",
+          statusLines: [" M wt-v2.txt"],
+          diffLines: [{ kind: "+", text: "+WT_V2" }],
+          truncated: false,
+        });
+        await flushAsync();
+        const sameLocDoneTxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          sameLocDoneTxt.includes("wt-v2.txt") && sameLocDoneTxt.includes("+WT_V2"),
+          "QA-08: same-location refresh updates diff on resolve"
+        );
+
+        // QA-03: cwd -> null clears rows, error, truncated, and stops watcher without diff.loading or diff.clean
+        const preNullCancel = stats.watchCanceled;
+        host.spaces = [
+          {
+            id: "sp-empty",
+            name: "No project",
+            folder: "",
+            machine: null,
+            active: true,
+            tabs: [{ id: "tb-empty", index: 1, name: "Scratch", named: true, active: true, settled: false }],
+          },
+        ];
+        host.panes = [{ pane: "p-empty", tab: "tb-empty", terminal: "term-empty", status: "idle", cwd: "" }];
+        host.terminals = [{ address: "term-empty", status: "idle", turn: 1 }];
+        host.agents = [{ address: "term-empty", status: "idle" }];
+        host.focused = { space: "sp-empty", tab: "tb-empty", pane: "p-empty" };
+        const nullFrame0Txt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          nullFrame0Txt.includes(core.t("diff.noWorkspace")) &&
+            !nullFrame0Txt.includes("wt-v2.txt") &&
+            !nullFrame0Txt.includes(core.t("diff.loading")) &&
+            !nullFrame0Txt.includes(core.t("diff.clean")),
+          "QA-03: cwd -> null clears rows immediately on Frame 0"
+        );
+        assert.ok(stats.watchCanceled > preNullCancel, "QA-03: cwd -> null stops previous watcher");
+        await flushAsync();
+        const nullPostTxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          nullPostTxt.includes(core.t("diff.noWorkspace")) &&
+            !nullPostTxt.includes(core.t("diff.loading")) &&
+            !nullPostTxt.includes(core.t("diff.clean")),
+          "QA-03: cwd -> null does not show diff.loading or diff.clean after refresh"
+        );
+
+        // QA-04: Error on Path A -> switch to Path B clears error; Error -> Retry on Path A shows diff.loading
+        host.spaces = [
+          {
+            id: "sp-err",
+            name: "err",
+            folder: "/tmp/err-repo",
+            machine: null,
+            active: true,
+            tabs: [{ id: "tb-err", index: 1, name: "Err", named: true, active: true, settled: false }],
+          },
+          {
+            id: "sp-ok",
+            name: "ok",
+            folder: "/tmp/ok-repo",
+            machine: null,
+            active: false,
+            tabs: [{ id: "tb-ok", index: 1, name: "Ok", named: true, active: true, settled: false }],
+          },
+        ];
+        host.panes = [
+          { pane: "p-err", tab: "tb-err", terminal: "term-err", status: "idle", cwd: "/tmp/err-repo" },
+          { pane: "p-ok", tab: "tb-ok", terminal: "term-ok", status: "idle", cwd: "/tmp/ok-repo" },
+        ];
+        host.terminals = [
+          { address: "term-err", status: "idle", turn: 1 },
+          { address: "term-ok", status: "idle", turn: 1 },
+        ];
+        host.agents = [
+          { address: "term-err", status: "idle" },
+          { address: "term-ok", status: "idle" },
+        ];
+        host.focused = { space: "sp-err", tab: "tb-err", pane: "p-err" };
+        const resolveErrA = setDeferred("local::/tmp/err-repo");
+        v24.render(cx24);
+        await flushAsync();
+        resolveErrA({ cwd: "/tmp/err-repo", repoRoot: null, statusLines: [], diffLines: [], error: "git failed on A" });
+        await flushAsync();
+        const errATxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(errATxt.includes("git failed on A"), "QA-04: error banner shown for errored repo");
+
+        // Retry on errored Path A shows diff.loading (not error, not diff.clean) while in flight
+        const resolveRetryA = setDeferred("local::/tmp/err-repo");
+        clickElement(v24.render(cx24), "diff-retry");
+        await flushAsync();
+        const retryInFlightTxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          retryInFlightTxt.includes(core.t("diff.loading")) &&
+            !retryInFlightTxt.includes("git failed on A") &&
+            !retryInFlightTxt.includes(core.t("diff.clean")),
+          "QA-04: retrying errored location shows diff.loading while pending"
+        );
+        resolveRetryA({
+          cwd: "/tmp/err-repo",
+          repoRoot: null,
+          statusLines: [],
+          diffLines: [],
+          error: "git failed on A",
+        });
+        await flushAsync();
+        assert.ok(collectText(v24.render(cx24)).join("\n").includes("git failed on A"));
+
+        // Switch from errored A -> pending B clears error immediately
+        host.focused = { space: "sp-ok", tab: "tb-ok", pane: "p-ok" };
+        const resolveOkB = setDeferred("local::/tmp/ok-repo");
+        const okFrame0Txt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          okFrame0Txt.includes("/tmp/ok-repo") &&
+            okFrame0Txt.includes(core.t("diff.loading")) &&
+            !okFrame0Txt.includes("git failed on A") &&
+            !okFrame0Txt.includes(core.t("diff.clean")),
+          "QA-04: switching away from errored path clears error immediately"
+        );
+        resolveOkB({
+          cwd: "/tmp/ok-repo",
+          repoRoot: "/tmp/ok-repo",
+          statusLines: [" M ok.ts"],
+          diffLines: [{ kind: "+", text: "+OK_LINE" }],
+          truncated: false,
+        });
+        await flushAsync();
+
+        // QA-04b: Loaded rows on Path A -> refresh fails with error -> old rows cleared, retry shows loading
+        const resolveAForErr = setDeferred("local::/tmp/ok-repo");
+        clickElement(v24.render(cx24), "diff-refresh");
+        await flushAsync();
+        resolveAForErr({ cwd: "/tmp/ok-repo", repoRoot: null, statusLines: [], diffLines: [], error: "refresh boom" });
+        await flushAsync();
+        const errAfterLoadTxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          errAfterLoadTxt.includes("refresh boom") &&
+            !errAfterLoadTxt.includes("ok.ts") &&
+            !errAfterLoadTxt.includes(core.t("diff.clean")),
+          "QA-04b: refresh error clears prior loaded rows and shows error banner"
+        );
+        const resolveRetryAfterLoad = setDeferred("local::/tmp/ok-repo");
+        clickElement(v24.render(cx24), "diff-retry");
+        await flushAsync();
+        const retryAfterLoadTxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          retryAfterLoadTxt.includes(core.t("diff.loading")) &&
+            !retryAfterLoadTxt.includes("refresh boom") &&
+            !retryAfterLoadTxt.includes("ok.ts"),
+          "QA-04b: retry after refresh error shows diff.loading"
+        );
+        resolveRetryAfterLoad({
+          cwd: "/tmp/ok-repo",
+          repoRoot: "/tmp/ok-repo",
+          statusLines: [" M ok.ts"],
+          diffLines: [{ kind: "+", text: "+OK_LINE" }],
+          truncated: false,
+        });
+        await flushAsync();
+
+        // QA-05: Out-of-order slow B -> fast C does not overwrite C or cancel C's watcher
+        host.spaces = [
+          {
+            id: "sp-b",
+            name: "b",
+            folder: "/tmp/beta",
+            machine: null,
+            active: false,
+            tabs: [{ id: "tb-b", index: 1, name: "B", named: true, active: true, settled: false }],
+          },
+          {
+            id: "sp-c",
+            name: "c",
+            folder: "/tmp/gamma",
+            machine: null,
+            active: true,
+            tabs: [{ id: "tb-c", index: 1, name: "C", named: true, active: true, settled: false }],
+          },
+        ];
+        host.panes = [
+          { pane: "p-b", tab: "tb-b", terminal: "term-b", status: "idle", cwd: "/tmp/beta" },
+          { pane: "p-c", tab: "tb-c", terminal: "term-c", status: "idle", cwd: "/tmp/gamma" },
+        ];
+        host.terminals = [
+          { address: "term-b", status: "idle", turn: 1 },
+          { address: "term-c", status: "idle", turn: 1 },
+        ];
+        host.agents = [
+          { address: "term-b", status: "idle" },
+          { address: "term-c", status: "idle" },
+        ];
+        host.focused = { space: "sp-b", tab: "tb-b", pane: "p-b" };
+        const resolveSlowB = setDeferred("local::/tmp/beta");
+        v24.render(cx24);
+        await flushAsync(); // starts fs.diff for /tmp/beta
+
+        // Now switch to /tmp/gamma and resolve fast
+        host.focused = { space: "sp-c", tab: "tb-c", pane: "p-c" };
+        const resolveFastC = setDeferred("local::/tmp/gamma");
+        v24.render(cx24);
+        await flushAsync();
+        const preWatcherCreatedC = stats.watchCreated;
+        resolveFastC({
+          cwd: "/tmp/gamma",
+          repoRoot: "/tmp/gamma",
+          statusLines: [" M gamma.ts"],
+          diffLines: [{ kind: "+", text: "+GAMMA_LINE" }],
+          truncated: false,
+        });
+        await flushAsync();
+        assert.ok(stats.watchCreated > preWatcherCreatedC, "QA-05: Path C started its watchFolder watcher");
+        const preStaleBCancel = stats.watchCanceled;
+
+        // Resolve stale B late with different repoRoot
+        resolveSlowB({
+          cwd: "/tmp/beta",
+          repoRoot: "/tmp/beta",
+          statusLines: [" M beta.ts"],
+          diffLines: [{ kind: "+", text: "+BETA_LINE" }],
+          truncated: false,
+        });
+        await flushAsync();
+        const afterStaleBTxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          afterStaleBTxt.includes("/tmp/gamma") &&
+            afterStaleBTxt.includes("gamma.ts") &&
+            afterStaleBTxt.includes("+GAMMA_LINE") &&
+            !afterStaleBTxt.includes("beta.ts"),
+          "QA-05: stale B resolution does not overwrite C rows"
+        );
+        assert.equal(
+          stats.watchCanceled,
+          preStaleBCancel,
+          "QA-05: stale B finishing must NOT cancel Path C's active watcher"
+        );
+
+        // QA-05b: C -> B (pending) -> back to C ignores late B resolution
+        host.focused = { space: "sp-b", tab: "tb-b", pane: "p-b" };
+        const resolvePendingB2 = setDeferred("local::/tmp/beta");
+        v24.render(cx24);
+        await flushAsync();
+        host.focused = { space: "sp-c", tab: "tb-c", pane: "p-c" };
+        const resolveBackC = setDeferred("local::/tmp/gamma");
+        const backCFrame0 = collectText(v24.render(cx24)).join("\n");
+        assert.ok(backCFrame0.includes("/tmp/gamma") && backCFrame0.includes(core.t("diff.loading")));
+        await flushAsync();
+        resolveBackC({
+          cwd: "/tmp/gamma",
+          repoRoot: "/tmp/gamma",
+          statusLines: [" M gamma-back.ts"],
+          diffLines: [{ kind: "+", text: "+GAMMA_BACK" }],
+          truncated: false,
+        });
+        await flushAsync();
+        resolvePendingB2({
+          cwd: "/tmp/beta",
+          repoRoot: "/tmp/beta",
+          statusLines: [" M beta-late.ts"],
+          diffLines: [{ kind: "+", text: "+BETA_LATE" }],
+          truncated: false,
+        });
+        await flushAsync();
+        const backCTxt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          backCTxt.includes("gamma-back.ts") && !backCTxt.includes("beta-late.ts"),
+          "QA-05b: returning to C ignores late B response"
+        );
+
+        // QA-05c: activeLoc() changes mid-flight BEFORE next render() runs
+        const resolveMidC = setDeferred("local::/tmp/gamma");
+        clickElement(v24.render(cx24), "diff-refresh");
+        await flushAsync();
+        host.focused = { space: "sp-b", tab: "tb-b", pane: "p-b" };
+        const resolveMidB = setDeferred("local::/tmp/beta");
+        resolveMidC({
+          cwd: "/tmp/gamma",
+          repoRoot: "/tmp/gamma",
+          statusLines: [" M gamma-stale-mid.ts"],
+          diffLines: [{ kind: "+", text: "+GAMMA_STALE_MID" }],
+          truncated: false,
+        });
+        await flushAsync();
+        const midBFrame0 = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          midBFrame0.includes("/tmp/beta") &&
+            midBFrame0.includes(core.t("diff.loading")) &&
+            !midBFrame0.includes("gamma-stale-mid.ts"),
+          "QA-05c: mid-flight location change before render() discards stale response"
+        );
+        resolveMidB({
+          cwd: "/tmp/beta",
+          repoRoot: "/tmp/beta",
+          statusLines: [" M beta-clean.ts"],
+          diffLines: [{ kind: "+", text: "+BETA_CLEAN" }],
+          truncated: false,
+        });
+        await flushAsync();
+
+        // QA-06: Same cwd, machine switch (local:/srv/app -> gpu-box:/srv/app -> peer-b:/srv/app)
+        host.spaces = [
+          {
+            id: "sp-loc",
+            name: "app",
+            folder: "/srv/app",
+            machine: null,
+            active: true,
+            tabs: [{ id: "tb-loc", index: 1, name: "Loc", named: true, active: true, settled: false }],
+          },
+          {
+            id: "sp-rem",
+            name: "app",
+            folder: "/srv/app",
+            machine: "gpu-box",
+            active: false,
+            tabs: [{ id: "tb-rem", index: 1, name: "Rem", named: true, active: true, settled: false }],
+          },
+        ];
+        host.panes = [
+          { pane: "p-loc", tab: "tb-loc", terminal: "term-loc", status: "idle", cwd: "/srv/app" },
+          { pane: "p-rem", tab: "tb-rem", terminal: "term-rem", status: "idle", cwd: "/srv/app" },
+        ];
+        host.terminals = [
+          { address: "term-loc", status: "idle", turn: 1 },
+          { address: "term-rem", status: "idle", turn: 1, machine: "gpu-box" },
+        ];
+        host.agents = [
+          { address: "term-loc", status: "idle" },
+          { address: "term-rem", status: "idle" },
+        ];
+        host.focused = { space: "sp-loc", tab: "tb-loc", pane: "p-loc" };
+        const resolveLocApp = setDeferred("local::/srv/app");
+        v24.render(cx24);
+        await flushAsync();
+        resolveLocApp({
+          cwd: "/srv/app",
+          repoRoot: "/srv/app",
+          statusLines: [" M local-app.ts"],
+          diffLines: [{ kind: "+", text: "+LOCAL_APP" }],
+          truncated: false,
+        });
+        await flushAsync();
+        assert.ok(collectText(v24.render(cx24)).join("\n").includes("local-app.ts"));
+
+        const preRemoteSwitchCancel = stats.watchCanceled;
+        host.focused = { space: "sp-rem", tab: "tb-rem", pane: "p-rem" };
+        const resolveRemApp = setDeferred("gpu-box::/srv/app");
+        const remFrame0Txt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          remFrame0Txt.includes("gpu-box:/srv/app") &&
+            remFrame0Txt.includes(core.t("diff.loading")) &&
+            !remFrame0Txt.includes("local-app.ts") &&
+            !remFrame0Txt.includes("+LOCAL_APP"),
+          "QA-06: same-cwd machine switch clears previous machine rows on Frame 0"
+        );
+        assert.ok(stats.watchCanceled > preRemoteSwitchCancel, "QA-06: switching to remote stops local watcher");
+        resolveRemApp({
+          cwd: "/srv/app",
+          repoRoot: "/srv/app",
+          statusLines: [" M remote-app.ts"],
+          diffLines: [{ kind: "+", text: "+REMOTE_APP" }],
+          truncated: false,
+        });
+        await flushAsync();
+        assert.ok(collectText(v24.render(cx24)).join("\n").includes("remote-app.ts"));
+
+        // QA-07: Hidden panel -> switch path -> reopen shows loading (no stale rows) + checking() safety
+        resetLayout({ panelHidden: true });
+        assert.deepEqual(collectIds(v24.render(cx24)), []);
+        host.focused = { space: "sp-loc", tab: "tb-loc", pane: "p-loc" };
+        const resolveReopen = setDeferred("local::/srv/app");
+        resetLayout({ panelHidden: false });
+        const reopenFrame0Txt = collectText(v24.render(cx24)).join("\n");
+        assert.ok(
+          reopenFrame0Txt.includes("/srv/app") &&
+            reopenFrame0Txt.includes(core.t("diff.loading")) &&
+            !reopenFrame0Txt.includes("remote-app.ts"),
+          "QA-07: reopening panel on a new location shows loading with zero stale rows"
+        );
+        resolveReopen({ cwd: "/srv/app", repoRoot: null, statusLines: [], diffLines: [] });
+        await flushAsync();
+
+        // QA-02b: checking() === true does not call RPC or crash or start watcher
+        const { view: chkView, cx: chkCx } = mountView("keep-diff");
+        const preChkWatches = stats.watchCreated;
+        host.checking = true;
+        const chkIds = collectIds(chkView.render(chkCx));
+        assert.ok(chkIds.includes("panel-diff-anim"), "QA-02b: checking() renders keep-diff structure cleanly");
+        assert.equal(stats.watchCreated, preChkWatches, "QA-02b: checking() creates zero watchers");
+        chkView.close?.();
+      } finally {
+        v24.close?.();
+        host.spaces = savedSpaces24;
+        host.panes = savedPanes24;
+        host.terminals = savedTerms24;
+        host.agents = savedAgents24;
+        host.focused = savedFocused24;
+        host.checking = savedChecking24;
+        resetLayout();
+      }
+    }
   } finally {
     core.stopDaemonSync({ disconnect: true });
     core.clearToast();
@@ -4006,7 +4560,20 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "keep-details renders clean Korean without jargon or hint"
   );
   resetLayout({ panelTab: "diff" });
-  assert.ok(textStr(dfM).includes("작업 트리가 깨끗합니다"), "keep-diff renders Korean");
+  const prevWsKoDiff = host.wsMockActive;
+  const prevRpcKoDiff = host.rpcHandler;
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) =>
+    method === "fs.diff" ? { cwd: "/tmp/alpha", repoRoot: null, statusLines: [], diffLines: [] } : {};
+  try {
+    assert.ok(textStr(dfM).includes("Diff 불러오는 중..."), "keep-diff renders Korean loading on Frame 0");
+    await flushAsync();
+    assert.ok(textStr(dfM).includes("작업 트리가 깨끗합니다"), "keep-diff renders Korean");
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = prevWsKoDiff;
+    host.rpcHandler = prevRpcKoDiff;
+  }
   resetLayout({ panelTab: "files" });
   host.props = flM.props;
   const flTreeKo = flM.view.render(flM.cx);
@@ -5139,7 +5706,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   // F-29: keep-diff shows loading state and never drops refresh while loading
   let resolveDiff;
   host.rpcHandler = async (method) => {
-    if (method === "git.diff") {
+    if (method === "fs.diff") {
       return await new Promise((r) => {
         resolveDiff = r;
       });
@@ -5155,7 +5722,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "F-29: keep-diff shows diff.loading while initial RPC is in flight"
   );
   clickElement(dfView.render(dfCx), "diff-refresh"); // must re-issue without dropping!
-  resolveDiff?.({ isGit: true, branch: "main", stat: "1 file changed", diff: "+a", files: ["a.js"], truncated: false });
+  resolveDiff?.({
+    cwd: "/tmp/alpha",
+    repoRoot: null,
+    statusLines: [" M a.js"],
+    diffLines: [{ kind: "+", text: "+a" }],
+    truncated: false,
+  });
   await flushAsync();
   dfView.close?.();
   host.wsMockActive = false;
