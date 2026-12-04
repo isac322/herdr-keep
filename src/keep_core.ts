@@ -1466,8 +1466,15 @@ export function getSettings(): KeepSettings {
           patch?.projectOrder || patch?.projectCleanupOverrides ? aliasProjectKeysInSettingsObj(patch, mk) : patch;
         settings.machineSettings[mk] ??= {};
         const overrides = settings.machineSettings[mk];
+        const peerMap = (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk]
+          ?.projectCleanupOverrides;
+        const prevMap = overrides.projectCleanupOverrides ?? peerMap;
         for (const key of MACHINE_SCOPED_KEYS) {
           if (values?.[key] !== undefined) overrides[key] = values[key];
+        }
+        // A project edit carries only its own projects; it lands on whatever the layers below hold.
+        if (entry.projectOverrideDelta) {
+          overrides.projectCleanupOverrides = mergeProjectCleanupOverridesMap(prevMap, entry.projectOverrideDelta, mk);
         }
       } else {
         Object.assign(settings, pickKeys(patch, SYNCED_SETTINGS_KEYS));
@@ -1734,6 +1741,7 @@ export function updateMachineSettings(
   enqueueDaemonMutation({
     method: "settings.update",
     params: { ...toRpcTargetParams(mk), patch: wirePatch },
+    projectOverrideDelta: patch.projectCleanupOverrides ? { ...patch.projectCleanupOverrides } : null,
   });
   return getSettings();
 }
@@ -1806,6 +1814,14 @@ const _daemonHomeCache = new Map<string, string>();
 const _daemonHomePending = new Map<string, Promise<string>>();
 const _lastSeqByCore = new Map<string, number>();
 const _settingsAckSeqByMachine = new Map<string | null, number>();
+
+/** Drops ACK watermarks that a snapshot requested after them supersedes; such a snapshot may
+ *  come from a new sequence history (restored store), so its lower head_seq is not stale. */
+function releaseSettingsAcks(before: Map<string | null, number>): void {
+  for (const [machine, seq] of before) {
+    if (_settingsAckSeqByMachine.get(machine) === seq) _settingsAckSeqByMachine.delete(machine);
+  }
+}
 const TRANSIENT_RPC_IDLE_MS = 30000;
 const _pendingDeletedTabs = new Set<string>();
 
@@ -2419,6 +2435,8 @@ interface OutboxEntry {
   phase?: "handed-off" | "sent-unknown";
   owner?: string | null;
   settingsCheckUntil?: number;
+  /** settings.update project edits: only the edited projects, composed onto confirmed settings at send time. */
+  projectOverrideDelta?: Record<string, any>;
 }
 
 function readRpcOutbox(): OutboxEntry[] {
@@ -2435,6 +2453,7 @@ function enqueueDaemonMutation({
   projectPatch = null,
   projectRemove = false,
   dedupeKey = null,
+  projectOverrideDelta = null,
 }: {
   method: string;
   params?: Record<string, any>;
@@ -2444,6 +2463,7 @@ function enqueueDaemonMutation({
   projectPatch?: Record<string, any> | null;
   projectRemove?: boolean;
   dedupeKey?: string | null;
+  projectOverrideDelta?: Record<string, any> | null;
 }): OutboxEntry | null {
   if (typeof checking === "function" && checking()) return null;
   if (!method) return null;
@@ -2461,6 +2481,7 @@ function enqueueDaemonMutation({
     projectPatch,
     projectRemove: Boolean(projectRemove),
     dedupeKey,
+    ...(projectOverrideDelta ? { projectOverrideDelta } : {}),
   };
   next.push(entry);
   if (next.length > OUTBOX_MAX_ENTRIES) {
@@ -2767,12 +2788,36 @@ function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
   return err?.code === "timeout" || err?.code === "disconnected" || err?.code === "target_offline";
 }
 
+/** The daemon replaces the whole override map, so build it from confirmed settings when sending. */
+function composeProjectOverrideEntry(entry: OutboxEntry): OutboxEntry {
+  const machine = outboxMachine(entry);
+  if (!machine || !entry.projectOverrideDelta) return entry;
+  const mk = normalizeMachineKey(machine);
+  const confirmed = mergeSettings(shared("keep.settings")).machineSettings?.[mk]?.projectCleanupOverrides;
+  const peerMap = (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk]?.projectCleanupOverrides;
+  const merged = mergeProjectCleanupOverridesMap(confirmed ?? peerMap, entry.projectOverrideDelta, mk);
+  const wire = wireProjectKeysInSettingsObj({ projectCleanupOverrides: merged }, mk);
+  const composed: OutboxEntry = {
+    ...entry,
+    params: {
+      ...entry.params,
+      patch: { ...entry.params.patch, projectCleanupOverrides: wire?.projectCleanupOverrides },
+    },
+  };
+  setShared(
+    OUTBOX_SHARED_KEY,
+    readRpcOutbox().map((item) => (item.id === entry.id ? composed : item))
+  );
+  return composed;
+}
+
 async function dispatchOutboxEntry(
   client: KeepClient,
-  entry: OutboxEntry,
+  queued: OutboxEntry,
   token: number,
   cx: KeepCx | Record<string, unknown> | null
 ): Promise<boolean> {
+  const entry = composeProjectOverrideEntry(queued);
   markOutboxDocWrite(entry);
   markOutboxPhase(entry.id, "handed-off");
   try {
@@ -3885,6 +3930,8 @@ async function syncSnapshotFromDaemon(
     _syncBuffering = true;
     _bufferedSyncEvents = [];
     try {
+      // Requested after these ACKs, so this sync's results cannot predate them.
+      const acksBeforeSync = new Map(_settingsAckSeqByMachine);
       const localCid = _daemonClient.statusInfo?.localCoreId || null;
       const lastSeq = localCid ? _lastSeqByCore.get(localCid) : undefined;
       let didDeltaLocal = false;
@@ -3898,6 +3945,7 @@ async function syncSnapshotFromDaemon(
       ) {
         try {
           const deltaRes = (await _daemonClient.syncSince(null, lastSeq)) as Record<string, any> | null;
+          releaseSettingsAcks(acksBeforeSync);
           if (deltaRes?.mode === "delta" && Array.isArray(deltaRes.events)) {
             const evCid = deltaRes.core_id || localCid;
             withStateBatch(() => {
@@ -3965,6 +4013,7 @@ async function syncSnapshotFromDaemon(
         refreshDaemonPeers().catch(() => {});
       } else {
         const snapRes = (await _daemonClient.getSnapshot(null)) as Record<string, any> | null;
+        releaseSettingsAcks(acksBeforeSync);
         applyServerFullSnapshot(snapRes);
         _syncedMachines.add("local");
       }

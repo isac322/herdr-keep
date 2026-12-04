@@ -4144,10 +4144,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     let releaseHeldSettle;
     const releaseSaturated = [];
     const targetedSnapshots = new Map();
+    let fullSnapshotOverride = null;
     host.rpcHandler = async (method, params) => {
       seenMethods.push({ method, params });
       if (method === "state.snapshot") {
         if (targetedSnapshots.has(params.machine)) return targetedSnapshots.get(params.machine);
+        if (fullSnapshotOverride) return fullSnapshotOverride;
         return {
           seq: 1,
           local_core_id: "local-1",
@@ -4200,6 +4202,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       if (method === "settings.update" && failMode === "settings_admission") {
         const settings = { unloadSnoozedWhenIdle: true, unloadGraceSeconds: 10, ...params.patch };
         return { seq: settingsAckSeq, settings, settings_overrides: settings };
+      }
+      if (method === "settings.update" && failMode === "project_override_admission") {
+        return { seq: settingsAckSeq + 2, settings: params.patch, settings_overrides: params.patch };
       }
       if (method === "thread.settle" && params.tab_id.startsWith("saturated-")) {
         return new Promise((resolve) => {
@@ -4633,6 +4638,114 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       45,
       "an older event cannot undo the ACK"
     );
+
+    failMode = "project_override_admission";
+    const customRule = { mode: "custom", worktreeSettledAfterDays: 3 };
+    const projectOverrides = { "gpu-remote::/tmp/project-c": customRule };
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "rem-gpu",
+      data: {
+        snapshot: {
+          ...settingsSnapshot.snapshot,
+          head_seq: settingsAckSeq + 1,
+          settings: { projectCleanupOverrides: projectOverrides },
+          settings_overrides: { projectCleanupOverrides: projectOverrides },
+        },
+      },
+    });
+    await nextTurn();
+    const heldOverrideSlots = [0, 1].map((i) =>
+      coreOutbox.getDaemonClient().request(
+        "thread.settle",
+        {
+          machine: "gpu-remote",
+          tab_id: `saturated-override-${i}`,
+        },
+        { timeoutMs: 30000 }
+      )
+    );
+    await nextTurn();
+    seenMethods.length = 0;
+    coreOutbox.updateMachineSettings("gpu-remote", {
+      projectCleanupOverrides: { "gpu-remote::/tmp/project-a": customRule },
+    });
+    coreOutbox.updateMachineSettings("gpu-remote", {
+      projectCleanupOverrides: { "gpu-remote::/tmp/project-b": customRule },
+    });
+    await nextTurn();
+    assert.deepEqual(Object.keys(coreOutbox.getMachineSettings("gpu-remote").projectCleanupOverrides).sort(), [
+      "gpu-remote::/tmp/project-a",
+      "gpu-remote::/tmp/project-b",
+      "gpu-remote::/tmp/project-c",
+    ]);
+    assert.equal(rpcDeadlines.size, 1, "only the first project edit is waiting for admission");
+    const [expireOverride] = rpcDeadlines;
+    rpcDeadlines.delete(expireOverride);
+    expireOverride();
+    await nextTurn();
+    assert.deepEqual(
+      Object.keys(coreOutbox.getMachineSettings("gpu-remote").projectCleanupOverrides).sort(),
+      ["gpu-remote::/tmp/project-b", "gpu-remote::/tmp/project-c"],
+      "dropping an edit removes it from the projected map"
+    );
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(heldOverrideSlots);
+    await nextTurn();
+    assert.deepEqual(
+      seenMethods
+        .filter(({ method }) => method === "settings.update")
+        .map(({ params }) => Object.keys(params.patch.projectCleanupOverrides).sort()),
+      [["local::/tmp/project-b", "local::/tmp/project-c"]],
+      "the second write replaces the map without resurrecting the first edit"
+    );
+
+    // A resync after a peer store restore starts a new sequence history below the old ACK.
+    const restoredSettings = { unloadGraceSeconds: 77 };
+    fullSnapshotOverride = {
+      seq: 1,
+      local_core_id: "local-1",
+      machines: {
+        "local-1": { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+        "rem-gpu": {
+          ...settingsSnapshot.snapshot,
+          core_id: "rem-gpu",
+          machine: "gpu-remote",
+          head_seq: 1,
+          settings: restoredSettings,
+          settings_overrides: restoredSettings,
+        },
+      },
+      peers: coreOutbox.getDaemonPeers(),
+    };
+    host._activeWsPush?.({ type: "event", event: "sync.reset_required", data: {} });
+    await nextTurn();
+    await nextTurn();
+    fullSnapshotOverride = null;
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      77,
+      "a snapshot requested after the ACK sets the new baseline"
+    );
+    failMode = "settings_admission";
+    settingsAckSeq = 2;
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 78 });
+    await nextTurn();
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.patch",
+      core_id: "rem-gpu",
+      seq: 1,
+      data: { machine: "gpu-remote", kind: "update_settings", payload: restoredSettings },
+    });
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "the new history's ACK applies and still guards against older events"
+    );
+    coreOutbox.clearToast();
     targetedSnapshots.clear();
     // Restore the two thread fixtures used by the remaining timeout checks.
     host._activeWsPush?.(remoteSnapshot(false));
