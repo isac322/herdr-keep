@@ -218,7 +218,8 @@ export default class KeepFiles extends View {
   watchedDir!: string | null;
   watcher!: FolderWatch | null;
   watchGen!: number;
-  staleWhileHidden!: boolean;
+  pendingReload!: boolean;
+  reloadQueued!: boolean;
   previewGen!: number;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -251,7 +252,8 @@ export default class KeepFiles extends View {
     this.watchedDir = null;
     this.watcher = null;
     this.watchGen = 0;
-    this.staleWhileHidden = false;
+    this.pendingReload = false;
+    this.reloadQueued = false;
     this.previewGen = 0;
   }
 
@@ -346,9 +348,37 @@ export default class KeepFiles extends View {
 
   stopWatch(): void {
     this.watchGen++;
+    this.pendingReload = false;
     this.watcher?.cancel();
     this.watcher = null;
     this.watchedDir = null;
+  }
+
+  /** Relists after the watch debounce, so changes that land meanwhile share one listing. */
+  queueReload(): void {
+    if (this.reloadQueued) return;
+    this.reloadQueued = true;
+    const gen = this.watchGen;
+    this._scope?.spawn(async (c2, isClosed) => {
+      await c2.sleep(250);
+      this.reloadQueued = false;
+      // Only the folder this watch covers: a navigation may have replaced it.
+      if (isClosed() || this.watchGen !== gen || !this.cwd || this.watchedDir !== this.cwd) return;
+      if (!isWindowVisible() || this._loader.loading) {
+        // Hidden: render relists once the window shows. Loading: that listing may predate the change.
+        this.pendingReload = true;
+        return;
+      }
+      await this.loadFiles(this.cwd, c2);
+    });
+  }
+
+  /** Runs a relist held back while hidden or loading, once the window shows and the panel is idle. */
+  resumePendingReload(): void {
+    if (this.pendingReload && !this._loader.loading && isWindowVisible()) {
+      this.pendingReload = false;
+      this.queueReload();
+    }
   }
 
   ensureWatch(dir: string, on: string | null, _cx: KeepCx): void {
@@ -361,26 +391,17 @@ export default class KeepFiles extends View {
     this.stopWatch();
     this.watchedDir = dir;
     const gen = ++this.watchGen;
-    this._scope?.spawn(async (c2, isClosed) => {
+    this._scope?.spawn(async (_c2, isClosed) => {
       try {
         while (!isClosed() && this.watchGen === gen) {
           const w = watchFolder(dir);
           this.watcher = w;
           const paths = await w;
           if (isClosed() || this.watchGen !== gen || !paths?.length) break;
-          // Judge a change by when it arrived: one from a hidden window belongs to the single
-          // reload render runs on show, even if the window shows during the debounce.
-          const hiddenAtChange = !isWindowVisible();
-          if (!hiddenAtChange) await c2.sleep(250);
-          if (isClosed() || this.watchGen !== gen) break;
-          if (hiddenAtChange || !isWindowVisible()) {
-            // Nobody sees the panel: skip the relist but keep waiting, so the folder's queued changes
-            // keep draining here. The window showing again re-renders this mod, which reloads once.
-            this.staleWhileHidden = true;
-            continue;
-          }
-          await this.loadFiles(this.cwd, c2);
-          if (!isClosed() && this.watchGen === gen) c2.notify();
+          // Nobody sees the panel: skip the relist but keep waiting, so the folder's queued changes
+          // keep draining here. The window showing again re-renders this mod, which relists once.
+          if (isWindowVisible()) this.queueReload();
+          else this.pendingReload = true;
         }
       } catch {
         if (!isClosed() && this.watchGen === gen) this.stopWatch();
@@ -454,6 +475,7 @@ export default class KeepFiles extends View {
       this._queuedDirOverride = null;
       await this.loadFiles(queuedDir, cx);
     }
+    this.resumePendingReload();
   }
 
   async loadMore(cx: KeepCx | null = null): Promise<void> {
@@ -570,7 +592,7 @@ export default class KeepFiles extends View {
     const dragSafe = fileDragSafe();
     if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
       this.wasVisible = true;
-      this.staleWhileHidden = false;
+      this.pendingReload = false;
       this._pendingRootKey = k;
       this._scope?.spawn(async (c2, isClosed) => {
         try {
@@ -580,13 +602,8 @@ export default class KeepFiles extends View {
         }
         if (!isClosed()) c2.notify();
       });
-    } else if (this.staleWhileHidden && isWindowVisible() && !checking()) {
-      // Shown again after changes we skipped: reload the folder being browsed, as the watch would have.
-      this.staleWhileHidden = false;
-      this._scope?.spawn(async (c2, isClosed) => {
-        await this.loadFiles(this.cwd, c2);
-        if (!isClosed()) c2.notify();
-      });
+    } else if (!checking()) {
+      this.resumePendingReload();
     }
 
     const c = C();

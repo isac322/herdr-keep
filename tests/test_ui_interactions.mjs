@@ -8836,6 +8836,11 @@ for (const { view, props: p } of activeViews) {
     if (method === "fs.files") {
       calls.files++;
       calls.filesCwd = params.path;
+      if (calls.defer?.path === params.path) {
+        const { promise } = calls.defer;
+        calls.defer = null;
+        await promise;
+      }
       return { cwd: params.path, entries: ["vis.ts"], total: 1, hasMore: false, partial: false, error: null };
     }
     return {};
@@ -8879,9 +8884,11 @@ for (const { view, props: p } of activeViews) {
       host.watches.at(-1).fire(["vis3.ts"]);
       await new Promise((r) => setTimeout(r, 20));
 
-      // Shown: herdr-app re-renders the mod, which reloads exactly once.
+      // Shown: herdr-app re-renders the mod, which reloads exactly once. A hidden-time batch that
+      // herdr delivers just after the restore joins that reload.
       host.window = { ...savedWinVis, visible: true };
       view.render(cx);
+      host.watches.at(-1).fire(["vis4.ts"]);
       await settle();
       assert.equal(calls[key], base + 2, `${name}: showing the window reloads once`);
       if (key === "files") assert.equal(calls.filesCwd, "/tmp/alpha/src", `${name}: resume reloads the browsed folder`);
@@ -8895,6 +8902,27 @@ for (const { view, props: p } of activeViews) {
       live.fire(["vis.ts"]);
       await settle();
       assert.equal(calls[key], base + 3, `${name}: changes after showing reload again`);
+
+      if (key === "files") {
+        // The old folder's watch firing while hidden must not undo a navigation still loading on restore.
+        host.window = { ...savedWinVis, visible: false };
+        host.watches.at(-1).fire(["vis.ts"]);
+        await settle();
+        let release = null;
+        calls.defer = { path: "/tmp/alpha/other", promise: new Promise((r) => (release = r)) };
+        const nav = view.loadFiles("/tmp/alpha/other", cx);
+        await flushAsync();
+        host.window = { ...savedWinVis, visible: true };
+        view.render(cx);
+        await settle();
+        const beforeNav = calls.files;
+        release();
+        await nav;
+        await settle();
+        assert.equal(view.cwd, "/tmp/alpha/other", `${name}: restore keeps the navigation`);
+        assert.equal(calls.files, beforeNav, `${name}: restore does not relist the folder left behind`);
+        assert.equal(calls.filesCwd, "/tmp/alpha/other", `${name}: last listing is the new folder`);
+      }
     } finally {
       view.close();
     }

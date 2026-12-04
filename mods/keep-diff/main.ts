@@ -47,7 +47,8 @@ export default class KeepDiff extends View {
   watchedRoot!: string | null;
   watcher!: FolderWatch | null;
   watchGen!: number;
-  staleWhileHidden!: boolean;
+  pendingReload!: boolean;
+  reloadQueued!: boolean;
   collapsed!: { files: boolean; diff: boolean };
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -66,7 +67,8 @@ export default class KeepDiff extends View {
     this.watchedRoot = null;
     this.watcher = null;
     this.watchGen = 0;
-    this.staleWhileHidden = false;
+    this.pendingReload = false;
+    this.reloadQueued = false;
     this.collapsed = { files: false, diff: false };
   }
 
@@ -79,9 +81,36 @@ export default class KeepDiff extends View {
 
   stopWatch(): void {
     this.watchGen++;
+    this.pendingReload = false;
     this.watcher?.cancel();
     this.watcher = null;
     this.watchedRoot = null;
+  }
+
+  /** Refreshes after the watch debounce, so changes that land meanwhile share one git run. */
+  queueReload(): void {
+    if (this.reloadQueued) return;
+    this.reloadQueued = true;
+    const gen = this.watchGen;
+    this._scope?.spawn(async (c2, isClosed) => {
+      await c2.sleep(250);
+      this.reloadQueued = false;
+      if (isClosed() || this.watchGen !== gen) return;
+      if (!isWindowVisible() || this._loader.loading) {
+        // Hidden: render refreshes once the window shows. Loading: that fetch may predate the change.
+        this.pendingReload = true;
+        return;
+      }
+      await this.refresh(c2);
+    });
+  }
+
+  /** Runs a refresh held back while hidden or loading, once the window shows and the panel is idle. */
+  resumePendingReload(): void {
+    if (this.pendingReload && !this._loader.loading && isWindowVisible()) {
+      this.pendingReload = false;
+      this.queueReload();
+    }
   }
 
   ensureWatch(root: string, on: string | null, _cx: KeepCx): void {
@@ -94,25 +123,17 @@ export default class KeepDiff extends View {
     this.stopWatch();
     this.watchedRoot = root;
     const gen = ++this.watchGen;
-    this._scope?.spawn(async (c2, isClosed) => {
+    this._scope?.spawn(async (_c2, isClosed) => {
       try {
         while (!isClosed() && this.watchGen === gen) {
           const w = watchFolder(root);
           this.watcher = w;
           const paths = await w;
           if (isClosed() || this.watchGen !== gen || !paths?.length) break;
-          // Judge a change by when it arrived: one from a hidden window belongs to the single
-          // refresh render runs on show, even if the window shows during the debounce.
-          const hiddenAtChange = !isWindowVisible();
-          if (!hiddenAtChange) await c2.sleep(250);
-          if (isClosed() || this.watchGen !== gen) break;
-          if (hiddenAtChange || !isWindowVisible()) {
-            // Nobody sees the panel: skip git but keep waiting, so the folder's queued changes
-            // keep draining here. The window showing again re-renders this mod, which refreshes once.
-            this.staleWhileHidden = true;
-            continue;
-          }
-          await this.refresh(c2);
+          // Nobody sees the panel: skip git but keep waiting, so the folder's queued changes keep
+          // draining here. The window showing again re-renders this mod, which refreshes once.
+          if (isWindowVisible()) this.queueReload();
+          else this.pendingReload = true;
         }
       } catch {
         if (!isClosed() && this.watchGen === gen) this.stopWatch();
@@ -209,6 +230,7 @@ export default class KeepDiff extends View {
       this.stopWatch();
     }
     if (!this._closed) cx?.notify();
+    this.resumePendingReload();
   }
 
   sectionHead(c: ThemePalette, key: "files" | "diff", label: string, countText: string): Element {
@@ -275,14 +297,15 @@ export default class KeepDiff extends View {
       })
       .join(",");
     const triggerKey = `${targetLocKey || "none"}::${tabState}`;
-    const resumeShown = this.staleWhileHidden && isWindowVisible();
-    if ((!this.wasVisible || triggerKey !== this.lastTriggerKey || resumeShown) && !checking()) {
+    if ((!this.wasVisible || triggerKey !== this.lastTriggerKey) && !checking()) {
       this.wasVisible = true;
-      this.staleWhileHidden = false;
+      this.pendingReload = false;
       this.lastTriggerKey = triggerKey;
       this._scope?.spawn(async (c2) => {
         await this.refresh(c2);
       });
+    } else if (!checking()) {
+      this.resumePendingReload();
     }
 
     const c = C();
