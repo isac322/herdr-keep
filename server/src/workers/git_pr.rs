@@ -101,8 +101,9 @@ pub struct RefreshFoldersResult {
 
 pub struct GitPrWorker {
     sem: Arc<Semaphore>,
-    // Held to keep watch_rx open if watcher initialization fails. Tests feed it the paths a file event reports.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // Held to keep watch_rx open if watcher initialization fails. The unix push-watch test feeds it the paths a
+    // file event reports.
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     watch_tx: mpsc::UnboundedSender<String>,
     watched_dirs: Mutex<HashSet<String>>,
     _watcher: Mutex<Option<notify::RecommendedWatcher>>,
