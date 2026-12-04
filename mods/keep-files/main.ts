@@ -647,9 +647,12 @@ export default class KeepFiles extends View {
       const winW = logicalWindowWidth();
       if (winW > 0 && winW < 960 && !isSidebarHidden()) closeLeftSidebar(cx);
     }
+    // A later click replaces this one; every await below re-checks.
+    const isCurrent = (): boolean => !this._closed && this._lastLinkId === req.id;
     this._loader.cancel();
     this.loadQueued = false;
     this._queuedDirOverride = null;
+    this.stopWatch();
     this.selectedFile = null;
     this.releasePreview();
     this.machine = req.machine;
@@ -659,11 +662,18 @@ export default class KeepFiles extends View {
     }
     const name = req.path.split(/[\\/]/).pop() || "";
     await this.loadFiles(parentDir(req.path), cx);
-    if (this._closed || this.loadError || !this.cwd || !name) return;
-    const opened = this.entries.includes(`${name}/`)
-      ? "dir"
-      : await this.openPreview(name, cx, req.line ? { line: req.line, column: req.column } : null);
-    if (opened === "dir" && !this._closed) await this.loadFiles(req.path, cx);
+    // A failed listing still sets cwd, so the preview can fall back to reading the file itself.
+    if (!isCurrent() || !this.cwd || !name) return;
+    if (this.entries.includes(`${name}/`)) {
+      await this.loadFiles(req.path, cx);
+      return;
+    }
+    const opened = await this.openPreview(name, cx, req.line ? { line: req.line, column: req.column } : null);
+    if (opened === "dir" && isCurrent() && this.selectedFile === name) {
+      this.selectedFile = null;
+      this.releasePreview();
+      await this.loadFiles(req.path, cx);
+    }
   }
 
   render(cx: Context): Element {

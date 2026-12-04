@@ -3340,9 +3340,6 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(L.fileUriPath("file:///srv/my%20app/a.ts"), "/srv/my app/a.ts");
   assert.equal(L.fileUriPath("file://box/srv/a.ts"), "/srv/a.ts");
   assert.equal(L.fileUriPath("src/a.ts"), null);
-  assert.equal(L.joinLinkPath("/srv/app/", "../lib/./x.ts"), "/srv/lib/x.ts");
-  assert.equal(L.joinLinkPath("/srv", "/etc/hosts"), "/etc/hosts");
-  assert.equal(L.joinLinkPath("/", "../../x"), "/x");
 
   const local = (link) => ({
     link: { kind: "file", raw: link.path || "", ...link },
@@ -3376,7 +3373,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     source: { machine: "peer-a", cwd },
   });
   assert.deepEqual(L.resolveFileLink(remote("../lib/x.ts:3:9", "/srv/app", { line: 3, column: 9 })), {
-    path: "/srv/lib/x.ts",
+    path: "/srv/app/../lib/x.ts",
     machine: "peer-a",
     line: 3,
     column: 9,
@@ -3386,6 +3383,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(L.resolveFileLink(remote("~/notes.md:4", null, { line: 4 }))?.path, "~/notes.md");
   assert.equal(L.resolveFileLink(remote("file://peer-a/srv/a%20b.ts"))?.path, "/srv/a b.ts");
   assert.equal(L.resolveFileLink(remote("assets/logo.png"))?.path, "/srv/app/assets/logo.png", "remote has no opener");
+  assert.equal(L.resolveFileLink(remote("./src/a.ts"))?.path, "/srv/app/src/a.ts");
+  assert.equal(L.resolveFileLink(remote("etc/hosts", "/"))?.path, "/etc/hosts", "root cwd joins without //");
 
   const now = Date.now();
   assert.equal(L.readFileLinkRequest({ id: "a", path: "/x", at: now - L.FILE_LINK_REQUEST_TTL_MS - 1 }, now), null);
@@ -3417,7 +3416,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.layout = { id: "root", children: [{ id: "active-tab" }] };
     assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "layouts without the Files panel pass");
     resetLayout({ panelHidden: true });
-    host.layout.children[3].children[0].children = [{ id: "diff" }, { id: "files" }, { id: "details" }];
+    const filesSlot = { id: "files", content: { mod: "keep-files" } };
+    host.layout.children[3].children[0].children = [{ id: "diff" }, filesSlot, { id: "details" }];
+    filesSlot.content.mod = "my-files";
+    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "a Files slot without keep-files passes");
+    filesSlot.content.mod = "keep-files";
     assert.equal(await linkJs.handleLink(click), "pass", "unresolved local link passes");
     host.shared.set("keep.settings", { openFileLinksInPanel: false });
     assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "setting off passes");
@@ -3451,9 +3454,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   }
 
   // keep-files consumes the request: lists the folder, previews the file and reveals the line.
-  const tmpLinkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-links-")));
-  fs.mkdirSync(path.join(tmpLinkDir, "src", "nested"), { recursive: true });
-  fs.writeFileSync(path.join(tmpLinkDir, "src", "a.ts"), "l1\nl2\nl3\nl4\n");
+  // Forward slashes match what keep-files shows on every platform, Windows included.
+  const tmpLinkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-links-"))).replace(/\\/g, "/");
+  fs.mkdirSync(`${tmpLinkDir}/src/nested`, { recursive: true });
+  fs.writeFileSync(`${tmpLinkDir}/src/a.ts`, "l1\nl2\nl3\nl4\n");
   const fsCalls = [];
   try {
     host.spaces[0].folder = tmpLinkDir;
@@ -3481,7 +3485,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     await flushAsync();
     assert.equal(view.cwd, tmpLinkDir, "keep-files starts at the terminal folder");
 
-    const filePath = path.join(tmpLinkDir, "src", "a.ts");
+    const filePath = `${tmpLinkDir}/src/a.ts`;
     host.shared.set("keep.fileLinkRequest", {
       id: "req-1",
       at: Date.now(),
@@ -3496,7 +3500,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     view.render(cx);
     await flushAsync();
     await flushAsync();
-    assert.equal(view.cwd, path.join(tmpLinkDir, "src"), "lists the link's folder");
+    assert.equal(view.cwd, `${tmpLinkDir}/src`, "lists the link's folder");
     assert.equal(view.selectedFile, "a.ts");
     assert.ok(view.editorState, "preview EditorState created");
     assert.deepEqual(
@@ -3512,21 +3516,21 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.ok(collectText(view.render(cx)).includes("a.ts:3:2"), "preview header shows the line and column");
     view.render(cx);
     await flushAsync();
-    assert.equal(view.cwd, path.join(tmpLinkDir, "src"), "render does not snap back to the terminal folder");
+    assert.equal(view.cwd, `${tmpLinkDir}/src`, "render does not snap back to the terminal folder");
     assert.ok(!fsCalls.some((c) => c.method === "fs.files" && c.params.path === tmpLinkDir));
 
     // A folder link without a trailing slash still opens as a folder.
     host.shared.set("keep.fileLinkRequest", {
       id: "req-2",
       at: Date.now(),
-      path: path.join(tmpLinkDir, "src", "nested"),
+      path: `${tmpLinkDir}/src/nested`,
       machine: null,
       dir: false,
     });
     view.render(cx);
     await flushAsync();
     await flushAsync();
-    assert.equal(view.cwd, path.join(tmpLinkDir, "src", "nested"));
+    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`);
     assert.equal(view.selectedFile, null);
     assert.equal(view.editorState, null, "opening a folder releases the previous preview");
 
@@ -3534,7 +3538,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.shared.set("keep.fileLinkRequest", { id: "req-old", at: Date.now() - 60000, path: filePath });
     view.render(cx);
     await flushAsync();
-    assert.equal(view.cwd, path.join(tmpLinkDir, "src", "nested"));
+    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`);
 
     // Remote links browse on the link's machine, and folder navigation stays there.
     host.shared.set("keep.fileLinkRequest", {
@@ -3553,6 +3557,56 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     await flushAsync();
     assert.equal(view.machine, "peer-a", "folder navigation keeps the link's machine");
     assert.equal(view.cwd, tmpLinkDir);
+
+    // A folder past the first listing page is found by the read, and its pending preview is dropped.
+    const realRpc = host.rpcHandler;
+    host.rpcHandler = async (method, params) =>
+      method === "fs.files" && params.path === `${tmpLinkDir}/src`
+        ? { cwd: params.path, entries: ["a.ts"], total: 500, hasMore: true, partial: false, error: null }
+        : realRpc(method, params);
+    host.shared.set("keep.fileLinkRequest", { id: "req-5", at: Date.now(), path: `${tmpLinkDir}/src/nested` });
+    view.render(cx);
+    await flushAsync();
+    await flushAsync();
+    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`);
+    assert.equal(view.selectedFile, null, "no preview is left loading for a folder");
+
+    // Offline listing: a local link still previews through the host's own file read.
+    host.rpcHandler = async (method, params) =>
+      method === "fs.files"
+        ? { cwd: params.path, entries: [], total: 0, error: "offline" }
+        : { ok: false, error: "offline" };
+    host.readTextFileImpl = async () => "from host\n";
+    host.shared.set("keep.fileLinkRequest", { id: "req-6", at: Date.now(), path: filePath, line: 1 });
+    view.render(cx);
+    await flushAsync();
+    await flushAsync();
+    assert.equal(view.selectedFile, "a.ts");
+    assert.equal(view.editorState?.opts?.value, "from host\n", "falls back to readTextFile when listing fails");
+
+    // Two quick clicks: the first one's late listing must not open its file over the second.
+    let releaseFirst;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.files" && params.path === `${tmpLinkDir}/src` && !releaseFirst) {
+        await new Promise((res) => {
+          releaseFirst = res;
+        });
+      }
+      return realRpc(method, params);
+    };
+    host.shared.set("keep.fileLinkRequest", { id: "req-7", at: Date.now(), path: filePath, line: 2 });
+    view.render(cx);
+    await flushAsync();
+    host.shared.set("keep.fileLinkRequest", { id: "req-8", at: Date.now(), path: `${tmpLinkDir}/src/nested` });
+    view.render(cx);
+    await flushAsync();
+    releaseFirst?.();
+    await flushAsync();
+    await flushAsync();
+    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`, "the newer click keeps its folder");
+    assert.equal(view.selectedFile, null, "the older click opens nothing");
+    host.rpcHandler = realRpc;
+    host.readTextFileImpl = async () => "line 1\nline 2";
 
     // Closing with a reveal still scheduled must not touch the released editor.
     host.shared.set("keep.fileLinkRequest", { id: "req-4", at: Date.now(), path: filePath, line: 2 });

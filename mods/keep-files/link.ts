@@ -7,6 +7,7 @@ import { FILE_LINK_REQUEST_KEY, resolveFileLink } from "../../src/keep_links.ts"
 interface LayoutNode {
   id?: string;
   hidden?: boolean;
+  content?: { mod?: string };
   children?: LayoutNode[];
 }
 
@@ -21,11 +22,11 @@ function findNode(node: LayoutNode | null | undefined, id: string): LayoutNode |
 }
 
 export async function handleLink(click: LinkClick): Promise<"handled" | "pass"> {
-  // Herdr adds link mods to every personal layout; only the keep layout has the panel.
+  // Herdr adds link mods to every personal layout; only one whose panel stack mounts keep-files can show the file.
   const tree = layout() as (LayoutNode & { root?: LayoutNode }) | null;
   const panel = findNode(tree?.root || tree, "panel");
-  const body = findNode(panel, "panel-body");
-  if (!panel || !(body?.children || []).some((c) => c?.id === "files")) return "pass";
+  const files = (findNode(panel, "panel-body")?.children || []).find((c) => c?.id === "files");
+  if (!panel || files?.content?.mod !== "keep-files") return "pass";
   if ((shared("keep.settings") as Record<string, unknown> | null)?.openFileLinksInPanel === false) return "pass";
 
   const target = resolveFileLink(click);

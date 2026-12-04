@@ -177,25 +177,6 @@ function isAbsoluteLike(p: string): boolean {
   return p.startsWith("/") || p === "~" || p.startsWith("~/") || /^[a-zA-Z]:[\\/]/.test(p);
 }
 
-/** Joins a relative link onto the terminal's cwd and folds `.` and `..` segments. */
-export function joinLinkPath(cwd: string, rel: string): string {
-  const base = cwd.replace(/[\\/]+$/, "");
-  const joined = isAbsoluteLike(rel) ? rel : `${base}/${rel}`;
-  const absolute = joined.startsWith("/");
-  const out: string[] = [];
-  for (const seg of joined.split("/")) {
-    if (seg === "" || seg === ".") continue;
-    if (seg === "..") {
-      if (out.length > 0 && out[out.length - 1] !== ".." && out[out.length - 1] !== "~") out.pop();
-      else if (!absolute) out.push(seg);
-      continue;
-    }
-    out.push(seg);
-  }
-  const body = out.join("/");
-  return absolute ? `/${body}` : body || ".";
-}
-
 function extensionOf(path: string): string {
   const name = path.split(/[\\/]/).pop() || "";
   const dot = name.lastIndexOf(".");
@@ -226,8 +207,9 @@ export function resolveFileLink(click: FileLinkClick): FileLinkTarget | null {
     if (isAbsoluteLike(spelled)) {
       path = spelled;
     } else {
+      // `..` stays for the destination machine to resolve: folding it here would skip symlinked folders.
       const cwd = typeof click.source?.cwd === "string" ? click.source.cwd : "";
-      path = cwd ? joinLinkPath(cwd, spelled) : null;
+      path = cwd ? `${cwd.replace(/[\\/]+$/, "")}/${spelled.replace(/^(?:\.\/)+/, "")}` : null;
     }
   }
   if (!path) return null;

@@ -1440,7 +1440,7 @@ def main() -> int:
                         rollback.snapshot_file(existing_icon)
                         existing_icon.unlink(missing_ok=True)
 
-            # 2. All mods: mod.json FIRST atomically, then SDK/helpers (incl keep_ui.js), main.js LAST, plus set-diff prune stale *.js
+            # 2. All mods: link handler files (link.js, keep_links.js) before mod.json publishes their rules, then mod.json, then SDK/helpers (incl keep_ui.js), main.js LAST, plus set-diff prune stale *.js
             js_root = resolve_js_root(root)
             schema_src = js_root / "src" / "keep_schema_version.js"
             client_src = js_root / "src" / "keep_client.js"
@@ -1468,6 +1468,11 @@ def main() -> int:
                     if existing_js.name not in expected_js:
                         existing_js.unlink(missing_ok=True)
 
+                if entry.get("linkHandler"):
+                    # The handler lands before mod.json publishes its link rules, so a live
+                    # Herdr never routes a click to a mod without link.js.
+                    copy_file_tracked(links_src, mod_dest / "keep_links.js", rollback)
+                    copy_file_tracked(js_root / "mods" / mod_name / "link.js", mod_dest / "link.js", rollback)
                 write_json_tracked(mod_dest / "mod.json", entry["manifest"], rollback)
                 if schema_src.is_file():
                     copy_file_tracked(schema_src, mod_dest / "keep_schema_version.js", rollback)
@@ -1480,9 +1485,6 @@ def main() -> int:
                     copy_file_tracked(i18n_src, mod_dest / "keep_i18n.js", rollback)
                 if entry.get("folderBrowser") and browser_src.is_file():
                     copy_file_tracked(browser_src, mod_dest / "keep_folder_browser.js", rollback)
-                if entry.get("linkHandler"):
-                    copy_file_tracked(links_src, mod_dest / "keep_links.js", rollback)
-                    copy_file_tracked(js_root / "mods" / mod_name / "link.js", mod_dest / "link.js", rollback)
                 copy_file_tracked(js_root / "mods" / mod_name / "main.js", mod_dest / "main.js", rollback)
 
             # 3. Themes, layout, and cached layout state validation AFTER all mods are installed
