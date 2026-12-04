@@ -2101,6 +2101,29 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     !collectText(dtTree).some((s) => s.includes("상단 헤더에서 바로 제어")),
     "keep-details must not render preview hint copy"
   );
+  assert.ok(collectText(dtTree).includes(core.t("details.wtLinked")), "Details shows the parent's linked checkout");
+  const previousFocus = host.focused;
+  const previousLiveViews = core.getState().liveViews;
+  core.mutateState((d) => {
+    d.liveViews = {
+      ...d.liveViews,
+      tb1: { children: { items: [{ address: "detail-child", cwd: "/tmp/details-child", machine: null }] } },
+    };
+    d.gitCache["local::/tmp/details-child"] = { isGit: true, isWorktree: false };
+  });
+  host.focused = { ...previousFocus, shown: "detail-child" };
+  const childDetails = getTree();
+  assert.ok(collectText(childDetails).includes(core.t("details.wtMain")), "Details shows the child's main checkout");
+  assert.ok(
+    !collectText(childDetails).includes(core.t("details.wtLinked")),
+    "Details does not show the parent's worktree"
+  );
+  assert.ok(collectIds(childDetails).includes("dt-open-ws"), "Details can open a local child's folder");
+  host.focused = previousFocus;
+  core.mutateState((d) => {
+    d.liveViews = previousLiveViews;
+    delete d.gitCache["local::/tmp/details-child"];
+  });
   for (const id of ["dt-hdr-state", "dt-hdr-workspace", "dt-mem", "dt-copy-ws"]) {
     clickElement(getTree(), id);
   }
@@ -2350,6 +2373,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   const prevWsCm = host.wsMockActive;
   const prevHandlerCm = host.rpcHandler;
   const cmUnloadRpc = [];
+  let refuseUnload = true;
   host.wsMockActive = true;
   host.rpcHandler = async (method, params) => {
     cmUnloadRpc.push({ method, params });
@@ -2368,6 +2392,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       };
     }
     if (method === "thread.unload") {
+      if (refuseUnload) return { unloaded: false };
       return { unloaded: true, thread: { id: "tb1", spaceId: "sp1", unloaded: true, settled: false } };
     }
     return { ok: true };
@@ -2375,6 +2400,18 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   core.startDaemonSync();
   await flushAsync();
   await new Promise((r) => setTimeout(r, 30));
+  core.mutateState((d) => {
+    d.liveViews = {
+      ...d.liveViews,
+      tb1: { children: { items: [{ address: "idle-child", status: "idle", termState: "running" }] } },
+    };
+  });
+  assert.equal(await core.unloadThread("tb1"), false, "a live idle child can block explicit unload");
+  const unloadWarning = host.notifications.at(-1);
+  assert.equal(unloadWarning?.level, "warning");
+  assert.equal(unloadWarning?.title, core.t("notify.cannotUnloadTitle"));
+  assert.equal(unloadWarning?.body, core.t("notify.cannotUnloadChildrenBody"));
+  refuseUnload = false;
   const {
     view: cmMemView,
     cx: cmMemCx,
@@ -5467,7 +5504,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         title: "Active Thread",
         body: "Sub-agent needs approval · alpha",
         level: "warning",
-        action: { name: "agent.focus", args: { terminal: "child-1" } },
+        action: { name: "terminal.show", args: { terminal: "child-1" } },
         keep: { tabId: "tb1", status: "approve", subAgent: true },
       });
       txt = sub.read();
@@ -5480,6 +5517,32 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       assert.ok(sub.read().includes("Sub-agent has a question"), "a sub-agent toast picks up the reported question");
       host.terminals = savedTerms;
       sub.view.close?.();
+
+      const savedPanes = host.panes;
+      host.panes = [...savedPanes, { tab: "peer/tb-child-owner", pane: "peer/p-owner", terminal: "peer/t-owner" }];
+      host.terminals = [...savedTerms, { address: "child-live" }, { address: "peer/child-live", state: "running" }];
+      const peerToast = mountView("keep-toast", {
+        action: { name: "terminal.show", args: { terminal: "peer/child-live" } },
+        keep: { tabId: "peer/tb-child-owner", status: "approve", subAgent: true },
+      });
+      const beforeClick = host.runs.length;
+      clickElement(peerToast.view.render(peerToast.cx), "keep-toast");
+      assert.deepEqual(JSON.parse(JSON.stringify(host.runs.slice(beforeClick))), [
+        { cmd: "tab.select", args: { id: "peer/tb-child-owner" } },
+        { cmd: "terminal.show", args: { terminal: "peer/child-live", pane: "peer/p-owner" } },
+      ]);
+      host.terminals.pop();
+      const beforeStaleClick = host.runs.length;
+      clickElement(peerToast.view.render(peerToast.cx), "keep-toast");
+      assert.equal(
+        host.runs.length,
+        beforeStaleClick,
+        "a stale peer toast cannot fall back to the colliding local child"
+      );
+      assert.equal(host.notifications.at(-1)?.title, core.t("toast.sessionEnded"));
+      peerToast.view.close?.();
+      host.panes = savedPanes;
+      host.terminals = savedTerms;
     }
 
     // Session notices the host never posts: sub-agents needing the person, snoozes running out
@@ -5553,7 +5616,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       const note = host.notifications[0];
       assert.equal(note.title, "Working Thread");
       assert.ok(note.body.startsWith("Sub-agent needs approval · "), `notice body: ${note.body}`);
-      assert.deepEqual(JSON.parse(JSON.stringify(note.action)), { name: "agent.focus", args: { terminal: "child-1" } });
+      assert.deepEqual(JSON.parse(JSON.stringify(note.action)), {
+        name: "terminal.show",
+        args: { terminal: "child-1" },
+      });
       assert.deepEqual(JSON.parse(JSON.stringify(note.keep)), { tabId: "tb2", status: "approve", subAgent: true });
       core.syncSessionNotices();
       assert.equal(host.notifications.length, 1, "the same state is not announced twice");
@@ -7290,6 +7356,11 @@ console.log(
     assert.ok(
       host.runs.some((r) => r.cmd === "terminal.show" && !r.args?.terminal),
       "clicking Main subtab restores pane"
+    );
+    clickElement(subTree, "subtab-detach-0");
+    assert.ok(
+      host.runs.some((r) => r.cmd === "terminal.keep" && r.args?.terminal === "sub-a" && r.args?.place === "tab"),
+      "clicking Detach without another project Space promotes the child to a native tab"
     );
 
     // 3-button Cascade Settle confirm modal

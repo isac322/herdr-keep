@@ -154,6 +154,7 @@ import {
   setBadge,
   checking,
 } from "herdr";
+import type { SpaceInfo } from "herdr";
 import * as _herdrNs from "herdr";
 
 export function getClaudePluginDir(): string {
@@ -3067,10 +3068,13 @@ function isSparseLiveViewWorthKeeping(view: any): boolean {
   return false;
 }
 
-function normalizeChildAddress<T extends ChildAgentRef>(child: T, machine: string) {
-  const address = child?.address;
-  if (typeof address !== "string" || !address) return child;
-  return { ...child, address: remoteScopedTabKey(machine, address), wireAddress: address };
+function normalizeLiveViewChild(child: ChildAgentRef, machine: string | null): ChildAgentRef {
+  if (!child) return child;
+  const address = child.address;
+  if (machine && typeof address === "string" && address) {
+    return { ...child, machine, address: remoteScopedTabKey(machine, address), wireAddress: address };
+  }
+  return child.machine === machine ? child : { ...child, machine };
 }
 
 function normalizeLiveViewsMap(
@@ -3080,6 +3084,7 @@ function normalizeLiveViewsMap(
 ): Record<string, any> {
   const out: Record<string, any> = {};
   if (!rawMap || typeof rawMap !== "object") return out;
+  const childMachine = isLocal ? null : mAlias;
   for (const [rawId, view] of Object.entries(rawMap)) {
     if (!view || typeof view !== "object") continue;
     if (!isSparseLiveViewWorthKeeping(view)) continue;
@@ -3088,20 +3093,17 @@ function normalizeLiveViewsMap(
       ...view,
       tabId: tabKey,
       machine: isLocal ? (view.machine ?? null) : (view.machine ?? mAlias),
-      ...(!isLocal &&
-        mAlias && {
-          ...(view.children?.items && {
-            children: {
-              ...view.children,
-              items: view.children.items.map((child: ChildAgentRef) => normalizeChildAddress(child, mAlias)),
-            },
-          }),
-          ...(view.recentFailedChildren && {
-            recentFailedChildren: view.recentFailedChildren.map((child: ChildAgentRef) =>
-              normalizeChildAddress(child, mAlias)
-            ),
-          }),
-        }),
+      ...(view.children?.items && {
+        children: {
+          ...view.children,
+          items: view.children.items.map((child: ChildAgentRef) => normalizeLiveViewChild(child, childMachine)),
+        },
+      }),
+      ...(view.recentFailedChildren && {
+        recentFailedChildren: view.recentFailedChildren.map((child: ChildAgentRef) =>
+          normalizeLiveViewChild(child, childMachine)
+        ),
+      }),
     };
   }
   return out;
@@ -4370,7 +4372,17 @@ const ATTENTION_LIVE_STATUSES: Record<string, true> = {
   plan_ready: true,
 };
 
-type ChildAgentRef = { address?: string; status?: string; termState?: string; wireAddress?: string } | null | undefined;
+type ChildAgentRef =
+  | {
+      address?: string;
+      cwd?: string;
+      machine?: string | null;
+      status?: string;
+      termState?: string;
+      wireAddress?: string;
+    }
+  | null
+  | undefined;
 
 const SESSION_TOAST_KEY: Record<SessionToastStatus, string> = {
   approve: "toast.status.approve",
@@ -4572,7 +4584,7 @@ export function syncSessionNotices(): void {
       body: `${d.phrase} · ${d.place}`,
       level: status === "fail" ? "error" : "warning",
       action: n.terminal
-        ? { name: "agent.focus", args: { terminal: n.terminal } }
+        ? { name: "terminal.show", args: { terminal: n.terminal } }
         : { name: "tab.select", args: { id: n.tabId } },
       keep: { tabId: n.tabId, status, subAgent: n.subAgent },
     };
@@ -6725,7 +6737,7 @@ export function resolveShownTerminalContext(
   const child = view?.children?.items?.find((c: any) => c.address === shownAddr) || null;
   const cwd = child?.cwd || term?.cwd || null;
   const branch = child?.branch || term?.branch || null;
-  const machine = child?.machine ?? term?.machine ?? null;
+  const machine = child?.machine !== undefined ? child.machine : (term?.machine ?? null);
   return { address: shownAddr, tabId: f.tab, paneId: f.pane || null, cwd, branch, machine, term, child };
 }
 
@@ -7391,6 +7403,19 @@ export async function detachChild(
   internalOpts: { _delegatedFromUi?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId || !address) return false;
+  if (!internalOpts?._delegatedFromUi && !spaceId) {
+    const allSpaces = spaces();
+    const parentSpace = allSpaces.find((sp) => sp.tabs?.some((tab) => tab.id === tabId));
+    const child: ChildAgentRef = getEffectiveThreadView(tabId)?.children?.items?.find(
+      (c: ChildAgentRef) => c?.address === address
+    );
+    const childSpace = findProjectSpace(child?.cwd, child?.machine ?? null, allSpaces);
+    if (!childSpace || childSpace.id === parentSpace?.id) {
+      run("terminal.keep", { terminal: address, place: "tab" });
+      return true;
+    }
+    spaceId = childSpace.id;
+  }
   const wireAddress = childWireAddress(tabId, address);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
@@ -7813,6 +7838,15 @@ export async function unloadThread(
       });
       if (!res.unloaded) {
         clearFocusRetain(tabId);
+        const view = getEffectiveThreadView(tabId);
+        const hasLiveChildren =
+          view?.guards?.archiveBlockedReason === "children_active" ||
+          view?.children?.items?.some((child: ChildAgentRef) => child && child.termState !== "finished");
+        notify({
+          title: t("notify.cannotUnloadTitle"),
+          body: hasLiveChildren ? t("notify.cannotUnloadChildrenBody") : undefined,
+          level: "warning",
+        });
       }
       sweepUiFlightHints();
       syncHostChrome();
@@ -8334,6 +8368,18 @@ export function handleUndoToast(): void {
   }
 }
 
+function findProjectSpace(
+  folder: string | null | undefined,
+  machine: string | null,
+  allSpaces: SpaceInfo[] = spaces()
+) {
+  if (!folder) return undefined;
+  const normalized = normalizeFolderPath(folder);
+  return normalized
+    ? allSpaces.find((sp) => (sp.machine ?? null) === machine && normalizeFolderPath(sp.folder) === normalized)
+    : undefined;
+}
+
 export async function createNewThread({
   projectSpaceId,
   projectName = null,
@@ -8444,16 +8490,11 @@ export async function createNewThread({
   }
 
   // If project folder changed (e.g. worktree) or no target space exists, open in matching space or create one
-  const normTarget = normalizeFolderPath(targetFolder);
   const matchedSpace = isScratch
     ? null
     : targetSpaceId
-      ? spaces().find((sp: any) => sp.id === targetSpaceId && (sp.machine ?? null) === targetMachine)
-      : normTarget
-        ? spaces().find(
-            (sp: any) => (sp.machine ?? null) === targetMachine && normalizeFolderPath(sp.folder) === normTarget
-          )
-        : null;
+      ? spaces().find((sp) => sp.id === targetSpaceId && (sp.machine ?? null) === targetMachine)
+      : findProjectSpace(targetFolder, targetMachine);
 
   if (matchedSpace && !isWorktree) {
     run("tab.new", {

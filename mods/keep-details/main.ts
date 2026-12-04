@@ -14,6 +14,7 @@ import {
   findLayoutNode,
   classifyThread,
   resolveShownTerminalContext,
+  locKey,
   unloadThread,
   resumeThread,
   formatRelativeAge,
@@ -136,6 +137,7 @@ export default class KeepDetails extends View {
     const effMachine = shownCtx?.machine ?? sp.machine ?? null;
     const effCwd = shownCtx?.cwd || info.cwd;
     const effBranch = shownCtx?.branch || info.branch;
+    const gitInfo = shownCtx?.child ? st.gitCache?.[locKey(shownCtx.machine, shownCtx.cwd)] : info.gitInfo;
     const effAgentName = shownCtx?.child?.agent || shownCtx?.term?.program?.name || info.agent.name;
     const snap = info.meta?.snapshot;
     const liveTerm = tabPanes.find((p) => p.terminal);
@@ -281,11 +283,9 @@ export default class KeepDetails extends View {
         })
       );
     }
-    if (info.gitInfo?.isGit) {
+    if (gitInfo?.isGit) {
       wsRows.push((alt) =>
-        this.kv(c, t("details.gitWorktree"), info.gitInfo?.isWorktree ? t("details.wtLinked") : t("details.wtMain"), {
-          alt,
-        })
+        this.kv(c, t("details.gitWorktree"), gitInfo.isWorktree ? t("details.wtLinked") : t("details.wtMain"), { alt })
       );
     }
     const trackedPrs = sortTrackedPrs(info.trackedPrs);

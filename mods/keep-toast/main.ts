@@ -1,7 +1,7 @@
 import { View, div, image } from "gpui-kit";
 import type { Context, Element } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, run, checking, terminals } from "herdr";
+import { props, closeOverlay, run, checking, terminals, notify } from "herdr";
 import {
   C,
   UI,
@@ -11,6 +11,7 @@ import {
   describeSessionToast,
   hostAlertStatus,
   renderAgentIcon,
+  showSubAgent,
 } from "../../src/keep_core.ts";
 import type { SessionToast, SessionToastStatus } from "../../src/keep_core.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
@@ -28,6 +29,13 @@ const SESSION_STATUSES: Record<string, true> = {
 };
 // Two body lines at the sub font size; the host gives a layout's toast mod a fixed 340×72 box.
 const BODY_LINES = 2;
+
+function actionTerminal(p: Record<string, any>): string | null {
+  const name = p.action?.name;
+  if (name !== "agent.focus" && !(name === "terminal.show" && p.keep?.subAgent)) return null;
+  const terminal = p.action.args?.terminal;
+  return typeof terminal === "string" && terminal ? terminal : null;
+}
 
 export default class KeepToast extends View {
   _scope!: ViewScope | null;
@@ -81,8 +89,7 @@ export default class KeepToast extends View {
     const fromKeep = Boolean(
       ref && typeof ref === "object" && typeof ref.tabId === "string" && SESSION_STATUSES[ref.status]
     );
-    const focusTarget = p.action?.name === "agent.focus" ? p.action.args?.terminal : null;
-    const terminal = typeof focusTarget === "string" && focusTarget ? focusTarget : null;
+    const terminal = actionTerminal(p);
     if (!fromKeep && !terminal) return null;
     let status: SessionToastStatus = fromKeep ? ref.status : "approve";
     // A blocked agent's kind (question, plan) lives on the host's terminal record, which can be
@@ -118,7 +125,17 @@ export default class KeepToast extends View {
       .cursor_pointer()
       .hover((s) => s.bg(c.hover))
       .on_click(() => {
-        if (p.action?.name) run(p.action.name, p.action.args ?? {});
+        const terminal = actionTerminal(p);
+        if (p.keep?.subAgent && p.action?.name === "terminal.show" && terminal) {
+          if (terminals().some((tm) => tm.address === terminal && tm.state !== "finished")) {
+            run("tab.select", { id: p.keep.tabId });
+            showSubAgent(p.keep.tabId, terminal);
+          } else {
+            notify({ title: t("toast.sessionEnded"), body: t("toast.sessionEndedBody"), level: "info" });
+          }
+        } else if (p.action?.name) {
+          run(p.action.name, p.action.args ?? {});
+        }
         if (p?.overlay) closeOverlay(p.overlay);
       });
   }

@@ -844,13 +844,13 @@ pub enum ThreadEvent {
     Archive {
         archived: bool,
         live_activity: Option<ActivityState>,
-        has_active_children: bool,
+        has_live_children: bool,
     },
     Unload {
         snapshot: ThreadSnapshot,
         force: bool,
         live_activity: Option<ActivityState>,
-        has_active_children: bool,
+        has_live_children: bool,
     },
     #[cfg(test)]
     Resume {
@@ -1130,14 +1130,14 @@ pub fn apply_event(
         ThreadEvent::Archive {
             archived,
             live_activity,
-            has_active_children,
+            has_live_children,
         } => {
             if archived {
                 if let Some(act) = live_activity {
                     next.activity = act;
                     next.working_left_at = None;
                 }
-                if next.activity.is_busy_for_archive() || has_active_children {
+                if next.activity.is_busy_for_archive() || has_live_children {
                     return Err(DomainError::ThreadBusy);
                 }
                 let preserved_settled = match state.shelf {
@@ -1164,10 +1164,10 @@ pub fn apply_event(
             snapshot,
             force,
             live_activity,
-            has_active_children,
+            has_live_children,
         } => {
             let eff_activity = live_activity.as_ref().unwrap_or(&state.activity);
-            if !force && (eff_activity.is_busy_for_archive() || has_active_children) {
+            if has_live_children || (!force && eff_activity.is_busy_for_archive()) {
                 return Ok(TransitionOutcome {
                     next: state.clone(),
                     changed: false,
@@ -1720,7 +1720,7 @@ mod tests {
             ThreadEvent::Archive {
                 archived: true,
                 live_activity: None,
-                has_active_children: false,
+                has_live_children: false,
             },
             &ctx(200),
         )
@@ -1752,7 +1752,7 @@ mod tests {
                     progress: Some(50),
                     msg: Some("compiling".into()),
                 }),
-                has_active_children: false,
+                has_live_children: false,
             },
             &ctx(380),
         );
@@ -1769,7 +1769,7 @@ mod tests {
             ThreadEvent::Archive {
                 archived: true,
                 live_activity: None,
-                has_active_children: false,
+                has_live_children: false,
             },
             &ctx(400),
         );
@@ -1917,7 +1917,7 @@ mod tests {
                 },
                 force: true,
                 live_activity: None,
-                has_active_children: false,
+                has_live_children: false,
             },
             &ctx(150),
         )
@@ -1928,7 +1928,7 @@ mod tests {
             ThreadEvent::Archive {
                 archived: true,
                 live_activity: None,
-                has_active_children: false,
+                has_live_children: false,
             },
             &ctx(200),
         )
@@ -2001,7 +2001,7 @@ mod tests {
                 },
                 force: true,
                 live_activity: None,
-                has_active_children: false,
+                has_live_children: false,
             },
             &ctx(200),
         )
@@ -2437,13 +2437,13 @@ mod tests {
         .unwrap();
         assert!(matches!(tick_attn.next.shelf, ShelfState::Active { .. }));
 
-        // Archive and non-force Unload refuse when active children exist.
+        // Archive and unload, even when forced, refuse while live children exist.
         let arch_err = apply_event(
             &tick_attn.next,
             ThreadEvent::Archive {
                 archived: true,
                 live_activity: None,
-                has_active_children: true,
+                has_live_children: true,
             },
             &ctx(500),
         );
@@ -2453,9 +2453,9 @@ mod tests {
             &tick_attn.next,
             ThreadEvent::Unload {
                 snapshot: ThreadSnapshot::default(),
-                force: false,
+                force: true,
                 live_activity: None,
-                has_active_children: true,
+                has_live_children: true,
             },
             &ctx(500),
         )
