@@ -1241,10 +1241,23 @@ impl Hub {
                         "herdr-core is disconnected; cannot reattach child terminal",
                     ));
                 }
+                let local_space_ids: std::collections::HashSet<&str> = cs
+                    .spaces
+                    .iter()
+                    .filter(|sp| {
+                        sp.machine.is_none()
+                            && crate::workers::reconciler::tab_machine_prefix(&sp.id).is_none()
+                    })
+                    .map(|sp| sp.id.as_str())
+                    .collect();
                 let lead_term_id = cs
                     .panes
                     .iter()
-                    .find(|p| p.tab == tab_id && p.terminal.is_some())
+                    .find(|p| {
+                        local_space_ids.contains(p.space.as_str())
+                            && p.tab == tab_id
+                            && p.terminal.is_some()
+                    })
                     .and_then(|p| p.terminal.clone())
                     .ok_or_else(|| {
                         RpcErr::new(
@@ -1275,7 +1288,7 @@ impl Hub {
                             ));
                         };
                         let parent_still_exists = spaces.iter().any(|sp| {
-                            if crate::workers::reconciler::space_machine(sp).is_some() {
+                            if crate::workers::reconciler::infer_space_machine(sp).is_some() {
                                 return false;
                             }
                             sp.get("tabs")
@@ -1304,7 +1317,7 @@ impl Hub {
                         let mut removed_tab_was_active = false;
                         let mut removed_space_was_active = false;
                         spaces.retain_mut(|sp| {
-                            if crate::workers::reconciler::space_machine(sp).is_some() {
+                            if crate::workers::reconciler::infer_space_machine(sp).is_some() {
                                 return true;
                             }
                             let sp_id = sp
