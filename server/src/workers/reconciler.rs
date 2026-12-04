@@ -3674,13 +3674,17 @@ pub(crate) async fn flush_deferred_orphan_cleanups_batch(
         return OrphanFlushOutcome::PendingWait;
     };
 
-    let mut resolved_tids = HashSet::new();
-    let mut seen_attempted = HashSet::new();
+    let mut resolved: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut failed: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut seen_attempted: HashSet<(Option<String>, String)> = HashSet::new();
     let mut attempted = 0usize;
     let mut hit_batch_cap = false;
 
-    for entry in entries {
+    'entries: for entry in entries {
         if entry.core_id.is_some() && snap.core_id.is_some() && entry.core_id != snap.core_id {
+            for tid in entry.tids {
+                resolved.insert((entry.core_id.clone(), tid));
+            }
             continue;
         }
         let version_definitive = match entry.min_version {
@@ -3688,34 +3692,41 @@ pub(crate) async fn flush_deferred_orphan_cleanups_batch(
             Some(min_ver) => observed_ver.is_some_and(|v| v > min_ver),
         };
         for tid in entry.tids {
+            let key = (entry.core_id.clone(), tid.clone());
             if referenced.contains(tid.as_str()) {
-                resolved_tids.insert(tid);
+                resolved.insert(key);
                 continue;
             }
             if !version_definitive {
                 continue;
             }
-            if resolved_tids.contains(&tid) || seen_attempted.contains(&tid) {
+            if resolved.contains(&key) || seen_attempted.contains(&key) {
                 continue;
             }
             if attempted >= max_terminals {
                 hit_batch_cap = true;
                 continue;
             }
+            if core_client.snapshot().await.core_id != snap.core_id {
+                hit_batch_cap = false;
+                break 'entries;
+            }
             attempted += 1;
-            seen_attempted.insert(tid.clone());
+            seen_attempted.insert(key.clone());
             if kill_and_rm_terminal_confirmed(core_client, Some(&snap), &tid).await {
-                resolved_tids.insert(tid);
+                resolved.insert(key);
+            } else {
+                failed.insert(key);
             }
         }
     }
 
     let remaining = store
-        .prune_deferred_orphan_cleanups(&resolved_tids, snap.core_id.as_deref())
+        .apply_deferred_orphan_cleanup_batch(&resolved, &failed)
         .unwrap_or(1);
     if remaining == 0 {
         OrphanFlushOutcome::Idle
-    } else if hit_batch_cap && !resolved_tids.is_empty() {
+    } else if hit_batch_cap && !resolved.is_empty() {
         OrphanFlushOutcome::MoreReady
     } else {
         OrphanFlushOutcome::PendingWait
@@ -8030,10 +8041,39 @@ mod tests {
         let reopened = Store::open(&db_path).unwrap();
         assert!(reopened.has_deferred_orphan_cleanups());
         assert_eq!(reopened.list_deferred_orphan_cleanups().unwrap().len(), 70);
-        // Switching to a different active core_id prunes entries belonging to old cores.
+        // Core B isolation: pruning resolved entries from core-a / core-10..core-79 must NEVER
+        // delete an entry newly recorded for core-b (even with the same tid string).
+        reopened
+            .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                min_version: None,
+                core_id: Some("core-b".into()),
+                tids: vec!["t-b1".into(), "t-keep-10".into()],
+            })
+            .unwrap();
+        let mut stale_resolved = HashSet::new();
+        for i in 10..80 {
+            stale_resolved.insert((Some(format!("core-{i}")), format!("t-keep-{i}")));
+        }
+        stale_resolved.insert((Some("core-a".into()), "t-b1".into()));
         assert_eq!(
             reopened
-                .prune_deferred_orphan_cleanups(&HashSet::new(), Some("local-box"))
+                .apply_deferred_orphan_cleanup_batch(&stale_resolved, &HashSet::new())
+                .unwrap(),
+            2
+        );
+        let remaining_entries = reopened.list_deferred_orphan_cleanups().unwrap();
+        assert_eq!(remaining_entries.len(), 1);
+        assert_eq!(remaining_entries[0].core_id.as_deref(), Some("core-b"));
+        assert_eq!(
+            remaining_entries[0].tids,
+            vec!["t-b1".to_string(), "t-keep-10".to_string()]
+        );
+        let mut clear_b = HashSet::new();
+        clear_b.insert((Some("core-b".into()), "t-b1".into()));
+        clear_b.insert((Some("core-b".into()), "t-keep-10".into()));
+        assert_eq!(
+            reopened
+                .apply_deferred_orphan_cleanup_batch(&clear_b, &HashSet::new())
                 .unwrap(),
             0
         );
@@ -8053,7 +8093,7 @@ mod tests {
             })
             .unwrap();
 
-        // Batch 1 (limit 2): attempts t-fail (transient error -> retained) and t-b1 (succeeds).
+        // Batch 1 (limit 2): attempts t-fail (transient error -> rotated behind) and t-b1 (succeeds).
         assert_eq!(
             flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 2).await,
             OrphanFlushOutcome::MoreReady
@@ -8070,10 +8110,16 @@ mod tests {
             mock.state.lock().unwrap().terminals.contains_key("t-b2"),
             "batch cap of 2 must defer remaining terminals"
         );
+        let after_rot = reopened.list_deferred_orphan_cleanups().unwrap();
+        assert_eq!(
+            after_rot[0].tids.first().map(String::as_str),
+            Some("t-b2"),
+            "unattempted tids must rotate ahead of failed t-fail"
+        );
 
-        // Concurrent record during cleanup must not be clobbered by prune.
+        // Concurrent record during cleanup must not be clobbered by batch apply.
         let mut resolved = HashSet::new();
-        resolved.insert("t-b1".into());
+        resolved.insert((None, "t-b1".into()));
         reopened
             .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
                 min_version: None,
@@ -8082,7 +8128,7 @@ mod tests {
             })
             .unwrap();
         reopened
-            .prune_deferred_orphan_cleanups(&resolved, Some("local-box"))
+            .apply_deferred_orphan_cleanup_batch(&resolved, &HashSet::new())
             .unwrap();
         let all_tids: Vec<String> = reopened
             .list_deferred_orphan_cleanups()
@@ -8093,13 +8139,85 @@ mod tests {
         assert!(all_tids.contains(&"t-fail".to_string()));
         assert!(all_tids.contains(&"t-concurrent".to_string()));
 
-        // Terminal-absent error (e.g. already removed) clears the entry once encountered.
+        // Terminal-absent error clears the entry once encountered.
         mock.state
             .lock()
             .unwrap()
             .fail_rm_terminals
             .insert("t-fail".into(), "terminal not found".into());
         while flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 2).await
+            == OrphanFlushOutcome::MoreReady
+        {}
+        assert!(!reopened.has_deferred_orphan_cleanups());
+
+        // Fair rotation across both single-scope and multi-scope entries when all 4 initial tids fail.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.fail_rm_terminals.clear();
+            for i in 1..=4 {
+                let tid = format!("t-stuck-{i}");
+                st.terminals.insert(
+                    tid.clone(),
+                    json!({ "address": tid, "term_state": "running", "cwd": "/tmp" }),
+                );
+                st.fail_rm_terminals.insert(tid, "persistent error".into());
+            }
+            st.terminals.insert(
+                "t-good-5".into(),
+                json!({ "address": "t-good-5", "term_state": "running", "cwd": "/tmp" }),
+            );
+        }
+        // Multi-scope: 4 separate failing scopes followed by a 5th removable scope (cap = 4).
+        for i in 1..=4 {
+            reopened
+                .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                    min_version: Some(i),
+                    core_id: None,
+                    tids: vec![format!("t-stuck-{i}")],
+                })
+                .unwrap();
+        }
+        reopened
+            .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                min_version: None,
+                core_id: None,
+                tids: vec!["t-good-5".into()],
+            })
+            .unwrap();
+        // Also ensure Core version is > 4 so all 5 scopes are eligible immediately.
+        mock.state.lock().unwrap().doc_version = 10;
+        assert_eq!(
+            flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 4).await,
+            OrphanFlushOutcome::PendingWait
+        );
+        assert!(
+            mock.state
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key("t-good-5"),
+            "5th terminal was skipped in pass 1 due to limit 4"
+        );
+        // Pass 2 must attempt rotated t-good-5 first and remove it even though 4 stuck tids exist!
+        let outcome_pass2 = flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 4).await;
+        assert_eq!(outcome_pass2, OrphanFlushOutcome::MoreReady);
+        assert!(
+            !mock
+                .state
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key("t-good-5"),
+            "rotated 5th terminal must be removed in pass 2 despite 4 stuck terminals"
+        );
+        for i in 1..=4 {
+            mock.state
+                .lock()
+                .unwrap()
+                .fail_rm_terminals
+                .insert(format!("t-stuck-{i}"), "not found".into());
+        }
+        while flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 4).await
             == OrphanFlushOutcome::MoreReady
         {}
         assert!(!reopened.has_deferred_orphan_cleanups());
