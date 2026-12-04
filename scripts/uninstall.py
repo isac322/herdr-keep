@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -52,11 +53,26 @@ def load_json(path: Path, fallback):
         return json.load(f)
 
 
-def write_text_atomic(path: Path, text: str) -> None:
+def write_text_atomic(path: Path, text: str, *, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() and not path.is_symlink() else None
+    target_mode = mode if mode is not None else existing_mode
     tmp = path.parent / f".tmp-{os.getpid()}-{path.name}"
     try:
-        tmp.write_text(text, encoding="utf-8")
+        if target_mode is not None:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.chmod(tmp, target_mode)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(text)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        else:
+            tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -66,8 +82,8 @@ def write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
-def write_json(path: Path, data) -> None:
-    write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+def write_json(path: Path, data, *, mode: int | None = None) -> None:
+    write_text_atomic(path, json.dumps(data, indent=2) + "\n", mode=mode)
 
 
 def restore_sections(file_path: Path, backups: list, existed_flag) -> None:
@@ -240,12 +256,12 @@ def main() -> int:
                         inline_backup = guarded_inline
                         ledger["layoutPreviewBackup"] = inline_backup
                         if ledger_path.is_file():
-                            write_json(ledger_path, ledger)
+                            write_json(ledger_path, ledger, mode=0o600)
                     if restore_layout_preview_backup(app_home, ledger_preview, inline_backup):
                         if isinstance(inline_backup, dict) and inline_backup.get("path") == ledger_preview:
                             ledger["layoutPreviewBackup"] = {**inline_backup, "released": True}
                             if ledger_path.is_file():
-                                write_json(ledger_path, ledger)
+                                write_json(ledger_path, ledger, mode=0o600)
                     elif is_installer_owned_preview(target_preview, ledger.get("layoutPreviewSha256s")):
                         target_preview.unlink(missing_ok=True)
                 reconciled_ledger_preview = True
