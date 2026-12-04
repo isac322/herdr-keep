@@ -3930,7 +3930,8 @@ async function syncSnapshotFromDaemon(
     _syncBuffering = true;
     _bufferedSyncEvents = [];
     try {
-      // Requested after these ACKs, so this sync's results cannot predate them.
+      // Only a daemon-declared new sequence history (reset_required, or a cursor ahead of the
+      // store) supersedes these ACKs; ordinary deltas and cached peer snapshots stay guarded.
       const acksBeforeSync = new Map(_settingsAckSeqByMachine);
       const localCid = _daemonClient.statusInfo?.localCoreId || null;
       const lastSeq = localCid ? _lastSeqByCore.get(localCid) : undefined;
@@ -3945,7 +3946,6 @@ async function syncSnapshotFromDaemon(
       ) {
         try {
           const deltaRes = (await _daemonClient.syncSince(null, lastSeq)) as Record<string, any> | null;
-          releaseSettingsAcks(acksBeforeSync);
           if (deltaRes?.mode === "delta" && Array.isArray(deltaRes.events)) {
             const evCid = deltaRes.core_id || localCid;
             withStateBatch(() => {
@@ -3980,6 +3980,7 @@ async function syncSnapshotFromDaemon(
             _syncedMachines.add("local");
             didDeltaLocal = true;
           } else if (deltaRes?.mode === "snapshot" && deltaRes.snapshot) {
+            releaseSettingsAcks(acksBeforeSync);
             applySingleMachineSnapshot(deltaRes.core_id || localCid, deltaRes.snapshot);
             _syncedMachines.add("local");
             didDeltaLocal = true;
@@ -4013,7 +4014,7 @@ async function syncSnapshotFromDaemon(
         refreshDaemonPeers().catch(() => {});
       } else {
         const snapRes = (await _daemonClient.getSnapshot(null)) as Record<string, any> | null;
-        releaseSettingsAcks(acksBeforeSync);
+        if (forceFull) releaseSettingsAcks(acksBeforeSync);
         applyServerFullSnapshot(snapRes);
         _syncedMachines.add("local");
       }

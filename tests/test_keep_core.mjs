@@ -4745,6 +4745,32 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       78,
       "the new history's ACK applies and still guards against older events"
     );
+    // An ordinary reconnect resync is the same history: a stale snapshot must not undo the ACK.
+    fullSnapshotOverride = {
+      seq: 1,
+      local_core_id: "local-1",
+      machines: {
+        "local-1": { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+        "rem-gpu": {
+          ...settingsSnapshot.snapshot,
+          core_id: "rem-gpu",
+          machine: "gpu-remote",
+          head_seq: 1,
+          settings: restoredSettings,
+          settings_overrides: restoredSettings,
+        },
+      },
+      peers: coreOutbox.getDaemonPeers(),
+    };
+    await coreOutbox.reconnectDaemon();
+    await nextTurn();
+    await nextTurn();
+    fullSnapshotOverride = null;
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "an ordinary resync keeps the ACK watermark against an older snapshot"
+    );
     coreOutbox.clearToast();
     targetedSnapshots.clear();
     // Restore the two thread fixtures used by the remaining timeout checks.
