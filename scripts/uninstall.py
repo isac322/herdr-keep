@@ -174,16 +174,31 @@ def main() -> int:
         (app_home / "layouts" / ".state" / f"{layout_name}.json").unlink(missing_ok=True)
         durable_backup = load_durable_preview_backup(app_home)
         durable_released = isinstance(durable_backup, dict) and durable_backup.get("released") is True
-        durable_path = (
+        durable_raw_path = (
             durable_backup.get("path")
-            if isinstance(durable_backup, dict) and not durable_released and isinstance(durable_backup.get("path"), str)
+            if isinstance(durable_backup, dict) and isinstance(durable_backup.get("path"), str)
+            else None
+        )
+        durable_path = durable_raw_path if (durable_raw_path is not None and not durable_released) else None
+        durable_gen = (
+            durable_backup.get("gen")
+            if isinstance(durable_backup, dict) and isinstance(durable_backup.get("gen"), str)
             else None
         )
         ledger_preview = ledger.get("layoutPreview")
         ledger_preview = ledger_preview if isinstance(ledger_preview, str) and ledger_preview else None
+        ledger_gen = ledger.get("layoutPreviewBackupGen")
+        ledger_gen = ledger_gen if isinstance(ledger_gen, str) and ledger_gen else None
 
         retire_durable = durable_released
         reconciled_ledger_preview = False
+
+        if durable_released and (
+            (durable_gen is not None and ledger_gen is not None and durable_gen == ledger_gen)
+            or (ledger_preview is not None and durable_raw_path == ledger_preview)
+        ):
+            # Interrupted post-commit release already restored or relinquished the preview; keep target intact.
+            reconciled_ledger_preview = True
 
         if isinstance(durable_path, str) and is_canonical_rel_posix(durable_path) is not None:
             if restore_layout_preview_backup(app_home, durable_path, durable_backup):
@@ -205,13 +220,19 @@ def main() -> int:
             (app_home / "themes" / f"{theme_name}.json").unlink(missing_ok=True)
 
         if reconciled_ledger_preview or retire_durable:
-            # Release preview ownership in ledger and durable backup before retiring the backup file.
-            for k in ("layoutPreview", "layoutPreviewSha256s", "layoutPreviewBackup", "layoutPreviewBackupFile"):
+            # Mark durable backup released first, clear ledger preview fields, then remove the backup file.
+            if retire_durable and isinstance(durable_backup, dict) and not durable_released:
+                write_owner_only_json_atomic(durable_preview_backup_path(app_home), {**durable_backup, "released": True})
+            for k in (
+                "layoutPreview",
+                "layoutPreviewSha256s",
+                "layoutPreviewBackup",
+                "layoutPreviewBackupFile",
+                "layoutPreviewBackupGen",
+            ):
                 ledger.pop(k, None)
             if ledger_path.is_file():
                 write_json(ledger_path, ledger)
-            if retire_durable and isinstance(durable_backup, dict) and not durable_released:
-                write_owner_only_json_atomic(durable_preview_backup_path(app_home), {**durable_backup, "released": True})
             if retire_durable:
                 remove_durable_preview_backup(app_home)
 
