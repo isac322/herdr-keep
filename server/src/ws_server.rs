@@ -2905,6 +2905,7 @@ mod tests {
         assert_eq!(ev_val["data"]["cleanup"]["from"], json!("local"));
 
         drop(cw);
+        drop(cr);
         let _ = srv.await;
     }
 }
