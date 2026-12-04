@@ -227,6 +227,8 @@ const EN = {
   "subtabs.killTip": "Stop sub-agent",
   "subtabs.crossProjectTag": "cross-project",
   "subtabs.crossWorktreeTag": "worktree",
+  "subtabs.scrollLeftTip": "Scroll left",
+  "subtabs.scrollRightTip": "Scroll right",
 
   // Banner
   "banner.snoozed": "Snoozed · {left} left (until {until})",
@@ -874,6 +876,8 @@ const KO = {
   "subtabs.killTip": "하위 에이전트 중지",
   "subtabs.crossProjectTag": "다른 프로젝트",
   "subtabs.crossWorktreeTag": "워크트리",
+  "subtabs.scrollLeftTip": "왼쪽으로 스크롤",
+  "subtabs.scrollRightTip": "오른쪽으로 스크롤",
 
   // Banner
   "banner.snoozed": "다시 알림 · {left} 남음 ({until}까지)",

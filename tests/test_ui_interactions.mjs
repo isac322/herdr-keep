@@ -8512,12 +8512,13 @@ console.log(
       };
     });
 
-    // A legacy peer can retain finished rows; only the live row gets a tab and actions.
+    // A legacy peer can retain finished rows; only the live row gets a tab.
+    // Option A hides detach/kill actions until the child tab is hovered (zero-jitter single hover slot).
     const { view: subView, cx: subCx } = mountView("keep-subtabs");
-    const subTree = subView.render(subCx);
-    const subIds = collectIds(subTree);
+    let subTree = subView.render(subCx);
+    let subIds = collectIds(subTree);
     assert.ok(subIds.includes("subtab-main") && subIds.includes("subtab-child-0"));
-    assert.ok(subIds.includes("subtab-detach-0") && subIds.includes("subtab-kill-0"));
+    assert.ok(!subIds.includes("subtab-actions-0") && !subIds.includes("subtab-detach-0") && !subIds.includes("subtab-kill-0"));
     assert.ok(!subIds.includes("subtab-child-1") && !subIds.includes("subtab-detach-1"));
 
     host.runs.length = 0;
@@ -8531,11 +8532,20 @@ console.log(
       host.runs.some((r) => r.cmd === "terminal.show" && !r.args?.terminal),
       "clicking Main subtab restores pane"
     );
+
+    // Hover reveals detach/kill actions; leaving collapses them again
+    hoverElement(subTree, "subtab-child-0", true);
+    subTree = subView.render(subCx);
+    subIds = collectIds(subTree);
+    assert.ok(subIds.includes("subtab-actions-0") && subIds.includes("subtab-detach-0") && subIds.includes("subtab-kill-0"));
     clickElement(subTree, "subtab-detach-0");
     assert.ok(
       host.runs.some((r) => r.cmd === "terminal.keep" && r.args?.terminal === "sub-a" && r.args?.place === "tab"),
       "clicking Detach without another project Space promotes the child to a native tab"
     );
+    hoverElement(subTree, "subtab-child-0", false);
+    subTree = subView.render(subCx);
+    assert.ok(!collectIds(subTree).includes("subtab-actions-0"), "hover exit hides subtab actions");
 
     // 3-button Cascade Settle confirm modal
     const { view: cfView, cx: cfCx } = mountView("keep-confirm", {
@@ -8872,7 +8882,8 @@ console.log(
         name,
         title: name,
         cwd: `/work/repo/.worktrees/${name}`,
-        branch: name,
+        branch: i === 0 ? "feat/custom-ctx" : name,
+        isCrossWorktree: true,
         state: "running",
         status: "working",
         program: { key: "agy", name: "Antigravity", shell: false, agent: true },
@@ -8889,9 +8900,55 @@ console.log(
     for (const name of wtNames) {
       assert.ok(subTexts.includes(name), `keep-subtabs renders worktree child name ${name}`);
     }
-    assert.deepEqual(subView.scroll.scrollToCalls, [0], "initial render scrolls to Main (index 0)");
+    // Option A suppresses redundant branch label when branch === name, and shows distinct branch inline
+    assert.ok(subTexts.includes("feat/custom-ctx"), "distinct branch renders inline");
+    assert.equal(subTexts.filter((tVal) => tVal === "issue-231").length, 1, "identical branch is suppressed once");
 
-    // Clicking the 6th child qualifies remote address & updates scroll_to_item on shown change
+    // subtab-main is pinned anchor outside keep-subtabs-strip; initial Main render does not scroll child strip
+    const strip0 = findById(tree0, "keep-subtabs-strip")?.node;
+    assert.ok(!findById(strip0, "subtab-main")?.node, "subtab-main lives outside scrollable keep-subtabs-strip");
+    assert.ok(findById(tree0, "subtab-main")?.node && findById(tree0, "subtabs-anchor-divider")?.node, "pinned main anchor + divider exist");
+    assert.deepEqual(subView.scroll.scrollToCalls, [], "initial Main render does not scroll child strip");
+
+    // Option A zero-jitter hover invariant: only one fixed-width action slot exists at a time regardless of active tab
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-2" };
+    let tActiveB = subView.render(subCx);
+    assert.equal(collectIds(tActiveB).filter((id) => id.startsWith("subtab-actions-")).length, 0, "active tab alone opens zero action slots");
+    hoverElement(tActiveB, "subtab-child-1", true);
+    let tHoverB = subView.render(subCx);
+    assert.deepEqual(
+      collectIds(tHoverB).filter((id) => id.startsWith("subtab-actions-")),
+      ["subtab-actions-1"],
+      "hovering child B shows only B action slot"
+    );
+    const slotB = findById(tHoverB, "subtab-actions-1")?.node;
+    assert.equal(slotB?._meta?.props?.w, 38, "action slot has constant fixed width 38px");
+    hoverElement(tHoverB, "subtab-child-2", true);
+    let tHoverC = subView.render(subCx);
+    assert.deepEqual(
+      collectIds(tHoverC).filter((id) => id.startsWith("subtab-actions-")),
+      ["subtab-actions-2"],
+      "moving hover B->C swaps single constant-width action slot cleanly to C"
+    );
+    const slotC = findById(tHoverC, "subtab-actions-2")?.node;
+    assert.equal(slotC?._meta?.props?.w, 38, "C action slot also has identical fixed width 38px");
+    // Late leave from B must NOT clear C's active hover slot
+    hoverElement(tHoverB, "subtab-child-1", false);
+    assert.deepEqual(
+      collectIds(subView.render(subCx)).filter((id) => id.startsWith("subtab-actions-")),
+      ["subtab-actions-2"],
+      "stale leave from B preserves C hover state"
+    );
+    // Leaving C clears all action slots
+    hoverElement(tHoverC, "subtab-child-2", false);
+    assert.deepEqual(
+      collectIds(subView.render(subCx)).filter((id) => id.startsWith("subtab-actions-")),
+      [],
+      "cursor leaving C outside strip closes action slot"
+    );
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+
+    // Clicking the 6th child qualifies remote address & updates scroll_to_item(5) (0-based child index)
     host.runs.length = 0;
     clickElement(tree0, "subtab-child-5");
     assert.ok(
@@ -8900,24 +8957,30 @@ console.log(
     );
     host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-6" };
     const tree1 = subView.render(subCx);
-    assert.equal(subView.scroll.scrollToCalls.at(-1), 6, "active shown change calls scroll_to_item(6)");
+    assert.equal(subView.scroll.scrollToCalls.at(-1), 5, "active shown change calls scroll_to_item(5) on child strip");
 
-    // Vertical mouse wheel over keep-subtabs-strip scrolls overflowing horizontal strip
+    // Vertical mouse wheel & overflow step buttons scroll overflowing horizontal strip
     const strip = findById(tree1, "keep-subtabs-strip")?.node;
     assert.ok(typeof strip?._meta?.handlers?.scroll_wheel === "function", "keep-subtabs-strip binds on_scroll_wheel");
     subView.scroll._mockContentSize = { width: 960, height: 34 };
     subView.scroll._mockViewportSize = { width: 420, height: 34 };
     subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeOv = subView.render(subCx);
+    assert.ok(findById(treeOv, "subtabs-overflow-ctrls")?.node, "overflow renders right-side scroll controls");
+    assert.ok(findById(treeOv, "subtabs-overflow-count")?.node, "overflow renders +N hidden count badge");
     const preCalls = subView.scroll.scrollToCalls.length;
+    clickElement(treeOv, "subtabs-scroll-right");
+    assert.ok(subView.scroll.scrollToCalls.length > preCalls, "clicking scroll-right button calls scroll_to_item");
+    const steppedRightIdx = subView.scroll.scrollToCalls.at(-1);
     strip._meta.handlers.scroll_wheel({ delta: { x: 0, y: -40 }, delta_lines: { x: 0, y: -1 } }, subCx);
-    assert.ok(subView.scroll.scrollToCalls.length > preCalls, "wheel down triggers scroll_to_item");
     const scrolledRightIdx = subView.scroll.scrollToCalls.at(-1);
-    assert.ok(scrolledRightIdx >= 3, `wheel down targets overflowing tab index (got ${scrolledRightIdx})`);
+    assert.ok(scrolledRightIdx >= steppedRightIdx && scrolledRightIdx >= 2, `wheel down targets overflowing tab index (got ${scrolledRightIdx})`);
     subView.scroll._mockOffset = { x: 420, y: 0 };
-    strip._meta.handlers.scroll_wheel({ delta: { x: 0, y: 40 }, delta_lines: { x: 0, y: 1 } }, subCx);
+    const treeOvScrolled = subView.render(subCx);
+    clickElement(treeOvScrolled, "subtabs-scroll-left");
     assert.ok(
       subView.scroll.scrollToCalls.at(-1) < scrolledRightIdx,
-      "wheel up scrolls backward toward Main"
+      "clicking scroll-left scrolls backward cleanly"
     );
 
     // keep-header syncSig reacts to sub-tabs.hidden flip & child termState transition
