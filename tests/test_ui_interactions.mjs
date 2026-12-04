@@ -3066,7 +3066,6 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   }
 }
 
-<<<<<<< HEAD
 // --- (8b) keep-files viewer: drag_paths rows, indent detection, soft wrap, Markdown, Escape focus return ---
 {
   const repo = "/srv/repo";
@@ -3111,6 +3110,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const { view, cx } = mountView("keep-files");
     view.render(cx);
     await flushAsync();
+    let tree = view.render(cx);
 
     // File and folder rows are native drag sources carrying absolute paths and their machine.
     assert.deepEqual(plain(findById(tree, `files-row-:${repo}/a b.py`).node._meta.props.drag_paths), [
@@ -3382,6 +3382,28 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(L.resolveFileLink(remote("src/a.ts", null)), null, "relative remote link without cwd passes");
   assert.equal(L.resolveFileLink(remote("~/notes.md:4", null, { line: 4 }))?.path, "~/notes.md");
   assert.equal(L.resolveFileLink(remote("file://peer-a/srv/a%20b.ts"))?.path, "/srv/a b.ts");
+  assert.equal(
+    L.resolveFileLink(remote("file://other-host/srv/a.ts")),
+    null,
+    "remote file:// URI naming a different host passes"
+  );
+  assert.equal(
+    L.resolveFileLink(local({ kind: "file", raw: "file://other-host/w/a.ts", path: "/w/a.ts" })),
+    null,
+    "local file:// URI naming a foreign host passes"
+  );
+  assert.equal(
+    L.resolveFileLink(local({ kind: "file", raw: "file://localhost/w/a.ts", path: "/w/a.ts" }))?.path,
+    "/w/a.ts"
+  );
+  assert.deepEqual(L.splitLinkParentAndName("/work/report\\draft.txt"), {
+    parent: "/work",
+    name: "report\\draft.txt",
+  });
+  assert.deepEqual(L.splitLinkParentAndName("C:\\work\\draft.txt"), {
+    parent: "C:\\work",
+    name: "draft.txt",
+  });
   assert.equal(L.resolveFileLink(remote("assets/logo.png"))?.path, "/srv/app/assets/logo.png", "remote has no opener");
   assert.equal(L.resolveFileLink(remote("./src/a.ts"))?.path, "/srv/app/src/a.ts");
   assert.equal(L.resolveFileLink(remote("etc/hosts", "/"))?.path, "/etc/hosts", "root cwd joins without //");
@@ -3655,6 +3677,33 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     await flushAsync();
     assert.equal(view.machine, "peer-b", "drained tab switch updates machine to peer-b");
     assert.deepEqual(readMachines, [], "stale peer-a link must not read peer-b for its basename");
+
+    // POSIX filename with a literal backslash preserves exact path without converting \ to /.
+    const bsPath = `${tmpLinkDir}/report\\draft.txt`;
+    fs.writeFileSync(bsPath, "backslash ok\n");
+    host.spaces[0].machine = null;
+    host.spaces[0].folder = tmpLinkDir;
+    host.panes[0].cwd = tmpLinkDir;
+    const readPaths = [];
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.read") {
+        readPaths.push(params.path);
+      }
+      return realRpc(method, params);
+    };
+    host.shared.set("keep.fileLinkRequest", {
+      id: "req-posix-backslash",
+      at: Date.now(),
+      path: bsPath,
+      machine: null,
+      line: 1,
+    });
+    view.render(cx);
+    await flushAsync();
+    await flushAsync();
+    assert.equal(view.selectedFile, "report\\draft.txt");
+    assert.deepEqual(readPaths, [bsPath]);
+    assert.equal(view.editorState?.opts?.value, "backslash ok\n");
     host.spaces[0].machine = savedSpaceMachine;
     host.rpcHandler = realRpc;
     host.readTextFileImpl = async () => "line 1\nline 2";

@@ -160,17 +160,51 @@ export function stripLinkSuffix(raw: string): string {
   return withoutCoordinates(bare);
 }
 
-/** The decoded path of a `file:` URI, or null when `raw` is not one. */
-export function fileUriPath(raw: string): string | null {
+/** Parsed authority and decoded path of a `file:` URI, or null when `raw` is not one. */
+export function parseFileUri(raw: string): { host: string; path: string } | null {
   const m = /^file:(?:\/\/([^/]*))?(\/.*)?$/i.exec(raw);
   if (!m) return null;
+  const rawHost = m[1] || "";
   const spelled = (m[2] || "").replace(/[?#].*$/, "");
   if (!spelled) return null;
   try {
-    return decodeURIComponent(spelled);
+    return { host: decodeURIComponent(rawHost), path: decodeURIComponent(spelled) };
   } catch {
     return null;
   }
+}
+
+/** The decoded path of a `file:` URI, or null when `raw` is not one. */
+export function fileUriPath(raw: string): string | null {
+  return parseFileUri(raw)?.path ?? null;
+}
+
+function isAllowedFileUriHost(host: string, machine: string | null): boolean {
+  if (!host) return true;
+  const lower = host.toLowerCase();
+  if (lower === "localhost") return true;
+  return Boolean(machine && lower === machine.toLowerCase());
+}
+
+/**
+ * Splits a verified file path into parent folder and filename without mangling
+ * literal backslashes inside POSIX paths.
+ */
+export function splitLinkParentAndName(filePath: string): { parent: string; name: string } {
+  const isPosixAbs = filePath.startsWith("/") && !/^\/[a-zA-Z]:[\\/]/.test(filePath);
+  if (isPosixAbs) {
+    const idx = filePath.lastIndexOf("/");
+    return {
+      parent: idx <= 0 ? "/" : filePath.slice(0, idx),
+      name: filePath.slice(idx + 1),
+    };
+  }
+  const clean = filePath.replace(/[\\/]+$/, "");
+  const lastSlash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  if (lastSlash < 0) return { parent: "~", name: clean };
+  const parentRaw = clean.slice(0, lastSlash);
+  const parent = /^[a-zA-Z]:$/.test(parentRaw) ? `${parentRaw}/` : parentRaw || "/";
+  return { parent, name: clean.slice(lastSlash + 1) };
 }
 
 function isAbsoluteLike(p: string): boolean {
@@ -194,6 +228,10 @@ export function resolveFileLink(click: FileLinkClick): FileLinkTarget | null {
   const line = positiveInt(link.line);
   const column = line === null ? null : positiveInt(link.column);
 
+  const raw = typeof link.raw === "string" ? link.raw.trim() : "";
+  const fileUri = parseFileUri(raw);
+  if (fileUri && !isAllowedFileUriHost(fileUri.host, machine)) return null;
+
   let path: string | null;
   if (!machine) {
     // Herdr verified local paths; null means missing, unresolved or not UTF-8.
@@ -201,8 +239,7 @@ export function resolveFileLink(click: FileLinkClick): FileLinkTarget | null {
     if (path && line === null && SYSTEM_OPENER_EXTENSIONS.has(extensionOf(path))) return null;
   } else {
     // Remote paths arrive unresolved: Herdr cannot see that machine's disk.
-    const raw = typeof link.raw === "string" ? link.raw.trim() : "";
-    const spelled = fileUriPath(raw) ?? stripLinkSuffix(raw);
+    const spelled = fileUri?.path ?? stripLinkSuffix(raw);
     if (!spelled) return null;
     if (isAbsoluteLike(spelled)) {
       path = spelled;
@@ -214,8 +251,10 @@ export function resolveFileLink(click: FileLinkClick): FileLinkTarget | null {
   }
   if (!path) return null;
 
-  const dir = path.length > 1 && /[\\/]$/.test(path) && !/^[a-zA-Z]:[\\/]$/.test(path);
-  return { path: dir ? path.replace(/[\\/]+$/, "") : path, machine, line, column, dir };
+  const isPosixAbs = path.startsWith("/") && !/^\/[a-zA-Z]:[\\/]/.test(path);
+  const dir =
+    path.length > 1 && (isPosixAbs ? path.endsWith("/") : /[\\/]$/.test(path) && !/^[a-zA-Z]:[\\/]$/.test(path));
+  return { path: dir ? path.slice(0, -1) : path, machine, line, column, dir };
 }
 
 /** A pending request from shared state, or null when it is malformed or stale. */

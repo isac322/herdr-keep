@@ -47,7 +47,13 @@ import {
   isSidebarHidden,
   closeLeftSidebar,
 } from "../../src/keep_core.ts";
-import { FILE_LINK_REQUEST_KEY, readFileLinkRequest, formatLinkPlace, lineRevealRanges } from "../../src/keep_links.ts";
+import {
+  FILE_LINK_REQUEST_KEY,
+  readFileLinkRequest,
+  formatLinkPlace,
+  lineRevealRanges,
+  splitLinkParentAndName,
+} from "../../src/keep_links.ts";
 import type { FileLinkRequest } from "../../src/keep_links.ts";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 
@@ -512,11 +518,8 @@ export default class KeepFiles extends View {
       this._queuedDirOverride = null;
       await this.loadFiles(queuedDir, cx);
     }
-<<<<<<< HEAD
     this.resumePendingReload();
-=======
     return committed && !this._closed && this._navGen === myGen ? myGen : null;
->>>>>>> f54314a (fix(keep-files): guard link navigation across tab switches, stack layout, and install order)
   }
 
   async loadMore(cx: KeepCx | null = null): Promise<void> {
@@ -554,12 +557,13 @@ export default class KeepFiles extends View {
   async openPreview(
     name: string,
     cx: KeepCx,
-    place: { line: number; column: number | null } | null = null
+    place: { line: number; column: number | null } | null = null,
+    exactPath: string | null = null
   ): Promise<"dir" | undefined> {
     if (!this.cwd || !name || name.endsWith("/")) return;
     const reqCwd = this.cwd;
     const reqMachine = this.machine;
-    const full = childPath(reqCwd, name);
+    const full = exactPath || childPath(reqCwd, name);
     this.selectedFile = name;
     this.releasePreview();
     this.previewPlace = place;
@@ -669,8 +673,8 @@ export default class KeepFiles extends View {
       await this.loadFiles(req.path, cx);
       return;
     }
-    const name = req.path.split(/[\\/]/).pop() || "";
-    const linkGen = await this.loadFiles(parentDir(req.path), cx);
+    const { parent, name } = splitLinkParentAndName(req.path);
+    const linkGen = await this.loadFiles(parent, cx);
     // A failed listing still sets cwd, so the preview can fall back to reading the file itself;
     // bail if a tab switch or newer navigation drained a different listing during the wait.
     if (linkGen === null || !isCurrent() || this._navGen !== linkGen || !this.cwd || !name) return;
@@ -678,7 +682,7 @@ export default class KeepFiles extends View {
       await this.loadFiles(req.path, cx);
       return;
     }
-    const opened = await this.openPreview(name, cx, req.line ? { line: req.line, column: req.column } : null);
+    const opened = await this.openPreview(name, cx, req.line ? { line: req.line, column: req.column } : null, req.path);
     if (opened === "dir" && isCurrent() && this._navGen === linkGen && this.selectedFile === name) {
       this.selectedFile = null;
       this.releasePreview();
