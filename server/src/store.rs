@@ -1054,7 +1054,7 @@ impl Store {
             }
         }
         entries.retain(|e| !e.tids.is_empty());
-        if !failed.is_empty() {
+        if !entries.is_empty() {
             let mut front = Vec::with_capacity(entries.len());
             let mut back = Vec::new();
             for entry in entries {
@@ -1063,7 +1063,7 @@ impl Store {
                     && entry
                         .tids
                         .iter()
-                        .all(|tid| failed.contains(&(cid.clone(), tid.clone())))
+                        .any(|tid| failed.contains(&(cid.clone(), tid.clone())))
                 {
                     back.push(entry);
                 } else {

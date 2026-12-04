@@ -3669,10 +3669,19 @@ pub(crate) async fn flush_deferred_orphan_cleanups_batch(
         return OrphanFlushOutcome::Idle;
     }
     let snap = core_client.snapshot().await;
+    let has_matching = entries
+        .iter()
+        .any(|e| e.core_id.is_none() || e.core_id == snap.core_id);
+    if !has_matching {
+        return OrphanFlushOutcome::PendingWait;
+    }
     let Ok((observed_ver, referenced)) = core_client.referenced_doc_terminals_with_version().await
     else {
         return OrphanFlushOutcome::PendingWait;
     };
+    if core_client.snapshot().await.core_id != snap.core_id {
+        return OrphanFlushOutcome::PendingWait;
+    }
 
     let mut resolved: HashSet<(Option<String>, String)> = HashSet::new();
     let mut failed: HashSet<(Option<String>, String)> = HashSet::new();
@@ -3681,10 +3690,7 @@ pub(crate) async fn flush_deferred_orphan_cleanups_batch(
     let mut hit_batch_cap = false;
 
     'entries: for entry in entries {
-        if entry.core_id.is_some() && snap.core_id.is_some() && entry.core_id != snap.core_id {
-            for tid in entry.tids {
-                resolved.insert((entry.core_id.clone(), tid));
-            }
+        if entry.core_id.is_some() && entry.core_id != snap.core_id {
             continue;
         }
         let version_definitive = match entry.min_version {
@@ -8041,6 +8047,13 @@ mod tests {
         let reopened = Store::open(&db_path).unwrap();
         assert!(reopened.has_deferred_orphan_cleanups());
         assert_eq!(reopened.list_deferred_orphan_cleanups().unwrap().len(), 70);
+        // Nonmatching-Core entries stay untouched across flushes running against another Core.
+        assert_eq!(
+            flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 4).await,
+            OrphanFlushOutcome::PendingWait
+        );
+        assert_eq!(reopened.list_deferred_orphan_cleanups().unwrap().len(), 70);
+
         // Core B isolation: pruning resolved entries from core-a / core-10..core-79 must NEVER
         // delete an entry newly recorded for core-b (even with the same tid string).
         reopened
@@ -8150,55 +8163,57 @@ mod tests {
         {}
         assert!(!reopened.has_deferred_orphan_cleanups());
 
-        // Fair rotation across both single-scope and multi-scope entries when all 4 initial tids fail.
+        // Fair rotation when Scope 1 has 5 > max_terminals (4) with initial 4 failing, followed by Scope 2.
         {
             let mut st = mock.state.lock().unwrap();
             st.fail_rm_terminals.clear();
-            for i in 1..=4 {
-                let tid = format!("t-stuck-{i}");
+            for i in 1..=5 {
+                let tid = format!("t-s1-{i}");
                 st.terminals.insert(
                     tid.clone(),
                     json!({ "address": tid, "term_state": "running", "cwd": "/tmp" }),
                 );
-                st.fail_rm_terminals.insert(tid, "persistent error".into());
+                if i <= 4 {
+                    st.fail_rm_terminals.insert(tid, "persistent error".into());
+                }
             }
             st.terminals.insert(
-                "t-good-5".into(),
-                json!({ "address": "t-good-5", "term_state": "running", "cwd": "/tmp" }),
+                "t-s2-good".into(),
+                json!({ "address": "t-s2-good", "term_state": "running", "cwd": "/tmp" }),
             );
+            st.doc_version = 10;
         }
-        // Multi-scope: 4 separate failing scopes followed by a 5th removable scope (cap = 4).
-        for i in 1..=4 {
-            reopened
-                .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
-                    min_version: Some(i),
-                    core_id: None,
-                    tids: vec![format!("t-stuck-{i}")],
-                })
-                .unwrap();
-        }
+        reopened
+            .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                min_version: Some(1),
+                core_id: None,
+                tids: (1..=5).map(|i| format!("t-s1-{i}")).collect(),
+            })
+            .unwrap();
         reopened
             .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
                 min_version: None,
                 core_id: None,
-                tids: vec!["t-good-5".into()],
+                tids: vec!["t-s2-good".into()],
             })
             .unwrap();
-        // Also ensure Core version is > 4 so all 5 scopes are eligible immediately.
-        mock.state.lock().unwrap().doc_version = 10;
         assert_eq!(
             flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 4).await,
             OrphanFlushOutcome::PendingWait
+        );
+        assert!(
+            mock.state.lock().unwrap().terminals.contains_key("t-s1-5"),
+            "5th terminal in Scope 1 was skipped in pass 1 due to limit 4"
         );
         assert!(
             mock.state
                 .lock()
                 .unwrap()
                 .terminals
-                .contains_key("t-good-5"),
-            "5th terminal was skipped in pass 1 due to limit 4"
+                .contains_key("t-s2-good"),
+            "Scope 2 terminal was skipped in pass 1 due to limit 4"
         );
-        // Pass 2 must attempt rotated t-good-5 first and remove it even though 4 stuck tids exist!
+        // Pass 2 must prioritize rotated Scope 2 and Scope 1's unattempted 5th terminal!
         let outcome_pass2 = flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 4).await;
         assert_eq!(outcome_pass2, OrphanFlushOutcome::MoreReady);
         assert!(
@@ -8207,15 +8222,19 @@ mod tests {
                 .lock()
                 .unwrap()
                 .terminals
-                .contains_key("t-good-5"),
-            "rotated 5th terminal must be removed in pass 2 despite 4 stuck terminals"
+                .contains_key("t-s2-good"),
+            "Scope 2 must not be starved even though Scope 1 exceeded batch limit with failing tids"
+        );
+        assert!(
+            !mock.state.lock().unwrap().terminals.contains_key("t-s1-5"),
+            "5th unattempted terminal inside Scope 1 must also be reached in pass 2"
         );
         for i in 1..=4 {
             mock.state
                 .lock()
                 .unwrap()
                 .fail_rm_terminals
-                .insert(format!("t-stuck-{i}"), "not found".into());
+                .insert(format!("t-s1-{i}"), "not found".into());
         }
         while flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 4).await
             == OrphanFlushOutcome::MoreReady
