@@ -2271,11 +2271,12 @@ const NOT_WRITTEN_RPC_CODES = ["peer_offline", "daemon_offline", "connect_failed
 const SILENT_DROP_OUTBOX_ERR_CODES = new Set(["deleted", "thread_deleted"]);
 const SILENT_OUTBOX_METHODS = new Set(["thread.mark_seen", "thread.ack_dormant_pane"]);
 const MUTATION_RPC_OPTIONS = { _retried: true, timeoutMs: 20000 };
-const MAX_WS_MUTATIONS_PER_TARGET = 2;
 let _outboxSeq = 0;
 let _outboxFlushRunning = false;
 let _outboxFlushToken = 0;
 const OUTBOX_RECONCILE_DELAY_MS = 1500;
+let _settingsExpiryAt = Infinity;
+let _cancelSettingsExpiry: (() => void) | null = null;
 let _localStartAttemptedAt = 0;
 let _localStartInFlight = false;
 const _syncedMachines = new Set();
@@ -2306,6 +2307,53 @@ function touchTransientIdleTimer() {
 function clearOutboxReconcile(): void {
   _cancelOutboxReconcile?.();
   _cancelOutboxReconcile = null;
+}
+
+function unknownSettingsExpiry(entry: OutboxEntry): number {
+  if (entry.phase !== "sent-unknown" || !entry.method.startsWith("settings.")) return Infinity;
+  return entry.settingsCheckUntil ?? entry.createdAt + MUTATION_RPC_OPTIONS.timeoutMs;
+}
+
+function clearSettingsExpiry(): void {
+  _cancelSettingsExpiry?.();
+  _cancelSettingsExpiry = null;
+  _settingsExpiryAt = Infinity;
+}
+
+function scheduleSettingsExpiry(): void {
+  if (!_daemonSyncOwner) return;
+  let earliest = Infinity;
+  for (const entry of readRpcOutbox()) earliest = Math.min(earliest, unknownSettingsExpiry(entry));
+  if (earliest === _settingsExpiryAt) return;
+  clearSettingsExpiry();
+  if (!Number.isFinite(earliest)) return;
+  _settingsExpiryAt = earliest;
+  _cancelSettingsExpiry = scheduleSafeTimer(Math.max(1, earliest - Date.now()), () => {
+    _settingsExpiryAt = Infinity;
+    _cancelSettingsExpiry = null;
+    const now = Date.now();
+    const expiredTargets = new Set<string>();
+    let cancelledSnooze = false;
+    const queue = readRpcOutbox();
+    // Metadata FIFO only holds on the same connection, so expiry abandons the result and cancels dependent Snoozes.
+    const remaining = queue.filter((entry) => {
+      if (unknownSettingsExpiry(entry) <= now) {
+        expiredTargets.add(outboxScopeCore(entry));
+        return false;
+      }
+      if (!entry.phase && entry.method === "thread.snooze" && expiredTargets.has(outboxScopeCore(entry))) {
+        cancelledSnooze = true;
+        return false;
+      }
+      return true;
+    });
+    if (remaining.length !== queue.length) {
+      setShared(OUTBOX_SHARED_KEY, remaining);
+      showToast(t(cancelledSnooze ? "toast.snoozeSettingsUnconfirmed" : "toast.resultUnknown"));
+      flushDaemonRpcOutbox().catch(() => {});
+    }
+    scheduleSettingsExpiry();
+  });
 }
 
 function scheduleOutboxReconcile(): void {
@@ -2360,6 +2408,7 @@ interface OutboxEntry {
   dedupeKey: string | null;
   phase?: "handed-off" | "sent-unknown";
   owner?: string | null;
+  settingsCheckUntil?: number;
 }
 
 function readRpcOutbox(): OutboxEntry[] {
@@ -2449,12 +2498,21 @@ function outboxScopeCore(entry: OutboxEntry): string {
   return getDaemonPeers().find((peer) => peer.name === machine)?.core_id || machine;
 }
 
+function outboxWithUnknownResult(entry: OutboxEntry): OutboxEntry {
+  if (entry.method.startsWith("settings.")) {
+    const settingsCheckUntil = entry.settingsCheckUntil ?? Date.now() + MUTATION_RPC_OPTIONS.timeoutMs;
+    return { ...entry, phase: "sent-unknown", settingsCheckUntil };
+  }
+  return { ...entry, phase: "sent-unknown" };
+}
+
 function markOutboxPhase(entryId: string, phase: "handed-off" | "sent-unknown"): void {
   setShared(
     OUTBOX_SHARED_KEY,
-    readRpcOutbox().map((item) =>
-      item.id === entryId ? { ...item, phase, owner: phase === "handed-off" ? _headerSlotId : item.owner } : item
-    )
+    readRpcOutbox().map((item) => {
+      if (item.id !== entryId) return item;
+      return phase === "sent-unknown" ? outboxWithUnknownResult(item) : { ...item, phase, owner: _headerSlotId };
+    })
   );
 }
 
@@ -2621,7 +2679,10 @@ function reconcileSentUnknown(
     }
     return false;
   });
-  if (rest.length !== queue.length) setShared(OUTBOX_SHARED_KEY, rest);
+  if (rest.length !== queue.length) {
+    setShared(OUTBOX_SHARED_KEY, rest);
+    scheduleSettingsExpiry();
+  }
 
   const active = flight.filter((entry) => {
     if (entry.phase !== "sent-unknown" || entry.machine !== machine) return true;
@@ -2704,6 +2765,7 @@ async function dispatchOutboxEntry(
     }
     return false;
   } finally {
+    if (entry.method.startsWith("settings.")) scheduleSettingsExpiry();
     if (token !== _outboxFlushToken && shared(HEADER_OWNER_SHARED_KEY)) {
       if (_daemonSyncOwner) flushDaemonRpcOutbox().catch(() => {});
       else {
@@ -2748,7 +2810,6 @@ export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | nu
   const client = _daemonClient;
   const token = _outboxFlushToken;
   const inFlight = new Set<string>();
-  const activeByTarget = new Map<string, number>();
   _outboxFlushRunning = true;
   let flushed = 0;
   try {
@@ -2763,10 +2824,6 @@ export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | nu
         if (blocked.has(lane)) continue;
         blocked.add(lane);
         if (entry.phase || (entry.method === "thread.snooze" && earlierMeta.has(core))) continue;
-        const active = activeByTarget.get(core) ?? 0;
-        // The WS fallback has four slots; no one target may consume all of them.
-        if (!client._isTcp && active >= MAX_WS_MUTATIONS_PER_TARGET) continue;
-        activeByTarget.set(core, active + 1);
         inFlight.add(lane);
         void dispatchOutboxEntry(client, entry, token, cx)
           .then((ok) => {
@@ -2776,9 +2833,6 @@ export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | nu
           .catch(() => {})
           .finally(() => {
             inFlight.delete(lane);
-            const remaining = (activeByTarget.get(core) ?? 1) - 1;
-            if (remaining) activeByTarget.set(core, remaining);
-            else activeByTarget.delete(core);
             if (token === _outboxFlushToken) pokeOutboxFlush();
           });
       }
@@ -4114,6 +4168,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
   _pendingForceFullResync = false;
   clearOutboxReconcile();
   setSyncTimerProviderFromCx(cx);
+  scheduleSettingsExpiry();
   if (!_headerSlotId) {
     _headerSlotId = `herdr-keep-header-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   }
@@ -4291,12 +4346,13 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
     if (queue.some((entry) => losingReply(entry.phase, entry.owner))) {
       setShared(
         OUTBOX_SHARED_KEY,
-        queue.map((entry) => (losingReply(entry.phase, entry.owner) ? { ...entry, phase: "sent-unknown" } : entry))
+        queue.map((entry) => (losingReply(entry.phase, entry.owner) ? outboxWithUnknownResult(entry) : entry))
       );
     }
   }
   if (unsent.length) toastNotSent(unsent);
   clearOutboxReconcile();
+  clearSettingsExpiry();
   _cancelToastTimer?.();
   _cancelToastTimer = null;
   _toastScheduledId = null;

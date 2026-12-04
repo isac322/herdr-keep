@@ -6132,31 +6132,37 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   seedWorkspace();
 
   // F-29: keep-diff shows loading state and never drops refresh while loading
-  let resolveDiff;
+  const pendingDiffs = [];
   host.rpcHandler = async (method) => {
     if (method === "fs.diff") {
       return await new Promise((r) => {
-        resolveDiff = r;
+        pendingDiffs.push(r);
       });
     }
     return {};
   };
   host.wsMockActive = true;
   const { view: dfView, cx: dfCx } = mountView("keep-diff");
-  dfView.refresh(dfCx);
+  dfView.render(dfCx);
+  await flushAsync();
+  assert.equal(pendingDiffs.length, 1);
   const dfLoadingTxt = collectText(dfView.render(dfCx)).join(" ");
   assert.ok(
     dfLoadingTxt.includes(core.t("diff.loading")),
     "F-29: keep-diff shows diff.loading while initial RPC is in flight"
   );
   clickElement(dfView.render(dfCx), "diff-refresh"); // must re-issue without dropping!
-  resolveDiff?.({
-    cwd: "/tmp/alpha",
-    repoRoot: null,
-    statusLines: [" M a.js"],
-    diffLines: [{ kind: "+", text: "+a" }],
-    truncated: false,
-  });
+  await flushAsync();
+  assert.equal(pendingDiffs.length, 2, "F-29: refresh reaches the daemon while an earlier diff is in flight");
+  for (const resolve of pendingDiffs) {
+    resolve({
+      cwd: "/tmp/alpha",
+      repoRoot: null,
+      statusLines: [" M a.js"],
+      diffLines: [{ kind: "+", text: "+a" }],
+      truncated: false,
+    });
+  }
   await flushAsync();
   dfView.close?.();
   host.wsMockActive = false;

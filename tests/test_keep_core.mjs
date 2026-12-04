@@ -4056,6 +4056,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const prevPanesK = host.panes;
   const prevHandlerK = host.rpcHandler;
   const { coreQjs: coreOutbox } = loadQuickJsSandboxModules();
+  let fixedOutboxTime = null;
+  coreOutbox.__sandbox.Date = class extends Date {
+    static now() {
+      return fixedOutboxTime ?? Date.now();
+    }
+  };
   try {
     host.shared.clear();
     let resolveSleepToast = null;
@@ -4175,6 +4181,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
       if (method === "settings.update" && failMode === "settings_timeout") {
         throw Object.assign(new Error("Lost settings reply"), { code: "timeout" });
+      }
+      if (method === "settings.update" && failMode === "settings_legacy") {
+        throw Object.assign(new Error("Old hub returned target_offline"), { code: "target_offline" });
       }
       if (method === "thread.settle" && params.tab_id.startsWith("saturated-")) {
         return new Promise((resolve) => {
@@ -4481,6 +4490,46 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "confirmed settings release dependent Snooze without resending settings"
     );
     assert.equal(seenMethods.filter(({ method }) => method === "settings.update").length, 1);
+
+    fixedOutboxTime = Date.now();
+    failMode = "settings_legacy";
+    seenMethods.length = 0;
+    coreOutbox.clearToast();
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false });
+    coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+    await nextTurn();
+    await deliverResultProbes();
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: true });
+    await nextTurn();
+    assert.equal(seenMethods.filter(({ method }) => method === "settings.update").length, 1);
+    assert.equal(seenMethods.filter(({ method }) => method === "thread.snooze").length, 0);
+    assert.ok(coreOutbox.getState().threads[laneA].snoozedUntil, "dependent Snooze stays visibly pending");
+    assert.equal(rpcDeadlines.size, 1, "uncertain settings has a bounded deadline");
+    const [expireSettings] = rpcDeadlines;
+    rpcDeadlines.delete(expireSettings);
+    fixedOutboxTime += 20_001;
+    failMode = "ok";
+    expireSettings();
+    await nextTurn();
+    assert.equal(coreOutbox.getState().ui.checkingResult, false);
+    assert.equal(coreOutbox.getState().threads[laneA].snoozedUntil ?? null, null, "cancelled Snooze clears its marker");
+    assert.equal(
+      coreOutbox.getState().ui.toast?.message,
+      "Snooze not sent: the settings change could not be confirmed."
+    );
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "thread.snooze").length,
+      0,
+      "never send on the old settings"
+    );
+    assert.deepEqual(
+      seenMethods
+        .filter(({ method }) => method === "settings.update")
+        .map(({ params }) => params.patch.unloadSnoozedWhenIdle),
+      [false, true],
+      "later settings correction proceeds without replaying the abandoned write"
+    );
+    fixedOutboxTime = null;
     targetedSnapshots.clear();
     // Restore the two thread fixtures used by the remaining timeout checks.
     host._activeWsPush?.(remoteSnapshot(false));
@@ -6000,6 +6049,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   // Verify WS slot-admission timeout does not invalidate a healthy socket holding 4 slow RPCs
   {
     const slotWsQueue = [];
+    const heldPeerFrames = [];
     let slotWsWaiter = null;
     const slotWsPush = (obj) => {
       const raw = JSON.stringify(obj);
@@ -6028,6 +6078,10 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               local_core_id: "c-slot",
             });
           } else if (parsed.type === "req") {
+            if (parsed.params.machine === "slow-peer" || parsed.params.target_core === "slow-core") {
+              heldPeerFrames.push(parsed);
+              return;
+            }
             const delay = parsed.method === "slow.op" ? 120 : 5;
             setTimeout(() => slotWsPush({ type: "res", id: parsed.id, ok: true, result: { ok: true } }), delay);
           }
@@ -6037,7 +6091,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       autoReconnect: false,
     });
     await slotClient.connect({ timeoutMs: 2000 });
-    const slowReqs = Array.from({ length: 4 }, (_, i) => slotClient.request("slow.op", { i }, { timeoutMs: 1000 }));
+    const slowReqs = Array.from({ length: 4 }, (_, i) =>
+      slotClient.request("slow.op", { i, machine: i < 2 ? "slot-a" : "slot-b" }, { timeoutMs: 1000 })
+    );
     const queuedShort = slotClient.request("queued.op", {}, { timeoutMs: 25 }).catch((e) => e);
     const shortErr = await queuedShort;
     assert.equal(shortErr?.code, "timeout");
@@ -6053,9 +6109,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         healthPingErr = err;
         throw err;
       });
-    const holdThree = Array.from({ length: 3 }, (_, i) => slotClient.request("slow.op", { i }, { timeoutMs: 1000 }));
-    const shortInflight = slotClient.request("slow.op", { short: true }, { timeoutMs: 25 }).catch((e) => e);
-    const queuedFifth = slotClient.request("slow.op", { fifth: true }, { timeoutMs: 1000 });
+    const holdThree = Array.from({ length: 3 }, (_, i) =>
+      slotClient.request("slow.op", { i, machine: i < 2 ? "slot-a" : "slot-b" }, { timeoutMs: 1000 })
+    );
+    const shortInflight = slotClient.request("slow.op", { machine: "slot-b" }, { timeoutMs: 25 }).catch((e) => e);
+    const queuedFifth = slotClient.request("slow.op", { machine: "slot-b" }, { timeoutMs: 1000 });
     const inflightTimeoutErr = await shortInflight;
     assert.equal(inflightTimeoutErr?.code, "timeout");
     assert.notEqual(inflightTimeoutErr?.isSlotAdmissionTimeout, true);
@@ -6064,6 +6122,35 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(healthPingErr?.isSlotAdmissionTimeout, true, "health ping carries isSlotAdmissionTimeout");
     assert.equal(slotClient.isConnected(), true, "health ping slot timeout never invalidates healthy socket");
     await Promise.all([...holdThree, queuedFifth]);
+
+    slotWsPush({
+      type: "event",
+      event: "peer.status",
+      core_id: "slow-core",
+      data: { name: "slow-peer", core_id: "slow-core" },
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    const stalled = [
+      slotClient.resumeThread("slow-a", null, "slow-peer"),
+      slotClient.unloadThread("slow-b", false, { targetCore: "slow-core" }),
+      slotClient.request("fs.stat", { machine: "slow-peer", path: "/" }),
+      slotClient.request("cleanup.run", { machine: "slow-peer" }),
+    ];
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(
+      heldPeerFrames.map(({ method }) => method),
+      ["thread.resume", "thread.unload"]
+    );
+    await slotClient.request("thread.settle", { tab_id: "local", settled: true }, { timeoutMs: 100 });
+    await slotClient.request("fs.stat", { machine: "quick-peer", path: "/" }, { timeoutMs: 100 });
+    for (const frame of heldPeerFrames.slice()) slotWsPush({ type: "res", id: frame.id, ok: true, result: {} });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(
+      heldPeerFrames.slice(2).map(({ method }) => method),
+      ["fs.stat", "cleanup.run"]
+    );
+    for (const frame of heldPeerFrames.slice(2)) slotWsPush({ type: "res", id: frame.id, ok: true, result: {} });
+    await Promise.all(stalled);
     await slotClient.disconnect();
   }
 
