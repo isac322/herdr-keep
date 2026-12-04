@@ -2992,13 +2992,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.rpcHandler = async () => ({ error: "remote read failed" });
     raceView.machine = "peer-a";
     raceView.cwd = "/srv/a";
-    raceView.rootKey = "peer-a::/srv/a";
+    raceView.rootKey = "@peer-a::/srv/a";
     const firstPromise = raceView.openPreview("same.ts", raceCx);
     await flushAsync();
     // User switches root & opens same filename before fallback 1 resolves
     raceView.machine = null;
     raceView.cwd = tmpFilesDir;
-    raceView.rootKey = `local::${tmpFilesDir}`;
+    raceView.rootKey = `::${tmpFilesDir}`;
     await raceView.openPreview("same.ts", raceCx);
     assert.ok(raceView.editorState, "new preview EditorState created");
     const preStaleCreated = stats.editorCreated;
@@ -3028,7 +3028,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     [`${repo}/tabs.go`]: "func f() {\n\tif x {\n\t\treturn\n\t}\n}\n",
     [`${repo}/plain.txt`]: "no indentation here\n",
     [`${repo}/deref.c`]:
-      "/*\n * Doc.\n *\n * More.\n */\nint g; /* inline\n * a\n * b\n */ // see /* not a block\nvoid f(int *ptr) {\n    * ptr = 0;\n}\n",
+      '/*\n * Doc.\n *\n * More.\n */\nint g; /* inline\n * a\n * b\n */ // see /* not a block\nchar *u = "http://x"; /* real\n * c\n * d\n */\nvoid f(int *ptr) {\n    * ptr = 0;\n}\n',
     [`${repo}/README.md`]: "# Title\n\n![badge](https://example.com/b.svg)\n",
     [`${repo}/huge.md`]: `# Big\n\n${"x".repeat(200001)}`,
     // 70,000 Hangul syllables: under the limit in UTF-16 units, over it in UTF-8 bytes.
@@ -3092,6 +3092,19 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     }
     view.machine = null;
 
+    // Cached local rows stop dragging as soon as the active workspace is a peer named `local`.
+    const savedLoc = view.activeLoc;
+    view.activeLoc = () => ({ cwd: repo, on: "local" });
+    tree = view.render(cx);
+    assert.equal(
+      findById(tree, `files-row-:${repo}/README.md`).node?._meta.props.drag_paths,
+      undefined,
+      "local rows under a `local`-named peer workspace are not drag sources"
+    );
+    await flushAsync();
+    view.activeLoc = savedLoc;
+    await view.loadFiles(null, cx);
+
     // A machine switch publishes the new machine only with its listing, never on the old rows.
     let releaseListing;
     host.rpcHandler = async (method) => {
@@ -3144,7 +3157,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.deepEqual(
       view.editorState.calls,
       [["set_tab_size", 4, false]],
-      "lines inside /* */ blocks (also inline-opened) are skipped, but a `* ptr` statement counts as code"
+      "lines inside /* */ blocks (inline-opened too, quotes respected) are skipped; `* ptr` counts as code"
     );
     await view.openPreview("plain.txt", cx);
 

@@ -90,6 +90,11 @@ function listingMatchesMachine(machine: string | null): boolean {
   return m !== "local" && m !== "all";
 }
 
+/** Root identity of a listing. This computer has no name, so a peer literally named `local` gets its own key. */
+function rootKeyFor(machine: string | null, cwd: string | null): string {
+  return `${machine ? `@${machine}` : ""}::${cwd || ""}`;
+}
+
 /** UTF-8 size of `text`, counted only until it passes `cap`. */
 function utf8Size(text: string, cap: number): number {
   let bytes = 0;
@@ -125,7 +130,9 @@ function detectIndent(text: string): { size: number; hardTabs: boolean } {
     // Lines that start inside a /* */ block sit wherever the comment style puts them, not on the
     // code indent. One pass over the line tracks openers and closers, including inline ones.
     const startsInComment = inComment;
-    for (let k = i; k < end - 1; k++) {
+    // Quotes are tracked per line so a "//" or "/*" inside a string literal is not a delimiter.
+    let quote = 0;
+    for (let k = i; k < end; k++) {
       const a = text.charCodeAt(k);
       const b = text.charCodeAt(k + 1);
       if (inComment) {
@@ -133,6 +140,12 @@ function detectIndent(text: string): { size: number; hardTabs: boolean } {
           inComment = false; // "*/"
           k++;
         }
+      } else if (quote) {
+        if (a === 92)
+          k++; // backslash escape
+        else if (a === quote) quote = 0;
+      } else if (a === 34 || a === 39 || a === 96) {
+        quote = a; // ", ', `
       } else if (a === 47 && b === 47) {
         break; // "//": the rest of the line is a line comment
       } else if (a === 47 && b === 42) {
@@ -371,7 +384,7 @@ export default class KeepFiles extends View {
       return;
     }
     const loc = this.activeLoc();
-    const newRootKey = `${loc.on || "local"}::${loc.cwd || ""}`;
+    const newRootKey = rootKeyFor(loc.on, loc.cwd);
     if (!dirOverride && this.rootKey !== newRootKey) {
       this.selectedFile = null;
       this.releasePreview();
@@ -528,7 +541,7 @@ export default class KeepFiles extends View {
     }
 
     const { cwd, on } = this.activeLoc();
-    const k = `${on || "local"}::${cwd || ""}`;
+    const k = rootKeyFor(on, cwd);
     if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
       this.wasVisible = true;
       this._pendingRootKey = k;
@@ -700,7 +713,7 @@ export default class KeepFiles extends View {
                             h_flex()
                               // The source is part of the identity, so a press on an old row never drags a new listing's path.
                               .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
-                              .when(listingMatchesMachine(this.machine), (el) =>
+                              .when(listingMatchesMachine(this.machine) && listingMatchesMachine(on), (el) =>
                                 el.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
                               )
                               .w_full()
