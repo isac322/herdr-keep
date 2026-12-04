@@ -62,6 +62,7 @@ import {
   syncToastTimer,
   syncSessionNotices,
   syncHostChrome,
+  resolveFocusedTab,
   sweepUiFlightHints,
   markTabSeen,
   dismissWokeOnNewTurn,
@@ -308,8 +309,11 @@ export default class KeepHeader extends View {
       const fTrack = shared("keep.focusTrack") as Record<string, any> | null;
       const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
       const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
+      const resolvedFocusTabId = resolveFocusedTab(f, allSpaces).tabId || "";
       const syncSig = [
+        f?.space || "",
         f?.tab || "",
+        resolvedFocusTabId,
         f?.shown || "",
         w?.active !== false ? "active" : "inactive",
         subTabsNode ? (subTabsNode.hidden ? "1" : "0") : "none",
@@ -324,7 +328,7 @@ export default class KeepHeader extends View {
         allSpaces
           .map(
             (x) =>
-              `${x.id}:${x.name}:${(x.tabs || []).map((tb) => `${tb.id}:${tb.settled ? 1 : 0}:${tb.active ? 1 : 0}`).join(",")}`
+              `${x.id}:${x.active ? 1 : 0}:${x.name}:${(x.tabs || []).map((tb) => `${tb.id}:${tb.settled ? 1 : 0}:${tb.active ? 1 : 0}`).join(",")}`
           )
           .join(";"),
         allPanes.map((p) => `${p.pane}:${p.tab}:${p.terminal || ""}:${p.mod || ""}`).join(";"),

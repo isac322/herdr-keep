@@ -255,8 +255,8 @@ export default class KeepSubtabs extends View {
       this.scroll?.scroll_to_item(0);
     }
 
-    const POST_SCROLL_DELAYS_MS = [16, 32, 48] as const;
-    const schedulePostScrollRefresh = (baselineOffX: number, attemptIdx = 0): void => {
+    const POST_SCROLL_DELAYS_MS = [16, 32, 64, 128, 256, 512] as const;
+    const schedulePostScrollRefresh = (baselineOffX: number, attemptIdx = 0, settleOnStop = false): void => {
       if (!this._scope || attemptIdx >= POST_SCROLL_DELAYS_MS.length) return;
       this._cancelWheelRefresh?.();
       this._cancelWheelRefresh = this._scope.after(POST_SCROLL_DELAYS_MS[attemptIdx], () => {
@@ -268,8 +268,10 @@ export default class KeepSubtabs extends View {
           this._lastOverflowSig = nextM.sig;
           this._scope?.notify();
         }
-        if (Math.abs(nextM.offX - baselineOffX) <= 0.5 && attemptIdx + 1 < POST_SCROLL_DELAYS_MS.length) {
-          schedulePostScrollRefresh(baselineOffX, attemptIdx + 1);
+        const offsetMoved = Math.abs(nextM.offX - baselineOffX) > 0.5;
+        const shouldContinue = settleOnStop ? offsetMoved || attemptIdx === 0 : !offsetMoved;
+        if (shouldContinue && attemptIdx + 1 < POST_SCROLL_DELAYS_MS.length) {
+          schedulePostScrollRefresh(nextM.offX, attemptIdx + 1, settleOnStop);
         }
       });
     };
@@ -395,6 +397,9 @@ export default class KeepSubtabs extends View {
           .h_full()
           .items_center()
           .on_size_change(onSlotSize)
+          .on_hover((isOver, c2) => {
+            if (isOver) notifyIfOverflowChanged(null, c2);
+          })
           .child(
             (ov.showScrollbar
               ? h_flex().id("keep-subtabs-strip").overflow_x_scrollbar()
@@ -417,7 +422,7 @@ export default class KeepSubtabs extends View {
                 if (!primary) return;
                 const m = computeOverflowMetrics();
                 if (Math.abs(dx) > Math.abs(dy) && m.contW > 0) {
-                  if (m.overflowing) schedulePostScrollRefresh(m.offX);
+                  if (m.overflowing) schedulePostScrollRefresh(m.offX, 0, true);
                   return;
                 }
                 if (totalItems <= 1) return;
@@ -439,31 +444,10 @@ export default class KeepSubtabs extends View {
                   const active = shownAddr === child.address;
                   const hovered = this._hoveredChildAddr === child.address;
 
-                  return h_flex()
-                    .id(`subtab-child-${idx}`)
-                    .h_full()
-                    .px(10)
-                    .gap(0)
+                  return div()
+                    .id(`subtab-slot-${tab.id}::${child.address}`)
                     .flex_none()
-                    .items_center()
-                    .bg(active ? c.raised : c.chrome)
-                    .border_b(2)
-                    .border_color(active ? c.accent : TRANSPARENT)
-                    .cursor_pointer()
-                    .hover((sh) => {
-                      if (!active) sh.bg(c.hover);
-                    })
-                    .on_hover((isOver, c2) => {
-                      if (isOver) {
-                        if (this._hoveredChildAddr !== child.address) {
-                          this._hoveredChildAddr = child.address;
-                          c2?.notify?.();
-                        }
-                      } else if (this._hoveredChildAddr === child.address) {
-                        this._hoveredChildAddr = null;
-                        c2?.notify?.();
-                      }
-                    })
+                    .h_full()
                     .on_size_change((sz, c2) => {
                       if (!sz || sz.width <= 0) return;
                       const zoom = Number(hostSettings?.()?.zoom) || 1;
@@ -473,95 +457,122 @@ export default class KeepSubtabs extends View {
                         notifyIfOverflowChanged(null, c2);
                       }
                     })
-                    .on_click(() => showSubAgent(tab.id, child.address))
                     .child(
                       h_flex()
-                        .gap(6)
+                        .id(`subtab-child-${idx}`)
+                        .h_full()
+                        .px(10)
+                        .gap(0)
+                        .flex_none()
                         .items_center()
-                        .flex_none()
-                        .child(statusDot(c, child.status))
-                        .child(
-                          flexTruncateText(label, {
-                            size: UI.fsMeta,
-                            weight: active ? "semibold" : "medium",
-                            color: active ? c.fg : c.muted,
-                            flex: false,
-                            maxW: 138,
-                          })
-                        )
-                        .when(Boolean(contextText), (el) =>
-                          el.child(
-                            h_flex()
-                              .gap(3)
-                              .items_center()
-                              .flex_none()
-                              .child(
-                                svg(I("git-branch"))
-                                  .w(11)
-                                  .h(11)
-                                  .flex_none()
-                                  .text_color(active ? c.muted : c.dim)
-                              )
-                              .child(
-                                flexTruncateText(contextText!, {
-                                  size: 11,
-                                  weight: "normal",
-                                  color: active ? c.muted : c.dim,
-                                  flex: false,
-                                  maxW: 96,
-                                })
-                              )
-                          )
-                        )
-                    )
-                    .child(
-                      div()
-                        .id(`subtab-actions-reveal-${child.address}`)
-                        .flex_none()
-                        .min_w(0)
-                        .h(18)
-                        .w(hovered ? 44 : 0)
-                        .opacity(hovered ? 1 : 0)
-                        .overflow_hidden()
-                        .spring("width", { response: 150, damping: 1 })
-                        .transition("opacity", { duration: 110, easing: "ease-out" })
+                        .bg(active ? c.raised : c.chrome)
+                        .border_b(2)
+                        .border_color(active ? c.accent : TRANSPARENT)
+                        .cursor_pointer()
+                        .hover((sh) => {
+                          if (!active) sh.bg(c.hover);
+                        })
+                        .on_hover((isOver, c2) => {
+                          if (isOver) {
+                            if (this._hoveredChildAddr !== child.address) {
+                              this._hoveredChildAddr = child.address;
+                              c2?.notify?.();
+                            }
+                          } else if (this._hoveredChildAddr === child.address) {
+                            this._hoveredChildAddr = null;
+                            c2?.notify?.();
+                          }
+                        })
+                        .on_click(() => showSubAgent(tab.id, child.address))
                         .child(
                           h_flex()
-                            .id(`subtab-actions-${idx}`)
-                            .w(44)
-                            .h(18)
-                            .pl(6)
-                            .flex_none()
+                            .gap(6)
                             .items_center()
-                            .justify_end()
-                            .gap(2)
+                            .flex_none()
+                            .child(statusDot(c, child.status))
                             .child(
-                              zedIconBtn(c, {
-                                id: `subtab-detach-${idx}`,
-                                icon: "arrow-up-right",
-                                tip: t("subtabs.detachTip"),
-                                size: 18,
-                                iconSize: 11,
-                                onClick: () => {
-                                  if (this._hoveredChildAddr === child.address) {
-                                    detachChild(tab.id, child.address);
-                                  }
-                                },
+                              flexTruncateText(label, {
+                                size: UI.fsMeta,
+                                weight: active ? "semibold" : "medium",
+                                color: active ? c.fg : c.muted,
+                                flex: false,
+                                maxW: 138,
                               })
                             )
+                            .when(Boolean(contextText), (el) =>
+                              el.child(
+                                h_flex()
+                                  .gap(3)
+                                  .items_center()
+                                  .flex_none()
+                                  .child(
+                                    svg(I("git-branch"))
+                                      .w(11)
+                                      .h(11)
+                                      .flex_none()
+                                      .text_color(active ? c.muted : c.dim)
+                                  )
+                                  .child(
+                                    flexTruncateText(contextText!, {
+                                      size: 11,
+                                      weight: "normal",
+                                      color: active ? c.muted : c.dim,
+                                      flex: false,
+                                      maxW: 96,
+                                    })
+                                  )
+                              )
+                            )
+                        )
+                        .child(
+                          div()
+                            .id(`subtab-actions-reveal-${child.address}`)
+                            .flex_none()
+                            .min_w(0)
+                            .h(18)
+                            .w(hovered ? 44 : 0)
+                            .opacity(hovered ? 1 : 0)
+                            .overflow_hidden()
+                            .spring("width", { response: 150, damping: 1 })
+                            .transition("opacity", { duration: 110, easing: "ease-out" })
                             .child(
-                              zedIconBtn(c, {
-                                id: `subtab-kill-${idx}`,
-                                icon: "x",
-                                tip: t("subtabs.killTip"),
-                                size: 18,
-                                iconSize: 11,
-                                onClick: () => {
-                                  if (this._hoveredChildAddr === child.address) {
-                                    killChild(tab.id, child.address);
-                                  }
-                                },
-                              })
+                              h_flex()
+                                .id(`subtab-actions-${idx}`)
+                                .w(44)
+                                .h(18)
+                                .pl(6)
+                                .flex_none()
+                                .items_center()
+                                .justify_end()
+                                .gap(2)
+                                .child(
+                                  zedIconBtn(c, {
+                                    id: `subtab-detach-${idx}`,
+                                    icon: "arrow-up-right",
+                                    tip: t("subtabs.detachTip"),
+                                    size: 18,
+                                    iconSize: 11,
+                                    onClick: () => {
+                                      if (this._hoveredChildAddr === child.address) {
+                                        detachChild(tab.id, child.address);
+                                      }
+                                    },
+                                  })
+                                )
+                                .child(
+                                  zedIconBtn(c, {
+                                    id: `subtab-kill-${idx}`,
+                                    icon: "x",
+                                    tip: t("subtabs.killTip"),
+                                    size: 18,
+                                    iconSize: 11,
+                                    onClick: () => {
+                                      if (this._hoveredChildAddr === child.address) {
+                                        killChild(tab.id, child.address);
+                                      }
+                                    },
+                                  })
+                                )
                             )
                         )
                     );
@@ -606,7 +617,8 @@ export default class KeepSubtabs extends View {
                     quiet: !ov.canScrollLeft,
                     disabled: !ov.canScrollLeft,
                     onClick: (_ev, c2) => {
-                      if (ov.canScrollLeft) stepScroll(-1, c2);
+                      if (computeOverflowMetrics().canScrollLeft) stepScroll(-1, c2);
+                      else notifyIfOverflowChanged(null, c2);
                     },
                   })
                 )
@@ -620,7 +632,8 @@ export default class KeepSubtabs extends View {
                     quiet: !ov.canScrollRight,
                     disabled: !ov.canScrollRight,
                     onClick: (_ev, c2) => {
-                      if (ov.canScrollRight) stepScroll(1, c2);
+                      if (computeOverflowMetrics().canScrollRight) stepScroll(1, c2);
+                      else notifyIfOverflowChanged(null, c2);
                     },
                   })
                 )
