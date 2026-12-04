@@ -1548,9 +1548,6 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
-                    self.publish_local_live_views(&core_id).await;
-                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => {
@@ -1582,9 +1579,6 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
-                    self.publish_local_live_views(&core_id).await;
-                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkSeen {
@@ -1632,6 +1626,7 @@ impl Hub {
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 if self.live_forest.write().await.clear_recent_failed(&tab_id) {
                     self.publish_local_live_views(&core_id).await;
+                    self.scheduler_notify.notify_one();
                 }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
@@ -1695,9 +1690,6 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
-                    self.publish_local_live_views(&core_id).await;
-                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadArchive {

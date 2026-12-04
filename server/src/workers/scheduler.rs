@@ -786,6 +786,7 @@ pub async fn run_storage_cleanup(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn evaluate_deadlines_with_ctx(
     store: &Store,
     core_client: &CoreClient,
@@ -793,6 +794,7 @@ pub async fn evaluate_deadlines_with_ctx(
     core_id: &str,
     app_home: &Path,
     tab_locks: &TabLockRegistry,
+    forest: &tokio::sync::RwLock<LiveTerminalForest>,
     shared_ctx: Option<DeadlineEvalCtx>,
 ) -> Option<i64> {
     let span = tracing::info_span!(
@@ -957,7 +959,9 @@ pub async fn evaluate_deadlines_with_ctx(
                 // lock) or a PR the poller saw reopen (its writes take it too), so decide on PRs only from the
                 // tab's rows re-read under the lock: a PR settle needs them all still finished, and an inactive
                 // settle that keeps threads with an open PR needs none open.
-                let tab_summary = if pr_settle_reason.is_some() || (days_settle_due && keep_prs) {
+                let can_auto_settle = (pr_settle_reason.is_some() || days_settle_due)
+                    && !forest.read().await.has_pending_child_failure(&tab.id);
+                let tab_summary = if can_auto_settle && (pr_settle_reason.is_some() || keep_prs) {
                     let rows: Vec<_> = store
                         .list_pending_prs()
                         .unwrap_or_default()
@@ -973,8 +977,9 @@ pub async fn evaluate_deadlines_with_ctx(
                 } else {
                     None
                 };
-                let days_settle_due =
-                    days_settle_due && !(keep_prs && tab_summary.as_ref().is_some_and(|p| p.open));
+                let days_settle_due = can_auto_settle
+                    && days_settle_due
+                    && !(keep_prs && tab_summary.as_ref().is_some_and(|p| p.open));
 
                 // 1. Wake snoozed threads (+ atomic CompoundResume on F-05 if unloaded & autoResumeOnUnsettle).
                 if let Some(until) = cur_m.snoozed_until {
@@ -1439,6 +1444,7 @@ pub fn spawn_background_loop(
                     &cid,
                     &app_home,
                     &tab_locks,
+                    &forest,
                     outcome.shared_ctx,
                 )
                 .await;
@@ -1725,6 +1731,7 @@ mod tests {
             "core-test",
             dir.path(),
             &tab_locks,
+            &Default::default(),
             None,
         )
         .await;
@@ -2297,6 +2304,7 @@ mod tests {
             "core-test",
             dir.path(),
             &tab_locks,
+            &Default::default(),
             None,
         )
         .await;
@@ -2509,6 +2517,8 @@ mod tests {
                         "labels": { "keep.push.1-1-0": push_label, "keep.agent": "claude" } }),
                 json!({ "address": "t-busy", "status": "working", "term_state": "live", "cwd": "/tmp/demo" }),
                 json!({ "address": "t-mixed", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-agent-fail", "parent": "t-own", "state": "finished", "exit_code": 1,
+                        "program": { "key": "claude", "agent": true } }),
             ],
         );
         core_client.refresh_all().await.unwrap();
@@ -2630,6 +2640,15 @@ mod tests {
         resolve("tb-busy", "feat-busy", 8, "MERGED");
         resolve("tb-mixed", "feat-a", 9, "MERGED");
         resolve("tb-mixed", "feat-b", 10, "OPEN");
+        let mut pending_forest = LiveTerminalForest::default();
+        pending_forest.rebuild(
+            &snap,
+            &store.list_threads().unwrap(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now,
+        );
+        let forest = tokio::sync::RwLock::new(pending_forest);
 
         let eval = || {
             evaluate_deadlines_with_ctx(
@@ -2639,6 +2658,7 @@ mod tests {
                 "core-test",
                 dir.path(),
                 &tab_locks,
+                &forest,
                 None,
             )
         };
@@ -2650,6 +2670,14 @@ mod tests {
                 .filter(|r| r.tab_id == tab && !r.is_consumed())
                 .count()
         };
+        eval().await;
+        assert!(!store.get_thread("tb-own").unwrap().unwrap().settled);
+        assert_eq!(
+            pending_of("tb-own"),
+            1,
+            "pending child failure defers PR settlement"
+        );
+        assert!(forest.write().await.clear_recent_failed("tb-own"));
         eval().await;
 
         assert!(!store.get_thread("tb-guess").unwrap().unwrap().settled);
@@ -2783,6 +2811,7 @@ mod tests {
             "core-test",
             dir.path(),
             &TabLockRegistry::new(),
+            &Default::default(),
             None,
         )
         .await;

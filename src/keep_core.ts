@@ -3067,6 +3067,12 @@ function isSparseLiveViewWorthKeeping(view: any): boolean {
   return false;
 }
 
+function normalizeChildAddress<T extends ChildAgentRef>(child: T, machine: string) {
+  const address = child?.address;
+  if (typeof address !== "string" || !address) return child;
+  return { ...child, address: remoteScopedTabKey(machine, address), wireAddress: address };
+}
+
 function normalizeLiveViewsMap(
   rawMap: Record<string, any> | null | undefined,
   isLocal: boolean,
@@ -3082,6 +3088,20 @@ function normalizeLiveViewsMap(
       ...view,
       tabId: tabKey,
       machine: isLocal ? (view.machine ?? null) : (view.machine ?? mAlias),
+      ...(!isLocal &&
+        mAlias && {
+          ...(view.children?.items && {
+            children: {
+              ...view.children,
+              items: view.children.items.map((child: ChildAgentRef) => normalizeChildAddress(child, mAlias)),
+            },
+          }),
+          ...(view.recentFailedChildren && {
+            recentFailedChildren: view.recentFailedChildren.map((child: ChildAgentRef) =>
+              normalizeChildAddress(child, mAlias)
+            ),
+          }),
+        }),
     };
   }
   return out;
@@ -3646,9 +3666,11 @@ async function syncSnapshotFromDaemon(
 
 export function markTabSeen(tabId: string | null | undefined, seenTurn = 0): void {
   if (!tabId || (typeof checking === "function" && checking())) return;
-  const meta = getState().threads?.[tabId];
+  const st = getState();
+  const meta = st.threads?.[tabId];
   const nextSeen = Math.max(Number(seenTurn) || 0, meta?.lastTurn || 0);
-  if (!meta?.unread && (meta?.seenTurn || 0) >= nextSeen) return;
+  const hasFailedChild = (getEffectiveThreadView(tabId, st)?.children?.failed || 0) > 0;
+  if (!hasFailedChild && !meta?.unread && (meta?.seenTurn || 0) >= nextSeen) return;
   const m = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.mark_seen",
@@ -4348,7 +4370,7 @@ const ATTENTION_LIVE_STATUSES: Record<string, true> = {
   plan_ready: true,
 };
 
-type ChildAgentRef = { address?: string; status?: string } | null | undefined;
+type ChildAgentRef = { address?: string; status?: string; termState?: string; wireAddress?: string } | null | undefined;
 
 const SESSION_TOAST_KEY: Record<SessionToastStatus, string> = {
   approve: "toast.status.approve",
@@ -4500,10 +4522,13 @@ export function diffSessionNotices(
     if (meta?.archivedAt != null) {
       sig = "";
     } else if (childStatus) {
-      const pool = [...(view.children?.items || []), ...(view.recentFailedChildren || [])];
-      const child = pool.find((c: ChildAgentRef) => c?.status === view.effectiveStatus) || null;
+      const ended = view.recentFailedChildren?.find((c: ChildAgentRef) => c?.status === view.effectiveStatus);
+      const live = view.children?.items?.find(
+        (c: ChildAgentRef) => c?.status === view.effectiveStatus && c?.termState !== "finished"
+      );
+      const child = ended || live;
       sig = `child:${view.effectiveStatus}:${child?.address || ""}`;
-      notice = { tabId, status: childStatus, subAgent: true, terminal: child?.address || null };
+      notice = { tabId, status: childStatus, subAgent: true, terminal: ended ? null : live?.address || null };
     } else if (meta?.wokeFromSnooze && !ATTENTION_LIVE_STATUSES[view?.effectiveStatus ?? meta.lastStatus ?? ""]) {
       sig = `woke:${meta.snoozedUntil ?? ""}`;
       notice = { tabId, status: "woke", subAgent: false, terminal: null };
@@ -6715,6 +6740,16 @@ export function showSubAgent(tabId: string | null | undefined, terminalAddress: 
   const paneId = targetPane?.pane || targetPane?.id || (f?.tab === tabId ? f?.pane : null);
   if (!paneId) return false;
   if (terminalAddress) {
+    const child: ChildAgentRef = getEffectiveThreadView(tabId)?.children?.items?.find(
+      (c: ChildAgentRef) => c?.address === terminalAddress
+    );
+    if (
+      child?.wireAddress === terminalAddress &&
+      terminalAddress.includes("/") &&
+      !terminals().some((term) => term.address === terminalAddress)
+    ) {
+      return false;
+    }
     run("terminal.show", { terminal: terminalAddress, pane: paneId });
   } else {
     run("terminal.show", { pane: paneId });
@@ -7317,17 +7352,25 @@ export function requestSettleThread(
   return settleThread(tabId, reason);
 }
 
+function childWireAddress(tabId: string, address: string): string {
+  const child: ChildAgentRef = getEffectiveThreadView(tabId)?.children?.items?.find(
+    (c: ChildAgentRef) => c?.address === address
+  );
+  return child?.wireAddress || address;
+}
+
 export async function killChild(
   tabId: string,
   address: string,
   internalOpts: { _delegatedFromUi?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId || !address) return false;
+  const wireAddress = childWireAddress(tabId, address);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
       kind: "kill_child",
       tabId,
-      address,
+      address: wireAddress,
       dedupeKey: `kill_child:${tabId}:${address}`,
     });
   }
@@ -7336,7 +7379,7 @@ export async function killChild(
   const machine = getTabMachine(metaKey);
   return Boolean(
     await sendDaemonRpc((c) =>
-      c.killChild(wireTabIdForMachine(metaKey, machine), address, resolveDaemonTarget(machine))
+      c.killChild(wireTabIdForMachine(metaKey, machine), wireAddress, resolveDaemonTarget(machine))
     )
   );
 }
@@ -7348,11 +7391,12 @@ export async function detachChild(
   internalOpts: { _delegatedFromUi?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId || !address) return false;
+  const wireAddress = childWireAddress(tabId, address);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
       kind: "detach_child",
       tabId,
-      address,
+      address: wireAddress,
       spaceId,
       dedupeKey: `detach_child:${tabId}:${address}`,
     });
@@ -7362,7 +7406,7 @@ export async function detachChild(
   const machine = getTabMachine(metaKey);
   return Boolean(
     await sendDaemonRpc((c) =>
-      c.detachChild(wireTabIdForMachine(metaKey, machine), address, spaceId, resolveDaemonTarget(machine))
+      c.detachChild(wireTabIdForMachine(metaKey, machine), wireAddress, spaceId, resolveDaemonTarget(machine))
     )
   );
 }
@@ -7657,9 +7701,6 @@ export async function deleteThread(
 export function selectThread(tabId: string): void {
   const st = getState();
   const meta = st.threads[tabId];
-  const machine = getTabMachine(tabId);
-  const seenTurn = meta?.lastTurn || 0;
-  const needsMarkSeen = Boolean(meta && (meta.unread || (meta.seenTurn || 0) < seenTurn));
   const nextViewing = meta?.settled ? tabId : null;
   if ((st.ui?.viewingSettledTab || null) !== nextViewing) {
     setUi({ viewingSettledTab: nextViewing });
@@ -7672,19 +7713,7 @@ export function selectThread(tabId: string): void {
     }
   }
   run("tab.select", { id: tabId });
-  if (needsMarkSeen) {
-    enqueueDaemonMutation({
-      method: "thread.mark_seen",
-      params: {
-        ...toRpcTargetParams(resolveDaemonTarget(machine)),
-        tab_id: wireTabIdForMachine(tabId, machine),
-        seen_turn: seenTurn,
-      },
-      threadKey: tabId,
-      patch: { unread: false, seenTurn },
-      dedupeKey: `mark_seen:${tabId}`,
-    });
-  }
+  markTabSeen(tabId);
 }
 
 // =========================================================================
@@ -8024,7 +8053,9 @@ export function syncHostChrome(
     else if (!bannerNeeded && !bannerNode.hidden) run("layout.hide", { id: "banner" });
   }
   const activeView = activeFocused?.tab ? getEffectiveThreadView(activeFocused.tab, nextState) : null;
-  const subTabsNeeded = Boolean((activeView?.children?.total || 0) > 0 || activeFocused?.shown);
+  const subTabsNeeded = Boolean(
+    activeView?.children?.items?.some((child: ChildAgentRef) => child?.termState !== "finished") || activeFocused?.shown
+  );
   const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
   if (subTabsNode) {
     if (subTabsNeeded && subTabsNode.hidden) run("layout.show", { id: "sub-tabs" });

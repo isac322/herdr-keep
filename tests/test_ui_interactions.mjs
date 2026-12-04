@@ -5579,6 +5579,19 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       core.syncSessionNotices();
       assert.equal(host.notifications.length, 2, "the session on screen is not announced");
       host.focused = savedFocused;
+      setViews({
+        tb2: {
+          ...childView("failed"),
+          children: { items: [] },
+          recentFailedChildren: [{ address: "child-ended", status: "failed", termState: "finished" }],
+        },
+      });
+      core.syncSessionNotices();
+      assert.equal(host.notifications.length, 3);
+      assert.deepEqual(JSON.parse(JSON.stringify(host.notifications[2].action)), {
+        name: "tab.select",
+        args: { id: "tb2" },
+      });
       setViews({});
       host.shared.set("keep.sessionNoticeSeen", null);
       host.notifications.length = 0;
@@ -7259,13 +7272,13 @@ console.log(
       };
     });
 
-    // keep-subtabs renders Main + 2 children, always-visible detach icons, kill only on live child
+    // A legacy peer can retain finished rows; only the live row gets a tab and actions.
     const { view: subView, cx: subCx } = mountView("keep-subtabs");
     const subTree = subView.render(subCx);
     const subIds = collectIds(subTree);
-    assert.ok(subIds.includes("subtab-main") && subIds.includes("subtab-child-0") && subIds.includes("subtab-child-1"));
-    assert.ok(subIds.includes("subtab-detach-0") && subIds.includes("subtab-detach-1"));
-    assert.ok(subIds.includes("subtab-kill-0") && !subIds.includes("subtab-kill-1"));
+    assert.ok(subIds.includes("subtab-main") && subIds.includes("subtab-child-0"));
+    assert.ok(subIds.includes("subtab-detach-0") && subIds.includes("subtab-kill-0"));
+    assert.ok(!subIds.includes("subtab-child-1") && !subIds.includes("subtab-detach-1"));
 
     host.runs.length = 0;
     clickElement(subTree, "subtab-child-0");

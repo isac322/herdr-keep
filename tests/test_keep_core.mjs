@@ -2765,6 +2765,34 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.getState().threads["remote-a/tb-ra1"]?.title, "Remote A Thread");
     assert.equal(core.getState().threads["remote-b/tb-rb1"]?.title, "Remote B Thread");
 
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "live.updated",
+      data: {
+        machine: "remote-a",
+        threads: {
+          "tb-ra1": {
+            children: { total: 2, items: [{ address: "t5" }, { address: "third-core/t6" }] },
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    host.panes = [{ tab: "remote-a/tb-ra1", pane: "remote-a/p1", terminal: "remote-a/t1" }];
+    host.terminals = [{ address: "t5" }, { address: "remote-a/t5" }];
+    const [remoteChild, thirdCoreChild] = core.getEffectiveThreadView("remote-a/tb-ra1").children.items;
+    core.showSubAgent("remote-a/tb-ra1", remoteChild.address);
+    assert.equal(host.runs.at(-1)?.args?.terminal, "remote-a/t5", "remote focus cannot show the colliding local t5");
+    assert.equal(remoteChild.wireAddress, "t5");
+    assert.equal(thirdCoreChild.address, "third-core/t6");
+    assert.equal(core.showSubAgent("remote-a/tb-ra1", thirdCoreChild.address), false);
+    host.terminals.push({ address: "third-core/t6" });
+    assert.equal(core.showSubAgent("remote-a/tb-ra1", thirdCoreChild.address), true);
+    assert.equal(host.runs.at(-1)?.args?.terminal, "third-core/t6");
+    host.panes = [];
+    host.terminals = [];
+
     // Local state.snapshot event replaces local threads WITHOUT wiping remote threads
     host.pushWsEvent({
       type: "event",
@@ -4350,6 +4378,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(mSeenBox.length, 1, "selectThread enqueues thread.mark_seen when unread is true");
     assert.equal(mSeenBox[0].method, "thread.mark_seen");
     host.shared.set("keep.rpcOutbox", []);
+    coreSidebar.mutateState((d) => {
+      d.liveViews["tb-read"] = { children: { failed: 1, total: 0, items: [] } };
+    });
+    coreSidebar.selectThread("tb-read");
+    assert.equal(host.shared.get("keep.rpcOutbox")[0]?.method, "thread.mark_seen");
+    assert.equal(host.shared.get("keep.rpcOutbox")[0]?.params?.seen_turn, 3);
+    host.shared.set("keep.rpcOutbox", []);
+    coreSidebar.mutateState((d) => {
+      delete d.liveViews["tb-read"];
+    });
 
     host.wsMockActive = true;
     let releaseSlowDir;
