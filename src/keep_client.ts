@@ -366,6 +366,14 @@ function decodeMessageText(raw: string | Uint8Array | unknown): string {
   return String(raw ?? "");
 }
 
+const TARGET_FIELD_ALIAS = { target_core: "targetCore", machine: "on" } as const;
+
+function readTargetField(fields: Record<string, unknown>, key: keyof typeof TARGET_FIELD_ALIAS): string {
+  // Undefined fields are omitted on the wire; an explicit null takes precedence over the alias.
+  const value = fields[key] === undefined ? fields[TARGET_FIELD_ALIAS[key]] : fields[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
 function toTargetParams(target: KeepTarget): Record<string, string> {
   if (!target) return {};
   if (typeof target === "string") {
@@ -373,9 +381,10 @@ function toTargetParams(target: KeepTarget): Record<string, string> {
   }
   if (typeof target === "object") {
     const out: Record<string, string> = {};
-    if (target.targetCore) out.target_core = target.targetCore;
-    if (target.target_core) out.target_core = target.target_core;
-    if (target.machine) out.machine = target.machine;
+    const core = readTargetField(target, "target_core");
+    const machine = readTargetField(target, "machine");
+    if (core) out.target_core = core;
+    if (machine) out.machine = machine;
     return out;
   }
   return {};
@@ -672,9 +681,9 @@ export class KeepClient {
   }
 
   private _wsSlotTarget(params: Record<string, unknown>): string {
-    const core = typeof params.target_core === "string" ? params.target_core.trim() : "";
+    const core = readTargetField(params, "target_core");
     if (core && core !== "local" && core !== "all" && core !== this.statusInfo.localCoreId) return `core:${core}`;
-    const machine = typeof params.machine === "string" ? params.machine.trim() : "";
+    const machine = readTargetField(params, "machine");
     return machine && machine !== "local" && machine !== "all" ? `machine:${machine}` : "local";
   }
 

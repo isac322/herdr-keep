@@ -4185,6 +4185,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       if (method === "settings.update" && failMode === "settings_legacy") {
         throw Object.assign(new Error("Old hub returned target_offline"), { code: "target_offline" });
       }
+      if (method === "settings.update" && params.patch?.unloadSnoozedWhenIdle === false) {
+        if (failMode === "settings_unsent") {
+          throw Object.assign(new Error("Peer offline before send"), {
+            code: "target_offline",
+            details: { not_sent: true },
+          });
+        }
+        if (failMode === "settings_rejected") {
+          throw Object.assign(new Error("Rejected settings"), { code: "invalid_params" });
+        }
+      }
       if (method === "thread.settle" && params.tab_id.startsWith("saturated-")) {
         return new Promise((resolve) => {
           releaseSaturated.push(() => resolve({ ok: true }));
@@ -4513,10 +4524,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await nextTurn();
     assert.equal(coreOutbox.getState().ui.checkingResult, false);
     assert.equal(coreOutbox.getState().threads[laneA].snoozedUntil ?? null, null, "cancelled Snooze clears its marker");
-    assert.equal(
-      coreOutbox.getState().ui.toast?.message,
-      "Snooze not sent: the settings change could not be confirmed."
-    );
+    assert.equal(coreOutbox.getState().ui.toast?.message, "Snooze not sent: settings unconfirmed");
     assert.equal(
       seenMethods.filter(({ method }) => method === "thread.snooze").length,
       0,
@@ -4530,6 +4538,55 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "later settings correction proceeds without replaying the abandoned write"
     );
     fixedOutboxTime = null;
+
+    const settingsWrites = () =>
+      seenMethods
+        .filter(({ method }) => method === "settings.update")
+        .map(({ params }) => params.patch.unloadSnoozedWhenIdle);
+    const assertSnoozeCancelled = () => {
+      assert.equal(
+        seenMethods.some(({ method }) => method === "thread.snooze"),
+        false
+      );
+      assert.equal(coreOutbox.getState().threads[laneA]?.snoozedUntil ?? null, null);
+      assert.equal(coreOutbox.getState().ui.toast?.message, "Snooze not sent: settings unconfirmed");
+    };
+    for (const failure of ["settings_unsent", "settings_rejected"]) {
+      failMode = failure;
+      seenMethods.length = 0;
+      coreOutbox.clearToast();
+      coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false });
+      coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+      coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: true });
+      await nextTurn();
+      assertSnoozeCancelled();
+      assert.deepEqual(settingsWrites(), [false, true], "terminal failure leaves later settings unblocked");
+    }
+
+    failMode = "ok";
+    const stallAdmission = [0, 1].map((i) =>
+      coreOutbox
+        .getDaemonClient()
+        .request("thread.settle", { machine: "gpu-remote", tab_id: `saturated-admission-${i}` }, { timeoutMs: 30000 })
+    );
+    await nextTurn();
+    assert.equal(releaseSaturated.length, 2);
+    seenMethods.length = 0;
+    coreOutbox.clearToast();
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false });
+    coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+    await nextTurn();
+    assert.deepEqual(settingsWrites(), [], "settings has not acquired a WS slot");
+    assert.equal(rpcDeadlines.size, 1, "only the settings slot-admission timer is pending");
+    const [expireAdmission] = rpcDeadlines;
+    rpcDeadlines.delete(expireAdmission);
+    expireAdmission();
+    await nextTurn();
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(stallAdmission);
+    await nextTurn();
+    assertSnoozeCancelled();
+    assert.deepEqual(settingsWrites(), [], "admission timeout never sends the settings write");
     targetedSnapshots.clear();
     // Restore the two thread fixtures used by the remaining timeout checks.
     host._activeWsPush?.(remoteSnapshot(false));
@@ -4599,6 +4656,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(host.shared.get("keep.state").threads[laneA].settled, true, "late ack applies across owner tokens");
     assert.equal(host.shared.get("keep.rpcOutbox").length, 0, "late ack releases the retained flight");
     assert.equal(coreOutbox.getState().ui.toast, null);
+
+    seenMethods.length = 0;
+    const evictedSettings = { id: "settings-before-cap", method: "settings.update", params: { machine: "gpu-remote" } };
+    host.shared.set("keep.rpcOutbox", [
+      evictedSettings,
+      ...Array.from({ length: 199 }, (_, i) => ({
+        id: `capacity-${i}`,
+        method: "thread.mark_seen",
+        params: { tab_id: `local-${i}` },
+        phase: "handed-off",
+      })),
+    ]);
+    coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+    assert.equal(
+      host.shared.get("keep.rpcOutbox").length,
+      199,
+      "capacity eviction retires settings and its new dependent"
+    );
+    assertSnoozeCancelled();
 
     unbindSync();
   } finally {
@@ -6078,7 +6154,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               local_core_id: "c-slot",
             });
           } else if (parsed.type === "req") {
-            if (parsed.params.machine === "slow-peer" || parsed.params.target_core === "slow-core") {
+            const target =
+              parsed.params.target_core ?? parsed.params.targetCore ?? parsed.params.machine ?? parsed.params.on;
+            if (typeof target === "string" && ["slow-peer", "slow-core"].includes(target.trim())) {
               heldPeerFrames.push(parsed);
               return;
             }
@@ -6133,15 +6211,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const stalled = [
       slotClient.resumeThread("slow-a", null, "slow-peer"),
       slotClient.unloadThread("slow-b", false, { targetCore: "slow-core" }),
-      slotClient.request("fs.stat", { machine: "slow-peer", path: "/" }),
-      slotClient.request("cleanup.run", { machine: "slow-peer" }),
+      slotClient.request("fs.stat", { on: " slow-peer ", path: "/" }),
+      slotClient.request("cleanup.run", { targetCore: " slow-core " }),
     ];
     await new Promise((r) => setTimeout(r, 5));
     assert.deepEqual(
       heldPeerFrames.map(({ method }) => method),
       ["thread.resume", "thread.unload"]
     );
-    await slotClient.request("thread.settle", { tab_id: "local", settled: true }, { timeoutMs: 100 });
+    await slotClient.request("thread.settle", { tab_id: "slow-peer/local", settled: true }, { timeoutMs: 100 });
     await slotClient.request("fs.stat", { machine: "quick-peer", path: "/" }, { timeoutMs: 100 });
     for (const frame of heldPeerFrames.slice()) slotWsPush({ type: "res", id: frame.id, ok: true, result: {} });
     await new Promise((r) => setTimeout(r, 5));

@@ -2320,6 +2320,28 @@ function clearSettingsExpiry(): void {
   _settingsExpiryAt = Infinity;
 }
 
+function cancelFailedSettings(queue: OutboxEntry[], failed: (entry: OutboxEntry) => boolean) {
+  const failedTargets = new Set<string>();
+  let cancelledSnooze = false;
+  const remaining = queue.filter((entry) => {
+    if (failed(entry)) {
+      failedTargets.add(outboxScopeCore(entry));
+      return false;
+    }
+    if (!entry.phase && entry.method === "thread.snooze" && failedTargets.has(outboxScopeCore(entry))) {
+      cancelledSnooze = true;
+      return false;
+    }
+    return true;
+  });
+  return { remaining, cancelledSnooze };
+}
+
+function toastOutboxFailure(cancelledSnooze: boolean, message: string | null): void {
+  if (cancelledSnooze) showToast(t("toast.snoozeSettingsUnconfirmed"));
+  else if (message) showToast(message);
+}
+
 function scheduleSettingsExpiry(): void {
   if (!_daemonSyncOwner) return;
   let earliest = Infinity;
@@ -2332,24 +2354,12 @@ function scheduleSettingsExpiry(): void {
     _settingsExpiryAt = Infinity;
     _cancelSettingsExpiry = null;
     const now = Date.now();
-    const expiredTargets = new Set<string>();
-    let cancelledSnooze = false;
     const queue = readRpcOutbox();
     // Metadata FIFO only holds on the same connection, so expiry abandons the result and cancels dependent Snoozes.
-    const remaining = queue.filter((entry) => {
-      if (unknownSettingsExpiry(entry) <= now) {
-        expiredTargets.add(outboxScopeCore(entry));
-        return false;
-      }
-      if (!entry.phase && entry.method === "thread.snooze" && expiredTargets.has(outboxScopeCore(entry))) {
-        cancelledSnooze = true;
-        return false;
-      }
-      return true;
-    });
+    const { remaining, cancelledSnooze } = cancelFailedSettings(queue, (entry) => unknownSettingsExpiry(entry) <= now);
     if (remaining.length !== queue.length) {
       setShared(OUTBOX_SHARED_KEY, remaining);
-      showToast(t(cancelledSnooze ? "toast.snoozeSettingsUnconfirmed" : "toast.resultUnknown"));
+      toastOutboxFailure(cancelledSnooze, t("toast.resultUnknown"));
       flushDaemonRpcOutbox().catch(() => {});
     }
     scheduleSettingsExpiry();
@@ -2439,16 +2449,7 @@ function enqueueDaemonMutation({
   if (!method) return null;
   const now = Date.now();
   const prev = readRpcOutbox();
-  const next = dedupeKey ? prev.filter((item) => item.phase || item.dedupeKey !== dedupeKey) : prev.slice();
-  if (next.length >= OUTBOX_MAX_ENTRIES) {
-    const evict = next.findIndex((item) => !item.phase);
-    if (evict < 0) {
-      if (!SILENT_OUTBOX_METHODS.has(method)) showToast(t("toast.notSent"));
-      return null;
-    }
-    const [dropped] = next.splice(evict, 1);
-    if (!SILENT_OUTBOX_METHODS.has(dropped.method)) showToast(t("toast.notSent"));
-  }
+  let next = dedupeKey ? prev.filter((item) => item.phase || item.dedupeKey !== dedupeKey) : prev.slice();
   const entry: OutboxEntry = {
     id: `${now}-${++_outboxSeq}-${Math.random().toString(36).slice(2, 7)}`,
     createdAt: now,
@@ -2461,8 +2462,25 @@ function enqueueDaemonMutation({
     projectRemove: Boolean(projectRemove),
     dedupeKey,
   };
-  markOutboxDocWrite(entry);
   next.push(entry);
+  if (next.length > OUTBOX_MAX_ENTRIES) {
+    const evict = next.findIndex((item) => !item.phase);
+    const dropped = next[evict];
+    if (dropped === entry) {
+      if (!SILENT_OUTBOX_METHODS.has(method)) showToast(t("toast.notSent"));
+      return null;
+    }
+    if (dropped.method.startsWith("settings.")) {
+      const { remaining, cancelledSnooze } = cancelFailedSettings(next, (item) => item.id === dropped.id);
+      next = remaining;
+      toastOutboxFailure(cancelledSnooze, t("toast.notSent"));
+    } else {
+      next.splice(evict, 1);
+      if (!SILENT_OUTBOX_METHODS.has(dropped.method)) showToast(t("toast.notSent"));
+    }
+  }
+  const admitted = next.at(-1) === entry;
+  if (admitted) markOutboxDocWrite(entry);
   setShared(OUTBOX_SHARED_KEY, next);
   if (_daemonSyncOwner && _daemonClient && _daemonClient.isConnected()) {
     flushDaemonRpcOutbox().catch(() => {});
@@ -2471,7 +2489,7 @@ function enqueueDaemonMutation({
       run("keep-header.flush_outbox");
     } catch {}
   }
-  return entry;
+  return admitted ? entry : null;
 }
 
 function removeOutboxMatching(predicate: (item: OutboxEntry) => boolean): void {
@@ -2750,18 +2768,25 @@ async function dispatchOutboxEntry(
     if (!readRpcOutbox().some((item) => item.id === entry.id)) return false;
     const err = error as MutationRpcError | null;
     const silent = SILENT_OUTBOX_METHODS.has(entry.method) || SILENT_DROP_OUTBOX_ERR_CODES.has(err?.code || "");
-    if (rpcNotWritten(err)) {
-      removeOutboxEntryById(entry.id);
-      if (!silent) showToast(t("toast.notSent"));
-    } else if (rpcDeliveryUnknown(err)) {
+    const notWritten = rpcNotWritten(err);
+    if (!notWritten && rpcDeliveryUnknown(err)) {
       markOutboxPhase(entry.id, "sent-unknown");
       scheduleOutboxReconcile();
     } else {
-      removeOutboxEntryById(entry.id);
-      if (!silent) {
-        showToast(formatDaemonError(err, outboxMachine(entry)));
-        if (_daemonSyncOwner) syncSnapshotFromDaemon(token === _outboxFlushToken ? cx : null).catch(() => {});
+      let cancelledSnooze = false;
+      if (entry.method.startsWith("settings.")) {
+        const cancelled = cancelFailedSettings(readRpcOutbox(), (item) => item.id === entry.id);
+        setShared(OUTBOX_SHARED_KEY, cancelled.remaining);
+        cancelledSnooze = cancelled.cancelledSnooze;
+      } else {
+        removeOutboxEntryById(entry.id);
       }
+      toastOutboxFailure(
+        cancelledSnooze,
+        silent ? null : notWritten ? t("toast.notSent") : formatDaemonError(err, outboxMachine(entry))
+      );
+      if (!silent && !notWritten && _daemonSyncOwner)
+        syncSnapshotFromDaemon(token === _outboxFlushToken ? cx : null).catch(() => {});
     }
     return false;
   } finally {
