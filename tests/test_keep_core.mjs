@@ -6528,6 +6528,46 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "remote tab with missing peer pane never falls back to bare local pane or local ancestor"
     );
 
+    // 6b) showSubAgent refuses colliding bare local pane even while peer liveView keeps strip visible
+    core.mutateState((d) => {
+      d.liveViews["mbp/tb-rem"] = {
+        tabId: "mbp/tb-rem",
+        ownStatus: "idle",
+        effectiveStatus: "working",
+        effectiveShelf: "active",
+        children: {
+          total: 1,
+          working: 1,
+          attention: 0,
+          failed: 0,
+          items: [
+            {
+              address: "t-sub-1",
+              name: "issue-173",
+              agent: "agy",
+              cwd: "/work/repo/.worktrees/issue-173",
+              branch: "issue-173",
+              status: "working",
+              termState: "running",
+              isCrossWorktree: true,
+            },
+          ],
+        },
+      };
+    });
+    host.focused = { space: "sp-local-collision", tab: "tb-rem", pane: "p-local-decoy", shown: "t-local-child" };
+    host.runs.length = 0;
+    assert.equal(core.showSubAgent("mbp/tb-rem", null), false, "showSubAgent(Main) ignores colliding local pane");
+    assert.equal(
+      core.showSubAgent("mbp/tb-rem", "mbp/t-sub-1"),
+      false,
+      "showSubAgent(child) ignores colliding local pane"
+    );
+    assert.equal(host.runs.length, 0, "showSubAgent emits zero terminal.show calls without peer pane ownership");
+    core.mutateState((d) => {
+      d.liveViews = {};
+    });
+
     // 7) killChild / detachChild stay scoped to explicit remote tabId when peer metadata is absent,
     // remote space disappears, AND both bare local + another peer suffix-matching thread exist
     core.mutateState((d) => {

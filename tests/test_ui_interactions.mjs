@@ -8905,6 +8905,7 @@ console.log(
         program: { key: "agy", name: "Antigravity", shell: false, agent: true },
       })),
     ];
+
     host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
     core.mutateState((d) => {
       d.liveViews = {};
@@ -9136,6 +9137,82 @@ console.log(
         program: { key: "agy", name: "Antigravity", shell: false, agent: true },
       })),
     ];
+
+    // Hover-controls hysteresis prevention: full slot width decides control visibility while viewport tracks actual shrunk width
+    host.terminals = [host.terminals[0], host.terminals[1], host.terminals[2]];
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
+    subView.scroll._mockViewportSize = { width: 240, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeSlotInit = subView.render(subCx);
+    findById(treeSlotInit, "keep-subtabs-strip-slot")?.node?._meta?.handlers?.size_change(
+      { width: 240, height: 34 },
+      subCx
+    );
+    findById(treeSlotInit, "subtab-child-0")?.node?._meta?.handlers?.size_change({ width: 100, height: 34 }, subCx);
+    findById(treeSlotInit, "subtab-child-1")?.node?._meta?.handlers?.size_change({ width: 100, height: 34 }, subCx);
+    assert.equal(
+      findById(subView.render(subCx), "subtabs-overflow-ctrls")?.node ?? null,
+      null,
+      "200px total tabs in 240px slot keeps overflow controls hidden"
+    );
+    findById(treeSlotInit, "subtab-child-0")?.node?._meta?.handlers?.size_change({ width: 144, height: 34 }, subCx);
+    subView.scroll._mockViewportSize = { width: 176, height: 34 };
+    assert.ok(
+      findById(subView.render(subCx), "subtabs-overflow-ctrls")?.node,
+      "hover expanding total width to 244px (> 240px slot) shows overflow controls"
+    );
+    findById(treeSlotInit, "subtab-child-0")?.node?._meta?.handlers?.size_change({ width: 100, height: 34 }, subCx);
+    assert.equal(
+      findById(subView.render(subCx), "subtabs-overflow-ctrls")?.node ?? null,
+      null,
+      "ending hover collapses overflow controls despite still-narrowed 176px strip viewport"
+    );
+
+    // Active-child auto-reveal schedules post-layout offset refresh via retained ViewScope
+    host.terminals = [
+      { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
+      ...wtNames.map((name, i) => ({
+        address: `mbp/t-sub-${i + 1}`,
+        parent: "mbp/t-lead",
+        name,
+        title: name,
+        cwd: `/work/repo/.worktrees/${name}`,
+        branch: i === 0 ? "feat/custom-ctx" : name,
+        isCrossWorktree: true,
+        state: "running",
+        status: "working",
+        program: { key: "agy", name: "Antigravity", shell: false, agent: true },
+      })),
+    ];
+    const treeAutoInit = subView.render(subCx);
+    for (let i = 0; i < sampleWidths.length; i++) {
+      findById(treeAutoInit, `subtab-child-${i}`)?.node?._meta?.handlers?.size_change(
+        { width: sampleWidths[i], height: 34 },
+        subCx
+      );
+    }
+    subView.scroll._mockViewportSize = { width: 176, height: 34 };
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    subView.render(subCx);
+    let autoNotifyCalls = 0;
+    const prevAutoNotify = subCx.notify;
+    subCx.notify = () => {
+      autoNotifyCalls++;
+      return prevAutoNotify?.();
+    };
+    subView.scroll.scrollToCalls.length = 0;
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-6" };
+    subView.render(subCx);
+    assert.equal(
+      subView.scroll.scrollToCalls.at(-1),
+      5,
+      "auto-reveal queues scroll_to_item(5) for offscreen active child"
+    );
+    subView.scroll._mockOffset = { x: 220, y: 0 };
+    await flushAsync();
+    assert.ok(autoNotifyCalls >= 1, "active-child auto-reveal schedules post-layout ViewScope overflow refresh");
+    subCx.notify = prevAutoNotify;
+    host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
 
     // keep-header syncSig reacts to sub-tabs.hidden flip & child termState transition
     host.layout = {

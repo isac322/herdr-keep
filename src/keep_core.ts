@@ -4898,18 +4898,21 @@ export function resolveTabContext(
     for (const [k, v] of Object.entries(st.threads || {})) {
       if (normalizeTabId(k) !== norm) continue;
       const vm = v?.snapshot?.machine ?? (k.includes("/") ? k.slice(0, k.indexOf("/")) : null);
-      if (effMachine && vm && vm !== effMachine) continue;
+      if (effMachine ? vm !== effMachine : Boolean(vm)) continue;
       meta = v;
       break;
     }
   }
   const tabKey = tab?.id || meta?.id || sId;
+  const termByAddr = new Map<string, any>();
+  for (const tm of terminals()) {
+    if (tm?.address) termByAddr.set(tm.address, tm);
+  }
   const tabPanes = allPanes.filter(
     (p) =>
       p &&
-      (p.tab === tabKey ||
-        p.tab === sId ||
-        (normalizeTabId(p.tab) === norm && (!effMachine || !p.tab.includes("/") || p.tab.startsWith(`${effMachine}/`))))
+      (p.tab === tabKey || p.tab === sId || normalizeTabId(p.tab) === norm) &&
+      paneBelongsToMachine(p, effMachine, termByAddr)
   );
   return {
     tabId: tabKey,
@@ -6670,6 +6673,39 @@ export function normalizeTabId(tabId: string | null | undefined): string {
   return idx > 0 ? s.slice(idx + 1) : s;
 }
 
+function termBelongsToMachine(tm: any, targetMachine: string | null): boolean {
+  const addr = String(tm?.address || "").trim();
+  if (!addr) return false;
+  const tmSlash = addr.indexOf("/");
+  const tmMachine = tmSlash > 0 ? addr.slice(0, tmSlash) : (tm.machine ?? null);
+  if (targetMachine) {
+    return tmMachine === targetMachine || addr.startsWith(`${targetMachine}/`);
+  }
+  return tmSlash <= 0 && (tm.machine == null || tm.machine === "");
+}
+
+function paneBelongsToMachine(
+  p: any,
+  targetMachine: string | null,
+  termByAddr: Map<string, any> | null = null
+): boolean {
+  const pTab = String(p?.tab || "").trim();
+  const pPane = String(p?.pane || p?.id || "").trim();
+  const pTerm = String(p?.terminal || "").trim();
+  if (targetMachine) {
+    if (
+      pTab.startsWith(`${targetMachine}/`) ||
+      pPane.startsWith(`${targetMachine}/`) ||
+      pTerm.startsWith(`${targetMachine}/`)
+    ) {
+      return true;
+    }
+    const tm = pTerm && termByAddr ? termByAddr.get(pTerm) : null;
+    return Boolean(tm && termBelongsToMachine(tm, targetMachine));
+  }
+  return !pTab.includes("/") && !pPane.includes("/") && !pTerm.includes("/");
+}
+
 export function lookupThreadMeta(
   threadsMap: Record<string, ThreadMeta> | null | undefined,
   tabId: string | null | undefined
@@ -6962,40 +6998,13 @@ export function resolveSubtabChildren(
     if (p?.terminal) paneTermByAddr.set(p.terminal, p);
   }
 
-  const termMatchesMachine = (tm: any, targetMachine: string | null): boolean => {
-    const addr = String(tm?.address || "").trim();
-    if (!addr) return false;
-    const tmSlash = addr.indexOf("/");
-    const tmMachine = tmSlash > 0 ? addr.slice(0, tmSlash) : (tm.machine ?? null);
-    if (targetMachine) {
-      return tmMachine === targetMachine || addr.startsWith(`${targetMachine}/`);
-    }
-    return tmSlash <= 0 && (tm.machine == null || tm.machine === "");
-  };
-
-  const paneMatchesMachine = (p: any, targetMachine: string | null): boolean => {
-    const pTab = String(p?.tab || "");
-    const pPane = String(p?.pane || "");
-    const pTerm = String(p?.terminal || "");
-    if (targetMachine) {
-      if (
-        pTab.startsWith(`${targetMachine}/`) ||
-        pPane.startsWith(`${targetMachine}/`) ||
-        pTerm.startsWith(`${targetMachine}/`)
-      ) {
-        return true;
-      }
-      const tm = pTerm ? termByAddr.get(pTerm) : null;
-      return Boolean(tm && termMatchesMachine(tm, targetMachine));
-    }
-    return !pTab.includes("/") && !pPane.includes("/") && !pTerm.includes("/");
-  };
-
   const exactTabPanes = allPanes.filter((p) => p && p.tab === sTabId);
   const tabPanes =
     exactTabPanes.length > 0
       ? exactTabPanes
-      : allPanes.filter((p) => p && normalizeTabId(p.tab) === normTab && paneMatchesMachine(p, tabMachine));
+      : allPanes.filter(
+          (p) => p && normalizeTabId(p.tab) === normTab && paneBelongsToMachine(p, tabMachine, termByAddr)
+        );
   if (tabPanes.length === 0) return out;
 
   const tabPaneTerms = new Set<string>(tabPanes.map((p) => p.terminal).filter(Boolean));
@@ -7006,7 +7015,7 @@ export function resolveSubtabChildren(
     const addr = String(tm?.address || "").trim();
     if (!addr || tm.state === "finished") return false;
     if (paneTermByAddr.has(addr)) return false;
-    if (!termMatchesMachine(tm, tabMachine)) return false;
+    if (!termBelongsToMachine(tm, tabMachine)) return false;
     let cur = String(tm.parent || tm.root || "").trim();
     if (!cur) return false;
     const visited = new Set<string>();
@@ -7020,9 +7029,9 @@ export function resolveSubtabChildren(
       const scopedParent = termByAddr.get(cur) || null;
       const bareParent = tabMachine ? termByAddr.get(bareCur) || null : null;
       const parentTerm =
-        scopedParent && termMatchesMachine(scopedParent, tabMachine)
+        scopedParent && termBelongsToMachine(scopedParent, tabMachine)
           ? scopedParent
-          : bareParent && termMatchesMachine(bareParent, tabMachine)
+          : bareParent && termBelongsToMachine(bareParent, tabMachine)
             ? bareParent
             : null;
       if (!parentTerm) return false;
@@ -7177,25 +7186,33 @@ export function showSubAgent(tabId: string | null | undefined, terminalAddress: 
   const f = typeof focused === "function" ? (focused() as Record<string, any> | null) : null;
   const allPanes = (typeof panes === "function" ? panes() : []) as Array<Record<string, any>>;
   const allSpaces = (typeof spaces === "function" ? spaces() : []) as Array<Record<string, any>>;
+  const allTerms = (typeof terminals === "function" ? terminals() : []) as Array<Record<string, any>>;
+  const termByAddr = new Map<string, any>();
+  for (const tm of allTerms) {
+    if (tm?.address) termByAddr.set(tm.address, tm);
+  }
   const ctx = resolveTabContext(sTabId, { exactFirst: true, machine: tabMachine });
-  let candidatePanes = ctx.panes.length > 0 ? ctx.panes : [];
+  let candidatePanes = ctx.panes.filter((p) => paneBelongsToMachine(p, tabMachine, termByAddr));
   if (candidatePanes.length === 0) {
-    const activeSpace = allSpaces.find((x) => x.id === f?.space) || allSpaces.find((x) => x.active) || null;
-    const activeTab =
-      activeSpace?.tabs?.find((tb: any) => tb.id === f?.tab) || activeSpace?.tabs?.find((tb: any) => tb.active) || null;
+    const resolvedFocus = resolveFocusedTab(f, allSpaces);
+    const activeTab = resolvedFocus.tab;
+    const focusSpaceMachine = (resolvedFocus.space as any)?.machine ?? null;
     const fallbackTabId =
-      activeTab && (activeTab.id === sTabId || normalizeTabId(activeTab.id) === normTab) ? activeTab.id : sTabId;
-    const exactPanes = allPanes.filter((p) => p && (p.tab === sTabId || p.tab === fallbackTabId));
+      activeTab &&
+      (tabMachine
+        ? focusSpaceMachine === tabMachine || String(activeTab.id || "").startsWith(`${tabMachine}/`)
+        : !focusSpaceMachine) &&
+      (activeTab.id === sTabId || normalizeTabId(activeTab.id) === normTab)
+        ? activeTab.id
+        : sTabId;
+    const exactPanes = allPanes.filter(
+      (p) => p && (p.tab === sTabId || p.tab === fallbackTabId) && paneBelongsToMachine(p, tabMachine, termByAddr)
+    );
     candidatePanes =
       exactPanes.length > 0
         ? exactPanes
         : allPanes.filter(
-            (p) =>
-              p &&
-              normalizeTabId(p.tab) === normTab &&
-              (tabMachine
-                ? String(p.tab || "").startsWith(`${tabMachine}/`) || !String(p.tab || "").includes("/")
-                : !String(p.tab || "").includes("/"))
+            (p) => p && normalizeTabId(p.tab) === normTab && paneBelongsToMachine(p, tabMachine, termByAddr)
           );
   }
   const exactTabPanes = candidatePanes.filter((p) => p.tab === sTabId || (ctx.tab?.id && p.tab === ctx.tab.id));
@@ -7205,14 +7222,28 @@ export function showSubAgent(tabId: string | null | undefined, terminalAddress: 
     pool.find((p) => p.focused && p.terminal) ||
     pool.find((p) => p.terminal) ||
     pool[0];
-  const focusedTabMatches =
-    Boolean(f?.tab) &&
-    (f?.tab === sTabId ||
-      (normalizeTabId(f?.tab) === normTab &&
+  let focusedPaneAllowed = false;
+  if (f?.pane && f?.tab) {
+    const fPaneObj = allPanes.find((p) => p && (p.pane || p.id) === f.pane) || null;
+    const focusedTabOk =
+      f.tab === sTabId ||
+      (normalizeTabId(f.tab) === normTab &&
         (tabMachine
-          ? String(f?.tab || "").startsWith(`${tabMachine}/`) || !String(f?.tab || "").includes("/")
-          : !String(f?.tab || "").includes("/"))));
-  const paneId = targetPane?.pane || targetPane?.id || (focusedTabMatches ? f?.pane : null);
+          ? String(f.tab).startsWith(`${tabMachine}/`) ||
+            (!String(f.tab).includes("/") && (!f.space || String(f.space).startsWith(`${tabMachine}/`)))
+          : !String(f.tab).includes("/")));
+    if (focusedTabOk) {
+      if (tabMachine) {
+        focusedPaneAllowed =
+          String(f.pane).startsWith(`${tabMachine}/`) ||
+          Boolean(fPaneObj && paneBelongsToMachine(fPaneObj, tabMachine, termByAddr));
+      } else {
+        focusedPaneAllowed =
+          !String(f.pane).includes("/") && (!fPaneObj || paneBelongsToMachine(fPaneObj, null, termByAddr));
+      }
+    }
+  }
+  const paneId = targetPane?.pane || targetPane?.id || (focusedPaneAllowed ? f?.pane : null);
   if (!paneId) return false;
   if (terminalAddress) {
     const rawAddr = String(terminalAddress).trim();
