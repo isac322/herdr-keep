@@ -115,6 +115,10 @@ impl WireCodec for V2Codec {
         V1Codec.encode_event(event)
     }
 
+    fn encode_event_line(&self, event: &DomainEvent) -> String {
+        V1Codec.encode_event_line(event)
+    }
+
     fn describe(&self) -> Value {
         let mut desc = V1Codec.describe();
         if let Some(obj) = desc.as_object_mut() {

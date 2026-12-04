@@ -1,10 +1,12 @@
-use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal};
-use crate::domain::path::{canonical_existing_path_for_compare, normalize_folder};
+use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal, CoreUpdate};
+use crate::domain::path::{
+    canonical_existing_path_for_compare, canonical_folder_key, normalize_folder,
+};
 pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
     resolve_project_cleanup_rule, rule_is_active,
 };
-use crate::domain::terminal_tree::{has_active_descendants_in_snapshot, LiveTerminalForest};
+use crate::domain::terminal_tree::{active_descendant_tabs_in_snapshot, LiveTerminalForest};
 use crate::domain::thread::{apply_event, ShelfState, ThreadEvent, ThreadState, TransitionCtx};
 use crate::domain::DomainError;
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
@@ -19,11 +21,12 @@ use crate::workers::pending_prs::{
     PushTabCandidate, TabPendingSummary, PUSH_LABEL_PREFIX,
 };
 use crate::workers::reconciler::{
-    delete_local_thread_locked, normalize_pane_status, reconcile_local_with_forest,
-    resume_local_thread_locked, unload_local_thread_locked, CompoundResumeSpec, ReconcileState,
+    delete_local_thread_locked, flush_deferred_orphan_cleanups_batch, normalize_pane_status,
+    reconcile_local_with_forest, resume_local_thread_locked, unload_local_thread_locked,
+    CompoundResumeSpec, OrphanFlushOutcome, ReconcileState, ORPHAN_CLEANUP_BATCH_LIMIT,
 };
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{watch, Notify};
@@ -31,7 +34,7 @@ use tokio::time::Duration;
 use tracing::Instrument;
 
 pub struct DeadlineEvalCtx {
-    pub snap: CoreSnapshot,
+    pub snap: Arc<CoreSnapshot>,
     pub settings: Map<String, Value>,
     pub threads: BTreeMap<String, ThreadRecord>,
 }
@@ -519,6 +522,7 @@ pub async fn run_storage_cleanup(
         .and_then(|v| v.as_str())
         .unwrap_or("delete_thread");
 
+    let active_descendant_tabs = active_descendant_tabs_in_snapshot(&snap);
     for sp in &snap.spaces {
         if sp.machine.is_some() {
             continue;
@@ -530,7 +534,7 @@ pub async fn run_storage_cleanup(
             };
             let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
             let is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals))
-                || has_active_descendants_in_snapshot(&snap, &tab.id);
+                || active_descendant_tabs.contains(&tab.id);
             if is_busy || meta.pinned_at.is_some() {
                 kept += 1;
                 continue;
@@ -853,6 +857,7 @@ pub async fn evaluate_deadlines_with_ctx(
             }
         };
 
+        let active_descendant_tabs = active_descendant_tabs_in_snapshot(&snap);
         for sp in &snap.spaces {
             if sp.machine.is_some() {
                 continue;
@@ -869,7 +874,7 @@ pub async fn evaluate_deadlines_with_ctx(
                         .is_some_and(|t| t.term_state != "finished")
                 });
                 let is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals))
-                    || has_active_descendants_in_snapshot(&snap, &tab.id);
+                    || active_descendant_tabs.contains(&tab.id);
                 let is_snoozed = m.snoozed_until.is_some() && !m.woke_from_snooze;
                 if m.last_status == "working" {
                     if let Some(left_at) = m.working_left_at {
@@ -1125,6 +1130,8 @@ fn spawn_pending_pr_poller(
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        let mut closed_pr_checked_at: std::collections::HashMap<(String, String), i64> =
+            std::collections::HashMap::new();
         loop {
             let settings = store.get_settings_map().unwrap_or_default();
             let poll_ms = settings
@@ -1134,12 +1141,14 @@ fn spawn_pending_pr_poller(
                 .clamp(5, 3600)
                 * 1000;
             if store.has_pending_prs().unwrap_or(false) {
-                crate::workers::pending_prs::refresh_pending_prs(
+                crate::workers::pending_prs::refresh_pending_prs_throttled(
                     &store,
                     &tab_locks,
                     &core_id_fn(),
                     Some(&events),
                     &wake_notify,
+                    &mut closed_pr_checked_at,
+                    crate::workers::pending_prs::CLOSED_PR_RECHECK_INTERVAL_MS,
                 )
                 .await;
             }
@@ -1150,6 +1159,194 @@ fn spawn_pending_pr_poller(
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(poll_ms as u64)) => {}
+            }
+        }
+    });
+}
+
+async fn run_periodic_store_maintenance(
+    store: &Arc<Store>,
+    core_client: &CoreClient,
+    git_pr: &GitPrWorker,
+) {
+    let snap = core_client.snapshot().await;
+    let projects = store.list_projects().unwrap_or_default();
+    let threads = store.list_threads().unwrap_or_default();
+    let mut raw_folders = Vec::new();
+    let mut push_raw = |raw: &str| {
+        let tr = raw.trim();
+        if !tr.is_empty() {
+            raw_folders.push(tr.to_string());
+        }
+    };
+    for p in projects.values() {
+        push_raw(&p.folder);
+    }
+    for sp in snap.spaces.iter().filter(|s| s.machine.is_none()) {
+        push_raw(&sp.folder);
+    }
+    for tr in threads.values() {
+        if let Some(ref s) = tr.snapshot {
+            push_raw(&s.cwd);
+        }
+    }
+    for t in snap.terminals.values() {
+        push_raw(&t.cwd);
+    }
+
+    let now = now_ms();
+    let store_clone = Arc::clone(store);
+    if let Ok((active_folders, active_common_dirs)) = tokio::task::spawn_blocking(move || {
+        let mut active_folders = HashSet::new();
+        for tr in raw_folders {
+            active_folders.insert(tr.clone());
+            active_folders.insert(normalize_folder(&tr));
+            if let Some(canon) = canonical_folder_key(&tr) {
+                active_folders.insert(canon);
+            }
+        }
+        let _ = store_clone.prune_stale_caches(&active_folders, now);
+        let _ = store_clone.checkpoint_and_vacuum(true);
+        let active_common_dirs: HashSet<String> = store_clone
+            .list_git_cache()
+            .unwrap_or_default()
+            .values()
+            .filter(|g| g.is_git)
+            .filter_map(|g| g.common_dir.clone())
+            .collect();
+        (active_folders, active_common_dirs)
+    })
+    .await
+    {
+        git_pr
+            .prune_inactive_watches(&active_common_dirs, &active_folders, now)
+            .await;
+    }
+}
+
+fn spawn_store_maintenance_loop(
+    store: Arc<Store>,
+    core_client: Arc<CoreClient>,
+    git_pr: Arc<GitPrWorker>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        // Run first stale-cache/WAL maintenance ~30s after startup, then every 15m independently
+        // of the reconciliation/deadline loop so slow mounts never block deadline execution.
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+        }
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            run_periodic_store_maintenance(&store, &core_client, &git_pr).await;
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(900)) => {}
+            }
+        }
+    });
+}
+
+async fn wait_for_orphan_control_trigger(
+    ctrl_rx: &mut tokio::sync::broadcast::Receiver<CoreUpdate>,
+) -> bool {
+    loop {
+        match ctrl_rx.recv().await {
+            Ok(
+                CoreUpdate::DocChanged | CoreUpdate::DocWriteCompleted { .. } | CoreUpdate::Synced,
+            )
+            | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return true,
+            Ok(_) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+        }
+    }
+}
+
+fn spawn_orphan_cleanup_loop(
+    store: Arc<Store>,
+    core_client: Arc<CoreClient>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let notify = core_client.orphan_cleanup_notifier();
+        let mut ctrl_rx = core_client.subscribe_control_updates();
+        let mut ctrl_open = true;
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let outcome = if !store.has_deferred_orphan_cleanups() {
+                OrphanFlushOutcome::Idle
+            } else if !core_client.snapshot().await.connected {
+                OrphanFlushOutcome::PendingWait
+            } else {
+                flush_deferred_orphan_cleanups_batch(
+                    &store,
+                    &core_client,
+                    ORPHAN_CLEANUP_BATCH_LIMIT,
+                )
+                .await
+            };
+            match outcome {
+                OrphanFlushOutcome::MoreReady => {
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+                OrphanFlushOutcome::PendingWait => {
+                    if ctrl_open {
+                        tokio::select! {
+                            _ = shutdown.changed() => {
+                                if *shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = notify.notified() => {}
+                            ok = wait_for_orphan_control_trigger(&mut ctrl_rx) => {
+                                if !ok {
+                                    ctrl_open = false;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            _ = shutdown.changed() => {
+                                if *shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = notify.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        }
+                    }
+                }
+                OrphanFlushOutcome::Idle => {
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = notify.notified() => {}
+                    }
+                }
             }
         }
     });
@@ -1176,6 +1373,17 @@ pub fn spawn_background_loop(
         Arc::clone(&wake_notify),
         shutdown.clone(),
     );
+    spawn_store_maintenance_loop(
+        Arc::clone(&store),
+        Arc::clone(&core_client),
+        Arc::clone(&git_pr),
+        shutdown.clone(),
+    );
+    spawn_orphan_cleanup_loop(
+        Arc::clone(&store),
+        Arc::clone(&core_client),
+        shutdown.clone(),
+    );
     tokio::spawn(async move {
         let mut core_rx = core_client.subscribe_updates();
         let mut last_pr_poll_ms = now_ms();
@@ -1183,6 +1391,7 @@ pub fn spawn_background_loop(
         let mut trigger: &'static str = "initial";
         let mut next_force_git = false;
         let mut rec_state = ReconcileState::default();
+        let mut consecutive_past_due: u32 = 0;
 
         loop {
             let force_git = std::mem::take(&mut next_force_git);
@@ -1253,10 +1462,7 @@ pub fn spawn_background_loop(
                 .unwrap_or(60)
                 .clamp(5, 3600)
                 * 1000;
-            let has_local_git = store
-                .list_git_cache()
-                .map(|m| m.values().any(|g| g.is_git))
-                .unwrap_or(false);
+            let has_local_git = store.has_any_git_repo().unwrap_or(false);
             let pr_due_at = if has_local_git {
                 Some(last_pr_poll_ms + pr_poll_ms)
             } else {
@@ -1283,13 +1489,29 @@ pub fn spawn_background_loop(
                 wake_at = Some(wake_at.map(|cur| cur.min(cand)).unwrap_or(cand));
             }
             let now_after = now_ms();
+            if wake_at.is_some_and(|dl| dl <= now_after) {
+                consecutive_past_due = consecutive_past_due.saturating_add(1);
+                if consecutive_past_due == 4 || consecutive_past_due.is_multiple_of(100) {
+                    tracing::warn!(
+                        consecutive_past_due,
+                        ?wake_at,
+                        now_after,
+                        "scheduler encountered repeated past-due wakeup deadline; backing off"
+                    );
+                }
+            } else {
+                consecutive_past_due = 0;
+            }
+            let min_sleep_ms: i64 = if consecutive_past_due >= 4 {
+                500
+            } else if consecutive_past_due >= 2 {
+                250
+            } else {
+                100
+            };
             let sleep_ms = wake_at
-                .map(|dl| (dl - now_after).clamp(100, 3_600_000) as u64)
+                .map(|dl| (dl - now_after).clamp(min_sleep_ms, 3_600_000) as u64)
                 .unwrap_or(3_600_000);
-            let woke_for_pr = pr_due_at
-                .zip(wake_at)
-                .map(|(pr_at, wk)| pr_at <= wk)
-                .unwrap_or(false);
 
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -1299,7 +1521,7 @@ pub fn spawn_background_loop(
                 }
                 _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {
                     trigger = "timeout";
-                    next_force_git = woke_for_pr && now_ms() >= last_pr_poll_ms + pr_poll_ms;
+                    next_force_git = has_local_git && now_ms() >= last_pr_poll_ms + pr_poll_ms;
                 }
                 _ = wake_notify.notified() => {
                     trigger = "wake";
@@ -1312,9 +1534,19 @@ pub fn spawn_background_loop(
                 ev = core_rx.recv() => {
                     trigger = "core_event";
                     next_force_git = false;
-                    if ev.is_ok() {
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        while core_rx.try_recv().is_ok() {}
+                    match ev {
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            tokio::select! {
+                                _ = shutdown.changed() => {
+                                    if *shutdown.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            }
+                            while core_rx.try_recv().is_ok() {}
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
                     }
                 }
             }

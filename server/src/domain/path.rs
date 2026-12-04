@@ -63,7 +63,7 @@ pub fn normalize_folder(p: &str) -> String {
 /// Canonical project/workspace folder key:
 /// - Returns `None` on empty/whitespace input.
 /// - Expands `~` via `expand_tilde_nonempty`.
-/// - Resolves symlinks via `fs::canonicalize` whenever the path exists (deduplicating `/tmp` vs `/private/tmp`).
+/// - Resolves symlinks via cached `canonical_path` whenever the path exists (deduplicating `/tmp` vs `/private/tmp`).
 /// - Preserves lexical normalization when the path does not currently exist on disk.
 pub fn canonical_folder_key(raw: &str) -> Option<String> {
     let expanded = expand_tilde_nonempty(raw)?;
@@ -71,11 +71,7 @@ pub fn canonical_folder_key(raw: &str) -> Option<String> {
     if norm.is_empty() {
         return None;
     }
-    let resolved = if Path::new(&norm).exists() || fs::symlink_metadata(&norm).is_ok() {
-        normalize_folder(&clean_display_path(&canonical_path(Path::new(&norm))))
-    } else {
-        norm
-    };
+    let resolved = normalize_folder(&clean_display_path(&canonical_path(Path::new(&norm))));
     (!resolved.is_empty()).then_some(resolved)
 }
 
@@ -89,10 +85,15 @@ pub(crate) fn verified_folder_key(raw: &str) -> Option<String> {
         fs::canonicalize(raw)
     }
     .ok()?;
-    let key = normalize_folder(&clean_display_path(&native));
-    fs::canonicalize(&key)
-        .is_ok_and(|resolved| resolved == native)
-        .then_some(key)
+    let raw_disp = clean_display_path(&native);
+    let key = normalize_folder(&raw_disp);
+    if native.to_str().is_some_and(|s| s == key) {
+        Some(key)
+    } else {
+        fs::canonicalize(&key)
+            .is_ok_and(|resolved| resolved == native)
+            .then_some(key)
+    }
 }
 
 /// Canonicalizes an existing path for equality comparisons (resolving symlinks and Windows ASCII case).
@@ -227,6 +228,28 @@ mod tests {
         assert_eq!(
             canonical_folder_key("/tmp/nonexistent-legacy-proj/"),
             Some("/tmp/nonexistent-legacy-proj".to_string())
+        );
+    }
+
+    // macOS APFS rejects non-UTF-8 byte filenames with EILSEQ at creation time.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn verified_folder_key_rejects_symlink_to_non_utf8_target() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let tmp = TempDir::new().unwrap();
+        let bad_dir = tmp
+            .path()
+            .join(OsString::from_vec(vec![b'b', b'a', b'd', 0xff]));
+        fs::create_dir(&bad_dir).unwrap();
+        let utf8_link = tmp.path().join("utf8-link");
+        std::os::unix::fs::symlink(&bad_dir, &utf8_link).unwrap();
+
+        assert_eq!(
+            verified_folder_key(utf8_link.to_str().unwrap()),
+            None,
+            "lossy non-UTF-8 canonical target must not skip canonicalize round-trip"
         );
     }
 }

@@ -81,7 +81,7 @@ export default class KeepDiff extends View {
     this.watchedRoot = null;
   }
 
-  ensureWatch(root: string, on: string | null, cx: KeepCx): void {
+  ensureWatch(root: string, on: string | null, _cx: KeepCx): void {
     const localHome = home();
     if (checking() || on || !root || root === localHome || root === "/" || isWindowsDriveRoot(root)) {
       this.stopWatch();
@@ -91,19 +91,19 @@ export default class KeepDiff extends View {
     this.stopWatch();
     this.watchedRoot = root;
     const gen = ++this.watchGen;
-    cx.spawn(async (c2) => {
+    this._scope?.spawn(async (c2, isClosed) => {
       try {
-        while (this.watchGen === gen) {
+        while (!isClosed() && this.watchGen === gen) {
           const w = watchFolder(root);
           this.watcher = w;
           const paths = await w;
-          if (this.watchGen !== gen || !paths?.length) break;
+          if (isClosed() || this.watchGen !== gen || !paths?.length) break;
           await c2.sleep(250);
-          if (this.watchGen !== gen) break;
+          if (isClosed() || this.watchGen !== gen) break;
           await this.refresh(c2);
         }
       } catch {
-        if (this.watchGen === gen) this.stopWatch();
+        if (!isClosed() && this.watchGen === gen) this.stopWatch();
       }
     });
   }

@@ -1665,11 +1665,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
   // Live 1s working timer: schedules tick ONLY when working threads exist & sidebar visible; cancels when hidden
   let workNotifyCount = 0;
+  const origCxNotify = cx.notify;
+  cx.notify = () => {
+    workNotifyCount++;
+    return origCxNotify?.();
+  };
   const scheduledWorkTimers = [];
   const timerCx = {
     ...cx,
     notify() {
-      workNotifyCount++;
+      throw new Error("syncWorkingTimer must not invoke stale render cx.notify()");
     },
     timer: {
       after(ms, fn) {
@@ -1677,25 +1682,29 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       },
     },
   };
-  view._cancelWorkTick?.();
-  view._cancelWorkTick = null;
-  view.workTickScheduled = false;
-  view.render(timerCx);
-  assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
-  assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
-  assert.ok(
-    scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050,
-    `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`
-  );
-  const cleanupsBeforeTick = view._scope?.cleanupCount;
-  scheduledWorkTimers[0].fn(timerCx);
-  assert.equal(view.workTickScheduled, false, "Timer callback clears workTickScheduled");
-  assert.equal(workNotifyCount, 1, "Timer callback triggers notify() when window is visible");
-  assert.equal(
-    view._scope?.cleanupCount,
-    cleanupsBeforeTick - 1,
-    "Fired one-shot timer removes itself from view scope cleanups"
-  );
+  try {
+    view._cancelWorkTick?.();
+    view._cancelWorkTick = null;
+    view.workTickScheduled = false;
+    view.render(timerCx);
+    assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
+    assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
+    assert.ok(
+      scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050,
+      `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`
+    );
+    const cleanupsBeforeTick = view._scope?.cleanupCount;
+    scheduledWorkTimers[0].fn(timerCx);
+    assert.equal(view.workTickScheduled, false, "Timer callback clears workTickScheduled");
+    assert.equal(workNotifyCount, 1, "Timer callback triggers persistent scope notify() when window is visible");
+    assert.equal(
+      view._scope?.cleanupCount,
+      cleanupsBeforeTick - 1,
+      "Fired one-shot timer removes itself from view scope cleanups"
+    );
+  } finally {
+    cx.notify = origCxNotify;
+  }
 
   resetLayout({ sideHidden: true });
   view.render(timerCx);
@@ -3187,6 +3196,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   );
   setView.worktreeDirInput.set_value("/Volumes/FastSSD/wt");
   setView.worktreeDirInput.emit("change", {}, setCx);
+  await flushAsync();
   assert.equal(core.getSettings().worktreeBaseDir, "/Volumes/FastSSD/wt");
   const modifiedLocTree = setView.render(setCx);
   assert.ok(
@@ -3484,6 +3494,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(setView.worktreeDirInput.value(), pickedRemotePath);
   setView.worktreeDirInput.set_value("/srv/devbox-wt");
   setView.worktreeDirInput.emit("change", {}, setCx);
+  await flushAsync();
   assert.equal(core.getMachineSettings("devbox").worktreeBaseDir, "/srv/devbox-wt");
   assert.equal(core.getSettings().worktreeBaseDir, "", "Per-machine worktree override leaves local default untouched");
   clickElement(setView.render(setCx), "set-scope-reset");
@@ -7393,6 +7404,149 @@ console.log(
     core.mutateState((d) => {
       delete d.liveViews;
     });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 19. Settings Debounced Location Edits & Sidebar Move Timer Cancellation
+// ---------------------------------------------------------------------------
+{
+  const savedSettings = JSON.parse(JSON.stringify(core.getSettings()));
+  const savedOverrides = JSON.parse(JSON.stringify(core.getMachineOverrides?.() || {}));
+  try {
+    let settingsScheduled = [];
+    let settingsCanceled = 0;
+    const setCx = Object.assign(makeCx(), {
+      timer: {
+        after(_ms, fn) {
+          const rec = { fn, canceled: false };
+          settingsScheduled.push(rec);
+          return {
+            cancel() {
+              if (!rec.canceled) {
+                rec.canceled = true;
+                settingsCanceled++;
+              }
+            },
+          };
+        },
+      },
+    });
+    const { view: setView } = mountView("keep-settings", {}, setCx);
+
+    // 1. Typing on default machine and switching within 300ms flushes captured edit to default, not target machine.
+    setView.projectsDirInput.set_value("/tmp/local-before-switch");
+    setView.projectsDirInput.emit("change", {}, setCx);
+    assert.equal(settingsScheduled.length, 1);
+    assert.equal(setView._pendingLocEdits.size, 1);
+    setView.selectTargetMachine("remote-m19", setCx);
+    assert.equal(settingsCanceled, 1, "switching targetMachine cancels pending 300ms timer");
+    assert.equal(setView._pendingLocEdits.size, 0);
+    assert.equal(
+      core.getMachineSettings(null).projectsBaseDir,
+      "/tmp/local-before-switch",
+      "captured local edit must flush to default machine on switch"
+    );
+    assert.equal(
+      core.getMachineSettings("remote-m19").projectsBaseDir,
+      "",
+      "remote machine must keep isolated default without receiving local machine's pending edit"
+    );
+    assert.equal(setView.projectsDirInput.value(), "");
+    assert.equal(
+      core.hasMachineOverride("remote-m19", "projectsBaseDir"),
+      false,
+      "switching machines must not attribute previous machine edit as remote override"
+    );
+
+    // 2. Explicit reset of one remote field cancels ONLY that field and preserves other pending inputs.
+    core.updateMachineSettings("remote-m19", {
+      projectsBaseDir: "/tmp/remote-custom-dir",
+      worktreeBaseDir: "/tmp/remote-wt-override",
+    });
+    setView.syncLocationInputsForMachine();
+    setView.projectsDirInput.set_value("/tmp/remote-pending-proj");
+    setView.projectsDirInput.emit("change", {}, setCx);
+    setView.worktreeDirInput.set_value("/tmp/remote-wt-pending");
+    setView.worktreeDirInput.emit("change", {}, setCx);
+    setView.tab = "storage";
+    clickElement(setView.render(setCx), "set-loc-worktrees-reset");
+    assert.equal(setView.worktreeDirInput.value(), "", "resetting worktreeBaseDir clears its input");
+    assert.equal(
+      setView.projectsDirInput.value(),
+      "/tmp/remote-pending-proj",
+      "resetting worktreeBaseDir must not overwrite unrelated pending projectsBaseDir input"
+    );
+    assert.equal(
+      setView._pendingLocEdits.get("projectsBaseDir")?.value,
+      "/tmp/remote-pending-proj",
+      "unrelated pending projectsBaseDir edit remains scheduled"
+    );
+    assert.equal(setView._pendingLocEdits.has("worktreeBaseDir"), false);
+
+    // 2b. Machine-wide reset cancels pending debounce and keeps override removed even if old callback executes.
+    const canceledRec = settingsScheduled.at(-2);
+    clickElement(setView.render(setCx), "set-scope-reset");
+    assert.equal(canceledRec.canceled, true, "machine reset must cancel pending location debounce");
+    assert.equal(core.hasMachineOverride("remote-m19", "projectsBaseDir"), false);
+
+    // 3. Closing keep-settings within 300ms flushes pending edit for active machine before teardown.
+    setView.projectsDirInput.set_value("/tmp/remote-flushed-on-close");
+    setView.projectsDirInput.emit("change", {}, setCx);
+    const closePendingRec = settingsScheduled.at(-1);
+    setView.close();
+    assert.equal(closePendingRec.canceled, true, "close() cancels raw debounce timer");
+    assert.equal(
+      core.getMachineSettings("remote-m19").projectsBaseDir,
+      "/tmp/remote-flushed-on-close",
+      "close() flushes captured pending location edit"
+    );
+
+    // 4. keep-sidebar move abandon/clear must cancel and delete all _moveTimers entries.
+    let moveCanceled = 0;
+    let moveScheduled = 0;
+    const sbMoveCx = Object.assign(makeCx(), {
+      timer: {
+        after(_ms, _fn) {
+          moveScheduled++;
+          let done = false;
+          return {
+            cancel() {
+              if (!done) {
+                done = true;
+                moveCanceled++;
+              }
+            },
+          };
+        },
+      },
+    });
+    const { view: sbMoveView } = mountView("keep-sidebar", {}, sbMoveCx);
+    sbMoveView.armMove({ tabId: "tb-mv-1", kind: "tint", dir: 1 }, null, null, sbMoveCx);
+    assert.equal(sbMoveView._moves.size, 1);
+    assert.equal(sbMoveView._moveTimers.size, 1);
+    const scheduledBatch1 = moveScheduled;
+    sbMoveView.clearMoves();
+    assert.equal(sbMoveView._moves.size, 0);
+    assert.equal(sbMoveView._moveTimers.size, 0);
+    assert.equal(moveCanceled, scheduledBatch1, "clearMoves must cancel every scheduled move timer");
+
+    sbMoveView.armMove({ tabId: "tb-mv-2", kind: "tint", dir: 1 }, null, null, sbMoveCx);
+    const scheduledBatch2 = moveScheduled - scheduledBatch1;
+    sbMoveView.cancelMove("tb-mv-2");
+    assert.equal(sbMoveView._moves.size, 0);
+    assert.equal(sbMoveView._moveTimers.size, 0);
+    assert.equal(moveCanceled, scheduledBatch1 + scheduledBatch2, "cancelMove must cancel per-tab move timers");
+    sbMoveView.close();
+    console.log("PASS (19): settings debounced location flush/cancel & sidebar _moveTimers cleanup");
+  } finally {
+    core.updateSettings?.(savedSettings);
+    for (const m of Object.keys(core.getMachineOverrides?.() || {})) {
+      if (!(m in savedOverrides)) core.resetMachineSettings?.(m);
+    }
+    for (const [m, ov] of Object.entries(savedOverrides)) {
+      core.updateMachineSettings?.(m, ov);
+    }
   }
 }
 

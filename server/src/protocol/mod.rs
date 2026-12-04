@@ -121,6 +121,12 @@ pub trait WireCodec: Send + Sync {
     }
     fn encode_error(&self, id: &str, code: &str, message: &str, details: Option<Value>) -> Value;
     fn encode_event(&self, event: &DomainEvent) -> Value;
+    fn encode_event_line(&self, event: &DomainEvent) -> String {
+        let frame = self.encode_event(event);
+        let mut line = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
     fn describe(&self) -> Value;
 }
 
@@ -148,9 +154,7 @@ impl BroadcastEnvelope {
                 bytes = tracing::field::Empty
             );
             let _g = span.enter();
-            let frame = v1::V1Codec.encode_event(&self.event);
-            let mut line = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_string());
-            line.push('\n');
+            let line = v1::V1Codec.encode_event_line(&self.event);
             span.record("bytes", line.len() as u64);
             line
         })
@@ -170,9 +174,7 @@ impl BroadcastEnvelope {
                 bytes = tracing::field::Empty
             );
             let _g = span.enter();
-            let frame = v2::V2Codec.encode_event(&self.event);
-            let mut line = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_string());
-            line.push('\n');
+            let line = v2::V2Codec.encode_event_line(&self.event);
             span.record("bytes", line.len() as u64);
             line
         })

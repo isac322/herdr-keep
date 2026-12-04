@@ -7,8 +7,202 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tracing::Instrument;
+
+const CORE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CORE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_CORE_LINE_BYTES: usize = 16 * 1024 * 1024;
+const PUSH_COMMAND_RETENTION_MS: i64 = 15 * 60 * 1000;
+
+pub(crate) async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf().await.map_err(|e| e.to_string())?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take_len = pos + 1;
+            if buf.len() + take_len > max_bytes {
+                return Err(format!("herdr-core frame exceeded {max_bytes} bytes"));
+            }
+            buf.extend_from_slice(&avail[..take_len]);
+            reader.consume(take_len);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let avail_len = avail.len();
+        if buf.len() + avail_len > max_bytes {
+            return Err(format!("herdr-core frame exceeded {max_bytes} bytes"));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(avail_len);
+    }
+}
+
+fn is_idempotent_core_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "hello" | "machine.list" | "terminal.list" | "terminal.get" | "terminal.read" | "doc.get"
+    )
+}
+
+#[derive(Default)]
+struct TermBgState {
+    need_all: bool,
+    need_machines: bool,
+    fetch_addrs: BTreeMap<String, (u64, u64)>,
+    closed: bool,
+}
+
+/// Lossless coalescing background work queue for `run_terminal_subscription`.
+/// Unlike a bounded channel that drops `RefreshAll` when `try_send` overflows, full refreshes and
+/// per-terminal fetches coalesce in state and cap `fetch_addrs` by upgrading to `need_all`.
+type TermBgWork = (bool, bool, Vec<(String, (u64, u64))>);
+
+struct TermBgQueue {
+    state: std::sync::Mutex<TermBgState>,
+    notify: tokio::sync::Notify,
+}
+
+impl TermBgQueue {
+    const MAX_PENDING_FETCHES: usize = 128;
+
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(TermBgState::default()),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn enqueue_refresh_all(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.need_all = true;
+        st.fetch_addrs.clear();
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    fn enqueue_refresh_machines(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.need_machines = true;
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    fn enqueue_fetch_terminal(&self, addr: &str, rev: (u64, u64)) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.need_all {
+            return;
+        }
+        if st.fetch_addrs.len() >= Self::MAX_PENDING_FETCHES && !st.fetch_addrs.contains_key(addr) {
+            st.need_all = true;
+            st.fetch_addrs.clear();
+        } else {
+            st.fetch_addrs.insert(addr.to_string(), rev);
+        }
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    fn poll_take(&self) -> Result<Option<TermBgWork>, ()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.need_all && !st.need_machines && st.fetch_addrs.is_empty() {
+            return if st.closed { Err(()) } else { Ok(None) };
+        }
+        let need_all = std::mem::take(&mut st.need_all);
+        let need_machines = std::mem::take(&mut st.need_machines);
+        let fetches: Vec<(String, (u64, u64))> =
+            std::mem::take(&mut st.fetch_addrs).into_iter().collect();
+        Ok(Some((need_all, need_machines, fetches)))
+    }
+
+    async fn take_next(&self) -> Option<TermBgWork> {
+        loop {
+            let notified = self.notify.notified();
+            match self.poll_take() {
+                Ok(Some(work)) => return Some(work),
+                Ok(None) => notified.await,
+                Err(()) => return None,
+            }
+        }
+    }
+
+    async fn wait_closed_or_sleep(&self, dur: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + dur;
+        loop {
+            let notified = self.notify.notified();
+            if self.state.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
+        }
+    }
+}
+
+struct TermBgCloseGuard(Arc<TermBgQueue>);
+
+impl Drop for TermBgCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+async fn apply_fetched_terminal_if_current(
+    client: &CoreClient,
+    addr: &str,
+    term: CoreTerminal,
+    expected_rev: (u64, u64),
+) -> bool {
+    let mut guard = client.snapshot.write().await;
+    if client.terminal_rev(addr) != expected_rev {
+        return false;
+    }
+    Arc::make_mut(&mut *guard)
+        .terminals
+        .insert(term.address.clone(), term);
+    true
+}
+
+fn spawn_core_line_reader(
+    mut reader: BufReader<LocalClientReadHalf>,
+) -> mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        loop {
+            match read_bounded_line(&mut reader, MAX_CORE_LINE_BYTES).await {
+                Ok(Some(line)) => {
+                    if tx.send(Ok(line)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 #[allow(dead_code)]
@@ -120,13 +314,62 @@ pub enum CoreUpdate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocSetError {
     Conflict(String),
+    Uncertain(String),
     Other(String),
 }
 
 impl std::fmt::Display for DocSetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Conflict(msg) | Self::Other(msg) => f.write_str(msg),
+            Self::Conflict(msg) | Self::Uncertain(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreScopedRpcError {
+    CoreMismatch {
+        expected: String,
+        actual: Option<String>,
+    },
+    Transport(String),
+    Protocol(String),
+}
+
+impl std::fmt::Display for CoreScopedRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CoreMismatch { expected, actual } => write!(
+                f,
+                "herdr-core identity mismatch (expected {expected}, got {:?})",
+                actual.as_deref()
+            ),
+            Self::Transport(msg) | Self::Protocol(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocUpdateError {
+    Definitive(String),
+    Uncertain {
+        pre_write_version: u64,
+        message: String,
+    },
+}
+
+impl DocUpdateError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Definitive(msg) | Self::Uncertain { message: msg, .. } => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for DocUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Definitive(msg) | Self::Uncertain { message: msg, .. } => f.write_str(msg),
         }
     }
 }
@@ -148,16 +391,23 @@ pub struct TerminalRunOpts {
 
 pub struct CoreClient {
     sock_path: PathBuf,
-    snapshot: RwLock<CoreSnapshot>,
+    snapshot: RwLock<Arc<CoreSnapshot>>,
     rpc_conn: Mutex<Option<RpcConn>>,
     doc_write_lock: Mutex<()>,
     updates: broadcast::Sender<CoreUpdate>,
+    control_updates: broadcast::Sender<CoreUpdate>,
     /// The latest push command (`git push`, `gh pr create`) each terminal showed as its foreground program or
     /// shell title: when it started and, once the terminal showed something else, when it ended. Pushes seen in
     /// git reflogs use it to tell apart tabs that share a worktree.
     push_commands: std::sync::Mutex<HashMap<String, (i64, Option<i64>)>>,
     /// Last title each terminal reported: a repeated title (a reconnect replaying state) is not a new command.
     last_titles: std::sync::Mutex<HashMap<String, String>>,
+    /// Monotonic `(epoch, mutation_seq, per_address_rev)` incremented whenever `snapshot.terminals` is
+    /// replaced wholesale or updated for a terminal so delayed fetches or superseded `refresh_all`
+    /// results cannot resurrect stale state.
+    terminal_revs: std::sync::Mutex<(u64, u64, HashMap<String, u64>)>,
+    /// Wakes the dedicated orphan cleanup background loop when new deferred cleanups are stored.
+    orphan_cleanup_notify: Arc<tokio::sync::Notify>,
 }
 
 /// Whether a foreground argv or the words of a shell title (the typed command line, with `;` standing for any
@@ -254,6 +504,18 @@ fn title_words(title: &str) -> Vec<String> {
     words
 }
 
+enum ScopedCallError {
+    CoreMismatch {
+        expected: String,
+        actual: Option<String>,
+    },
+    Transport(String),
+    Protocol {
+        core_id: Option<String>,
+        message: String,
+    },
+}
+
 enum RpcCallError {
     Transport(String),
     Protocol(String),
@@ -275,9 +537,17 @@ struct RpcConn {
 }
 
 impl RpcConn {
+    fn core_id(&self) -> Option<&str> {
+        self.hello_res
+            .pointer("/core/id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
     async fn connect(sock_path: &Path) -> Result<Self, String> {
-        let stream = connect_local(sock_path)
+        let stream = tokio::time::timeout(CORE_CONNECT_TIMEOUT, connect_local(sock_path))
             .await
+            .map_err(|_| format!("connect {}: timed out", sock_path.display()))?
             .map_err(|e| format!("connect {}: {}", sock_path.display(), e))?;
         let (read_half, write_half) = split_client(stream);
         let mut conn = Self {
@@ -306,56 +576,115 @@ impl RpcConn {
         let mut line =
             serde_json::to_string(&payload).map_err(|e| RpcCallError::Protocol(e.to_string()))?;
         line.push('\n');
-        self.writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| RpcCallError::Transport(e.to_string()))?;
-        self.writer
-            .flush()
-            .await
-            .map_err(|e| RpcCallError::Transport(e.to_string()))?;
-
-        loop {
-            let mut buf = String::new();
-            let n = self
-                .reader
-                .read_line(&mut buf)
+        tokio::time::timeout(CORE_RPC_TIMEOUT, async {
+            self.writer
+                .write_all(line.as_bytes())
                 .await
                 .map_err(|e| RpcCallError::Transport(e.to_string()))?;
-            if n == 0 {
-                return Err(RpcCallError::Transport("EOF from herdr-core".to_string()));
-            }
-            let parsed: Value = match serde_json::from_str(buf.trim()) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if parsed.get("id").and_then(|v| v.as_u64()) == Some(id) {
-                if let Some(err) = parsed.get("error") {
-                    return Err(RpcCallError::Protocol(err.to_string()));
+            self.writer
+                .flush()
+                .await
+                .map_err(|e| RpcCallError::Transport(e.to_string()))?;
+            Ok::<(), RpcCallError>(())
+        })
+        .await
+        .map_err(|_| RpcCallError::Transport(format!("write timeout for herdr-core {method}")))??;
+
+        let read_fut = async {
+            loop {
+                let raw = match read_bounded_line(&mut self.reader, MAX_CORE_LINE_BYTES)
+                    .await
+                    .map_err(RpcCallError::Transport)?
+                {
+                    Some(s) => s,
+                    None => return Err(RpcCallError::Transport("EOF from herdr-core".to_string())),
+                };
+                let parsed: Value = match serde_json::from_str(raw.trim()) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if parsed.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                    if let Some(err) = parsed.get("error") {
+                        return Err(RpcCallError::Protocol(err.to_string()));
+                    }
+                    return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
                 }
-                return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
             }
-        }
+        };
+        tokio::time::timeout(CORE_RPC_TIMEOUT, read_fut)
+            .await
+            .map_err(|_| {
+                RpcCallError::Transport(format!("timeout waiting for herdr-core {method}"))
+            })?
     }
 }
 
 impl CoreClient {
     pub fn new(sock_path: PathBuf) -> Arc<Self> {
         let (updates, _) = broadcast::channel(256);
+        let (control_updates, _) = broadcast::channel(128);
         Arc::new(Self {
             sock_path,
-            snapshot: RwLock::new(CoreSnapshot::default()),
+            snapshot: RwLock::new(Arc::new(CoreSnapshot::default())),
             rpc_conn: Mutex::new(None),
             doc_write_lock: Mutex::new(()),
             updates,
+            control_updates,
             push_commands: std::sync::Mutex::new(HashMap::new()),
             last_titles: std::sync::Mutex::new(HashMap::new()),
+            terminal_revs: std::sync::Mutex::new((0, 0, HashMap::new())),
+            orphan_cleanup_notify: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    pub fn notify_orphan_cleanup(&self) {
+        self.orphan_cleanup_notify.notify_one();
+    }
+
+    pub fn orphan_cleanup_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.orphan_cleanup_notify)
+    }
+
+    fn bump_terminal_epoch(&self) {
+        let mut revs = self.terminal_revs.lock().unwrap_or_else(|e| e.into_inner());
+        revs.0 = revs.0.saturating_add(1);
+        revs.1 = revs.1.saturating_add(1);
+        revs.2.clear();
+    }
+
+    fn bump_terminal_rev(&self, addr: &str) {
+        let mut revs = self.terminal_revs.lock().unwrap_or_else(|e| e.into_inner());
+        revs.1 = revs.1.saturating_add(1);
+        let entry = revs.2.entry(addr.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn terminal_rev(&self, addr: &str) -> (u64, u64) {
+        let revs = self.terminal_revs.lock().unwrap_or_else(|e| e.into_inner());
+        (revs.0, revs.2.get(addr).copied().unwrap_or(0))
+    }
+
+    fn terminal_mutation_seq(&self) -> u64 {
+        self.terminal_revs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+    }
+
+    fn send_update(&self, update: CoreUpdate) {
+        if !matches!(update, CoreUpdate::TerminalChanged { .. }) {
+            let _ = self.control_updates.send(update.clone());
+        }
+        let _ = self.updates.send(update);
     }
 
     /// `(start, end)` of the latest push command terminal `addr` showed; `end` is `None` while it still runs.
     pub fn last_push_command(&self, addr: &str) -> Option<(i64, Option<i64>)> {
-        self.push_commands.lock().unwrap().get(addr).copied()
+        self.push_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(addr)
+            .copied()
     }
 
     fn note_push_command(&self, addr: &str, kind: &str, data: Option<&Value>) {
@@ -388,7 +717,10 @@ impl CoreClient {
         };
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let now = crate::store::now_ms();
-        let mut seen = self.push_commands.lock().unwrap();
+        let mut seen = self.push_commands.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() > 256 {
+            seen.retain(|_, (_, end)| end.is_none_or(|t| now - t < PUSH_COMMAND_RETENTION_MS));
+        }
         if is_push_command(&refs) {
             seen.insert(addr.to_string(), (now, None));
         } else if let Some((_, end @ None)) = seen.get_mut(addr) {
@@ -400,10 +732,14 @@ impl CoreClient {
     /// titles the terminals show now are the baseline (replaying them is not a new command).
     fn close_push_commands<'a>(&self, titles: impl Iterator<Item = (&'a str, &'a str)>) {
         let now = crate::store::now_ms();
-        for (_, end) in self.push_commands.lock().unwrap().values_mut() {
-            end.get_or_insert(now);
+        {
+            let mut seen = self.push_commands.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, end) in seen.values_mut() {
+                end.get_or_insert(now);
+            }
+            seen.retain(|_, (_, end)| end.is_none_or(|t| now - t < PUSH_COMMAND_RETENTION_MS));
         }
-        let mut last = self.last_titles.lock().unwrap();
+        let mut last = self.last_titles.lock().unwrap_or_else(|e| e.into_inner());
         last.clear();
         last.extend(titles.map(|(a, t)| (a.to_string(), t.to_string())));
     }
@@ -412,39 +748,104 @@ impl CoreClient {
         self.updates.subscribe()
     }
 
-    pub async fn snapshot(&self) -> CoreSnapshot {
+    pub fn subscribe_control_updates(&self) -> broadcast::Receiver<CoreUpdate> {
+        self.control_updates.subscribe()
+    }
+
+    pub async fn snapshot(&self) -> Arc<CoreSnapshot> {
         self.snapshot.read().await.clone()
     }
 
     #[cfg(test)]
     pub(crate) async fn set_snapshot_for_test(&self, next: CoreSnapshot) {
-        *self.snapshot.write().await = next;
+        *self.snapshot.write().await = Arc::new(next);
     }
 
-    pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+    async fn call_rpc_with_core_check(
+        &self,
+        expected_core_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<(Option<String>, Value), ScopedCallError> {
         let span = tracing::info_span!("core_client.call_rpc", rpc.method = method);
         async move {
             let mut guard = self.rpc_conn.lock().await;
-            if guard.is_none() {
-                *guard = Some(RpcConn::connect(&self.sock_path).await?);
-            }
-            let res = match guard.as_mut() {
-                Some(c) => c.call(method, params.clone()).await,
-                None => Err(RpcCallError::Transport("no rpc conn".to_string())),
-            };
-            match res {
-                Ok(val) => Ok(val),
-                Err(RpcCallError::Protocol(msg)) => Err(msg),
-                Err(RpcCallError::Transport(_)) => {
-                    // Single transparent reconnect attempt on transport failure only.
-                    *guard = None;
-                    let mut fresh = RpcConn::connect(&self.sock_path).await?;
-                    let val = fresh
-                        .call(method, params)
+            // Take ownership before awaiting so an external future abort drops the socket cleanly instead of
+            // leaving a half-read/half-written stream in `self.rpc_conn`.
+            let (mut conn, was_cached) = match guard.take() {
+                Some(c) => (c, true),
+                None => (
+                    RpcConn::connect(&self.sock_path)
                         .await
-                        .map_err(RpcCallError::into_message)?;
-                    *guard = Some(fresh);
-                    Ok(val)
+                        .map_err(ScopedCallError::Transport)?,
+                    false,
+                ),
+            };
+            if let Some(expected) = expected_core_id {
+                if conn.core_id() != Some(expected) {
+                    if was_cached {
+                        drop(conn);
+                        conn = RpcConn::connect(&self.sock_path)
+                            .await
+                            .map_err(ScopedCallError::Transport)?;
+                    }
+                    if conn.core_id() != Some(expected) {
+                        let actual = conn.core_id().map(str::to_string);
+                        *guard = Some(conn);
+                        return Err(ScopedCallError::CoreMismatch {
+                            expected: expected.to_string(),
+                            actual,
+                        });
+                    }
+                }
+            }
+            let conn_cid = conn.core_id().map(str::to_string);
+            match conn.call(method, params.clone()).await {
+                Ok(val) => {
+                    *guard = Some(conn);
+                    Ok((conn_cid, val))
+                }
+                Err(RpcCallError::Protocol(message)) => {
+                    *guard = Some(conn);
+                    Err(ScopedCallError::Protocol {
+                        core_id: conn_cid,
+                        message,
+                    })
+                }
+                Err(RpcCallError::Transport(msg)) => {
+                    drop(conn);
+                    if !is_idempotent_core_rpc(method) {
+                        return Err(ScopedCallError::Transport(msg));
+                    }
+                    let mut fresh = RpcConn::connect(&self.sock_path)
+                        .await
+                        .map_err(ScopedCallError::Transport)?;
+                    let fresh_cid = fresh.core_id().map(str::to_string);
+                    if let Some(expected) = expected_core_id {
+                        if fresh_cid.as_deref() != Some(expected) {
+                            *guard = Some(fresh);
+                            return Err(ScopedCallError::CoreMismatch {
+                                expected: expected.to_string(),
+                                actual: fresh_cid,
+                            });
+                        }
+                    }
+                    match fresh.call(method, params).await {
+                        Ok(val) => {
+                            *guard = Some(fresh);
+                            Ok((fresh_cid, val))
+                        }
+                        Err(RpcCallError::Protocol(message)) => {
+                            *guard = Some(fresh);
+                            Err(ScopedCallError::Protocol {
+                                core_id: fresh_cid,
+                                message,
+                            })
+                        }
+                        Err(RpcCallError::Transport(err_msg)) => {
+                            Err(ScopedCallError::Transport(err_msg))
+                        }
+                    }
                 }
             }
         }
@@ -452,7 +853,34 @@ impl CoreClient {
         .await
     }
 
+    async fn call_rpc_detailed(&self, method: &str, params: Value) -> Result<Value, RpcCallError> {
+        match self.call_rpc_with_core_check(None, method, params).await {
+            Ok((_, val)) => Ok(val),
+            Err(ScopedCallError::Transport(msg)) => Err(RpcCallError::Transport(msg)),
+            Err(ScopedCallError::Protocol { message, .. }) => Err(RpcCallError::Protocol(message)),
+            Err(ScopedCallError::CoreMismatch { expected, actual }) => {
+                Err(RpcCallError::Transport(format!(
+                    "herdr-core identity mismatch (expected {expected}, got {:?})",
+                    actual.as_deref()
+                )))
+            }
+        }
+    }
+
+    pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_rpc_detailed(method, params)
+            .await
+            .map_err(RpcCallError::into_message)
+    }
+
     pub async fn refresh_all(&self) -> Result<(), String> {
+        self.refresh_all_checked().await.map(|_| ())
+    }
+
+    /// Refreshes metadata, doc, and terminals, rejecting a `terminal.list` snapshot if
+    /// subscription events mutated `terminals` while the list read was in flight. Returns
+    /// `Ok(true)` when terminals were applied (or not returned), `Ok(false)` when superseded.
+    pub async fn refresh_all_checked(&self) -> Result<bool, String> {
         let span = tracing::info_span!("core_client.refresh_all");
         async move {
             let hello_res = self.call_rpc("hello", json!({})).await?;
@@ -465,84 +893,118 @@ impl CoreClient {
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
 
-            let machines_res = self.call_rpc("machine.list", json!({})).await.ok();
-            let machines = machines_res
-                .as_ref()
-                .and_then(|v| v.get("machines"))
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|m| {
-                    !m.get("temporary")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false)
-                })
-                .collect::<Vec<_>>();
-
-            let terms_res = self
-                .call_rpc("terminal.list", json!({ "all": false }))
-                .await
-                .ok();
-            let mut term_map = BTreeMap::new();
-            if let Some(arr) = terms_res
-                .as_ref()
-                .and_then(|v| v.get("terminals"))
-                .and_then(|v| v.as_array())
-            {
-                for item in arr {
-                    if let Some(t) = parse_terminal(item) {
-                        term_map.insert(t.address.clone(), t);
-                    }
+            let machines_opt = match self.call_rpc("machine.list", json!({})).await {
+                Ok(res) => Some(
+                    res.get("machines")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| {
+                            !m.get("temporary")
+                                .and_then(|b| b.as_bool())
+                                .unwrap_or(false)
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                Err(err) => {
+                    tracing::warn!(%err, "refresh_all machine.list failed; keeping previous machines");
+                    None
                 }
-            }
+            };
 
             let doc_res = self.doc_get_raw("herdr-app").await;
 
+            let mut applied_clean = true;
+            let mut applied_meta_and_doc = false;
             let mut machines_changed: Option<Vec<Value>> = None;
-            {
-                let mut snap = self.snapshot.write().await;
-                let core_changed = core_id
-                    .as_deref()
-                    .is_some_and(|cid| snap.core_id.as_deref() != Some(cid));
-                if core_changed {
-                    snap.doc_loaded = false;
-                    snap.doc_version = None;
-                }
-                snap.core_id = core_id.or(snap.core_id.take());
-                snap.core_name = core_name.or(snap.core_name.take());
-                snap.connected = true;
-                snap.terminals = term_map;
-                self.close_push_commands(
-                    snap.terminals
-                        .values()
-                        .map(|t| (t.address.as_str(), t.title.as_str())),
-                );
-                match doc_res {
-                    Ok(Some((val, ver))) => {
-                        let _ = apply_doc_value_to_snapshot(&mut snap, &val, Some(ver), true);
+
+            for attempt in 0..3usize {
+                let seq_before = self.terminal_mutation_seq();
+                let mut term_map_opt: Option<BTreeMap<String, CoreTerminal>> =
+                    match self.call_rpc("terminal.list", json!({ "all": false })).await {
+                    Ok(res) => {
+                        let mut term_map = BTreeMap::new();
+                        if let Some(arr) = res.get("terminals").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(t) = parse_terminal(item) {
+                                    term_map.insert(t.address.clone(), t);
+                                }
+                            }
+                        }
+                        Some(term_map)
                     }
-                    Ok(None) => {
-                        snap.spaces.clear();
-                        snap.panes.clear();
-                        snap.doc_loaded = true;
-                        snap.doc_version = Some(snap.doc_version.unwrap_or(0));
+                    Err(err) => {
+                        tracing::warn!(%err, "refresh_all terminal.list failed; keeping previous terminals");
+                        None
                     }
-                    Err(_) => {
+                };
+
+                let mut guard = self.snapshot.write().await;
+                let snap = Arc::make_mut(&mut *guard);
+                if !applied_meta_and_doc {
+                    let core_changed = core_id
+                        .as_deref()
+                        .is_some_and(|cid| snap.core_id.as_deref() != Some(cid));
+                    if core_changed {
                         snap.doc_loaded = false;
                         snap.doc_version = None;
                     }
+                    snap.core_id = core_id.clone().or_else(|| snap.core_id.take());
+                    snap.core_name = core_name.clone().or_else(|| snap.core_name.take());
+                    snap.connected = true;
+                    match &doc_res {
+                        Ok(Some((val, ver))) => {
+                            let _ = apply_doc_value_to_snapshot(snap, val, Some(*ver), true);
+                        }
+                        Ok(None) => {
+                            snap.spaces.clear();
+                            snap.panes.clear();
+                            snap.doc_loaded = true;
+                            snap.doc_version = Some(snap.doc_version.unwrap_or(0));
+                        }
+                        Err(_) => {
+                            snap.doc_loaded = false;
+                            snap.doc_version = None;
+                        }
+                    }
+                    if let Some(ref machines) = machines_opt {
+                        if snap.machines != *machines {
+                            snap.machines = machines.clone();
+                            machines_changed = Some(machines.clone());
+                        }
+                    }
+                    applied_meta_and_doc = true;
                 }
-                if snap.machines != machines {
-                    snap.machines = machines.clone();
-                    machines_changed = Some(machines);
+
+                if let Some(term_map) = term_map_opt.take() {
+                    if self.terminal_mutation_seq() == seq_before {
+                        snap.terminals = term_map;
+                        self.bump_terminal_epoch();
+                        self.close_push_commands(
+                            snap.terminals
+                                .values()
+                                .map(|t| (t.address.as_str(), t.title.as_str())),
+                        );
+                        applied_clean = true;
+                        break;
+                    }
+                    applied_clean = false;
+                    drop(guard);
+                    if attempt + 1 < 3 {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    applied_clean = false;
+                    break;
                 }
             }
+
             if let Some(m) = machines_changed {
-                let _ = self.updates.send(CoreUpdate::MachinesChanged(m));
+                self.send_update(CoreUpdate::MachinesChanged(m));
             }
-            let _ = self.updates.send(CoreUpdate::Synced);
-            Ok(())
+            self.send_update(CoreUpdate::Synced);
+            Ok(applied_clean)
         }
         .instrument(span)
         .await
@@ -570,7 +1032,8 @@ impl CoreClient {
                 .collect::<Vec<_>>();
             tracing::Span::current().record("machines_count", list.len() as i64);
             let changed = {
-                let mut snap = self.snapshot.write().await;
+                let mut guard = self.snapshot.write().await;
+                let snap = Arc::make_mut(&mut *guard);
                 let ch = snap.machines != list;
                 if ch {
                     snap.machines = list.clone();
@@ -579,7 +1042,7 @@ impl CoreClient {
             };
             tracing::Span::current().record("changed", changed);
             if changed {
-                let _ = self.updates.send(CoreUpdate::MachinesChanged(list.clone()));
+                self.send_update(CoreUpdate::MachinesChanged(list.clone()));
             }
             Ok((list, changed))
         }
@@ -620,7 +1083,7 @@ impl CoreClient {
         version: u64,
     ) -> Result<u64, DocSetError> {
         match self
-            .call_rpc(
+            .call_rpc_detailed(
                 "doc.set",
                 json!({
                     "name": name,
@@ -634,7 +1097,8 @@ impl CoreClient {
                 .get("version")
                 .and_then(|v| v.as_u64())
                 .unwrap_or_else(|| version.saturating_add(1))),
-            Err(err) => {
+            Err(RpcCallError::Transport(err)) => Err(DocSetError::Uncertain(err)),
+            Err(RpcCallError::Protocol(err)) => {
                 let low = err.to_ascii_lowercase();
                 if low.contains("conflict")
                     || low.contains("version")
@@ -650,51 +1114,175 @@ impl CoreClient {
         }
     }
 
-    pub async fn update_herdr_app_doc<F, R>(&self, mut mutator: F) -> Result<R, String>
+    pub async fn referenced_doc_terminals_with_core(
+        &self,
+        expected_core_id: Option<&str>,
+    ) -> Result<
+        (
+            Option<String>,
+            Option<u64>,
+            std::collections::HashSet<String>,
+        ),
+        CoreScopedRpcError,
+    > {
+        match self
+            .call_rpc_with_core_check(expected_core_id, "doc.get", json!({ "name": "herdr-app" }))
+            .await
+        {
+            Ok((conn_cid, res)) => {
+                let Some(val) = res.get("value").filter(|v| !v.is_null()).cloned() else {
+                    return Ok((conn_cid, None, std::collections::HashSet::new()));
+                };
+                let ver = res.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+                let (_, panes) = parse_herdr_app_doc(&val);
+                Ok((
+                    conn_cid,
+                    Some(ver),
+                    panes.into_iter().filter_map(|p| p.terminal).collect(),
+                ))
+            }
+            Err(ScopedCallError::Protocol { core_id, message }) => {
+                let low = message.to_ascii_lowercase();
+                if low.contains("not found")
+                    || low.contains("not_found")
+                    || low.contains("does not exist")
+                    || low.contains("unknown doc")
+                    || low.contains("no such doc")
+                    || low.contains("missing")
+                {
+                    Ok((core_id, None, std::collections::HashSet::new()))
+                } else {
+                    Err(CoreScopedRpcError::Protocol(message))
+                }
+            }
+            Err(ScopedCallError::CoreMismatch { expected, actual }) => {
+                Err(CoreScopedRpcError::CoreMismatch { expected, actual })
+            }
+            Err(ScopedCallError::Transport(msg)) => Err(CoreScopedRpcError::Transport(msg)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn referenced_doc_terminals_with_version(
+        &self,
+    ) -> Result<(Option<u64>, std::collections::HashSet<String>), String> {
+        let (_, ver, set) = self
+            .referenced_doc_terminals_with_core(None)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((ver, set))
+    }
+
+    pub async fn update_herdr_app_doc<F, R>(&self, mutator: F) -> Result<R, String>
+    where
+        F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
+    {
+        self.update_herdr_app_doc_detailed(mutator)
+            .await
+            .map_err(DocUpdateError::into_message)
+    }
+
+    pub async fn update_herdr_app_doc_detailed<F, R>(
+        &self,
+        mut mutator: F,
+    ) -> Result<R, DocUpdateError>
     where
         F: FnMut(bool, &mut Value) -> Result<(R, bool), String>,
     {
         let _guard = self.doc_write_lock.lock().await;
         for attempt in 0..8usize {
-            let (existed, mut val, version) = match self.doc_get_raw("herdr-app").await? {
+            let (existed, mut val, version) = match self
+                .doc_get_raw("herdr-app")
+                .await
+                .map_err(DocUpdateError::Definitive)?
+            {
                 Some((v, ver)) => (true, v, ver),
                 None => (false, json!({ "spaces": [] }), 0),
             };
-            let (res, changed) = mutator(existed, &mut val)?;
+            let (res, changed) = mutator(existed, &mut val).map_err(DocUpdateError::Definitive)?;
             if !changed {
                 if existed {
                     let applied = {
-                        let mut snap = self.snapshot.write().await;
-                        apply_doc_value_to_snapshot(&mut snap, &val, Some(version), false)
+                        let mut guard = self.snapshot.write().await;
+                        apply_doc_value_to_snapshot(
+                            Arc::make_mut(&mut *guard),
+                            &val,
+                            Some(version),
+                            false,
+                        )
                     };
                     if applied {
-                        let _ = self.updates.send(CoreUpdate::DocChanged);
+                        self.send_update(CoreUpdate::DocChanged);
                     }
                 }
                 return Ok(res);
             }
-            let _ = self.updates.send(CoreUpdate::DocWriteStarting);
+            self.send_update(CoreUpdate::DocWriteStarting);
             tokio::task::yield_now().await;
             match self.doc_set("herdr-app", val.clone(), version).await {
                 Ok(new_ver) => {
                     {
-                        let mut snap = self.snapshot.write().await;
-                        let _ = apply_doc_value_to_snapshot(&mut snap, &val, Some(new_ver), true);
+                        let mut guard = self.snapshot.write().await;
+                        let _ = apply_doc_value_to_snapshot(
+                            Arc::make_mut(&mut *guard),
+                            &val,
+                            Some(new_ver),
+                            true,
+                        );
                     }
-                    let _ = self.updates.send(CoreUpdate::DocChanged);
-                    let _ = self
-                        .updates
-                        .send(CoreUpdate::DocWriteCompleted { version: new_ver });
+                    self.send_update(CoreUpdate::DocChanged);
+                    self.send_update(CoreUpdate::DocWriteCompleted { version: new_ver });
                     return Ok(res);
                 }
                 Err(DocSetError::Conflict(_)) if attempt < 7 => continue,
-                Err(e) => return Err(e.to_string()),
+                Err(DocSetError::Uncertain(msg)) => {
+                    if let Ok(Some((actual_val, actual_ver))) = self.doc_get_raw("herdr-app").await
+                    {
+                        if actual_ver > version {
+                            if actual_val == val {
+                                {
+                                    let mut guard = self.snapshot.write().await;
+                                    let _ = apply_doc_value_to_snapshot(
+                                        Arc::make_mut(&mut *guard),
+                                        &actual_val,
+                                        Some(actual_ver),
+                                        true,
+                                    );
+                                }
+                                self.send_update(CoreUpdate::DocChanged);
+                                self.send_update(CoreUpdate::DocWriteCompleted {
+                                    version: actual_ver,
+                                });
+                                return Ok(res);
+                            }
+                            return Err(DocUpdateError::Definitive(msg));
+                        }
+                    }
+                    return Err(DocUpdateError::Uncertain {
+                        pre_write_version: version,
+                        message: msg,
+                    });
+                }
+                Err(e) => return Err(DocUpdateError::Definitive(e.to_string())),
             }
         }
-        Err("herdr-app doc.set exhausted CAS retries".to_string())
+        Err(DocUpdateError::Definitive(
+            "herdr-app doc.set exhausted CAS retries".to_string(),
+        ))
     }
 
-    pub async fn terminal_run(&self, opts: TerminalRunOpts) -> Result<String, String> {
+    #[cfg(test)]
+    pub(crate) async fn terminal_run(&self, opts: TerminalRunOpts) -> Result<String, String> {
+        self.terminal_run_with_core(opts, None)
+            .await
+            .map(|(tid, _)| tid)
+    }
+
+    pub async fn terminal_run_with_core(
+        &self,
+        opts: TerminalRunOpts,
+        expected_core_id: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
         let mut params = serde_json::Map::new();
         if let Some(ref argv) = opts.argv {
             if !argv.is_empty() {
@@ -731,7 +1319,16 @@ impl CoreClient {
             }
         }
 
-        let res = self.call_rpc("terminal.run", Value::Object(params)).await?;
+        let (conn_cid, res) = self
+            .call_rpc_with_core_check(expected_core_id, "terminal.run", Value::Object(params))
+            .await
+            .map_err(|e| match e {
+                ScopedCallError::CoreMismatch { expected, actual } => {
+                    CoreScopedRpcError::CoreMismatch { expected, actual }.to_string()
+                }
+                ScopedCallError::Transport(msg)
+                | ScopedCallError::Protocol { message: msg, .. } => msg,
+            })?;
         let address = res
             .get("terminal")
             .and_then(|v| v.as_str())
@@ -786,13 +1383,16 @@ impl CoreClient {
                 }
             });
         {
-            let mut snap = self.snapshot.write().await;
-            snap.terminals.insert(address.clone(), parsed);
+            let mut guard = self.snapshot.write().await;
+            Arc::make_mut(&mut *guard)
+                .terminals
+                .insert(address.clone(), parsed);
+            self.bump_terminal_rev(&address);
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
             address: address.clone(),
         });
-        Ok(address)
+        Ok((address, conn_cid))
     }
 
     pub async fn list_machines(&self) -> Result<Vec<Value>, String> {
@@ -824,12 +1424,32 @@ impl CoreClient {
     }
 
     pub async fn kill_terminal(&self, terminal: &str) -> Result<(), String> {
-        let _ = self
-            .call_rpc("terminal.kill", json!({ "terminal": terminal }))
-            .await?;
+        self.kill_terminal_for_core(terminal, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn kill_terminal_for_core(
+        &self,
+        terminal: &str,
+        expected_core_id: Option<&str>,
+    ) -> Result<(), CoreScopedRpcError> {
+        self.call_rpc_with_core_check(
+            expected_core_id,
+            "terminal.kill",
+            json!({ "terminal": terminal }),
+        )
+        .await
+        .map_err(|e| match e {
+            ScopedCallError::CoreMismatch { expected, actual } => {
+                CoreScopedRpcError::CoreMismatch { expected, actual }
+            }
+            ScopedCallError::Transport(msg) => CoreScopedRpcError::Transport(msg),
+            ScopedCallError::Protocol { message, .. } => CoreScopedRpcError::Protocol(message),
+        })?;
         {
-            let mut snap = self.snapshot.write().await;
-            if let Some(entry) = snap.terminals.get_mut(terminal) {
+            let mut guard = self.snapshot.write().await;
+            if let Some(entry) = Arc::make_mut(&mut *guard).terminals.get_mut(terminal) {
                 entry.term_state = "finished".to_string();
                 entry.status = "idle".to_string();
                 entry.reason = Some("killed".to_string());
@@ -840,6 +1460,7 @@ impl CoreClient {
                     entry.app.clear();
                     entry.agent = entry.program.clone();
                 }
+                self.bump_terminal_rev(terminal);
             }
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
@@ -856,9 +1477,10 @@ impl CoreClient {
             )
             .await?;
         {
-            let mut snap = self.snapshot.write().await;
-            if let Some(t) = snap.terminals.get_mut(terminal) {
+            let mut guard = self.snapshot.write().await;
+            if let Some(t) = Arc::make_mut(&mut *guard).terminals.get_mut(terminal) {
                 t.keep = Some(keep);
+                self.bump_terminal_rev(terminal);
             }
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
@@ -868,12 +1490,33 @@ impl CoreClient {
     }
 
     pub async fn rm_terminal(&self, terminal: &str) -> Result<(), String> {
-        let _ = self
-            .call_rpc("terminal.rm", json!({ "terminal": terminal }))
-            .await?;
+        self.rm_terminal_for_core(terminal, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn rm_terminal_for_core(
+        &self,
+        terminal: &str,
+        expected_core_id: Option<&str>,
+    ) -> Result<(), CoreScopedRpcError> {
+        self.call_rpc_with_core_check(
+            expected_core_id,
+            "terminal.rm",
+            json!({ "terminal": terminal }),
+        )
+        .await
+        .map_err(|e| match e {
+            ScopedCallError::CoreMismatch { expected, actual } => {
+                CoreScopedRpcError::CoreMismatch { expected, actual }
+            }
+            ScopedCallError::Transport(msg) => CoreScopedRpcError::Transport(msg),
+            ScopedCallError::Protocol { message, .. } => CoreScopedRpcError::Protocol(message),
+        })?;
         {
-            let mut snap = self.snapshot.write().await;
-            snap.terminals.remove(terminal);
+            let mut guard = self.snapshot.write().await;
+            Arc::make_mut(&mut *guard).terminals.remove(terminal);
+            self.bump_terminal_rev(terminal);
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
             address: terminal.to_string(),
@@ -897,9 +1540,10 @@ impl CoreClient {
             )
             .await?;
         {
-            let mut snap = self.snapshot.write().await;
-            if let Some(entry) = snap.terminals.get_mut(terminal) {
+            let mut guard = self.snapshot.write().await;
+            if let Some(entry) = Arc::make_mut(&mut *guard).terminals.get_mut(terminal) {
                 merge_labels(&mut entry.labels, &label_map, false);
+                self.bump_terminal_rev(terminal);
             }
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
@@ -922,12 +1566,11 @@ impl CoreClient {
                     Ok(()) => break,
                     Err(reason) => {
                         {
-                            let mut s = client1.snapshot.write().await;
+                            let mut guard = client1.snapshot.write().await;
+                            let s = Arc::make_mut(&mut *guard);
                             s.connected = false;
-                            s.doc_loaded = false;
-                            s.doc_version = None;
                         }
-                        let _ = client1.updates.send(CoreUpdate::Disconnected { reason });
+                        client1.send_update(CoreUpdate::Disconnected { reason });
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                             _ = stop1.changed() => { break; }
@@ -951,7 +1594,8 @@ impl CoreClient {
                     Ok(()) => break,
                     Err(_) => {
                         {
-                            let mut s = client2.snapshot.write().await;
+                            let mut guard = client2.snapshot.write().await;
+                            let s = Arc::make_mut(&mut *guard);
                             s.doc_loaded = false;
                             s.doc_version = None;
                         }
@@ -1011,24 +1655,30 @@ async fn run_terminal_subscription(
         }
     }
 
-    let machines_res = client.call_rpc("machine.list", json!({})).await.ok();
-    let machines = machines_res
-        .as_ref()
-        .and_then(|v| v.get("machines"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|m| {
-            !m.get("temporary")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
+    let machines_opt = match client.call_rpc("machine.list", json!({})).await {
+        Ok(res) => Some(
+            res.get("machines")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| {
+                    !m.get("temporary")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false)
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Err(err) => {
+            tracing::warn!(%err, "terminal subscription machine.list failed; keeping previous machines");
+            None
+        }
+    };
 
     let mut machines_changed: Option<Vec<Value>> = None;
     {
-        let mut snap = client.snapshot.write().await;
+        let mut guard = client.snapshot.write().await;
+        let snap = Arc::make_mut(&mut *guard);
         if let Some(ref cid) = core_id {
             if snap.core_id.as_deref() != Some(cid.as_str()) {
                 snap.doc_loaded = false;
@@ -1042,6 +1692,7 @@ async fn run_terminal_subscription(
         snap.connected = true;
         if let Some(term_map) = parsed_terminals {
             snap.terminals = term_map;
+            client.bump_terminal_epoch();
             // A (re)connect may have missed events and replays the current titles: rebaseline.
             client.close_push_commands(
                 snap.terminals
@@ -1049,20 +1700,65 @@ async fn run_terminal_subscription(
                     .map(|t| (t.address.as_str(), t.title.as_str())),
             );
         }
-        if snap.machines != machines {
-            snap.machines = machines.clone();
-            machines_changed = Some(machines);
+        if let Some(machines) = machines_opt {
+            if snap.machines != machines {
+                snap.machines = machines.clone();
+                machines_changed = Some(machines);
+            }
         }
     }
     *backoff_ms = 500;
     if let Some(m) = machines_changed {
-        let _ = client.updates.send(CoreUpdate::MachinesChanged(m));
+        client.send_update(CoreUpdate::MachinesChanged(m));
     }
-    let _ = client.updates.send(CoreUpdate::Synced);
+    client.send_update(CoreUpdate::Synced);
+
+    let bg_queue = TermBgQueue::new();
+    let _bg_close_guard = TermBgCloseGuard(Arc::clone(&bg_queue));
+    let bg_worker_queue = Arc::clone(&bg_queue);
+    let bg_client = Arc::clone(client);
+    tokio::spawn(async move {
+        let mut refresh_backoff_ms = 100u64;
+        while let Some((need_all, need_machines, fetch_reqs)) = bg_worker_queue.take_next().await {
+            if need_all {
+                match bg_client.refresh_all_checked().await {
+                    Ok(true) => {
+                        refresh_backoff_ms = 100;
+                    }
+                    Ok(false) | Err(_) => {
+                        let wait_ms = refresh_backoff_ms;
+                        refresh_backoff_ms = (refresh_backoff_ms * 2).min(5_000);
+                        if bg_worker_queue
+                            .wait_closed_or_sleep(Duration::from_millis(wait_ms))
+                            .await
+                        {
+                            break;
+                        }
+                        bg_worker_queue.enqueue_refresh_all();
+                    }
+                }
+            } else if need_machines {
+                let _ = bg_client.refresh_machines().await;
+            }
+            for (addr, expected_rev) in fetch_reqs {
+                if let Ok(tval) = bg_client.get_terminal(&addr).await {
+                    let raw = tval.get("terminal").unwrap_or(&tval);
+                    if let Some(t) = parse_terminal(raw) {
+                        if apply_fetched_terminal_if_current(&bg_client, &addr, t, expected_rev)
+                            .await
+                        {
+                            bg_client.send_update(CoreUpdate::TerminalChanged { address: addr });
+                        }
+                    }
+                }
+            }
+        }
+    });
 
     let mut machine_poll = tokio::time::interval(Duration::from_secs(10));
+    machine_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     machine_poll.tick().await;
-    let mut line = String::new();
+    let mut line_rx = spawn_core_line_reader(conn.reader);
 
     loop {
         tokio::select! {
@@ -1072,14 +1768,14 @@ async fn run_terminal_subscription(
                 }
             }
             _ = machine_poll.tick() => {
-                let _ = client.refresh_machines().await;
+                bg_queue.enqueue_refresh_machines();
             }
-            read_res = conn.reader.read_line(&mut line) => {
-                let n = read_res.map_err(|e| e.to_string())?;
-                if n == 0 {
-                    return Err("terminal subscription EOF".to_string());
-                }
-                let raw = std::mem::take(&mut line);
+            maybe_line = line_rx.recv() => {
+                let raw = match maybe_line {
+                    Some(Ok(l)) => l,
+                    Some(Err(e)) => return Err(e),
+                    None => return Err("terminal subscription EOF".to_string()),
+                };
                 let parsed: Value = match serde_json::from_str(raw.trim()) {
                     Ok(v) => v,
                     Err(_) => continue,
@@ -1087,7 +1783,26 @@ async fn run_terminal_subscription(
                 let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 if method == "event" {
                     if let Some(params) = parsed.get("params") {
-                        apply_terminal_event(client, params).await;
+                        let kind = params
+                            .get("type")
+                            .or_else(|| params.get("kind"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if kind == "heartbeat" {
+                            continue;
+                        }
+                        if kind == "missed" {
+                            bg_queue.enqueue_refresh_all();
+                            continue;
+                        }
+                        if apply_terminal_event_to_snapshot_with_fetcher(client, params, Some(&|addr: &str| {
+                            bg_queue.enqueue_fetch_terminal(addr, client.terminal_rev(addr));
+                        })).await {
+                            continue;
+                        }
+                        if kind == "machine" || kind.starts_with("machine.") {
+                            bg_queue.enqueue_refresh_machines();
+                        }
                     }
                 } else if method == "missed" {
                     if let Some(arr) = parsed.pointer("/params/terminals").and_then(|v| v.as_array()) {
@@ -1098,17 +1813,19 @@ async fn run_terminal_subscription(
                             }
                         }
                         {
-                            let mut snap = client.snapshot.write().await;
+                            let mut guard = client.snapshot.write().await;
+                            let snap = Arc::make_mut(&mut *guard);
                             snap.terminals = term_map;
+                            client.bump_terminal_epoch();
                             client.close_push_commands(
                                 snap.terminals
                                     .values()
                                     .map(|t| (t.address.as_str(), t.title.as_str())),
                             );
                         }
-                        let _ = client.updates.send(CoreUpdate::Synced);
+                        client.send_update(CoreUpdate::Synced);
                     } else {
-                        let _ = client.refresh_all().await;
+                        bg_queue.enqueue_refresh_all();
                     }
                 }
             }
@@ -1352,7 +2069,11 @@ fn merge_labels(
     }
 }
 
-async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Value) -> bool {
+async fn apply_terminal_event_to_snapshot_with_fetcher(
+    client: &Arc<CoreClient>,
+    params: &Value,
+    fetch_unknown: Option<&(dyn Fn(&str) + Sync)>,
+) -> bool {
     let kind = params
         .get("type")
         .or_else(|| params.get("kind"))
@@ -1380,9 +2101,11 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
             if let Some(t) = parse_terminal(term_val) {
                 let addr = t.address.clone();
                 let title_cmp: Option<(String, String, String)> = {
-                    let mut snap = client.snapshot.write().await;
+                    let mut guard = client.snapshot.write().await;
+                    let snap = Arc::make_mut(&mut *guard);
                     if kind == "removed" || kind == "lost" {
                         snap.terminals.remove(&addr);
+                        client.bump_terminal_rev(&addr);
                         None
                     } else {
                         let cmp = if kind == "title" {
@@ -1396,6 +2119,7 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                             None
                         };
                         snap.terminals.insert(addr.clone(), t);
+                        client.bump_terminal_rev(&addr);
                         cmp
                     }
                 };
@@ -1416,8 +2140,9 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
         } else if let Some(addr) = term_val.as_str() {
             if kind == "removed" || kind == "lost" {
                 {
-                    let mut snap = client.snapshot.write().await;
-                    snap.terminals.remove(addr);
+                    let mut guard = client.snapshot.write().await;
+                    Arc::make_mut(&mut *guard).terminals.remove(addr);
+                    client.bump_terminal_rev(addr);
                 }
                 let _ = client.updates.send(CoreUpdate::TerminalChanged {
                     address: addr.to_string(),
@@ -1431,9 +2156,12 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                     .or(data)
                     .filter(|v| v.is_object());
                 if let Some(v) = rec_val.and_then(parse_terminal) {
-                    let mut snap = client.snapshot.write().await;
-                    snap.terminals.insert(addr.to_string(), v);
-                    drop(snap);
+                    let mut guard = client.snapshot.write().await;
+                    Arc::make_mut(&mut *guard)
+                        .terminals
+                        .insert(addr.to_string(), v);
+                    client.bump_terminal_rev(addr);
+                    drop(guard);
                     let _ = client.updates.send(CoreUpdate::TerminalChanged {
                         address: addr.to_string(),
                     });
@@ -1441,7 +2169,8 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                 }
             }
 
-            let mut snap = client.snapshot.write().await;
+            let mut guard = client.snapshot.write().await;
+            let snap = Arc::make_mut(&mut *guard);
             if let Some(entry) = snap.terminals.get_mut(addr) {
                 let payload = data.filter(|d| d.is_object()).unwrap_or(params);
                 let status_ms = payload
@@ -1650,7 +2379,8 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                 }
                 let title_cmp =
                     prev_title.map(|prev_t| (prev_t, entry.title.clone(), entry.cwd.clone()));
-                drop(snap);
+                client.bump_terminal_rev(addr);
+                drop(guard);
                 let skip_title_notify = title_cmp.is_some_and(|(prev_t, cur_t, cwd)| {
                     cur_t == prev_t
                         || crate::workers::sessions::clean_harness_title_lexical(&prev_t, &cwd, "")
@@ -1665,35 +2395,53 @@ async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Val
                 }
                 return !skip_title_notify;
             }
-            drop(snap);
+            drop(guard);
 
             if let Some(rec) = data.and_then(|d| d.get("record")).and_then(parse_terminal) {
-                let mut snap = client.snapshot.write().await;
-                snap.terminals.insert(rec.address.clone(), rec);
-                drop(snap);
+                let mut guard = client.snapshot.write().await;
+                let rec_addr = rec.address.clone();
+                Arc::make_mut(&mut *guard)
+                    .terminals
+                    .insert(rec_addr.clone(), rec);
+                client.bump_terminal_rev(&rec_addr);
+                drop(guard);
                 let _ = client.updates.send(CoreUpdate::TerminalChanged {
                     address: addr.to_string(),
                 });
                 return true;
             }
 
+            if let Some(enqueue_fetch) = fetch_unknown {
+                enqueue_fetch(addr);
+                return true;
+            }
+            let expected_rev = client.terminal_rev(addr);
+            let mut applied = false;
             if let Ok(tval) = client.get_terminal(addr).await {
                 let raw = tval.get("terminal").unwrap_or(&tval);
                 if let Some(t) = parse_terminal(raw) {
-                    let mut snap = client.snapshot.write().await;
-                    snap.terminals.insert(t.address.clone(), t);
+                    applied =
+                        apply_fetched_terminal_if_current(client, addr, t, expected_rev).await;
                 }
             }
-            let _ = client.updates.send(CoreUpdate::TerminalChanged {
-                address: addr.to_string(),
-            });
-            return true;
+            if applied {
+                client.send_update(CoreUpdate::TerminalChanged {
+                    address: addr.to_string(),
+                });
+            }
+            return applied;
         }
     }
 
     false
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+async fn apply_terminal_event_to_snapshot(client: &Arc<CoreClient>, params: &Value) -> bool {
+    apply_terminal_event_to_snapshot_with_fetcher(client, params, None).await
+}
+
+#[allow(dead_code)]
 async fn apply_terminal_event(client: &Arc<CoreClient>, params: &Value) {
     let kind = params
         .get("type")
@@ -1749,24 +2497,26 @@ async fn refresh_herdr_app_doc(client: &Arc<CoreClient>) {
     match client.doc_get_raw("herdr-app").await {
         Ok(Some((val, ver))) => {
             let applied = {
-                let mut snap = client.snapshot.write().await;
-                apply_doc_value_to_snapshot(&mut snap, &val, Some(ver), true)
+                let mut guard = client.snapshot.write().await;
+                apply_doc_value_to_snapshot(Arc::make_mut(&mut *guard), &val, Some(ver), true)
             };
             if applied {
-                let _ = client.updates.send(CoreUpdate::DocChanged);
+                client.send_update(CoreUpdate::DocChanged);
             }
         }
         Ok(None) => {
-            let mut snap = client.snapshot.write().await;
+            let mut guard = client.snapshot.write().await;
+            let snap = Arc::make_mut(&mut *guard);
             snap.spaces.clear();
             snap.panes.clear();
             snap.doc_loaded = true;
             snap.doc_version = Some(snap.doc_version.unwrap_or(0));
-            drop(snap);
-            let _ = client.updates.send(CoreUpdate::DocChanged);
+            drop(guard);
+            client.send_update(CoreUpdate::DocChanged);
         }
         Err(_) => {
-            let mut snap = client.snapshot.write().await;
+            let mut guard = client.snapshot.write().await;
+            let snap = Arc::make_mut(&mut *guard);
             snap.doc_loaded = false;
             snap.doc_version = None;
         }
@@ -1779,19 +2529,26 @@ async fn run_doc_subscription(
     backoff_ms: &mut u64,
 ) -> Result<(), String> {
     let mut conn = RpcConn::connect(&client.sock_path).await?;
+    // Subscribe BEFORE initial doc.get so no edit between get and subscribe can be missed.
+    let _ = conn
+        .call("events.subscribe", json!({ "docs": ["herdr-app"] }))
+        .await
+        .map_err(RpcCallError::into_message)?;
+
     match conn.call("doc.get", json!({ "name": "herdr-app" })).await {
         Ok(doc_res) => {
             if let Some(val) = doc_res.get("value").filter(|v| !v.is_null()) {
                 let ver = doc_res.get("version").and_then(|v| v.as_u64()).or(Some(1));
                 let applied = {
-                    let mut snap = client.snapshot.write().await;
-                    apply_doc_value_to_snapshot(&mut snap, val, ver, true)
+                    let mut guard = client.snapshot.write().await;
+                    apply_doc_value_to_snapshot(Arc::make_mut(&mut *guard), val, ver, true)
                 };
                 if applied {
-                    let _ = client.updates.send(CoreUpdate::DocChanged);
+                    client.send_update(CoreUpdate::DocChanged);
                 }
             } else {
-                let mut snap = client.snapshot.write().await;
+                let mut guard = client.snapshot.write().await;
+                let snap = Arc::make_mut(&mut *guard);
                 snap.spaces.clear();
                 snap.panes.clear();
                 snap.doc_loaded = true;
@@ -1800,7 +2557,8 @@ async fn run_doc_subscription(
         }
         Err(err) => {
             let low = err.into_message().to_ascii_lowercase();
-            let mut snap = client.snapshot.write().await;
+            let mut guard = client.snapshot.write().await;
+            let snap = Arc::make_mut(&mut *guard);
             if low.contains("not found")
                 || low.contains("not_found")
                 || low.contains("does not exist")
@@ -1816,12 +2574,16 @@ async fn run_doc_subscription(
         }
     }
 
-    let _ = conn
-        .call("events.subscribe", json!({ "docs": ["herdr-app"] }))
-        .await
-        .map_err(RpcCallError::into_message)?;
     *backoff_ms = 500;
-    let mut line = String::new();
+    let (doc_bg_tx, mut doc_bg_rx) = mpsc::channel::<()>(16);
+    let doc_bg_client = Arc::clone(client);
+    tokio::spawn(async move {
+        while doc_bg_rx.recv().await.is_some() {
+            while doc_bg_rx.try_recv().is_ok() {}
+            refresh_herdr_app_doc(&doc_bg_client).await;
+        }
+    });
+    let mut line_rx = spawn_core_line_reader(conn.reader);
 
     loop {
         tokio::select! {
@@ -1830,19 +2592,19 @@ async fn run_doc_subscription(
                     return Ok(());
                 }
             }
-            read_res = conn.reader.read_line(&mut line) => {
-                let n = read_res.map_err(|e| e.to_string())?;
-                if n == 0 {
-                    return Err("doc subscription EOF".to_string());
-                }
-                let raw = std::mem::take(&mut line);
+            maybe_line = line_rx.recv() => {
+                let raw = match maybe_line {
+                    Some(Ok(l)) => l,
+                    Some(Err(e)) => return Err(e),
+                    None => return Err("doc subscription EOF".to_string()),
+                };
                 let parsed: Value = match serde_json::from_str(raw.trim()) {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
                 let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 if method == "missed" {
-                    refresh_herdr_app_doc(client).await;
+                    let _ = doc_bg_tx.try_send(());
                     continue;
                 }
                 if method == "event" {
@@ -1866,11 +2628,11 @@ async fn run_doc_subscription(
                             .and_then(|v| v.as_u64());
                         if let (Some(val), Some(ver)) = (doc_val, doc_ver) {
                             let applied = {
-                                let mut snap = client.snapshot.write().await;
-                                apply_doc_value_to_snapshot(&mut snap, val, Some(ver), false)
+                                let mut guard = client.snapshot.write().await;
+                                apply_doc_value_to_snapshot(Arc::make_mut(&mut *guard), val, Some(ver), false)
                             };
                             if applied {
-                                let _ = client.updates.send(CoreUpdate::DocChanged);
+                                client.send_update(CoreUpdate::DocChanged);
                             }
                         } else {
                             let ev_kind = params
@@ -1885,7 +2647,7 @@ async fn run_doc_subscription(
                             if doc_val.is_some()
                                 || (ev_kind == "doc" && doc_name.is_none_or(|n| n == "herdr-app"))
                             {
-                                refresh_herdr_app_doc(client).await;
+                                let _ = doc_bg_tx.try_send(());
                             }
                         }
                     }
@@ -2310,6 +3072,9 @@ pub(crate) mod test_mock {
         pub next_term_seq: u64,
         pub fail_on_run_call: Option<usize>,
         pub force_next_doc_set_conflict: bool,
+        pub fail_rm_terminals: HashMap<String, String>,
+        pub hello_core_id: String,
+        pub drop_conn_on_kill_then_core_id: Option<String>,
         run_call_count: usize,
     }
 
@@ -2345,6 +3110,9 @@ pub(crate) mod test_mock {
                 next_term_seq: 1,
                 fail_on_run_call: None,
                 force_next_doc_set_conflict: false,
+                fail_rm_terminals: HashMap::new(),
+                hello_core_id: "core-test".into(),
+                drop_conn_on_kill_then_core_id: None,
                 run_call_count: 0,
             }));
             let st_loop = Arc::clone(&state);
@@ -2355,7 +3123,7 @@ pub(crate) mod test_mock {
                         let (r, mut w) = split_server(stream);
                         let mut br = BufReader::new(r);
                         let mut line = String::new();
-                        while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        'conn_loop: while br.read_line(&mut line).await.unwrap_or(0) > 0 {
                             let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
                                 line.clear();
                                 continue;
@@ -2374,7 +3142,7 @@ pub(crate) mod test_mock {
                                 guard.calls.push((method.clone(), params.clone()));
                                 match method.as_str() {
                                     "hello" => Ok(
-                                        json!({ "core": { "id": "core-test", "name": "qa-mock" } }),
+                                        json!({ "core": { "id": guard.hello_core_id, "name": "qa-mock" } }),
                                     ),
                                     "machine.list" => Ok(json!({ "machines": guard.machines })),
                                     "terminal.list" => Ok(json!({
@@ -2458,6 +3226,13 @@ pub(crate) mod test_mock {
                                     }
                                     "terminal.read" => Ok(json!({ "text": "line 1\nline 2\n" })),
                                     "terminal.kill" => {
+                                        if let Some(next_cid) =
+                                            guard.drop_conn_on_kill_then_core_id.take()
+                                        {
+                                            guard.hello_core_id = next_cid;
+                                            drop(guard);
+                                            break 'conn_loop;
+                                        }
                                         let addr = params
                                             .get("terminal")
                                             .and_then(|v| v.as_str())
@@ -2473,8 +3248,12 @@ pub(crate) mod test_mock {
                                             .get("terminal")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
-                                        guard.terminals.remove(addr);
-                                        Ok(json!({ "ok": true }))
+                                        if let Some(err_msg) = guard.fail_rm_terminals.get(addr) {
+                                            Err(json!({ "code": -32000, "message": err_msg }))
+                                        } else {
+                                            guard.terminals.remove(addr);
+                                            Ok(json!({ "ok": true }))
+                                        }
                                     }
                                     "terminal.label" => {
                                         let addr = params
@@ -2790,8 +3569,10 @@ mod tests {
         assert_eq!(term.keep, Some(true));
 
         {
-            let mut snap = client.snapshot.write().await;
-            snap.terminals.insert("t-clear".into(), term);
+            let mut guard = client.snapshot.write().await;
+            Arc::make_mut(&mut *guard)
+                .terminals
+                .insert("t-clear".into(), term);
         }
 
         // Turn event without `kind` must clear stale `permission` status_kind instead of keeping sticky pending_approval
@@ -2891,8 +3672,10 @@ mod tests {
         .unwrap();
         assert!(direct.has_live_agent_status);
         {
-            let mut snap = client.snapshot.write().await;
-            snap.terminals.insert("t-direct-codex".into(), direct);
+            let mut guard = client.snapshot.write().await;
+            Arc::make_mut(&mut *guard)
+                .terminals
+                .insert("t-direct-codex".into(), direct);
         }
         assert!(
             apply_terminal_event_to_snapshot(
@@ -2940,9 +3723,10 @@ mod tests {
 
         // Stale lower version must be rejected cleanly
         {
-            let mut snap = client.snapshot.write().await;
+            let mut guard = client.snapshot.write().await;
+            let snap = Arc::make_mut(&mut *guard);
             assert!(!apply_doc_value_to_snapshot(
-                &mut snap,
+                snap,
                 &json!({"spaces": []}),
                 Some(3),
                 false
@@ -2998,8 +3782,8 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             {
-                let mut snap = client.snapshot.write().await;
-                snap.terminals.insert(
+                let mut guard = client.snapshot.write().await;
+                Arc::make_mut(&mut *guard).terminals.insert(
                     "t-k2".into(),
                     CoreTerminal {
                         address: "t-k2".into(),
@@ -3102,15 +3886,17 @@ mod tests {
         rt.block_on(async {
             let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
             let mut rx = client.subscribe_updates();
-            client.snapshot.write().await.terminals.insert(
-                "t-spin".into(),
-                CoreTerminal {
-                    address: "t-spin".into(),
-                    title: "π ⠸ Fix bug".into(),
-                    cwd: "/tmp/repo".into(),
-                    ..Default::default()
-                },
-            );
+            Arc::make_mut(&mut *client.snapshot.write().await)
+                .terminals
+                .insert(
+                    "t-spin".into(),
+                    CoreTerminal {
+                        address: "t-spin".into(),
+                        title: "π ⠸ Fix bug".into(),
+                        cwd: "/tmp/repo".into(),
+                        ..Default::default()
+                    },
+                );
 
             let notified1 = apply_terminal_event_to_snapshot(
                 &client,
@@ -3139,5 +3925,491 @@ mod tests {
                 Ok(CoreUpdate::TerminalChanged { address }) if address == "t-spin"
             ));
         });
+    }
+
+    #[tokio::test]
+    async fn transient_machine_list_error_preserves_existing_machines() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "flaky-core.sock");
+        let fail_machines = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_flag = Arc::clone(&fail_machines);
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let fail_c = Arc::clone(&fail_flag);
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "id": id, "ok": true, "result": { "core": { "id": "core-flaky" } } })
+                            }
+                            "machine.list" => {
+                                if fail_c.load(std::sync::atomic::Ordering::Relaxed) {
+                                    json!({ "id": id, "ok": false, "error": { "code": -32000, "message": "transient error" } })
+                                } else {
+                                    json!({ "id": id, "ok": true, "result": { "machines": [{ "id": "peer-1", "name": "mbp", "target": "mbp" }] } })
+                                }
+                            }
+                            "terminal.list" => {
+                                json!({ "id": id, "ok": true, "result": { "terminals": [] } })
+                            }
+                            "doc.get" => {
+                                json!({ "id": id, "ok": true, "result": { "value": { "spaces": [] }, "version": 1 } })
+                            }
+                            _ => json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        client.refresh_all().await.unwrap();
+        assert_eq!(client.snapshot().await.machines.len(), 1);
+
+        fail_machines.store(true, std::sync::atomic::Ordering::Relaxed);
+        client.refresh_all().await.unwrap();
+        assert_eq!(
+            client.snapshot().await.machines.len(),
+            1,
+            "transient machine.list error must preserve previously known machines"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn non_idempotent_rpc_not_replayed_while_idempotent_read_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "rpc-retry.sock");
+        let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let drop_first_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let calls_srv = Arc::clone(&calls);
+        let drop_read_srv = Arc::clone(&drop_first_read);
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let calls_c = Arc::clone(&calls_srv);
+                let drop_c = Arc::clone(&drop_read_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        calls_c.lock().unwrap().push(method.to_string());
+                        if method == "terminal.run" {
+                            // Simulate server having received `terminal.run` and then dying before replying.
+                            break;
+                        }
+                        if method == "machine.list"
+                            && drop_c.swap(false, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            break;
+                        }
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "id": id, "ok": true, "result": { "core": { "id": "core-retry" } } })
+                            }
+                            "machine.list" => {
+                                json!({ "id": id, "ok": true, "result": { "machines": [] } })
+                            }
+                            _ => json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        // Idempotent read must reconnect and retry once.
+        let read_res = client.call_rpc("machine.list", json!({})).await;
+        assert!(read_res.is_ok(), "idempotent read should succeed on retry");
+        // Non-idempotent mutation must NOT be replayed after transport failure.
+        let run_err = client
+            .call_rpc("terminal.run", json!({ "line": "echo hi" }))
+            .await
+            .expect_err("terminal.run EOF must fail without replay");
+        assert!(run_err.contains("EOF"));
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|m| m.as_str() == "machine.list")
+                .count(),
+            2,
+            "idempotent read should have been attempted twice: {recorded:?}"
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|m| m.as_str() == "terminal.run")
+                .count(),
+            1,
+            "non-idempotent terminal.run must never be replayed: {recorded:?}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_terminal_fetch_discarded_after_removal_and_queue_preserves_resync() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = CoreClient::new(dir.path().join("unused.sock"));
+
+        // 1. Capture revision before removal, then remove via subscription event.
+        let rev_before = client.terminal_rev("t-race");
+        let removed_ev = json!({
+            "type": "removed",
+            "terminal": "t-race"
+        });
+        assert!(apply_terminal_event_to_snapshot_with_fetcher(&client, &removed_ev, None).await);
+        let stale_term = CoreTerminal {
+            address: "t-race".into(),
+            title: "stale".into(),
+            ..Default::default()
+        };
+        assert!(
+            !apply_fetched_terminal_if_current(&client, "t-race", stale_term, rev_before).await,
+            "delayed terminal.get must not resurrect concurrently removed terminal"
+        );
+        assert!(!client.snapshot().await.terminals.contains_key("t-race"));
+
+        // 2. Same check across wholesale snapshot epoch replacement.
+        let rev_epoch0 = client.terminal_rev("t-ep");
+        {
+            let mut guard = client.snapshot.write().await;
+            Arc::make_mut(&mut *guard).terminals.clear();
+            client.bump_terminal_epoch();
+        }
+        let stale_epoch_term = CoreTerminal {
+            address: "t-ep".into(),
+            ..Default::default()
+        };
+        assert!(
+            !apply_fetched_terminal_if_current(&client, "t-ep", stale_epoch_term, rev_epoch0).await
+        );
+
+        // 3. Coalescing queue must never drop RefreshAll under >64 pending fetches.
+        let q = TermBgQueue::new();
+        for i in 0..80 {
+            q.enqueue_fetch_terminal(&format!("t-{i}"), (0, 0));
+        }
+        q.enqueue_refresh_all();
+        let (need_all, need_machines, fetches) = q.take_next().await.unwrap();
+        assert!(need_all, "RefreshAll must never be dropped");
+        assert!(!need_machines);
+        assert!(fetches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncertain_doc_set_recovers_committed_write_and_lists_referenced_terminals() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "uncertain-doc.sock");
+        let committed_doc = Arc::new(std::sync::Mutex::new((json!({ "spaces": [] }), 1u64)));
+        let drop_doc_set_reply = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let doc_srv = Arc::clone(&committed_doc);
+        let drop_srv = Arc::clone(&drop_doc_set_reply);
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let doc_c = Arc::clone(&doc_srv);
+                let drop_c = Arc::clone(&drop_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "id": id, "ok": true, "result": { "core": { "id": "c-doc" } } })
+                            }
+                            "doc.get" => {
+                                let g = doc_c.lock().unwrap();
+                                json!({ "id": id, "ok": true, "result": { "value": g.0, "version": g.1 } })
+                            }
+                            "doc.set" => {
+                                let new_val = req.pointer("/params/value").cloned().unwrap();
+                                let mut g = doc_c.lock().unwrap();
+                                g.0 = new_val;
+                                g.1 += 1;
+                                drop(g);
+                                if drop_c.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                    // Commit succeeded on Core, then connection dropped before reply reached keepd.
+                                    break;
+                                }
+                                let g2 = doc_c.lock().unwrap();
+                                json!({ "id": id, "ok": true, "result": { "version": g2.1 } })
+                            }
+                            _ => json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        client
+            .update_herdr_app_doc(|_, doc| {
+                doc["spaces"] = json!([{
+                    "id": "sp-1",
+                    "name": "s",
+                    "folder": "/tmp",
+                    "tabs": [{
+                        "id": "tb-1",
+                        "title": "t",
+                        "root": { "type": "pane", "id": "p-1", "terminal": "t-committed-1" }
+                    }]
+                }]);
+                Ok(((), true))
+            })
+            .await
+            .expect("uncertain doc.set should verify committed write via doc.get");
+
+        let (observed_ver, referenced) = client
+            .referenced_doc_terminals_with_version()
+            .await
+            .unwrap();
+        assert_eq!(observed_ver, Some(2));
+        assert!(referenced.contains("t-committed-1"));
+        assert_eq!(client.snapshot().await.doc_version, Some(2));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn uncertain_doc_set_preserves_uncertainty_when_readback_still_at_pre_write_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "uncertain-prever.sock");
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        if method == "doc.set" {
+                            // Drop connection while version stays at 1 (inflight commit undetermined).
+                            break;
+                        }
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "id": id, "ok": true, "result": { "core": { "id": "c-pre" } } })
+                            }
+                            "doc.get" => {
+                                json!({ "id": id, "ok": true, "result": { "value": { "spaces": [] }, "version": 1 } })
+                            }
+                            _ => json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        let err = client
+            .update_herdr_app_doc_detailed(|_, doc| {
+                doc["spaces"] = json!([{ "id": "sp-1", "tabs": [] }]);
+                Ok(((), true))
+            })
+            .await
+            .expect_err("pre-write readback must preserve Uncertain outcome");
+        assert!(matches!(
+            err,
+            DocUpdateError::Uncertain {
+                pre_write_version: 1,
+                ..
+            }
+        ));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_all_checked_rejects_terminal_list_superseded_by_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "superseded-refresh.sock");
+        let list_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_srv = Arc::clone(&list_count);
+        let client_slot: Arc<std::sync::Mutex<Option<Arc<CoreClient>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let client_srv = Arc::clone(&client_slot);
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let count_c = Arc::clone(&count_srv);
+                let client_c = Arc::clone(&client_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "id": id, "ok": true, "result": { "core": { "id": "c-sup" } } })
+                            }
+                            "machine.list" => {
+                                json!({ "id": id, "ok": true, "result": { "machines": [] } })
+                            }
+                            "doc.get" => {
+                                json!({ "id": id, "ok": true, "result": { "value": { "spaces": [] }, "version": 1 } })
+                            }
+                            "terminal.list" => {
+                                let n = count_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if n == 0 {
+                                    // First attempt sees stale "t-vanishing" BEFORE event removes it.
+                                    let client_opt = client_c.lock().unwrap().clone();
+                                    if let Some(c) = client_opt {
+                                        let removed_ev = json!({
+                                            "type": "removed",
+                                            "terminal": "t-vanishing"
+                                        });
+                                        let _ = apply_terminal_event_to_snapshot_with_fetcher(
+                                            &c,
+                                            &removed_ev,
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    json!({ "id": id, "ok": true, "result": { "terminals": [{ "address": "t-vanishing", "title": "old", "status": "idle", "term_state": "running" }] } })
+                                } else {
+                                    // Retry sees authoritative post-removal empty list.
+                                    json!({ "id": id, "ok": true, "result": { "terminals": [] } })
+                                }
+                            }
+                            _ => json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        *client_slot.lock().unwrap() = Some(Arc::clone(&client));
+        assert!(client.refresh_all_checked().await.unwrap());
+        assert!(
+            !client.snapshot().await.terminals.contains_key("t-vanishing"),
+            "superseded terminal.list must be rejected and retried without restoring removed terminal"
+        );
+        assert!(list_count.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_all_checked_returns_false_when_terminal_list_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "fail-termlist.sock");
+        let fail_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_srv = Arc::clone(&fail_list);
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let fail_c = Arc::clone(&fail_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "id": id, "ok": true, "result": { "core": { "id": "c-tl" } } })
+                            }
+                            "machine.list" => {
+                                json!({ "id": id, "ok": true, "result": { "machines": [] } })
+                            }
+                            "doc.get" => {
+                                json!({ "id": id, "ok": true, "result": { "value": { "spaces": [] }, "version": 1 } })
+                            }
+                            "terminal.list" => {
+                                if fail_c.load(std::sync::atomic::Ordering::Relaxed) {
+                                    json!({ "id": id, "ok": false, "error": { "code": -32000, "message": "temporary list failure" } })
+                                } else {
+                                    json!({ "id": id, "ok": true, "result": { "terminals": [] } })
+                                }
+                            }
+                            _ => json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        assert!(
+            !client.refresh_all_checked().await.unwrap(),
+            "failed terminal.list must report Ok(false) so subscription worker retries"
+        );
+        fail_list.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            client.refresh_all_checked().await.unwrap(),
+            "recovery terminal.list must report Ok(true)"
+        );
+        srv.abort();
     }
 }

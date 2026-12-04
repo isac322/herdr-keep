@@ -822,16 +822,13 @@ impl DomainRequest {
     /// Mutating requests sharing a `(connection, scope)` run in strict FIFO order without head-of-line
     /// blocking unrelated threads, read RPCs, or local clicks behind slow remote/worktree operations.
     pub fn mutation_scope(&self) -> Option<String> {
-        let tgt = self
-            .target()
-            .and_then(|t| {
-                t.machine
-                    .as_deref()
-                    .or(t.target_core.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != "local" && *s != "all")
-            })
-            .unwrap_or("local");
+        let target_scope = self.target().and_then(|t| {
+            t.machine
+                .as_deref()
+                .or(t.target_core.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "local" && *s != "all")
+        });
         match self {
             Self::ThreadPin { tab_id, .. }
             | Self::ThreadSettle { tab_id, .. }
@@ -848,15 +845,44 @@ impl DomainRequest {
             | Self::ThreadDelete { tab_id, .. }
             | Self::ThreadUnload { tab_id, .. }
             | Self::ThreadAckDormantPane { tab_id, .. }
-            | Self::ThreadResume { tab_id, .. } => Some(format!("{}::thread::{}", tgt, tab_id)),
+            | Self::ThreadResume { tab_id, .. } => {
+                let (effective_target, raw_tab) =
+                    if let Some((alias, rest)) = tab_id.split_once('/') {
+                        (target_scope.unwrap_or(alias), rest)
+                    } else {
+                        (target_scope.unwrap_or("local"), tab_id.as_str())
+                    };
+                Some(format!("{}::thread::{}", effective_target, raw_tab))
+            }
+            Self::ProjectRename { key, .. }
+            | Self::ProjectSetColor { key, .. }
+            | Self::ProjectRemove { key, .. } => {
+                let effective_target = target_scope
+                    .or_else(|| {
+                        key.split_once("::")
+                            .map(|(prefix, _)| prefix.trim())
+                            .filter(|s| !s.is_empty() && *s != "local" && *s != "all")
+                    })
+                    .unwrap_or("local");
+                Some(format!("{}::machine_meta", effective_target))
+            }
+            Self::SettingsResetMachine { key: Some(key), .. } => {
+                let effective_target = target_scope
+                    .or_else(|| {
+                        key.split_once("::")
+                            .map(|(prefix, _)| prefix.trim())
+                            .filter(|s| !s.is_empty() && *s != "local" && *s != "all")
+                    })
+                    .unwrap_or("local");
+                Some(format!("{}::machine_meta", effective_target))
+            }
             Self::ProjectUpsert { .. }
-            | Self::ProjectRename { .. }
-            | Self::ProjectSetColor { .. }
             | Self::ProjectReorder { .. }
-            | Self::ProjectRemove { .. }
             | Self::SettingsUpdate { .. }
-            | Self::SettingsResetMachine { .. }
-            | Self::CleanupRun { .. } => Some(format!("{}::machine_meta", tgt)),
+            | Self::SettingsResetMachine { key: None, .. }
+            | Self::CleanupRun { .. } => {
+                Some(format!("{}::machine_meta", target_scope.unwrap_or("local")))
+            }
             Self::ProtocolDescribe
             | Self::StateSnapshot { .. }
             | Self::SyncSince { .. }
@@ -1076,6 +1102,140 @@ impl DomainEvent {
             Self::StatePatch { seq, .. } => Some(*seq),
             Self::StateSnapshot { snapshot, .. } => Some(snapshot.head_seq),
             _ => None,
+        }
+    }
+
+    pub fn serialize_wire_data<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::StatePatch {
+                core_id,
+                machine,
+                seq,
+                kind,
+                entity_id,
+                payload,
+            } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    machine: Option<&'a str>,
+                    seq: i64,
+                    kind: &'a str,
+                    entity_id: &'a str,
+                    payload: &'a Value,
+                }
+                Ref {
+                    core_id,
+                    machine: machine.as_deref(),
+                    seq: *seq,
+                    kind,
+                    entity_id,
+                    payload,
+                }
+                .serialize(serializer)
+            }
+            Self::StateSnapshot { core_id, snapshot } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    snapshot: &'a MachineStateSnapshot,
+                }
+                Ref { core_id, snapshot }.serialize(serializer)
+            }
+            Self::PeerStatusChanged(peer) => peer.serialize(serializer),
+            Self::GitPrUpdated {
+                core_id,
+                git_count,
+                pr_count,
+            } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    git_count: usize,
+                    pr_count: usize,
+                }
+                Ref {
+                    core_id,
+                    git_count: *git_count,
+                    pr_count: *pr_count,
+                }
+                .serialize(serializer)
+            }
+            Self::CleanupStatus { core_id, cleanup } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    cleanup: &'a Value,
+                }
+                Ref { core_id, cleanup }.serialize(serializer)
+            }
+            Self::MachinesUpdated { core_id, machines } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    machines: &'a [Value],
+                }
+                Ref { core_id, machines }.serialize(serializer)
+            }
+            Self::DocSynced {
+                core_id,
+                machine,
+                version,
+            } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    machine: Option<&'a str>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    version: Option<u64>,
+                }
+                Ref {
+                    core_id,
+                    machine: machine.as_deref(),
+                    version: *version,
+                }
+                .serialize(serializer)
+            }
+            Self::CoreDisconnected { core_id, reason } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    reason: &'a str,
+                }
+                Ref { core_id, reason }.serialize(serializer)
+            }
+            Self::SyncResetRequired { core_id, reason } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    reason: &'a str,
+                }
+                Ref { core_id, reason }.serialize(serializer)
+            }
+            Self::LiveUpdated {
+                core_id,
+                machine,
+                threads,
+            } => {
+                #[derive(Serialize)]
+                struct Ref<'a> {
+                    core_id: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    machine: Option<&'a str>,
+                    threads: &'a BTreeMap<String, EffectiveThreadView>,
+                }
+                Ref {
+                    core_id,
+                    machine: machine.as_deref(),
+                    threads,
+                }
+                .serialize(serializer)
+            }
         }
     }
 }

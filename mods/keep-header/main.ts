@@ -128,57 +128,57 @@ export default class KeepHeader extends View {
         await refreshLocalHostLabel();
         if (!isClosed()) c2.notify();
       });
-    }
 
-    this._scope.spawn(async (cCmd, isClosed) => {
-      if (!this._asyncCx) this._asyncCx = cCmd;
-      while (!isClosed()) {
-        const cmd = await nextCommand().catch(() => null);
-        if (!cmd || isClosed()) break;
-        if (cmd === "toggle_sidebar") {
-          toggleLeftSidebar(cCmd);
-          cCmd.notify();
-        } else if (cmd === "toggle_panel") {
-          toggleRightPanel(getState().ui.rightPanelTab || "diff", cCmd);
-        } else if (cmd === "flush_outbox") {
-          flushDaemonRpcOutbox(cCmd).catch(() => {});
-        } else if (cmd === "flush_actions") {
-          flushDaemonRpcActions(cCmd).catch(() => {});
-        } else if (cmd === "reconnect_daemon") {
-          checkPendingDaemonReconnect();
-          cCmd.notify();
-        } else {
-          const curTab =
-            focused()?.tab ||
-            spaces()
-              .flatMap((x) => x.tabs || [])
-              .find((tb) => tb.active)?.id ||
-            null;
-          if (!curTab) continue;
-          if (cmd === "rename_thread") {
-            this.startRename(curTab, cCmd);
-          } else if (cmd === "toggle_settle") {
-            const meta = getState().threads[curTab];
-            requestSettleThread(curTab, !meta?.settled, "shortcut");
+      this._scope.spawn(async (cCmd, isClosed) => {
+        if (!this._asyncCx) this._asyncCx = cCmd;
+        while (!isClosed()) {
+          const cmd = await nextCommand().catch(() => null);
+          if (!cmd || isClosed()) break;
+          if (cmd === "toggle_sidebar") {
+            toggleLeftSidebar(cCmd);
             cCmd.notify();
-          } else if (cmd === "open_snooze") {
-            const meta = getState().threads[curTab];
-            toggleAnchoredPopup({
-              triggerId: `cmd-snz-${curTab}`,
-              mod: "keep-snooze",
-              width: UI.popupSnoozeW,
-              props: { tabId: curTab, title: meta?.title || "" },
-            });
+          } else if (cmd === "toggle_panel") {
+            toggleRightPanel(getState().ui.rightPanelTab || "diff", cCmd);
+          } else if (cmd === "flush_outbox") {
+            flushDaemonRpcOutbox(cCmd).catch(() => {});
+          } else if (cmd === "flush_actions") {
+            flushDaemonRpcActions(cCmd).catch(() => {});
+          } else if (cmd === "reconnect_daemon") {
+            checkPendingDaemonReconnect();
             cCmd.notify();
-          } else if (cmd === "toggle_pin") {
-            const meta = getState().threads[curTab];
-            if (meta?.pinnedAt != null) unpinThread(curTab);
-            else pinThread(curTab);
-            cCmd.notify();
+          } else {
+            const curTab =
+              focused()?.tab ||
+              spaces()
+                .flatMap((x) => x.tabs || [])
+                .find((tb) => tb.active)?.id ||
+              null;
+            if (!curTab) continue;
+            if (cmd === "rename_thread") {
+              this.startRename(curTab, cCmd);
+            } else if (cmd === "toggle_settle") {
+              const meta = getState().threads[curTab];
+              requestSettleThread(curTab, !meta?.settled, "shortcut");
+              cCmd.notify();
+            } else if (cmd === "open_snooze") {
+              const meta = getState().threads[curTab];
+              toggleAnchoredPopup({
+                triggerId: `cmd-snz-${curTab}`,
+                mod: "keep-snooze",
+                width: UI.popupSnoozeW,
+                props: { tabId: curTab, title: meta?.title || "" },
+              });
+              cCmd.notify();
+            } else if (cmd === "toggle_pin") {
+              const meta = getState().threads[curTab];
+              if (meta?.pinnedAt != null) unpinThread(curTab);
+              else pinThread(curTab);
+              cCmd.notify();
+            }
           }
         }
-      }
-    });
+      });
+    }
   }
 
   startRename(tabId: string | null | undefined, cx: KeepCx | null = null) {
@@ -349,10 +349,10 @@ export default class KeepHeader extends View {
                 this._cancelFocusRetainTimer = null;
                 if (!this._closed) {
                   this._lastSyncSig = "";
-                  this._scope?.notify?.(this._asyncCx || cx);
+                  this._scope?.notify?.(this._asyncCx);
                 }
               },
-              this._asyncCx || cx
+              this._asyncCx
             );
           }
         } else if (this._cancelFocusRetainTimer) {

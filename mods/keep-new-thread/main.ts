@@ -187,13 +187,13 @@ export default class KeepNewThread extends View {
     this.isGit = Boolean(cachedGit?.isGit || proj?.commonDir);
   }
 
-  refreshAsync(cx: KeepCx | null): void {
+  refreshAsync(_cx: KeepCx | null): void {
     if (checking()) return;
     const gen = ++this._seedGen;
-    cx?.spawn?.(async (c2: AsyncContext) => {
+    this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
       if (!this.isScratch) {
         await this.checkFolderGit();
-        if (this._closed || gen !== this._seedGen) return;
+        if (isClosed() || gen !== this._seedGen) return;
         c2.notify();
       }
       const st = getState();
@@ -210,7 +210,7 @@ export default class KeepNewThread extends View {
         this.refreshAgents(),
         ...uncachedRepos.slice(0, 8).map((pr) => refreshGitInfo(pr.folder, pr.machine ?? null).catch(() => null)),
       ]);
-      if (this._closed || gen !== this._seedGen) return;
+      if (isClosed() || gen !== this._seedGen) return;
       c2.notify();
     });
   }

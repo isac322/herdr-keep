@@ -25,7 +25,7 @@ use crate::workers::sessions::{parse_iso_timestamp_ms, write_own_terminal_labels
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::process::{Command, Stdio};
@@ -332,45 +332,96 @@ async fn gh_pr_list(repo: &str, branch: &str) -> Option<Vec<PrCandidate>> {
 
 /// `gh` lookups running at once; one per distinct (repo, branch), however many threads track it.
 const PR_LOOKUP_CONCURRENCY: usize = 4;
+/// Minimum interval between re-checks of already-`CLOSED` tracked PRs so reopens are caught without
+/// tight polling or extra SQLite writes on unchanged PRs.
+pub const CLOSED_PR_RECHECK_INTERVAL_MS: i64 = 5 * 60 * 1000;
 
-/// Re-checks every unfinished tracked push against GitHub, and closed PRs too, since a closed PR can be reopened
-/// without a new push. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] are dropped without a lookup.
+type PartitionedPendingPrs<'a> = (
+    BTreeMap<&'a str, Vec<&'a PendingPrRow>>,
+    BTreeMap<&'a str, Vec<&'a PendingPrRow>>,
+);
+
+fn select_pending_pr_rows<'a>(
+    rows: &'a [PendingPrRow],
+    now: i64,
+    closed_checked_at: &HashMap<(String, String), i64>,
+    closed_recheck_interval_ms: i64,
+) -> PartitionedPendingPrs<'a> {
+    let mut stale: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
+    let mut live: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
+    let mut open_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+
+    for row in rows.iter().filter(|r| !r.is_terminal()) {
+        if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
+            stale.entry(row.tab_id.as_str()).or_default().push(row);
+        } else {
+            open_keys.insert((row.repo.as_str(), row.branch.as_str()));
+            live.entry(row.tab_id.as_str()).or_default().push(row);
+        }
+    }
+
+    for row in rows
+        .iter()
+        .filter(|r| r.is_terminal() && r.pr_state.as_deref() == Some("CLOSED"))
+    {
+        let piggybacked = open_keys.contains(&(row.repo.as_str(), row.branch.as_str()));
+        let last_checked = closed_checked_at
+            .get(&(row.repo.clone(), row.branch.clone()))
+            .copied()
+            .unwrap_or(row.checked_at);
+        let cooldown_elapsed = closed_recheck_interval_ms <= 0
+            || now.saturating_sub(last_checked) >= closed_recheck_interval_ms;
+        if piggybacked || cooldown_elapsed {
+            live.entry(row.tab_id.as_str()).or_default().push(row);
+        }
+    }
+    (stale, live)
+}
+
+/// Re-checks every unfinished tracked push against GitHub, and closed PRs too (including consumed
+/// and older closed PRs at `closed_recheck_interval_ms`), since a closed PR can be reopened without
+/// a new push. Pushes that got no PR within [`UNRESOLVED_GRACE_MS`] are dropped without a lookup.
 /// A tab's changes are written together under its tab lock, which the scheduler holds while it re-reads the rows
 /// and records a settle, so it never sees half of them; a busy tab is retried on the next poll. Each tab is
 /// written, re-sent to clients and `wake` notified as soon as its own lookups finish, not after the slowest one.
 /// Returns whether any row changed.
-pub async fn refresh_pending_prs(
+pub async fn refresh_pending_prs_throttled(
     store: &Store,
     tab_locks: &TabLockRegistry,
     core_id: &str,
     events: Option<&EventBus>,
     wake: &Notify,
+    closed_checked_at: &mut HashMap<(String, String), i64>,
+    closed_recheck_interval_ms: i64,
 ) -> bool {
     let rows = store.list_pending_prs().unwrap_or_default();
     let now = now_ms();
-    let mut changed = false;
-    let mut stale: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
-    let mut live: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
-    for row in rows
+    let active_closed_keys: BTreeSet<(String, String)> = rows
         .iter()
-        .filter(|r| !r.is_terminal() || r.pr_state.as_deref() == Some("CLOSED"))
-    {
-        let bucket = if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
-            &mut stale
-        } else {
-            &mut live
-        };
-        bucket.entry(row.tab_id.as_str()).or_default().push(row);
-    }
+        .filter(|r| r.pr_state.as_deref() == Some("CLOSED"))
+        .map(|r| (r.repo.clone(), r.branch.clone()))
+        .collect();
+    closed_checked_at.retain(|k, _| active_closed_keys.contains(k));
+    let mut changed = false;
+    let (stale, live) =
+        select_pending_pr_rows(&rows, now, closed_checked_at, closed_recheck_interval_ms);
+    let checked_closed_keys: BTreeSet<(String, String)> = live
+        .values()
+        .flat_map(|tab_rows| tab_rows.iter())
+        .filter(|r| r.pr_state.as_deref() == Some("CLOSED"))
+        .map(|r| (r.repo.clone(), r.branch.clone()))
+        .collect();
     for (tab, tab_rows) in &stale {
         let Some(_guard) = tab_locks.try_lock(tab) else {
             continue;
         };
-        for row in tab_rows {
-            let _ = store.delete_pending_pr(row, core_id, events);
+        if store
+            .delete_pending_prs_for_tab(tab, tab_rows, core_id, events)
+            .unwrap_or(false)
+        {
+            changed = true;
+            wake.notify_one();
         }
-        changed = true;
-        wake.notify_one();
     }
 
     // Each distinct (repo, branch) is looked up once; a tab is applied when the last of its lookups returns.
@@ -398,6 +449,9 @@ pub async fn refresh_pending_prs(
         .buffer_unordered(PR_LOOKUP_CONCURRENCY);
     let mut found: BTreeMap<(String, String), Option<Vec<PrCandidate>>> = BTreeMap::new();
     while let Some((key, cands)) = lookups.next().await {
+        if cands.is_some() && checked_closed_keys.contains(&key) {
+            closed_checked_at.insert(key.clone(), now_ms());
+        }
         let tabs = key_tabs.get(&key).cloned().unwrap_or_default();
         found.insert(key, cands);
         for tab in tabs {
@@ -461,13 +515,10 @@ fn apply_tab_lookups(
     let Some(_guard) = tab_locks.try_lock(tab) else {
         return false;
     };
-    let mut changed = false;
-    for (row, lookup) in updates {
-        changed |= store
-            .update_pending_pr_lookup(row, &lookup, now_ms(), core_id, events)
-            .unwrap_or(false);
-    }
-    changed
+    let refs: Vec<(&PendingPrRow, &PrLookup)> = updates.iter().map(|(r, l)| (*r, l)).collect();
+    store
+        .update_pending_pr_lookups_for_tab(tab, &refs, now_ms(), core_id, events)
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1136,5 +1187,84 @@ mod tests {
         let mut also = tab("in-a", "/a", false);
         also.push_command = Some((10_500, 11_500));
         assert_eq!(pick("feat-sha", 11_000, &wts, &[also, typed]), None);
+    }
+
+    #[test]
+    fn closed_prs_remain_eligible_across_consumed_and_age_with_throttle() {
+        let rows = vec![PendingPrRow {
+            tab_id: "tb-closed".into(),
+            repo: "github.com/o/r".into(),
+            branch: "feat/reopen".into(),
+            shas: vec!["sha1".into()],
+            first_pushed_at: 1_000,
+            last_pushed_at: 1_000,
+            pr_number: Some(9),
+            pr_state: Some("CLOSED".into()),
+            pr_url: Some("https://github.com/o/r/pull/9".into()),
+            checked_at: 10_000,
+            pr_title: "Closed PR".into(),
+            pr_is_draft: false,
+            pr_additions: 1,
+            pr_deletions: 0,
+            consumed_at: 10_000,
+            caused_settle_at: 10_000,
+        }];
+        let t_48h = 10_000 + 48 * 3600 * 1000;
+        let mut throttled = HashMap::new();
+        let (_, live_due) =
+            select_pending_pr_rows(&rows, t_48h, &throttled, CLOSED_PR_RECHECK_INTERVAL_MS);
+        assert_eq!(
+            live_due.get("tb-closed").map(|v| v.len()),
+            Some(1),
+            "consumed CLOSED PR older than 24h must still be polled for reopens"
+        );
+        throttled.insert(("github.com/o/r".into(), "feat/reopen".into()), t_48h);
+        let (_, live_skip) = select_pending_pr_rows(
+            &rows,
+            t_48h + 60_000,
+            &throttled,
+            CLOSED_PR_RECHECK_INTERVAL_MS,
+        );
+        assert!(
+            live_skip.is_empty(),
+            "CLOSED PR must be throttled inside CLOSED_PR_RECHECK_INTERVAL_MS"
+        );
+        let (_, live_again) = select_pending_pr_rows(
+            &rows,
+            t_48h + CLOSED_PR_RECHECK_INTERVAL_MS,
+            &throttled,
+            CLOSED_PR_RECHECK_INTERVAL_MS,
+        );
+        assert_eq!(live_again.get("tb-closed").map(|v| v.len()), Some(1));
+
+        // When another tab has an OPEN PR on the same (repo, branch), the closed row rides
+        // along even inside its cooldown so OPEN lookups never starve CLOSED reopen detection.
+        let mut mixed = rows;
+        mixed.push(PendingPrRow {
+            tab_id: "tb-open".into(),
+            repo: "github.com/o/r".into(),
+            branch: "feat/reopen".into(),
+            shas: vec!["sha2".into()],
+            first_pushed_at: 1_000,
+            last_pushed_at: 1_000,
+            pr_number: Some(10),
+            pr_state: Some("OPEN".into()),
+            pr_url: Some("https://github.com/o/r/pull/10".into()),
+            checked_at: t_48h,
+            pr_title: "Open PR".into(),
+            pr_is_draft: false,
+            pr_additions: 1,
+            pr_deletions: 0,
+            consumed_at: 0,
+            caused_settle_at: 0,
+        });
+        let (_, live_piggyback) = select_pending_pr_rows(
+            &mixed,
+            t_48h + 60_000,
+            &throttled,
+            CLOSED_PR_RECHECK_INTERVAL_MS,
+        );
+        assert_eq!(live_piggyback.get("tb-open").map(|v| v.len()), Some(1));
+        assert_eq!(live_piggyback.get("tb-closed").map(|v| v.len()), Some(1));
     }
 }

@@ -2488,7 +2488,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 65));
 
     assert.equal(core.getState().threads["tb-agy-live"].title, "Fix login timeout");
     assert.equal(core.getState().threads["tb-agy-live"].snapshot?.sessionId, "33333333-4444-4555-8666-777777777777");
@@ -5733,6 +5733,73 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(authFail?.code, "unauthorized");
     assert.equal(wsAuthCalls, 0, "explicit hello_error does not fall back to WS");
     await authErrClient.disconnect();
+  }
+
+  // Verify scheduleSafeTimer cancels underlying after() Task handle, createViewScope cancels spawned tasks, and startDaemonSync uses deterministic slotId
+  {
+    let afterTaskCanceled = false;
+    const cancelTimer = clientMod.scheduleSafeTimer(5000, () => {}, {
+      after: () => ({
+        cancel() {
+          afterTaskCanceled = true;
+        },
+      }),
+    });
+    cancelTimer();
+    assert.equal(afterTaskCanceled, true, "scheduleSafeTimer invokes cancel() on provider.after task handle");
+
+    let spawnTaskCanceled = false;
+    const view = {};
+    const scope = core.createViewScope(view, {
+      spawn: () => ({
+        cancel() {
+          spawnTaskCanceled = true;
+        },
+      }),
+      timer: { after: () => ({ cancel() {} }) },
+    });
+    scope.spawn(async () => {});
+    scope.close();
+    assert.equal(spawnTaskCanceled, true, "createViewScope.close() cancels active spawned Task handles");
+
+    resetHost();
+    const timerStub = {
+      timer: { after: (_ms, _fn) => ({ cancel() {} }) },
+      spawn: () => ({ cancel() {} }),
+      notify: () => {},
+    };
+    core.startDaemonSync(timerStub);
+    const syncClient1 = core.getDaemonClient();
+    const firstSlotId = syncClient1?._slotId;
+    assert.equal(syncClient1?._replaceSlot, true, "startDaemonSync requests slot replacement");
+    assert.ok(
+      typeof firstSlotId === "string" &&
+        firstSlotId.startsWith("herdr-keep-header-") &&
+        firstSlotId !== "herdr-keep-header-main",
+      `startDaemonSync generates process-local slotId (got ${firstSlotId})`
+    );
+    assert.equal(
+      host.shared.get("keep.headerSlotId"),
+      undefined,
+      "header slotId must stay process-local rather than persisting into shared()"
+    );
+    core.stopDaemonSync({ disconnect: true });
+
+    // Reconnecting/restarting in the same app process reuses the process-local slotId.
+    core.startDaemonSync(timerStub);
+    assert.equal(
+      core.getDaemonClient()?._slotId,
+      firstSlotId,
+      "same process preserves slotId across startDaemonSync restarts"
+    );
+    core.stopDaemonSync({ disconnect: true });
+
+    // Separate KeepClient instances without an explicit slotId receive distinct per-client defaults.
+    const anon1 = new clientMod.KeepClient({ autoReconnect: false });
+    const anon2 = new clientMod.KeepClient({ autoReconnect: false });
+    assert.notEqual(anon1._slotId, anon2._slotId, "separate default KeepClients do not share a slotId");
+    await anon1.disconnect();
+    await anon2.disconnect();
   }
 
   console.log(

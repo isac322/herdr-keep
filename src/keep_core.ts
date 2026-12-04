@@ -1792,7 +1792,7 @@ let _cachedDomainState: KeepDomainState | null = null;
 let _lastWrittenStateJson: string | null = null;
 let _lastWrittenStateRev = 0;
 let _nextStateRev = 0;
-const LIVE_COALESCE_WINDOW_MS = 16;
+const LIVE_COALESCE_WINDOW_MS = 50;
 const _daemonHomeCache = new Map<string, string>();
 const _daemonHomePending = new Map<string, Promise<string>>();
 const _lastSeqByCore = new Map<string, number>();
@@ -2115,6 +2115,7 @@ const ACTION_QUEUE_SHARED_KEY = "keep.rpcActions";
 const ACTION_QUEUE_MAX_ENTRIES = 50;
 const ACTION_STALE_TTL_MS = 15000;
 const HEADER_OWNER_SHARED_KEY = "keep.headerOwnerAlive";
+let _headerSlotId: string | null = null;
 let _actionSeq = 0;
 
 function hasLocalFlight(map: Map<string, number>, key: string | null | undefined): boolean {
@@ -3805,11 +3806,16 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
   _pendingForceFullResync = false;
   clearOutboxRetryTimer();
   setSyncTimerProviderFromCx(cx);
+  if (!_headerSlotId) {
+    _headerSlotId = `herdr-keep-header-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+  const slotId = _headerSlotId;
   _daemonClient = new KeepClient({
     clientKind: "herdr-app",
     clientName: "herdr-keep",
     subscribeEvents: true,
     replaceSlot: true,
+    slotId,
     autoReconnect: true,
   });
 
@@ -3963,6 +3969,10 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _unloadingTabs.clear();
   clearOutboxRetryTimer();
   clearTransientIdleTimer();
+  _cancelSideAnimTimer?.();
+  _cancelSideAnimTimer = null;
+  _cancelPanelAnimTimer?.();
+  _cancelPanelAnimTimer = null;
   clearSyncTimerProvider();
   try {
     _syncUnsubStatus?.();
@@ -8096,17 +8106,66 @@ export function logicalWindowWidth(): number {
   return hdrW + sideW;
 }
 
+let _cancelSideAnimTimer: (() => void) | null = null;
+let _cancelPanelAnimTimer: (() => void) | null = null;
+
+function cancelSideAnimTimer(): void {
+  _cancelSideAnimTimer?.();
+  _cancelSideAnimTimer = null;
+}
+
+function cancelPanelAnimTimer(): void {
+  _cancelPanelAnimTimer?.();
+  _cancelPanelAnimTimer = null;
+}
+
+function scheduleLayoutAnimTimer(
+  cx: KeepCx | Record<string, any> | null | undefined,
+  ms: number,
+  fn: () => void,
+  slot: "side" | "panel"
+): boolean {
+  if (typeof checking === "function" && checking()) return false;
+  const afterFn = (cx as Record<string, any> | null | undefined)?.timer?.after;
+  if (typeof afterFn !== "function") return false;
+  if (slot === "side") cancelSideAnimTimer();
+  else cancelPanelAnimTimer();
+  let active = true;
+  const handle = afterFn(ms, () => {
+    if (!active) return;
+    active = false;
+    if (slot === "side") _cancelSideAnimTimer = null;
+    else _cancelPanelAnimTimer = null;
+    fn();
+  }) as { cancel?: () => void } | null | undefined;
+  const cancel = () => {
+    active = false;
+    try {
+      handle?.cancel?.();
+    } catch {}
+  };
+  if (slot === "side") _cancelSideAnimTimer = cancel;
+  else _cancelPanelAnimTimer = cancel;
+  return true;
+}
+
 export function closeLeftSidebar(cx: KeepCx | Record<string, any> | null = null): void {
   if (isSidebarHidden()) return;
-  if (cx?.timer?.after && !checking()) {
-    setShared("keep.sideAnim", "closing");
-    cx.timer.after(150, () => {
-      if (shared("keep.sideAnim") === "closing") {
-        run("layout.hide", { id: "sidebar" });
-        setShared("keep.sideAnim", "open");
-      }
-    });
-  } else {
+  cancelSideAnimTimer();
+  setShared("keep.sideAnim", "closing");
+  if (
+    !scheduleLayoutAnimTimer(
+      cx,
+      150,
+      () => {
+        if (shared("keep.sideAnim") === "closing") {
+          run("layout.hide", { id: "sidebar" });
+          setShared("keep.sideAnim", "open");
+        }
+      },
+      "side"
+    )
+  ) {
     setShared("keep.sideAnim", "open");
     run("layout.hide", { id: "sidebar" });
   }
@@ -8119,15 +8178,20 @@ export function toggleLeftSidebar(cx: KeepCx | Record<string, any> | null = null
     if (winW > 0 && winW < 960 && isPanelOpen("panel")) {
       closeRightPanel(cx);
     }
-    if (cx?.timer?.after && !checking()) {
-      setShared("keep.sideAnim", "entering");
-      run("layout.show", { id: "sidebar" });
-      cx.timer.after(32, () => {
-        if (shared("keep.sideAnim") === "entering") setShared("keep.sideAnim", "open");
-      });
-    } else {
+    cancelSideAnimTimer();
+    setShared("keep.sideAnim", "entering");
+    run("layout.show", { id: "sidebar" });
+    if (
+      !scheduleLayoutAnimTimer(
+        cx,
+        32,
+        () => {
+          if (shared("keep.sideAnim") === "entering") setShared("keep.sideAnim", "open");
+        },
+        "side"
+      )
+    ) {
       setShared("keep.sideAnim", "open");
-      run("layout.show", { id: "sidebar" });
     }
     return;
   }
@@ -8153,32 +8217,44 @@ export function openRightPanel(tabName: string, cx: KeepCx | Record<string, any>
   setUi({ rightPanelTab: tabName });
   run("layout.select", { stack: "panel-body", child: tabName });
   if (wasClosed) {
-    if (cx?.timer?.after && !checking()) {
-      setShared("keep.panelAnim", "entering");
-      run("layout.show", { id: "panel" });
-      cx.timer.after(32, () => {
-        if (shared("keep.panelAnim") === "entering") setShared("keep.panelAnim", "open");
-      });
-    } else {
+    cancelPanelAnimTimer();
+    setShared("keep.panelAnim", "entering");
+    run("layout.show", { id: "panel" });
+    if (
+      !scheduleLayoutAnimTimer(
+        cx,
+        32,
+        () => {
+          if (shared("keep.panelAnim") === "entering") setShared("keep.panelAnim", "open");
+        },
+        "panel"
+      )
+    ) {
       setShared("keep.panelAnim", "open");
-      run("layout.show", { id: "panel" });
     }
   } else if (isClosing) {
+    cancelPanelAnimTimer();
     setShared("keep.panelAnim", "open");
   }
 }
 
 export function closeRightPanel(cx: KeepCx | Record<string, any> | null = null): void {
   if (!isPanelOpen("panel")) return;
-  if (cx?.timer?.after && !checking()) {
-    setShared("keep.panelAnim", "closing");
-    cx.timer.after(150, () => {
-      if (shared("keep.panelAnim") === "closing") {
-        run("layout.hide", { id: "panel" });
-        setShared("keep.panelAnim", "open");
-      }
-    });
-  } else {
+  cancelPanelAnimTimer();
+  setShared("keep.panelAnim", "closing");
+  if (
+    !scheduleLayoutAnimTimer(
+      cx,
+      150,
+      () => {
+        if (shared("keep.panelAnim") === "closing") {
+          run("layout.hide", { id: "panel" });
+          setShared("keep.panelAnim", "open");
+        }
+      },
+      "panel"
+    )
+  ) {
     setShared("keep.panelAnim", "open");
     run("layout.hide", { id: "panel" });
   }

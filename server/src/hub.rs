@@ -47,9 +47,9 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify, RwLock};
 use tokio::time::Duration;
@@ -160,10 +160,16 @@ impl RpcErr {
 
 type PeerRpcRequest = (
     String,
-    String,
-    Value,
+    DomainRequest,
     oneshot::Sender<Result<Value, RpcErr>>,
 );
+
+#[derive(Clone, Default)]
+struct PeerStateEntry {
+    status: Option<PeerStatusInfo>,
+    snapshot: Option<Arc<MachineStateSnapshot>>,
+    generation: u64,
+}
 
 struct PeerConnection {
     #[allow(dead_code)]
@@ -172,8 +178,8 @@ struct PeerConnection {
     target: String,
     via: bool,
     session: Option<String>,
-    negotiated_schema: Arc<AtomicU32>,
-    req_tx: mpsc::UnboundedSender<PeerRpcRequest>,
+    generation: u64,
+    req_tx: mpsc::Sender<PeerRpcRequest>,
     stop_tx: watch::Sender<bool>,
     retry_notify: Arc<Notify>,
 }
@@ -186,11 +192,12 @@ pub struct Hub {
     pub events: EventBus,
     pub tab_locks: Arc<TabLockRegistry>,
     local_core_id: RwLock<String>,
+    local_core_id_tx: watch::Sender<String>,
     cid_holder: Arc<std::sync::RwLock<String>>,
     scheduler_notify: Arc<Notify>,
     peer_conns: Mutex<BTreeMap<String, PeerConnection>>,
-    peer_statuses: RwLock<BTreeMap<String, PeerStatusInfo>>,
-    remote_snapshots: RwLock<BTreeMap<String, MachineStateSnapshot>>,
+    peers_state: RwLock<BTreeMap<String, PeerStateEntry>>,
+    next_peer_gen: AtomicU64,
     alias_to_core: RwLock<BTreeMap<String, String>>,
     core_to_alias: RwLock<BTreeMap<String, String>>,
     last_cleanup: RwLock<Value>,
@@ -235,6 +242,8 @@ impl Hub {
             Arc::new(move || cid_holder_git.read().unwrap().clone()),
         );
 
+        let (local_core_id_tx, _) = watch::channel(initial_cid.clone());
+
         let hub = Arc::new(Self {
             paths: paths.clone(),
             store: Arc::clone(&store),
@@ -243,11 +252,12 @@ impl Hub {
             events: events.clone(),
             tab_locks: Arc::clone(&tab_locks),
             local_core_id: RwLock::new(initial_cid.clone()),
+            local_core_id_tx,
             cid_holder: Arc::clone(&cid_holder),
             scheduler_notify: Arc::clone(&scheduler_notify),
             peer_conns: Mutex::new(BTreeMap::new()),
-            peer_statuses: RwLock::new(BTreeMap::new()),
-            remote_snapshots: RwLock::new(BTreeMap::new()),
+            peers_state: RwLock::new(BTreeMap::new()),
+            next_peer_gen: AtomicU64::new(0),
             alias_to_core: RwLock::new(BTreeMap::new()),
             core_to_alias: RwLock::new(BTreeMap::new()),
             last_cleanup: RwLock::new(json!({ "running": false, "lastRun": null })),
@@ -283,7 +293,7 @@ impl Hub {
         let hub_peer_mgr = Arc::clone(&hub_bg_cid);
         let mut peer_stop = shutdown_rx;
         tokio::spawn(async move {
-            let mut rx = hub_peer_mgr.core_client.subscribe_updates();
+            let mut rx = hub_peer_mgr.core_client.subscribe_control_updates();
             hub_peer_mgr.reconcile_peers().await;
             loop {
                 tokio::select! {
@@ -297,17 +307,25 @@ impl Hub {
                             Ok(CoreUpdate::Synced)
                             | Err(broadcast::error::RecvError::Lagged(_)) => {
                                 let cs = hub_peer_mgr.core_client.snapshot().await;
-                                if let Some(cid) = cs.core_id {
-                                    if let Ok(resolved) = hub_peer_mgr.store.ensure_local_core_id(Some(&cid)) {
+                                if let Some(ref cid) = cs.core_id {
+                                    if let Ok(resolved) = hub_peer_mgr.store.ensure_local_core_id(Some(cid)) {
                                         *hub_peer_mgr.cid_holder.write().unwrap() = resolved.clone();
-                                        *hub_peer_mgr.local_core_id.write().await = resolved;
+                                        *hub_peer_mgr.local_core_id.write().await = resolved.clone();
+                                        hub_peer_mgr.local_core_id_tx.send_if_modified(|cur| {
+                                            if *cur != resolved {
+                                                *cur = resolved.clone();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
                                     }
                                 }
                                 hub_peer_mgr.reconcile_peers().await;
                                 let cid = hub_peer_mgr.local_core_id().await;
                                 let _ = hub_peer_mgr.events.send(DomainEvent::MachinesUpdated {
                                     core_id: cid,
-                                    machines: cs.machines,
+                                    machines: cs.machines.clone(),
                                 });
                             }
                             Ok(CoreUpdate::MachinesChanged(machines)) => {
@@ -353,6 +371,24 @@ impl Hub {
 
     pub async fn local_core_id(&self) -> String {
         self.local_core_id.read().await.clone()
+    }
+
+    pub fn subscribe_local_core_id(&self) -> watch::Receiver<String> {
+        self.local_core_id_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_local_core_id_for_test(&self, resolved: String) {
+        *self.cid_holder.write().unwrap() = resolved.clone();
+        *self.local_core_id.write().await = resolved.clone();
+        self.local_core_id_tx.send_if_modified(|cur| {
+            if *cur != resolved {
+                *cur = resolved.clone();
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn shutdown(&self) {
@@ -461,7 +497,12 @@ impl Hub {
             peer.core_id = %remote_cid
         );
         async move {
-            let peer_st = self.peer_statuses.read().await.get(remote_cid).cloned();
+            let peer_st = self
+                .peers_state
+                .read()
+                .await
+                .get(remote_cid)
+                .and_then(|e| e.status.clone());
             if let Some(ref st) = peer_st {
                 if st.state == "not_installed" || st.error_code.as_deref() == Some("not_installed")
                 {
@@ -500,7 +541,7 @@ impl Hub {
             }
             let is_connected = peer_st.as_ref().is_some_and(|st| st.state == "connected");
 
-            let (req_tx, alias, negotiated_ver, retry_notify) = {
+            let (req_tx, alias, retry_notify) = {
                 let conns = self.peer_conns.lock().await;
                 let Some(p) = conns.get(remote_cid) else {
                     return Err(RpcErr::new(
@@ -511,7 +552,6 @@ impl Hub {
                 (
                     p.req_tx.clone(),
                     p.local_alias.clone(),
-                    p.negotiated_schema.load(Ordering::Relaxed),
                     Arc::clone(&p.retry_notify),
                 )
             };
@@ -519,19 +559,16 @@ impl Hub {
                 retry_notify.notify_one();
             }
 
-            let codec = codec_for(negotiated_ver)
-                .or_else(|| codec_for(1))
-                .ok_or_else(|| RpcErr::new("internal_error", "Missing wire codec"))?;
             let mut fwd = req.clone();
             fwd.strip_peer_alias(&alias);
             if let DomainRequest::StateSnapshot { ref mut target } = fwd {
                 target.machine = Some("local".to_string());
             }
-            let (method, params) = codec.encode_request(&fwd);
             let req_id = format!("fwd-{}", self.next_fwd_id.fetch_add(1, Ordering::Relaxed));
             let (tx, rx) = oneshot::channel();
             req_tx
-                .send((req_id, method, params, tx))
+                .send((req_id, fwd, tx))
+                .await
                 .map_err(|_| RpcErr::new("target_offline", "Peer request channel closed"))?;
             let wait_timeout = if is_connected {
                 Duration::from_secs(120)
@@ -612,10 +649,22 @@ impl Hub {
                             || target.machine.as_deref().map(str::trim) == Some("all")
                             || (target.target_core.is_none() && target.machine.is_none())
                         {
-                            let peers: Vec<PeerStatusInfo> =
-                                self.peer_statuses.read().await.values().cloned().collect();
-                            let remotes = self.remote_snapshots.read().await;
-                            let aliases = self.core_to_alias.read().await;
+                            let (peers, remotes): (
+                                Vec<PeerStatusInfo>,
+                                Vec<(String, Arc<MachineStateSnapshot>)>,
+                            ) = {
+                                let state = self.peers_state.read().await;
+                                let peers =
+                                    state.values().filter_map(|e| e.status.clone()).collect();
+                                let remotes = state
+                                    .iter()
+                                    .filter_map(|(k, e)| {
+                                        e.snapshot.as_ref().map(|s| (k.clone(), Arc::clone(s)))
+                                    })
+                                    .collect();
+                                (peers, remotes)
+                            };
+                            let aliases = self.core_to_alias.read().await.clone();
                             let remote_count = remotes.len() as i64;
 
                             let mut machines_map: BTreeMap<&str, MachineEntry<'_>> =
@@ -623,7 +672,7 @@ impl Hub {
                             machines_map
                                 .insert(core_id.as_str(), MachineEntry::Local(local_borrowed));
 
-                            for (rcid, rsnap) in remotes.iter() {
+                            for (rcid, rsnap) in &remotes {
                                 total_threads += rsnap.threads.len() as i64;
                                 total_projects += rsnap.projects.len() as i64;
                                 let need_synth =
@@ -634,7 +683,7 @@ impl Hub {
                                 let need_alias = alias_opt
                                     .is_some_and(|a| rsnap.machine.as_deref() != Some(a.as_str()));
                                 let entry = if need_synth || need_strip || need_alias {
-                                    let mut cloned = rsnap.clone();
+                                    let mut cloned = rsnap.as_ref().clone();
                                     if need_strip {
                                         cloned.live_views.clear();
                                     } else if need_synth {
@@ -653,7 +702,7 @@ impl Hub {
                                     }
                                     Cow::Owned(cloned)
                                 } else {
-                                    Cow::Borrowed(rsnap)
+                                    Cow::Borrowed(rsnap.as_ref())
                                 };
                                 machines_map.insert(rcid.as_str(), MachineEntry::Remote(entry));
                             }
@@ -850,8 +899,13 @@ impl Hub {
                         p.retry_notify.notify_one();
                     }
                 }
-                let peers: Vec<PeerStatusInfo> =
-                    self.peer_statuses.read().await.values().cloned().collect();
+                let peers: Vec<PeerStatusInfo> = self
+                    .peers_state
+                    .read()
+                    .await
+                    .values()
+                    .filter_map(|e| e.status.clone())
+                    .collect();
                 Ok(json!({ "peers": peers }))
             }
             DomainRequest::StateSnapshot { .. } | DomainRequest::SyncSince { .. } => {
@@ -2561,24 +2615,30 @@ impl Hub {
                     if let Some(old) = conns.remove(&k) {
                         let _ = old.stop_tx.send(true);
                     }
-                    self.remote_snapshots.write().await.remove(&k);
+                    let mut pstate = self.peers_state.write().await;
                     if !desired.contains_key(&k) {
-                        self.peer_statuses.write().await.remove(&k);
+                        pstate.remove(&k);
+                    } else if let Some(entry) = pstate.get_mut(&k) {
+                        entry.snapshot = None;
                     }
                 }
             }
 
             for (cid, (name, target, via, session, hc_state)) in desired {
                 if hc_state == "unreachable" || hc_state == "needs_login" {
+                    let generation = self.next_peer_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let prev_seq = self
-                        .peer_statuses
+                        .peers_state
                         .read()
                         .await
                         .get(&cid)
+                        .and_then(|e| e.status.as_ref())
                         .map(|s| s.head_seq)
                         .unwrap_or(0);
-                    update_peer_status(
+                    update_peer_status_guarded(
                         self,
+                        generation,
+                        None,
                         PeerStatusInfo {
                             core_id: cid,
                             name,
@@ -2599,11 +2659,16 @@ impl Hub {
                 if conns.contains_key(&cid) {
                     continue;
                 }
-                let (req_tx, req_rx) = mpsc::unbounded_channel();
+                let generation = self.next_peer_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                {
+                    let mut pstate = self.peers_state.write().await;
+                    let entry = pstate.entry(cid.clone()).or_default();
+                    entry.generation = generation;
+                    entry.snapshot = None;
+                }
+                let (req_tx, req_rx) = mpsc::channel(256);
                 let (stop_tx, stop_rx) = watch::channel(false);
                 let retry_notify = Arc::new(Notify::new());
-                let negotiated_schema = Arc::new(AtomicU32::new(1));
-                let negotiated_slot = Arc::clone(&negotiated_schema);
                 conns.insert(
                     cid.clone(),
                     PeerConnection {
@@ -2612,7 +2677,7 @@ impl Hub {
                         target: target.clone(),
                         via,
                         session: session.clone(),
-                        negotiated_schema,
+                        generation,
                         req_tx,
                         stop_tx,
                         retry_notify: Arc::clone(&retry_notify),
@@ -2627,10 +2692,10 @@ impl Hub {
                         target,
                         via,
                         session,
+                        generation,
                         req_rx,
                         stop_rx,
                         retry_notify,
-                        negotiated_slot,
                     )
                     .await;
                 });
@@ -2850,6 +2915,67 @@ fn stamp_forwarded_response(res: &mut Value, alias: &str) {
             }
         }
     }
+    if let Some(pr_val) = obj.get_mut("pr") {
+        if let Some(arr) = pr_val.as_array_mut() {
+            for item in arr {
+                if let Some(rec_obj) = item.as_object_mut() {
+                    rec_obj.insert("machine".into(), Value::String(alias.to_string()));
+                }
+            }
+        } else if let Some(pr_obj) = pr_val.as_object_mut() {
+            for v in pr_obj.values_mut() {
+                if let Some(rec_obj) = v.as_object_mut() {
+                    rec_obj.insert("machine".into(), Value::String(alias.to_string()));
+                }
+            }
+            if pr_obj.contains_key("url") || pr_obj.contains_key("root") {
+                pr_obj.insert("machine".into(), Value::String(alias.to_string()));
+            }
+        }
+    }
+    if let Some(events_arr) = obj.get_mut("events").and_then(|v| v.as_array_mut()) {
+        for ev in events_arr {
+            if let Some(ev_obj) = ev.as_object_mut() {
+                let kind = ev_obj
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(payload) = ev_obj.get_mut("payload") {
+                    stamp_patch_payload_machine(&kind, payload, alias);
+                }
+            }
+        }
+    }
+    for lv_key in ["liveViews", "live_views"] {
+        if let Some(lv_obj) = obj.get_mut(lv_key).and_then(|v| v.as_object_mut()) {
+            for view_val in lv_obj.values_mut() {
+                if let Some(view_obj) = view_val.as_object_mut() {
+                    if let Some(items) = view_obj
+                        .get_mut("children")
+                        .and_then(|c| c.as_object_mut())
+                        .and_then(|c| c.get_mut("items"))
+                        .and_then(|i| i.as_array_mut())
+                    {
+                        for child in items {
+                            if let Some(co) = child.as_object_mut() {
+                                co.insert("machine".into(), Value::String(alias.to_string()));
+                            }
+                        }
+                    }
+                    for rkey in ["recentFailedChildren", "recent_failed_children"] {
+                        if let Some(arr) = view_obj.get_mut(rkey).and_then(|v| v.as_array_mut()) {
+                            for child in arr {
+                                if let Some(co) = child.as_object_mut() {
+                                    co.insert("machine".into(), Value::String(alias.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn stamp_machine_alias(snap: &mut MachineStateSnapshot, alias: &str) {
@@ -3004,8 +3130,10 @@ fn apply_remote_patch_to_snapshot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn emit_remote_patch(
     hub: &Hub,
+    generation: u64,
     core_id: &str,
     local_alias: &str,
     seq: i64,
@@ -3015,9 +3143,24 @@ async fn emit_remote_patch(
 ) {
     stamp_patch_payload_machine(&kind, &mut payload, local_alias);
     {
-        let mut remotes = hub.remote_snapshots.write().await;
-        if let Some(snap) = remotes.get_mut(core_id) {
-            apply_remote_patch_to_snapshot(snap, seq, &kind, &entity_id, &payload, local_alias);
+        let mut pstate = hub.peers_state.write().await;
+        if let Some(entry) = pstate.get_mut(core_id) {
+            if entry.generation <= generation {
+                if let Some(snap_arc) = entry.snapshot.as_mut() {
+                    let snap = Arc::make_mut(snap_arc);
+                    apply_remote_patch_to_snapshot(
+                        snap,
+                        seq,
+                        &kind,
+                        &entity_id,
+                        &payload,
+                        local_alias,
+                    );
+                }
+                if let Some(ref mut st) = entry.status {
+                    st.head_seq = st.head_seq.max(seq);
+                }
+            }
         }
     }
     let _ = hub.events.send(DomainEvent::StatePatch {
@@ -3028,6 +3171,22 @@ async fn emit_remote_patch(
         entity_id,
         payload,
     });
+}
+
+async fn update_remote_live_views(
+    hub: &Hub,
+    generation: u64,
+    core_id: &str,
+    views: &BTreeMap<String, EffectiveThreadView>,
+) {
+    let mut pstate = hub.peers_state.write().await;
+    if let Some(entry) = pstate.get_mut(core_id) {
+        if entry.generation <= generation {
+            if let Some(snap_arc) = entry.snapshot.as_mut() {
+                Arc::make_mut(snap_arc).live_views = views.clone();
+            }
+        }
+    }
 }
 
 fn shell_quote_single(s: &str) -> String {
@@ -3052,12 +3211,8 @@ fn build_remote_connect_script(session: Option<&str>) -> String {
     )
 }
 
-fn drain_queued_peer_requests(
-    req_rx: &mut mpsc::UnboundedReceiver<PeerRpcRequest>,
-    code: &str,
-    msg: &str,
-) {
-    while let Ok((_, _, _, tx)) = req_rx.try_recv() {
+fn drain_queued_peer_requests(req_rx: &mut mpsc::Receiver<PeerRpcRequest>, code: &str, msg: &str) {
+    while let Ok((_, _, tx)) = req_rx.try_recv() {
         let _ = tx.send(Err(RpcErr::new(code, msg)));
     }
 }
@@ -3076,14 +3231,16 @@ async fn wait_retry_or_stop(
     delay: Duration,
     retry_notify: &Notify,
     stop_rx: &mut watch::Receiver<bool>,
+    hub_shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
-    if *stop_rx.borrow() {
+    if *stop_rx.borrow() || *hub_shutdown.borrow() {
         return true;
     }
     tokio::select! {
         _ = tokio::time::sleep(delay) => false,
         _ = retry_notify.notified() => false,
         res = stop_rx.changed() => res.is_err() || *stop_rx.borrow(),
+        res = hub_shutdown.changed() => res.is_err() || *hub_shutdown.borrow(),
     }
 }
 
@@ -3095,20 +3252,26 @@ async fn run_ssh_peer_loop(
     target: String,
     via: bool,
     session: Option<String>,
-    mut req_rx: mpsc::UnboundedReceiver<PeerRpcRequest>,
+    generation: u64,
+    mut req_rx: mpsc::Receiver<PeerRpcRequest>,
     mut stop_rx: watch::Receiver<bool>,
     retry_notify: Arc<Notify>,
-    negotiated_schema_slot: Arc<AtomicU32>,
 ) {
+    const PEER_SYNC_TIMEOUT: Duration = Duration::from_secs(15);
+    const MAX_BUFFERED_PATCHES: usize = 2048;
+
+    let mut hub_shutdown = hub.subscribe_shutdown();
     let mut backoff_ms = 1000u64;
     let mut last_seq: i64 = 0;
 
     loop {
-        if *stop_rx.borrow() {
+        if *stop_rx.borrow() || *hub_shutdown.borrow() {
             break;
         }
-        update_peer_status(
+        update_peer_status_guarded(
             &hub,
+            generation,
+            Some(&stop_rx),
             PeerStatusInfo {
                 core_id: core_id.clone(),
                 name: local_alias.clone(),
@@ -3147,8 +3310,10 @@ async fn run_ssh_peer_loop(
                     "invalid_target",
                     &format!("unsafe SSH target {:?}", target),
                 );
-                update_peer_status(
+                update_peer_status_guarded(
                     &hub,
+                    generation,
+                    Some(&stop_rx),
                     PeerStatusInfo {
                         core_id: core_id.clone(),
                         name: local_alias.clone(),
@@ -3184,7 +3349,8 @@ async fn run_ssh_peer_loop(
             c
         };
         crate::platform::hide_window_async(&mut cmd);
-        cmd.stdin(Stdio::piped())
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -3193,8 +3359,10 @@ async fn run_ssh_peer_loop(
             Err(e) => {
                 let err_msg = e.to_string();
                 drain_queued_peer_requests(&mut req_rx, "target_offline", &err_msg);
-                update_peer_status(
+                update_peer_status_guarded(
                     &hub,
+                    generation,
+                    Some(&stop_rx),
                     PeerStatusInfo {
                         core_id: core_id.clone(),
                         name: local_alias.clone(),
@@ -3214,6 +3382,7 @@ async fn run_ssh_peer_loop(
                     Duration::from_millis(backoff_ms),
                     &retry_notify,
                     &mut stop_rx,
+                    &mut hub_shutdown,
                 )
                 .await
                 {
@@ -3237,6 +3406,14 @@ async fn run_ssh_peer_loop(
                     }
                 }
                 out = String::from_utf8_lossy(&raw[..total]).trim().to_string();
+                // Drain remaining stderr so remote process does not get SIGPIPE.
+                let mut sink = [0u8; 1024];
+                loop {
+                    match s.read(&mut sink).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
             }
             out
         });
@@ -3268,7 +3445,25 @@ async fn run_ssh_peer_loop(
         });
         let mut line = serde_json::to_string(&peer_hello).unwrap_or_default();
         line.push('\n');
-        if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+        let write_ok = tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(10), async {
+                stdin.write_all(line.as_bytes()).await?;
+                stdin.flush().await
+            }) => matches!(res, Ok(Ok(()))),
+            _ = stop_rx.changed() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                break;
+            }
+            _ = hub_shutdown.changed() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                break;
+            }
+        };
+        if !write_ok {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let stderr_msg = collect_stderr_snippet(stderr_task).await;
@@ -3278,8 +3473,10 @@ async fn run_ssh_peer_loop(
                 stderr_msg
             };
             drain_queued_peer_requests(&mut req_rx, "target_offline", &err_msg);
-            update_peer_status(
+            update_peer_status_guarded(
                 &hub,
+                generation,
+                Some(&stop_rx),
                 PeerStatusInfo {
                     core_id: core_id.clone(),
                     name: local_alias.clone(),
@@ -3299,6 +3496,7 @@ async fn run_ssh_peer_loop(
                 Duration::from_millis(backoff_ms),
                 &retry_notify,
                 &mut stop_rx,
+                &mut hub_shutdown,
             )
             .await
             {
@@ -3308,31 +3506,53 @@ async fn run_ssh_peer_loop(
             continue;
         }
 
-        let mut welcome_buf = String::new();
-        let read_ok =
-            tokio::time::timeout(Duration::from_secs(12), reader.read_line(&mut welcome_buf)).await;
-        let n = match read_ok {
-            Ok(Ok(n)) => n,
-            timed_or_err => {
-                let is_timeout = timed_or_err.is_err();
+        enum HandshakeRead {
+            Line(Option<String>),
+            Err(String),
+            Timeout,
+            Stopped,
+        }
+        let hs_read = tokio::select! {
+            res = tokio::time::timeout(
+                Duration::from_secs(12),
+                crate::core_client::read_bounded_line(
+                    &mut reader,
+                    crate::core_client::MAX_CORE_LINE_BYTES,
+                ),
+            ) => match res {
+                Ok(Ok(opt)) => HandshakeRead::Line(opt),
+                Ok(Err(e)) => HandshakeRead::Err(e),
+                Err(_) => HandshakeRead::Timeout,
+            },
+            _ = stop_rx.changed() => HandshakeRead::Stopped,
+            _ = hub_shutdown.changed() => HandshakeRead::Stopped,
+        };
+        let welcome_buf = match hs_read {
+            HandshakeRead::Stopped => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                break;
+            }
+            HandshakeRead::Line(Some(line)) => line,
+            HandshakeRead::Line(None) => String::new(),
+            HandshakeRead::Err(err) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 let stderr_msg = collect_stderr_snippet(stderr_task).await;
-                let err_code = if is_timeout {
-                    "handshake_timeout"
-                } else {
-                    "ssh_failed"
-                };
                 let err_msg = if !stderr_msg.is_empty() {
                     stderr_msg
-                } else if is_timeout {
-                    format!("Timed out connecting to remote peer '{}'", local_alias)
                 } else {
-                    format!("SSH handshake failed for remote peer '{}'", local_alias)
+                    format!(
+                        "SSH handshake failed for remote peer '{}': {}",
+                        local_alias, err
+                    )
                 };
                 drain_queued_peer_requests(&mut req_rx, "target_offline", &err_msg);
-                update_peer_status(
+                update_peer_status_guarded(
                     &hub,
+                    generation,
+                    Some(&stop_rx),
                     PeerStatusInfo {
                         core_id: core_id.clone(),
                         name: local_alias.clone(),
@@ -3342,7 +3562,7 @@ async fn run_ssh_peer_loop(
                         daemon_version: None,
                         protocol_version: None,
                         protocol_mismatch: false,
-                        error_code: Some(err_code.into()),
+                        error_code: Some("ssh_failed".into()),
                         message: Some(err_msg),
                         head_seq: last_seq,
                     },
@@ -3352,6 +3572,49 @@ async fn run_ssh_peer_loop(
                     Duration::from_millis(backoff_ms),
                     &retry_notify,
                     &mut stop_rx,
+                    &mut hub_shutdown,
+                )
+                .await
+                {
+                    break;
+                }
+                backoff_ms = (backoff_ms * 2).min(30_000);
+                continue;
+            }
+            HandshakeRead::Timeout => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let stderr_msg = collect_stderr_snippet(stderr_task).await;
+                let err_msg = if !stderr_msg.is_empty() {
+                    stderr_msg
+                } else {
+                    format!("Timed out connecting to remote peer '{}'", local_alias)
+                };
+                drain_queued_peer_requests(&mut req_rx, "target_offline", &err_msg);
+                update_peer_status_guarded(
+                    &hub,
+                    generation,
+                    Some(&stop_rx),
+                    PeerStatusInfo {
+                        core_id: core_id.clone(),
+                        name: local_alias.clone(),
+                        target: target.clone(),
+                        via,
+                        state: "unreachable".into(),
+                        daemon_version: None,
+                        protocol_version: None,
+                        protocol_mismatch: false,
+                        error_code: Some("handshake_timeout".into()),
+                        message: Some(err_msg),
+                        head_seq: last_seq,
+                    },
+                )
+                .await;
+                if wait_retry_or_stop(
+                    Duration::from_millis(backoff_ms),
+                    &retry_notify,
+                    &mut stop_rx,
+                    &mut hub_shutdown,
                 )
                 .await
                 {
@@ -3361,7 +3624,7 @@ async fn run_ssh_peer_loop(
                 continue;
             }
         };
-        if n == 0 {
+        if welcome_buf.is_empty() {
             let exit_code = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
                 Ok(Ok(st)) => st.code(),
                 _ => {
@@ -3374,8 +3637,10 @@ async fn run_ssh_peer_loop(
             if exit_code == Some(127) {
                 let err_msg = "herdr-keepd is not installed on remote host".to_string();
                 drain_queued_peer_requests(&mut req_rx, "peer_not_installed", &err_msg);
-                update_peer_status(
+                update_peer_status_guarded(
                     &hub,
+                    generation,
+                    Some(&stop_rx),
                     PeerStatusInfo {
                         core_id: core_id.clone(),
                         name: local_alias.clone(),
@@ -3391,7 +3656,14 @@ async fn run_ssh_peer_loop(
                     },
                 )
                 .await;
-                if wait_retry_or_stop(Duration::from_secs(30), &retry_notify, &mut stop_rx).await {
+                if wait_retry_or_stop(
+                    Duration::from_secs(30),
+                    &retry_notify,
+                    &mut stop_rx,
+                    &mut hub_shutdown,
+                )
+                .await
+                {
                     break;
                 }
                 continue;
@@ -3405,8 +3677,10 @@ async fn run_ssh_peer_loop(
                 )
             };
             drain_queued_peer_requests(&mut req_rx, "target_offline", &err_msg);
-            update_peer_status(
+            update_peer_status_guarded(
                 &hub,
+                generation,
+                Some(&stop_rx),
                 PeerStatusInfo {
                     core_id: core_id.clone(),
                     name: local_alias.clone(),
@@ -3426,6 +3700,7 @@ async fn run_ssh_peer_loop(
                 Duration::from_millis(backoff_ms),
                 &retry_notify,
                 &mut stop_rx,
+                &mut hub_shutdown,
             )
             .await
             {
@@ -3457,8 +3732,10 @@ async fn run_ssh_peer_loop(
                 },
                 &msg,
             );
-            update_peer_status(
+            update_peer_status_guarded(
                 &hub,
+                generation,
+                Some(&stop_rx),
                 PeerStatusInfo {
                     core_id: core_id.clone(),
                     name: local_alias.clone(),
@@ -3489,7 +3766,7 @@ async fn run_ssh_peer_loop(
             } else {
                 Duration::from_secs(60)
             };
-            if wait_retry_or_stop(wait_dur, &retry_notify, &mut stop_rx).await {
+            if wait_retry_or_stop(wait_dur, &retry_notify, &mut stop_rx, &mut hub_shutdown).await {
                 break;
             }
             continue;
@@ -3504,8 +3781,10 @@ async fn run_ssh_peer_loop(
                 "peer_version_incompatible",
                 "Peer omitted valid schema_range",
             );
-            update_peer_status(
+            update_peer_status_guarded(
                 &hub,
+                generation,
+                Some(&stop_rx),
                 PeerStatusInfo {
                     core_id: core_id.clone(),
                     name: local_alias.clone(),
@@ -3527,7 +3806,14 @@ async fn run_ssh_peer_loop(
             let _ = child.kill().await;
             let _ = child.wait().await;
             stderr_task.abort();
-            if wait_retry_or_stop(Duration::from_secs(60), &retry_notify, &mut stop_rx).await {
+            if wait_retry_or_stop(
+                Duration::from_secs(60),
+                &retry_notify,
+                &mut stop_rx,
+                &mut hub_shutdown,
+            )
+            .await
+            {
                 break;
             }
             continue;
@@ -3540,8 +3826,10 @@ async fn run_ssh_peer_loop(
                     "peer_version_incompatible",
                     "Peer schema ranges do not overlap",
                 );
-                update_peer_status(
+                update_peer_status_guarded(
                     &hub,
+                    generation,
+                    Some(&stop_rx),
                     PeerStatusInfo {
                         core_id: core_id.clone(),
                         name: local_alias.clone(),
@@ -3563,19 +3851,69 @@ async fn run_ssh_peer_loop(
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 stderr_task.abort();
-                if wait_retry_or_stop(Duration::from_secs(60), &retry_notify, &mut stop_rx).await {
+                if wait_retry_or_stop(
+                    Duration::from_secs(60),
+                    &retry_notify,
+                    &mut stop_rx,
+                    &mut hub_shutdown,
+                )
+                .await
+                {
                     break;
                 }
                 continue;
             }
         };
 
-        negotiated_schema_slot.store(negotiated, Ordering::Relaxed);
         backoff_ms = 1000;
         let daemon_version = welcome
             .get("local_version")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+
+        // Decouple SSH stdin writes and stdout reads into dedicated tasks so large snapshots or
+        // slow local forwarding cannot create full-duplex pipe deadlocks.
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                if tokio::time::timeout(Duration::from_secs(10), stdin.write_all(msg.as_bytes()))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    break;
+                }
+                if out_rx.is_empty()
+                    && tokio::time::timeout(Duration::from_secs(10), stdin.flush())
+                        .await
+                        .map_or(true, |r| r.is_err())
+                {
+                    break;
+                }
+            }
+        });
+
+        let (in_tx, mut in_rx) = mpsc::channel::<Result<String, String>>(256);
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match crate::core_client::read_bounded_line(
+                    &mut reader,
+                    crate::core_client::MAX_CORE_LINE_BYTES,
+                )
+                .await
+                {
+                    Ok(Some(line)) => {
+                        if in_tx.send(Ok(line)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = in_tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        });
 
         // Hydrate via state.snapshot or sync.since
         let mut sync_req_seq: u64 = 1;
@@ -3587,38 +3925,46 @@ async fn run_ssh_peer_loop(
         };
         let mut init_line = serde_json::to_string(&init_req).unwrap_or_default();
         init_line.push('\n');
-        let _ = stdin.write_all(init_line.as_bytes()).await;
-        let _ = stdin.flush().await;
+        let _ = out_tx.send(init_line).await;
 
         const REMOTE_LIVE_THROTTLE: Duration = Duration::from_millis(200);
         let mut pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>> = HashMap::new();
-        let mut lines = reader.lines();
         let mut synced_initial = false;
+        let mut sync_started_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
         let mut buffered_patches: Vec<(i64, String, String, Value)> = Vec::new();
         let mut pending_live_update: Option<BTreeMap<String, EffectiveThreadView>> = None;
         let mut last_live_sent_at: Option<tokio::time::Instant> = None;
         let mut live_flush_armed = false;
         let live_flush_sleep = tokio::time::sleep(REMOTE_LIVE_THROTTLE);
+        let sync_timeout_sleep = tokio::time::sleep(PEER_SYNC_TIMEOUT);
         tokio::pin!(live_flush_sleep);
+        tokio::pin!(sync_timeout_sleep);
 
+        let mut stop_requested = false;
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
-                        drain_queued_peer_requests(&mut req_rx, "target_offline", "Hub shutting down");
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        stderr_task.abort();
-                        return;
+                        stop_requested = true;
+                        break;
                     }
+                }
+                _ = hub_shutdown.changed() => {
+                    if *hub_shutdown.borrow() {
+                        stop_requested = true;
+                        break;
+                    }
+                }
+                _ = &mut sync_timeout_sleep, if sync_started_at.is_some() => {
+                    tracing::warn!(peer = %core_id, req_id = %active_sync_req_id, "peer sync response timed out; reconnecting");
+                    last_seq = 0;
+                    break;
                 }
                 _ = &mut live_flush_sleep, if live_flush_armed => {
                     live_flush_armed = false;
                     if synced_initial {
                         if let Some(views) = pending_live_update.take() {
-                            if let Some(rsnap) = hub.remote_snapshots.write().await.get_mut(&core_id) {
-                                rsnap.live_views = views.clone();
-                            }
+                            update_remote_live_views(&hub, generation, &core_id, &views).await;
                             let _ = hub.events.send(DomainEvent::LiveUpdated {
                                 core_id: core_id.clone(),
                                 machine: Some(local_alias.clone()),
@@ -3628,22 +3974,35 @@ async fn run_ssh_peer_loop(
                         }
                     }
                 }
-                Some((id, method, params, tx)) = req_rx.recv() => {
+                Some((id, req, tx)) = req_rx.recv() => {
+                    if pending.len() >= 128 {
+                        pending.retain(|_, t| !t.is_closed());
+                    }
+                    let Some(codec) = codec_for(negotiated).or_else(|| codec_for(1)) else {
+                        let _ = tx.send(Err(RpcErr::new("internal_error", "Missing wire codec")));
+                        continue;
+                    };
+                    let (method, params) = codec.encode_request(&req);
                     pending.insert(id.clone(), tx);
                     let frame = json!({ "type": "req", "id": id, "method": method, "params": params });
                     let mut out = serde_json::to_string(&frame).unwrap_or_default();
                     out.push('\n');
-                    if stdin.write_all(out.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                    if out_tx.send(out).await.is_err() {
                         break;
                     }
                 }
-                read_res = lines.next_line() => {
-                    let Ok(Some(raw)) = read_res else { break };
+                msg_opt = in_rx.recv() => {
+                    let Some(line_res) = msg_opt else { break };
+                    let Ok(raw) = line_res else {
+                        tracing::warn!(peer = %core_id, "peer stdout line limit/read error; reconnecting");
+                        break;
+                    };
                     let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else { continue };
                     let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
                     if typ == "res" {
                         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
                         if id == active_sync_req_id {
+                            sync_started_at = None;
                             if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
                                 let res = v.get("result").cloned().unwrap_or(Value::Null);
                                 let snap_opt = res.get("snapshot").or_else(|| {
@@ -3651,22 +4010,38 @@ async fn run_ssh_peer_loop(
                                     res.get("machines").and_then(|m| m.get(lcid))
                                 });
                                 if let Some(snap_val) = snap_opt {
-                                    if let Ok(mut ms) = serde_json::from_value::<MachineStateSnapshot>(snap_val.clone()) {
-                                        last_seq = ms.head_seq;
-                                        if ms.live_views.is_empty() && !ms.threads.is_empty() {
-                                            for (tid, tr) in &ms.threads {
-                                                ms.live_views.insert(
-                                                    tid.clone(),
-                                                    LiveTerminalForest::synthesize_from_thread_record(
-                                                        tr,
-                                                        &ms.settings,
-                                                    ),
-                                                );
+                                    match serde_json::from_value::<MachineStateSnapshot>(snap_val.clone()) {
+                                        Ok(mut ms) => {
+                                            last_seq = ms.head_seq;
+                                            if ms.live_views.is_empty() && !ms.threads.is_empty() {
+                                                for (tid, tr) in &ms.threads {
+                                                    ms.live_views.insert(
+                                                        tid.clone(),
+                                                        LiveTerminalForest::synthesize_from_thread_record(
+                                                            tr,
+                                                            &ms.settings,
+                                                        ),
+                                                    );
+                                                }
                                             }
+                                            stamp_machine_alias(&mut ms, &local_alias);
+                                            {
+                                                let mut pstate = hub.peers_state.write().await;
+                                                let entry = pstate.entry(core_id.clone()).or_default();
+                                                if entry.generation <= generation {
+                                                    entry.snapshot = Some(Arc::new(ms.clone()));
+                                                    if let Some(ref mut st) = entry.status {
+                                                        st.head_seq = last_seq;
+                                                    }
+                                                }
+                                            }
+                                            let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: ms });
                                         }
-                                        stamp_machine_alias(&mut ms, &local_alias);
-                                        hub.remote_snapshots.write().await.insert(core_id.clone(), ms.clone());
-                                        let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: ms });
+                                        Err(e) => {
+                                            tracing::warn!(peer = %core_id, error = %e, "failed to parse remote snapshot; resetting sync");
+                                            last_seq = 0;
+                                            break;
+                                        }
                                     }
                                 } else if res.get("mode").and_then(|x| x.as_str()) == Some("delta") {
                                     if let Some(hseq) = res.get("head_seq").and_then(|x| x.as_i64()) {
@@ -3681,7 +4056,7 @@ async fn run_ssh_peer_loop(
                                                 let kind = ev_val.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                                 let eid = ev_val.get("entity_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                                 let payload = ev_val.get("payload").cloned().unwrap_or(Value::Null);
-                                                emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, eid, payload).await;
+                                                emit_remote_patch(&hub, generation, &core_id, &local_alias, seq, kind, eid, payload).await;
                                             }
                                         }
                                     }
@@ -3701,14 +4076,7 @@ async fn run_ssh_peer_loop(
                                                     c.machine = Some(local_alias.clone());
                                                 }
                                             }
-                                            if let Some(rsnap) = hub
-                                                .remote_snapshots
-                                                .write()
-                                                .await
-                                                .get_mut(&core_id)
-                                            {
-                                                rsnap.live_views = parsed_views.clone();
-                                            }
+                                            update_remote_live_views(&hub, generation, &core_id, &parsed_views).await;
                                             let _ = hub.events.send(DomainEvent::LiveUpdated {
                                                 core_id: core_id.clone(),
                                                 machine: Some(local_alias.clone()),
@@ -3716,19 +4084,21 @@ async fn run_ssh_peer_loop(
                                             });
                                         }
                                     }
+                                } else if snap_opt.is_none() {
+                                    tracing::warn!(peer = %core_id, "peer sync returned neither snapshot nor delta; reconnecting");
+                                    last_seq = 0;
+                                    break;
                                 }
                                 synced_initial = true;
                                 for (seq, kind, eid, payload) in buffered_patches.drain(..) {
                                     if seq > last_seq {
                                         last_seq = seq;
-                                        emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, eid, payload).await;
+                                        emit_remote_patch(&hub, generation, &core_id, &local_alias, seq, kind, eid, payload).await;
                                     }
                                 }
                                 if let Some(views) = pending_live_update.take() {
                                     live_flush_armed = false;
-                                    if let Some(rsnap) = hub.remote_snapshots.write().await.get_mut(&core_id) {
-                                        rsnap.live_views = views.clone();
-                                    }
+                                    update_remote_live_views(&hub, generation, &core_id, &views).await;
                                     let _ = hub.events.send(DomainEvent::LiveUpdated {
                                         core_id: core_id.clone(),
                                         machine: Some(local_alias.clone()),
@@ -3736,19 +4106,24 @@ async fn run_ssh_peer_loop(
                                     });
                                     last_live_sent_at = Some(tokio::time::Instant::now());
                                 }
-                                update_peer_status(&hub, PeerStatusInfo {
-                                    core_id: core_id.clone(),
-                                    name: local_alias.clone(),
-                                    target: target.clone(),
-                                    via,
-                                    state: "connected".into(),
-                                    daemon_version: daemon_version.clone(),
-                                    protocol_version: Some(negotiated),
-                                    protocol_mismatch: false,
-                                    error_code: None,
-                                    message: None,
-                                    head_seq: last_seq,
-                                }).await;
+                                update_peer_status_guarded(
+                                    &hub,
+                                    generation,
+                                    Some(&stop_rx),
+                                    PeerStatusInfo {
+                                        core_id: core_id.clone(),
+                                        name: local_alias.clone(),
+                                        target: target.clone(),
+                                        via,
+                                        state: "connected".into(),
+                                        daemon_version: daemon_version.clone(),
+                                        protocol_version: Some(negotiated),
+                                        protocol_mismatch: false,
+                                        error_code: None,
+                                        message: None,
+                                        head_seq: last_seq,
+                                    },
+                                ).await;
                             } else {
                                 // sync-init rejected/errored: reset cursor and reconnect cleanly
                                 last_seq = 0;
@@ -3764,6 +4139,16 @@ async fn run_ssh_peer_loop(
                             }
                         }
                     } else if typ == "event" {
+                        if let Some(ev_cid) = v
+                            .get("core_id")
+                            .or_else(|| v.get("coreId"))
+                            .or_else(|| v.pointer("/data/core_id"))
+                            .and_then(|x| x.as_str())
+                        {
+                            if !ev_cid.is_empty() && ev_cid != core_id {
+                                continue;
+                            }
+                        }
                         let ev_name = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
                         if ev_name == "state.patch" {
                             if let Some(data) = v.get("data") {
@@ -3772,12 +4157,36 @@ async fn run_ssh_peer_loop(
                                 let entity_id = data.get("entity_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                 let payload = data.get("payload").cloned().unwrap_or(Value::Null);
                                 if !synced_initial {
-                                    buffered_patches.push((seq, kind, entity_id, payload));
-                                } else {
-                                    if seq > last_seq {
-                                        last_seq = seq;
+                                    if buffered_patches.len() >= MAX_BUFFERED_PATCHES {
+                                        tracing::warn!(peer = %core_id, "buffered_patches limit reached during sync; resetting");
+                                        last_seq = 0;
+                                        break;
                                     }
-                                    emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, entity_id, payload).await;
+                                    buffered_patches.push((seq, kind, entity_id, payload));
+                                } else if seq <= last_seq {
+                                    continue;
+                                } else if seq > last_seq + 1 {
+                                    tracing::debug!(peer = %core_id, expected = last_seq + 1, got = seq, "peer seq gap; requesting sync.since catch-up");
+                                    buffered_patches.push((seq, kind, entity_id, payload));
+                                    synced_initial = false;
+                                    sync_req_seq = sync_req_seq.wrapping_add(1);
+                                    active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+                                    sync_started_at = Some(tokio::time::Instant::now());
+                                    sync_timeout_sleep.as_mut().reset(tokio::time::Instant::now() + PEER_SYNC_TIMEOUT);
+                                    let catchup_req = json!({
+                                        "type": "req",
+                                        "id": active_sync_req_id,
+                                        "method": "sync.since",
+                                        "params": { "after_seq": last_seq }
+                                    });
+                                    let mut catchup_line = serde_json::to_string(&catchup_req).unwrap_or_default();
+                                    catchup_line.push('\n');
+                                    if out_tx.send(catchup_line).await.is_err() {
+                                        break;
+                                    }
+                                } else {
+                                    last_seq = seq;
+                                    emit_remote_patch(&hub, generation, &core_id, &local_alias, seq, kind, entity_id, payload).await;
                                 }
                             }
                         } else if ev_name == "live.updated" {
@@ -3801,11 +4210,7 @@ async fn run_ssh_peer_loop(
                                             .unwrap_or(REMOTE_LIVE_THROTTLE);
                                         if elapsed >= REMOTE_LIVE_THROTTLE {
                                             if let Some(views) = pending_live_update.take() {
-                                                if let Some(rsnap) =
-                                                    hub.remote_snapshots.write().await.get_mut(&core_id)
-                                                {
-                                                    rsnap.live_views = views.clone();
-                                                }
+                                                update_remote_live_views(&hub, generation, &core_id, &views).await;
                                                 let _ = hub.events.send(DomainEvent::LiveUpdated {
                                                     core_id: core_id.clone(),
                                                     machine: Some(local_alias.clone()),
@@ -3840,6 +4245,8 @@ async fn run_ssh_peer_loop(
                             live_flush_armed = false;
                             sync_req_seq = sync_req_seq.wrapping_add(1);
                             active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+                            sync_started_at = Some(tokio::time::Instant::now());
+                            sync_timeout_sleep.as_mut().reset(tokio::time::Instant::now() + PEER_SYNC_TIMEOUT);
                             let reset_req = json!({
                                 "type": "req",
                                 "id": active_sync_req_id,
@@ -3848,7 +4255,7 @@ async fn run_ssh_peer_loop(
                             });
                             let mut reset_line = serde_json::to_string(&reset_req).unwrap_or_default();
                             reset_line.push('\n');
-                            if stdin.write_all(reset_line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                            if out_tx.send(reset_line).await.is_err() {
                                 break;
                             }
                         }
@@ -3857,6 +4264,8 @@ async fn run_ssh_peer_loop(
             }
         }
 
+        reader_task.abort();
+        writer_task.abort();
         for (_, tx) in pending.drain() {
             let _ = tx.send(Err(RpcErr::new(
                 "target_offline",
@@ -3870,9 +4279,15 @@ async fn run_ssh_peer_loop(
         );
         let _ = child.kill().await;
         let _ = child.wait().await;
+        if stop_requested {
+            stderr_task.abort();
+            break;
+        }
         let stderr_msg = collect_stderr_snippet(stderr_task).await;
-        update_peer_status(
+        update_peer_status_guarded(
             &hub,
+            generation,
+            Some(&stop_rx),
             PeerStatusInfo {
                 core_id: core_id.clone(),
                 name: local_alias.clone(),
@@ -3896,6 +4311,7 @@ async fn run_ssh_peer_loop(
             Duration::from_millis(backoff_ms),
             &retry_notify,
             &mut stop_rx,
+            &mut hub_shutdown,
         )
         .await
         {
@@ -3903,13 +4319,40 @@ async fn run_ssh_peer_loop(
         }
         backoff_ms = (backoff_ms * 2).min(30_000);
     }
+
+    drain_queued_peer_requests(
+        &mut req_rx,
+        "target_offline",
+        "Peer connection loop stopped",
+    );
+    let mut conns = hub.peer_conns.lock().await;
+    if conns
+        .get(&core_id)
+        .is_some_and(|p| p.generation == generation)
+    {
+        conns.remove(&core_id);
+    }
 }
 
-async fn update_peer_status(hub: &Hub, status: PeerStatusInfo) {
-    hub.peer_statuses
-        .write()
-        .await
-        .insert(status.core_id.clone(), status.clone());
+async fn update_peer_status_guarded(
+    hub: &Hub,
+    generation: u64,
+    stop_rx: Option<&watch::Receiver<bool>>,
+    status: PeerStatusInfo,
+) {
+    if stop_rx.is_some_and(|rx| *rx.borrow()) {
+        return;
+    }
+    let cid = status.core_id.clone();
+    {
+        let mut pstate = hub.peers_state.write().await;
+        let entry = pstate.entry(cid).or_default();
+        if entry.generation > generation {
+            return;
+        }
+        entry.generation = generation;
+        entry.status = Some(status.clone());
+    }
     let _ = hub.events.send(DomainEvent::PeerStatusChanged(status));
 }
 
@@ -3923,6 +4366,7 @@ impl Hub {
         events: EventBus,
     ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let (local_core_id_tx, _) = watch::channel("core-local".to_string());
         Self {
             paths,
             store,
@@ -3931,11 +4375,12 @@ impl Hub {
             events,
             tab_locks: Arc::new(TabLockRegistry::new()),
             local_core_id: RwLock::new("core-local".into()),
+            local_core_id_tx,
             cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
             scheduler_notify: Arc::new(Notify::new()),
             peer_conns: Mutex::new(BTreeMap::new()),
-            peer_statuses: RwLock::new(BTreeMap::new()),
-            remote_snapshots: RwLock::new(BTreeMap::new()),
+            peers_state: RwLock::new(BTreeMap::new()),
+            next_peer_gen: AtomicU64::new(0),
             alias_to_core: RwLock::new(BTreeMap::new()),
             core_to_alias: RwLock::new(BTreeMap::new()),
             last_cleanup: RwLock::new(json!({ "running": false })),
@@ -4317,6 +4762,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut paths = DaemonPaths::resolve(Some("test"), Some(0));
         paths.app_home = tmp.path().to_path_buf();
+        let (local_core_id_tx, _) = watch::channel("core-local".to_string());
         let hub = Arc::new(Hub {
             paths,
             store: Arc::clone(&store),
@@ -4325,11 +4771,12 @@ mod tests {
             events,
             tab_locks: Arc::new(TabLockRegistry::new()),
             local_core_id: RwLock::new("core-local".into()),
+            local_core_id_tx,
             cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
             scheduler_notify: Arc::new(Notify::new()),
             peer_conns: Mutex::new(BTreeMap::new()),
-            peer_statuses: RwLock::new(BTreeMap::new()),
-            remote_snapshots: RwLock::new(BTreeMap::new()),
+            peers_state: RwLock::new(BTreeMap::new()),
+            next_peer_gen: AtomicU64::new(0),
             alias_to_core: RwLock::new(BTreeMap::new()),
             core_to_alias: RwLock::new(BTreeMap::new()),
             last_cleanup: RwLock::new(json!({ "running": false })),
@@ -4423,6 +4870,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut paths = DaemonPaths::resolve(Some("test"), Some(0));
         paths.app_home = tmp.path().to_path_buf();
+        let (local_core_id_tx, _) = watch::channel("core-local".to_string());
         let hub = Arc::new(Hub {
             paths,
             store: Arc::clone(&store),
@@ -4431,11 +4879,12 @@ mod tests {
             events,
             tab_locks: Arc::new(TabLockRegistry::new()),
             local_core_id: RwLock::new("core-local".into()),
+            local_core_id_tx,
             cid_holder: Arc::new(std::sync::RwLock::new("core-local".into())),
             scheduler_notify: Arc::new(Notify::new()),
             peer_conns: Mutex::new(BTreeMap::new()),
-            peer_statuses: RwLock::new(BTreeMap::new()),
-            remote_snapshots: RwLock::new(BTreeMap::new()),
+            peers_state: RwLock::new(BTreeMap::new()),
+            next_peer_gen: AtomicU64::new(0),
             alias_to_core: RwLock::new(BTreeMap::new()),
             core_to_alias: RwLock::new(BTreeMap::new()),
             last_cleanup: RwLock::new(json!({ "running": false })),
@@ -5778,5 +6227,64 @@ mod tests {
             mock.state.lock().unwrap().terminals["t-det"]["keep"],
             json!(true)
         );
+    }
+
+    #[tokio::test]
+    async fn emit_remote_patch_updates_snapshot_and_peer_status_head_seq_atomically() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(16);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_test_hub(store, core_client, events, tmp.path());
+
+        {
+            let mut pstate = hub.peers_state.write().await;
+            pstate.insert(
+                "peer-1".into(),
+                PeerStateEntry {
+                    status: Some(PeerStatusInfo {
+                        core_id: "peer-1".into(),
+                        name: "mbp".into(),
+                        target: "mbp".into(),
+                        via: false,
+                        state: "connected".into(),
+                        daemon_version: Some("0.2.1".into()),
+                        protocol_version: Some(2),
+                        protocol_mismatch: false,
+                        error_code: None,
+                        message: None,
+                        head_seq: 1,
+                    }),
+                    snapshot: Some(Arc::new(MachineStateSnapshot {
+                        core_id: "peer-1".into(),
+                        machine: Some("mbp".into()),
+                        head_seq: 1,
+                        ..Default::default()
+                    })),
+                    generation: 1,
+                },
+            );
+        }
+
+        emit_remote_patch(
+            &hub,
+            1,
+            "peer-1",
+            "mbp",
+            5,
+            "upsert_project".into(),
+            "local::/repo".into(),
+            json!({
+                "key": "local::/repo",
+                "folder": "/repo",
+                "name": "repo"
+            }),
+        )
+        .await;
+
+        let pstate = hub.peers_state.read().await;
+        let entry = pstate.get("peer-1").unwrap();
+        assert_eq!(entry.status.as_ref().unwrap().head_seq, 5);
+        assert_eq!(entry.snapshot.as_ref().unwrap().head_seq, 5);
     }
 }
