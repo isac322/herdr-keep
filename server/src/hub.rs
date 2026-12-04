@@ -1420,6 +1420,7 @@ impl Hub {
                         latest = fresh;
                     }
                 }
+                self.publish_local_live_views(&core_id).await;
                 self.scheduler_notify.notify_one();
                 Ok(json!({ "seq": seq, "thread": latest }))
             }
@@ -1472,6 +1473,7 @@ impl Hub {
                     let seq = out
                         .seq
                         .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                    self.publish_local_live_views(&core_id).await;
                     self.scheduler_notify.notify_one();
                     return Ok(json!({
                         "seq": seq,
@@ -1512,6 +1514,7 @@ impl Hub {
                         .get("autoResumeOnUnsettle")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
+                self.publish_local_live_views(&core_id).await;
                 self.scheduler_notify.notify_one();
                 Ok(json!({ "seq": seq, "thread": rec, "autoResume": auto_resume }))
             }
@@ -1546,8 +1549,12 @@ impl Hub {
                     )
                     .map_err(map_mutation_err)?;
                 let seq = ev_opt
+                    .as_ref()
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                if ev_opt.is_some() {
+                    self.publish_local_live_views(&core_id).await;
+                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => {
@@ -3133,10 +3140,16 @@ async fn emit_remote_patch(
     mut payload: Value,
 ) {
     stamp_patch_payload_machine(&kind, &mut payload, local_alias);
+    let mut synth_live_views: Option<BTreeMap<String, EffectiveThreadView>> = None;
     {
         let mut pstate = hub.peers_state.write().await;
         if let Some(entry) = pstate.get_mut(core_id) {
             if entry.generation <= generation {
+                let is_v1_peer = entry
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.protocol_version)
+                    .is_some_and(|v| v < 2);
                 if let Some(snap_arc) = entry.snapshot.as_mut() {
                     let snap = Arc::make_mut(snap_arc);
                     apply_remote_patch_to_snapshot(
@@ -3147,6 +3160,43 @@ async fn emit_remote_patch(
                         &payload,
                         local_alias,
                     );
+                    if is_v1_peer
+                        && matches!(
+                            kind.as_str(),
+                            "upsert_thread" | "delete_thread" | "update_settings"
+                        )
+                    {
+                        if kind == "delete_thread" {
+                            snap.live_views.remove(&entity_id);
+                        } else if kind == "upsert_thread" {
+                            let tid = payload
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(entity_id.as_str());
+                            if let Some(tr) = snap.threads.get(tid) {
+                                snap.live_views.insert(
+                                    tid.to_string(),
+                                    LiveTerminalForest::synthesize_from_thread_record(
+                                        tr,
+                                        &snap.settings,
+                                    ),
+                                );
+                            }
+                        } else if kind == "update_settings" {
+                            snap.live_views.clear();
+                            for (tid, tr) in &snap.threads {
+                                snap.live_views.insert(
+                                    tid.clone(),
+                                    LiveTerminalForest::synthesize_from_thread_record(
+                                        tr,
+                                        &snap.settings,
+                                    ),
+                                );
+                            }
+                        }
+                        synth_live_views = Some(snap.live_views.clone());
+                    }
                 }
                 if let Some(ref mut st) = entry.status {
                     st.head_seq = st.head_seq.max(seq);
@@ -3162,6 +3212,13 @@ async fn emit_remote_patch(
         entity_id,
         payload,
     });
+    if let Some(views) = synth_live_views {
+        let _ = hub.events.send(DomainEvent::LiveUpdated {
+            core_id: core_id.to_string(),
+            machine: Some(local_alias.to_string()),
+            threads: views,
+        });
+    }
 }
 
 async fn update_remote_live_views(
@@ -3861,6 +3918,16 @@ async fn run_ssh_peer_loop(
             .get("local_version")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        {
+            let mut pstate = hub.peers_state.write().await;
+            if let Some(entry) = pstate.get_mut(&core_id) {
+                if entry.generation <= generation {
+                    if let Some(ref mut st) = entry.status {
+                        st.protocol_version = Some(negotiated);
+                    }
+                }
+            }
+        }
 
         // Decouple SSH stdin writes and stdout reads into dedicated tasks so large snapshots or
         // slow local forwarding cannot create full-duplex pipe deadlocks.
@@ -6347,5 +6414,232 @@ mod tests {
         let entry = pstate.get("peer-1").unwrap();
         assert_eq!(entry.status.as_ref().unwrap().head_seq, 5);
         assert_eq!(entry.snapshot.as_ref().unwrap().head_seq, 5);
+    }
+
+    #[tokio::test]
+    async fn snooze_wake_and_dismiss_woke_publish_local_live_views() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(64);
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "Root",
+                    "tabs": [{
+                        "id": "tb1",
+                        "name": "Tab 1",
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } }
+                    }]
+                }]
+            }),
+            vec![json!({ "address": "t1", "status": "idle", "state": "live" })],
+        );
+        core_client.refresh_all().await.unwrap();
+        let hub = make_test_hub(Arc::clone(&store), core_client, events.clone(), tmp.path());
+        let codec2 = codec_for(2).expect("v2");
+        let mut rx = events.subscribe();
+
+        let drain_live =
+            |rx: &mut tokio::sync::broadcast::Receiver<Arc<crate::protocol::BroadcastEnvelope>>| {
+                let mut out = Vec::new();
+                while let Ok(env) = rx.try_recv() {
+                    if let DomainEvent::LiveUpdated { ref threads, .. } = env.event {
+                        out.push(threads.clone());
+                    }
+                }
+                out
+            };
+
+        hub.execute_local_json(
+            codec2.as_ref(),
+            "core-local".into(),
+            DomainRequest::ThreadSnooze {
+                target: TargetSpec::default(),
+                tab_id: "tb1".into(),
+                until_ms: now_ms() + 60_000,
+                resume_if_unloaded: None,
+            },
+        )
+        .await
+        .expect("snooze ok");
+        let snz_live = drain_live(&mut rx);
+        assert_eq!(snz_live.len(), 1);
+        assert_eq!(snz_live[0]["tb1"].effective_shelf, "snoozed");
+
+        // Wake via ThreadWake
+        hub.execute_local_json(
+            codec2.as_ref(),
+            "core-local".into(),
+            DomainRequest::ThreadWake {
+                target: TargetSpec::default(),
+                tab_id: "tb1".into(),
+                resume_if_unloaded: None,
+            },
+        )
+        .await
+        .expect("wake ok");
+        let wake_live = drain_live(&mut rx);
+        assert_eq!(wake_live.len(), 1);
+        assert_eq!(wake_live[0]["tb1"].effective_shelf, "active");
+
+        // Simulate expired snooze -> woke_from_snooze=true, then dismiss_woke -> attention_reason=None
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb1".into(),
+                space_id: "sp1".into(),
+                title: "Tab 1".into(),
+                woke_from_snooze: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = drain_live(&mut rx);
+        hub.execute_local_json(
+            codec2.as_ref(),
+            "core-local".into(),
+            DomainRequest::ThreadDismissWoke {
+                target: TargetSpec::default(),
+                tab_id: "tb1".into(),
+            },
+        )
+        .await
+        .expect("dismiss_woke ok");
+        let dis_live = drain_live(&mut rx);
+        assert_eq!(dis_live.len(), 1);
+        assert_eq!(dis_live[0]["tb1"].attention_reason, None);
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn emit_remote_patch_synthesizes_live_views_only_for_v1_peers() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(32);
+        let core_client = CoreClient::new(std::path::PathBuf::from("/nonexistent/core.sock"));
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = make_test_hub(store, core_client, events.clone(), tmp.path());
+
+        {
+            let mut pstate = hub.peers_state.write().await;
+            pstate.insert(
+                "peer-v1".into(),
+                PeerStateEntry {
+                    status: Some(PeerStatusInfo {
+                        core_id: "peer-v1".into(),
+                        name: "legacy".into(),
+                        target: "legacy".into(),
+                        via: false,
+                        state: "connected".into(),
+                        daemon_version: Some("0.1.17".into()),
+                        protocol_version: Some(1),
+                        protocol_mismatch: false,
+                        error_code: None,
+                        message: None,
+                        head_seq: 1,
+                    }),
+                    snapshot: Some(Arc::new(MachineStateSnapshot {
+                        core_id: "peer-v1".into(),
+                        machine: Some("legacy".into()),
+                        head_seq: 1,
+                        ..Default::default()
+                    })),
+                    generation: 1,
+                },
+            );
+            pstate.insert(
+                "peer-v2".into(),
+                PeerStateEntry {
+                    status: Some(PeerStatusInfo {
+                        core_id: "peer-v2".into(),
+                        name: "modern".into(),
+                        target: "modern".into(),
+                        via: false,
+                        state: "connected".into(),
+                        daemon_version: Some("0.2.1".into()),
+                        protocol_version: Some(2),
+                        protocol_mismatch: false,
+                        error_code: None,
+                        message: None,
+                        head_seq: 1,
+                    }),
+                    snapshot: Some(Arc::new(MachineStateSnapshot {
+                        core_id: "peer-v2".into(),
+                        machine: Some("modern".into()),
+                        head_seq: 1,
+                        ..Default::default()
+                    })),
+                    generation: 1,
+                },
+            );
+        }
+
+        let mut rx = events.subscribe();
+        let thread_payload = json!({
+            "id": "tb-woke",
+            "spaceId": "sp1",
+            "title": "Woken",
+            "wokeFromSnooze": true,
+            "shelf": "active",
+            "lastStatus": "idle"
+        });
+
+        emit_remote_patch(
+            &hub,
+            1,
+            "peer-v1",
+            "legacy",
+            2,
+            "upsert_thread".into(),
+            "tb-woke".into(),
+            thread_payload.clone(),
+        )
+        .await;
+        emit_remote_patch(
+            &hub,
+            1,
+            "peer-v2",
+            "modern",
+            2,
+            "upsert_thread".into(),
+            "tb-woke".into(),
+            thread_payload,
+        )
+        .await;
+
+        let mut live_machines = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            if let DomainEvent::LiveUpdated {
+                ref machine,
+                ref threads,
+                ..
+            } = env.event
+            {
+                live_machines.push((machine.clone(), threads.clone()));
+            }
+        }
+        assert_eq!(
+            live_machines.len(),
+            1,
+            "only v1 peer synthesizes LiveUpdated"
+        );
+        assert_eq!(live_machines[0].0.as_deref(), Some("legacy"));
+        assert_eq!(
+            live_machines[0].1["tb-woke"].attention_reason.as_deref(),
+            Some("woke")
+        );
+
+        let pstate = hub.peers_state.read().await;
+        assert!(pstate["peer-v1"]
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .live_views
+            .contains_key("tb-woke"));
+        assert!(pstate["peer-v2"]
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .live_views
+            .is_empty());
     }
 }

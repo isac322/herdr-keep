@@ -3052,6 +3052,7 @@ function isSparseLiveViewWorthKeeping(view: any): boolean {
   if (view.ownStatus && view.ownStatus !== "idle") return true;
   if (view.effectiveStatus && view.effectiveStatus !== "idle") return true;
   if (view.effectiveShelf && view.effectiveShelf !== "active" && view.effectiveShelf !== "") return true;
+  if (view.attentionReason) return true;
   if (view.attentionSource && view.attentionSource !== "none") return true;
   if (Number(view.urgency) > 0) return true;
   const g = view.guards;
@@ -4640,11 +4641,27 @@ export interface SessionNotice {
   terminal: string | null;
 }
 
+function parseNoticeSig(raw: string | undefined): { baseSig: string; woke: boolean; snoozed: boolean } {
+  if (!raw) return { baseSig: "", woke: false, snoozed: false };
+  if (raw === "snoozed") return { baseSig: "", woke: false, snoozed: true };
+  if (raw === "woke" || raw.startsWith("woke:")) return { baseSig: "woke", woke: true, snoozed: false };
+  if (raw.startsWith("woke|")) return { baseSig: raw.slice(5), woke: true, snoozed: false };
+  return { baseSig: raw, woke: false, snoozed: false };
+}
+
+function formatNoticeSig(baseSig: string, woke: boolean): string {
+  if (baseSig) return woke ? `woke|${baseSig}` : baseSig;
+  return woke ? "woke" : "";
+}
+
 /**
  * Finds session changes the host does not announce itself: a sub-agent needing the person
  * (the host stays quiet for sub-agents) and a snooze running out. `prev` maps every known
- * tab to its last signature; tabs seen for the first time only set a baseline, so a
- * restart, a newly connected machine or a fresh sync never replays old news.
+ * tab to its last signature, encoding remembered wake state (`woke|` prefix) separately from
+ * the active notice identity so `EffectiveThreadView` remains the single atomic truth source
+ * and clearing an alert never emits a delayed `"woke"` toast. Tabs seen for the first time
+ * only set a baseline, so a restart, a newly connected machine, or a fresh sync never replays
+ * old news.
  */
 export function diffSessionNotices(
   prev: Record<string, string> | null,
@@ -4653,14 +4670,16 @@ export function diffSessionNotices(
 ): { next: Record<string, string>; notices: SessionNotice[] } {
   const next: Record<string, string> = {};
   const notices: SessionNotice[] = [];
-  // A snoozed thread can wake before the daemon has published a live view for it.
   for (const tabId of new Set([...Object.keys(views || {}), ...Object.keys(threads || {})])) {
     const view = views?.[tabId] && typeof views[tabId] === "object" ? views[tabId] : null;
     const meta = threads?.[tabId];
+    const known = Boolean(prev && tabId in prev);
+    const prevState = parseNoticeSig(prev?.[tabId]);
+    const childStatus = view?.attentionSource === "child" ? sessionStatusFromLive(view.effectiveStatus) : null;
+    const selfAttention = !childStatus && Boolean(ATTENTION_LIVE_STATUSES[view?.effectiveStatus ?? ""]);
     let sig = "";
     let notice: SessionNotice | null = null;
-    const childStatus = view?.attentionSource === "child" ? sessionStatusFromLive(view.effectiveStatus) : null;
-    if (meta?.archivedAt != null) {
+    if (meta?.archivedAt != null || view?.effectiveShelf === "archived") {
       sig = "";
     } else if (childStatus) {
       const ended = view.recentFailedChildren?.find((c: ChildAgentRef) => c?.status === view.effectiveStatus);
@@ -4668,14 +4687,28 @@ export function diffSessionNotices(
         (c: ChildAgentRef) => c?.status === view.effectiveStatus && c?.termState !== "finished"
       );
       const child = ended || live;
-      sig = `child:${view.effectiveStatus}:${child?.address || ""}`;
-      notice = { tabId, status: childStatus, subAgent: true, terminal: ended ? null : live?.address || null };
-    } else if (meta?.wokeFromSnooze && !ATTENTION_LIVE_STATUSES[view?.effectiveStatus ?? meta.lastStatus ?? ""]) {
-      sig = `woke:${meta.snoozedUntil ?? ""}`;
-      notice = { tabId, status: "woke", subAgent: false, terminal: null };
+      const childSig = `child:${view.effectiveStatus}:${child?.address || ""}`;
+      // Remember wake while view already carries active attention; safe against torn reads.
+      const woke = prevState.woke || prevState.snoozed || Boolean(meta?.wokeFromSnooze);
+      sig = formatNoticeSig(childSig, woke);
+      if (known && prevState.baseSig !== childSig) {
+        notice = { tabId, status: childStatus, subAgent: true, terminal: ended ? null : live?.address || null };
+      }
+    } else if (selfAttention) {
+      const woke = prevState.woke || prevState.snoozed || Boolean(meta?.wokeFromSnooze);
+      sig = formatNoticeSig("", woke);
+    } else if (view?.attentionReason === "woke") {
+      sig = "woke";
+      if (known && !prevState.woke) {
+        notice = { tabId, status: "woke", subAgent: false, terminal: null };
+      }
+    } else if (view?.effectiveShelf === "snoozed") {
+      sig = "snoozed";
+    } else if (!view && prevState.woke && meta?.wokeFromSnooze) {
+      sig = "woke";
     }
     next[tabId] = sig;
-    if (notice && prev && tabId in prev && prev[tabId] !== sig) notices.push(notice);
+    if (notice) notices.push(notice);
   }
   return { next, notices };
 }

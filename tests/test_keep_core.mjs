@@ -5892,6 +5892,183 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await anon2.disconnect();
   }
 
+  // QA-05 (sparse liveViews retention) & QA-06 (50ms coalesce split between state.patch and live.updated)
+  {
+    resetHost();
+    host.spaces = [
+      {
+        id: "sp1",
+        name: "alpha",
+        folder: "/tmp/alpha",
+        tabs: [
+          { id: "tb-snz", name: "Snoozed Parent", active: false },
+          { id: "tb-other", name: "Other Tab", active: true },
+        ],
+      },
+    ];
+    host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+    host.panes = [
+      { pane: "p-snz", tab: "tb-snz", terminal: "t-snz", cwd: "/tmp/alpha" },
+      { pane: "p-other", tab: "tb-other", terminal: "t-other", cwd: "/tmp/alpha" },
+    ];
+    host.terminals = [
+      { address: "t-snz", status: "idle", state: "live" },
+      { address: "t-other", status: "idle", state: "live" },
+      {
+        address: "t-child",
+        parent: "t-snz",
+        status: "blocked",
+        report: { app: "codex", state: "blocked", kind: "question" },
+      },
+    ];
+    host.shared.set("keep.sessionNoticeSeen", null);
+    host.notifications.length = 0;
+
+    const origWs = host.wsMockActive;
+    const origRpcHandler = host.rpcHandler;
+    host.wsMockActive = true;
+    host.rpcHandler = async (method) => {
+      if (method === "state.snapshot") {
+        return {
+          local_core_id: "c-qa06",
+          peers: [],
+          machines: {
+            "c-qa06": {
+              core_id: "c-qa06",
+              head_seq: 1,
+              projects: {},
+              threads: {
+                "tb-snz": {
+                  id: "tb-snz",
+                  spaceId: "sp1",
+                  title: "Snoozed Parent",
+                  lastStatus: "idle",
+                  snoozedUntil: Date.now() + 3600_000,
+                  wokeFromSnooze: false,
+                  shelf: "snoozed",
+                },
+              },
+              liveViews: {
+                "tb-snz": {
+                  tabId: "tb-snz",
+                  ownStatus: "idle",
+                  effectiveStatus: "idle",
+                  effectiveShelf: "snoozed",
+                  attentionSource: "none",
+                  children: { total: 0, items: [] },
+                  guards: { canArchive: true, canAutoUnload: true, canAutoSettle: true },
+                },
+                "tb-woke-sparse": {
+                  tabId: "tb-woke-sparse",
+                  ownStatus: "idle",
+                  effectiveStatus: "idle",
+                  effectiveShelf: "active",
+                  attentionReason: "woke",
+                  attentionSource: "none",
+                  urgency: 0,
+                  children: { total: 0, items: [] },
+                  guards: { canArchive: true, canAutoUnload: true, canAutoSettle: true },
+                },
+              },
+              settings: {},
+            },
+          },
+        };
+      }
+      return {};
+    };
+
+    const syncCx = {
+      timer: {
+        after: (ms, fn) => {
+          const id = setTimeout(fn, ms);
+          return { cancel: () => clearTimeout(id) };
+        },
+      },
+      spawn: () => ({ cancel: () => {} }),
+      notify: () => {
+        core.syncSessionNotices();
+      },
+    };
+    core.startDaemonSync(syncCx);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // QA-05: sparse liveView carrying attentionReason="woke" is retained even if urgency=0
+    assert.equal(
+      host.shared.get("keep.state")?.liveViews?.["tb-woke-sparse"]?.attentionReason,
+      "woke",
+      "QA-05: normalizeLiveViewsMap preserves sparse liveView with attentionReason=woke"
+    );
+
+    // Take baseline notice snapshot
+    core.syncSessionNotices();
+    assert.equal(host.notifications.length, 0);
+
+    // Burst event 1: state.patch arrives first with wokeFromSnooze=true -> applied immediately, must NOT emit woke!
+    host.pushWsEvent({
+      type: "event",
+      event: "state.patch",
+      core_id: "c-qa06",
+      seq: 2,
+      data: {
+        kind: "upsert_thread",
+        entity_id: "tb-snz",
+        payload: {
+          id: "tb-snz",
+          spaceId: "sp1",
+          title: "Snoozed Parent",
+          lastStatus: "idle",
+          snoozedUntil: Date.now() + 3600_000,
+          wokeFromSnooze: true,
+          shelf: "active",
+        },
+      },
+    });
+    core.syncSessionNotices();
+    assert.equal(
+      host.notifications.length,
+      0,
+      "QA-06: immediate state.patch with wokeFromSnooze=true must emit 0 toasts before live.updated arrives"
+    );
+
+    // Burst event 2: live.updated arrives within coalesce window -> flushed after >50ms -> emits 1 child alert!
+    host.pushWsEvent({
+      type: "event",
+      event: "live.updated",
+      core_id: "c-qa06",
+      data: {
+        machine: null,
+        threads: {
+          "tb-snz": {
+            tabId: "tb-snz",
+            ownStatus: "idle",
+            effectiveStatus: "pending_approval",
+            effectiveShelf: "active",
+            attentionReason: "pending_approval",
+            attentionSource: "child",
+            urgency: 1,
+            children: {
+              total: 1,
+              working: 0,
+              attention: 1,
+              failed: 0,
+              items: [{ address: "t-child", status: "pending_approval" }],
+            },
+            guards: { canArchive: false, canAutoUnload: false, canAutoSettle: false, activeChildCount: 1 },
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(host.notifications.length, 1, "QA-06: coalesce flush emits exactly one sub-agent toast");
+    assert.equal(host.notifications[0].keep?.subAgent, true);
+    assert.equal(host.notifications[0].keep?.status, "input");
+
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = origWs;
+    host.rpcHandler = origRpcHandler;
+  }
+
   console.log(
     "PASS Part Q: TCP NDJSON chunk UTF-8/EINTR/hb/slot_id/fallback, WS<=4 RPC slot timeout, stateRev & buffering fixes"
   );
