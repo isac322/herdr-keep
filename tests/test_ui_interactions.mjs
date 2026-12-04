@@ -2180,6 +2180,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const pendingTick = dt.view._cancelSinceTick;
     dt.view.render(dt.cx);
     assert.equal(dt.view._cancelSinceTick, pendingTick, "a re-render for the same minute keeps the pending tick");
+    // A peer clock ahead of ours: the deadline is anchored on since, so renders keep one timer.
+    const aheadSince = Date.now() + 30_000;
+    block(aheadSince);
+    dt.view.render(dt.cx);
+    const aheadTick = dt.view._cancelSinceTick;
+    assert.equal(dt.view._sinceTickAt, aheadSince + 60_025, "a future since ticks one minute after it");
+    dt.view.render(dt.cx);
+    assert.equal(dt.view._cancelSinceTick, aheadTick, "a future since keeps the pending tick across renders");
+    block(blockedSince);
     const tip = collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill");
     assert.ok(
       typeof tip === "string" && tip.startsWith("Since "),

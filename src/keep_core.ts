@@ -5157,9 +5157,10 @@ export function formatStatusAge(since: number | null | undefined, nowMs = Date.n
 }
 
 // Herdr Core moves AgentInfo.since only when an agent's raw state changes, not when a blocked report
-// switches kind (permission -> question -> plan). Remember which status each time dated, per thread, so a
-// switch to another status under the same time reads as undated instead of inheriting the older wait.
-const _datedStatus = new Map<string, { status: string; since: number }>();
+// switches kind (permission -> question -> plan). Remember which status each time dated, per thread. Once a
+// switch shows up under the same time, that time no longer dates any status (switching back included) until
+// Core reports a new one.
+const _datedStatus = new Map<string, { status: string; since: number; switched: boolean }>();
 
 export function datedStatusSince(
   id: string | null | undefined,
@@ -5168,9 +5169,12 @@ export function datedStatusSince(
 ): number | null {
   if (!id || !status || since == null) return since;
   const seen = _datedStatus.get(id);
-  if (seen && seen.since === since && seen.status !== status) return null;
+  if (seen && seen.since === since) {
+    if (seen.status !== status) seen.switched = true;
+    return seen.switched ? null : since;
+  }
   if (!seen && _datedStatus.size >= 512) _datedStatus.clear();
-  _datedStatus.set(id, { status, since });
+  _datedStatus.set(id, { status, since, switched: false });
   return since;
 }
 

@@ -72,7 +72,8 @@ export default class KeepDetails extends View {
       this.cancelSinceTick();
       return;
     }
-    const at = now + 60000 - (Math.max(0, now - since) % 60000) + 25;
+    // Anchored on `since`, so every render in one minute (even with a peer clock ahead of ours) gets the same deadline.
+    const at = since + (Math.floor(Math.max(0, now - since) / 60000) + 1) * 60000 + 25;
     if (this._cancelSinceTick && this._sinceTickAt === at) return;
     this.cancelSinceTick();
     this._sinceTickAt = at;

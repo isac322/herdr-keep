@@ -543,6 +543,11 @@ const t0 = 1_700_000_000_000;
   assert.equal(switched.statusSince, null, "a kind switch under the same since is not dated by the old wait");
   assert.equal(blockedAs("tb-kind", "question", t0 - 600_000).statusSince, null, "and stays undated");
   assert.equal(
+    blockedAs("tb-kind", "permission", t0 - 600_000).statusSince,
+    null,
+    "switching back does not revive the first subtype's age"
+  );
+  assert.equal(
     blockedAs("tb-kind", "question", t0 - 30_000).statusSince,
     t0 - 30_000,
     "a new raw state dates the thread again"
