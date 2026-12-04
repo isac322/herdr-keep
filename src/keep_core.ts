@@ -7355,6 +7355,8 @@ export function classifyThread(
   const statusKind = meta?.statusKind || null;
   if (liveStatus === "pending_approval" && (statusKind === "question" || statusKind === "awaiting_input")) {
     liveStatus = "awaiting_input";
+    // keepd says question while no pane reports one: the agent's time dates the approval, not this question.
+    statusSince = null;
   } else if (!liveStatus && meta?.lastStatus && meta.lastStatus !== "idle" && hasLiveTermPane) {
     liveStatus =
       meta.lastStatus === "blocked"

@@ -574,6 +574,21 @@ const t0 = 1_700_000_000_000;
     "after B resolves, A's switched time stays undated"
   );
 
+  // keepd reports a question before the host's pane does: the approval's time must not date the Input badge.
+  const daemonFirst = core.classifyThread(
+    mkTab({ id: "tb-daemon" }),
+    mkSpace(),
+    { id: "tb-daemon", lastStatus: "blocked", statusKind: "question", settled: false },
+    baseSettings,
+    baseSt,
+    [{ ...pane("dq", "blocked"), tab: "tb-daemon" }],
+    termsOf(["dq", "blocked", { report: { app: "claude", state: "blocked", kind: "permission" } }]),
+    t0,
+    agentsOf(["dq", "blocked", t0 - 600_000])
+  );
+  assert.equal(daemonFirst.badge?.id, "awaiting_input");
+  assert.equal(daemonFirst.statusSince, null, "a daemon-refined subtype is undated");
+
   // An unread mark over an idle agent shows Completed; the idle time is not when it completed.
   const unreadIdle = core.classifyThread(
     mkTab({ id: "tb-unread", active: false }),

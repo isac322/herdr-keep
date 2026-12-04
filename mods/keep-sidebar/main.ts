@@ -1731,7 +1731,8 @@ export default class KeepSidebar extends View {
         .join(";"),
       allTerms
         .map(
-          (t) => `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.turn || 0}:${t.state}`
+          (t) =>
+            `${t.address}:${typeof t.status === "object" ? t.status?.state : t.status}:${t.report?.kind || ""}:${t.turn || 0}:${t.state}`
         )
         .join(";"),
       allAgents.map((a) => `${a.address}:${a.status}:${a.title || ""}:${a.since || 0}`).join(";"),
