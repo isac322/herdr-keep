@@ -2841,6 +2841,46 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       });
     }
     assert.equal(detachCalls.length, 1, "same-space and unresolved detach use native Keep as Tab");
+
+    // #23: Re-attach selects the parent before the daemon drops the child tab, so
+    // herdr-app never falls back to an unrelated tab; a failed re-attach returns to the child.
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "live.updated",
+      data: { machine: "remote-a", threads: { "tb-rchild": { detachedFromTab: "tb-ra1" } } },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const reattachOrder = [];
+    const prevRpc = host.rpcHandler;
+    let reattachFails = false;
+    host.rpcHandler = async (method, params) => {
+      if (method === "thread.reattach_child") {
+        reattachOrder.push({
+          rpc: params.tab_id,
+          selected: host.runs.filter((r) => r.cmd === "tab.select").at(-1)?.args?.id,
+        });
+        if (reattachFails) throw new Error("parent closed");
+        return { reattached: true };
+      }
+      return prevRpc(method, params);
+    };
+    host.runs.length = 0;
+    assert.equal(await core.reattachThread("remote-a/tb-rchild"), true);
+    assert.deepEqual(
+      reattachOrder,
+      [{ rpc: "tb-rchild", selected: "remote-a/tb-ra1" }],
+      "parent selected before removal"
+    );
+    reattachFails = true;
+    host.runs.length = 0;
+    await assert.rejects(core.reattachThread("remote-a/tb-rchild"), /parent closed/);
+    assert.deepEqual(
+      host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id),
+      ["remote-a/tb-ra1", "remote-a/tb-rchild"],
+      "failed re-attach goes back to the child tab"
+    );
+    host.rpcHandler = prevRpc;
     host.spaces = [];
     host.panes = [];
     host.terminals = [];
