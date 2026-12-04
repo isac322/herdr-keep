@@ -349,28 +349,31 @@ fn select_pending_pr_rows<'a>(
 ) -> PartitionedPendingPrs<'a> {
     let mut stale: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
     let mut live: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
-    for row in rows {
-        let eligible = if !row.is_terminal() {
-            true
-        } else if row.pr_state.as_deref() == Some("CLOSED") {
-            let last_checked = closed_checked_at
-                .get(&(row.repo.clone(), row.branch.clone()))
-                .copied()
-                .unwrap_or(row.checked_at);
-            closed_recheck_interval_ms <= 0
-                || now.saturating_sub(last_checked) >= closed_recheck_interval_ms
+    let mut open_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+
+    for row in rows.iter().filter(|r| !r.is_terminal()) {
+        if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
+            stale.entry(row.tab_id.as_str()).or_default().push(row);
         } else {
-            false
-        };
-        if !eligible {
-            continue;
+            open_keys.insert((row.repo.as_str(), row.branch.as_str()));
+            live.entry(row.tab_id.as_str()).or_default().push(row);
         }
-        let bucket = if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
-            &mut stale
-        } else {
-            &mut live
-        };
-        bucket.entry(row.tab_id.as_str()).or_default().push(row);
+    }
+
+    for row in rows
+        .iter()
+        .filter(|r| r.is_terminal() && r.pr_state.as_deref() == Some("CLOSED"))
+    {
+        let piggybacked = open_keys.contains(&(row.repo.as_str(), row.branch.as_str()));
+        let last_checked = closed_checked_at
+            .get(&(row.repo.clone(), row.branch.clone()))
+            .copied()
+            .unwrap_or(row.checked_at);
+        let cooldown_elapsed = closed_recheck_interval_ms <= 0
+            || now.saturating_sub(last_checked) >= closed_recheck_interval_ms;
+        if piggybacked || cooldown_elapsed {
+            live.entry(row.tab_id.as_str()).or_default().push(row);
+        }
     }
     (stale, live)
 }
@@ -402,6 +405,12 @@ pub async fn refresh_pending_prs_throttled(
     let mut changed = false;
     let (stale, live) =
         select_pending_pr_rows(&rows, now, closed_checked_at, closed_recheck_interval_ms);
+    let checked_closed_keys: BTreeSet<(String, String)> = live
+        .values()
+        .flat_map(|tab_rows| tab_rows.iter())
+        .filter(|r| r.pr_state.as_deref() == Some("CLOSED"))
+        .map(|r| (r.repo.clone(), r.branch.clone()))
+        .collect();
     for (tab, tab_rows) in &stale {
         let Some(_guard) = tab_locks.try_lock(tab) else {
             continue;
@@ -440,7 +449,7 @@ pub async fn refresh_pending_prs_throttled(
         .buffer_unordered(PR_LOOKUP_CONCURRENCY);
     let mut found: BTreeMap<(String, String), Option<Vec<PrCandidate>>> = BTreeMap::new();
     while let Some((key, cands)) = lookups.next().await {
-        if active_closed_keys.contains(&key) {
+        if cands.is_some() && checked_closed_keys.contains(&key) {
             closed_checked_at.insert(key.clone(), now_ms());
         }
         let tabs = key_tabs.get(&key).cloned().unwrap_or_default();
@@ -1227,5 +1236,35 @@ mod tests {
             CLOSED_PR_RECHECK_INTERVAL_MS,
         );
         assert_eq!(live_again.get("tb-closed").map(|v| v.len()), Some(1));
+
+        // When another tab has an OPEN PR on the same (repo, branch), the closed row rides
+        // along even inside its cooldown so OPEN lookups never starve CLOSED reopen detection.
+        let mut mixed = rows;
+        mixed.push(PendingPrRow {
+            tab_id: "tb-open".into(),
+            repo: "github.com/o/r".into(),
+            branch: "feat/reopen".into(),
+            shas: vec!["sha2".into()],
+            first_pushed_at: 1_000,
+            last_pushed_at: 1_000,
+            pr_number: Some(10),
+            pr_state: Some("OPEN".into()),
+            pr_url: Some("https://github.com/o/r/pull/10".into()),
+            checked_at: t_48h,
+            pr_title: "Open PR".into(),
+            pr_is_draft: false,
+            pr_additions: 1,
+            pr_deletions: 0,
+            consumed_at: 0,
+            caused_settle_at: 0,
+        });
+        let (_, live_piggyback) = select_pending_pr_rows(
+            &mixed,
+            t_48h + 60_000,
+            &throttled,
+            CLOSED_PR_RECHECK_INTERVAL_MS,
+        );
+        assert_eq!(live_piggyback.get("tb-open").map(|v| v.len()), Some(1));
+        assert_eq!(live_piggyback.get("tb-closed").map(|v| v.len()), Some(1));
     }
 }

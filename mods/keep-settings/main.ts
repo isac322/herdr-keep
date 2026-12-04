@@ -252,13 +252,13 @@ export default class KeepSettings extends View {
     old?.release();
   }
 
-  syncLocationInputsForMachine(): void {
+  syncLocationInputsForMachine(onlyKey: string | null = null): void {
     const ms = getMachineSettings(this.targetMachine);
     this._syncingLocInputs = true;
     try {
-      this.projectsDirInput?.set_value(ms.projectsBaseDir || "");
-      this.worktreeDirInput?.set_value(ms.worktreeBaseDir || "");
-      this.scratchDirInput?.set_value(ms.scratchBaseDir || "");
+      if (!onlyKey || onlyKey === "projectsBaseDir") this.projectsDirInput?.set_value(ms.projectsBaseDir || "");
+      if (!onlyKey || onlyKey === "worktreeBaseDir") this.worktreeDirInput?.set_value(ms.worktreeBaseDir || "");
+      if (!onlyKey || onlyKey === "scratchBaseDir") this.scratchDirInput?.set_value(ms.scratchBaseDir || "");
     } finally {
       this._syncingLocInputs = false;
     }
@@ -1228,7 +1228,7 @@ export default class KeepSettings extends View {
                 if (this.targetMachine) {
                   this.cancelPendingLocEdit(key);
                   resetMachineSettings(this.targetMachine, key);
-                  this.syncLocationInputsForMachine();
+                  this.syncLocationInputsForMachine(key);
                   (c2 || cx)?.notify?.();
                 } else {
                   this.setLocationSetting(key, inputRef, "", c2 || cx);

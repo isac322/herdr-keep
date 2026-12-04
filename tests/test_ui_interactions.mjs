@@ -7459,14 +7459,33 @@ console.log(
       "switching machines must not attribute previous machine edit as remote override"
     );
 
-    // 2. Explicit reset cancels pending debounce and keeps override removed even if old callback executes.
-    const priorRemoteOverride = "/tmp/remote-custom-dir";
-    core.updateMachineSettings("remote-m19", { projectsBaseDir: priorRemoteOverride });
+    // 2. Explicit reset of one remote field cancels ONLY that field and preserves other pending inputs.
+    core.updateMachineSettings("remote-m19", {
+      projectsBaseDir: "/tmp/remote-custom-dir",
+      worktreeBaseDir: "/tmp/remote-wt-override",
+    });
     setView.syncLocationInputsForMachine();
-    setView.projectsDirInput.set_value("/tmp/remote-aborted-edit");
+    setView.projectsDirInput.set_value("/tmp/remote-pending-proj");
     setView.projectsDirInput.emit("change", {}, setCx);
-    const canceledRec = settingsScheduled.at(-1);
+    setView.worktreeDirInput.set_value("/tmp/remote-wt-pending");
+    setView.worktreeDirInput.emit("change", {}, setCx);
     setView.tab = "storage";
+    clickElement(setView.render(setCx), "set-loc-worktrees-reset");
+    assert.equal(setView.worktreeDirInput.value(), "", "resetting worktreeBaseDir clears its input");
+    assert.equal(
+      setView.projectsDirInput.value(),
+      "/tmp/remote-pending-proj",
+      "resetting worktreeBaseDir must not overwrite unrelated pending projectsBaseDir input"
+    );
+    assert.equal(
+      setView._pendingLocEdits.get("projectsBaseDir")?.value,
+      "/tmp/remote-pending-proj",
+      "unrelated pending projectsBaseDir edit remains scheduled"
+    );
+    assert.equal(setView._pendingLocEdits.has("worktreeBaseDir"), false);
+
+    // 2b. Machine-wide reset cancels pending debounce and keeps override removed even if old callback executes.
+    const canceledRec = settingsScheduled.at(-2);
     clickElement(setView.render(setCx), "set-scope-reset");
     assert.equal(canceledRec.canceled, true, "machine reset must cancel pending location debounce");
     assert.equal(core.hasMachineOverride("remote-m19", "projectsBaseDir"), false);

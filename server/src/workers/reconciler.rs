@@ -4846,7 +4846,25 @@ pub async fn resume_local_thread_locked(
         .await;
 
     if let Err(e) = doc_res {
-        kill_and_rm_terminals(core_client, None, &spawned_tids).await;
+        match core_client.referenced_doc_terminals().await {
+            Ok(referenced) => {
+                let orphaned: Vec<String> = spawned_tids
+                    .iter()
+                    .filter(|tid| !referenced.contains(tid.as_str()))
+                    .cloned()
+                    .collect();
+                if !orphaned.is_empty() {
+                    kill_and_rm_terminals(core_client, None, &orphaned).await;
+                }
+            }
+            Err(doc_err) => {
+                tracing::warn!(
+                    tab_id,
+                    %doc_err,
+                    "deferring cleanup of spawned terminals after uncertain doc.set because authoritative doc could not be read"
+                );
+            }
+        }
         return Err(check_core_disconnect_err(
             core_client.snapshot().await.connected,
             e,

@@ -5776,28 +5776,30 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       typeof firstSlotId === "string" &&
         firstSlotId.startsWith("herdr-keep-header-") &&
         firstSlotId !== "herdr-keep-header-main",
-      `startDaemonSync generates per-app slotId (got ${firstSlotId})`
+      `startDaemonSync generates process-local slotId (got ${firstSlotId})`
+    );
+    assert.equal(
+      host.shared.get("keep.headerSlotId"),
+      undefined,
+      "header slotId must stay process-local rather than persisting into shared()"
     );
     core.stopDaemonSync({ disconnect: true });
 
-    // Reconnecting/restarting in the same app instance reuses the same slotId.
+    // Reconnecting/restarting in the same app process reuses the process-local slotId.
     core.startDaemonSync(timerStub);
     assert.equal(
       core.getDaemonClient()?._slotId,
       firstSlotId,
-      "same app instance preserves slotId across startDaemonSync restarts"
+      "same process preserves slotId across startDaemonSync restarts"
     );
     core.stopDaemonSync({ disconnect: true });
 
-    // A separate Herdr app instance (fresh shared store) gets a distinct slotId.
-    resetHost();
-    core.startDaemonSync(timerStub);
-    const secondAppSlotId = core.getDaemonClient()?._slotId;
-    assert.ok(
-      typeof secondAppSlotId === "string" && secondAppSlotId !== firstSlotId,
-      "separate app instance must use distinct slotId so instances do not evict each other"
-    );
-    core.stopDaemonSync({ disconnect: true });
+    // Separate KeepClient instances without an explicit slotId receive distinct per-client defaults.
+    const anon1 = new clientMod.KeepClient({ autoReconnect: false });
+    const anon2 = new clientMod.KeepClient({ autoReconnect: false });
+    assert.notEqual(anon1._slotId, anon2._slotId, "separate default KeepClients do not share a slotId");
+    await anon1.disconnect();
+    await anon2.disconnect();
   }
 
   console.log(

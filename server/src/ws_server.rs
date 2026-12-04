@@ -1449,6 +1449,7 @@ async fn handle_ws_conn(
         let schema_version = codec_ev.schema_version();
         let mut ws_sent_at: std::collections::VecDeque<tokio::time::Instant> =
             std::collections::VecDeque::with_capacity(WS_MAX_BATCH_FRAMES);
+        let mut prefer_event_on_single_slot = false;
         let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(15));
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_interval.tick().await;
@@ -1480,30 +1481,72 @@ async fn handle_ws_conn(
             let pace_active = ws_pace_until.is_some();
 
             if !pace_active && remaining_budget > 0 {
-                while !out_closed
-                    && batch.len() < remaining_budget
-                    && initial_bytes < MAX_BATCH_BYTES
+                if !staged_events.is_empty() && remaining_budget == 1 && prefer_event_on_single_slot
                 {
-                    match out_rx.try_recv() {
-                        Ok(txt) => {
-                            initial_bytes = initial_bytes.saturating_add(txt.len());
-                            batch.push(OutFrame::Rpc(txt));
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            out_closed = true;
+                    if let Some(env) = staged_events.pop_front() {
+                        initial_bytes =
+                            initial_bytes.saturating_add(approx_event_bytes(&env.event));
+                        batch.push(OutFrame::Event(env));
+                    }
+                    prefer_event_on_single_slot = false;
+                } else {
+                    let rpc_limit = if !staged_events.is_empty() {
+                        remaining_budget.saturating_sub(1)
+                    } else {
+                        remaining_budget
+                    };
+                    while !out_closed && batch.len() < rpc_limit && initial_bytes < MAX_BATCH_BYTES
+                    {
+                        match out_rx.try_recv() {
+                            Ok(txt) => {
+                                initial_bytes = initial_bytes.saturating_add(txt.len());
+                                batch.push(OutFrame::Rpc(txt));
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                out_closed = true;
+                            }
                         }
                     }
-                }
-                while !staged_events.is_empty()
-                    && batch.len() < remaining_budget
-                    && initial_bytes < MAX_BATCH_BYTES
-                {
-                    let Some(env) = staged_events.pop_front() else {
-                        break;
-                    };
-                    initial_bytes = initial_bytes.saturating_add(approx_event_bytes(&env.event));
-                    batch.push(OutFrame::Event(env));
+                    if staged_events.is_empty()
+                        && remaining_budget == 1
+                        && batch.len() < remaining_budget
+                    {
+                        match out_rx.try_recv() {
+                            Ok(txt) => {
+                                initial_bytes = initial_bytes.saturating_add(txt.len());
+                                batch.push(OutFrame::Rpc(txt));
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => {}
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                out_closed = true;
+                            }
+                        }
+                    } else if remaining_budget == 1 && !staged_events.is_empty() && batch.is_empty()
+                    {
+                        match out_rx.try_recv() {
+                            Ok(txt) => {
+                                initial_bytes = initial_bytes.saturating_add(txt.len());
+                                batch.push(OutFrame::Rpc(txt));
+                                prefer_event_on_single_slot = true;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => {}
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                out_closed = true;
+                            }
+                        }
+                    }
+                    while !staged_events.is_empty()
+                        && batch.len() < remaining_budget
+                        && initial_bytes < MAX_BATCH_BYTES
+                    {
+                        let Some(env) = staged_events.pop_front() else {
+                            break;
+                        };
+                        initial_bytes =
+                            initial_bytes.saturating_add(approx_event_bytes(&env.event));
+                        batch.push(OutFrame::Event(env));
+                    }
                 }
             }
 
@@ -3154,5 +3197,110 @@ mod tests {
             .await
             .expect("peer server task did not exit")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_server_reserves_slot_so_rpc_burst_never_starves_staged_events() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let tok = "ws-starvation-secret".to_string();
+        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = tok.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let hello = json!({
+            "type": "hello",
+            "id": "hw-starve",
+            "token": tok,
+            "client": {
+                "kind": "herdr-app",
+                "name": "ws-starve-test",
+                "version": "0.2.0",
+                "schema_version": 2,
+                "subscribe_events": true
+            }
+        });
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+
+        let core_id = hub.local_core_id().await;
+        for seq in 1..=4i64 {
+            let _ = hub.events.send(DomainEvent::StatePatch {
+                core_id: core_id.clone(),
+                machine: None,
+                seq,
+                kind: "upsert_thread".into(),
+                entity_id: format!("st-{seq}"),
+                payload: json!({ "seq": seq }),
+            });
+        }
+        let mut init_cnt = 0;
+        while init_cnt < 4 {
+            if let Some(Ok(Message::Text(txt))) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+            {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" {
+                    init_cnt += 1;
+                }
+            }
+        }
+
+        // Stage a critical reset event AND burst 4 RPC replies during the cooldown window.
+        let _ = hub.events.send(DomainEvent::SyncResetRequired {
+            core_id: core_id.clone(),
+            reason: "must_not_starve".into(),
+        });
+        for i in 1..=4 {
+            let req = json!({
+                "type": "req",
+                "id": format!("s-{i}"),
+                "method": "__starve_probe__",
+                "params": {}
+            });
+            ws.feed(Message::Text(req.to_string().into()))
+                .await
+                .unwrap();
+        }
+        ws.flush().await.unwrap();
+
+        // The first 4 frames after the cooldown window MUST include `sync.reset_required`!
+        let mut first_window = Vec::new();
+        while first_window.len() < 4 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Message::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" {
+                    first_window.push(v["event"].as_str().unwrap_or("").to_string());
+                } else if v["type"] == "res" {
+                    first_window.push(format!("res:{}", v["id"].as_str().unwrap_or("")));
+                }
+            }
+        }
+        assert!(
+            first_window.iter().any(|x| x == "sync.reset_required"),
+            "staged event must get a reserved slot inside next 4-frame window: {first_window:?}"
+        );
+
+        let _ = ws.close(None).await;
+        let _ = srv.await;
     }
 }

@@ -1219,6 +1219,40 @@ async fn run_periodic_store_maintenance(
         .await;
 }
 
+fn spawn_store_maintenance_loop(
+    store: Arc<Store>,
+    core_client: Arc<CoreClient>,
+    git_pr: Arc<GitPrWorker>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        // Run first stale-cache/WAL maintenance ~30s after startup, then every 15m independently
+        // of the reconciliation/deadline loop so slow mounts never block deadline execution.
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+        }
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            run_periodic_store_maintenance(&store, &core_client, &git_pr).await;
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(900)) => {}
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_background_loop(
     store: Arc<Store>,
@@ -1240,12 +1274,16 @@ pub fn spawn_background_loop(
         Arc::clone(&wake_notify),
         shutdown.clone(),
     );
+    spawn_store_maintenance_loop(
+        Arc::clone(&store),
+        Arc::clone(&core_client),
+        Arc::clone(&git_pr),
+        shutdown.clone(),
+    );
     tokio::spawn(async move {
         let mut core_rx = core_client.subscribe_updates();
         let mut last_pr_poll_ms = now_ms();
         let mut last_cleanup_ms = now_ms();
-        // Run first stale-cache/WAL maintenance ~30s after startup, then every 15m.
-        let mut last_maintenance_ms = now_ms() - 900_000 + 30_000;
         let mut trigger: &'static str = "initial";
         let mut next_force_git = false;
         let mut rec_state = ReconcileState::default();
@@ -1313,10 +1351,6 @@ pub fn spawn_background_loop(
                     .await;
                 last_cleanup_ms = now_ms();
             }
-            if now - last_maintenance_ms >= 900_000 {
-                run_periodic_store_maintenance(&store, &core_client, &git_pr).await;
-                last_maintenance_ms = now_ms();
-            }
 
             let pr_poll_ms = settings
                 .get("prPollSeconds")
@@ -1335,13 +1369,11 @@ pub fn spawn_background_loop(
             } else {
                 None
             };
-            let maintenance_due_at = Some(last_maintenance_ms + 900_000);
 
             let mut wake_at: Option<i64> = next_dl;
             for cand in [
                 pr_due_at,
                 cleanup_due_at,
-                maintenance_due_at,
                 shell_due,
                 missing_due,
                 live_claim_due,
