@@ -364,7 +364,11 @@ class TestInstallerAndUninstaller(unittest.TestCase):
 
         ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))
         self.assertEqual(ledger.get("layoutPreview"), "layouts/keep.svg")
-        self.assertEqual(ledger.get("layoutPreviewBackup", {}).get("path"), "layouts/keep.svg")
+        self.assertEqual(ledger.get("layoutPreviewBackupFile"), ".herdr-keep-backups/layout-preview-backup.json")
+        self.assertNotIn("layoutPreviewBackup", ledger)
+        backup_file = self.app_home / ".herdr-keep-backups" / "layout-preview-backup.json"
+        self.assertTrue(backup_file.is_file())
+        self.assertEqual(json.loads(backup_file.read_text(encoding="utf-8")).get("path"), "layouts/keep.svg")
 
         # Uninstall restores exact pre-existing user bytes instead of deleting
         un_proc = run_script(
@@ -375,6 +379,121 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
         self.assertTrue(preview_path.is_file())
         self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+        self.assertFalse(backup_file.exists())
+
+    def test_private_preview_permissions_preserved_across_backup_and_restore(self):
+        old_umask = os.umask(0o022)
+        try:
+            user_svg_bytes = b"<svg><!-- secret 0600 svg --></svg>\n"
+            preview_path = self.app_home / "layouts" / "keep.svg"
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            preview_path.write_bytes(user_svg_bytes)
+            os.chmod(preview_path, 0o600)
+
+            proc = run_script(
+                INSTALL_PY,
+                ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+                home_dir=self.fake_home,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            ledger_text = (self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8")
+            self.assertNotIn("b64", ledger_text)
+            backup_dir = self.app_home / ".herdr-keep-backups"
+            backup_file = backup_dir / "layout-preview-backup.json"
+            self.assertEqual(stat.S_IMODE(backup_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(backup_file.stat().st_mode), 0o600)
+
+            un_proc = run_script(
+                UNINSTALL_PY,
+                ["--app-home", str(self.app_home), "--no-restart-daemon"],
+                home_dir=self.fake_home,
+            )
+            self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+            self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+            self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+        finally:
+            os.umask(old_umask)
+
+    def test_interrupted_upgrade_retains_durable_backup_across_retry_and_uninstall(self):
+        import base64
+
+        # Simulate SIGTERM interruption after durable backup + SVG overwrite but BEFORE ledger write.
+        user_svg_bytes = b"<svg><!-- pre-sigterm user svg --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+
+        inst = load_install_module()
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(user_svg_bytes).decode("ascii"),
+                "mode": 0o600,
+            },
+        )
+        # Legacy ledger before layoutPreview was recorded
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        # Retrying install must NOT overwrite durable backup with the bundled SVG
+        retry_proc = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(retry_proc.returncode, 0, retry_proc.stderr)
+        saved_backup = json.loads(backup_file.read_text(encoding="utf-8"))
+        self.assertEqual(base64.b64decode(saved_backup["b64"]), user_svg_bytes)
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+
+    def test_windows_drive_and_backslash_preview_paths_are_rejected(self):
+        inst = load_install_module()
+        for bad_path in ("layouts/C:foo.svg", "C:/layouts/keep.svg", r"layouts\keep.svg", "/layouts/keep.svg", "layouts/../keep.svg"):
+            self.assertIsNone(inst.is_canonical_rel_posix(bad_path), bad_path)
+            with self.assertRaises(ValueError):
+                inst.resolve_layout_preview_rel({"preview": bad_path})
+
+        # Uninstaller must refuse poisoned Windows/drive layoutPreview paths without touching target
+        outside_file = self.root / "outside.svg"
+        outside_file.write_bytes(b"keep-me")
+        self.app_home.mkdir(parents=True, exist_ok=True)
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "layoutPreview": f"{outside_file.as_posix()}"}),
+            encoding="utf-8",
+        )
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertTrue(outside_file.is_file())
+        self.assertEqual(outside_file.read_bytes(), b"keep-me")
+
+        # Also test C:/ poison in ledger directly
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "layoutPreview": "C:/layouts/keep.svg", "layoutPreviewBackup": {"path": "C:/layouts/keep.svg", "b64": "eA=="}}),
+            encoding="utf-8",
+        )
+        un_win = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_win.returncode, 0, un_win.stderr)
 
     def test_untracked_preview_survives_uninstall_with_legacy_or_missing_ledger(self):
         user_svg_bytes = b"<svg><!-- untracked user svg --></svg>\n"
