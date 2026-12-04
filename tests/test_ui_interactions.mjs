@@ -453,7 +453,7 @@ const resetLayout = ({ sideHidden = false, panelHidden = false, panelTab = "diff
         id: "panel",
         hidden: panelHidden,
         anim: panelHidden ? "closed" : "open",
-        children: [{ id: "panel-body", active: panelTab, children: [] }],
+        children: [{ id: "panel-body", type: "stack", active: panelTab, children: [] }],
       },
     ],
   };
@@ -3417,7 +3417,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "layouts without the Files panel pass");
     resetLayout({ panelHidden: true });
     const filesSlot = { id: "files", content: { mod: "keep-files" } };
-    host.layout.children[3].children[0].children = [{ id: "diff" }, filesSlot, { id: "details" }];
+    const panelBody = host.layout.children[3].children[0];
+    panelBody.children = [{ id: "diff" }, filesSlot, { id: "details" }];
+    panelBody.type = "row";
+    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "non-stack panel-body passes");
+    panelBody.type = "stack";
+    filesSlot.hidden = true;
+    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "hidden files slot passes");
+    delete filesSlot.hidden;
     filesSlot.content.mod = "my-files";
     assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "a Files slot without keep-files passes");
     filesSlot.content.mod = "keep-files";
@@ -3605,6 +3612,50 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     await flushAsync();
     assert.equal(view.cwd, `${tmpLinkDir}/src/nested`, "the newer click keeps its folder");
     assert.equal(view.selectedFile, null, "the older click opens nothing");
+
+    // Tab switch while a link listing is in flight must not read the clicked filename on the other tab's peer.
+    let releasePeerA;
+    const readMachines = [];
+    const savedSpaceMachine = host.spaces[0].machine;
+    host.spaces[0].machine = null;
+    host.spaces[0].folder = tmpLinkDir;
+    host.panes[0].cwd = tmpLinkDir;
+    view.render(cx);
+    await flushAsync();
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.files" && params.machine === "peer-a" && !releasePeerA) {
+        await new Promise((res) => {
+          releasePeerA = res;
+        });
+        return { cwd: `${tmpLinkDir}/src`, entries: ["a.ts"], total: 1, hasMore: false, partial: false, error: null };
+      }
+      if (method === "fs.read") {
+        readMachines.push(params.machine);
+        return { ok: true, text: "ok", binary: false, truncated: false };
+      }
+      return realRpc(method, params);
+    };
+    host.shared.set("keep.fileLinkRequest", {
+      id: "req-tab-race",
+      at: Date.now(),
+      path: filePath,
+      machine: "peer-a",
+      line: 1,
+    });
+    view.render(cx);
+    await flushAsync();
+    // Simulate switching to a peer-b tab while peer-a's listing is still awaiting: render queues loadFiles(null).
+    host.spaces[0].machine = "peer-b";
+    host.spaces[0].folder = `${tmpLinkDir}/src`;
+    host.panes[0].cwd = `${tmpLinkDir}/src`;
+    view.render(cx);
+    await flushAsync();
+    releasePeerA?.();
+    await flushAsync();
+    await flushAsync();
+    assert.equal(view.machine, "peer-b", "drained tab switch updates machine to peer-b");
+    assert.deepEqual(readMachines, [], "stale peer-a link must not read peer-b for its basename");
+    host.spaces[0].machine = savedSpaceMachine;
     host.rpcHandler = realRpc;
     host.readTextFileImpl = async () => "line 1\nline 2";
 

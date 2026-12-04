@@ -119,6 +119,56 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         layout = json.loads((self.app_home / "layouts" / "keep.json").read_text(encoding="utf-8"))
         self.assertEqual(layout["link_handlers"], ["keep-files"])
 
+        # For linkHandler mods, link.js, keep_links.js, and main.js are staged BEFORE mod.json publishes rules.
+        inst_order: list[str] = []
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("install_order_probe", INSTALL_PY)
+        probe_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe_mod)
+        orig_copy = probe_mod.copy_file_tracked
+        orig_write_json = probe_mod.write_json_tracked
+        probe_home = self.root / "probe-order-app"
+        keep_files_dir = str((probe_home / "mods" / "keep-files").resolve())
+
+        def rec_copy(src, dst, rollback=None):
+            if str(dst.parent.resolve()) == keep_files_dir:
+                inst_order.append(dst.name)
+            return orig_copy(src, dst, rollback)
+
+        def rec_json(path, data, rollback=None):
+            if str(path.parent.resolve()) == keep_files_dir:
+                inst_order.append(path.name)
+            return orig_write_json(path, data, rollback)
+
+        probe_mod.copy_file_tracked = rec_copy
+        probe_mod.write_json_tracked = rec_json
+        saved_argv = sys.argv
+        saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.fake_home)
+        try:
+            sys.argv = [
+                "install.py",
+                "--app-home",
+                str(probe_home),
+                "--no-native",
+                "--no-check",
+                "--gemini-hooks=off",
+                "--git-hooks=off",
+            ]
+            probe_mod.main()
+        finally:
+            sys.argv = saved_argv
+            if saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = saved_home
+        self.assertIn("mod.json", inst_order)
+        mod_json_idx = inst_order.index("mod.json")
+        for before_name in ("keep_links.js", "link.js", "main.js"):
+            self.assertIn(before_name, inst_order)
+            self.assertLess(inst_order.index(before_name), mod_json_idx, f"{before_name} must precede mod.json: {inst_order}")
+
         # Set-diff pruning removed stale JS and SVG files
         self.assertFalse(stale_js.exists())
         self.assertFalse(stale_svg.exists())

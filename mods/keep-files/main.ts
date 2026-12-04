@@ -228,6 +228,7 @@ export default class KeepFiles extends View {
   watchGen!: number;
   pendingReload!: boolean;
   reloadTimer!: object | null;
+  _navGen!: number;
   previewGen!: number;
   previewPlace!: { line: number; column: number | null } | null;
   _lastLinkId!: string | null;
@@ -265,6 +266,7 @@ export default class KeepFiles extends View {
     this.watchGen = 0;
     this.pendingReload = false;
     this.reloadTimer = null;
+    this._navGen = 0;
     this.previewGen = 0;
     this.previewPlace = null;
     this._lastLinkId = null;
@@ -450,12 +452,13 @@ export default class KeepFiles extends View {
     return { cwd, on };
   }
 
-  async loadFiles(dirOverride: string | null = null, cx: KeepCx | null = null): Promise<void> {
+  async loadFiles(dirOverride: string | null = null, cx: KeepCx | null = null): Promise<number | null> {
     if (this._loader.loading) {
       this.loadQueued = true;
       this._queuedDirOverride = dirOverride;
-      return;
+      return null;
     }
+    const myGen = ++this._navGen;
     const loc = this.activeLoc();
     const newRootKey = rootKeyFor(loc.on, loc.cwd);
     if (!dirOverride && this.rootKey !== newRootKey) {
@@ -477,13 +480,15 @@ export default class KeepFiles extends View {
       this.loadError = null;
       this.stopWatch();
       this.leaveFolder();
-      return;
+      return myGen;
     }
     if ((on ?? null) !== (this.machine ?? null)) this.leaveFolder();
+    let committed = false;
     await this._loader.run(
       async (isStale) => {
         const res = await listMachineFiles(dir, on, { offset: 0, limit: FILES_PAGE_LIMIT });
         if (isStale() || this._closed) return null;
+        committed = true;
         // Publish machine, directory and entries together so rows never pair one machine's paths with another's name.
         const nextCwd = res.cwd || dir;
         if (nextCwd !== this.cwd || (on ?? null) !== (this.machine ?? null)) this.leaveFolder();
@@ -497,8 +502,8 @@ export default class KeepFiles extends View {
       },
       { cx, showLoadingDelayMs: 0 }
     );
-    if (this._closed) return;
-    if (cx && this.cwd && this.wasVisible && !this.loadError) {
+    if (this._closed) return null;
+    if (cx && this.cwd && this.wasVisible && !this.loadError && this._navGen === myGen) {
       this.ensureWatch(this.cwd, this.machine, cx);
     }
     if (this.loadQueued) {
@@ -507,7 +512,11 @@ export default class KeepFiles extends View {
       this._queuedDirOverride = null;
       await this.loadFiles(queuedDir, cx);
     }
+<<<<<<< HEAD
     this.resumePendingReload();
+=======
+    return committed && !this._closed && this._navGen === myGen ? myGen : null;
+>>>>>>> f54314a (fix(keep-files): guard link navigation across tab switches, stack layout, and install order)
   }
 
   async loadMore(cx: KeepCx | null = null): Promise<void> {
@@ -661,15 +670,16 @@ export default class KeepFiles extends View {
       return;
     }
     const name = req.path.split(/[\\/]/).pop() || "";
-    await this.loadFiles(parentDir(req.path), cx);
-    // A failed listing still sets cwd, so the preview can fall back to reading the file itself.
-    if (!isCurrent() || !this.cwd || !name) return;
+    const linkGen = await this.loadFiles(parentDir(req.path), cx);
+    // A failed listing still sets cwd, so the preview can fall back to reading the file itself;
+    // bail if a tab switch or newer navigation drained a different listing during the wait.
+    if (linkGen === null || !isCurrent() || this._navGen !== linkGen || !this.cwd || !name) return;
     if (this.entries.includes(`${name}/`)) {
       await this.loadFiles(req.path, cx);
       return;
     }
     const opened = await this.openPreview(name, cx, req.line ? { line: req.line, column: req.column } : null);
-    if (opened === "dir" && isCurrent() && this.selectedFile === name) {
+    if (opened === "dir" && isCurrent() && this._navGen === linkGen && this.selectedFile === name) {
       this.selectedFile = null;
       this.releasePreview();
       await this.loadFiles(req.path, cx);
@@ -818,9 +828,11 @@ export default class KeepFiles extends View {
                     label: t("common.refresh"),
                     size: "xs",
                     onClick: (_e, c2) =>
-                      this._scope?.spawn((c3) =>
-                        this.entries.length > 0 && this.hasMore ? this.loadMore(c3) : this.loadFiles(this.cwd, c3)
-                      ),
+                      this._scope?.spawn(async (c3) => {
+                        await (this.entries.length > 0 && this.hasMore
+                          ? this.loadMore(c3)
+                          : this.loadFiles(this.cwd, c3));
+                      }),
                   })
                 )
             )

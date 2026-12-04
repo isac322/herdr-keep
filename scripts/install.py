@@ -1469,11 +1469,10 @@ def main() -> int:
                         existing_js.unlink(missing_ok=True)
 
                 if entry.get("linkHandler"):
-                    # The handler lands before mod.json publishes its link rules, so a live
-                    # Herdr never routes a click to a mod without link.js.
                     copy_file_tracked(links_src, mod_dest / "keep_links.js", rollback)
                     copy_file_tracked(js_root / "mods" / mod_name / "link.js", mod_dest / "link.js", rollback)
-                write_json_tracked(mod_dest / "mod.json", entry["manifest"], rollback)
+                else:
+                    write_json_tracked(mod_dest / "mod.json", entry["manifest"], rollback)
                 if schema_src.is_file():
                     copy_file_tracked(schema_src, mod_dest / "keep_schema_version.js", rollback)
                 if client_src.is_file():
@@ -1486,6 +1485,9 @@ def main() -> int:
                 if entry.get("folderBrowser") and browser_src.is_file():
                     copy_file_tracked(browser_src, mod_dest / "keep_folder_browser.js", rollback)
                 copy_file_tracked(js_root / "mods" / mod_name / "main.js", mod_dest / "main.js", rollback)
+                if entry.get("linkHandler"):
+                    # Publish link_handlers only after link.js, helpers, and consuming main.js are all in place.
+                    write_json_tracked(mod_dest / "mod.json", entry["manifest"], rollback)
 
             # 3. Themes, layout, and cached layout state validation AFTER all mods are installed
             rollback.track_dir(themes_dir)
