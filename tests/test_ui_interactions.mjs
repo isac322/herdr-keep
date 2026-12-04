@@ -8833,8 +8833,22 @@ for (const { view, props: p } of activeViews) {
     host.wsMockActive = true;
     let resolveStalledResume;
     let stalledMode = true;
+    let failResume = false;
+    let snapshotAvailable = false;
+    let snapshotAttempts = 0;
+    let resumeCalls = 0;
     host.rpcHandler = (method) => {
+      if (method === "state.snapshot") {
+        snapshotAttempts++;
+        if (!snapshotAvailable) throw Object.assign(new Error("Snapshot unavailable"), { code: "target_offline" });
+        return {
+          local_core_id: "local-1",
+          machines: { "local-1": { threads: { "tb-1e-dorm": { id: "tb-1e-dorm", unloaded: false } } } },
+        };
+      }
       if (method === "thread.resume") {
+        resumeCalls++;
+        if (failResume) throw Object.assign(new Error("Reply lost"), { code: "timeout" });
         const dormThread = {
           id: "tb-1e-dorm",
           spaceId: "sp-1e",
@@ -8871,9 +8885,47 @@ for (const { view, props: p } of activeViews) {
       "1E-c: handed-off resume stays in flight across a transient remount"
     );
     resolveStalledResume?.();
-    await pendingP.catch(() => {});
-    const retryOk = await core.resumeThread("tb-1e-dorm", null, null);
-    assert.equal(retryOk, true, "1E-c: resume works again after the in-flight result");
+    assert.equal(await pendingP, false, "the old socket was closed before its reply could arrive");
+    assert.equal(core.getState().threads["tb-1e-dorm"].checkingResult, true);
+    assert.equal(resumeCalls, 1, "remount sends no replacement frame");
+    snapshotAvailable = true;
+    core.startDaemonSync(transientCx2);
+    await flushAsync();
+    assert.equal(
+      Boolean(core.getState().threads["tb-1e-dorm"].resuming),
+      false,
+      "matching snapshot releases the action"
+    );
+    core.stopDaemonSync({ disconnect: true });
+    host.shared.set("keep.daemonStatus", { status: "connected" });
+    core.mutateState((d) => {
+      d.threads["tb-1e-dorm"].unloaded = true;
+    });
+    assert.equal(await core.resumeThread("tb-1e-dorm"), true, "a new explicit resume works after reconciliation");
+
+    core.clearToast();
+    core.mutateState((d) => {
+      d.threads["tb-1e-dorm"].unloaded = true;
+    });
+    snapshotAvailable = false;
+    failResume = true;
+    const beforeFailure = resumeCalls;
+    const beforeSnapshotAttempts = snapshotAttempts;
+    assert.equal(await core.resumeThread("tb-1e-dorm"), false);
+    await flushAsync();
+    assert.equal(snapshotAttempts, beforeSnapshotAttempts + 1, "transient reconcile attempted to read a snapshot");
+    assert.equal(core.getState().threads["tb-1e-dorm"].checkingResult, true, "failed read preserves the marker");
+    assert.equal(core.getState().ui.toast, null, "failed read is not a result disagreement");
+    assert.equal(await core.resumeThread("tb-1e-dorm"), false, "pending transient result cannot be resent");
+    assert.equal(resumeCalls, beforeFailure + 1);
+    snapshotAvailable = true;
+    core.startDaemonSync(transientCx2);
+    await flushAsync();
+    assert.equal(Boolean(core.getState().threads["tb-1e-dorm"].resuming), false);
+    assert.equal(core.getState().threads["tb-1e-dorm"].unloaded, false);
+    assert.equal(core.getState().ui.toast, null, "new owner reconciles the matching snapshot without a toast");
+    assert.equal(resumeCalls, beforeFailure + 1);
+    core.stopDaemonSync({ disconnect: true });
     scope2.close();
     console.log("PASS 1E-c: transient remount does not clear a handed-off resume");
   } finally {

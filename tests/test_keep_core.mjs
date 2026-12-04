@@ -4172,9 +4172,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         params.settled
       ) {
         if (failMode === "hold")
-          await new Promise((resolve) => {
-            releaseHeldSettle = resolve;
-          });
+          return (
+            (await new Promise((resolve) => {
+              releaseHeldSettle = resolve;
+            })) ?? { ok: true }
+          );
         if (failMode === "timeout") await new Promise(() => {});
       }
       return { ok: true };
@@ -4414,6 +4416,39 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.equal(coreOutbox.getState().ui.toast?.message ?? null, settled ? null : "Result unknown — check");
       assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]], "the mutation is never resent");
     }
+
+    coreOutbox.clearToast();
+    failMode = "hold";
+    seenMethods.length = 0;
+    coreOutbox.settleThread(laneA);
+    await nextTurn();
+    assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]]);
+    coreOutbox.stopDaemonSync({ disconnect: true });
+    await nextTurn();
+    assert.equal(coreOutbox.getState().threads[laneA].settled, true, "owner close preserves projected Settle");
+    assert.equal(coreOutbox.getState().ui.checkingResult, true, "teardown delivery loss remains unknown");
+    assert.equal(coreOutbox.getState().ui.toast, null, "a handed-off action was not dropped before sending");
+    releaseHeldSettle();
+    failMode = "ok";
+    coreOutbox.startDaemonSync();
+    await nextTurn();
+    host._activeWsPush?.(remoteSnapshot(true));
+    await nextTurn();
+    assert.equal(coreOutbox.getState().ui.checkingResult, false);
+    assert.equal(coreOutbox.getState().ui.toast, null);
+    assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]], "replacement owner does not resend");
+
+    host._activeWsPush?.(remoteSnapshot(false));
+    await nextTurn();
+    failMode = "hold";
+    coreOutbox.settleThread(laneA);
+    await nextTurn();
+    coreOutbox.stopDaemonSync({ disconnect: false });
+    releaseHeldSettle({ thread: { id: "lane-a", settled: true } });
+    await nextTurn();
+    assert.equal(host.shared.get("keep.state").threads[laneA].settled, true, "late ack applies across owner tokens");
+    assert.equal(host.shared.get("keep.rpcOutbox").length, 0, "late ack releases the retained flight");
+    assert.equal(coreOutbox.getState().ui.toast, null);
 
     unbindSync();
   } finally {

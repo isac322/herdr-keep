@@ -2172,7 +2172,14 @@ function handOffLifecycleAction(entry: ActionEntry, delegated: boolean): string 
     : null;
   const now = Date.now();
   const id = queued?.id || nextActionId(now);
-  const active = { ...queued, ...entry, id, createdAt: queued?.createdAt ?? now, phase: "handed-off" };
+  const active = {
+    ...queued,
+    ...entry,
+    id,
+    createdAt: queued?.createdAt ?? now,
+    phase: "handed-off",
+    owner: _daemonSyncOwner ? _headerSlotId : null,
+  };
   writeActionFlight(queued ? flight.map((item) => (item === queued ? active : item)) : [...flight, active]);
   return id;
 }
@@ -2357,6 +2364,7 @@ interface OutboxEntry {
   projectRemove: boolean;
   dedupeKey: string | null;
   phase?: "handed-off" | "sent-unknown";
+  owner?: string | null;
 }
 
 function readRpcOutbox(): OutboxEntry[] {
@@ -2449,7 +2457,9 @@ function outboxScopeCore(entry: OutboxEntry): string {
 function markOutboxPhase(entryId: string, phase: "handed-off" | "sent-unknown"): void {
   setShared(
     OUTBOX_SHARED_KEY,
-    readRpcOutbox().map((item) => (item.id === entryId ? { ...item, phase } : item))
+    readRpcOutbox().map((item) =>
+      item.id === entryId ? { ...item, phase, owner: phase === "handed-off" ? _headerSlotId : item.owner } : item
+    )
   );
 }
 
@@ -2664,12 +2674,12 @@ async function dispatchOutboxEntry(
   markOutboxPhase(entry.id, "handed-off");
   try {
     const res = await client.request(entry.method, entry.params, MUTATION_RPC_OPTIONS);
-    if (token !== _outboxFlushToken) return false;
+    if (!readRpcOutbox().some((item) => item.id === entry.id)) return false;
     applyOutboxRpcResult(entry, res);
     removeOutboxEntryById(entry.id);
     return true;
   } catch (error) {
-    if (token !== _outboxFlushToken) return false;
+    if (!readRpcOutbox().some((item) => item.id === entry.id)) return false;
     const err = error as MutationRpcError | null;
     const silent = SILENT_OUTBOX_METHODS.has(entry.method) || SILENT_DROP_OUTBOX_ERR_CODES.has(err?.code || "");
     if (rpcNotWritten(err)) {
@@ -2682,10 +2692,19 @@ async function dispatchOutboxEntry(
       removeOutboxEntryById(entry.id);
       if (!silent) {
         showToast(formatDaemonError(err, outboxMachine(entry)));
-        syncSnapshotFromDaemon(cx).catch(() => {});
+        if (_daemonSyncOwner) syncSnapshotFromDaemon(token === _outboxFlushToken ? cx : null).catch(() => {});
       }
     }
     return false;
+  } finally {
+    if (token !== _outboxFlushToken && shared(HEADER_OWNER_SHARED_KEY)) {
+      if (_daemonSyncOwner) flushDaemonRpcOutbox().catch(() => {});
+      else {
+        try {
+          run("keep-header.flush_outbox");
+        } catch {}
+      }
+    }
   }
 }
 let _outboxWakePending = false;
@@ -4212,6 +4231,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
 }
 
 export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } = {}): void {
+  const ownerClosing = disconnect && _daemonSyncOwner;
   _daemonSyncOwner = false;
   if (_liveCoalesceCancel) {
     _liveCoalesceCancel();
@@ -4229,20 +4249,28 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _lastWrittenStateRev = 0;
   setShared(HEADER_OWNER_SHARED_KEY, null);
   const flight = readActionFlight();
-  const queue = readRpcOutbox();
   const unsent = [...readRpcActions(), ...flight.filter((entry) => !entry.phase)];
-  const abandoned =
-    flight.some((entry) => entry.phase) ||
-    queue.some((entry) => entry.phase && !SILENT_OUTBOX_METHODS.has(entry.method));
   setShared(ACTION_QUEUE_SHARED_KEY, []);
-  writeActionFlight([]);
-  if (queue.some((entry) => entry.phase))
-    setShared(
-      OUTBOX_SHARED_KEY,
-      queue.filter((entry) => !entry.phase)
-    );
+  const losingReply = (phase: OutboxEntry["phase"], owner?: string | null): boolean =>
+    phase === "handed-off" && owner === _headerSlotId;
+  writeActionFlight(
+    flight
+      .filter((entry) => entry.phase)
+      .map((entry) =>
+        ownerClosing && losingReply(entry.phase, entry.owner) ? { ...entry, phase: "sent-unknown" } : entry
+      )
+  );
+  if (ownerClosing) {
+    // The next owner must be able to reconcile even if this isolate never receives the disconnect.
+    const queue = readRpcOutbox();
+    if (queue.some((entry) => losingReply(entry.phase, entry.owner))) {
+      setShared(
+        OUTBOX_SHARED_KEY,
+        queue.map((entry) => (losingReply(entry.phase, entry.owner) ? { ...entry, phase: "sent-unknown" } : entry))
+      );
+    }
+  }
   if (unsent.length) toastNotSent(unsent);
-  else if (abandoned) showToast(t("toast.resultUnknown"));
   clearOutboxReconcile();
   _cancelToastTimer?.();
   _cancelToastTimer = null;
@@ -7909,13 +7937,7 @@ async function callLifecycleMutation(
       if (_daemonSyncOwner) {
         scheduleOutboxReconcile();
       } else {
-        void requestResultSnapshot(entry.machine).then(() => {
-          endActionFlightMatching((item) => {
-            if (item.id !== id) return false;
-            showToast(t("toast.resultUnknown"));
-            return true;
-          });
-        });
+        void requestResultSnapshot(entry.machine);
       }
     } else {
       showToast(formatDaemonError(err, entry.machine));

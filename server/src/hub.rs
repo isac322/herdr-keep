@@ -47,7 +47,7 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -158,11 +158,50 @@ impl RpcErr {
     }
 }
 
-type PeerRpcRequest = (
-    String,
-    DomainRequest,
-    oneshot::Sender<Result<Value, RpcErr>>,
-);
+type PeerRpcReply = oneshot::Sender<Result<Value, RpcErr>>;
+
+struct PeerRpcRequest {
+    id: String,
+    req: DomainRequest,
+    reply: PeerRpcReply,
+    delivery: Arc<PeerDelivery>,
+}
+
+const PEER_QUEUED: u8 = 0;
+const PEER_HANDED_OFF: u8 = 1;
+const PEER_WITHDRAWN: u8 = 2;
+
+struct PeerDelivery {
+    deadline: tokio::time::Instant,
+    phase: AtomicU8,
+}
+
+impl PeerDelivery {
+    fn try_handoff(&self) -> bool {
+        tokio::time::Instant::now() < self.deadline
+            && self
+                .phase
+                .compare_exchange(
+                    PEER_QUEUED,
+                    PEER_HANDED_OFF,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+
+    fn withdraw(&self) -> bool {
+        self.phase.swap(PEER_WITHDRAWN, Ordering::Relaxed) == PEER_HANDED_OFF
+    }
+}
+
+struct WithdrawPeerRequest<'a>(&'a PeerDelivery);
+
+impl Drop for WithdrawPeerRequest<'_> {
+    fn drop(&mut self) {
+        self.0.withdraw();
+    }
+}
 
 #[derive(Clone, Default)]
 struct PeerStateEntry {
@@ -3261,30 +3300,73 @@ async fn exchange_peer_request(
     req: DomainRequest,
     wait_timeout: Duration,
 ) -> Result<Value, RpcErr> {
-    let (tx, rx) = oneshot::channel();
-    req_tx
-        .send((id, req, tx))
-        .await
-        .map_err(|_| RpcErr::new("target_offline", "Peer request channel closed"))?;
-    // After admission the peer loop may already have handed the frame to the SSH writer.
-    tokio::time::timeout(wait_timeout, rx)
-        .await
-        .map_err(|_| RpcErr::new("timeout", "Remote peer request timed out"))?
-        .map_err(|_| RpcErr::new("disconnected", "Remote peer dropped response"))?
+    let delivery = Arc::new(PeerDelivery {
+        deadline: tokio::time::Instant::now() + wait_timeout,
+        phase: AtomicU8::new(PEER_QUEUED),
+    });
+    let _withdraw_on_drop = WithdrawPeerRequest(&delivery);
+    let (reply, rx) = oneshot::channel();
+    let exchange = async {
+        req_tx
+            .send(PeerRpcRequest {
+                id,
+                req,
+                reply,
+                delivery: Arc::clone(&delivery),
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    };
+    let result = tokio::time::timeout_at(delivery.deadline, exchange).await;
+    match result {
+        Ok(Ok(reply)) => reply,
+        _ if !delivery.withdraw() => Err(RpcErr::new(
+            "target_offline",
+            "Peer request did not reach the writer",
+        )),
+        Err(_) => Err(RpcErr::new("timeout", "Remote peer request timed out")),
+        Ok(Err(())) => Err(RpcErr::new("disconnected", "Remote peer dropped response")),
+    }
 }
 
-fn fail_pending_peer_requests(
-    pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>>,
-    msg: &str,
-) {
+async fn hand_off_peer_request(
+    request: PeerRpcRequest,
+    out_tx: &mpsc::Sender<String>,
+    frame: String,
+    pending: &mut HashMap<String, PeerRpcReply>,
+) -> bool {
+    let PeerRpcRequest {
+        id,
+        mut reply,
+        delivery,
+        ..
+    } = request;
+    let permit = tokio::select! {
+        _ = reply.closed() => return true,
+        permit = out_tx.reserve() => permit,
+    };
+    let Ok(permit) = permit else {
+        let _ = reply.send(Err(RpcErr::new("target_offline", "Peer writer closed")));
+        return false;
+    };
+    // The timeout and the writer compete for ownership only once a write slot is available.
+    if !reply.is_closed() && delivery.try_handoff() {
+        permit.send(frame);
+        pending.insert(id, reply);
+    }
+    true
+}
+
+fn fail_pending_peer_requests(pending: HashMap<String, PeerRpcReply>, msg: &str) {
     for (_, tx) in pending {
         let _ = tx.send(Err(RpcErr::new("disconnected", msg)));
     }
 }
 
 fn drain_queued_peer_requests(req_rx: &mut mpsc::Receiver<PeerRpcRequest>, code: &str, msg: &str) {
-    while let Ok((_, _, tx)) = req_rx.try_recv() {
-        let _ = tx.send(Err(RpcErr::new(code, msg)));
+    while let Ok(request) = req_rx.try_recv() {
+        let _ = request.reply.send(Err(RpcErr::new(code, msg)));
     }
 }
 
@@ -4009,7 +4091,7 @@ async fn run_ssh_peer_loop(
         let _ = out_tx.send(init_line).await;
 
         const REMOTE_LIVE_THROTTLE: Duration = Duration::from_millis(200);
-        let mut pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>> = HashMap::new();
+        let mut pending: HashMap<String, PeerRpcReply> = HashMap::new();
         let mut synced_initial = false;
         let mut sync_started_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
         let mut buffered_patches: Vec<(i64, String, String, Value)> = Vec::new();
@@ -4055,28 +4137,23 @@ async fn run_ssh_peer_loop(
                         }
                     }
                 }
-                Some((id, req, tx)) = req_rx.recv() => {
-                    if tx.is_closed() {
+                Some(request) = req_rx.recv() => {
+                    if request.reply.is_closed() {
                         continue;
                     }
                     if pending.len() >= 128 {
                         pending.retain(|_, t| !t.is_closed());
                     }
                     let Some(codec) = codec_for(negotiated).or_else(|| codec_for(1)) else {
-                        let _ = tx.send(Err(RpcErr::new("internal_error", "Missing wire codec")));
+                        let _ = request.reply.send(Err(RpcErr::new("internal_error", "Missing wire codec")));
                         continue;
                     };
-                    let (method, params) = codec.encode_request(&req);
-                    let frame = json!({ "type": "req", "id": id, "method": method, "params": params });
+                    let (method, params) = codec.encode_request(&request.req);
+                    let frame = json!({ "type": "req", "id": request.id, "method": method, "params": params });
                     let mut out = serde_json::to_string(&frame).unwrap_or_default();
                     out.push('\n');
-                    let Ok(permit) = out_tx.reserve().await else {
-                        let _ = tx.send(Err(RpcErr::new("target_offline", "Peer writer closed")));
+                    if !hand_off_peer_request(request, &out_tx, out, &mut pending).await {
                         break;
-                    };
-                    if !tx.is_closed() {
-                        permit.send(out);
-                        pending.insert(id, tx);
                     }
                 }
                 msg_opt = in_rx.recv() => {
@@ -4401,8 +4478,8 @@ async fn run_ssh_peer_loop(
     }
 
     req_rx.close();
-    while let Some((_, _, tx)) = req_rx.recv().await {
-        let _ = tx.send(Err(RpcErr::new(
+    while let Some(request) = req_rx.recv().await {
+        let _ = request.reply.send(Err(RpcErr::new(
             "target_offline",
             "Peer connection loop stopped",
         )));
@@ -5434,6 +5511,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_request_deadline_before_writer_is_not_sent() {
+        let (req_tx, mut req_rx) = mpsc::channel(1);
+        let err = exchange_peer_request(
+            &req_tx,
+            "queued".into(),
+            peer_snapshot_request(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "target_offline");
+        let request = req_rx.try_recv().unwrap();
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        let mut pending = HashMap::new();
+        assert!(hand_off_peer_request(request, &out_tx, "expired".into(), &mut pending).await);
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn peer_request_cancelled_before_writer_is_not_written() {
+        let (req_tx, mut req_rx) = mpsc::channel(1);
+        let mut exchange = Box::pin(exchange_peer_request(
+            &req_tx,
+            "cancelled".into(),
+            peer_snapshot_request(),
+            Duration::from_secs(1),
+        ));
+        assert!(futures_util::poll!(&mut exchange).is_pending());
+        let request = req_rx.try_recv().unwrap();
+        drop(exchange);
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        let mut pending = HashMap::new();
+        assert!(hand_off_peer_request(request, &out_tx, "cancelled".into(), &mut pending).await);
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn peer_request_deadline_while_writer_is_full_is_not_sent() {
+        let (req_tx, mut req_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        out_tx.send("busy".to_string()).await.unwrap();
+        let (result, ()) = tokio::join!(
+            exchange_peer_request(
+                &req_tx,
+                "blocked".into(),
+                peer_snapshot_request(),
+                Duration::from_millis(30)
+            ),
+            async {
+                let request = req_rx.recv().await.unwrap();
+                let mut pending = HashMap::new();
+                assert!(
+                    hand_off_peer_request(request, &out_tx, "blocked".into(), &mut pending).await
+                );
+                assert_eq!(out_rx.try_recv().unwrap(), "busy");
+                assert!(out_rx.try_recv().is_err());
+            }
+        );
+        assert_eq!(result.unwrap_err().code, "target_offline");
+    }
+
+    #[tokio::test]
     async fn peer_request_handed_to_writer_reports_unknown_delivery() {
         for (fail, expected) in [
             ("timeout", "timeout"),
@@ -5447,20 +5586,24 @@ mod tests {
                     "written".into(),
                     peer_snapshot_request(),
                     if fail == "timeout" {
-                        Duration::ZERO
+                        Duration::from_millis(100)
                     } else {
                         Duration::from_secs(1)
                     }
                 ),
                 async {
-                    let (id, _, mut tx) = req_rx.recv().await.unwrap();
+                    let request = req_rx.recv().await.unwrap();
+                    let (out_tx, mut out_rx) = mpsc::channel(1);
+                    let mut pending = HashMap::new();
+                    assert!(
+                        hand_off_peer_request(request, &out_tx, "written".into(), &mut pending)
+                            .await
+                    );
+                    assert_eq!(out_rx.try_recv().unwrap(), "written");
                     match fail {
-                        "timeout" => tx.closed().await,
-                        "disconnect" => fail_pending_peer_requests(
-                            HashMap::from([(id, tx)]),
-                            "Peer disconnected",
-                        ),
-                        _ => drop(tx),
+                        "timeout" => pending.get_mut("written").unwrap().closed().await,
+                        "disconnect" => fail_pending_peer_requests(pending, "Peer disconnected"),
+                        _ => drop(pending),
                     }
                 }
             );
