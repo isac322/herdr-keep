@@ -13,6 +13,7 @@ import {
   theme,
   run,
   machines,
+  terminals,
   settings as hostSettings,
 } from "herdr";
 import type { FolderWatch } from "herdr";
@@ -83,14 +84,21 @@ function childPath(dir: string, name: string): string {
 
 /**
  * Whether dragging file rows into terminals is safe. The daemon routes machines named `local`
- * or `all` to this computer (#41). While such a peer exists, a listing, a shown terminal, or a
- * workspace can pair this computer's paths with that peer's name in ways the panel can't see,
- * so file drag stays off until the routing tells the two apart.
+ * or `all` to this computer (#41). While such a peer is connected, a listing, a shown terminal,
+ * or a workspace can pair this computer's paths with that peer's name in ways the panel can't
+ * see, so file drag stays off until the routing tells the two apart. `machines()` omits
+ * temporary peers, so live terminal addresses (`machine/terminal`) are checked as well.
  */
 function fileDragSafe(): boolean {
-  return !machines().some((m) => {
-    const name = (m.name || "").trim();
-    return name === "local" || name === "all";
+  const aliased = (name: string | null | undefined): boolean => {
+    const n = (name || "").trim();
+    return n === "local" || n === "all";
+  };
+  if (machines().some((m) => aliased(m.name))) return false;
+  return !terminals().some((t) => {
+    const address = typeof t.address === "string" ? t.address : "";
+    const slash = address.indexOf("/");
+    return slash > 0 && aliased(address.slice(0, slash));
   });
 }
 
@@ -547,6 +555,7 @@ export default class KeepFiles extends View {
 
     const { cwd, on } = this.activeLoc();
     const k = rootKeyFor(on, cwd);
+    const dragSafe = fileDragSafe();
     if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
       this.wasVisible = true;
       this._pendingRootKey = k;
@@ -718,7 +727,7 @@ export default class KeepFiles extends View {
                             h_flex()
                               // The source is part of the identity, so a press on an old row never drags a new listing's path.
                               .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
-                              .when(fileDragSafe(), (el) =>
+                              .when(dragSafe, (el) =>
                                 el.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
                               )
                               .w_full()

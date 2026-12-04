@@ -3095,6 +3095,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       );
     }
     host.machines = savedMachines;
+    // Temporary peers are missing from machines() but their terminals are live.
+    const savedTerminals = host.terminals;
+    host.terminals = [...savedTerminals, { address: "local/t9", status: "idle" }];
+    tree = view.render(cx);
+    assert.equal(
+      findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
+      undefined,
+      "a live terminal on a temporary `local` peer also disables drag"
+    );
+    host.terminals = savedTerminals;
     tree = view.render(cx);
     assert.ok(
       findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
