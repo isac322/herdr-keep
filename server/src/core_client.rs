@@ -327,6 +327,29 @@ impl std::fmt::Display for DocSetError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreScopedRpcError {
+    CoreMismatch {
+        expected: String,
+        actual: Option<String>,
+    },
+    Transport(String),
+    Protocol(String),
+}
+
+impl std::fmt::Display for CoreScopedRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CoreMismatch { expected, actual } => write!(
+                f,
+                "herdr-core identity mismatch (expected {expected}, got {:?})",
+                actual.as_deref()
+            ),
+            Self::Transport(msg) | Self::Protocol(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocUpdateError {
     Definitive(String),
     Uncertain {
@@ -481,6 +504,18 @@ fn title_words(title: &str) -> Vec<String> {
     words
 }
 
+enum ScopedCallError {
+    CoreMismatch {
+        expected: String,
+        actual: Option<String>,
+    },
+    Transport(String),
+    Protocol {
+        core_id: Option<String>,
+        message: String,
+    },
+}
+
 enum RpcCallError {
     Transport(String),
     Protocol(String),
@@ -502,6 +537,13 @@ struct RpcConn {
 }
 
 impl RpcConn {
+    fn core_id(&self) -> Option<&str> {
+        self.hello_res
+            .pointer("/core/id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
     async fn connect(sock_path: &Path) -> Result<Self, String> {
         let stream = tokio::time::timeout(CORE_CONNECT_TIMEOUT, connect_local(sock_path))
             .await
@@ -719,7 +761,17 @@ impl CoreClient {
         *self.snapshot.write().await = Arc::new(next);
     }
 
-    async fn call_rpc_detailed(&self, method: &str, params: Value) -> Result<Value, RpcCallError> {
+    #[cfg(test)]
+    pub(crate) async fn reset_rpc_conn_for_test(&self) {
+        *self.rpc_conn.lock().await = None;
+    }
+
+    async fn call_rpc_with_core_check(
+        &self,
+        expected_core_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<(Option<String>, Value), ScopedCallError> {
         let span = tracing::info_span!("core_client.call_rpc", rpc.method = method);
         async move {
             let mut guard = self.rpc_conn.lock().await;
@@ -729,33 +781,83 @@ impl CoreClient {
                 Some(c) => c,
                 None => RpcConn::connect(&self.sock_path)
                     .await
-                    .map_err(RpcCallError::Transport)?,
+                    .map_err(ScopedCallError::Transport)?,
             };
+            let conn_cid = conn.core_id().map(str::to_string);
+            if let Some(expected) = expected_core_id {
+                if conn_cid.as_deref() != Some(expected) {
+                    *guard = Some(conn);
+                    return Err(ScopedCallError::CoreMismatch {
+                        expected: expected.to_string(),
+                        actual: conn_cid,
+                    });
+                }
+            }
             match conn.call(method, params.clone()).await {
                 Ok(val) => {
                     *guard = Some(conn);
-                    Ok(val)
+                    Ok((conn_cid, val))
                 }
-                Err(RpcCallError::Protocol(msg)) => {
+                Err(RpcCallError::Protocol(message)) => {
                     *guard = Some(conn);
-                    Err(RpcCallError::Protocol(msg))
+                    Err(ScopedCallError::Protocol {
+                        core_id: conn_cid,
+                        message,
+                    })
                 }
                 Err(RpcCallError::Transport(msg)) => {
                     drop(conn);
                     if !is_idempotent_core_rpc(method) {
-                        return Err(RpcCallError::Transport(msg));
+                        return Err(ScopedCallError::Transport(msg));
                     }
                     let mut fresh = RpcConn::connect(&self.sock_path)
                         .await
-                        .map_err(RpcCallError::Transport)?;
-                    let val = fresh.call(method, params).await?;
-                    *guard = Some(fresh);
-                    Ok(val)
+                        .map_err(ScopedCallError::Transport)?;
+                    let fresh_cid = fresh.core_id().map(str::to_string);
+                    if let Some(expected) = expected_core_id {
+                        if fresh_cid.as_deref() != Some(expected) {
+                            *guard = Some(fresh);
+                            return Err(ScopedCallError::CoreMismatch {
+                                expected: expected.to_string(),
+                                actual: fresh_cid,
+                            });
+                        }
+                    }
+                    match fresh.call(method, params).await {
+                        Ok(val) => {
+                            *guard = Some(fresh);
+                            Ok((fresh_cid, val))
+                        }
+                        Err(RpcCallError::Protocol(message)) => {
+                            *guard = Some(fresh);
+                            Err(ScopedCallError::Protocol {
+                                core_id: fresh_cid,
+                                message,
+                            })
+                        }
+                        Err(RpcCallError::Transport(err_msg)) => {
+                            Err(ScopedCallError::Transport(err_msg))
+                        }
+                    }
                 }
             }
         }
         .instrument(span)
         .await
+    }
+
+    async fn call_rpc_detailed(&self, method: &str, params: Value) -> Result<Value, RpcCallError> {
+        match self.call_rpc_with_core_check(None, method, params).await {
+            Ok((_, val)) => Ok(val),
+            Err(ScopedCallError::Transport(msg)) => Err(RpcCallError::Transport(msg)),
+            Err(ScopedCallError::Protocol { message, .. }) => Err(RpcCallError::Protocol(message)),
+            Err(ScopedCallError::CoreMismatch { expected, actual }) => {
+                Err(RpcCallError::Transport(format!(
+                    "herdr-core identity mismatch (expected {expected}, got {:?})",
+                    actual.as_deref()
+                )))
+            }
+        }
     }
 
     pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -1005,17 +1107,63 @@ impl CoreClient {
         }
     }
 
-    pub async fn referenced_doc_terminals_with_version(
+    pub async fn referenced_doc_terminals_with_core(
+        &self,
+        expected_core_id: Option<&str>,
+    ) -> Result<
+        (
+            Option<String>,
+            Option<u64>,
+            std::collections::HashSet<String>,
+        ),
+        CoreScopedRpcError,
+    > {
+        match self
+            .call_rpc_with_core_check(expected_core_id, "doc.get", json!({ "name": "herdr-app" }))
+            .await
+        {
+            Ok((conn_cid, res)) => {
+                let Some(val) = res.get("value").filter(|v| !v.is_null()).cloned() else {
+                    return Ok((conn_cid, None, std::collections::HashSet::new()));
+                };
+                let ver = res.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+                let (_, panes) = parse_herdr_app_doc(&val);
+                Ok((
+                    conn_cid,
+                    Some(ver),
+                    panes.into_iter().filter_map(|p| p.terminal).collect(),
+                ))
+            }
+            Err(ScopedCallError::Protocol { core_id, message }) => {
+                let low = message.to_ascii_lowercase();
+                if low.contains("not found")
+                    || low.contains("not_found")
+                    || low.contains("does not exist")
+                    || low.contains("unknown doc")
+                    || low.contains("no such doc")
+                    || low.contains("missing")
+                {
+                    Ok((core_id, None, std::collections::HashSet::new()))
+                } else {
+                    Err(CoreScopedRpcError::Protocol(message))
+                }
+            }
+            Err(ScopedCallError::CoreMismatch { expected, actual }) => {
+                Err(CoreScopedRpcError::CoreMismatch { expected, actual })
+            }
+            Err(ScopedCallError::Transport(msg)) => Err(CoreScopedRpcError::Transport(msg)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn referenced_doc_terminals_with_version(
         &self,
     ) -> Result<(Option<u64>, std::collections::HashSet<String>), String> {
-        let Some((val, ver)) = self.doc_get_raw("herdr-app").await? else {
-            return Ok((None, std::collections::HashSet::new()));
-        };
-        let (_, panes) = parse_herdr_app_doc(&val);
-        Ok((
-            Some(ver),
-            panes.into_iter().filter_map(|p| p.terminal).collect(),
-        ))
+        let (_, ver, set) = self
+            .referenced_doc_terminals_with_core(None)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((ver, set))
     }
 
     pub async fn update_herdr_app_doc<F, R>(&self, mutator: F) -> Result<R, String>
@@ -1249,9 +1397,29 @@ impl CoreClient {
     }
 
     pub async fn kill_terminal(&self, terminal: &str) -> Result<(), String> {
-        let _ = self
-            .call_rpc("terminal.kill", json!({ "terminal": terminal }))
-            .await?;
+        self.kill_terminal_for_core(terminal, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn kill_terminal_for_core(
+        &self,
+        terminal: &str,
+        expected_core_id: Option<&str>,
+    ) -> Result<(), CoreScopedRpcError> {
+        self.call_rpc_with_core_check(
+            expected_core_id,
+            "terminal.kill",
+            json!({ "terminal": terminal }),
+        )
+        .await
+        .map_err(|e| match e {
+            ScopedCallError::CoreMismatch { expected, actual } => {
+                CoreScopedRpcError::CoreMismatch { expected, actual }
+            }
+            ScopedCallError::Transport(msg) => CoreScopedRpcError::Transport(msg),
+            ScopedCallError::Protocol { message, .. } => CoreScopedRpcError::Protocol(message),
+        })?;
         {
             let mut guard = self.snapshot.write().await;
             if let Some(entry) = Arc::make_mut(&mut *guard).terminals.get_mut(terminal) {
@@ -1295,9 +1463,29 @@ impl CoreClient {
     }
 
     pub async fn rm_terminal(&self, terminal: &str) -> Result<(), String> {
-        let _ = self
-            .call_rpc("terminal.rm", json!({ "terminal": terminal }))
-            .await?;
+        self.rm_terminal_for_core(terminal, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn rm_terminal_for_core(
+        &self,
+        terminal: &str,
+        expected_core_id: Option<&str>,
+    ) -> Result<(), CoreScopedRpcError> {
+        self.call_rpc_with_core_check(
+            expected_core_id,
+            "terminal.rm",
+            json!({ "terminal": terminal }),
+        )
+        .await
+        .map_err(|e| match e {
+            ScopedCallError::CoreMismatch { expected, actual } => {
+                CoreScopedRpcError::CoreMismatch { expected, actual }
+            }
+            ScopedCallError::Transport(msg) => CoreScopedRpcError::Transport(msg),
+            ScopedCallError::Protocol { message, .. } => CoreScopedRpcError::Protocol(message),
+        })?;
         {
             let mut guard = self.snapshot.write().await;
             Arc::make_mut(&mut *guard).terminals.remove(terminal);
@@ -2858,6 +3046,8 @@ pub(crate) mod test_mock {
         pub fail_on_run_call: Option<usize>,
         pub force_next_doc_set_conflict: bool,
         pub fail_rm_terminals: HashMap<String, String>,
+        pub hello_core_id: String,
+        pub drop_conn_on_kill_then_core_id: Option<String>,
         run_call_count: usize,
     }
 
@@ -2894,6 +3084,8 @@ pub(crate) mod test_mock {
                 fail_on_run_call: None,
                 force_next_doc_set_conflict: false,
                 fail_rm_terminals: HashMap::new(),
+                hello_core_id: "core-test".into(),
+                drop_conn_on_kill_then_core_id: None,
                 run_call_count: 0,
             }));
             let st_loop = Arc::clone(&state);
@@ -2904,7 +3096,7 @@ pub(crate) mod test_mock {
                         let (r, mut w) = split_server(stream);
                         let mut br = BufReader::new(r);
                         let mut line = String::new();
-                        while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        'conn_loop: while br.read_line(&mut line).await.unwrap_or(0) > 0 {
                             let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
                                 line.clear();
                                 continue;
@@ -2923,7 +3115,7 @@ pub(crate) mod test_mock {
                                 guard.calls.push((method.clone(), params.clone()));
                                 match method.as_str() {
                                     "hello" => Ok(
-                                        json!({ "core": { "id": "core-test", "name": "qa-mock" } }),
+                                        json!({ "core": { "id": guard.hello_core_id, "name": "qa-mock" } }),
                                     ),
                                     "machine.list" => Ok(json!({ "machines": guard.machines })),
                                     "terminal.list" => Ok(json!({
@@ -3007,6 +3199,13 @@ pub(crate) mod test_mock {
                                     }
                                     "terminal.read" => Ok(json!({ "text": "line 1\nline 2\n" })),
                                     "terminal.kill" => {
+                                        if let Some(next_cid) =
+                                            guard.drop_conn_on_kill_then_core_id.take()
+                                        {
+                                            guard.hello_core_id = next_cid;
+                                            drop(guard);
+                                            break 'conn_loop;
+                                        }
                                         let addr = params
                                             .get("terminal")
                                             .and_then(|v| v.as_str())

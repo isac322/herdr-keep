@@ -1,7 +1,7 @@
 use crate::config::home_dir;
 use crate::core_client::{
-    is_shell_program, terminal_program_is_shell, CoreClient, CorePane, CoreSnapshot, CoreSpace,
-    CoreTab, CoreTerminal, TerminalRunOpts,
+    is_shell_program, terminal_program_is_shell, CoreClient, CorePane, CoreScopedRpcError,
+    CoreSnapshot, CoreSpace, CoreTab, CoreTerminal, TerminalRunOpts,
 };
 use crate::domain::path::{canonical_folder_key, expand_tilde_nonempty};
 pub use crate::domain::path::{is_home_folder, is_scratch_folder, normalize_folder};
@@ -3475,27 +3475,60 @@ fn is_terminal_absent_err(err: &str) -> bool {
         || lower.contains("already removed")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrphanRmOutcome {
+    Confirmed,
+    Failed,
+    CoreMismatch,
+}
+
 async fn kill_and_rm_terminal_confirmed(
     core_client: &CoreClient,
     snap: Option<&CoreSnapshot>,
     tid: &str,
-) -> bool {
+    expected_core_id: Option<&str>,
+) -> OrphanRmOutcome {
     let already_finished = snap
         .and_then(|s| s.terminals.get(tid))
         .is_some_and(|t| t.term_state == "finished");
     if !already_finished {
-        let _ = core_client.kill_terminal(tid).await;
+        if let Err(CoreScopedRpcError::CoreMismatch { expected, actual }) = core_client
+            .kill_terminal_for_core(tid, expected_core_id)
+            .await
+        {
+            tracing::warn!(
+                tid,
+                expected,
+                ?actual,
+                "herdr-core identity changed before orphan terminal.kill; retaining for matching Core"
+            );
+            return OrphanRmOutcome::CoreMismatch;
+        }
     }
-    match core_client.rm_terminal(tid).await {
-        Ok(()) => true,
-        Err(e) if is_terminal_absent_err(&e) => true,
-        Err(e) => {
+    match core_client
+        .rm_terminal_for_core(tid, expected_core_id)
+        .await
+    {
+        Ok(()) => OrphanRmOutcome::Confirmed,
+        Err(CoreScopedRpcError::Protocol(e)) if is_terminal_absent_err(&e) => {
+            OrphanRmOutcome::Confirmed
+        }
+        Err(CoreScopedRpcError::CoreMismatch { expected, actual }) => {
+            tracing::warn!(
+                tid,
+                expected,
+                ?actual,
+                "herdr-core identity changed before orphan terminal.rm; retaining for matching Core"
+            );
+            OrphanRmOutcome::CoreMismatch
+        }
+        Err(CoreScopedRpcError::Transport(e) | CoreScopedRpcError::Protocol(e)) => {
             tracing::warn!(
                 tid,
                 error = %e,
                 "orphan terminal.rm failed; retaining for retry"
             );
-            false
+            OrphanRmOutcome::Failed
         }
     }
 }
@@ -3504,11 +3537,17 @@ async fn kill_and_rm_terminals_returning_failed(
     core_client: &CoreClient,
     snap: Option<&CoreSnapshot>,
     tids: &[String],
+    expected_core_id: Option<&str>,
 ) -> Vec<String> {
     let mut failed = Vec::new();
-    for tid in tids {
-        if !kill_and_rm_terminal_confirmed(core_client, snap, tid).await {
-            failed.push(tid.clone());
+    for (idx, tid) in tids.iter().enumerate() {
+        match kill_and_rm_terminal_confirmed(core_client, snap, tid, expected_core_id).await {
+            OrphanRmOutcome::Confirmed => {}
+            OrphanRmOutcome::Failed => failed.push(tid.clone()),
+            OrphanRmOutcome::CoreMismatch => {
+                failed.extend(tids[idx..].iter().cloned());
+                break;
+            }
         }
     }
     failed
@@ -3546,70 +3585,67 @@ async fn cleanup_spawned_after_doc_update_err(
         return;
     }
     let snap = core_client.snapshot().await;
+    let doc_res = core_client
+        .referenced_doc_terminals_with_core(snap.core_id.as_deref())
+        .await;
     match err {
-        crate::core_client::DocUpdateError::Definitive(_) => {
-            match core_client.referenced_doc_terminals_with_version().await {
-                Ok((_, referenced)) => {
-                    let orphaned: Vec<String> = spawned_tids
-                        .iter()
-                        .filter(|tid| !referenced.contains(tid.as_str()))
-                        .cloned()
-                        .collect();
-                    if !orphaned.is_empty() {
-                        let failed = kill_and_rm_terminals_returning_failed(
-                            core_client,
-                            Some(&snap),
-                            &orphaned,
-                        )
-                        .await;
-                        persist_deferred_orphan_cleanup(
-                            store,
-                            core_client,
-                            None,
-                            snap.core_id.clone(),
-                            failed,
-                        );
-                    }
-                }
-                Err(doc_err) => {
-                    tracing::warn!(
-                        tab_id,
-                        %doc_err,
-                        "retaining spawned terminals for retry because authoritative doc could not be read"
-                    );
-                    persist_deferred_orphan_cleanup(
-                        store,
-                        core_client,
-                        None,
-                        snap.core_id.clone(),
-                        spawned_tids.to_vec(),
-                    );
-                }
-            }
-        }
-        crate::core_client::DocUpdateError::Uncertain {
-            pre_write_version, ..
-        } => match core_client.referenced_doc_terminals_with_version().await {
-            Ok((Some(observed_ver), referenced)) if observed_ver > *pre_write_version => {
+        crate::core_client::DocUpdateError::Definitive(_) => match doc_res {
+            Ok((conn_cid, _, referenced)) => {
+                let owner_cid = snap.core_id.clone().or(conn_cid);
                 let orphaned: Vec<String> = spawned_tids
                     .iter()
                     .filter(|tid| !referenced.contains(tid.as_str()))
                     .cloned()
                     .collect();
                 if !orphaned.is_empty() {
-                    let failed =
-                        kill_and_rm_terminals_returning_failed(core_client, Some(&snap), &orphaned)
-                            .await;
-                    persist_deferred_orphan_cleanup(
-                        store,
+                    let failed = kill_and_rm_terminals_returning_failed(
                         core_client,
-                        None,
-                        snap.core_id.clone(),
-                        failed,
-                    );
+                        Some(&snap),
+                        &orphaned,
+                        owner_cid.as_deref(),
+                    )
+                    .await;
+                    persist_deferred_orphan_cleanup(store, core_client, None, owner_cid, failed);
                 }
             }
-            Ok((observed_ver, referenced)) => {
+            Err(doc_err) => {
+                tracing::warn!(
+                    tab_id,
+                    %doc_err,
+                    "retaining spawned terminals for retry because authoritative doc could not be read"
+                );
+                persist_deferred_orphan_cleanup(
+                    store,
+                    core_client,
+                    None,
+                    snap.core_id.clone(),
+                    spawned_tids.to_vec(),
+                );
+            }
+        },
+        crate::core_client::DocUpdateError::Uncertain {
+            pre_write_version, ..
+        } => match doc_res {
+            Ok((conn_cid, Some(observed_ver), referenced)) if observed_ver > *pre_write_version => {
+                let owner_cid = snap.core_id.clone().or(conn_cid);
+                let orphaned: Vec<String> = spawned_tids
+                    .iter()
+                    .filter(|tid| !referenced.contains(tid.as_str()))
+                    .cloned()
+                    .collect();
+                if !orphaned.is_empty() {
+                    let failed = kill_and_rm_terminals_returning_failed(
+                        core_client,
+                        Some(&snap),
+                        &orphaned,
+                        owner_cid.as_deref(),
+                    )
+                    .await;
+                    persist_deferred_orphan_cleanup(store, core_client, None, owner_cid, failed);
+                }
+            }
+            Ok((conn_cid, observed_ver, referenced)) => {
+                let owner_cid = snap.core_id.clone().or(conn_cid);
                 let remaining: Vec<String> = spawned_tids
                     .iter()
                     .filter(|tid| !referenced.contains(tid.as_str()))
@@ -3626,7 +3662,7 @@ async fn cleanup_spawned_after_doc_update_err(
                         store,
                         core_client,
                         Some(*pre_write_version),
-                        snap.core_id.clone(),
+                        owner_cid,
                         remaining,
                     );
                 }
@@ -3669,19 +3705,18 @@ pub(crate) async fn flush_deferred_orphan_cleanups_batch(
         return OrphanFlushOutcome::Idle;
     }
     let snap = core_client.snapshot().await;
-    let has_matching = entries
-        .iter()
-        .any(|e| e.core_id.is_none() || e.core_id == snap.core_id);
-    if !has_matching {
+    if snap.core_id.is_some()
+        && !entries
+            .iter()
+            .any(|e| e.core_id.is_none() || e.core_id == snap.core_id)
+    {
         return OrphanFlushOutcome::PendingWait;
     }
-    let Ok((observed_ver, referenced)) = core_client.referenced_doc_terminals_with_version().await
+    let Ok((live_core_id, observed_ver, referenced)) =
+        core_client.referenced_doc_terminals_with_core(None).await
     else {
         return OrphanFlushOutcome::PendingWait;
     };
-    if core_client.snapshot().await.core_id != snap.core_id {
-        return OrphanFlushOutcome::PendingWait;
-    }
 
     let mut resolved: HashSet<(Option<String>, String)> = HashSet::new();
     let mut failed: HashSet<(Option<String>, String)> = HashSet::new();
@@ -3690,9 +3725,10 @@ pub(crate) async fn flush_deferred_orphan_cleanups_batch(
     let mut hit_batch_cap = false;
 
     'entries: for entry in entries {
-        if entry.core_id.is_some() && entry.core_id != snap.core_id {
+        if entry.core_id.is_some() && entry.core_id != live_core_id {
             continue;
         }
+        let target_core_id = entry.core_id.as_deref().or(live_core_id.as_deref());
         let version_definitive = match entry.min_version {
             None => true,
             Some(min_ver) => observed_ver.is_some_and(|v| v > min_ver),
@@ -3713,16 +3749,21 @@ pub(crate) async fn flush_deferred_orphan_cleanups_batch(
                 hit_batch_cap = true;
                 continue;
             }
-            if core_client.snapshot().await.core_id != snap.core_id {
-                hit_batch_cap = false;
-                break 'entries;
-            }
             attempted += 1;
             seen_attempted.insert(key.clone());
-            if kill_and_rm_terminal_confirmed(core_client, Some(&snap), &tid).await {
-                resolved.insert(key);
-            } else {
-                failed.insert(key);
+            match kill_and_rm_terminal_confirmed(core_client, Some(&snap), &tid, target_core_id)
+                .await
+            {
+                OrphanRmOutcome::Confirmed => {
+                    resolved.insert(key);
+                }
+                OrphanRmOutcome::Failed => {
+                    failed.insert(key);
+                }
+                OrphanRmOutcome::CoreMismatch => {
+                    hit_batch_cap = false;
+                    break 'entries;
+                }
             }
         }
     }
@@ -8240,5 +8281,73 @@ mod tests {
             == OrphanFlushOutcome::MoreReady
         {}
         assert!(!reopened.has_deferred_orphan_cleanups());
+    }
+
+    #[tokio::test]
+    async fn deferred_orphan_cleanup_mid_kill_core_swap_keeps_entry_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [] }),
+            vec![json!({
+                "address": "t-swap",
+                "status": "idle",
+                "term_state": "running",
+                "title": "claude",
+                "cwd": "/tmp"
+            })],
+        );
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.hello_core_id = "core-a".into();
+            // Even if Core B would report "terminal not found" for Core A's terminal, rm must
+            // never be sent to Core B after terminal.kill drops and reconnects to Core B.
+            st.fail_rm_terminals
+                .insert("t-swap".into(), "terminal not found".into());
+            st.drop_conn_on_kill_then_core_id = Some("core-b".into());
+        }
+        // Snapshot still says core-a (simulating subscription lag across socket swap).
+        core_client
+            .set_snapshot_for_test(CoreSnapshot {
+                connected: true,
+                core_id: Some("core-a".into()),
+                ..Default::default()
+            })
+            .await;
+
+        store
+            .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                min_version: None,
+                core_id: Some("core-a".into()),
+                tids: vec!["t-swap".into()],
+            })
+            .unwrap();
+
+        let outcome = flush_deferred_orphan_cleanups_batch(&store, &core_client, 4).await;
+        assert_eq!(outcome, OrphanFlushOutcome::PendingWait);
+        assert!(
+            store.has_deferred_orphan_cleanups(),
+            "Core A's entry must remain queued when terminal.rm reconnects to Core B"
+        );
+        let calls = mock.state.lock().unwrap().calls.clone();
+        assert!(
+            !calls.iter().any(|(m, _)| m == "terminal.rm"),
+            "terminal.rm must NOT be issued against Core B connection: {calls:?}"
+        );
+
+        // Once Core A is reachable again on a fresh connection, cleanup proceeds and clears entry.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.hello_core_id = "core-a".into();
+            st.fail_rm_terminals.clear();
+        }
+        core_client.reset_rpc_conn_for_test().await;
+        assert_eq!(
+            flush_deferred_orphan_cleanups_batch(&store, &core_client, 4).await,
+            OrphanFlushOutcome::Idle
+        );
+        assert!(!store.has_deferred_orphan_cleanups());
+        assert!(!mock.state.lock().unwrap().terminals.contains_key("t-swap"));
     }
 }
