@@ -6961,23 +6961,6 @@ export function resolveSubtabChildren(
   for (const p of allPanes) {
     if (p?.terminal) paneTermByAddr.set(p.terminal, p);
   }
-  const exactTabPanes = allPanes.filter((p) => p && p.tab === sTabId);
-  const tabPanes =
-    exactTabPanes.length > 0
-      ? exactTabPanes
-      : allPanes.filter(
-          (p) =>
-            p &&
-            normalizeTabId(p.tab) === normTab &&
-            (tabMachine
-              ? String(p.tab || "").startsWith(`${tabMachine}/`) || !String(p.tab || "").includes("/")
-              : !String(p.tab || "").includes("/"))
-        );
-  if (tabPanes.length === 0) return out;
-
-  const tabPaneTerms = new Set<string>(tabPanes.map((p) => p.terminal).filter(Boolean));
-  const parentCwd = String(tabPanes.find((p) => p?.cwd)?.cwd || "").trim();
-  const normParentCwd = normalizeFolderPath(parentCwd).replace(/\/+$/, "");
 
   const termMatchesMachine = (tm: any, targetMachine: string | null): boolean => {
     const addr = String(tm?.address || "").trim();
@@ -6989,6 +6972,35 @@ export function resolveSubtabChildren(
     }
     return tmSlash <= 0 && (tm.machine == null || tm.machine === "");
   };
+
+  const paneMatchesMachine = (p: any, targetMachine: string | null): boolean => {
+    const pTab = String(p?.tab || "");
+    const pPane = String(p?.pane || "");
+    const pTerm = String(p?.terminal || "");
+    if (targetMachine) {
+      if (
+        pTab.startsWith(`${targetMachine}/`) ||
+        pPane.startsWith(`${targetMachine}/`) ||
+        pTerm.startsWith(`${targetMachine}/`)
+      ) {
+        return true;
+      }
+      const tm = pTerm ? termByAddr.get(pTerm) : null;
+      return Boolean(tm && termMatchesMachine(tm, targetMachine));
+    }
+    return !pTab.includes("/") && !pPane.includes("/") && !pTerm.includes("/");
+  };
+
+  const exactTabPanes = allPanes.filter((p) => p && p.tab === sTabId);
+  const tabPanes =
+    exactTabPanes.length > 0
+      ? exactTabPanes
+      : allPanes.filter((p) => p && normalizeTabId(p.tab) === normTab && paneMatchesMachine(p, tabMachine));
+  if (tabPanes.length === 0) return out;
+
+  const tabPaneTerms = new Set<string>(tabPanes.map((p) => p.terminal).filter(Boolean));
+  const parentCwd = String(tabPanes.find((p) => p?.cwd)?.cwd || "").trim();
+  const normParentCwd = normalizeFolderPath(parentCwd).replace(/\/+$/, "");
 
   const belongsToTab = (tm: any): boolean => {
     const addr = String(tm?.address || "").trim();
@@ -7116,12 +7128,12 @@ export function resolveFocusedTab(
     allSpaces.find((x) => x.active) ||
     null;
   const normFocusTab = f?.tab ? normalizeTabId(f.tab) : "";
-  let tab =
-    (f?.tab ? spaceTabs.find((tb: any) => tb.id === f.tab) : null) ||
-    (f?.tab ? allSpaces.flatMap((x) => x.tabs || []).find((tb: any) => tb.id === f.tab) : null) ||
-    null;
+  let tab = f?.tab ? spaceTabs.find((tb: any) => tb.id === f.tab) || null : null;
   if (!tab && f?.tab && focusSpace && !String(f.tab).includes("/")) {
     tab = spaceTabs.find((tb: any) => normalizeTabId(tb.id) === normFocusTab) || null;
+  }
+  if (!tab && f?.tab) {
+    tab = allSpaces.flatMap((x) => x.tabs || []).find((tb: any) => tb.id === f.tab) || null;
   }
   if (!tab && activeSpace) {
     tab = activeSpace.tabs?.find((tb: any) => tb.active) || null;
@@ -7503,15 +7515,15 @@ export function anyCleanupRuleActive(settings: KeepSettings | null | undefined):
 // =========================================================================
 
 function getTabMachine(tabId: string): string | null {
+  if (typeof tabId === "string") {
+    const idx = tabId.indexOf("/");
+    if (idx > 0) return tabId.slice(0, idx);
+  }
   const sp = spaces().find((s) => s.tabs?.some((t) => t.id === tabId)) as any;
   if (sp?.machine) return sp.machine;
   const st = getState();
   const fromMeta = lookupThreadMeta(st.threads, tabId)?.snapshot?.machine ?? sp?.machine ?? null;
   if (fromMeta) return fromMeta;
-  if (typeof tabId === "string") {
-    const idx = tabId.indexOf("/");
-    if (idx > 0) return tabId.slice(0, idx);
-  }
   return null;
 }
 
@@ -7930,22 +7942,21 @@ export function requestSettleThread(
 }
 
 function resolveChildRpcTarget(tabId: string): { machine: string | null; rpcTabId: string } {
-  const explicitMachine = getTabMachine(tabId);
-  if (explicitMachine) {
-    const exactMeta = getState().threads[tabId];
-    const matched = exactMeta && getTabMachine(exactMeta.id) === explicitMachine ? exactMeta : null;
-    const targetKey = matched?.id || tabId;
+  const slash = typeof tabId === "string" ? tabId.indexOf("/") : -1;
+  if (slash > 0) {
+    const prefixMachine = tabId.slice(0, slash);
     return {
-      machine: explicitMachine,
-      rpcTabId: wireTabIdForMachine(targetKey, explicitMachine),
+      machine: prefixMachine,
+      rpcTabId: wireTabIdForMachine(tabId, prefixMachine),
     };
   }
-  const existing = lookupThreadMeta(getState().threads, tabId) || getState().threads[tabId];
-  const metaKey = existing?.id || tabId;
-  const machine = getTabMachine(metaKey);
+  const sp = spaces().find((s) => s.tabs?.some((t) => t.id === tabId)) as any;
+  const exactMeta = getState().threads[tabId];
+  const machine = sp?.machine ?? exactMeta?.snapshot?.machine ?? null;
+  const targetKey = exactMeta?.id || tabId;
   return {
     machine,
-    rpcTabId: wireTabIdForMachine(metaKey, machine),
+    rpcTabId: wireTabIdForMachine(targetKey, machine),
   };
 }
 
@@ -7965,15 +7976,16 @@ export async function killChild(
 ): Promise<boolean> {
   if (!tabId || !address) return false;
   const { machine, rpcTabId } = resolveChildRpcTarget(tabId);
-  const wireAddress = childWireAddress(tabId, address, machine);
+  const scopedAddress = machine && !address.includes("/") ? remoteScopedTabKey(machine, address) : address;
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
       kind: "kill_child",
       tabId,
-      address: wireAddress,
-      dedupeKey: `kill_child:${tabId}:${address}`,
+      address: scopedAddress,
+      dedupeKey: `kill_child:${tabId}:${scopedAddress}`,
     });
   }
+  const wireAddress = childWireAddress(tabId, scopedAddress, machine);
   return Boolean(await sendDaemonRpc((c) => c.killChild(rpcTabId, wireAddress, resolveDaemonTarget(machine))));
 }
 
@@ -7985,30 +7997,30 @@ export async function detachChild(
 ): Promise<boolean> {
   if (!tabId || !address) return false;
   const { machine, rpcTabId } = resolveChildRpcTarget(tabId);
+  const scopedAddress = machine && !address.includes("/") ? remoteScopedTabKey(machine, address) : address;
   if (!internalOpts?._delegatedFromUi && !spaceId) {
     const allSpaces = spaces();
     const parentSpace = allSpaces.find((sp) => sp.tabs?.some((tab) => tab.id === tabId));
     const child: ChildAgentRef = resolveSubtabChildren(tabId).find(
-      (c: ChildAgentRef) => c?.address === address || c?.wireAddress === address
+      (c: ChildAgentRef) => c?.address === scopedAddress || c?.wireAddress === scopedAddress || c?.address === address
     );
     const childSpace = findProjectSpace(child?.cwd, child?.machine ?? machine ?? null, allSpaces);
     if (!childSpace || childSpace.id === parentSpace?.id) {
-      const scopedAddr = machine && !address.includes("/") ? remoteScopedTabKey(machine, address) : address;
-      run("terminal.keep", { terminal: scopedAddr, place: "tab" });
+      run("terminal.keep", { terminal: scopedAddress, place: "tab" });
       return true;
     }
     spaceId = childSpace.id;
   }
-  const wireAddress = childWireAddress(tabId, address, machine);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
       kind: "detach_child",
       tabId,
-      address: wireAddress,
+      address: scopedAddress,
       spaceId,
-      dedupeKey: `detach_child:${tabId}:${address}`,
+      dedupeKey: `detach_child:${tabId}:${scopedAddress}`,
     });
   }
+  const wireAddress = childWireAddress(tabId, scopedAddress, machine);
   return Boolean(
     await sendDaemonRpc((c) => c.detachChild(rpcTabId, wireAddress, spaceId, resolveDaemonTarget(machine)))
   );

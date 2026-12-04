@@ -9041,7 +9041,41 @@ console.log(
     clickElement(treeUnequal, "subtabs-scroll-right");
     assert.equal(subView.scroll.scrollToCalls.at(-1), 5, "stepScroll(1) jumps directly to first clipped tab index 5");
 
-    // Single oversized child hides dead step chevrons
+    // Horizontal wheel timer uses retained ViewScope AsyncContext (not expired event c2)
+    let subNotifyCalls = 0;
+    const origSubNotify = subCx.notify;
+    subCx.notify = () => {
+      subNotifyCalls++;
+      return origSubNotify?.();
+    };
+    const expiredWheelCx = {
+      ...subCx,
+      notify() {
+        throw new Error("horizontal wheel refresh must not invoke expired event Context");
+      },
+    };
+    const stripUnequal = findById(treeUnequal, "keep-subtabs-strip")?.node;
+    stripUnequal._meta.handlers.scroll_wheel({ delta: { x: -24, y: 0 }, delta_lines: { x: 0, y: 0 } }, expiredWheelCx);
+    subView.scroll._mockOffset = { x: 220, y: 0 };
+    await flushAsync();
+    assert.ok(
+      subNotifyCalls >= 1,
+      "horizontal wheel refresh notifies via retained ViewScope without throwing on expired c2"
+    );
+    subCx.notify = origSubNotify;
+
+    // Removing children drops measured extent immediately even while _mockContentSize is still stale from previous layout
+    const fullTerminals = [...host.terminals];
+    host.terminals = [fullTerminals[0], fullTerminals[1], fullTerminals[2]];
+    subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeReduced = subView.render(subCx);
+    assert.equal(
+      findById(treeReduced, "subtabs-overflow-ctrls")?.node ?? null,
+      null,
+      "removing children drops overflow controls on the same render despite stale _mockContentSize"
+    );
+
+    // Single oversized child hides dead step chevrons and keeps native horizontal scrollbar
     host.terminals = [
       { address: "mbp/t-lead", state: "running", status: "idle", cwd: "/work/repo" },
       {
@@ -9067,11 +9101,18 @@ console.log(
     subView.scroll._mockContentSize = { width: 420, height: 34 };
     subView.scroll._mockViewportSize = { width: 200, height: 34 };
     subView.scroll._mockOffset = { x: 0, y: 0 };
+    const treeSingleInit = subView.render(subCx);
+    findById(treeSingleInit, "subtab-child-0")?.node?._meta?.handlers?.size_change({ width: 420, height: 34 }, subCx);
     const treeSingle = subView.render(subCx);
     assert.equal(
       findById(treeSingle, "subtabs-overflow-ctrls")?.node ?? null,
       null,
       "single oversized child omits dead step chevrons"
+    );
+    const singleStripProps = findById(treeSingle, "keep-subtabs-strip")?.node?._meta?.props || {};
+    assert.ok(
+      "overflow_x_scrollbar" in singleStripProps,
+      "single oversized child retains draggable horizontal scrollbar"
     );
     const singleTexts = collectText(treeSingle);
     assert.ok(singleTexts.includes("very-long-single-child-tab"), "single child name renders");

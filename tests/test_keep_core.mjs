@@ -6490,18 +6490,30 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
 
     // 5) syncHostChrome resolves bare focused().tab against active remote space ("tb-rem" -> "mbp/tb-rem")
+    // even when another local space ALSO owns a bare tab named "tb-rem"
+    host.spaces = [
+      ...host.spaces,
+      {
+        id: "sp-local-collision",
+        name: "local",
+        folder: "/tmp/local",
+        machine: null,
+        active: false,
+        tabs: [{ id: "tb-rem", name: "Local Tab", active: true }],
+      },
+    ];
     host.focused = { space: "mbp/sp-rem", tab: "tb-rem", pane: "mbp/p1", shown: null };
     host.layout.children[2].hidden = true;
     host.runs.length = 0;
     core.syncHostChrome();
     assert.ok(
       host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "sub-tabs"),
-      "syncHostChrome maps bare focused().tab to scoped peer tab ID"
+      "syncHostChrome maps bare focused().tab to scoped peer tab ID over colliding local tab"
     );
 
-    // 6) resolveSubtabChildren("mbp/tb-rem") never adopts a bare local ancestor or bare local terminal
+    // 6) resolveSubtabChildren("mbp/tb-rem") never adopts a bare local pane or local ancestor
+    // Remove exact "mbp/tb-rem" pane so only the bare local pane "tb-rem" remains
     host.panes = [
-      { tab: "mbp/tb-rem", pane: "mbp/p1", terminal: "mbp/t-lead", cwd: "/work/repo", focused: true },
       { tab: "tb-rem", pane: "p-local-decoy", terminal: "t-local-parent", cwd: "/tmp/local" },
       { tab: "mbp/tb-other", pane: "mbp/p2", terminal: "mbp/t-other", cwd: "/work/repo" },
     ];
@@ -6510,15 +6522,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       { address: "mbp/t-foreign-child", parent: "t-local-parent", name: "foreign", state: "running", cwd: "/tmp" }
     );
     const strictChildren = core.resolveSubtabChildren("mbp/tb-rem");
-    assert.equal(strictChildren.length, 6, "remote tab ignores bare local ancestor matches");
-    assert.ok(
-      !strictChildren.some((c) => c.address === "mbp/t-foreign-child"),
-      "foreign child linked only via local bare parent is excluded"
+    assert.equal(
+      strictChildren.length,
+      0,
+      "remote tab with missing peer pane never falls back to bare local pane or local ancestor"
     );
 
-    // 7) killChild / detachChild stay scoped to explicit remote tabId even when peer meta is absent & local bare tabId collides
+    // 7) killChild / detachChild stay scoped to explicit remote tabId when peer metadata is absent,
+    // remote space disappears, AND both bare local + another peer suffix-matching thread exist
     core.mutateState((d) => {
       if (d.machines["core-mbp"]?.threads) delete d.machines["core-mbp"].threads["tb-rem"];
+      delete d.threads["mbp/tb-rem"];
       d.threads["tb-rem"] = {
         id: "tb-rem",
         spaceId: "sp-local-collision",
@@ -6526,9 +6540,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         lastStatus: "idle",
         shelf: "active",
       };
+      d.threads["other/tb-rem"] = {
+        id: "other/tb-rem",
+        spaceId: "other/sp",
+        title: "Other Peer Collision",
+        lastStatus: "idle",
+        shelf: "active",
+        snapshot: { machine: "other" },
+      };
     });
     host.spaces = [
-      ...host.spaces,
+      { id: "sp-local-collision", name: "local", folder: "/tmp/local", machine: null, tabs: [{ id: "tb-rem" }] },
       { id: "mbp/sp-other", name: "wt-space", folder: "/work/repo/.worktrees/issue-173", machine: "mbp", tabs: [] },
     ];
     partSRpcCalls.length = 0;
@@ -6537,7 +6559,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(
       killCall?.params?.machine || killCall?.params?.target_core,
       "mbp",
-      "killChild keeps explicit remote machine despite local thread collision"
+      "killChild keeps explicit remote machine despite missing peer meta & colliding local/other threads"
     );
     assert.equal(killCall?.params?.tab_id, "tb-rem");
     assert.equal(killCall?.params?.terminal, "t-sub-1");
@@ -6548,11 +6570,28 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(
       detachCall?.params?.machine || detachCall?.params?.target_core,
       "mbp",
-      "detachChild keeps explicit remote machine despite local thread collision"
+      "detachChild keeps explicit remote machine despite missing peer meta & colliding local/other threads"
     );
     assert.equal(detachCall?.params?.tab_id, "tb-rem");
     assert.equal(detachCall?.params?.terminal, "t-sub-1");
     assert.equal(detachCall?.params?.space_id, "mbp/sp-other");
+
+    // Queued kill_child / detach_child via keep-header retain scoped child address until dispatch
+    core.stopDaemonSync({ disconnect: true });
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    host.shared.set("keep.daemonStatus", { status: "connected" });
+    host.shared.set("keep.rpcActions", []);
+    host.layout = { id: "root", children: [{ id: "header", hidden: false }] };
+    assert.equal(await core.killChild("mbp/tb-rem", "t-sub-1"), true);
+    assert.equal(await core.detachChild("mbp/tb-rem", "t-sub-1", "mbp/sp-other"), true);
+    const queued = host.shared.get("keep.rpcActions");
+    assert.equal(queued[0]?.kind, "kill_child");
+    assert.equal(queued[0]?.address, "mbp/t-sub-1", "queued kill_child retains scoped child address");
+    assert.equal(queued[1]?.kind, "detach_child");
+    assert.equal(queued[1]?.address, "mbp/t-sub-1", "queued detach_child retains scoped child address");
+    host.shared.set("keep.rpcActions", []);
+    host.shared.delete("keep.headerOwnerAlive");
+    host.shared.delete("keep.daemonStatus");
 
     console.log(
       "PASS Part S: remote live.updated peer fallback, resolveSubtabChildren fallback, showSubAgent qualification & syncHostChrome"

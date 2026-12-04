@@ -181,7 +181,7 @@ export default class KeepSubtabs extends View {
           allMeasured = false;
         }
       }
-      const contW = Math.max(rawContW, overrideContW || 0, allMeasured ? measuredTotalW : 0);
+      const contW = allMeasured ? measuredTotalW : Math.max(rawContW, overrideContW || 0);
       const fallbackAvgW = totalItems > 0 && contW > 0 ? contW / totalItems : 0;
       const bounds: Array<{ left: number; right: number }> = [];
       let cursorX = 0;
@@ -194,6 +194,7 @@ export default class KeepSubtabs extends View {
       const canScrollLeft = overflowing && offX > 1;
       const canScrollRight = overflowing && offX + viewW < contW - 1;
       const showStepCtrls = overflowing && totalItems > 1;
+      const showScrollbar = overflowing && !showStepCtrls;
       let estHidden = 0;
       if (overflowing) {
         if (allMeasured) {
@@ -203,12 +204,37 @@ export default class KeepSubtabs extends View {
           estHidden = Math.max(1, totalItems - Math.max(1, Math.floor((viewW / contW) * totalItems)));
         }
       }
-      const sig = `${showStepCtrls ? 1 : 0}:${estHidden}:${canScrollLeft ? 1 : 0}:${canScrollRight ? 1 : 0}`;
-      return { contW, viewW, offX, bounds, overflowing, showStepCtrls, canScrollLeft, canScrollRight, estHidden, sig };
+      const sig = `${showStepCtrls ? 1 : 0}:${showScrollbar ? 1 : 0}:${estHidden}:${canScrollLeft ? 1 : 0}:${canScrollRight ? 1 : 0}`;
+      return {
+        contW,
+        viewW,
+        offX,
+        bounds,
+        overflowing,
+        showStepCtrls,
+        showScrollbar,
+        canScrollLeft,
+        canScrollRight,
+        estHidden,
+        sig,
+      };
     };
 
     const ov = computeOverflowMetrics();
     this._lastOverflowSig = ov.sig;
+
+    const scheduleOverflowRefresh = (delayMs: number): void => {
+      if (!this._scope) return;
+      this._cancelWheelRefresh?.();
+      this._cancelWheelRefresh = this._scope.after(delayMs, () => {
+        this._cancelWheelRefresh = null;
+        const nextM = computeOverflowMetrics();
+        if (nextM.sig !== this._lastOverflowSig) {
+          this._lastOverflowSig = nextM.sig;
+          this._scope?.notify();
+        }
+      });
+    };
 
     const stepScroll = (dir: number, cxNotify?: Context | null): void => {
       if (!this.scroll || totalItems <= 1) return;
@@ -246,6 +272,7 @@ export default class KeepSubtabs extends View {
       this._wheelIdx = nextIdx;
       this.scroll.scroll_to_item(nextIdx);
       cxNotify?.notify?.();
+      scheduleOverflowRefresh(16);
     };
 
     const notifyIfOverflowChanged = (szWidth: number | null, c2: Context): void => {
@@ -304,14 +331,15 @@ export default class KeepSubtabs extends View {
       .child(mainAnchor)
       .child(div().id("subtabs-anchor-divider").flex_none().w(1).h(16).mx(6).bg(c.borderStrong))
       .child(
-        h_flex()
-          .id("keep-subtabs-strip")
+        (ov.showScrollbar
+          ? h_flex().id("keep-subtabs-strip").overflow_x_scrollbar()
+          : h_flex().id("keep-subtabs-strip").overflow_x_scroll()
+        )
           .flex_1()
           .min_w(0)
           .h_full()
           .gap(0)
           .items_center()
-          .overflow_x_scroll()
           .track_scroll(this.scroll!)
           .on_size_change(onStripSize)
           .on_scroll_wheel((ev, c2) => {
@@ -324,17 +352,7 @@ export default class KeepSubtabs extends View {
             if (!primary) return;
             const m = computeOverflowMetrics();
             if (Math.abs(dx) > Math.abs(dy) && m.contW > 0) {
-              if (m.overflowing && this._scope) {
-                this._cancelWheelRefresh?.();
-                this._cancelWheelRefresh = this._scope.after(
-                  32,
-                  () => {
-                    this._cancelWheelRefresh = null;
-                    notifyIfOverflowChanged(null, c2);
-                  },
-                  c2
-                );
-              }
+              if (m.overflowing) scheduleOverflowRefresh(32);
               return;
             }
             if (totalItems <= 1) return;
