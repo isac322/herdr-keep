@@ -844,13 +844,10 @@ class RollbackManager:
         failed_mod_dirs: set[Path] = set()
         failed_layout_rollback = False
         for key, kind, payload in [*first_pass, *second_pass]:
-            if (
-                kind == "absent"
-                and not (key.name == "mod.json" or key.parent.name == "layouts")
-                and (
-                    key.parent in failed_mod_dirs
-                    or (failed_layout_rollback and key.name in ("link.js", "keep_links.js"))
-                )
+            is_manifest = key.name == "mod.json" or key.parent.name == "layouts"
+            if not is_manifest and (
+                key.parent in failed_mod_dirs
+                or (failed_layout_rollback and key.parent.name == "keep-files")
             ):
                 continue
             try:

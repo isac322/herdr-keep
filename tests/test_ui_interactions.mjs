@@ -3520,6 +3520,40 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       "panel inside inactive ancestor stack must pass"
     );
     assert.equal(host.shared.get("keep.fileLinkRequest"), undefined);
+
+    // Herdr stack fallback selects first visible child when active points to a hidden or missing child.
+    host.layout = {
+      id: "root",
+      children: [
+        {
+          id: "outer-stack",
+          type: "stack",
+          active: "hidden-pane",
+          children: [
+            { id: "hidden-pane", hidden: true },
+            {
+              id: "panel",
+              hidden: false,
+              children: [
+                { id: "panel-body", type: "stack", children: [{ id: "files", content: { mod: "keep-files" } }] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    assert.equal(
+      await linkJs.handleLink(withPath("/w/src/fallback-hidden.ts")),
+      "handled",
+      "active pointing to hidden sibling falls back to first visible child containing files"
+    );
+    host.shared.delete("keep.fileLinkRequest");
+    host.layout.children[0].active = "missing-pane";
+    assert.equal(
+      await linkJs.handleLink(withPath("/w/src/fallback-missing.ts")),
+      "handled",
+      "active pointing to missing id falls back to first visible child containing files"
+    );
   } finally {
     host.layout = savedLayout;
     host.shared.delete("keep.fileLinkRequest");
@@ -3906,6 +3940,49 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         assert.equal(view.selectedFile, "note.txt ");
         assert.deepEqual(rpcReadsForSpace, [], "trailing-space filename bypasses trimming readMachineFile RPC");
         assert.equal(view.editorState?.opts?.value, "trailing-space-file\n");
+      } finally {
+        host.readTextFileImpl = savedReadImpl;
+        host.rpcHandler = realRpc;
+      }
+
+      // POSIX folder ending in trailing space (folder%20/) with sibling "folder" lists the exact folder & file under it.
+      const plainDir = `${tmpLinkDir}/folder`;
+      const spaceDir = `${tmpLinkDir}/folder `;
+      fs.mkdirSync(`${plainDir}/item.txt`, { recursive: true });
+      fs.writeFileSync(`${plainDir}/from-trimmed.txt`, "trimmed\n");
+      fs.mkdirSync(spaceDir, { recursive: true });
+      fs.writeFileSync(`${spaceDir}/from-spaced.txt`, "spaced\n");
+      fs.writeFileSync(`${spaceDir}/item.txt`, "inside-spaced-folder\n");
+      host.readTextFileImpl = async (p) => fs.readFileSync(p, "utf8");
+      host.rpcHandler = realRpc;
+      try {
+        host.shared.set("keep.fileLinkRequest", {
+          id: "req-folder-trailing-space",
+          at: Date.now(),
+          path: spaceDir,
+          machine: null,
+          dir: true,
+        });
+        view.render(cx);
+        await flushAsync();
+        await flushAsync();
+        assert.equal(view.cwd, spaceDir, "trailing-space folder click preserves trailing space in cwd");
+        assert.ok(view.entries.includes("from-spaced.txt"), "lists entries inside 'folder '");
+        assert.ok(!view.entries.includes("from-trimmed.txt"), "does not list entries from sibling 'folder'");
+
+        host.shared.set("keep.fileLinkRequest", {
+          id: "req-file-in-spaced-folder",
+          at: Date.now(),
+          path: `${spaceDir}/item.txt`,
+          machine: null,
+          line: 1,
+        });
+        view.render(cx);
+        await flushAsync();
+        await flushAsync();
+        assert.equal(view.cwd, spaceDir);
+        assert.equal(view.selectedFile, "item.txt", "file under 'folder ' is not misclassified as directory");
+        assert.equal(view.editorState?.opts?.value, "inside-spaced-folder\n");
       } finally {
         host.readTextFileImpl = savedReadImpl;
         host.rpcHandler = realRpc;

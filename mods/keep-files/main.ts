@@ -501,7 +501,7 @@ export default class KeepFiles extends View {
     let committed = false;
     await this._loader.run(
       async (isStale) => {
-        const res = await listMachineFiles(dir, on, { offset: 0, limit: FILES_PAGE_LIMIT });
+        const res = await listMachineFiles(dir, on, { offset: 0, limit: FILES_PAGE_LIMIT, exactPath: true });
         if (isStale() || this._closed) return null;
         committed = true;
         // Publish machine, directory and entries together so rows never pair one machine's paths with another's name.
@@ -544,6 +544,7 @@ export default class KeepFiles extends View {
         const res = await listMachineFiles(this.cwd, this.machine, {
           offset: this.entries.length,
           limit: FILES_PAGE_LIMIT,
+          exactPath: true,
         });
         if (isStale() || this._closed) return null;
         if (!res.error && Array.isArray(res.entries) && res.entries.length > 0) {

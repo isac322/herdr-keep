@@ -13,11 +13,16 @@ interface LayoutNode {
   children?: LayoutNode[];
 }
 
-function stackActiveChild(node: LayoutNode): LayoutNode | null {
-  const kids = node.children || [];
-  if (kids.length === 0) return null;
-  if (node.active) return kids.find((c) => c?.id === node.active) || null;
-  return kids[0] || null;
+function stackActiveChild(node: LayoutNode, allowTargetId?: string): LayoutNode | null {
+  const visible = (node.children || []).filter(
+    (c) => c && (c.hidden !== true || (allowTargetId && c.id === allowTargetId))
+  );
+  if (visible.length === 0) return null;
+  if (node.active) {
+    const matched = visible.find((c) => c.id === node.active);
+    if (matched) return matched;
+  }
+  return visible[0] || null;
 }
 
 function findVisibleNode(
@@ -29,7 +34,9 @@ function findVisibleNode(
   if (node.id === id) return allowTargetHidden || node.hidden !== true ? node : null;
   if (node.hidden === true) return null;
   const branch =
-    node.type === "stack" ? [stackActiveChild(node)].filter((c): c is LayoutNode => Boolean(c)) : node.children || [];
+    node.type === "stack"
+      ? [stackActiveChild(node, allowTargetHidden ? id : undefined)].filter((c): c is LayoutNode => Boolean(c))
+      : node.children || [];
   for (const child of branch) {
     const hit = findVisibleNode(child, id, allowTargetHidden);
     if (hit) return hit;
