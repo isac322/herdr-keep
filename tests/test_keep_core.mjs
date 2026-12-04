@@ -5415,6 +5415,26 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(shortErr?.isSlotAdmissionTimeout, true);
     assert.equal(slotClient.isConnected(), true, "slot admission timeout never drops healthy socket");
     await Promise.all(slowReqs);
+
+    // Also exercise the health ping itself hitting a WS slot admission timeout after an in-flight RPC expires
+    let healthPingErr = null;
+    const origPing = slotClient.ping.bind(slotClient);
+    slotClient.ping = (ms) =>
+      origPing(Math.min(ms, 40)).catch((err) => {
+        healthPingErr = err;
+        throw err;
+      });
+    const holdThree = Array.from({ length: 3 }, (_, i) => slotClient.request("slow.op", { i }, { timeoutMs: 1000 }));
+    const shortInflight = slotClient.request("slow.op", { short: true }, { timeoutMs: 25 }).catch((e) => e);
+    const queuedFifth = slotClient.request("slow.op", { fifth: true }, { timeoutMs: 1000 });
+    const inflightTimeoutErr = await shortInflight;
+    assert.equal(inflightTimeoutErr?.code, "timeout");
+    assert.notEqual(inflightTimeoutErr?.isSlotAdmissionTimeout, true);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(healthPingErr?.code, "timeout", "health ping times out in saturated WS queue");
+    assert.equal(healthPingErr?.isSlotAdmissionTimeout, true, "health ping carries isSlotAdmissionTimeout");
+    assert.equal(slotClient.isConnected(), true, "health ping slot timeout never invalidates healthy socket");
+    await Promise.all([...holdThree, queuedFifth]);
     await slotClient.disconnect();
   }
 

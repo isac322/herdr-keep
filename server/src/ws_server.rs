@@ -1281,9 +1281,8 @@ async fn handle_ws_conn(
         let mut ev_closed = ev_rx.is_none();
         let mut pong_closed = false;
         let schema_version = codec_ev.schema_version();
-        let mut ws_pace_until: Option<tokio::time::Instant> = None;
-        let mut ws_window_start: Option<tokio::time::Instant> = None;
-        let mut ws_window_frames: usize = 0;
+        let mut ws_sent_at: std::collections::VecDeque<tokio::time::Instant> =
+            std::collections::VecDeque::with_capacity(WS_MAX_BATCH_FRAMES);
 
         loop {
             batch.clear();
@@ -1296,6 +1295,19 @@ async fn handle_ws_conn(
             {
                 break;
             }
+            let now = tokio::time::Instant::now();
+            while ws_sent_at
+                .front()
+                .is_some_and(|&t| now.saturating_duration_since(t) >= WS_INTER_BATCH_PACE)
+            {
+                ws_sent_at.pop_front();
+            }
+            let remaining_budget = WS_MAX_BATCH_FRAMES.saturating_sub(ws_sent_at.len());
+            let ws_pace_until = if remaining_budget == 0 {
+                ws_sent_at.front().map(|&t| t + WS_INTER_BATCH_PACE)
+            } else {
+                None
+            };
             let pace_active = ws_pace_until.is_some();
             tokio::select! {
                 biased;
@@ -1341,9 +1353,6 @@ async fn handle_ws_conn(
                         None => std::future::pending().await,
                     }
                 }, if pace_active => {
-                    ws_pace_until = None;
-                    ws_window_start = None;
-                    ws_window_frames = 0;
                     continue;
                 }
                 res = out_rx.recv(), if !out_closed && !pace_active => {
@@ -1409,7 +1418,7 @@ async fn handle_ws_conn(
                     schema_version,
                     "ws.broadcast_lagged",
                     &cid_ev,
-                    WS_MAX_BATCH_FRAMES,
+                    remaining_budget,
                 );
 
                 let frames = batch.len() as i64;
@@ -1465,20 +1474,9 @@ async fn handle_ws_conn(
                     break;
                 }
                 if frames > 0 {
-                    let now = tokio::time::Instant::now();
-                    match ws_window_start {
-                        Some(start)
-                            if now.saturating_duration_since(start) < WS_INTER_BATCH_PACE =>
-                        {
-                            ws_window_frames = ws_window_frames.saturating_add(frames as usize);
-                        }
-                        _ => {
-                            ws_window_start = Some(now);
-                            ws_window_frames = frames as usize;
-                        }
-                    }
-                    if ws_window_frames >= WS_MAX_BATCH_FRAMES {
-                        ws_pace_until = Some(now + WS_INTER_BATCH_PACE);
+                    let sent_now = tokio::time::Instant::now();
+                    for _ in 0..frames {
+                        ws_sent_at.push_back(sent_now);
                     }
                 }
             }
@@ -2463,6 +2461,116 @@ mod tests {
         assert!(
             elapsed >= std::time::Duration::from_millis(100),
             "10 staggered partial events over WS must engage rolling 60ms window pacing (elapsed={elapsed:?})"
+        );
+
+        let _ = ws.close(None).await;
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn ws_server_sliding_window_never_exceeds_four_frames_across_boundaries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let tok = "ws-sliding-window-secret".to_string();
+        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = tok.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let hello = json!({
+            "type": "hello",
+            "id": "hw-sw",
+            "token": tok,
+            "client": {
+                "kind": "herdr-app",
+                "name": "ws-sw-test",
+                "version": "0.2.0",
+                "schema_version": 2,
+                "subscribe_events": true
+            }
+        });
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+
+        let core_id = hub.local_core_id().await;
+        let t_start = tokio::time::Instant::now();
+        for seq in 1..=3i64 {
+            let _ = hub.events.send(DomainEvent::StatePatch {
+                core_id: core_id.clone(),
+                machine: None,
+                seq,
+                kind: "upsert_thread".into(),
+                entity_id: format!("sw-{seq}"),
+                payload: json!({ "seq": seq }),
+            });
+        }
+
+        let mut timestamps = Vec::new();
+        let mut received_seqs = Vec::new();
+        while received_seqs.len() < 3 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .expect("timed out waiting for initial 3 WS events")
+                .expect("ws closed early")
+                .unwrap();
+            if let Message::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" && v["event"] == "state.patch" {
+                    timestamps.push(tokio::time::Instant::now());
+                    received_seqs.push(v["seq"].as_i64().unwrap());
+                }
+            }
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        for seq in 4..=11i64 {
+            let _ = hub.events.send(DomainEvent::StatePatch {
+                core_id: core_id.clone(),
+                machine: None,
+                seq,
+                kind: "upsert_thread".into(),
+                entity_id: format!("sw-{seq}"),
+                payload: json!({ "seq": seq }),
+            });
+        }
+
+        while received_seqs.len() < 11 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .expect("timed out waiting for sliding-window WS event")
+                .expect("ws closed early")
+                .unwrap();
+            if let Message::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" && v["event"] == "state.patch" {
+                    timestamps.push(tokio::time::Instant::now());
+                    received_seqs.push(v["seq"].as_i64().unwrap());
+                }
+            }
+        }
+        assert_eq!(received_seqs, (1..=11).collect::<Vec<_>>());
+        assert!(
+            timestamps[4].saturating_duration_since(t_start)
+                >= std::time::Duration::from_millis(55),
+            "5th frame must wait for 60ms sliding window expiry (elapsed={:?})",
+            timestamps[4].saturating_duration_since(t_start)
+        );
+        assert!(
+            timestamps[8].saturating_duration_since(t_start)
+                >= std::time::Duration::from_millis(110),
+            "9th frame must wait for second 60ms sliding window (elapsed={:?})",
+            timestamps[8].saturating_duration_since(t_start)
         );
 
         let _ = ws.close(None).await;

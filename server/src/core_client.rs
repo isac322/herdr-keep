@@ -2500,6 +2500,20 @@ pub(crate) mod test_mock {
                                         }
                                         Ok(json!({ "ok": true }))
                                     }
+                                    "terminal.keep" => {
+                                        let addr = params
+                                            .get("terminal")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let keep = params
+                                            .get("keep")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false);
+                                        if let Some(t) = guard.terminals.get_mut(addr) {
+                                            t["keep"] = json!(keep);
+                                        }
+                                        Ok(json!({ "ok": true }))
+                                    }
                                     _ => Ok(json!({ "ok": true })),
                                 }
                             };

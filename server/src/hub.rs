@@ -5650,7 +5650,7 @@ mod tests {
             vec![
                 json!({ "address": "t-parent", "status": "idle", "state": "live", "cwd": tmp.path().to_string_lossy() }),
                 json!({ "address": "t-orphan", "parent": "t-missing-parent", "status": "working", "state": "live", "cwd": tmp.path().to_string_lossy() }),
-                json!({ "address": "t-det", "parent": "t-parent", "status": "working", "state": "live", "cwd": tmp.path().to_string_lossy() }),
+                json!({ "address": "t-det", "parent": "t-parent", "status": "working", "state": "live", "keep": true, "cwd": tmp.path().to_string_lossy() }),
             ],
         );
         core_client.refresh_all().await.expect("refresh mock core");
@@ -5686,7 +5686,7 @@ mod tests {
         assert_eq!(orphan_err.code, "invalid_params");
         assert!(store.get_thread("tb-orphan").unwrap().is_some());
 
-        // Succeeds for detached child with live parent: removes tab from docs.json & deletes thread row.
+        // Succeeds for detached child with live parent: clears keep=false, removes tab from docs.json & deletes thread row.
         let ok_res = hub
             .execute_local_json(
                 codec2.as_ref(),
@@ -5700,6 +5700,10 @@ mod tests {
             .expect("valid reattach succeeds");
         assert_eq!(ok_res["reattached"], json!(true));
         assert!(store.get_thread("tb-det").unwrap().is_none());
+        assert_eq!(
+            mock.state.lock().unwrap().terminals["t-det"]["keep"],
+            json!(false)
+        );
         let doc_tabs = mock.state.lock().unwrap().doc["spaces"][0]["tabs"]
             .as_array()
             .unwrap()
