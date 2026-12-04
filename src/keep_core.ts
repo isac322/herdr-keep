@@ -7748,7 +7748,8 @@ export async function reattachThread(
     );
     return ok;
   } finally {
-    if (!ok && !internalOpts?._delegatedFromUi && parentKey) selectThread(tabId);
+    // The delegated runner also restores: the caller already moved to the parent.
+    if (!ok && parentKey) selectThread(tabId);
   }
 }
 

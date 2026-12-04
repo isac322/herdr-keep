@@ -2880,6 +2880,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       ["remote-a/tb-ra1", "remote-a/tb-rchild"],
       "failed re-attach goes back to the child tab"
     );
+    // The sync owner running a delegated re-attach restores the child too (the caller pre-selected the parent).
+    host.runs.length = 0;
+    await assert.rejects(core.reattachThread("remote-a/tb-rchild", { _delegatedFromUi: true }), /parent closed/);
+    assert.deepEqual(
+      host.runs.filter((r) => r.cmd === "tab.select").map((r) => r.args.id),
+      ["remote-a/tb-rchild"],
+      "delegated runner does not pre-select, but restores the child on failure"
+    );
     host.rpcHandler = prevRpc;
     host.spaces = [];
     host.panes = [];
