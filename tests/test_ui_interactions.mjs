@@ -279,15 +279,50 @@ class MockInputState {
   }
 }
 
+// herdr-app 0.1.17 decodes EditorState.new options strictly and has no live setters or blur().
+const LEGACY_EDITOR_OPTIONS = new Set([
+  "language",
+  "value",
+  "line_numbers",
+  "folding",
+  "readonly",
+  "soft_wrap",
+  "syntax",
+  "font_family",
+  "font_size",
+]);
+
 class MockEditorState {
+  static legacy = false;
   constructor(opts = {}) {
+    if (MockEditorState.legacy) {
+      for (const k of Object.keys(opts)) {
+        if (!LEGACY_EDITOR_OPTIONS.has(k)) throw new Error(`EditorState.new: unknown field \`${k}\``);
+      }
+      this.set_soft_wrap = undefined;
+      this.set_tab_size = undefined;
+      this.blur = undefined;
+    }
     stats.editorCreated++;
     this.opts = opts;
     this.released = false;
+    this.calls = [];
   }
   static new(opts) {
     if (inRender) throw new Error("EditorState.new() cannot be called during render");
     return new MockEditorState(opts);
+  }
+  set_soft_wrap(wrap) {
+    if (this.released) throw new Error("EditorState used after release");
+    this.calls.push(["set_soft_wrap", wrap]);
+  }
+  set_tab_size(size, hardTabs = false) {
+    if (this.released) throw new Error("EditorState used after release");
+    this.calls.push(["set_tab_size", size, hardTabs]);
+  }
+  blur() {
+    if (this.released) throw new Error("EditorState used after release");
+    this.calls.push(["blur"]);
   }
   release() {
     if (inRender) throw new Error("EditorState.release() cannot be called during render");
@@ -496,6 +531,7 @@ const gpuiBaseMock = {
   Input: { new: (s) => new MockElement("Input", { state: s }) },
   EditorState: MockEditorState,
   Editor: { new: (s) => new MockElement("Editor", { state: s }) },
+  TextView: { markdown: (id, markdown) => new MockElement("TextView", { id, markdown }) },
   ScrollHandle: MockScrollHandle,
   Scrollbar: { vertical: (id) => new MockElement("Scrollbar", { id }) },
   v_virtual_list: (id, count, rowH, keyFn, renderRange) => {
@@ -2956,13 +2992,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.rpcHandler = async () => ({ error: "remote read failed" });
     raceView.machine = "peer-a";
     raceView.cwd = "/srv/a";
-    raceView.rootKey = "peer-a::/srv/a";
+    raceView.rootKey = "@peer-a::/srv/a";
     const firstPromise = raceView.openPreview("same.ts", raceCx);
     await flushAsync();
     // User switches root & opens same filename before fallback 1 resolves
     raceView.machine = null;
     raceView.cwd = tmpFilesDir;
-    raceView.rootKey = `local::${tmpFilesDir}`;
+    raceView.rootKey = `::${tmpFilesDir}`;
     await raceView.openPreview("same.ts", raceCx);
     assert.ok(raceView.editorState, "new preview EditorState created");
     const preStaleCreated = stats.editorCreated;
@@ -2981,6 +3017,261 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.home = "/Users/tester";
     host.readTextFileImpl = async () => "line 1\nline 2";
     fs.rmSync(tmpFilesDir, { recursive: true, force: true });
+  }
+}
+
+// --- (8b) keep-files viewer: drag_paths rows, indent detection, soft wrap, Markdown, Escape focus return ---
+{
+  const repo = "/srv/repo";
+  const files = {
+    [`${repo}/a b.py`]: "def f():\n    if x:\n        return 1\n    return 2\n",
+    [`${repo}/tabs.go`]: "func f() {\n\tif x {\n\t\treturn\n\t}\n}\n",
+    [`${repo}/plain.txt`]: "no indentation here\n",
+    [`${repo}/deref.c`]:
+      '/*\n * Doc.\n *\n * More.\n */\nint g; /* inline\n * a\n * b\n */ // see /* not a block\nchar *u = "http://x"; /* real\n * c\n * d\n */\nvoid f(int *ptr) {\n    * ptr = 0;\n}\n',
+    [`${repo}/tmpl.js`]: "const s = `\n/* not a comment\n`;\nfunction f() {\n    return 1;\n}\n",
+    [`${repo}/README.md`]: "# Title\n\n![badge](https://example.com/b.svg)\n",
+    [`${repo}/huge.md`]: `# Big\n\n${"x".repeat(200001)}`,
+    // 70,000 Hangul syllables: under the limit in UTF-16 units, over it in UTF-8 bytes.
+    [`${repo}/hangul.md`]: `# 한글\n\n${"가".repeat(70000)}`,
+  };
+  const savedFolder = host.spaces[0].folder;
+  const savedPaneCwd = host.panes[0].cwd;
+  host.spaces[0].folder = repo;
+  host.panes[0].cwd = repo;
+  host.readTextFileImpl = async (p) => files[p] ?? null;
+  core.stopDaemonSync({ disconnect: true });
+  await flushAsync();
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "fs.files") {
+      return { cwd: repo, entries: ["docs/", "a b.py", "README.md"], total: 3, hasMore: false, partial: false };
+    }
+    return { error: "daemon read unavailable" };
+  };
+  const keyCx = () => makeCx();
+  // Values built inside the mod sandbox come from another realm; compare their JSON shape.
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  const pressEscape = (view, cx) => {
+    const body = findById(view.render(cx), "files-preview-body").node;
+    assert.ok(body?._meta?.handlers?.keydown, "preview body handles keys");
+    const kcx = keyCx();
+    body._meta.handlers.keydown({ key: "escape", keystroke: "escape", modifiers: {} }, kcx);
+    return kcx;
+  };
+  try {
+    resetLayout({ panelTab: "files" });
+    const { view, cx } = mountView("keep-files");
+    view.render(cx);
+    await flushAsync();
+    let tree = view.render(cx);
+
+    // File and folder rows are native drag sources carrying absolute paths and their machine.
+    assert.deepEqual(plain(findById(tree, `files-row-:${repo}/a b.py`).node._meta.props.drag_paths), [
+      [`${repo}/a b.py`],
+      { on: null },
+    ]);
+    assert.deepEqual(plain(findById(tree, `files-row-:${repo}/docs/`).node._meta.props.drag_paths), [
+      [`${repo}/docs`],
+      { on: null },
+    ]);
+    view.machine = "peer-a";
+    tree = view.render(cx);
+    assert.deepEqual(plain(findById(tree, `files-row-peer-a:${repo}/README.md`).node._meta.props.drag_paths), [
+      [`${repo}/README.md`],
+      { on: "peer-a" },
+    ]);
+    view.machine = null;
+    // While a peer named `local` or `all` exists, the daemon can serve this computer's files under
+    // its name (#41), so no row is a drag source, whatever the listing or workspace says.
+    const savedMachines = host.machines;
+    for (const alias of ["local", "all"]) {
+      host.machines = [...savedMachines, { name: alias, status: "connected", layout: "ready" }];
+      tree = view.render(cx);
+      assert.equal(
+        findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
+        undefined,
+        `rows are not drag sources while a peer named "${alias}" exists`
+      );
+    }
+    host.machines = savedMachines;
+    // Temporary peers are missing from machines() but their terminals are live.
+    const savedTerminals = host.terminals;
+    host.terminals = [...savedTerminals, { address: "local/t9", status: "idle" }];
+    tree = view.render(cx);
+    assert.equal(
+      findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
+      undefined,
+      "a live terminal on a temporary `local` peer also disables drag"
+    );
+    host.terminals = savedTerminals;
+    tree = view.render(cx);
+    assert.ok(
+      findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
+      "drag returns without the alias"
+    );
+
+    // A machine switch publishes the new machine only with its listing, never on the old rows.
+    let releaseListing;
+    host.rpcHandler = async (method) => {
+      if (method !== "fs.files") return { error: "daemon read unavailable" };
+      await new Promise((res) => {
+        releaseListing = res;
+      });
+      return { cwd: "/srv/peer", entries: ["remote.txt"], total: 1, hasMore: false, partial: false };
+    };
+    const savedActiveLoc = view.activeLoc;
+    view.activeLoc = () => ({ cwd: "/srv/peer", on: "peer-b" });
+    const switching = view.loadFiles(null, cx);
+    await flushAsync();
+    tree = view.render(cx);
+    assert.deepEqual(
+      plain(findById(tree, `files-row-:${repo}/a b.py`).node?._meta.props.drag_paths),
+      [[`${repo}/a b.py`], { on: null }],
+      "rows listed from the old machine keep their machine while the new listing loads"
+    );
+    releaseListing();
+    await switching;
+    tree = view.render(cx);
+    assert.deepEqual(plain(findById(tree, "files-row-peer-b:/srv/peer/remote.txt").node._meta.props.drag_paths), [
+      ["/srv/peer/remote.txt"],
+      { on: "peer-b" },
+    ]);
+    view.activeLoc = savedActiveLoc;
+    host.rpcHandler = async (method) => {
+      if (method === "fs.files") {
+        return { cwd: repo, entries: ["docs/", "a b.py", "README.md"], total: 3, hasMore: false, partial: false };
+      }
+      return { error: "daemon read unavailable" };
+    };
+    await view.loadFiles(null, cx);
+    assert.equal(view.machine, null);
+    assert.equal(view.cwd, repo);
+
+    // Indent unit follows the file; options stay within what every supported herdr-app accepts.
+    await view.openPreview("a b.py", cx);
+    const pyEditor = view.editorState;
+    assert.equal(pyEditor.opts.soft_wrap, true, "soft wrap defaults on in the narrow preview");
+    assert.equal("tab_size" in pyEditor.opts, false, "tab_size is applied live, never as a 0.1.17-rejected option");
+    assert.deepEqual(pyEditor.calls, [["set_tab_size", 4, false]]);
+    await view.openPreview("tabs.go", cx);
+    assert.equal(pyEditor.released, true, "switching files releases the previous editor");
+    assert.deepEqual(view.editorState.calls, [["set_tab_size", 4, true]], "tab-indented files use hard tabs");
+    await view.openPreview("plain.txt", cx);
+    assert.deepEqual(view.editorState.calls, [["set_tab_size", 2, false]], "no indentation keeps the editor default");
+    await view.openPreview("deref.c", cx);
+    assert.deepEqual(
+      view.editorState.calls,
+      [["set_tab_size", 4, false]],
+      "lines inside /* */ blocks (inline-opened too, quotes respected) are skipped; `* ptr` counts as code"
+    );
+    await view.openPreview("tmpl.js", cx);
+    assert.deepEqual(
+      view.editorState.calls,
+      [["set_tab_size", 4, false]],
+      "a /* inside a multi-line template literal is text"
+    );
+    await view.openPreview("plain.txt", cx);
+
+    // Soft wrap toggles live on the same editor, and the choice carries to the next file.
+    tree = view.render(cx);
+    assert.equal(findById(tree, "files-preview-markdown").node, null, "non-Markdown files have no render toggle");
+    const plainEditor = view.editorState;
+    clickElement(tree, "files-preview-wrap");
+    assert.equal(view.editorState, plainEditor, "live soft-wrap toggle keeps the editor");
+    assert.deepEqual(plainEditor.calls.at(-1), ["set_soft_wrap", false]);
+    await view.openPreview("a b.py", cx);
+    assert.equal(view.editorState.opts.soft_wrap, false, "soft-wrap choice persists across files");
+    clickElement(view.render(cx), "files-preview-wrap");
+    assert.deepEqual(view.editorState.calls.at(-1), ["set_soft_wrap", true]);
+
+    // Escape gives the keyboard back; closing blurs before releasing.
+    const runsBefore = host.runs.length;
+    const escEditor = view.editorState;
+    const escCalls = escEditor.calls.length;
+    const ecx = pressEscape(view, cx);
+    assert.equal(ecx._stopped, true, "Escape is consumed by the preview");
+    assert.deepEqual(escEditor.calls.slice(escCalls), [["blur"]]);
+    assert.equal(host.runs.length, runsBefore, "blur() hands focus back without a pane.focus round trip");
+    const closeCalls = escEditor.calls.length;
+    clickElement(view.render(cx), "files-preview-close");
+    assert.deepEqual(escEditor.calls.slice(closeCalls), [["blur"]], "closing blurs before release");
+    assert.equal(escEditor.released, true);
+
+    // Markdown opens as source: rendering fetches remote images, so it waits for the user's toggle.
+    await view.openPreview("README.md", cx);
+    tree = view.render(cx);
+    assert.equal(view.previewMarkdown, true);
+    assert.equal(findById(tree, `files-md-${view.previewGen}`).node, null, "Markdown is not rendered until asked");
+    assert.ok(findById(tree, "files-preview-wrap").node, "source view offers soft wrap");
+    clickElement(tree, "files-preview-markdown");
+    tree = view.render(cx);
+    const md = findById(tree, `files-md-${view.previewGen}`).node;
+    assert.equal(md?._meta?.tag, "TextView", "the toggle renders through TextView");
+    assert.equal(md._meta.props.markdown, files[`${repo}/README.md`]);
+    assert.equal(findById(tree, "files-preview-wrap").node, null, "soft wrap toggle hides while Markdown renders");
+
+    // Escape from rendered Markdown returns to the pane focused() still names, keeping its shown terminal.
+    const savedFocused = host.focused;
+    host.focused = { space: "sp1", tab: "tb1", pane: "p4", terminal: "term4", shown: "term9" };
+    let runsAt = host.runs.length;
+    pressEscape(view, cx);
+    assert.deepEqual(plain(host.runs.slice(runsAt)), [
+      { cmd: "terminal.show", args: { terminal: "term9", pane: "p4" } },
+    ]);
+    host.focused = { space: "sp1", tab: "tb1", pane: null, terminal: "term2", shown: null };
+    runsAt = host.runs.length;
+    pressEscape(view, cx);
+    assert.deepEqual(
+      plain(host.runs.slice(runsAt)),
+      [{ cmd: "pane.focus", args: { terminal: "term2" } }],
+      "a focused layout terminal block is restored by terminal"
+    );
+    host.focused = savedFocused;
+    await view.openPreview("README.md", cx);
+    assert.equal(
+      findById(view.render(cx), `files-md-${view.previewGen}`).node,
+      null,
+      "rendering is per file: the next preview opens as source again"
+    );
+    await view.openPreview("huge.md", cx);
+    assert.equal(view.previewMarkdown, false, "oversized Markdown opens as source");
+    await view.openPreview("hangul.md", cx);
+    assert.equal(view.previewMarkdown, false, "the Markdown size limit counts UTF-8 bytes");
+    view.close();
+
+    // herdr-app 0.1.17: strict options and no live setters or blur(); every path still works.
+    MockEditorState.legacy = true;
+    const { view: oldView, cx: oldCx } = mountView("keep-files");
+    oldView.render(oldCx);
+    await flushAsync();
+    await oldView.openPreview("a b.py", oldCx);
+    const oldEditor = oldView.editorState;
+    assert.ok(oldEditor, "0.1.17 preview opens without rejected options");
+    clickElement(oldView.render(oldCx), "files-preview-wrap");
+    assert.equal(oldEditor.released, true, "0.1.17 soft-wrap toggle rebuilds the editor");
+    assert.equal(oldView.editorState.opts.soft_wrap, false);
+    clickElement(oldView.render(oldCx), "files-preview-wrap");
+    assert.equal(oldView.editorState.opts.soft_wrap, true);
+    host.focused = { space: "sp1", tab: "tb1", pane: "p1", terminal: "term1", shown: null };
+    runsAt = host.runs.length;
+    pressEscape(oldView, oldCx);
+    assert.deepEqual(
+      plain(host.runs.slice(runsAt)),
+      [{ cmd: "pane.focus", args: { pane: "p1" } }],
+      "0.1.17 Escape focuses the last focused pane"
+    );
+    host.focused = savedFocused;
+    oldView.close();
+    assert.equal(oldView.editorState, null);
+  } finally {
+    MockEditorState.legacy = false;
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = false;
+    host.rpcHandler = async () => ({});
+    host.spaces[0].folder = savedFolder;
+    host.panes[0].cwd = savedPaneCwd;
+    host.readTextFileImpl = async () => "line 1\nline 2";
   }
 }
 
