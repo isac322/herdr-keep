@@ -2029,6 +2029,18 @@ export function reconcileFocusRetain(
   const curPanes = Array.isArray(allPanes) ? allPanes : typeof panes === "function" ? panes() : [];
   const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const track = trackObservedFocus(activeFocused, allSpaces, curPanes, curTerms);
+  if (_reattachingTabs.size > 0 && activeFocused?.tab) {
+    for (const flight of _reattachingTabs.values()) {
+      if (flight.userSwitchedAway) continue;
+      if (activeFocused.tab === flight.tabId || activeFocused.tab === flight.metaKey) continue;
+      const sourceInSpaces = allSpaces.some((sp) =>
+        sp.tabs?.some((tb: any) => tb.id === flight.tabId || tb.id === flight.metaKey)
+      );
+      if (sourceInSpaces) {
+        flight.userSwitchedAway = true;
+      }
+    }
+  }
   const now = Date.now();
   const pendingDel = getPendingDeletedTabsSet();
   const lastUserSel = shared("keep.lastUserSelect") as Record<string, any> | null;
@@ -2036,11 +2048,13 @@ export function reconcileFocusRetain(
   if (!retain?.tabId) {
     const prevTab = track?.prevTab || null;
     const userSelectedCurrent = isUserSelectedTab(activeFocused?.tab, track, lastUserSel, now);
+    const reattachFlight = prevTab ? getLocalReattaching(prevTab) : null;
     if (
       prevTab &&
       activeFocused?.tab &&
       activeFocused.tab !== prevTab &&
-      hasLocalReattaching(prevTab) &&
+      reattachFlight &&
+      !reattachFlight.userSwitchedAway &&
       !userSelectedCurrent
     ) {
       return { active: false, restoring: false, suppressMarkSeen: true };
@@ -2118,9 +2132,15 @@ export function reconcileFocusRetain(
     suppressMarkSeen: Boolean(activeFocused?.tab && activeFocused.tab !== retain.tabId),
   };
 }
+type ReattachFlight = {
+  tabId: string;
+  metaKey: string;
+  startedAt: number;
+  userSwitchedAway: boolean;
+};
 const _resumingTabs = new Map<string, number>();
 const _unloadingTabs = new Map<string, number>();
-const _reattachingTabs = new Map<string, number>();
+const _reattachingTabs = new Map<string, ReattachFlight>();
 const LOCAL_FLIGHT_TTL_MS = 30000;
 const ACTION_QUEUE_SHARED_KEY = "keep.rpcActions";
 const ACTION_QUEUE_MAX_ENTRIES = 50;
@@ -2153,9 +2173,8 @@ const clearLocalResuming = (key: string | null | undefined): void => clearLocalF
 const hasLocalUnloading = (key: string | null | undefined): boolean => hasLocalFlight(_unloadingTabs, key);
 const markLocalUnloading = (key: string | null | undefined): void => markLocalFlight(_unloadingTabs, key);
 const clearLocalUnloading = (key: string | null | undefined): void => clearLocalFlight(_unloadingTabs, key);
-const hasLocalReattaching = (key: string | null | undefined): boolean => hasLocalFlight(_reattachingTabs, key);
-const markLocalReattaching = (key: string | null | undefined): void => markLocalFlight(_reattachingTabs, key);
-const clearLocalReattaching = (key: string | null | undefined): void => clearLocalFlight(_reattachingTabs, key);
+const getLocalReattaching = (key: string | null | undefined): ReattachFlight | null =>
+  key ? _reattachingTabs.get(key) || null : null;
 
 function snapshotUnloadedMap(threadsMap: Record<string, ThreadMeta> | null | undefined): Map<string, boolean> {
   const out = new Map<string, boolean>();
@@ -7653,6 +7672,47 @@ export async function detachChild(
   );
 }
 
+function resolveLegacyParentTabFromSnapshot(
+  movedTermAddr: string,
+  detachedTabId: string,
+  detachedMetaKey: string,
+  machine: string | null,
+  prePanes: any[],
+  preTerms: any[]
+): string | null {
+  const termByAddr = new Map<string, any>();
+  for (const t of preTerms) {
+    if (t?.address) termByAddr.set(t.address, t);
+  }
+  const tabByTerm = new Map<string, string>();
+  for (const p of prePanes) {
+    if (p?.terminal && p?.tab) tabByTerm.set(p.terminal, p.tab);
+  }
+  const startTerm = termByAddr.get(movedTermAddr);
+  let cur: string | null =
+    typeof startTerm?.parent === "string" && startTerm.parent
+      ? machine
+        ? remoteScopedTabKey(machine, startTerm.parent)
+        : startTerm.parent
+      : null;
+  const visited = new Set<string>([movedTermAddr]);
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const ownerTab = tabByTerm.get(cur);
+    if (ownerTab && ownerTab !== detachedTabId && ownerTab !== detachedMetaKey) {
+      return ownerTab;
+    }
+    const rec = termByAddr.get(cur);
+    cur =
+      typeof rec?.parent === "string" && rec.parent
+        ? machine
+          ? remoteScopedTabKey(machine, rec.parent)
+          : rec.parent
+        : null;
+  }
+  return null;
+}
+
 export async function reattachThread(
   tabId: string,
   internalOpts: { _delegatedFromUi?: boolean; wasFocused?: boolean } | null = null
@@ -7660,11 +7720,12 @@ export async function reattachThread(
   if (!tabId) return false;
   if (typeof checking === "function" && checking()) return false;
   const st = getState();
-  const existing = tabId.includes("/")
-    ? st.threads[tabId] || null
-    : lookupThreadMeta(st.threads, tabId) || st.threads[tabId] || null;
-  const metaKey = tabId.includes("/") ? tabId : existing?.id || tabId;
-  const machine = getTabMachine(metaKey);
+  const slashIdx = tabId.indexOf("/");
+  const existing =
+    slashIdx > 0 ? st.threads[tabId] || null : lookupThreadMeta(st.threads, tabId) || st.threads[tabId] || null;
+  const metaKey = slashIdx > 0 ? tabId : existing?.id || tabId;
+  const metaSlashIdx = metaKey.indexOf("/");
+  const machine = metaSlashIdx > 0 ? metaKey.slice(0, metaSlashIdx) : getTabMachine(metaKey);
   const curFocusedTab = typeof focused === "function" ? focused()?.tab || null : null;
   const wasFocused =
     typeof internalOpts?.wasFocused === "boolean"
@@ -7680,7 +7741,7 @@ export async function reattachThread(
       dedupeKey: `reattach_child:${tabId}`,
     });
   }
-  if (hasLocalReattaching(metaKey) || hasLocalReattaching(tabId)) return false;
+  if (getLocalReattaching(metaKey) || getLocalReattaching(tabId)) return false;
 
   const startedAt = Date.now();
   const prevUserSel = shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null | undefined;
@@ -7696,9 +7757,21 @@ export async function reattachThread(
       ? remoteScopedTabKey(machine, rawFallbackParent)
       : rawFallbackParent
     : null;
+  const rawFallbackDetTerm =
+    typeof preLiveView?.detachedTerminal === "string" && preLiveView.detachedTerminal
+      ? preLiveView.detachedTerminal
+      : null;
+  const fallbackDetachedTerminal = rawFallbackDetTerm
+    ? machine
+      ? remoteScopedTabKey(machine, rawFallbackDetTerm)
+      : rawFallbackDetTerm
+    : null;
+  const prePanes = typeof panes === "function" ? panes() : [];
+  const preTerms = typeof terminals === "function" ? terminals() : [];
 
-  markLocalReattaching(metaKey);
-  if (tabId !== metaKey) markLocalReattaching(tabId);
+  const flight: ReattachFlight = { tabId, metaKey, startedAt, userSwitchedAway: false };
+  _reattachingTabs.set(metaKey, flight);
+  if (tabId !== metaKey) _reattachingTabs.set(tabId, flight);
   markKeepDocWrite({ machine });
   try {
     const res = (await sendDaemonRpc((c) =>
@@ -7707,11 +7780,22 @@ export async function reattachThread(
     if (!res || res.reattached === false) return false;
     markKeepDocWrite({ machine });
 
-    const rawParent =
+    const explicitRawParent =
       (typeof res.parentTab === "string" && res.parentTab) ||
       (typeof res.parent_tab === "string" && res.parent_tab) ||
-      fallbackParentTab;
-    const parentTab = rawParent ? (machine ? remoteScopedTabKey(machine, rawParent) : rawParent) : null;
+      null;
+    let parentTab: string | null = null;
+    if (explicitRawParent) {
+      parentTab = machine ? remoteScopedTabKey(machine, explicitRawParent) : explicitRawParent;
+    } else {
+      const rawMovedTerm = typeof res.terminal === "string" && res.terminal ? res.terminal : null;
+      const movedTerminal = rawMovedTerm ? (machine ? remoteScopedTabKey(machine, rawMovedTerm) : rawMovedTerm) : null;
+      if (!movedTerminal || !fallbackDetachedTerminal || movedTerminal === fallbackDetachedTerminal) {
+        parentTab = fallbackParentTab;
+      } else {
+        parentTab = resolveLegacyParentTabFromSnapshot(movedTerminal, tabId, metaKey, machine, prePanes, preTerms);
+      }
+    }
 
     const curUserSel = shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null | undefined;
     const curUserSelAt = Number(curUserSel?.at || 0);
@@ -7729,11 +7813,12 @@ export async function reattachThread(
     const tabStillInSpaces = curSpaces.some((sp) => sp.tabs?.some((tb) => tb.id === tabId || tb.id === metaKey));
     const postFocusedTab = typeof focused === "function" ? focused()?.tab || null : null;
     const nativelySwitchedAway = Boolean(
-      tabStillInSpaces &&
-        postFocusedTab &&
-        postFocusedTab !== tabId &&
-        postFocusedTab !== metaKey &&
-        postFocusedTab !== parentTab
+      flight.userSwitchedAway ||
+        (tabStillInSpaces &&
+          postFocusedTab &&
+          postFocusedTab !== tabId &&
+          postFocusedTab !== metaKey &&
+          postFocusedTab !== parentTab)
     );
 
     if (
@@ -7752,8 +7837,8 @@ export async function reattachThread(
     showToast(formatDaemonError(err, machine));
     return false;
   } finally {
-    clearLocalReattaching(metaKey);
-    if (tabId !== metaKey) clearLocalReattaching(tabId);
+    if (_reattachingTabs.get(metaKey) === flight) _reattachingTabs.delete(metaKey);
+    if (tabId !== metaKey && _reattachingTabs.get(tabId) === flight) _reattachingTabs.delete(tabId);
   }
 }
 

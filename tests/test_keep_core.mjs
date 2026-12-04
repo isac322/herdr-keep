@@ -6609,6 +6609,288 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       );
       core.stopDaemonSync({ disconnect: true });
     }
+
+    // QA-14 (haechibot P2 #1): Native tab switch while detached tab is still in spaces(), followed by removal BEFORE RPC resolves, preserves user's tab
+    {
+      let releaseRpc;
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent": { id: "tb-parent", spaceId: "sp1", title: "Parent" },
+                  "tb-det": { id: "tb-det", spaceId: "sp1", title: "Detached" },
+                  "tb-other": { id: "tb-other", spaceId: "sp1", title: "Other" },
+                },
+                liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" } },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          await new Promise((r) => {
+            releaseRpc = r;
+          });
+          return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-parent" }), mkTab({ id: "tb-det" }), mkTab({ id: "tb-other" })],
+        },
+      ];
+      host.focused = { space: "sp1", tab: "tb-det", pane: "p-det" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      host.runs.length = 0;
+
+      const pending = core.reattachThread("tb-det");
+      await new Promise((r) => setTimeout(r, 15));
+      // Step 1: User switches natively to tb-other (no keep.lastUserSelect) while tb-det is still in spaces()
+      host.focused = { space: "sp1", tab: "tb-other", pane: "p-other" };
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      // Step 2: tb-det disappears from spaces() before RPC completes
+      host.spaces = [
+        {
+          id: "sp1",
+          name: "repo",
+          folder: "/tmp/repo",
+          machine: null,
+          tabs: [mkTab({ id: "tb-parent" }), mkTab({ id: "tb-other" })],
+        },
+      ];
+      core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+      // Step 3: RPC resolves — must NOT override tb-other with tb-parent
+      releaseRpc();
+      assert.equal(await pending, true);
+      assert.equal(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+        false,
+        "native tab switch before detached tab removal is preserved after RPC resolves"
+      );
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-15 (haechibot P2 #3): Legacy v0.2.1 response without parentTab resolves moved terminal's parent when detachedTerminal differs, or skips if ambiguous
+    for (const ambiguous of [false, true]) {
+      await setupSyncForReattach(async (method) => {
+        if (method === "state.snapshot") {
+          return {
+            local_core_id: "local-1",
+            machines: {
+              "local-1": {
+                machine: null,
+                head_seq: 1,
+                projects: {},
+                threads: {},
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+              "core-peer": {
+                machine: "qa-peer",
+                head_seq: 1,
+                projects: {},
+                threads: {
+                  "tb-parent-a": { id: "tb-parent-a", spaceId: "sp-p", title: "Parent A" },
+                  "tb-parent-b": { id: "tb-parent-b", spaceId: "sp-p", title: "Parent B" },
+                  "tb-det": { id: "tb-det", spaceId: "sp-p", title: "Detached" },
+                },
+                // v0.2.1 projected pane 2's parent (tb-parent-b, t-det-2) while thread.reattach_child moves pane 1 (t-det-1)
+                liveViews: {
+                  "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent-b", detachedTerminal: "t-det-2" },
+                },
+                git_cache: {},
+                pr_cache: {},
+                settings: {},
+              },
+            },
+            peers: [
+              {
+                core_id: "core-peer",
+                name: "qa-peer",
+                target: "qa-peer",
+                via: false,
+                state: "connected",
+                protocol_mismatch: false,
+              },
+            ],
+          };
+        }
+        if (method === "thread.reattach_child") {
+          return { reattached: true, terminal: "t-det-1" };
+        }
+        return { ok: true };
+      });
+      host.spaces = [
+        {
+          id: "qa-peer/sp-p",
+          name: "peer-repo",
+          folder: "/tmp/peer",
+          machine: "qa-peer",
+          tabs: [
+            mkTab({ id: "qa-peer/tb-parent-a" }),
+            mkTab({ id: "qa-peer/tb-parent-b" }),
+            mkTab({ id: "qa-peer/tb-det" }),
+          ],
+        },
+      ];
+      host.panes = [
+        { pane: "qa-peer/p-pa", tab: "qa-peer/tb-parent-a", terminal: "qa-peer/t-pa" },
+        { pane: "qa-peer/p-pb", tab: "qa-peer/tb-parent-b", terminal: "qa-peer/t-pb" },
+        { pane: "qa-peer/p-d1", tab: "qa-peer/tb-det", terminal: "qa-peer/t-det-1" },
+        { pane: "qa-peer/p-d2", tab: "qa-peer/tb-det", terminal: "qa-peer/t-det-2" },
+      ];
+      host.terminals = ambiguous
+        ? [
+            { address: "qa-peer/t-pa" },
+            { address: "qa-peer/t-pb" },
+            { address: "qa-peer/t-det-1" }, // missing parent -> ambiguous
+            { address: "qa-peer/t-det-2", parent: "qa-peer/t-pb" },
+          ]
+        : [
+            { address: "qa-peer/t-pa" },
+            { address: "qa-peer/t-pb" },
+            { address: "qa-peer/t-det-1", parent: "qa-peer/t-pa" },
+            { address: "qa-peer/t-det-2", parent: "qa-peer/t-pb" },
+          ];
+      host.focused = { space: "qa-peer/sp-p", tab: "qa-peer/tb-det", pane: "qa-peer/p-d1" };
+      host.runs.length = 0;
+      const okLegacy = await core.reattachThread("qa-peer/tb-det");
+      assert.equal(okLegacy, true);
+      if (ambiguous) {
+        assert.equal(
+          host.runs.some((r) => r.cmd === "tab.select"),
+          false,
+          "ambiguous legacy v0.2.1 terminal mismatch skips automatic tab.select"
+        );
+      } else {
+        assert.ok(
+          host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-parent-a"),
+          "legacy v0.2.1 terminal mismatch resolves moved terminal's parent tb-parent-a (not tb-parent-b)"
+        );
+      }
+      core.stopDaemonSync({ disconnect: true });
+    }
+
+    // QA-16 (haechibot P2 #4): Slow SSH-peer re-attach >30s keeps dedup & fallback unread suppression active until RPC settles
+    {
+      const realDateNow = Date.now;
+      let fakeNow = realDateNow();
+      let rpcCount = 0;
+      let releaseSlowRpc;
+      Date.now = () => fakeNow;
+      try {
+        await setupSyncForReattach(async (method) => {
+          if (method === "state.snapshot") {
+            return {
+              local_core_id: "local-1",
+              machines: {
+                "local-1": {
+                  machine: null,
+                  head_seq: 1,
+                  projects: {},
+                  threads: {},
+                  git_cache: {},
+                  pr_cache: {},
+                  settings: {},
+                },
+                "core-peer": {
+                  machine: "qa-peer",
+                  head_seq: 1,
+                  projects: {},
+                  threads: {
+                    "tb-fallback": { id: "tb-fallback", spaceId: "sp-p", title: "Peer Fallback", unread: true },
+                    "tb-parent": { id: "tb-parent", spaceId: "sp-p", title: "Peer Parent" },
+                    "tb-det": { id: "tb-det", spaceId: "sp-p", title: "Peer Det" },
+                  },
+                  liveViews: { "tb-det": { tabId: "tb-det", detachedFromTab: "tb-parent", detachedTerminal: "t-det" } },
+                  git_cache: {},
+                  pr_cache: {},
+                  settings: {},
+                },
+              },
+              peers: [
+                {
+                  core_id: "core-peer",
+                  name: "qa-peer",
+                  target: "qa-peer",
+                  via: false,
+                  state: "connected",
+                  protocol_mismatch: false,
+                },
+              ],
+            };
+          }
+          if (method === "thread.reattach_child") {
+            rpcCount++;
+            await new Promise((r) => {
+              releaseSlowRpc = r;
+            });
+            return { reattached: true, terminal: "t-det", parentTab: "tb-parent" };
+          }
+          return { ok: true };
+        });
+        host.spaces = [
+          {
+            id: "qa-peer/sp-p",
+            name: "peer-repo",
+            folder: "/tmp/peer",
+            machine: "qa-peer",
+            tabs: [
+              mkTab({ id: "qa-peer/tb-fallback" }),
+              mkTab({ id: "qa-peer/tb-parent" }),
+              mkTab({ id: "qa-peer/tb-det" }),
+            ],
+          },
+        ];
+        host.focused = { space: "qa-peer/sp-p", tab: "qa-peer/tb-det", pane: "qa-peer/p-det" };
+        core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+
+        const slowReq = core.reattachThread("qa-peer/tb-det");
+        await new Promise((r) => setTimeout(r, 15));
+        // Advance clock 31s (past 30s LOCAL_FLIGHT_TTL_MS, within 120s SSH RPC timeout)
+        fakeNow += 31_000;
+        const dupAfter31s = await core.reattachThread("qa-peer/tb-det");
+        assert.equal(dupAfter31s, false, "second click at +31s is still deduplicated while RPC is pending");
+        assert.equal(rpcCount, 1);
+
+        // Simulate fallback bounce at +31s before RPC resolves: unread suppression must still hold
+        host.spaces = [
+          {
+            id: "qa-peer/sp-p",
+            name: "peer-repo",
+            folder: "/tmp/peer",
+            machine: "qa-peer",
+            tabs: [mkTab({ id: "qa-peer/tb-fallback" }), mkTab({ id: "qa-peer/tb-parent" })],
+          },
+        ];
+        host.focused = { space: "qa-peer/sp-p", tab: "qa-peer/tb-fallback", pane: "qa-peer/p-fb" };
+        const chromeAt31s = core.syncHostChrome(core.getState(), host.focused, host.spaces, host.panes, host.terminals);
+        assert.equal(chromeAt31s.suppressMarkSeen, true, "unread suppression holds past 30s until RPC settles");
+
+        host.runs.length = 0;
+        releaseSlowRpc();
+        assert.equal(await slowReq, true);
+        assert.ok(host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "qa-peer/tb-parent"));
+        core.stopDaemonSync({ disconnect: true });
+      } finally {
+        Date.now = realDateNow;
+      }
+    }
   } finally {
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;

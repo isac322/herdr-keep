@@ -1295,26 +1295,45 @@ impl Hub {
                         }
                         let mut changed = false;
                         let mut removed_space_id: Option<String> = None;
+                        let mut removed_from_space_id: Option<String> = None;
+                        let mut removed_tab_was_active = false;
+                        let mut removed_space_was_active = false;
                         spaces.retain_mut(|sp| {
                             let sp_id = sp
                                 .get("id")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
+                            let sp_active =
+                                sp.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
                             let Some(tabs) = sp.get_mut("tabs").and_then(|v| v.as_array_mut())
                             else {
                                 return true;
                             };
                             let mut sp_changed = false;
-                            let before = tabs.len();
+                            let mut sp_tab_active = false;
                             tabs.retain(|tb| {
-                                !tb.get("id")
+                                let matches = tb
+                                    .get("id")
                                     .and_then(|v| v.as_str())
-                                    .is_some_and(|s| s == tab_id || normalize_tab_id(s) == tid_bare)
+                                    .is_some_and(|s| {
+                                        s == tab_id || normalize_tab_id(s) == tid_bare
+                                    });
+                                if matches {
+                                    sp_changed = true;
+                                    changed = true;
+                                    if tb.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                        sp_tab_active = true;
+                                    }
+                                    false
+                                } else {
+                                    true
+                                }
                             });
-                            if tabs.len() != before {
-                                sp_changed = true;
-                                changed = true;
+                            if sp_changed {
+                                removed_from_space_id = Some(sp_id.clone());
+                                removed_tab_was_active |= sp_tab_active;
+                                removed_space_was_active |= sp_active;
                             }
                             if sp_changed && tabs.is_empty() {
                                 removed_space_id = Some(sp_id);
@@ -1328,6 +1347,11 @@ impl Hub {
                                 &tab_id,
                                 removed_space_id.as_deref(),
                                 Some(&parent_tab),
+                                crate::workers::reconciler::RemovedTabFocusMeta {
+                                    removed_from_space_id: removed_from_space_id.as_deref(),
+                                    removed_tab_was_active: Some(removed_tab_was_active),
+                                    removed_space_was_active: Some(removed_space_was_active),
+                                },
                             );
                         }
                         Ok(((), changed))
