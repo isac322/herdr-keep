@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list, Editor, EditorState } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, v_virtual_list, Editor, EditorState, TextView } from "gpui-base";
 import {
   focused,
   spaces,
@@ -11,6 +11,7 @@ import {
   checking,
   readTextFile,
   theme,
+  run,
   settings as hostSettings,
 } from "herdr";
 import type { FolderWatch } from "herdr";
@@ -33,6 +34,7 @@ import {
   isWindowsDriveRoot,
   zedIconBtn,
   zedBtn,
+  normalizeKey,
   zedColHead,
   t,
 } from "../../src/keep_core.ts";
@@ -52,6 +54,70 @@ const LANG: Record<string, string> = {
   vue: "html",
 };
 const FILES_PAGE_LIMIT = 120;
+const PREVIEW_CHAR_LIMIT = 400000;
+const MARKDOWN_EXTS: Record<string, true> = { md: true, markdown: true, mdown: true, mkd: true };
+// Rendering is slower than highlighting; larger documents open as source.
+const MARKDOWN_RENDER_LIMIT = 200000;
+const INDENT_SAMPLE_LINES = 2000;
+// The editor's own default when a file shows no indentation style.
+const DEFAULT_INDENT = { size: 2, hardTabs: false };
+// Linux shapes tabs at 4 columns; matching it keeps indent guides on the tab stops.
+const HARD_TAB_SIZE = 4;
+
+// Viewer preferences outlive a single view so reopening the panel keeps them.
+const viewerPrefs = { softWrap: true, renderMarkdown: true };
+
+interface EditorSpec {
+  language: string;
+  value: string;
+  fontFamily: string;
+  indent: { size: number; hardTabs: boolean };
+}
+
+function childPath(dir: string, name: string): string {
+  const base = dir === "/" ? "" : dir.replace(/[\\/]+$/, "");
+  return `${base}/${name.replace(/\/$/, "")}`;
+}
+
+/** Infers the indent unit from leading whitespace, like editors do for files without config. */
+function detectIndent(text: string): { size: number; hardTabs: boolean } {
+  let tabLines = 0;
+  let spaceLines = 0;
+  let prev = 0;
+  const deltas = new Map<number, number>();
+  let start = 0;
+  for (let n = 0; n < INDENT_SAMPLE_LINES && start < text.length; n++) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = text.length;
+    const lineStart = start;
+    start = end + 1;
+    let i = lineStart;
+    while (i < end && text[i] === " ") i++;
+    const ch = text[i];
+    if (i === end || ch === "\r") continue;
+    if (ch === "\t") {
+      if (i === lineStart) tabLines++;
+      continue;
+    }
+    const width = i - lineStart;
+    // Block-comment continuation lines (" * ...") sit one column off the code indent.
+    if (width > 0 && ch === "*") continue;
+    if (width > 0) spaceLines++;
+    const delta = Math.abs(width - prev);
+    if (delta > 0 && delta <= 16) deltas.set(delta, (deltas.get(delta) || 0) + 1);
+    prev = width;
+  }
+  if (tabLines > spaceLines) return { size: HARD_TAB_SIZE, hardTabs: true };
+  let best = 0;
+  let bestCount = 0;
+  for (const [delta, count] of deltas) {
+    if (count > bestCount || (count === bestCount && delta < best)) {
+      best = delta;
+      bestCount = count;
+    }
+  }
+  return best > 0 ? { size: best, hardTabs: false } : DEFAULT_INDENT;
+}
 
 export default class KeepFiles extends View {
   _scope!: ViewScope | null;
@@ -70,6 +136,8 @@ export default class KeepFiles extends View {
   fileError!: string | null;
   fileTruncated!: boolean;
   editorState!: EditorState | null;
+  editorSpec!: EditorSpec | null;
+  previewMarkdown!: boolean;
   loading!: boolean;
   loadingMore!: boolean;
   loadQueued!: boolean;
@@ -98,6 +166,8 @@ export default class KeepFiles extends View {
     this.fileError = null;
     this.fileTruncated = false;
     this.editorState = null;
+    this.editorSpec = null;
+    this.previewMarkdown = false;
     this.loading = false;
     this.loadingMore = false;
     this.loadQueued = false;
@@ -120,10 +190,74 @@ export default class KeepFiles extends View {
 
   releasePreview(): void {
     this.previewGen++;
-    this.editorState?.release();
-    this.editorState = null;
+    this.releaseEditor();
+    this.editorSpec = null;
+    this.previewMarkdown = false;
     this.fileError = null;
     this.fileTruncated = false;
+  }
+
+  releaseEditor(): void {
+    const es = this.editorState;
+    if (!es) return;
+    // release() is not a blur: hand the keyboard back first so it never stays on a freed editor.
+    if (typeof es.blur === "function") es.blur();
+    es.release();
+    this.editorState = null;
+  }
+
+  /** Builds the read-only editor; herdr-app 0.1.17 lacks the live setters, so it rebuilds instead. */
+  buildEditor(spec: EditorSpec): void {
+    this.releaseEditor();
+    const th = theme() || {};
+    const es = EditorState.new({
+      language: spec.language,
+      readonly: true,
+      value: spec.value,
+      soft_wrap: viewerPrefs.softWrap,
+      ...(spec.fontFamily ? { font_family: spec.fontFamily } : {}),
+      syntax: {
+        keyword: th.ansi5,
+        string: th.ansi2,
+        comment: th.dim,
+        function: th.ansi4,
+        type: th.ansi3,
+        number: th.ansi1,
+        constant: th.ansi6,
+      },
+    });
+    // tab_size is not an EditorState.new option before 0.1.18, whose strict decoder rejects it.
+    if (typeof es.set_tab_size === "function") es.set_tab_size(spec.indent.size, spec.indent.hardTabs);
+    this.editorState = es;
+  }
+
+  showingMarkdown(): boolean {
+    return this.previewMarkdown && viewerPrefs.renderMarkdown;
+  }
+
+  toggleSoftWrap(cx: KeepCx): void {
+    viewerPrefs.softWrap = !viewerPrefs.softWrap;
+    const es = this.editorState;
+    if (es && typeof es.set_soft_wrap === "function") es.set_soft_wrap(viewerPrefs.softWrap);
+    else if (this.editorSpec) this.buildEditor(this.editorSpec);
+    cx.notify();
+  }
+
+  toggleMarkdown(cx: KeepCx): void {
+    viewerPrefs.renderMarkdown = !viewerPrefs.renderMarkdown;
+    cx.notify();
+  }
+
+  /** Escape leaves the preview: the editor gives up the keyboard, else the tab's terminal takes it. */
+  returnFocus(): void {
+    const es = this.editorState;
+    if (es && !this.showingMarkdown() && typeof es.blur === "function") {
+      es.blur();
+      return;
+    }
+    const tab = focused()?.tab;
+    const pane = tab ? panes().find((p) => p.tab === tab && p.terminal)?.pane : null;
+    if (pane) run("pane.focus", { pane });
   }
 
   stopWatch(): void {
@@ -263,8 +397,7 @@ export default class KeepFiles extends View {
     if (!this.cwd || !name || name.endsWith("/")) return;
     const reqCwd = this.cwd;
     const reqMachine = this.machine;
-    const base = reqCwd === "/" ? "" : reqCwd.replace(/[\\/]+$/, "");
-    const full = `${base}/${name}`;
+    const full = childPath(reqCwd, name);
     this.selectedFile = name;
     this.releasePreview();
     const reqGen = this.previewGen;
@@ -304,29 +437,20 @@ export default class KeepFiles extends View {
       cx.notify();
       return;
     }
-    const th = theme() || {};
     const ext = name.includes(".") ? (name.split(".").pop() || "txt").toLowerCase() : "txt";
-    const clipped = raw.length > 400000;
+    const clipped = raw.length > PREVIEW_CHAR_LIMIT;
     if (clipped) this.fileTruncated = true;
-    const value = clipped ? raw.slice(0, 400000) : raw;
+    const value = clipped ? raw.slice(0, PREVIEW_CHAR_LIMIT) : raw;
     const rawHsFont = hostSettings()?.font_family;
-    const hsFont = typeof rawHsFont === "string" ? rawHsFont : "";
-    this.editorState?.release();
-    this.editorState = EditorState.new({
+    const spec: EditorSpec = {
       language: LANG[ext] ?? ext,
-      readonly: true,
       value,
-      ...(hsFont ? { font_family: hsFont } : {}),
-      syntax: {
-        keyword: th.ansi5,
-        string: th.ansi2,
-        comment: th.dim,
-        function: th.ansi4,
-        type: th.ansi3,
-        number: th.ansi1,
-        constant: th.ansi6,
-      },
-    });
+      fontFamily: typeof rawHsFont === "string" ? rawHsFont : "",
+      indent: detectIndent(value),
+    };
+    this.editorSpec = spec;
+    this.previewMarkdown = MARKDOWN_EXTS[ext] === true && value.length <= MARKDOWN_RENDER_LIMIT;
+    this.buildEditor(spec);
     cx.notify();
   }
 
@@ -514,6 +638,8 @@ export default class KeepFiles extends View {
                           const isDir = entry.endsWith("/");
                           const sel = this.selectedFile === entry;
                           return h_flex()
+                            .id(`files-row-${entry}`)
+                            .drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
                             .w_full()
                             .h(36)
                             .pr(12)
@@ -546,8 +672,7 @@ export default class KeepFiles extends View {
                         if (entry === "__LOAD_MORE__") {
                           c2.spawn(async (c3) => this.loadMore(c3));
                         } else if (entry.endsWith("/")) {
-                          const base = this.cwd === "/" ? "" : this.cwd;
-                          const sub = `${base}/${entry.slice(0, -1)}`;
+                          const sub = childPath(this.cwd || "/", entry);
                           c2.spawn(async (c3) => {
                             await this.loadFiles(sub, c3);
                             c3.notify();
@@ -634,39 +759,97 @@ export default class KeepFiles extends View {
                     )
                   )
                   .child(
-                    zedIconBtn(c, {
-                      id: "files-preview-close",
-                      icon: "x",
-                      tip: t("files.closePreview"),
-                      size: 26,
-                      iconSize: 13,
-                      onClick: (_e, c2) => {
-                        this.selectedFile = null;
-                        this.releasePreview();
-                        c2.notify();
-                      },
-                    })
+                    h_flex()
+                      .flex_none()
+                      .gap(2)
+                      .items_center()
+                      .when(this.previewMarkdown && Boolean(this.editorState), (el) =>
+                        el.child(
+                          zedIconBtn(c, {
+                            id: "files-preview-markdown",
+                            icon: "eye",
+                            tip: t("files.renderMarkdown"),
+                            active: viewerPrefs.renderMarkdown,
+                            size: 26,
+                            iconSize: 13,
+                            onClick: (_e, c2) => this.toggleMarkdown(c2),
+                          })
+                        )
+                      )
+                      .when(Boolean(this.editorState) && !this.showingMarkdown(), (el) =>
+                        el.child(
+                          zedIconBtn(c, {
+                            id: "files-preview-wrap",
+                            icon: "wrap-text",
+                            tip: t("files.softWrap"),
+                            active: viewerPrefs.softWrap,
+                            size: 26,
+                            iconSize: 13,
+                            onClick: (_e, c2) => this.toggleSoftWrap(c2),
+                          })
+                        )
+                      )
+                      .child(
+                        zedIconBtn(c, {
+                          id: "files-preview-close",
+                          icon: "x",
+                          tip: t("files.closePreview"),
+                          size: 26,
+                          iconSize: 13,
+                          onClick: (_e, c2) => {
+                            this.selectedFile = null;
+                            this.releasePreview();
+                            c2.notify();
+                          },
+                        })
+                      )
                   )
               )
               .when(hasPreview, (el) =>
                 el.child(
                   v_flex()
+                    .id("files-preview-body")
                     .flex_1()
                     .min_h(0)
                     .w_full()
                     .bg(c.codeBg)
+                    .on_key_down((ev, c2) => {
+                      const nk = normalizeKey(ev);
+                      if (nk.key !== "escape" || !nk.unmodified) return;
+                      c2.stop_propagation();
+                      this.returnFocus();
+                    })
                     .child(
-                      this.editorState
-                        ? Editor.new(this.editorState)
-                            .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
-                            .text_size(cf.size)
+                      this.editorSpec && this.showingMarkdown()
+                        ? div()
                             .flex_1()
                             .min_h(0)
-                        : div()
-                            .p(14)
-                            .text_size(UI.fsSub)
-                            .text_color(c.dim)
-                            .child(this.fileError || t("files.loadingFile"))
+                            .w_full()
+                            .px(14)
+                            .py(10)
+                            .text_size(UI.fsControl)
+                            .text_color(c.fg)
+                            .child(
+                              TextView.markdown(`files-md-${this.previewGen}`, this.editorSpec.value)
+                                .selectable(true)
+                                .scrollable(true)
+                                .on_link_click((url, c3) => {
+                                  // Repository text is untrusted: never hand other URL schemes to the desktop.
+                                  if (/^https?:\/\//i.test(url)) c3.open_url(url);
+                                })
+                                .size_full()
+                            )
+                        : this.editorState
+                          ? Editor.new(this.editorState)
+                              .when(Boolean(cf.family), (el) => (cf.family ? el.font_family(cf.family) : el))
+                              .text_size(cf.size)
+                              .flex_1()
+                              .min_h(0)
+                          : div()
+                              .p(14)
+                              .text_size(UI.fsSub)
+                              .text_color(c.dim)
+                              .child(this.fileError || t("files.loadingFile"))
                     )
                 )
               )

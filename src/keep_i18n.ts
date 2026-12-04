@@ -293,6 +293,8 @@ const EN = {
   "files.loadingFile": "Loading file...",
   "files.readError": "Unable to read file or file is too large.",
   "files.binaryError": "Binary file · no text preview",
+  "files.softWrap": "Wrap long lines",
+  "files.renderMarkdown": "Render Markdown",
 
   // Details panel
   "details.empty": "Select a thread to view details.",
@@ -945,6 +947,8 @@ const KO = {
   "files.loadingFile": "파일 읽는 중...",
   "files.readError": "파일을 읽을 수 없거나 크기가 너무 큽니다.",
   "files.binaryError": "바이너리 파일 · 텍스트 미리보기 불가",
+  "files.softWrap": "긴 줄 줄바꿈",
+  "files.renderMarkdown": "Markdown 렌더링",
 
   // Details panel
   "details.empty": "스레드를 선택하면 세부 정보가 표시됩니다.",
