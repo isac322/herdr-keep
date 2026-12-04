@@ -222,6 +222,7 @@ pub enum HandshakeFrame {
         id: String,
         token: Option<String>,
         client: ClientIdentity,
+        replace_slot: bool,
     },
     PeerHello {
         id: String,
@@ -266,10 +267,15 @@ pub fn parse_handshake_frame(
                     format!("Invalid hello.client: {}", e),
                 )
             })?;
+            let replace_slot = obj
+                .get("replace_slot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             Ok(HandshakeFrame::Hello {
                 id: fid,
                 token,
                 client,
+                replace_slot,
             })
         }
         "peer_hello" => {

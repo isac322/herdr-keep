@@ -120,6 +120,8 @@ struct SyncDeltaResp<'a> {
     head_seq: i64,
     events: &'a [EventLogEntry],
     machines: &'a [Value],
+    #[serde(rename = "liveViews", skip_serializing_if = "Option::is_none")]
+    live_views: Option<BTreeMap<String, EffectiveThreadView>>,
 }
 
 #[derive(Serialize)]
@@ -218,7 +220,7 @@ impl Hub {
             .ensure_local_core_id(snap.core_id.as_deref())
             .map_err(|e| format!("Failed to resolve core_id: {}", e))?;
 
-        let events = EventBus::new(512);
+        let events = EventBus::new(2048);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let tab_locks = Arc::new(TabLockRegistry::new());
         let live_forest = Arc::new(RwLock::new(LiveTerminalForest::default()));
@@ -690,6 +692,11 @@ impl Hub {
                     {
                         CachedSyncOutcome::Delta { head_seq, events } => {
                             let cs = self.core_client.snapshot().await;
+                            let live_views = if codec.schema_version() >= 2 {
+                                Some(self.refresh_live_forest().await)
+                            } else {
+                                None
+                            };
                             Ok(encode_direct_result(
                                 codec,
                                 &SyncDeltaResp {
@@ -698,6 +705,7 @@ impl Hub {
                                     head_seq,
                                     events: &events,
                                     machines: &cs.machines,
+                                    live_views,
                                 },
                             ))
                         }
@@ -1162,7 +1170,7 @@ impl Hub {
                     }
                 }
                 self.core_client
-                    .terminal_keep(&address, "tab")
+                    .terminal_keep(&address, true)
                     .await
                     .map_err(|e| RpcErr::new("internal_error", e))?;
                 self.publish_local_live_views(&core_id).await;
@@ -1190,7 +1198,7 @@ impl Hub {
                             format!("Thread {} has no live terminal to reattach", tab_id),
                         )
                     })?;
-                let _parent_tab = detached_parent_tab_in_snapshot(&cs, &tab_id, &lead_term_id)
+                let parent_tab = detached_parent_tab_in_snapshot(&cs, &tab_id, &lead_term_id)
                     .ok_or_else(|| {
                         RpcErr::new(
                             "invalid_params",
@@ -1198,6 +1206,7 @@ impl Hub {
                         )
                     })?;
                 let tid_bare = normalize_tab_id(&tab_id);
+                let parent_bare = normalize_tab_id(&parent_tab);
                 self.core_client
                     .update_herdr_app_doc(|existed, val| {
                         if !existed {
@@ -1207,6 +1216,23 @@ impl Hub {
                         else {
                             return Ok(((), false));
                         };
+                        let parent_still_exists = spaces.iter().any(|sp| {
+                            sp.get("tabs")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|tabs| {
+                                    tabs.iter().any(|tb| {
+                                        tb.get("id").and_then(|v| v.as_str()).is_some_and(|s| {
+                                            s == parent_tab || normalize_tab_id(s) == parent_bare
+                                        })
+                                    })
+                                })
+                        });
+                        if !parent_still_exists {
+                            return Err(format!(
+                                "Thread {} parent {} is no longer open; cannot reattach child terminal",
+                                tab_id, parent_tab
+                            ));
+                        }
                         let mut changed = false;
                         let mut removed_space_id: Option<String> = None;
                         spaces.retain_mut(|sp| {
@@ -1254,6 +1280,8 @@ impl Hub {
                     .core_client
                     .label_terminal(&lead_term_id, clear_labels)
                     .await;
+                let _ = self.core_client.terminal_keep(&lead_term_id, false).await;
+                self.live_forest.write().await.remove_tab_state(&tab_id);
                 self.store
                     .delete_thread_with_bus(&core_id, &tab_id, false, Some(&self.events))
                     .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
@@ -1460,7 +1488,9 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                self.live_forest.write().await.clear_recent_failed(&tab_id);
+                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
+                    self.publish_local_live_views(&core_id).await;
+                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => {
@@ -1492,7 +1522,9 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                self.live_forest.write().await.clear_recent_failed(&tab_id);
+                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
+                    self.publish_local_live_views(&core_id).await;
+                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkSeen {
@@ -1538,7 +1570,9 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                self.live_forest.write().await.clear_recent_failed(&tab_id);
+                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
+                    self.publish_local_live_views(&core_id).await;
+                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadRename { tab_id, title, .. } => {
@@ -1601,7 +1635,9 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                self.live_forest.write().await.clear_recent_failed(&tab_id);
+                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
+                    self.publish_local_live_views(&core_id).await;
+                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadArchive {
@@ -3548,10 +3584,17 @@ async fn run_ssh_peer_loop(
         let _ = stdin.write_all(init_line.as_bytes()).await;
         let _ = stdin.flush().await;
 
+        const REMOTE_LIVE_THROTTLE: Duration = Duration::from_millis(200);
         let mut pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>> = HashMap::new();
         let mut rbuf = String::new();
         let mut synced_initial = false;
         let mut buffered_patches: Vec<(i64, String, String, Value)> = Vec::new();
+        let mut pending_live_update: Option<BTreeMap<String, EffectiveThreadView>> = None;
+        let mut last_live_sent_at: Option<tokio::time::Instant> = None;
+        let mut live_flush_armed = false;
+        let live_flush_sleep = tokio::time::sleep(REMOTE_LIVE_THROTTLE);
+        tokio::pin!(live_flush_sleep);
+
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -3561,6 +3604,22 @@ async fn run_ssh_peer_loop(
                         let _ = child.wait().await;
                         stderr_task.abort();
                         return;
+                    }
+                }
+                _ = &mut live_flush_sleep, if live_flush_armed => {
+                    live_flush_armed = false;
+                    if synced_initial {
+                        if let Some(views) = pending_live_update.take() {
+                            if let Some(rsnap) = hub.remote_snapshots.write().await.get_mut(&core_id) {
+                                rsnap.live_views = views.clone();
+                            }
+                            let _ = hub.events.send(DomainEvent::LiveUpdated {
+                                core_id: core_id.clone(),
+                                machine: Some(local_alias.clone()),
+                                threads: views,
+                            });
+                            last_live_sent_at = Some(tokio::time::Instant::now());
+                        }
                     }
                 }
                 Some((id, method, params, tx)) = req_rx.recv() => {
@@ -3592,6 +3651,17 @@ async fn run_ssh_peer_loop(
                                 if let Some(snap_val) = snap_opt {
                                     if let Ok(mut ms) = serde_json::from_value::<MachineStateSnapshot>(snap_val.clone()) {
                                         last_seq = ms.head_seq;
+                                        if ms.live_views.is_empty() && !ms.threads.is_empty() {
+                                            for (tid, tr) in &ms.threads {
+                                                ms.live_views.insert(
+                                                    tid.clone(),
+                                                    LiveTerminalForest::synthesize_from_thread_record(
+                                                        tr,
+                                                        &ms.settings,
+                                                    ),
+                                                );
+                                            }
+                                        }
                                         stamp_machine_alias(&mut ms, &local_alias);
                                         hub.remote_snapshots.write().await.insert(core_id.clone(), ms.clone());
                                         let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: ms });
@@ -3613,6 +3683,37 @@ async fn run_ssh_peer_loop(
                                             }
                                         }
                                     }
+                                    if let Some(threads_val) = res
+                                        .get("liveViews")
+                                        .or_else(|| res.get("live_views"))
+                                    {
+                                        if let Ok(mut parsed_views) = serde_json::from_value::<
+                                            BTreeMap<String, EffectiveThreadView>,
+                                        >(threads_val.clone())
+                                        {
+                                            for view in parsed_views.values_mut() {
+                                                for c in &mut view.children.items {
+                                                    c.machine = Some(local_alias.clone());
+                                                }
+                                                for c in &mut view.recent_failed_children {
+                                                    c.machine = Some(local_alias.clone());
+                                                }
+                                            }
+                                            if let Some(rsnap) = hub
+                                                .remote_snapshots
+                                                .write()
+                                                .await
+                                                .get_mut(&core_id)
+                                            {
+                                                rsnap.live_views = parsed_views.clone();
+                                            }
+                                            let _ = hub.events.send(DomainEvent::LiveUpdated {
+                                                core_id: core_id.clone(),
+                                                machine: Some(local_alias.clone()),
+                                                threads: parsed_views,
+                                            });
+                                        }
+                                    }
                                 }
                                 synced_initial = true;
                                 for (seq, kind, eid, payload) in buffered_patches.drain(..) {
@@ -3620,6 +3721,18 @@ async fn run_ssh_peer_loop(
                                         last_seq = seq;
                                         emit_remote_patch(&hub, &core_id, &local_alias, seq, kind, eid, payload).await;
                                     }
+                                }
+                                if let Some(views) = pending_live_update.take() {
+                                    live_flush_armed = false;
+                                    if let Some(rsnap) = hub.remote_snapshots.write().await.get_mut(&core_id) {
+                                        rsnap.live_views = views.clone();
+                                    }
+                                    let _ = hub.events.send(DomainEvent::LiveUpdated {
+                                        core_id: core_id.clone(),
+                                        machine: Some(local_alias.clone()),
+                                        threads: views,
+                                    });
+                                    last_live_sent_at = Some(tokio::time::Instant::now());
                                 }
                                 update_peer_status(&hub, PeerStatusInfo {
                                     core_id: core_id.clone(),
@@ -3679,16 +3792,33 @@ async fn run_ssh_peer_loop(
                                             c.machine = Some(local_alias.clone());
                                         }
                                     }
-                                    if let Some(rsnap) =
-                                        hub.remote_snapshots.write().await.get_mut(&core_id)
-                                    {
-                                        rsnap.live_views = parsed_views.clone();
+                                    pending_live_update = Some(parsed_views);
+                                    if synced_initial && !live_flush_armed {
+                                        let elapsed = last_live_sent_at
+                                            .map(|t| t.elapsed())
+                                            .unwrap_or(REMOTE_LIVE_THROTTLE);
+                                        if elapsed >= REMOTE_LIVE_THROTTLE {
+                                            if let Some(views) = pending_live_update.take() {
+                                                if let Some(rsnap) =
+                                                    hub.remote_snapshots.write().await.get_mut(&core_id)
+                                                {
+                                                    rsnap.live_views = views.clone();
+                                                }
+                                                let _ = hub.events.send(DomainEvent::LiveUpdated {
+                                                    core_id: core_id.clone(),
+                                                    machine: Some(local_alias.clone()),
+                                                    threads: views,
+                                                });
+                                                last_live_sent_at = Some(tokio::time::Instant::now());
+                                            }
+                                        } else {
+                                            let rem = REMOTE_LIVE_THROTTLE.saturating_sub(elapsed);
+                                            live_flush_sleep
+                                                .as_mut()
+                                                .reset(tokio::time::Instant::now() + rem);
+                                            live_flush_armed = true;
+                                        }
                                     }
-                                    let _ = hub.events.send(DomainEvent::LiveUpdated {
-                                        core_id: core_id.clone(),
-                                        machine: Some(local_alias.clone()),
-                                        threads: parsed_views,
-                                    });
                                 }
                             }
                         } else if ev_name == "doc.synced" {
@@ -3704,6 +3834,8 @@ async fn run_ssh_peer_loop(
                         } else if ev_name == "sync.reset_required" {
                             synced_initial = false;
                             buffered_patches.clear();
+                            pending_live_update = None;
+                            live_flush_armed = false;
                             sync_req_seq = sync_req_seq.wrapping_add(1);
                             active_sync_req_id = format!("sync-init-{}", sync_req_seq);
                             let reset_req = json!({

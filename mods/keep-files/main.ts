@@ -73,6 +73,7 @@ export default class KeepFiles extends View {
   loading!: boolean;
   loadingMore!: boolean;
   loadQueued!: boolean;
+  _pendingRootKey!: string | null;
   wasVisible!: boolean;
   watchedDir!: string | null;
   watcher!: FolderWatch | null;
@@ -99,6 +100,8 @@ export default class KeepFiles extends View {
     this.loading = false;
     this.loadingMore = false;
     this.loadQueued = false;
+    this._queuedDirOverride = null;
+    this._pendingRootKey = null;
     this.wasVisible = false;
     this.watchedDir = null;
     this.watcher = null;
@@ -273,11 +276,9 @@ export default class KeepFiles extends View {
     } else {
       this.fileTruncated = false;
       daemonErr = daemonRes?.error || null;
-      if (!this.machine) {
-        raw = await readTextFile(full).catch(() => null);
-        if (this._closed || this.selectedFile !== name) return;
-        if (raw !== null && raw.includes("\0")) isBinary = true;
-      }
+      raw = await readTextFile(full, this.machine ? { on: this.machine } : undefined).catch(() => null);
+      if (this._closed || this.selectedFile !== name) return;
+      if (raw !== null && raw.includes("\0")) isBinary = true;
     }
 
     if (isBinary) {
@@ -332,10 +333,15 @@ export default class KeepFiles extends View {
 
     const { cwd, on } = this.activeLoc();
     const k = `${on || "local"}::${cwd || ""}`;
-    if ((!this.wasVisible || k !== this.rootKey) && !checking()) {
+    if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
       this.wasVisible = true;
+      this._pendingRootKey = k;
       cx.spawn(async (c2) => {
-        await this.loadFiles(null, c2);
+        try {
+          await this.loadFiles(null, c2);
+        } finally {
+          if (this._pendingRootKey === k) this._pendingRootKey = null;
+        }
         c2.notify();
       });
     }

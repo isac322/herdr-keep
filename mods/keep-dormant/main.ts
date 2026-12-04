@@ -113,8 +113,8 @@ export default class KeepDormant extends View {
         /^(?:tab\s+\d+|Thread(?:\s+\d+)?|New thread|keep-dormant|No project)$/i.test(trimmed)
       )
         return true;
-      // biome-ignore lint/suspicious/noMisleadingCharacterClass: matches spinner symbols individually
-      if (/^[\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*/.test(trimmed)) return true;
+      // biome-ignore lint/suspicious/noMisleadingCharacterClass: matches spinner/harness prefixes individually
+      if (/^(?:π(?:\s+|[>:|·-]|$)|[\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*)/.test(trimmed)) return true;
       if (sp?.name && trimmed === sp.name.trim()) return true;
       return false;
     };

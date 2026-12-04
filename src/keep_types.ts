@@ -66,6 +66,12 @@ export interface KeepSocketLike {
   close(): Promise<void> | void;
 }
 
+export interface KeepTcpSocket {
+  write(data: string): Promise<void>;
+  read(maxBytes?: number): Promise<Uint8Array | null>;
+  close(): Promise<void> | void;
+}
+
 export interface KeepClientOpts {
   session?: string;
   clientKind?: string;
@@ -75,6 +81,8 @@ export interface KeepClientOpts {
   subscribeEvents?: boolean;
   readWsConfig?: () => Promise<KeepWsConfig>;
   connectSocket?: (url: string) => Promise<KeepSocketLike>;
+  connectTcp?: (host: string, port: number) => Promise<KeepTcpSocket>;
+  replaceSlot?: boolean;
   autoReconnect?: boolean;
   timerProvider?: TimerProvider | null;
 }

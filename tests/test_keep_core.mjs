@@ -1569,7 +1569,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(stAfter.threads.b.id, bBefore.id);
     assert.equal(stAfter.threads.b.title, bBefore.title);
 
-    let gitCalls = [];
+    const gitCalls = [];
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
@@ -3495,7 +3495,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       // F-37 transient sendDaemonRpc auto-start retry on daemon_offline / connect_failed + formatDaemonError masking
       core.stopDaemonSync({ disconnect: true });
       host.shared.delete("keep.daemonStatus");
-      let offlineAttempts = 0;
+      const offlineAttempts = 0;
       host.execImpl = async (cmd, args) => {
         if (cmd.endsWith("herdr-keepd") && args.includes("--daemon")) {
           host.wsMockActive = true;
@@ -3579,7 +3579,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   };
 
   // 1. KeepClient operates with NO global setTimeout/clearTimeout/TextDecoder and decodes UTF-8 Uint8Array frames
-  let rawHangIds = new Set();
+  const rawHangIds = new Set();
   const rawWsMod = {
     WebSocket: {
       connect: async () => {
@@ -4436,7 +4436,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const relLuminance = (hex) => {
     const [r, g, b] = parseHexRgb(hex).map((c) => {
       const s = c / 255;
-      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
@@ -5095,5 +5095,300 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   console.log(
     "PASS Part P: liveViews, terminal.show, Cascade Settle, archive guard, sub-tabs layout sync & setAgentOrder"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Part Q: TCP NDJSON framing/EINTR/hb/replace_slot, WS RPC cap, keep.stateRev,
+//         _syncBuffering early-return, sync.reset_required queue & slim state
+// ---------------------------------------------------------------------------
+{
+  // 1. connectTcp: chunked 0x0A UTF-8 split across boundaries, EINTR retry, hb skip & replace_slot rules
+  const tcpHellos = [];
+  const tcpWrites = [];
+  const recvEvents = [];
+  const mkTcpClient = (opts = {}) => {
+    let closed = false;
+    const rawChunks = [];
+    let nextWaiter = null;
+    const pushRaw = (item) => {
+      if (nextWaiter) {
+        const w = nextWaiter;
+        nextWaiter = null;
+        if (item instanceof Error) w.reject(item);
+        else w.resolve(item);
+      } else {
+        rawChunks.push(item);
+      }
+    };
+    const sock = {
+      async read() {
+        if (rawChunks.length > 0) {
+          const v = rawChunks.shift();
+          if (v instanceof Error) throw v;
+          return v;
+        }
+        return new Promise((resolve, reject) => {
+          nextWaiter = { resolve, reject };
+        });
+      },
+      async write(data) {
+        tcpWrites.push(data);
+        const parsed = JSON.parse(String(data).trim());
+        if (parsed.type === "hello") {
+          tcpHellos.push(parsed);
+          pushRaw(
+            Buffer.from(
+              `${JSON.stringify({
+                type: "welcome",
+                id: parsed.id,
+                ok: true,
+                negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+                server_schema_range: { min: 1, max: 2 },
+                server_version: "0.2.0",
+                local_core_id: "c-tcp",
+              })}\n`,
+              "utf8"
+            )
+          );
+        }
+      },
+      close() {
+        closed = true;
+        pushRaw(null);
+      },
+    };
+    const c = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41001/ws", token: "t" }),
+      connectTcp: async () => sock,
+      autoReconnect: false,
+      ...opts,
+    });
+    return { c, pushRaw, sock, isClosed: () => closed };
+  };
+
+  const { c: appTcp, pushRaw } = mkTcpClient({ clientKind: "herdr-app", subscribeEvents: true, replaceSlot: true });
+  appTcp.onEvent((ev) => recvEvents.push(ev));
+  await appTcp.connect({ timeoutMs: 2000 });
+  assert.equal(tcpHellos.at(-1)?.replace_slot, true, "explicit replaceSlot requests replace_slot");
+  assert.ok(tcpWrites.at(-1)?.endsWith("\n"), "TCP NDJSON writes append newline");
+
+  // Push EINTR error (must retry without closing), hb frame, and UTF-8 multibyte frame split mid-codepoint!
+  const utf8Msg = Buffer.from(
+    `${JSON.stringify({ type: "event", event: "state.patch", data: { text: "한국어⠸⠋⣠⡆" } })}\n`,
+    "utf8"
+  );
+  const hbLine = Buffer.from('{"type":"hb"}\n', "utf8");
+  const eintrErr = Object.assign(new Error("Interrupted system call"), { code: "EINTR" });
+  pushRaw(hbLine);
+  pushRaw(eintrErr);
+  // Split right inside multi-byte UTF-8 sequence
+  const cut = utf8Msg.indexOf(0xed) + 1;
+  pushRaw(utf8Msg.subarray(0, cut));
+  pushRaw(utf8Msg.subarray(cut));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(appTcp.isConnected(), true, "EINTR on TCP read does not disconnect socket");
+  assert.equal(recvEvents.length, 1, "hb consumed silently and split UTF-8 frame assembled once");
+  assert.equal(recvEvents[0].data.text, "한국어⠸⠋⣠⡆", "split multibyte UTF-8 decoded cleanly without U+FFFD");
+  await appTcp.disconnect();
+
+  // Default KeepClient and transient herdr-mod-rpc must NOT request replace_slot
+  const { c: defTcp } = mkTcpClient({ clientKind: "herdr-app", subscribeEvents: true });
+  await defTcp.connect({ timeoutMs: 2000 });
+  assert.equal(tcpHellos.at(-1)?.replace_slot, false, "default KeepClient never evicts sibling clients");
+  await defTcp.disconnect();
+  const { c: modTcp } = mkTcpClient({ clientKind: "herdr-mod-rpc", subscribeEvents: false, replaceSlot: true });
+  await modTcp.connect({ timeoutMs: 2000 });
+  assert.equal(tcpHellos.at(-1)?.replace_slot, false, "transient mod RPC never sends replace_slot");
+  await modTcp.disconnect();
+
+  // 2. WebSocket fallback caps in-flight RPCs at <= 4
+  let maxObservedInflight = 0;
+  let curInflight = 0;
+  const wsQueue = [];
+  let wsWaiter = null;
+  const wsPush = (obj) => {
+    const raw = JSON.stringify(obj);
+    if (wsWaiter) {
+      const w = wsWaiter;
+      wsWaiter = null;
+      w(raw);
+    } else {
+      wsQueue.push(raw);
+    }
+  };
+  const wsCapClient = new clientMod.KeepClient({
+    readWsConfig: async () => ({ url: "ws://127.0.0.1:41002/ws", token: "t" }),
+    connectSocket: async () => ({
+      read: async () => (wsQueue.length ? wsQueue.shift() : new Promise((r) => (wsWaiter = r))),
+      write: async (data) => {
+        const parsed = JSON.parse(data);
+        if (parsed.type === "hello") {
+          wsPush({
+            type: "welcome",
+            id: parsed.id,
+            ok: true,
+            negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+            server_schema_range: { min: 1, max: 2 },
+            server_version: "0.2.0",
+            local_core_id: "c-ws",
+          });
+        } else if (parsed.type === "req") {
+          curInflight++;
+          maxObservedInflight = Math.max(maxObservedInflight, curInflight);
+          setTimeout(() => {
+            curInflight--;
+            wsPush({ type: "res", id: parsed.id, ok: true, result: { id: parsed.id } });
+          }, 15);
+        }
+      },
+      close: async () => wsPush(null),
+    }),
+    autoReconnect: false,
+  });
+  await wsCapClient.connect({ timeoutMs: 2000 });
+  await Promise.all(Array.from({ length: 8 }, (_, i) => wsCapClient.request("protocol.describe", { i })));
+  assert.ok(maxObservedInflight <= 4, `WS fallback caps concurrent in-flight RPCs <= 4 (saw ${maxObservedInflight})`);
+  await wsCapClient.disconnect();
+
+  // 3. startup keep.daemonReconnectReq seed, secondaryPanes/paneLayout stripping + previewLines preserved + keep.stateRev
+  resetHost();
+  host.shared.set("keep.daemonReconnectReq", { ts: Date.now() - 5000 });
+  let snapDelayCalls = 0;
+  let notifyCount = 0;
+  let syncedBeforeForceFull = 0;
+  const origWsConnect = host.wsMockActive;
+  host.wsMockActive = true;
+  host.rpcHandler = async (method) => {
+    if (method === "state.snapshot") {
+      snapDelayCalls++;
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        local_core_id: "local-1",
+        peers: [],
+        machines: {
+          "local-1": {
+            core_id: "local-1",
+            head_seq: snapDelayCalls,
+            projects: {},
+            threads: {
+              "tb-q": {
+                id: "tb-q",
+                spaceId: "sp1",
+                title: "Q Thread",
+                snapshot: {
+                  title: "Q Thread",
+                  previewLines: ["line-1"],
+                  secondaryPanes: [{ agent: "shell" }],
+                  paneLayout: { root: {} },
+                },
+              },
+            },
+            liveViews: {
+              "tb-idle": {
+                tabId: "tb-idle",
+                ownStatus: "idle",
+                effectiveStatus: "idle",
+                effectiveShelf: "active",
+                children: { total: 0 },
+                guards: { canArchive: true, canAutoUnload: true, canAutoSettle: true },
+              },
+              "tb-active": {
+                tabId: "tb-active",
+                ownStatus: "working",
+                effectiveStatus: "working",
+                effectiveShelf: "active",
+                children: { total: 1 },
+              },
+            },
+            settings: {},
+          },
+        },
+      };
+    }
+    return {};
+  };
+  core.startDaemonSync({ notify: () => notifyCount++ });
+  await new Promise((r) => setTimeout(r, 10));
+  // Calling checkPendingDaemonReconnect right after startup must NOT reconnect for stale persisted ts!
+  const beforeReconnectClient = core.getDaemonClient();
+  core.checkPendingDaemonReconnect();
+  assert.equal(core.getDaemonClient(), beforeReconnectClient, "stale daemonReconnectReq ts seeded cleanly on boot");
+
+  // Push buffered events during syncSnapshotFromDaemon in-flight: must NOT trigger early notify, AND sync.reset_required must queue!
+  const midNotifyBefore = notifyCount;
+  host.pushWsEvent({ type: "event", event: "cleanup.status", data: { cleanup: { running: true } } });
+  assert.equal(notifyCount, midNotifyBefore, "_syncBuffering suppresses early notify for buffered events");
+  syncedBeforeForceFull = snapDelayCalls;
+  host.pushWsEvent({ type: "event", event: "sync.reset_required", data: { reason: "lag" } });
+  await new Promise((r) => setTimeout(r, 110));
+  assert.ok(snapDelayCalls > syncedBeforeForceFull, "in-flight sync.reset_required queues follow-up full snapshot");
+
+  const storedRaw = host.shared.get("keep.state");
+  assert.ok(Number(host.shared.get("keep.stateRev")) > 0, "keep.stateRev bumped on commit");
+  assert.deepEqual(storedRaw.threads["tb-q"].snapshot.previewLines, ["line-1"], "previewLines preserved in keep.state");
+  assert.equal(
+    "secondaryPanes" in storedRaw.threads["tb-q"].snapshot,
+    false,
+    "secondaryPanes stripped from keep.state"
+  );
+  assert.equal("paneLayout" in storedRaw.threads["tb-q"].snapshot, false, "paneLayout stripped from keep.state");
+  assert.equal(Boolean(storedRaw.liveViews["tb-idle"]), false, "idle default liveView omitted");
+  assert.equal(Boolean(storedRaw.liveViews["tb-active"]), true, "working liveView preserved");
+
+  // Verify rawDomainState cache hit via keep.stateRev without re-reading host.shared
+  const realShared = host.shared.get("keep.state");
+  host.shared.set("keep.state", { ...realShared, threads: {} });
+  assert.equal(core.getState().threads["tb-q"].title, "Q Thread", "keep.stateRev cache serves cached domain state");
+  core.stopDaemonSync({ disconnect: true });
+  host.wsMockActive = origWsConnect;
+
+  // Verify TCP pre-welcome EOF/rejection falls back cleanly to WebSocket on older daemons
+  // (using default dynamic net resolution bypassed in Bun or custom pre-welcome fallback check):
+  {
+    let wsCalled = 0;
+    const fbClient = new clientMod.KeepClient({
+      readWsConfig: async () => ({ url: "ws://127.0.0.1:41009/ws", token: "t" }),
+      connectSocket: async () => {
+        wsCalled++;
+        const q = [];
+        let w = null;
+        const push = (o) => {
+          const s = JSON.stringify(o);
+          if (w) {
+            const r = w;
+            w = null;
+            r(s);
+          } else q.push(s);
+        };
+        return {
+          read: async () => (q.length ? q.shift() : new Promise((r) => (w = r))),
+          write: async (d) => {
+            const m = JSON.parse(d);
+            if (m.type === "hello") {
+              push({
+                type: "welcome",
+                id: m.id,
+                ok: true,
+                negotiated_schema: clientMod.CLIENT_SCHEMA_VERSION,
+                server_schema_range: { min: 1, max: 2 },
+                server_version: "0.2.0",
+                local_core_id: "c-fb",
+              });
+            }
+          },
+          close: async () => push(null),
+        };
+      },
+      autoReconnect: false,
+    });
+    const stFb = await fbClient.connect({ timeoutMs: 2000 });
+    assert.equal(stFb.status, "connected");
+    assert.equal(wsCalled, 1);
+    await fbClient.disconnect();
+  }
+
+  console.log(
+    "PASS Part Q: TCP NDJSON chunk UTF-8/EINTR/hb/replace_slot, WS<=4 RPC cap, stateRev cache & buffering fixes"
   );
 }

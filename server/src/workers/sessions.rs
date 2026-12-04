@@ -182,19 +182,33 @@ pub fn detect_agent_from_argv(argv: &[String]) -> String {
     String::new()
 }
 
+fn is_spinner_prefix_char(c: char) -> bool {
+    c.is_whitespace()
+        || ('\u{2800}'..='\u{28FF}').contains(&c)
+        || "✳✶✻✽✦✧✓✔✕✖✗✘⚙\u{fe0f}●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~".contains(c)
+}
+
 fn strip_spinner_prefixes(s: &str) -> &str {
-    s.trim_start_matches(|c: char| {
-        c.is_whitespace() || "✳✶✻✽✦✧⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✓✔✕✖✗✘⚙\u{fe0f}●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~".contains(c)
-    })
-    .trim()
+    s.trim_start_matches(is_spinner_prefix_char).trim()
 }
 
 fn strip_harness_prefix(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix("π") {
-        let trimmed_kw = rest.trim_start();
-        if let Some(ch) = trimmed_kw.chars().next() {
+        if rest.is_empty() {
+            return "";
+        }
+        if rest.starts_with(char::is_whitespace) {
+            let trimmed_kw = rest.trim_start();
+            if let Some(ch) = trimmed_kw.chars().next() {
+                if matches!(ch, '>' | ':' | '|' | '·' | '-') {
+                    return trimmed_kw[ch.len_utf8()..].trim();
+                }
+            }
+            return trimmed_kw;
+        }
+        if let Some(ch) = rest.chars().next() {
             if matches!(ch, '>' | ':' | '|' | '·' | '-') {
-                return trimmed_kw[ch.len_utf8()..].trim();
+                return rest[ch.len_utf8()..].trim();
             }
         }
     }
@@ -246,6 +260,7 @@ fn is_generic_title_token(low: &str) -> bool {
             | "omo"
             | "omo-native"
             | "opencode"
+            | "π"
     ) {
         return true;
     }
@@ -374,6 +389,10 @@ pub fn is_auto_placeholder_title(name: &str, space_name: &str) -> bool {
         return true;
     }
     if strip_spinner_prefixes(tr) != tr {
+        return true;
+    }
+    let after_harness = strip_harness_prefix(tr);
+    if after_harness != tr && strip_spinner_prefixes(after_harness) != after_harness {
         return true;
     }
     clean_harness_title(tr, "", space_name).is_empty()
@@ -2025,5 +2044,22 @@ mod tests {
         }
         // A count git would reject is left alone rather than made worse.
         assert!(includes("x").is_empty());
+    }
+
+    #[test]
+    fn clean_harness_title_and_placeholder_handle_pi_and_all_braille_spinners() {
+        assert_eq!(
+            clean_harness_title("π ⠸ 󰾆 TASK1", "/tmp/w", "/tmp/w"),
+            "󰾆 TASK1"
+        );
+        assert_eq!(clean_harness_title("π ⣠ TASK3", "", ""), "TASK3");
+        assert_eq!(
+            clean_harness_title("⣾⣽⣻⢿⡿⣟⣯⣷ Build server", "", ""),
+            "Build server"
+        );
+        assert_eq!(clean_harness_title("π", "", ""), "");
+        assert_eq!(clean_harness_title("πr^2 formula", "", ""), "πr^2 formula");
+        assert!(is_auto_placeholder_title("π ⠸ Fix bug", ""));
+        assert!(is_auto_placeholder_title("π", ""));
     }
 }

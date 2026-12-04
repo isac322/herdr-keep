@@ -3,6 +3,7 @@ use crate::domain::path::canonical_folder_key;
 use crate::domain::project::canonical_project_identity;
 use crate::protocol::domain::{GitInfoRecord, ProjectRecord, ThreadRecord};
 use crate::workers::reconciler::{detect_terminal_agent_kind, normalize_pane_status};
+use crate::workers::sessions::clean_harness_title;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -373,8 +374,12 @@ fn child_display_name(term: &CoreTerminal, agent: &str) -> String {
         term.first_message.as_deref().unwrap_or("").trim(),
     ];
     for c in candidates {
-        if !c.is_empty() {
-            return c.to_string();
+        if c.is_empty() {
+            continue;
+        }
+        let cleaned = clean_harness_title(c, &term.cwd, "");
+        if !cleaned.is_empty() {
+            return cleaned;
         }
     }
     if !agent.is_empty() && agent != "shell" {
@@ -609,8 +614,8 @@ impl LiveTerminalForest {
         });
     }
 
-    pub fn clear_recent_failed(&mut self, tab_id: &str) {
-        self.recent_failed_by_tab.remove(tab_id);
+    pub fn clear_recent_failed(&mut self, tab_id: &str) -> bool {
+        let removed_recent = self.recent_failed_by_tab.remove(tab_id).is_some();
         let failed_live: HashSet<String> = self
             .children_by_tab
             .get(tab_id)
@@ -622,12 +627,15 @@ impl LiveTerminalForest {
                     .collect()
             })
             .unwrap_or_default();
-        if failed_live.is_empty() {
-            self.acknowledged_failed_children.remove(tab_id);
+        let ack_changed = if failed_live.is_empty() {
+            self.acknowledged_failed_children.remove(tab_id).is_some()
         } else {
             self.acknowledged_failed_children
-                .insert(tab_id.to_string(), failed_live);
-        }
+                .insert(tab_id.to_string(), failed_live.clone())
+                .as_ref()
+                != Some(&failed_live)
+        };
+        removed_recent || ack_changed
     }
 
     pub fn record_settled_children(&mut self, tab_id: &str) {
@@ -1312,5 +1320,22 @@ mod tests {
         assert!(!wt_item.is_cross_project);
         assert!(wt_item.is_cross_worktree);
         assert_eq!(wt_item.branch.as_deref(), Some("feat/wt"));
+    }
+
+    #[test]
+    fn child_display_name_strips_pi_and_braille_spinner_prefixes() {
+        let mut term = CoreTerminal {
+            address: "t-sub-spin".into(),
+            title: "π ⠸ Researcher".into(),
+            agent_title: "π ⣠ Fallback".into(),
+            agent: "omp".into(),
+            cwd: "/tmp/proj".into(),
+            ..Default::default()
+        };
+        assert_eq!(child_display_name(&term, "omp"), "Researcher");
+
+        term.title = "π ⠋".into();
+        term.agent_title = String::new();
+        assert_eq!(child_display_name(&term, "omp"), "omp");
     }
 }

@@ -2659,7 +2659,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     };
     const { view: npBrowseView, cx: npBrowseCx } = mountView("keep-new-project", { openBrowser: true });
     await flushAsync();
-    let npTree = npBrowseView.render(npBrowseCx);
+    const npTree = npBrowseView.render(npBrowseCx);
     assert.equal(npBrowseView.browser.hasMore, true, "FolderBrowserController paginates > 100 subdirs");
     const fbList = findById(npTree, "fb-dir-list").node;
     assert.ok(fbList?._meta?.handlers?.item_click, "fb-dir-list virtual list wired");
@@ -3501,7 +3501,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     spaceId: alphaProj.spaceIds?.[0] || "sp1",
     color: alphaProj.color,
   });
-  let cmProjTree = cmProjView.render(cmProjCx);
+  const cmProjTree = cmProjView.render(cmProjCx);
   assert.ok(collectIds(cmProjTree).includes("cm-proj-col-2"), "Project menu renders 8 OKLCH swatches");
   clickElement(cmProjTree, "cm-proj-col-2");
   assert.equal(core.getAllProjects().find((p) => p.folder === alphaProj.folder).color, core.PROJECT_QUICK_SWATCHES[2]);

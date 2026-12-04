@@ -240,6 +240,30 @@ impl StoreReadCache {
         self.cached_tables = None;
         self.write_epoch = self.write_epoch.wrapping_add(1);
     }
+
+    fn update_git_checked_at_in_place(&mut self, key: &str, checked_at: i64) {
+        if let Some(ref mut arc) = self.cached_tables {
+            if let Some(ent) = arc.git_cache.get(key) {
+                if checked_at > ent.checked_at {
+                    if let Some(m_ent) = Arc::make_mut(arc).git_cache.get_mut(key) {
+                        m_ent.checked_at = checked_at;
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_pr_checked_at_in_place(&mut self, key: &str, checked_at: i64) {
+        if let Some(ref mut arc) = self.cached_tables {
+            if let Some(ent) = arc.pr_cache.get(key) {
+                if checked_at > ent.checked_at {
+                    if let Some(m_ent) = Arc::make_mut(arc).pr_cache.get_mut(key) {
+                        m_ent.checked_at = checked_at;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -258,6 +282,10 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn write_epoch(&self) -> u64 {
+        self.cache.read().unwrap().write_epoch
+    }
+
     pub fn take_startup_reclaim_terminals(&self) -> Vec<String> {
         std::mem::take(&mut *self.startup_reclaim_terminals.lock().unwrap())
     }
@@ -279,6 +307,7 @@ impl Store {
         // NEVER cascades deletions onto `thread_snapshots`. Re-enabled + checked immediately below.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA journal_size_limit = 16777216;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = OFF;
              PRAGMA busy_timeout = 5000;",
@@ -3009,13 +3038,22 @@ impl Store {
             if cur.semantic_eq(rec) {
                 let effective_checked_at = cur.checked_at.max(rec.checked_at);
                 if effective_checked_at > cur.checked_at {
-                    let mut upd =
-                        tx.prepare_cached("UPDATE git_cache SET checked_at = ?2 WHERE cwd = ?1")?;
-                    upd.execute(params![rec.cwd, effective_checked_at])?;
+                    {
+                        let mut upd = tx.prepare_cached(
+                            "UPDATE git_cache SET checked_at = ?2 WHERE cwd = ?1",
+                        )?;
+                        upd.execute(params![rec.cwd, effective_checked_at])?;
+                    }
+                    tx.commit()?;
+                    let key = format!("local::{}", rec.cwd);
+                    self.cache
+                        .write()
+                        .unwrap()
+                        .update_git_checked_at_in_place(&key, effective_checked_at);
+                    cur.checked_at = effective_checked_at;
+                } else {
+                    tx.rollback()?;
                 }
-                tx.commit()?;
-                self.cache.write().unwrap().invalidate_tables();
-                cur.checked_at = effective_checked_at;
                 span.record("changed", false);
                 return Ok((cur, false, None));
             }
@@ -3058,10 +3096,16 @@ impl Store {
         let (conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
         let affected = conn
-            .prepare_cached("UPDATE git_cache SET checked_at = MAX(checked_at, ?2) WHERE cwd = ?1")?
+            .prepare_cached(
+                "UPDATE git_cache SET checked_at = ?2 WHERE cwd = ?1 AND checked_at < ?2",
+            )?
             .execute(params![cwd, checked_at])?;
         if affected > 0 {
-            self.cache.write().unwrap().invalidate_tables();
+            let key = format!("local::{}", cwd);
+            self.cache
+                .write()
+                .unwrap()
+                .update_git_checked_at_in_place(&key, checked_at);
         }
         Ok(())
     }
@@ -3162,14 +3206,22 @@ impl Store {
             if cur.semantic_eq(rec) {
                 let effective_checked_at = cur.checked_at.max(rec.checked_at);
                 if effective_checked_at > cur.checked_at {
-                    let mut upd = tx.prepare_cached(
-                        "UPDATE pr_cache SET checked_at = ?3 WHERE root = ?1 AND branch = ?2",
-                    )?;
-                    upd.execute(params![rec.root, rec.branch, effective_checked_at])?;
+                    {
+                        let mut upd = tx.prepare_cached(
+                            "UPDATE pr_cache SET checked_at = ?3 WHERE root = ?1 AND branch = ?2",
+                        )?;
+                        upd.execute(params![rec.root, rec.branch, effective_checked_at])?;
+                    }
+                    tx.commit()?;
+                    let key = format!("local::{}::{}", rec.root, rec.branch);
+                    self.cache
+                        .write()
+                        .unwrap()
+                        .update_pr_checked_at_in_place(&key, effective_checked_at);
+                    cur.checked_at = effective_checked_at;
+                } else {
+                    tx.rollback()?;
                 }
-                tx.commit()?;
-                self.cache.write().unwrap().invalidate_tables();
-                cur.checked_at = effective_checked_at;
                 span.record("changed", false);
                 return Ok((cur, false, None));
             }
@@ -3218,11 +3270,15 @@ impl Store {
         span.record("db.lock_wait_us", wait_us);
         let affected = conn
             .prepare_cached(
-                "UPDATE pr_cache SET checked_at = MAX(checked_at, ?3) WHERE root = ?1 AND branch = ?2",
+                "UPDATE pr_cache SET checked_at = ?3 WHERE root = ?1 AND branch = ?2 AND checked_at < ?3",
             )?
             .execute(params![root, branch, checked_at])?;
         if affected > 0 {
-            self.cache.write().unwrap().invalidate_tables();
+            let key = format!("local::{}::{}", root, branch);
+            self.cache
+                .write()
+                .unwrap()
+                .update_pr_checked_at_in_place(&key, checked_at);
         }
         Ok(())
     }
