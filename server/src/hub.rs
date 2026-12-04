@@ -1293,8 +1293,11 @@ impl Hub {
                                 tab_id, parent_tab
                             ));
                         }
+                        let removed_held_focus =
+                            crate::workers::reconciler::doc_tab_holds_focus(val, &tab_id);
                         let mut changed = false;
                         let mut removed_space_id: Option<String> = None;
+                        let spaces = val.get_mut("spaces").and_then(|v| v.as_array_mut()).unwrap();
                         spaces.retain_mut(|sp| {
                             let sp_id = sp
                                 .get("id")
@@ -1327,7 +1330,7 @@ impl Hub {
                                 val,
                                 &tab_id,
                                 removed_space_id.as_deref(),
-                                Some(&parent_tab),
+                                removed_held_focus.then_some(parent_tab.as_str()),
                             );
                         }
                         Ok(((), changed))

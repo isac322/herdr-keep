@@ -2026,9 +2026,6 @@ export function reconcileFocusRetain(
   if (typeof checking === "function" && checking()) {
     return { active: false, restoring: false, suppressMarkSeen: false };
   }
-  if (_reattachingTabs.size > 0) {
-    return { active: true, restoring: false, suppressMarkSeen: true };
-  }
   const curPanes = Array.isArray(allPanes) ? allPanes : typeof panes === "function" ? panes() : [];
   const curTerms = Array.isArray(allTerms) ? allTerms : typeof terminals === "function" ? terminals() : [];
   const track = trackObservedFocus(activeFocused, allSpaces, curPanes, curTerms);
@@ -2053,7 +2050,7 @@ export function reconcileFocusRetain(
       ) {
         armFocusRetain(prevTab, track.prevTabTransitionKind);
         retain = shared("keep.focusRetain") as Record<string, any> | null;
-      } else if (now - (track.changedAt || 0) < FOCUS_VANISH_HOLD_MS) {
+      } else if (now - (track.changedAt || 0) < FOCUS_VANISH_HOLD_MS || _reattachingTabs.has(prevTab)) {
         return { active: true, restoring: false, suppressMarkSeen: true };
       }
     }
@@ -7657,14 +7654,16 @@ export async function reattachThread(
   const machine = getTabMachine(metaKey);
   const curFocusedTab = typeof focused === "function" ? focused()?.tab || null : null;
   const wasFocused = Boolean(curFocusedTab && (curFocusedTab === tabId || curFocusedTab === metaKey));
-  const fallbackParent =
-    getEffectiveThreadView(metaKey)?.detachedFromTab || getEffectiveThreadView(tabId)?.detachedFromTab || null;
+  const fallbackView = getEffectiveThreadView(metaKey) || getEffectiveThreadView(tabId);
+  const fallbackParent = fallbackView?.detachedFromTab || null;
+  const fallbackDetachedTerminal = fallbackView?.detachedTerminal || null;
   const preSel =
     typeof shared === "function" ? (shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null) : null;
   const preSelAt = Number(preSel?.at || 0);
   const preSelTab = preSel?.tabId || null;
   const startedAt = Date.now();
   _reattachingTabs.add(metaKey);
+  if (tabId !== metaKey) _reattachingTabs.add(tabId);
   try {
     const res = await sendDaemonRpc((c) =>
       c.reattachChild(wireTabIdForMachine(metaKey, machine), resolveDaemonTarget(machine))
@@ -7672,7 +7671,21 @@ export async function reattachThread(
     if (!res?.reattached) return false;
     const rawParent = typeof res.parentTab === "string" && res.parentTab ? res.parentTab : null;
     const scopedParent = rawParent ? (machine ? remoteScopedTabKey(machine, rawParent) : rawParent) : null;
-    const targetParent = scopedParent || fallbackParent;
+    let resolvedFallbackParent = fallbackParent;
+    if (!rawParent) {
+      const rawTerm = typeof res.terminal === "string" && res.terminal ? res.terminal : null;
+      const scopedTerm = rawTerm ? (machine ? remoteScopedTabKey(machine, rawTerm) : rawTerm) : null;
+      if (scopedTerm && fallbackDetachedTerminal && scopedTerm !== fallbackDetachedTerminal) {
+        resolvedFallbackParent = null;
+        for (const [lvTabId, lv] of Object.entries(getState().liveViews || {})) {
+          if (lv?.children?.items?.some((c: ChildAgentRef) => c?.address === scopedTerm)) {
+            resolvedFallbackParent = lvTabId;
+            break;
+          }
+        }
+      }
+    }
+    const targetParent = scopedParent || resolvedFallbackParent;
     if (wasFocused && targetParent) {
       const lastSel =
         typeof shared === "function" ? (shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null) : null;
@@ -7686,7 +7699,22 @@ export async function reattachThread(
         lastSel?.tabId !== tabId &&
         lastSel?.tabId !== metaKey &&
         lastSel?.tabId !== targetParent;
-      if (!userSwitchedElsewhere) {
+      const curTabNow = typeof focused === "function" ? focused()?.tab || null : null;
+      const focusTrack =
+        typeof shared === "function" ? (shared("keep.focusTrack") as Record<string, any> | null) : null;
+      const tabStillInSpaces =
+        typeof spaces === "function" && spaces().some((sp) => sp.tabs?.some((t) => t.id === tabId || t.id === metaKey));
+      const switchedViaHostNav = Boolean(
+        curTabNow &&
+          curTabNow !== tabId &&
+          curTabNow !== metaKey &&
+          curTabNow !== targetParent &&
+          (tabStillInSpaces ||
+            (focusTrack?.currentTab === curTabNow &&
+              !focusTrack?.prevTabVanished &&
+              Number(focusTrack?.changedAt || 0) >= startedAt))
+      );
+      if (!userSwitchedElsewhere && !switchedViaHostNav) {
         selectThread(targetParent);
       }
     }
@@ -7696,6 +7724,7 @@ export async function reattachThread(
     return false;
   } finally {
     _reattachingTabs.delete(metaKey);
+    if (tabId !== metaKey) _reattachingTabs.delete(tabId);
   }
 }
 

@@ -6112,6 +6112,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       },
     ];
     let resolveInflight = null;
+    let notifyInflight = null;
+    const waitInflight = () =>
+      new Promise((r) => {
+        notifyInflight = r;
+      });
     host.rpcHandler = async (method, params) => {
       if (method === "state.snapshot") {
         return {
@@ -6135,10 +6140,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         if (params?.tab_id === "tb-det-err") {
           throw new Error("parent missing");
         }
-        if (params?.tab_id === "tb-det-slow") {
+        if (params?.tab_id === "tb-det-slow" || params?.tab_id === "tb-det-nav") {
           return await new Promise((r) => {
             resolveInflight = r;
+            const cb = notifyInflight;
+            notifyInflight = null;
+            cb?.();
           });
+        }
+        if (params?.machine === "box-a" && params?.tab_id === "tb-pdet-v2old") {
+          return { reattached: true, terminal: "t-real" };
         }
         if (params?.machine === "box-a" && params?.tab_id === "tb-pdet") {
           return { reattached: true, terminal: "t3", parentTab: "tb-pparent" };
@@ -6219,25 +6230,83 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "legacy reattach falls back to detachedFromTab"
     );
 
-    // 5) Concurrent duplicate click guard + suppressMarkSeen while in-flight + no hijack if user switches away
+    // 5) Concurrent duplicate click guard + suppressMarkSeen only on vanished fallback + no hijack on explicit or native switch
+    host.spaces[0].tabs.push({ id: "tb-det-slow", name: "Slow", active: false });
     host.runs.length = 0;
     host.focused = { space: "sp-local", tab: "tb-det-slow", pane: "p-slow" };
+    core.syncHostChrome(core.getState(), host.focused, host.spaces);
+    const inflight1Ready = waitInflight();
     const pSlow1 = core.reattachThread("tb-det-slow");
     const pSlow2 = core.reattachThread("tb-det-slow");
     assert.equal(await pSlow2, false, "concurrent reattachThread on same tab is ignored");
-    const chromeWhileInFlight = core.syncHostChrome(core.getState(), { space: "sp-local", tab: "tb-0" }, host.spaces);
+    await inflight1Ready;
+    const spacesWithoutSlow = host.spaces.map((sp) =>
+      sp.id === "sp-local" ? { ...sp, tabs: sp.tabs.filter((t) => t.id !== "tb-det-slow") } : sp
+    );
+    const chromeWhileInFlight = core.syncHostChrome(
+      core.getState(),
+      { space: "sp-local", tab: "tb-0" },
+      spacesWithoutSlow
+    );
     assert.equal(
       chromeWhileInFlight.suppressMarkSeen,
       true,
-      "in-flight reattach suppresses markTabSeen on fallback tab"
+      "in-flight reattach suppresses markTabSeen on vanished fallback tab"
     );
     core.selectThread("tb-0");
+    const chromeAfterUserSwitch = core.syncHostChrome(
+      core.getState(),
+      { space: "sp-local", tab: "tb-0" },
+      spacesWithoutSlow
+    );
+    assert.equal(
+      chromeAfterUserSwitch.suppressMarkSeen,
+      false,
+      "explicit switch to another tab does not suppress markTabSeen/woke"
+    );
     host.runs.length = 0;
     resolveInflight?.({ reattached: true, terminal: "t-slow", parentTab: "tb-parent" });
     assert.equal(await pSlow1, true);
     assert.ok(
       !host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
       "must not hijack focus if user explicitly switched tabs while RPC was in flight"
+    );
+
+    // 5b) Native tab navigation (tab.prev/tab.next without updating keep.lastUserSelect) also prevents focus hijack
+    host.spaces[0].tabs.push({ id: "tb-det-nav", name: "Nav", active: false });
+    host.focused = { space: "sp-local", tab: "tb-det-nav", pane: "p-nav" };
+    core.syncHostChrome(core.getState(), host.focused, host.spaces);
+    const inflight2Ready = waitInflight();
+    const pNav = core.reattachThread("tb-det-nav");
+    await inflight2Ready;
+    host.focused = { space: "sp-local", tab: "tb-0", pane: "p0" };
+    core.syncHostChrome(core.getState(), host.focused, host.spaces);
+    host.runs.length = 0;
+    resolveInflight?.({ reattached: true, terminal: "t-nav", parentTab: "tb-parent" });
+    assert.equal(await pNav, true);
+    assert.ok(
+      !host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+      "must not hijack focus after native tab.prev/tab.next navigation while RPC was pending"
+    );
+
+    // 5c) Legacy v0.2.2 peer omitting parentTab verifies returned terminal against detachedTerminal
+    core.mutateState((d) => {
+      d.liveViews["box-a/tb-pdet-v2old"] = {
+        tabId: "box-a/tb-pdet-v2old",
+        detachedFromTab: "box-a/tb-wrong-parent",
+        detachedTerminal: "box-a/t-cached",
+      };
+      d.liveViews["box-a/tb-pparent"] = {
+        tabId: "box-a/tb-pparent",
+        children: { total: 1, items: [{ address: "box-a/t-real", status: "working", termState: "live" }] },
+      };
+    });
+    host.runs.length = 0;
+    host.focused = { space: "box-a/sp-peer", tab: "box-a/tb-pdet-v2old", pane: "p-old" };
+    assert.equal(await core.reattachThread("box-a/tb-pdet-v2old"), true);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "box-a/tb-pparent"),
+      "legacy v0.2.2 mismatch resolves actual parent via returned terminal instead of stale detachedFromTab"
     );
 
     // 6) Error surfaces toast

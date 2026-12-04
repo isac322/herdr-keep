@@ -529,6 +529,8 @@ const herdrMock = {
       const pn = host.layout.children.find((c) => c.id === "panel");
       const pb = pn?.children?.find((c) => c.id === "panel-body");
       if (pb) pb.active = args.child;
+    } else if (cmd === "tab.select" && args?.id && host.applyTabSelectFocus) {
+      host.focused = { ...host.focused, tab: args.id };
     }
   },
   openOverlay: (spec) => {
@@ -8600,14 +8602,16 @@ console.log(
     assert.ok(hdrIds.includes("hdr-reattach"), "keep-header shows hdr-reattach when detachedFromTab is present");
     assert.ok(hdrIds.includes("hdr-panel-toggle"), "keep-header renders unified hdr-panel-toggle");
 
-    // Clicking hdr-reattach calls reattachChild, selects parent tab, and keep-subtabs shows the re-attached child
+    // Clicking hdr-reattach calls reattachChild, selects parent tab, and keep-subtabs shows the re-attached child via live.updated
     {
       const savedWs = host.wsMockActive;
       const savedRpc = host.rpcHandler;
+      const savedApplySelect = host.applyTabSelectFocus;
       const savedSpaces = host.spaces;
       const savedRunsLen = host.runs.length;
       try {
         host.wsMockActive = true;
+        host.applyTabSelectFocus = true;
         host.spaces = [
           {
             id: "sp1",
@@ -8629,6 +8633,35 @@ console.log(
             };
           }
           if (method === "thread.reattach_child" && params?.tab_id === "tb1") {
+            host.pushWsEvent({
+              type: "event",
+              event: "live.updated",
+              core_id: "c-ui",
+              data: {
+                machine: null,
+                threads: {
+                  "tb-parent-0": {
+                    tabId: "tb-parent-0",
+                    ownStatus: "idle",
+                    children: {
+                      total: 1,
+                      working: 1,
+                      attention: 0,
+                      failed: 0,
+                      items: [
+                        {
+                          address: "t-det",
+                          rootTabId: "tb-parent-0",
+                          name: "worker-reattached",
+                          status: "working",
+                          termState: "live",
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
             return { reattached: true, terminal: "t-det", parentTab: "tb-parent-0" };
           }
           return { ok: true };
@@ -8641,39 +8674,19 @@ console.log(
         host.runs.length = 0;
         const hdrTreeNow = hdrView.render(hdrCx);
         clickElement(hdrTreeNow, "hdr-reattach");
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => setTimeout(r, 100));
         assert.ok(
           host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent-0"),
           "clicking hdr-reattach selects tb-parent-0"
         );
-        host.focused = { space: "sp1", tab: "tb-parent-0", pane: "p-parent" };
-        core.mutateState((d) => {
-          d.liveViews["tb-parent-0"] = {
-            tabId: "tb-parent-0",
-            ownStatus: "idle",
-            children: {
-              total: 1,
-              working: 1,
-              attention: 0,
-              failed: 0,
-              items: [
-                {
-                  address: "t-det",
-                  rootTabId: "tb-parent-0",
-                  name: "worker-reattached",
-                  status: "working",
-                  termState: "live",
-                },
-              ],
-            },
-          };
-        });
+        assert.equal(host.focused.tab, "tb-parent-0", "tab.select moved focus to tb-parent-0");
         const parentSubIds = collectIds(subView.render(subCx));
         assert.ok(parentSubIds.includes("subtab-child-0"), "keep-subtabs renders re-attached child on parent tab");
         core.stopDaemonSync({ disconnect: true });
       } finally {
         host.wsMockActive = savedWs;
         host.rpcHandler = savedRpc;
+        host.applyTabSelectFocus = savedApplySelect;
         host.spaces = savedSpaces;
         host.runs.length = savedRunsLen;
       }
