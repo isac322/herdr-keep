@@ -805,15 +805,15 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertTrue(preview_path.is_file())
         self.assertEqual(preview_path.read_bytes(), user_svg)
 
-    def test_legacy_same_path_upgrade_preserves_prior_bundled_digest(self) -> None:
+    def test_legacy_same_path_upgrade_preserves_candidate_and_finalizes_digest_after_copy(self) -> None:
         import base64
 
         inst = load_install_module()
-        old_bundled_svg = b"<svg><!-- old-bundled-v1 --></svg>\n"
+        old_unverified_svg = b"<svg><!-- old-unverified-v1 --></svg>\n"
         user_svg = b"<svg><!-- user-original --></svg>\n"
         preview_path = self.app_home / "layouts" / "keep.svg"
         preview_path.parent.mkdir(parents=True, exist_ok=True)
-        preview_path.write_bytes(old_bundled_svg)
+        preview_path.write_bytes(old_unverified_svg)
 
         backup_file = inst.durable_preview_backup_path(self.app_home)
         inst.write_owner_only_json_atomic(
@@ -844,11 +844,19 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         updated_backup = json.loads(backup_file.read_text(encoding="utf-8"))
-        old_sha = inst.sha256_bytes(old_bundled_svg)
-        self.assertIn(old_sha, updated_backup.get("installedSha256s", []))
+        unverified_sha = inst.sha256_bytes(old_unverified_svg)
+        bundled_sha = inst.sha256_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+        # Legacy migration must not treat unverified on-disk bytes as installer-owned; only new bundled digest is trusted.
+        self.assertNotIn(unverified_sha, updated_backup.get("installedSha256s", []))
+        self.assertEqual(updated_backup.get("installedSha256s"), [bundled_sha])
 
-        # Simulate interrupted copy leaving old bundled bytes on disk; uninstall must still restore user's original.
-        preview_path.write_bytes(old_bundled_svg)
+        # Unverified on-disk bytes were preserved as a 0600 recovery candidate.
+        candidate_file = inst.preview_recovery_candidate_path(self.app_home)
+        self.assertTrue(candidate_file.is_file())
+        self.assertEqual(stat.S_IMODE(candidate_file.stat().st_mode), 0o600)
+        candidate = json.loads(candidate_file.read_text(encoding="utf-8"))
+        self.assertEqual(base64.b64decode(candidate["b64"]), old_unverified_svg)
+
         un_proc = run_script(
             UNINSTALL_PY,
             ["--app-home", str(self.app_home), "--no-restart-daemon"],
@@ -856,6 +864,126 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         )
         self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
         self.assertEqual(preview_path.read_bytes(), user_svg)
+        self.assertTrue(candidate_file.is_file())
+
+    def test_legacy_uninstall_retry_after_theme_failure_preserves_post_restore_edit(self) -> None:
+        import base64
+        import shutil as _shutil
+
+        inst = load_install_module()
+        user_svg = b"<svg><!-- legacy-user-original --></svg>\n"
+        old_bundled_svg = b"<svg><!-- legacy-bundled --></svg>\n"
+        post_restore_edit = b"<svg><!-- edited-after-first-restore --></svg>\n"
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(old_bundled_svg)
+        theme_file = self.app_home / "themes" / "keep.json"
+        theme_file.parent.mkdir(parents=True, exist_ok=True)
+        # Obstruct theme cleanup with a non-empty directory so first uninstall fails right after restoring SVG.
+        theme_file.mkdir(parents=True, exist_ok=True)
+        (theme_file / "keepalive").write_text("x", encoding="utf-8")
+
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(user_svg).decode("ascii"),
+                "mode": 0o600,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewBackupFile": inst.PREVIEW_BACKUP_REL,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        fail_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertNotEqual(fail_un.returncode, 0)
+        self.assertEqual(preview_path.read_bytes(), user_svg)
+
+        # User edits the restored preview, clears obstruction, and retries uninstall.
+        preview_path.write_bytes(post_restore_edit)
+        _shutil.rmtree(theme_file)
+        ok_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(ok_un.returncode, 0, ok_un.stderr)
+        self.assertEqual(preview_path.read_bytes(), post_restore_edit)
+        self.assertFalse(backup_file.exists())
+
+    def test_reinstall_over_edited_tracked_preview_preserves_edit_on_uninstall(self) -> None:
+        inst = load_install_module()
+        initial_user_svg = b"<svg><!-- initial-user --></svg>\n"
+        edited_svg = b"<svg><!-- user-edited-tracked --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(initial_user_svg)
+
+        proc1 = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc1.returncode, 0, proc1.stderr)
+
+        # User edits the tracked preview on disk, then reinstalls.
+        preview_path.write_bytes(edited_svg)
+        os.chmod(preview_path, 0o600)
+        proc2 = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+
+        # Uninstall must restore user's edited preview (with 0600 mode), not overwrite it with older initial_user_svg.
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), edited_svg)
+        self.assertEqual(stat.S_IMODE(preview_path.stat().st_mode), 0o600)
+
+        # Also test fresh tracked install (no initial backup) -> user edits -> reinstall -> uninstall keeps edit.
+        preview_path.unlink()
+        proc3 = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc3.returncode, 0, proc3.stderr)
+        preview_path.write_bytes(edited_svg)
+        proc4 = run_script(
+            INSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(proc4.returncode, 0, proc4.stderr)
+        self.assertTrue(inst.durable_preview_backup_path(self.app_home).is_file())
+        un_proc2 = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc2.returncode, 0, un_proc2.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), edited_svg)
 
     def test_preview_path_change_does_not_carry_old_sha_into_new_target(self) -> None:
         inst = load_install_module()

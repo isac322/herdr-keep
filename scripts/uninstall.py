@@ -17,6 +17,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 from install import (  # noqa: E402
     durable_preview_backup_path,
+    ensure_preview_recovery_guard,
     is_canonical_rel_posix,
     is_installer_owned_preview,
     load_durable_preview_backup,
@@ -201,8 +202,20 @@ def main() -> int:
             reconciled_ledger_preview = True
 
         if isinstance(durable_path, str) and is_canonical_rel_posix(durable_path) is not None:
+            guarded_durable, guard_changed = ensure_preview_recovery_guard(
+                app_home,
+                durable_path,
+                durable_backup,
+                ledger.get("layoutPreviewSha256s") if ledger_preview == durable_path else None,
+            )
+            if guard_changed and guarded_durable is not None:
+                durable_backup = guarded_durable
+                write_owner_only_json_atomic(durable_preview_backup_path(app_home), durable_backup)
             if restore_layout_preview_backup(app_home, durable_path, durable_backup):
                 retire_durable = True
+                durable_backup = {**durable_backup, "released": True}
+                write_owner_only_json_atomic(durable_preview_backup_path(app_home), durable_backup)
+                durable_released = True
                 if ledger_preview == durable_path:
                     reconciled_ledger_preview = True
 
@@ -211,8 +224,29 @@ def main() -> int:
             if posix_rel is not None:
                 target_preview = app_home / Path(*posix_rel.parts)
                 inline_backup = ledger.get("layoutPreviewBackup")
-                if not restore_layout_preview_backup(app_home, ledger_preview, inline_backup):
-                    if is_installer_owned_preview(target_preview, ledger.get("layoutPreviewSha256s")):
+                inline_released = (
+                    isinstance(inline_backup, dict)
+                    and inline_backup.get("released") is True
+                    and inline_backup.get("path") == ledger_preview
+                )
+                if not inline_released:
+                    guarded_inline, inline_guard_changed = ensure_preview_recovery_guard(
+                        app_home,
+                        ledger_preview,
+                        inline_backup,
+                        ledger.get("layoutPreviewSha256s"),
+                    )
+                    if inline_guard_changed and guarded_inline is not None:
+                        inline_backup = guarded_inline
+                        ledger["layoutPreviewBackup"] = inline_backup
+                        if ledger_path.is_file():
+                            write_json(ledger_path, ledger)
+                    if restore_layout_preview_backup(app_home, ledger_preview, inline_backup):
+                        if isinstance(inline_backup, dict) and inline_backup.get("path") == ledger_preview:
+                            ledger["layoutPreviewBackup"] = {**inline_backup, "released": True}
+                            if ledger_path.is_file():
+                                write_json(ledger_path, ledger)
+                    elif is_installer_owned_preview(target_preview, ledger.get("layoutPreviewSha256s")):
                         target_preview.unlink(missing_ok=True)
                 reconciled_ledger_preview = True
 
