@@ -3349,6 +3349,10 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
     preferred_focus_tab: Option<&str>,
     removed_meta: RemovedTabFocusMeta<'_>,
 ) {
+    enum FocusedScope {
+        Known(Option<String>),
+        Ambiguous,
+    }
     let removed_tab_machine = tab_machine_prefix(removed_tab_id);
     let space_machines: HashMap<String, String> = val
         .get("spaces")
@@ -3364,9 +3368,12 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
                 .collect()
         })
         .unwrap_or_default();
-    let focused_space_machine: Option<String> = ["focused_space", "focusedSpace"]
+    let focused_space_str = ["focused_space", "focusedSpace"]
         .iter()
         .find_map(|key| val.get(*key).and_then(|v| v.as_str()))
+        .map(str::to_string);
+    let focused_space_machine: Option<String> = focused_space_str
+        .as_deref()
         .and_then(|sp_id| {
             space_machines
                 .get(sp_id)
@@ -3374,6 +3381,81 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
                 .or_else(|| tab_machine_prefix(sp_id))
         })
         .map(str::to_string);
+    let focused_tab_scope: FocusedScope = if focused_space_str.is_some() {
+        FocusedScope::Known(focused_space_machine.clone())
+    } else {
+        let active_spaces: Vec<&Value> = val
+            .get("spaces")
+            .and_then(|v| v.as_array())
+            .map(|spaces| {
+                spaces
+                    .iter()
+                    .filter(|s| s.get("active").and_then(|v| v.as_bool()) == Some(true))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if active_spaces.len() == 1 {
+            let active_m = space_machine(active_spaces[0]).map(str::to_string);
+            if removed_meta.removed_space_was_active == Some(true)
+                && active_m.as_deref() != removed_tab_machine
+            {
+                FocusedScope::Ambiguous
+            } else {
+                FocusedScope::Known(active_m)
+            }
+        } else if active_spaces.len() > 1 {
+            let first_m = space_machine(active_spaces[0]);
+            if active_spaces.iter().all(|s| space_machine(s) == first_m) {
+                FocusedScope::Known(first_m.map(str::to_string))
+            } else {
+                FocusedScope::Ambiguous
+            }
+        } else if removed_space_id.is_some() && removed_meta.removed_space_was_active == Some(true)
+        {
+            FocusedScope::Known(removed_tab_machine.map(str::to_string))
+        } else {
+            let focused_tab_bare = ["focused_tab", "focusedTab"]
+                .iter()
+                .find_map(|key| val.get(*key).and_then(|v| v.as_str()))
+                .filter(|s| tab_machine_prefix(s).is_none());
+            let foreign_match = focused_tab_bare.is_some_and(|ft_bare| {
+                val.get("spaces")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|spaces| {
+                        spaces.iter().any(|sp| {
+                            let sp_m = space_machine(sp);
+                            sp.get("tabs")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|tabs| {
+                                    tabs.iter().any(|tb| {
+                                        tb.get("id").and_then(|v| v.as_str()).is_some_and(|tid| {
+                                            let eff_m = tab_machine_prefix(tid).or(sp_m);
+                                            eff_m != removed_tab_machine
+                                                && normalize_tab_id(tid) == ft_bare
+                                        })
+                                    })
+                                })
+                        })
+                    })
+            });
+            if foreign_match {
+                FocusedScope::Ambiguous
+            } else {
+                FocusedScope::Known(removed_tab_machine.map(str::to_string))
+            }
+        }
+    };
+    let focused_tab_matches_removed = |s: &str| -> bool {
+        if tab_machine_prefix(s).is_some() {
+            return same_scoped_tab_id(s, None, removed_tab_id);
+        }
+        match &focused_tab_scope {
+            FocusedScope::Known(space_m) => {
+                same_scoped_tab_id(s, space_m.as_deref(), removed_tab_id)
+            }
+            FocusedScope::Ambiguous => false,
+        }
+    };
 
     let preferred_target = preferred_focus_tab.and_then(|pref| {
         let pref_machine = tab_machine_prefix(pref);
@@ -3418,9 +3500,9 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
     let has_focused_space_key = val.get("focused_space").is_some_and(|v| !v.is_null())
         || val.get("focusedSpace").is_some_and(|v| !v.is_null());
     let focused_tab_matches = ["focused_tab", "focusedTab"].iter().any(|key| {
-        val.get(*key).and_then(|v| v.as_str()).is_some_and(|s| {
-            same_scoped_tab_id(s, focused_space_machine.as_deref(), removed_tab_id)
-        })
+        val.get(*key)
+            .and_then(|v| v.as_str())
+            .is_some_and(&focused_tab_matches_removed)
     });
     let focused_space_matches = ["focused_space", "focusedSpace"].iter().any(|key| {
         val.get(*key).and_then(|v| v.as_str()).is_some_and(|s| {
@@ -3573,9 +3655,10 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
                 val[key] = json!(pref_tab);
             }
         } else {
-            let matches = val.get(key).and_then(|v| v.as_str()).is_some_and(|s| {
-                same_scoped_tab_id(s, focused_space_machine.as_deref(), removed_tab_id)
-            });
+            let matches = val
+                .get(key)
+                .and_then(|v| v.as_str())
+                .is_some_and(&focused_tab_matches_removed);
             if matches {
                 if let Some(ref rep) = first_rem_tab {
                     val[key] = json!(rep);
@@ -5881,7 +5964,6 @@ pub async fn delete_local_thread_locked(
         .filter(|p| p.tab == tab_id)
         .filter_map(|p| p.terminal.clone())
         .collect();
-    let tid_bare = normalize_tab_id(tab_id);
 
     core_client
         .update_herdr_app_doc(|existed, val| {
@@ -5894,6 +5976,9 @@ pub async fn delete_local_thread_locked(
             let mut removed_any = false;
             let mut removed_space_id: Option<String> = None;
             spaces.retain_mut(|sp| {
+                if space_machine(sp).is_some() {
+                    return true;
+                }
                 let sp_id = sp
                     .get("id")
                     .and_then(|v| v.as_str())
@@ -5907,7 +5992,7 @@ pub async fn delete_local_thread_locked(
                     let m = tb
                         .get("id")
                         .and_then(|v| v.as_str())
-                        .is_some_and(|s| s == tab_id || normalize_tab_id(s) == tid_bare);
+                        .is_some_and(|s| same_scoped_tab_id(s, None, tab_id));
                     if m {
                         if let Some(root) = tb.get("root") {
                             collect_doc_terminal_ids(root, &mut tids_to_kill);
@@ -9294,5 +9379,163 @@ mod tests {
                 { "spaceId": "sp-peer", "tabId": "tb-det" }
             ])
         );
+
+        // 13a. Active-only peer space with bare `focused_tab` and no `focused_space`:
+        // removing local `tb-det` must preserve peer active state and `focused_tab`.
+        let mut active_only_peer = json!({
+            "focused_tab": "tb-det",
+            "spaces": [
+                {
+                    "id": "sp-peer",
+                    "machine": "peer",
+                    "active": true,
+                    "tabs": [{ "id": "tb-det", "active": true }]
+                },
+                {
+                    "id": "sp-local",
+                    "active": false,
+                    "tabs": [
+                        { "id": "tb-p0", "active": true },
+                        { "id": "tb-parent", "active": false }
+                    ]
+                }
+            ]
+        });
+        scrub_doc_after_tab_removed_with_focus(
+            &mut active_only_peer,
+            "tb-det",
+            None,
+            Some("tb-parent"),
+            RemovedTabFocusMeta {
+                removed_from_space_id: Some("sp-local"),
+                removed_tab_was_active: Some(false),
+                removed_space_was_active: Some(false),
+            },
+        );
+        assert_eq!(active_only_peer["focused_tab"], json!("tb-det"));
+        assert_eq!(active_only_peer["spaces"][0]["active"], json!(true));
+        assert_eq!(active_only_peer["spaces"][1]["active"], json!(false));
+        assert_eq!(
+            active_only_peer["spaces"][1]["tabs"][0]["active"],
+            json!(true)
+        );
+        assert_eq!(
+            active_only_peer["spaces"][1]["tabs"][1]["active"],
+            json!(false)
+        );
+
+        // 13b. Ambiguous bare `focused_tab` with neither `focused_space` nor `spaces[].active`
+        // when a surviving peer space still holds the bare tab ID: preserve `focused_tab`.
+        let mut ambiguous_bare_focus = json!({
+            "focused_tab": "tb-det",
+            "spaces": [
+                {
+                    "id": "sp-peer",
+                    "machine": "peer",
+                    "tabs": [{ "id": "tb-det" }]
+                },
+                {
+                    "id": "sp-local",
+                    "tabs": [{ "id": "tb-parent" }]
+                }
+            ]
+        });
+        scrub_doc_after_tab_removed_with_focus(
+            &mut ambiguous_bare_focus,
+            "tb-det",
+            None,
+            Some("tb-parent"),
+            RemovedTabFocusMeta {
+                removed_from_space_id: Some("sp-local"),
+                removed_tab_was_active: Some(false),
+                removed_space_was_active: Some(false),
+            },
+        );
+        assert_eq!(ambiguous_bare_focus["focused_tab"], json!("tb-det"));
+        assert!(ambiguous_bare_focus["spaces"][1]["tabs"][0]
+            .get("active")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_local_thread_preserves_peer_tabs_and_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let events = EventBus::new(16);
+        let tab_locks = TabLockRegistry::new();
+        let now = now_ms();
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-det".into(),
+                space_id: "sp-local".into(),
+                title: "Local Det".into(),
+                created_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "focused_space": "sp-peer",
+                "focusedTab": "peer/tb-det",
+                "spaces": [
+                    {
+                        "id": "sp-peer",
+                        "machine": "peer",
+                        "active": true,
+                        "tabs": [
+                            { "id": "tb-det", "name": "Peer Bare", "active": false },
+                            { "id": "peer/tb-det", "name": "Peer Qual", "active": true }
+                        ]
+                    },
+                    {
+                        "id": "sp-local",
+                        "active": false,
+                        "tabs": [
+                            { "id": "tb-keep", "name": "Local Keep", "root": { "id": "p0", "type": "block", "content": { "terminal": "t-keep" } } },
+                            { "id": "tb-det", "name": "Local Det", "root": { "id": "p1", "type": "block", "content": { "terminal": "t-det" } } }
+                        ]
+                    }
+                ],
+                "recent": ["peer/tb-det", "tb-det"]
+            }),
+            vec![
+                json!({ "address": "t-keep", "state": "live", "status": "idle" }),
+                json!({ "address": "t-det", "state": "live", "status": "idle" }),
+            ],
+        );
+        core_client.refresh_all().await.expect("refresh mock core");
+
+        let g = tab_locks.lock("tb-det").await;
+        delete_local_thread_locked(
+            &g,
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            "tb-det",
+            true,
+        )
+        .await
+        .expect("delete succeeds");
+
+        let st = mock.state.lock().unwrap();
+        let peer_tabs: Vec<_> = st.doc["spaces"][0]["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(peer_tabs, vec!["tb-det", "peer/tb-det"]);
+        let local_tabs: Vec<_> = st.doc["spaces"][1]["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(local_tabs, vec!["tb-keep"]);
+        assert_eq!(st.doc["focusedTab"], json!("peer/tb-det"));
+        assert_eq!(st.doc["recent"], json!(["peer/tb-det"]));
     }
 }
