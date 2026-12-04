@@ -8835,7 +8835,8 @@ for (const { view, props: p } of activeViews) {
     }
     if (method === "fs.files") {
       calls.files++;
-      return { cwd: params.cwd, entries: ["vis.ts"], total: 1, hasMore: false, partial: false, error: null };
+      calls.filesCwd = params.path;
+      return { cwd: params.path, entries: ["vis.ts"], total: 1, hasMore: false, partial: false, error: null };
     }
     return {};
   };
@@ -8846,30 +8847,50 @@ for (const { view, props: p } of activeViews) {
     try {
       view.render(cx);
       await settle();
-      assert.equal(calls[key], 1, `${name}: first show loads once`);
+      if (key === "files") {
+        // Browse into a subfolder: resuming must reload it, not jump back to the root.
+        await view.loadFiles("/tmp/alpha/src", cx);
+        await settle();
+      }
+      const base = calls[key];
       const first = host.watches.at(-1);
       assert.ok(first && !first.settled, `${name}: shown panel arms a folder watch`);
 
       first.fire(["vis.ts"]);
       await settle();
-      assert.equal(calls[key], 2, `${name}: change while the window is visible reloads`);
+      assert.equal(calls[key], base + 1, `${name}: change while the window is visible reloads`);
       const rearmed = host.watches.at(-1);
       assert.ok(rearmed !== first && !rearmed.settled, `${name}: visible reload re-arms the watch`);
 
+      // Hidden: changes keep draining from the folder (so none queue up for later) but reload nothing.
       host.window = { ...savedWinVis, visible: false };
       rearmed.fire(["vis.ts"]);
       await settle();
-      assert.equal(calls[key], 2, `${name}: change while the window is hidden runs no reload`);
-      assert.equal(host.watches.at(-1), rearmed, `${name}: hidden window arms no new watch`);
-      assert.equal(view.watcher, null, `${name}: hidden window holds no watch`);
+      const hiddenWatch = host.watches.at(-1);
+      assert.ok(hiddenWatch !== rearmed && !hiddenWatch.settled, `${name}: hidden window keeps waiting on the folder`);
+      hiddenWatch.fire(["vis2.ts"]);
+      await settle();
+      assert.equal(calls[key], base + 1, `${name}: changes while the window is hidden run no reload`);
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], base + 1, `${name}: a render while still hidden runs no reload`);
 
+      // Shown: herdr-app re-renders the mod, which reloads exactly once.
       host.window = { ...savedWinVis, visible: true };
       view.render(cx);
       await settle();
-      assert.equal(calls[key], 3, `${name}: showing the window reloads once`);
-      const resumed = host.watches.at(-1);
-      assert.ok(resumed !== rearmed && !resumed.settled, `${name}: showing the window re-arms the watch`);
+      assert.equal(calls[key], base + 2, `${name}: showing the window reloads once`);
+      if (key === "files") assert.equal(calls.filesCwd, "/tmp/alpha/src", `${name}: resume reloads the browsed folder`);
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], base + 2, `${name}: later renders do not reload again`);
       assert.ok(collectText(view.render(cx)).join("\n").includes("vis.ts"), `${name}: rows survive the pause`);
+
+      const live = host.watches.at(-1);
+      assert.ok(!live.settled, `${name}: the watch stays armed after showing`);
+      live.fire(["vis.ts"]);
+      await settle();
+      assert.equal(calls[key], base + 3, `${name}: changes after showing reload again`);
     } finally {
       view.close();
     }

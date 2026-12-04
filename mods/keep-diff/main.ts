@@ -47,6 +47,7 @@ export default class KeepDiff extends View {
   watchedRoot!: string | null;
   watcher!: FolderWatch | null;
   watchGen!: number;
+  staleWhileHidden!: boolean;
   collapsed!: { files: boolean; diff: boolean };
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -65,6 +66,7 @@ export default class KeepDiff extends View {
     this.watchedRoot = null;
     this.watcher = null;
     this.watchGen = 0;
+    this.staleWhileHidden = false;
     this.collapsed = { files: false, diff: false };
   }
 
@@ -102,11 +104,10 @@ export default class KeepDiff extends View {
           await c2.sleep(250);
           if (isClosed() || this.watchGen !== gen) break;
           if (!isWindowVisible()) {
-            // Nobody sees the panel: drop the watcher instead of running git per change. The window
-            // showing again re-renders this mod, and render's first-show path refreshes and re-arms it.
-            this.stopWatch();
-            this.wasVisible = false;
-            break;
+            // Nobody sees the panel: skip git but keep waiting, so the folder's queued changes
+            // keep draining here. The window showing again re-renders this mod, which refreshes once.
+            this.staleWhileHidden = true;
+            continue;
           }
           await this.refresh(c2);
         }
@@ -271,8 +272,10 @@ export default class KeepDiff extends View {
       })
       .join(",");
     const triggerKey = `${targetLocKey || "none"}::${tabState}`;
-    if ((!this.wasVisible || triggerKey !== this.lastTriggerKey) && !checking()) {
+    const resumeShown = this.staleWhileHidden && isWindowVisible();
+    if ((!this.wasVisible || triggerKey !== this.lastTriggerKey || resumeShown) && !checking()) {
       this.wasVisible = true;
+      this.staleWhileHidden = false;
       this.lastTriggerKey = triggerKey;
       this._scope?.spawn(async (c2) => {
         await this.refresh(c2);
