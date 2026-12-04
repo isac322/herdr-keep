@@ -2267,16 +2267,11 @@ function retainFocusForUnloadedTransitions(
 const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
 const OUTBOX_MAX_ENTRIES = 200;
 const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
-const NOT_WRITTEN_RPC_CODES = [
-  "target_offline",
-  "peer_offline",
-  "daemon_offline",
-  "connect_failed",
-  "handshake_failed",
-];
+const NOT_WRITTEN_RPC_CODES = ["peer_offline", "daemon_offline", "connect_failed", "handshake_failed"];
 const SILENT_DROP_OUTBOX_ERR_CODES = new Set(["deleted", "thread_deleted"]);
 const SILENT_OUTBOX_METHODS = new Set(["thread.mark_seen", "thread.ack_dormant_pane"]);
 const MUTATION_RPC_OPTIONS = { _retried: true, timeoutMs: 20000 };
+const MAX_WS_MUTATIONS_PER_TARGET = 2;
 let _outboxSeq = 0;
 let _outboxFlushRunning = false;
 let _outboxFlushToken = 0;
@@ -2473,9 +2468,7 @@ function outboxMachine(entry: OutboxEntry): string | null | undefined {
   return machine && machine !== "local" && machine !== "all" ? machine : null;
 }
 
-async function requestResultSnapshot(machine: string | null): Promise<void> {
-  const client = _daemonClient;
-  if (!client?.isConnected()) return;
+async function requestResultSnapshot(machine: string | null, reconnect = false): Promise<void> {
   const awaiting = new Set<string>();
   for (const entry of readRpcOutbox()) {
     if (entry.phase === "sent-unknown" && outboxMachine(entry) === machine) awaiting.add(entry.id);
@@ -2484,13 +2477,18 @@ async function requestResultSnapshot(machine: string | null): Promise<void> {
     if (entry.phase === "sent-unknown" && entry.machine === machine) awaiting.add(entry.id);
   }
   if (!awaiting.size) return;
+  if (reconnect && !hasActiveModTimerEntries()) return;
+  const client = reconnect ? ensureRpcClient() : _daemonClient;
+  if (!client || (!reconnect && !client.isConnected())) return;
   try {
     // An all-machines snapshot has cached peer data. Ask the owner of the mutation.
     const res = await client.request("state.snapshot", { machine: machine || "local" }, MUTATION_RPC_OPTIONS);
     if (client !== _daemonClient || !res?.snapshot || (res.snapshot.machine ?? null) !== machine) return;
-    const lastSeq = _lastSeqByCore.get(res.core_id);
+    const coreId = res.snapshot.core_id ?? res.local_core_id ?? res.core_id;
+    if (typeof coreId !== "string" || !coreId) return;
+    const lastSeq = _lastSeqByCore.get(coreId);
     if (lastSeq != null && res.snapshot.head_seq < lastSeq) return;
-    applySingleMachineSnapshot(res.core_id, res.snapshot, awaiting);
+    applySingleMachineSnapshot(coreId, res.snapshot, awaiting);
   } catch {
     // A later snapshot or reconnect can still resolve the unknown result.
   }
@@ -2617,8 +2615,8 @@ function reconcileSentUnknown(
     if (entity?.kind === "project" && entry.projectKey !== entity.key) return true;
     if (entity?.kind === "meta" && !entry.method.startsWith("settings.")) return true;
     if (!SILENT_OUTBOX_METHODS.has(entry.method) && !outboxResultMatches(entry, state, machine)) {
-      // A patch can describe an unrelated edit to the same record while the request is still running.
-      if (entity) return true;
+      // A read is not ordered behind a settings mutation. Only matching settings can release Snooze.
+      if (entity || entry.method.startsWith("settings.")) return true;
       disagree = true;
     }
     return false;
@@ -2654,14 +2652,23 @@ function reconcileSentUnknown(
   if (rest.length !== queue.length) flushDaemonRpcOutbox().catch(() => {});
 }
 
-type MutationRpcError = { code?: string; message?: string; isSlotAdmissionTimeout?: boolean };
+type MutationRpcError = {
+  code?: string;
+  message?: string;
+  details?: { not_sent?: boolean };
+  isSlotAdmissionTimeout?: boolean;
+};
 
 function rpcNotWritten(err: MutationRpcError | null): boolean {
-  return Boolean(err?.isSlotAdmissionTimeout) || NOT_WRITTEN_RPC_CODES.includes(err?.code || "");
+  return (
+    Boolean(err?.isSlotAdmissionTimeout) ||
+    (err?.code === "target_offline" && err.details?.not_sent === true) ||
+    NOT_WRITTEN_RPC_CODES.includes(err?.code || "")
+  );
 }
 
 function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
-  return err?.code === "timeout" || err?.code === "disconnected";
+  return err?.code === "timeout" || err?.code === "disconnected" || err?.code === "target_offline";
 }
 
 async function dispatchOutboxEntry(
@@ -2741,6 +2748,7 @@ export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | nu
   const client = _daemonClient;
   const token = _outboxFlushToken;
   const inFlight = new Set<string>();
+  const activeByTarget = new Map<string, number>();
   _outboxFlushRunning = true;
   let flushed = 0;
   try {
@@ -2755,6 +2763,10 @@ export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | nu
         if (blocked.has(lane)) continue;
         blocked.add(lane);
         if (entry.phase || (entry.method === "thread.snooze" && earlierMeta.has(core))) continue;
+        const active = activeByTarget.get(core) ?? 0;
+        // The WS fallback has four slots; no one target may consume all of them.
+        if (!client._isTcp && active >= MAX_WS_MUTATIONS_PER_TARGET) continue;
+        activeByTarget.set(core, active + 1);
         inFlight.add(lane);
         void dispatchOutboxEntry(client, entry, token, cx)
           .then((ok) => {
@@ -2764,6 +2776,9 @@ export async function flushDaemonRpcOutbox(cx: KeepCx | Record<string, any> | nu
           .catch(() => {})
           .finally(() => {
             inFlight.delete(lane);
+            const remaining = (activeByTarget.get(core) ?? 1) - 1;
+            if (remaining) activeByTarget.set(core, remaining);
+            else activeByTarget.delete(core);
             if (token === _outboxFlushToken) pokeOutboxFlush();
           });
       }
@@ -3060,9 +3075,19 @@ registerTimerDisposeHook(() => {
   releaseTransientRpcClient().catch(() => {});
 });
 
+function recheckTransientResults(): void {
+  if (_daemonSyncOwner || shared(HEADER_OWNER_SHARED_KEY)) return;
+  const machines = new Set<string | null>();
+  for (const entry of readActionFlight()) {
+    if (entry.phase === "sent-unknown") machines.add(entry.machine);
+  }
+  for (const machine of machines) void requestResultSnapshot(machine, true);
+}
+
 registerTimerMountHook(() => {
   if (!_daemonSyncOwner) {
     forceResetTransientRpcState();
+    recheckTransientResults();
   }
 });
 
@@ -4323,6 +4348,7 @@ export async function reconnectDaemon(): Promise<KeepClientStatusInfo | null> {
     await _daemonClient.reconnect().catch(() => null);
     return getDaemonStatus();
   }
+  recheckTransientResults();
   try {
     run("keep-header.reconnect_daemon");
   } catch {}
@@ -7937,7 +7963,7 @@ async function callLifecycleMutation(
       if (_daemonSyncOwner) {
         scheduleOutboxReconcile();
       } else {
-        void requestResultSnapshot(entry.machine);
+        void requestResultSnapshot(entry.machine, true);
       }
     } else {
       showToast(formatDaemonError(err, entry.machine));

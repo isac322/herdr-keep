@@ -193,7 +193,11 @@ const mockModules = {
                     type: "res",
                     id: msg.id,
                     ok: false,
-                    error: { code: err?.code || "rpc_error", message: err?.message || String(err) },
+                    error: {
+                      code: err?.code || "rpc_error",
+                      message: err?.message || String(err),
+                      details: err?.details,
+                    },
                   })
                 );
             }
@@ -4131,9 +4135,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const seenMethods = [];
     let failMode = "permanent";
     let releaseHeldSettle;
+    const releaseSaturated = [];
+    const targetedSnapshots = new Map();
     host.rpcHandler = async (method, params) => {
       seenMethods.push({ method, params });
       if (method === "state.snapshot") {
+        if (targetedSnapshots.has(params.machine)) return targetedSnapshots.get(params.machine);
         return {
           seq: 1,
           local_core_id: "local-1",
@@ -4160,10 +4167,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         err.code = "peer_offline";
         throw err;
       }
-      if (method === "thread.pin" && params?.machine === "gpu-remote" && failMode === "target_offline") {
-        const err = new Error("target offline");
-        err.code = "target_offline";
-        throw err;
+      if (method === "thread.pin" && (failMode === "target_offline" || failMode === "legacy_target_offline")) {
+        throw Object.assign(new Error("target offline"), {
+          code: "target_offline",
+          details: failMode === "target_offline" ? { not_sent: true } : undefined,
+        });
+      }
+      if (method === "settings.update" && failMode === "settings_timeout") {
+        throw Object.assign(new Error("Lost settings reply"), { code: "timeout" });
+      }
+      if (method === "thread.settle" && params.tab_id.startsWith("saturated-")) {
+        return new Promise((resolve) => {
+          releaseSaturated.push(() => resolve({ ok: true }));
+        });
       }
       if (
         method === "thread.settle" &&
@@ -4183,12 +4199,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     };
 
     const rpcDeadlines = new Set();
+    const resultProbes = new Set();
     const unbindSync = coreOutbox.bindModTimerContext({
       timer: {
         after(ms, fn) {
           if (ms === 20000) {
             rpcDeadlines.add(fn);
             return { cancel: () => rpcDeadlines.delete(fn) };
+          }
+          if (ms === 1500) {
+            resultProbes.add(fn);
+            return { cancel: () => resultProbes.delete(fn) };
           }
           const timer = setTimeout(fn, ms);
           if (ms >= 500) timer.unref?.();
@@ -4384,6 +4405,86 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     await nextTurn();
     assert.deepEqual(settleCalls().at(-1), ["gpu-remote", "lane-a", false], "same-tab Unsettle waits for Settle");
     assert.equal(settleCalls().length, 4);
+
+    seenMethods.length = 0;
+    for (let i = 0; i < 4; i++) coreOutbox.settleThread(`gpu-remote/saturated-${i}`);
+    await nextTurn();
+    coreOutbox.settleThread("lane-local");
+    await nextTurn();
+    assert.ok(releaseSaturated.length < 4, "one peer does not occupy every WS slot");
+    assert.ok(settleCalls().some(([machine, tab]) => machine === "local" && tab === "lane-local"));
+    for (let i = 0; i < 4; i++) {
+      releaseSaturated.shift()();
+      await nextTurn();
+    }
+
+    const deliverResultProbes = async () => {
+      const probes = [...resultProbes];
+      assert.equal(probes.length, 1, "one coalesced snapshot probe");
+      resultProbes.clear();
+      probes[0]();
+      await nextTurn();
+    };
+    failMode = "legacy_target_offline";
+    coreOutbox.clearToast();
+    for (const [machine, id, seq] of [
+      ["gpu-remote", "rem-gpu", 1000],
+      ["cpu-remote", "rem-cpu", 10],
+    ]) {
+      const wireTab = `legacy-${id}`;
+      const tab = `${machine}/${wireTab}`;
+      targetedSnapshots.set(machine, {
+        local_core_id: id,
+        snapshot: { core_id: id, machine, head_seq: seq, threads: { [wireTab]: { id: wireTab, pinnedAt: 1 } } },
+      });
+      seenMethods.length = 0;
+      coreOutbox.pinThread(tab);
+      await nextTurn();
+      assert.equal(coreOutbox.getState().ui.checkingResult, true, "legacy target_offline is not proof of non-delivery");
+      assert.equal(coreOutbox.getState().ui.toast, null);
+      await deliverResultProbes();
+      assert.equal(
+        coreOutbox.getState().threads[tab]?.pinnedAt,
+        1,
+        `${machine}'s authoritative snapshot replaces the optimistic pin`
+      );
+      assert.equal(coreOutbox.getState().ui.checkingResult, false, "peer sequence numbers are independent");
+      assert.equal(coreOutbox.getState().ui.toast, null);
+      assert.equal(seenMethods.filter(({ method }) => method === "thread.pin").length, 1);
+    }
+
+    failMode = "settings_timeout";
+    const settingsSnapshot = targetedSnapshots.get("gpu-remote");
+    settingsSnapshot.snapshot.head_seq++;
+    settingsSnapshot.snapshot.settings = { unloadSnoozedWhenIdle: true };
+    settingsSnapshot.snapshot.threads["lane-a"] = { id: "lane-a", settled: false };
+    seenMethods.length = 0;
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false });
+    coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+    await nextTurn();
+    await deliverResultProbes();
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "thread.snooze").length,
+      0,
+      "an old settings snapshot does not release dependent Snooze"
+    );
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.patch",
+      core_id: "rem-gpu",
+      data: { machine: "gpu-remote", kind: "update_settings", payload: { unloadSnoozedWhenIdle: false } },
+    });
+    await nextTurn();
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "thread.snooze").length,
+      1,
+      "confirmed settings release dependent Snooze without resending settings"
+    );
+    assert.equal(seenMethods.filter(({ method }) => method === "settings.update").length, 1);
+    targetedSnapshots.clear();
+    // Restore the two thread fixtures used by the remaining timeout checks.
+    host._activeWsPush?.(remoteSnapshot(false));
+    await nextTurn();
 
     for (const settled of [true, false]) {
       coreOutbox.clearToast();

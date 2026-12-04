@@ -8374,7 +8374,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
       // 1E-b: Owner KeepHeader flushes delegated actions, strips _delegatedFromUi, honors rawDomainState, and rolls back errors
       const ownerRpcs = [];
-      let failErrSettle = false;
+      let rejectSettle;
       let holdUnload = false;
       let finishUnload;
       let failUnload;
@@ -8398,10 +8398,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           return { resumed: true, thread: { ...seed1eThreads()["tb-1e-dorm"], unloaded: false } };
         }
         if (method === "thread.settle") {
-          if (failErrSettle || params?.tab_id === "tb-1e-err") {
-            const err = new Error("Busy");
-            err.code = "thread_busy";
-            throw err;
+          if (params?.tab_id === "tb-1e-err") {
+            return new Promise((_, reject) => {
+              rejectSettle = reject;
+            });
           }
           if (params?.tab_id === "tb-1e-stl") {
             return {
@@ -8465,7 +8465,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       assert.equal(host.shared.get("keep.rpcActions").length, 0, "1E-b: queue drained");
 
       // Command wakeup path (keep-header.flush_actions) + RPC failure rollback
-      failErrSettle = true;
+      const snapshotsBeforeFailure = ownerRpcs.filter((rpc) => rpc.method === "state.snapshot").length;
       host.shared.set("keep.rpcActions", [
         {
           kind: "compound_shelf",
@@ -8476,9 +8476,20 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
           id: "act-err",
         },
       ]);
-      await core.flushDaemonRpcActions(cx1e);
+      const settling = core.flushDaemonRpcActions(cx1e);
+      await flushAsync();
+      assert.equal(core.getState().threads["tb-1e-err"].settled, false, "pending unsettle is optimistic");
+      assert.equal(
+        host.shared.get("keep.state").threads["tb-1e-err"].settled,
+        true,
+        "pending unsettle leaves raw state alone"
+      );
+      rejectSettle(Object.assign(new Error("Busy"), { code: "thread_busy" }));
+      await settling;
       await flushAsync();
       await new Promise((r) => setTimeout(r, 25));
+      assert.ok(ownerRpcs.filter((rpc) => rpc.method === "state.snapshot").length > snapshotsBeforeFailure);
+      assert.equal(core.getState().threads["tb-1e-err"].settled, true, "rejected unsettle rolls back the projection");
       assert.equal(
         Boolean(core.getState().ui?.resumingByTab?.["tb-1e-err"]),
         false,
@@ -8837,14 +8848,18 @@ for (const { view, props: p } of activeViews) {
     let snapshotAvailable = false;
     let snapshotAttempts = 0;
     let resumeCalls = 0;
-    host.rpcHandler = (method) => {
+    host.rpcHandler = (method, params) => {
       if (method === "state.snapshot") {
         snapshotAttempts++;
         if (!snapshotAvailable) throw Object.assign(new Error("Snapshot unavailable"), { code: "target_offline" });
-        return {
-          local_core_id: "local-1",
-          machines: { "local-1": { threads: { "tb-1e-dorm": { id: "tb-1e-dorm", unloaded: false } } } },
+        const snapshot = {
+          core_id: "local-1",
+          machine: null,
+          threads: { "tb-1e-dorm": { id: "tb-1e-dorm", unloaded: false } },
         };
+        return params.machine === "local"
+          ? { local_core_id: "local-1", snapshot }
+          : { local_core_id: "local-1", machines: { "local-1": snapshot } };
       }
       if (method === "thread.resume") {
         resumeCalls++;
@@ -8886,17 +8901,21 @@ for (const { view, props: p } of activeViews) {
     );
     resolveStalledResume?.();
     assert.equal(await pendingP, false, "the old socket was closed before its reply could arrive");
+    await flushAsync();
     assert.equal(core.getState().threads["tb-1e-dorm"].checkingResult, true);
     assert.equal(resumeCalls, 1, "remount sends no replacement frame");
+    const beforeRemountRead = snapshotAttempts;
     snapshotAvailable = true;
-    core.startDaemonSync(transientCx2);
+    scope2.close();
+    const scope3 = uiMod.createViewScope({ _closed: false }, makeCx());
     await flushAsync();
+    assert.equal(snapshotAttempts, beforeRemountRead + 1, "headerless remount performs one read");
     assert.equal(
       Boolean(core.getState().threads["tb-1e-dorm"].resuming),
       false,
       "matching snapshot releases the action"
     );
-    core.stopDaemonSync({ disconnect: true });
+    assert.equal(resumeCalls, 1, "headerless remount sends only the read-only recheck");
     host.shared.set("keep.daemonStatus", { status: "connected" });
     core.mutateState((d) => {
       d.threads["tb-1e-dorm"].unloaded = true;
@@ -8919,14 +8938,14 @@ for (const { view, props: p } of activeViews) {
     assert.equal(await core.resumeThread("tb-1e-dorm"), false, "pending transient result cannot be resent");
     assert.equal(resumeCalls, beforeFailure + 1);
     snapshotAvailable = true;
-    core.startDaemonSync(transientCx2);
+    scope3.close();
+    const scope4 = uiMod.createViewScope({ _closed: false }, makeCx());
     await flushAsync();
     assert.equal(Boolean(core.getState().threads["tb-1e-dorm"].resuming), false);
     assert.equal(core.getState().threads["tb-1e-dorm"].unloaded, false);
-    assert.equal(core.getState().ui.toast, null, "new owner reconciles the matching snapshot without a toast");
+    assert.equal(core.getState().ui.toast, null, "the matching snapshot clears the marker without a toast");
     assert.equal(resumeCalls, beforeFailure + 1);
-    core.stopDaemonSync({ disconnect: true });
-    scope2.close();
+    scope4.close();
     console.log("PASS 1E-c: transient remount does not clear a handed-off resume");
   } finally {
     core.stopDaemonSync({ disconnect: true });

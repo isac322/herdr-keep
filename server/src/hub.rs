@@ -156,6 +156,13 @@ impl RpcErr {
             details: None,
         }
     }
+
+    fn peer_not_sent(message: impl Into<String>) -> Self {
+        Self {
+            details: Some(json!({ "not_sent": true })),
+            ..Self::new("target_offline", message)
+        }
+    }
 }
 
 type PeerRpcReply = oneshot::Sender<Result<Value, RpcErr>>;
@@ -489,10 +496,10 @@ impl Hub {
                 if let Some(cid) = self.alias_to_core.read().await.get(&alias).cloned() {
                     return Ok(Some(cid));
                 }
-                Err(RpcErr::new(
-                    "target_offline",
-                    format!("Unknown or disconnected remote machine '{}'", alias),
-                ))
+                Err(RpcErr::peer_not_sent(format!(
+                    "Unknown or disconnected remote machine '{}'",
+                    alias
+                )))
             }
         }
     }
@@ -570,12 +577,9 @@ impl Hub {
                             p.retry_notify.notify_one();
                         }
                     }
-                    return Err(RpcErr::new(
-                        "target_offline",
-                        st.message.clone().unwrap_or_else(|| {
-                            format!("Remote peer '{}' is {}", st.name, st.state)
-                        }),
-                    ));
+                    return Err(RpcErr::peer_not_sent(st.message.clone().unwrap_or_else(
+                        || format!("Remote peer '{}' is {}", st.name, st.state),
+                    )));
                 }
             }
             let is_connected = peer_st.as_ref().is_some_and(|st| st.state == "connected");
@@ -583,10 +587,10 @@ impl Hub {
             let (req_tx, alias, retry_notify) = {
                 let conns = self.peer_conns.lock().await;
                 let Some(p) = conns.get(remote_cid) else {
-                    return Err(RpcErr::new(
-                        "target_offline",
-                        format!("Remote peer '{}' is not connected", remote_cid),
-                    ));
+                    return Err(RpcErr::peer_not_sent(format!(
+                        "Remote peer '{}' is not connected",
+                        remote_cid
+                    )));
                 };
                 (
                     p.req_tx.clone(),
@@ -3321,8 +3325,7 @@ async fn exchange_peer_request(
     let result = tokio::time::timeout_at(delivery.deadline, exchange).await;
     match result {
         Ok(Ok(reply)) => reply,
-        _ if !delivery.withdraw() => Err(RpcErr::new(
-            "target_offline",
+        _ if !delivery.withdraw() => Err(RpcErr::peer_not_sent(
             "Peer request did not reach the writer",
         )),
         Err(_) => Err(RpcErr::new("timeout", "Remote peer request timed out")),
@@ -3347,7 +3350,7 @@ async fn hand_off_peer_request(
         permit = out_tx.reserve() => permit,
     };
     let Ok(permit) = permit else {
-        let _ = reply.send(Err(RpcErr::new("target_offline", "Peer writer closed")));
+        let _ = reply.send(Err(RpcErr::peer_not_sent("Peer writer closed")));
         return false;
     };
     // The timeout and the writer compete for ownership only once a write slot is available.
@@ -3366,7 +3369,12 @@ fn fail_pending_peer_requests(pending: HashMap<String, PeerRpcReply>, msg: &str)
 
 fn drain_queued_peer_requests(req_rx: &mut mpsc::Receiver<PeerRpcRequest>, code: &str, msg: &str) {
     while let Ok(request) = req_rx.try_recv() {
-        let _ = request.reply.send(Err(RpcErr::new(code, msg)));
+        let err = if code == "target_offline" {
+            RpcErr::peer_not_sent(msg)
+        } else {
+            RpcErr::new(code, msg)
+        };
+        let _ = request.reply.send(Err(err));
     }
 }
 
@@ -4479,10 +4487,9 @@ async fn run_ssh_peer_loop(
 
     req_rx.close();
     while let Some(request) = req_rx.recv().await {
-        let _ = request.reply.send(Err(RpcErr::new(
-            "target_offline",
-            "Peer connection loop stopped",
-        )));
+        let _ = request
+            .reply
+            .send(Err(RpcErr::peer_not_sent("Peer connection loop stopped")));
     }
     let mut conns = hub.peer_conns.lock().await;
     if conns
@@ -5496,7 +5503,9 @@ mod tests {
                 drain_queued_peer_requests(&mut req_rx, "target_offline", "Peer disconnected");
             }
         );
-        assert_eq!(result.unwrap_err().code, "target_offline");
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "target_offline");
+        assert_eq!(err.details, Some(json!({ "not_sent": true })));
 
         drop(req_rx);
         let err = exchange_peer_request(
@@ -5522,6 +5531,7 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, "target_offline");
+        assert_eq!(err.details, Some(json!({ "not_sent": true })));
         let request = req_rx.try_recv().unwrap();
         let (out_tx, mut out_rx) = mpsc::channel(1);
         let mut pending = HashMap::new();
