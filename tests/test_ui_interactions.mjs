@@ -8513,12 +8513,17 @@ console.log(
     });
 
     // A legacy peer can retain finished rows; only the live row gets a tab.
-    // Option A hides detach/kill actions until the child tab is hovered (zero-jitter single hover slot).
+    // Option A animates width 0 <-> 44 on an always-mounted reveal wrapper only when hovered.
     const { view: subView, cx: subCx } = mountView("keep-subtabs");
     let subTree = subView.render(subCx);
     let subIds = collectIds(subTree);
     assert.ok(subIds.includes("subtab-main") && subIds.includes("subtab-child-0"));
-    assert.ok(!subIds.includes("subtab-actions-0") && !subIds.includes("subtab-detach-0") && !subIds.includes("subtab-kill-0"));
+    assert.ok(subIds.includes("subtab-actions-reveal-sub-a"));
+    const revClosed = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
+    assert.equal(revClosed?._meta?.props?.w, 0, "unhovered reveal wrapper starts at w(0)");
+    assert.equal(revClosed?._meta?.props?.opacity, 0, "unhovered reveal wrapper starts at opacity(0)");
+    assert.equal(revClosed?._meta?.props?.spring?.[0], "width", "reveal wrapper carries spring('width')");
+    assert.ok(revClosed?._meta?.props?.transitions?.some((tr) => tr[0] === "opacity"), "reveal wrapper carries transition('opacity')");
     assert.ok(!subIds.includes("subtab-child-1") && !subIds.includes("subtab-detach-1"));
 
     host.runs.length = 0;
@@ -8527,17 +8532,24 @@ console.log(
       host.runs.some((r) => r.cmd === "terminal.show" && r.args?.terminal === "sub-a"),
       "clicking child subtab calls terminal.show"
     );
+    clickElement(subTree, "subtab-detach-0");
+    assert.ok(
+      !host.runs.some((r) => r.cmd === "terminal.keep"),
+      "unhovered w(0) action button ignores stray clicks"
+    );
     clickElement(subTree, "subtab-main");
     assert.ok(
       host.runs.some((r) => r.cmd === "terminal.show" && !r.args?.terminal),
       "clicking Main subtab restores pane"
     );
 
-    // Hover reveals detach/kill actions; leaving collapses them again
+    // Hover expands reveal wrapper to w(44) + opacity(1); leaving animates back to w(0) + opacity(0)
     hoverElement(subTree, "subtab-child-0", true);
     subTree = subView.render(subCx);
-    subIds = collectIds(subTree);
-    assert.ok(subIds.includes("subtab-actions-0") && subIds.includes("subtab-detach-0") && subIds.includes("subtab-kill-0"));
+    const revOpen = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
+    assert.equal(revOpen?._meta?.props?.w, 44, "hovered reveal wrapper expands to w(44)");
+    assert.equal(revOpen?._meta?.props?.opacity, 1, "hovered reveal wrapper fades to opacity(1)");
+    assert.equal(findById(subTree, "subtab-actions-0")?.node?._meta?.props?.w, 44, "inner action row locks width at 44px");
     clickElement(subTree, "subtab-detach-0");
     assert.ok(
       host.runs.some((r) => r.cmd === "terminal.keep" && r.args?.terminal === "sub-a" && r.args?.place === "tab"),
@@ -8545,7 +8557,9 @@ console.log(
     );
     hoverElement(subTree, "subtab-child-0", false);
     subTree = subView.render(subCx);
-    assert.ok(!collectIds(subTree).includes("subtab-actions-0"), "hover exit hides subtab actions");
+    const revOut = findById(subTree, "subtab-actions-reveal-sub-a")?.node;
+    assert.equal(revOut?._meta?.props?.w, 0, "hover exit shrinks reveal wrapper back to w(0)");
+    assert.equal(revOut?._meta?.props?.opacity, 0, "hover exit fades reveal wrapper back to opacity(0)");
 
     // 3-button Cascade Settle confirm modal
     const { view: cfView, cx: cfCx } = mountView("keep-confirm", {
@@ -8910,41 +8924,44 @@ console.log(
     assert.ok(findById(tree0, "subtab-main")?.node && findById(tree0, "subtabs-anchor-divider")?.node, "pinned main anchor + divider exist");
     assert.deepEqual(subView.scroll.scrollToCalls, [], "initial Main render does not scroll child strip");
 
-    // Option A zero-jitter hover invariant: only one fixed-width action slot exists at a time regardless of active tab
+    // Option A zero-jitter animated hover invariant: uniform LTI spring('width') + single w(44) target regardless of active tab
+    const revealWidths = (tree) =>
+      wtNames.map((_, i) => findById(tree, `subtab-actions-reveal-mbp/t-sub-${i + 1}`)?.node?._meta?.props?.w);
     host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: "mbp/t-sub-2" };
     let tActiveB = subView.render(subCx);
-    assert.equal(collectIds(tActiveB).filter((id) => id.startsWith("subtab-actions-")).length, 0, "active tab alone opens zero action slots");
+    assert.deepEqual(revealWidths(tActiveB), [0, 0, 0, 0, 0, 0], "active tab alone leaves every reveal wrapper at w(0)");
     hoverElement(tActiveB, "subtab-child-1", true);
     let tHoverB = subView.render(subCx);
-    assert.deepEqual(
-      collectIds(tHoverB).filter((id) => id.startsWith("subtab-actions-")),
-      ["subtab-actions-1"],
-      "hovering child B shows only B action slot"
-    );
-    const slotB = findById(tHoverB, "subtab-actions-1")?.node;
-    assert.equal(slotB?._meta?.props?.w, 38, "action slot has constant fixed width 38px");
+    assert.deepEqual(revealWidths(tHoverB), [0, 44, 0, 0, 0, 0], "hovering active child B sets only B reveal wrapper to w(44)");
+    const revB = findById(tHoverB, "subtab-actions-reveal-mbp/t-sub-2")?.node;
+    assert.equal(revB?._meta?.props?.spring?.[0], "width", "B uses unified LTI spring width");
+    assert.equal(revB?._meta?.props?.spring?.[1]?.response, 150, "B spring response = 150");
+    assert.equal(revB?._meta?.props?.spring?.[1]?.damping, 1, "B spring damping = 1");
+    assert.equal(findById(tHoverB, "subtab-actions-1")?.node?._meta?.props?.w, 44, "B inner slot has constant width 44px");
     hoverElement(tHoverB, "subtab-child-2", true);
     let tHoverC = subView.render(subCx);
     assert.deepEqual(
-      collectIds(tHoverC).filter((id) => id.startsWith("subtab-actions-")),
-      ["subtab-actions-2"],
-      "moving hover B->C swaps single constant-width action slot cleanly to C"
+      revealWidths(tHoverC),
+      [0, 0, 44, 0, 0, 0],
+      "moving hover B->C switches target cleanly to [0, 0, 44, ...]"
     );
-    const slotC = findById(tHoverC, "subtab-actions-2")?.node;
-    assert.equal(slotC?._meta?.props?.w, 38, "C action slot also has identical fixed width 38px");
+    const revC = findById(tHoverC, "subtab-actions-reveal-mbp/t-sub-3")?.node;
+    assert.equal(revC?._meta?.props?.spring?.[0], "width", "C uses identical LTI spring width");
+    assert.equal(revC?._meta?.props?.spring?.[1]?.response, 150, "C spring response = 150");
+    assert.equal(revC?._meta?.props?.spring?.[1]?.damping, 1, "C spring damping = 1");
     // Late leave from B must NOT clear C's active hover slot
     hoverElement(tHoverB, "subtab-child-1", false);
     assert.deepEqual(
-      collectIds(subView.render(subCx)).filter((id) => id.startsWith("subtab-actions-")),
-      ["subtab-actions-2"],
+      revealWidths(subView.render(subCx)),
+      [0, 0, 44, 0, 0, 0],
       "stale leave from B preserves C hover state"
     );
-    // Leaving C clears all action slots
+    // Leaving C outside closes all reveal wrappers back to w(0)
     hoverElement(tHoverC, "subtab-child-2", false);
     assert.deepEqual(
-      collectIds(subView.render(subCx)).filter((id) => id.startsWith("subtab-actions-")),
-      [],
-      "cursor leaving C outside strip closes action slot"
+      revealWidths(subView.render(subCx)),
+      [0, 0, 0, 0, 0, 0],
+      "cursor leaving C outside strip closes all reveal wrappers"
     );
     host.focused = { space: "mbp/sp1", tab: "mbp/tb-wt", pane: "mbp/p1", shown: null };
 

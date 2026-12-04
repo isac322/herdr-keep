@@ -281,7 +281,7 @@ export default class KeepSubtabs extends View {
                 .id(`subtab-child-${idx}`)
                 .h_full()
                 .px(10)
-                .gap(6)
+                .gap(0)
                 .flex_none()
                 .items_center()
                 .bg(active ? c.raised : c.chrome)
@@ -303,71 +303,96 @@ export default class KeepSubtabs extends View {
                   }
                 })
                 .on_click(() => showSubAgent(tab.id, child.address))
-                .child(statusDot(c, child.status))
                 .child(
-                  flexTruncateText(label, {
-                    size: UI.fsMeta,
-                    weight: active ? "semibold" : "medium",
-                    color: active ? c.fg : c.muted,
-                    flex: false,
-                    maxW: 138,
-                  })
-                )
-                .when(Boolean(contextText), (el) =>
-                  el.child(
-                    h_flex()
-                      .gap(3)
-                      .items_center()
-                      .flex_none()
-                      .child(
-                        svg(I("git-branch"))
-                          .w(11)
-                          .h(11)
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .flex_none()
+                    .child(statusDot(c, child.status))
+                    .child(
+                      flexTruncateText(label, {
+                        size: UI.fsMeta,
+                        weight: active ? "semibold" : "medium",
+                        color: active ? c.fg : c.muted,
+                        flex: false,
+                        maxW: 138,
+                      })
+                    )
+                    .when(Boolean(contextText), (el) =>
+                      el.child(
+                        h_flex()
+                          .gap(3)
+                          .items_center()
                           .flex_none()
-                          .text_color(active ? c.muted : c.dim)
+                          .child(
+                            svg(I("git-branch"))
+                              .w(11)
+                              .h(11)
+                              .flex_none()
+                              .text_color(active ? c.muted : c.dim)
+                          )
+                          .child(
+                            flexTruncateText(contextText!, {
+                              size: 11,
+                              weight: "normal",
+                              color: active ? c.muted : c.dim,
+                              flex: false,
+                              maxW: 96,
+                            })
+                          )
                       )
-                      .child(
-                        flexTruncateText(contextText!, {
-                          size: 11,
-                          weight: "normal",
-                          color: active ? c.muted : c.dim,
-                          flex: false,
-                          maxW: 96,
-                        })
-                      )
-                  )
+                    )
                 )
-                .when(hovered, (el) =>
-                  el.child(
-                    h_flex()
-                      .id(`subtab-actions-${idx}`)
-                      .w(38)
-                      .h(18)
-                      .flex_none()
-                      .items_center()
-                      .justify_end()
-                      .gap(2)
-                      .child(
-                        zedIconBtn(c, {
-                          id: `subtab-detach-${idx}`,
-                          icon: "arrow-up-right",
-                          tip: t("subtabs.detachTip"),
-                          size: 18,
-                          iconSize: 11,
-                          onClick: () => detachChild(tab.id, child.address),
-                        })
-                      )
-                      .child(
-                        zedIconBtn(c, {
-                          id: `subtab-kill-${idx}`,
-                          icon: "x",
-                          tip: t("subtabs.killTip"),
-                          size: 18,
-                          iconSize: 11,
-                          onClick: () => killChild(tab.id, child.address),
-                        })
-                      )
-                  )
+                .child(
+                  div()
+                    .id(`subtab-actions-reveal-${child.address}`)
+                    .flex_none()
+                    .min_w(0)
+                    .h(18)
+                    .w(hovered ? 44 : 0)
+                    .opacity(hovered ? 1 : 0)
+                    .overflow_hidden()
+                    .spring("width", { response: 150, damping: 1 })
+                    .transition("opacity", { duration: 110, easing: "ease-out" })
+                    .child(
+                      h_flex()
+                        .id(`subtab-actions-${idx}`)
+                        .w(44)
+                        .h(18)
+                        .pl(6)
+                        .flex_none()
+                        .items_center()
+                        .justify_end()
+                        .gap(2)
+                        .child(
+                          zedIconBtn(c, {
+                            id: `subtab-detach-${idx}`,
+                            icon: "arrow-up-right",
+                            tip: t("subtabs.detachTip"),
+                            size: 18,
+                            iconSize: 11,
+                            onClick: () => {
+                              if (this._hoveredChildAddr === child.address) {
+                                detachChild(tab.id, child.address);
+                              }
+                            },
+                          })
+                        )
+                        .child(
+                          zedIconBtn(c, {
+                            id: `subtab-kill-${idx}`,
+                            icon: "x",
+                            tip: t("subtabs.killTip"),
+                            size: 18,
+                            iconSize: 11,
+                            onClick: () => {
+                              if (this._hoveredChildAddr === child.address) {
+                                killChild(tab.id, child.address);
+                              }
+                            },
+                          })
+                        )
+                    )
                 );
             })
           )
