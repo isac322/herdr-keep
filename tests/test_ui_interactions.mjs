@@ -3027,7 +3027,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     [`${repo}/a b.py`]: "def f():\n    if x:\n        return 1\n    return 2\n",
     [`${repo}/tabs.go`]: "func f() {\n\tif x {\n\t\treturn\n\t}\n}\n",
     [`${repo}/plain.txt`]: "no indentation here\n",
-    [`${repo}/deref.c`]: "/*\n * Doc.\n */\nvoid f(int *ptr) {\n    *ptr = 0;\n}\n",
+    [`${repo}/deref.c`]: "/*\n * Doc.\n *\n * More.\n */\nvoid f(int *ptr) {\n    * ptr = 0;\n}\n",
     [`${repo}/README.md`]: "# Title\n\n![badge](https://example.com/b.svg)\n",
     [`${repo}/huge.md`]: `# Big\n\n${"x".repeat(200001)}`,
     // 70,000 Hangul syllables: under the limit in UTF-16 units, over it in UTF-8 bytes.
@@ -3065,17 +3065,17 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     let tree = view.render(cx);
 
     // File and folder rows are native drag sources carrying absolute paths and their machine.
-    assert.deepEqual(plain(findById(tree, "files-row-a b.py").node._meta.props.drag_paths), [
+    assert.deepEqual(plain(findById(tree, `files-row-:${repo}/a b.py`).node._meta.props.drag_paths), [
       [`${repo}/a b.py`],
       { on: null },
     ]);
-    assert.deepEqual(plain(findById(tree, "files-row-docs/").node._meta.props.drag_paths), [
+    assert.deepEqual(plain(findById(tree, `files-row-:${repo}/docs/`).node._meta.props.drag_paths), [
       [`${repo}/docs`],
       { on: null },
     ]);
     view.machine = "peer-a";
     tree = view.render(cx);
-    assert.deepEqual(plain(findById(tree, "files-row-README.md").node._meta.props.drag_paths), [
+    assert.deepEqual(plain(findById(tree, `files-row-peer-a:${repo}/README.md`).node._meta.props.drag_paths), [
       [`${repo}/README.md`],
       { on: "peer-a" },
     ]);
@@ -3096,14 +3096,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     await flushAsync();
     tree = view.render(cx);
     assert.deepEqual(
-      plain(findById(tree, "files-row-a b.py").node?._meta.props.drag_paths),
+      plain(findById(tree, `files-row-:${repo}/a b.py`).node?._meta.props.drag_paths),
       [[`${repo}/a b.py`], { on: null }],
       "rows listed from the old machine keep their machine while the new listing loads"
     );
     releaseListing();
     await switching;
     tree = view.render(cx);
-    assert.deepEqual(plain(findById(tree, "files-row-remote.txt").node._meta.props.drag_paths), [
+    assert.deepEqual(plain(findById(tree, "files-row-peer-b:/srv/peer/remote.txt").node._meta.props.drag_paths), [
       ["/srv/peer/remote.txt"],
       { on: "peer-b" },
     ]);
@@ -3133,7 +3133,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.deepEqual(
       view.editorState.calls,
       [["set_tab_size", 4, false]],
-      "comment lines are skipped but a *ptr statement counts as code"
+      "lines inside a /* */ block are skipped, but a `* ptr` statement counts as code"
     );
     await view.openPreview("plain.txt", cx);
 
@@ -3181,7 +3181,6 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     let runsAt = host.runs.length;
     pressEscape(view, cx);
     assert.deepEqual(plain(host.runs.slice(runsAt)), [
-      { cmd: "pane.focus", args: { pane: "p4" } },
       { cmd: "terminal.show", args: { terminal: "term9", pane: "p4" } },
     ]);
     host.focused = { space: "sp1", tab: "tb1", pane: null, terminal: "term2", shown: null };
@@ -3193,8 +3192,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       "a focused layout terminal block is restored by terminal"
     );
     host.focused = savedFocused;
-    clickElement(view.render(cx), "files-preview-markdown");
-    assert.equal(findById(view.render(cx), `files-md-${view.previewGen}`).node, null, "toggle returns to source");
+    await view.openPreview("README.md", cx);
+    assert.equal(
+      findById(view.render(cx), `files-md-${view.previewGen}`).node,
+      null,
+      "rendering is per file: the next preview opens as source again"
+    );
     await view.openPreview("huge.md", cx);
     assert.equal(view.previewMarkdown, false, "oversized Markdown opens as source");
     await view.openPreview("hangul.md", cx);

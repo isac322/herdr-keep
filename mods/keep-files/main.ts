@@ -65,8 +65,7 @@ const DEFAULT_INDENT = { size: 2, hardTabs: false };
 const HARD_TAB_SIZE = 4;
 
 // Viewer preferences outlive a single view so reopening the panel keeps them.
-// TextView fetches a document's remote images while rendering, so Markdown rendering is opt-in.
-const viewerPrefs = { softWrap: true, renderMarkdown: false };
+const viewerPrefs = { softWrap: true };
 
 interface EditorSpec {
   language: string;
@@ -101,6 +100,7 @@ function detectIndent(text: string): { size: number; hardTabs: boolean } {
   let tabLines = 0;
   let spaceLines = 0;
   let prev = 0;
+  let inComment = false;
   const deltas = new Map<number, number>();
   let start = 0;
   for (let n = 0; n < INDENT_SAMPLE_LINES && start < text.length; n++) {
@@ -112,15 +112,21 @@ function detectIndent(text: string): { size: number; hardTabs: boolean } {
     while (i < end && text[i] === " ") i++;
     const ch = text[i];
     if (i === end || ch === "\r") continue;
+    // Lines inside a /* */ block sit wherever the comment style puts them, not on the code indent.
+    if (inComment) {
+      const close = text.indexOf("*/", i);
+      if (close >= 0 && close < end) inComment = false;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      inComment = close < 0 || close >= end;
+    }
     if (ch === "\t") {
       if (i === lineStart) tabLines++;
       continue;
     }
     const width = i - lineStart;
-    // Block-comment continuation lines (" * text", " */") sit one column off the code indent;
-    // a dereference like "*ptr" is code.
-    const next = text[i + 1];
-    if (width > 0 && ch === "*" && (i + 1 >= end || next === " " || next === "/" || next === "\r")) continue;
     if (width > 0) spaceLines++;
     const delta = Math.abs(width - prev);
     if (delta > 0 && delta <= 16) deltas.set(delta, (deltas.get(delta) || 0) + 1);
@@ -157,6 +163,7 @@ export default class KeepFiles extends View {
   editorState!: EditorState | null;
   editorSpec!: EditorSpec | null;
   previewMarkdown!: boolean;
+  markdownRendered!: boolean;
   loading!: boolean;
   loadingMore!: boolean;
   loadQueued!: boolean;
@@ -187,6 +194,7 @@ export default class KeepFiles extends View {
     this.editorState = null;
     this.editorSpec = null;
     this.previewMarkdown = false;
+    this.markdownRendered = false;
     this.loading = false;
     this.loadingMore = false;
     this.loadQueued = false;
@@ -212,6 +220,7 @@ export default class KeepFiles extends View {
     this.releaseEditor();
     this.editorSpec = null;
     this.previewMarkdown = false;
+    this.markdownRendered = false;
     this.fileError = null;
     this.fileTruncated = false;
   }
@@ -251,7 +260,7 @@ export default class KeepFiles extends View {
   }
 
   showingMarkdown(): boolean {
-    return this.previewMarkdown && viewerPrefs.renderMarkdown;
+    return this.previewMarkdown && this.markdownRendered;
   }
 
   toggleSoftWrap(cx: KeepCx): void {
@@ -262,8 +271,9 @@ export default class KeepFiles extends View {
     cx.notify();
   }
 
+  // TextView fetches a document's remote images, so each file renders only when asked.
   toggleMarkdown(cx: KeepCx): void {
-    viewerPrefs.renderMarkdown = !viewerPrefs.renderMarkdown;
+    this.markdownRendered = !this.markdownRendered;
     cx.notify();
   }
 
@@ -276,10 +286,11 @@ export default class KeepFiles extends View {
     }
     // focused() still names the pane the user left while the preview holds the keyboard.
     const f = focused();
-    if (f?.pane) {
+    if (f?.shown && f.pane) {
+      // terminal.show focuses the pane and keeps the shown terminal's view; pane.focus would drop it.
+      run("terminal.show", { terminal: f.shown, pane: f.pane });
+    } else if (f?.pane) {
       run("pane.focus", { pane: f.pane });
-      // pane.focus drops a terminal.show replacement; put it back.
-      if (f.shown) run("terminal.show", { terminal: f.shown, pane: f.pane });
     } else if (f?.terminal) {
       run("pane.focus", { terminal: f.terminal });
     }
@@ -666,33 +677,36 @@ export default class KeepFiles extends View {
                           }
                           const isDir = entry.endsWith("/");
                           const sel = this.selectedFile === entry;
-                          return h_flex()
-                            .id(`files-row-${entry}`)
-                            .drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
-                            .w_full()
-                            .h(36)
-                            .pr(12)
-                            .gap(9)
-                            .items_center()
-                            .bg(sel ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
-                            .cursor_pointer()
-                            .hover((sh) => sh.bg(sel ? c.selected : c.hover))
-                            .child(
-                              div()
-                                .w(3)
-                                .h_full()
-                                .flex_none()
-                                .mr(2)
-                                .bg(sel ? c.selRail : "#00000000")
-                            )
-                            .child(
-                              svg(I(isDir ? "folder" : "files"))
-                                .w(15)
-                                .h(15)
-                                .flex_none()
-                                .text_color(isDir ? c.accentText : sel ? c.fg : c.muted)
-                            )
-                            .child(flexTruncateText(entry, { size: UI.fsControl, color: sel ? c.fg : c.muted }));
+                          return (
+                            h_flex()
+                              // The source is part of the identity, so a press on an old row never drags a new listing's path.
+                              .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
+                              .drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
+                              .w_full()
+                              .h(36)
+                              .pr(12)
+                              .gap(9)
+                              .items_center()
+                              .bg(sel ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000")
+                              .cursor_pointer()
+                              .hover((sh) => sh.bg(sel ? c.selected : c.hover))
+                              .child(
+                                div()
+                                  .w(3)
+                                  .h_full()
+                                  .flex_none()
+                                  .mr(2)
+                                  .bg(sel ? c.selRail : "#00000000")
+                              )
+                              .child(
+                                svg(I(isDir ? "folder" : "files"))
+                                  .w(15)
+                                  .h(15)
+                                  .flex_none()
+                                  .text_color(isDir ? c.accentText : sel ? c.fg : c.muted)
+                              )
+                              .child(flexTruncateText(entry, { size: UI.fsControl, color: sel ? c.fg : c.muted }))
+                          );
                         })
                     )
                       .size_full()
@@ -798,7 +812,7 @@ export default class KeepFiles extends View {
                             id: "files-preview-markdown",
                             icon: "eye",
                             tip: t("files.renderMarkdown"),
-                            active: viewerPrefs.renderMarkdown,
+                            active: this.markdownRendered,
                             size: 26,
                             iconSize: 13,
                             onClick: (_e, c2) => this.toggleMarkdown(c2),
