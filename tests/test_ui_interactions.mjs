@@ -432,6 +432,7 @@ const host = {
   openedUrls: [],
   boundKeys: [],
   asyncTasks: [],
+  watches: [],
   notifications: [],
 };
 
@@ -595,8 +596,10 @@ const herdrMock = {
     stats.watchCreated++;
     let canceled = false;
     let resFn = null;
-    const p = new Promise((res) => {
+    let rejFn = null;
+    const p = new Promise((res, rej) => {
       resFn = res;
+      rejFn = rej;
     });
     p.cancel = () => {
       if (!canceled) {
@@ -605,6 +608,28 @@ const herdrMock = {
         resFn?.([]);
       }
     };
+    // A watch that reports changes is spent, like the host's: it counts as released.
+    const handle = {
+      fire(paths) {
+        if (!canceled) {
+          canceled = true;
+          stats.watchCanceled++;
+          resFn?.(paths);
+        }
+      },
+      // The host ends a wait with an error when the folder's watcher fails (e.g. Linux watch limits).
+      fail(err) {
+        if (!canceled) {
+          canceled = true;
+          stats.watchCanceled++;
+          rejFn?.(err);
+        }
+      },
+      get settled() {
+        return canceled;
+      },
+    };
+    host.watches.push(handle);
     return p;
   },
   pickFolder: async () => host.pickFolderResult,
@@ -1726,6 +1751,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       },
     },
   };
+  const savedWinTick = host.window;
   try {
     view._cancelWorkTick?.();
     view._cancelWorkTick = null;
@@ -1746,8 +1772,21 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       cleanupsBeforeTick - 1,
       "Fired one-shot timer removes itself from view scope cleanups"
     );
+
+    // Hidden window (herdr-app 0.1.18+ window().visible === false): the tick neither notifies nor
+    // re-arms; the re-render herdr-app runs when the window shows again restarts it.
+    host.window = { ...savedWinTick, visible: false };
+    view.render(timerCx);
+    assert.equal(scheduledWorkTimers.length, 2, "Render arms one tick while the window is hidden");
+    scheduledWorkTimers[1].fn(timerCx);
+    assert.equal(workNotifyCount, 1, "Tick firing while the window is hidden does not notify");
+    assert.equal(view.workTickScheduled, false, "Tick firing while the window is hidden does not re-arm");
+    host.window = { ...savedWinTick, visible: true };
+    view.render(timerCx);
+    assert.equal(view.workTickScheduled, true, "Render after the window shows restarts the tick");
   } finally {
     cx.notify = origCxNotify;
+    host.window = savedWinTick;
   }
 
   resetLayout({ sideHidden: true });
@@ -8775,6 +8814,269 @@ for (const { view, props: p } of activeViews) {
     core.mutateState((d) => {
       delete d.threads["tb-1e-dorm"];
     });
+  }
+}
+
+// Window visibility pause (herdr-app 0.1.18+ window().visible): a hidden window's diff/files panel
+// drops its watcher on the next change instead of reloading, and render reloads and re-arms it
+// once the window shows again.
+{
+  const savedWinVis = host.window;
+  const savedRpcVis = host.rpcHandler;
+  const savedWsVis = host.wsMockActive;
+  const calls = { diff: 0, files: 0 };
+  const settle = async () => {
+    await flushAsync();
+    await new Promise((r) => setTimeout(r, 300));
+    await flushAsync();
+  };
+  seedWorkspace();
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    if (method === "fs.diff") {
+      calls.diff++;
+      if (calls.deferDiff) {
+        const pending = calls.deferDiff;
+        calls.deferDiff = null;
+        await pending;
+      }
+      return {
+        cwd: params.cwd,
+        repoRoot: params.cwd,
+        statusLines: [" M vis.ts"],
+        diffLines: [{ kind: "+", text: "+VIS_LINE" }],
+        truncated: false,
+      };
+    }
+    if (method === "fs.files") {
+      calls.files++;
+      calls.filesCwd = params.path;
+      if (calls.defer?.path === params.path) {
+        const { promise } = calls.defer;
+        calls.defer = null;
+        await promise;
+      }
+      return { cwd: params.path, entries: ["vis.ts"], total: 1, hasMore: false, partial: false, error: null };
+    }
+    return {};
+  };
+  const checkPanel = async (name, panelTab, key) => {
+    resetLayout({ panelTab });
+    host.window = { ...savedWinVis, visible: true };
+    const { view, cx } = mountView(name);
+    try {
+      view.render(cx);
+      await settle();
+      if (key === "files") {
+        // Browse into a subfolder: resuming must reload it, not jump back to the root.
+        await view.loadFiles("/tmp/alpha/src", cx);
+        await settle();
+      }
+      const base = calls[key];
+      const first = host.watches.at(-1);
+      assert.ok(first && !first.settled, `${name}: shown panel arms a folder watch`);
+
+      first.fire(["vis.ts"]);
+      await settle();
+      assert.equal(calls[key], base + 1, `${name}: change while the window is visible reloads`);
+      const rearmed = host.watches.at(-1);
+      assert.ok(rearmed !== first && !rearmed.settled, `${name}: visible reload re-arms the watch`);
+
+      // Hidden: changes keep draining from the folder (so none queue up for later) but reload nothing.
+      host.window = { ...savedWinVis, visible: false };
+      rearmed.fire(["vis.ts"]);
+      await settle();
+      const hiddenWatch = host.watches.at(-1);
+      assert.ok(hiddenWatch !== rearmed && !hiddenWatch.settled, `${name}: hidden window keeps waiting on the folder`);
+      hiddenWatch.fire(["vis2.ts"]);
+      await settle();
+      assert.equal(calls[key], base + 1, `${name}: changes while the window is hidden run no reload`);
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], base + 1, `${name}: a render while still hidden runs no reload`);
+
+      // A change that lands while hidden and the window showing inside its debounce still adds no reload.
+      host.watches.at(-1).fire(["vis3.ts"]);
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Shown: herdr-app re-renders the mod, which reloads exactly once. A hidden-time batch that
+      // herdr delivers just after the restore joins that reload.
+      host.window = { ...savedWinVis, visible: true };
+      view.render(cx);
+      host.watches.at(-1).fire(["vis4.ts"]);
+      await settle();
+      assert.equal(calls[key], base + 2, `${name}: showing the window reloads once`);
+      if (key === "files") assert.equal(calls.filesCwd, "/tmp/alpha/src", `${name}: resume reloads the browsed folder`);
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], base + 2, `${name}: later renders do not reload again`);
+      assert.ok(collectText(view.render(cx)).join("\n").includes("vis.ts"), `${name}: rows survive the pause`);
+
+      const live = host.watches.at(-1);
+      assert.ok(!live.settled, `${name}: the watch stays armed after showing`);
+      live.fire(["vis.ts"]);
+      await settle();
+      assert.equal(calls[key], base + 3, `${name}: changes after showing reload again`);
+
+      // A visible change's debounce that wakes after the window shows, before the restored render,
+      // also covers a change delivered while hidden: one request.
+      host.watches.at(-1).fire(["vis.ts"]);
+      await new Promise((r) => setTimeout(r, 20));
+      host.window = { ...savedWinVis, visible: false };
+      host.watches.at(-1).fire(["vis5.ts"]);
+      await new Promise((r) => setTimeout(r, 20));
+      host.window = { ...savedWinVis, visible: true };
+      await settle();
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], base + 4, `${name}: debounce waking after show consumes the hidden change`);
+
+      // A change delivered while hidden survives the watch failing afterwards.
+      host.window = { ...savedWinVis, visible: false };
+      host.watches.at(-1).fire(["vis6.ts"]);
+      await new Promise((r) => setTimeout(r, 20));
+      host.watches.at(-1).fail(new Error("watch limit"));
+      await settle();
+      assert.equal(view.watcher, null, `${name}: a failed watch is dropped`);
+      host.window = { ...savedWinVis, visible: true };
+      view.render(cx);
+      await settle();
+      assert.equal(calls[key], base + 5, `${name}: restore reloads a change from before the watch failed`);
+      assert.ok(view.watcher && !host.watches.at(-1).settled, `${name}: that reload re-arms the watch`);
+
+      if (key === "files") {
+        // The old folder's watch firing while hidden must not undo a navigation still loading on restore.
+        host.window = { ...savedWinVis, visible: false };
+        host.watches.at(-1).fire(["vis.ts"]);
+        await settle();
+        let release = null;
+        calls.defer = { path: "/tmp/alpha/other", promise: new Promise((r) => (release = r)) };
+        const nav = view.loadFiles("/tmp/alpha/other", cx);
+        await flushAsync();
+        host.window = { ...savedWinVis, visible: true };
+        view.render(cx);
+        await settle();
+        const beforeNav = calls.files;
+        release();
+        await nav;
+        await settle();
+        assert.equal(view.cwd, "/tmp/alpha/other", `${name}: restore keeps the navigation`);
+        assert.equal(calls.files, beforeNav, `${name}: restore does not relist the folder left behind`);
+        assert.equal(calls.filesCwd, "/tmp/alpha/other", `${name}: last listing is the new folder`);
+      }
+
+      if (key === "files") {
+        // A debounce still pending for one folder must not swallow the next folder's change.
+        host.watches.at(-1).fire(["vis.ts"]);
+        await new Promise((r) => setTimeout(r, 20));
+        const beforeThird = calls.files;
+        await view.loadFiles("/tmp/alpha/third", cx);
+        host.watches.at(-1).fire(["third.ts"]);
+        await settle();
+        assert.equal(calls.files, beforeThird + 2, `${name}: the new folder's change still relists`);
+        assert.equal(calls.filesCwd, "/tmp/alpha/third", `${name}: the relist targets the new folder`);
+
+        // Leaving a folder and coming back drops the debounce queued on the first visit.
+        host.watches.at(-1).fire(["third.ts"]);
+        await new Promise((r) => setTimeout(r, 20));
+        const beforeRevisit = calls.files;
+        await view.loadFiles("/tmp/alpha/other", cx);
+        await view.loadFiles("/tmp/alpha/third", cx);
+        await settle();
+        assert.equal(calls.files, beforeRevisit + 2, `${name}: a left visit's debounce sends nothing`);
+
+        // Focus moving to another workspace before the restore relist runs lists the new root instead.
+        host.window = { ...savedWinVis, visible: false };
+        host.watches.at(-1).fire(["third.ts"]);
+        await settle();
+        host.window = { ...savedWinVis, visible: true };
+        view.render(cx);
+        const beforeFocus = calls.files;
+        const savedPanesFocus = host.panes;
+        host.panes = host.panes.map((p) => (p.pane === "p1" ? { ...p, cwd: "/tmp/beta" } : p));
+        try {
+          await settle();
+          view.render(cx);
+          await settle();
+          assert.equal(view.cwd, "/tmp/beta", `${name}: focus on another root shows that root`);
+          assert.equal(calls.files, beforeFocus + 1, `${name}: only the new root is listed`);
+          assert.equal(calls.filesCwd, "/tmp/beta", `${name}: no relist of the folder left behind`);
+
+          // A change queued just before hiding survives a brief focus change while hidden.
+          const onBeta = host.panes;
+          host.watches.at(-1).fire(["beta.ts"]);
+          await new Promise((r) => setTimeout(r, 20));
+          host.window = { ...savedWinVis, visible: false };
+          host.panes = host.panes.map((p) => (p.pane === "p1" ? { ...p, cwd: "/tmp/gamma" } : p));
+          await settle();
+          host.panes = onBeta;
+          host.window = { ...savedWinVis, visible: true };
+          const beforeBack = calls.files;
+          view.render(cx);
+          await settle();
+          assert.equal(calls.files, beforeBack + 1, `${name}: returning focus relists the held change`);
+          assert.equal(calls.filesCwd, "/tmp/beta", `${name}: the held relist targets the folder on screen`);
+
+          // A local watch firing after the panel moved to the same path on a peer is ignored.
+          view.machine = "gpu-box";
+          const beforePeer = calls.files;
+          host.watches.at(-1).fire(["beta.ts"]);
+          await settle();
+          view.machine = null;
+          assert.equal(calls.files, beforePeer, `${name}: a local watch does not relist a peer folder`);
+        } finally {
+          host.panes = savedPanesFocus;
+        }
+      } else {
+        // A restore refresh dropped because focus left mid-fetch is still owed when focus returns.
+        const savedPanesOwed = host.panes;
+        host.window = { ...savedWinVis, visible: false };
+        host.watches.at(-1).fire(["owed.ts"]);
+        await settle();
+        let releaseDiff = null;
+        calls.deferDiff = new Promise((r) => (releaseDiff = r));
+        host.window = { ...savedWinVis, visible: true };
+        view.render(cx);
+        await settle();
+        const beforeOwed = calls.diff;
+        host.window = { ...savedWinVis, visible: false };
+        host.panes = host.panes.map((p) => (p.pane === "p1" ? { ...p, cwd: "/tmp/beta" } : p));
+        releaseDiff();
+        await settle();
+        host.panes = savedPanesOwed;
+        host.window = { ...savedWinVis, visible: true };
+        view.render(cx);
+        await settle();
+        assert.equal(calls.diff, beforeOwed + 1, `${name}: rows dropped mid-fetch are fetched again on return`);
+
+        // Focus moving before the debounce wakes: the new location's render makes the only request.
+        const savedPanesDiff = host.panes;
+        host.watches.at(-1).fire(["vis.ts"]);
+        await new Promise((r) => setTimeout(r, 20));
+        const beforeMove = calls.diff;
+        host.panes = host.panes.map((p) => (p.pane === "p1" ? { ...p, cwd: "/tmp/beta" } : p));
+        try {
+          await settle();
+          view.render(cx);
+          await settle();
+          assert.equal(calls.diff, beforeMove + 1, `${name}: one request for the new location`);
+        } finally {
+          host.panes = savedPanesDiff;
+        }
+      }
+    } finally {
+      view.close();
+    }
+  };
+  try {
+    await checkPanel("keep-diff", "diff", "diff");
+    await checkPanel("keep-files", "files", "files");
+    console.log("PASS window-visibility: hidden diff/files panels pause watch reloads and resume on show");
+  } finally {
+    host.window = savedWinVis;
+    host.rpcHandler = savedRpcVis;
+    host.wsMockActive = savedWsVis;
+    resetLayout();
   }
 }
 

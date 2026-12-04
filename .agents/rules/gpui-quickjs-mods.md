@@ -18,6 +18,7 @@ paths:
 
 - **Never call global `setTimeout` inside mods.** Route timers through `createViewScope(this, cx)` / `bindModTimerContext` (`cx.timer.after` / `cx.sleep`) and `scheduleSafeTimer` (guards against `0ms` spin loops and re-delegates to live providers).
 - Release every timer, `InputState`, `EditorState`, `FocusHandle`, `ScrollHandle`, `FolderBrowserController`, and `watchFolder` subscription inside `close()`.
+- Pause work only the window shows (display ticks, watch-driven reloads) with `isWindowVisible()` from `src/keep_core.ts`, checked in the timer or loop, and resume from `render` (herdr-app re-renders mods that read `window()` when it shows again). Never pause the `keep-header` sync loop, outbox flush, reconnects, or notifications.
 - `bun tests/test_ui_interactions.mjs` (after `bun run build`) must pass with **0 leaked handles**.
 
 ## 2. Single WebSocket Owner (`keep-header`) & `KeepClient`

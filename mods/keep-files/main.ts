@@ -34,6 +34,7 @@ import {
   listMachineFiles,
   readMachineFile,
   isWindowsDriveRoot,
+  isWindowVisible,
   zedIconBtn,
   zedBtn,
   normalizeKey,
@@ -217,6 +218,8 @@ export default class KeepFiles extends View {
   watchedDir!: string | null;
   watcher!: FolderWatch | null;
   watchGen!: number;
+  pendingReload!: boolean;
+  reloadTimer!: object | null;
   previewGen!: number;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -249,6 +252,8 @@ export default class KeepFiles extends View {
     this.watchedDir = null;
     this.watcher = null;
     this.watchGen = 0;
+    this.pendingReload = false;
+    this.reloadTimer = null;
     this.previewGen = 0;
   }
 
@@ -348,6 +353,41 @@ export default class KeepFiles extends View {
     this.watchedDir = null;
   }
 
+  /** Leaving a folder drops the relist held or queued for it; its next visit lists fresh. */
+  leaveFolder(): void {
+    this.pendingReload = false;
+    this.reloadTimer = null;
+  }
+
+  /** Relists after the watch debounce, so changes that land meanwhile share one listing. */
+  queueReload(): void {
+    if (this.reloadTimer) return;
+    const timer = {};
+    this.reloadTimer = timer;
+    this._scope?.spawn(async (c2, isClosed) => {
+      await c2.sleep(250);
+      // Superseded, or the folder it was queued for was left.
+      if (this.reloadTimer !== timer || isClosed() || !this.cwd) return;
+      this.reloadTimer = null;
+      // Hidden: render relists once the window shows. Loading: that listing may predate the change.
+      // Focus on another root: hold it; render either returns here and relists or lists that root.
+      const loc = this.activeLoc();
+      const away = rootKeyFor(loc.on, loc.cwd) !== this.rootKey;
+      if (away || !isWindowVisible() || this._loader.loading) {
+        this.pendingReload = true;
+        return;
+      }
+      // Consumed as the request starts: a change landing during it holds a follow-up.
+      this.pendingReload = false;
+      await this.loadFiles(this.cwd, c2);
+    });
+  }
+
+  /** Runs a relist held back while hidden or loading, once the window shows and the panel is idle. */
+  resumePendingReload(): void {
+    if (this.pendingReload && !this._loader.loading && isWindowVisible()) this.queueReload();
+  }
+
   ensureWatch(dir: string, on: string | null, _cx: KeepCx): void {
     const localHome = home();
     if (checking() || on || !dir || dir === localHome || dir === "/") {
@@ -358,17 +398,20 @@ export default class KeepFiles extends View {
     this.stopWatch();
     this.watchedDir = dir;
     const gen = ++this.watchGen;
-    this._scope?.spawn(async (c2, isClosed) => {
+    this._scope?.spawn(async (_c2, isClosed) => {
       try {
         while (!isClosed() && this.watchGen === gen) {
           const w = watchFolder(dir);
           this.watcher = w;
           const paths = await w;
           if (isClosed() || this.watchGen !== gen || !paths?.length) break;
-          await c2.sleep(250);
-          if (isClosed() || this.watchGen !== gen) break;
-          await this.loadFiles(this.cwd, c2);
-          if (!isClosed() && this.watchGen === gen) c2.notify();
+          // Nobody sees the panel: skip the relist but keep waiting, so the folder's queued changes
+          // keep draining here. The window showing again re-renders this mod, which relists once.
+          // Only changes to the local folder on screen (watches are local-only); a watch outliving a
+          // navigation, including one to the same path on a peer, is ignored.
+          if (dir !== this.cwd || this.machine) continue;
+          if (isWindowVisible()) this.queueReload();
+          else this.pendingReload = true;
         }
       } catch {
         if (!isClosed() && this.watchGen === gen) this.stopWatch();
@@ -415,15 +458,19 @@ export default class KeepFiles extends View {
       this.partial = false;
       this.loadError = null;
       this.stopWatch();
+      this.leaveFolder();
       return;
     }
+    if ((on ?? null) !== (this.machine ?? null)) this.leaveFolder();
     await this._loader.run(
       async (isStale) => {
         const res = await listMachineFiles(dir, on, { offset: 0, limit: FILES_PAGE_LIMIT });
         if (isStale() || this._closed) return null;
         // Publish machine, directory and entries together so rows never pair one machine's paths with another's name.
+        const nextCwd = res.cwd || dir;
+        if (nextCwd !== this.cwd || (on ?? null) !== (this.machine ?? null)) this.leaveFolder();
         this.machine = on;
-        this.cwd = res.cwd || dir;
+        this.cwd = nextCwd;
         this.entries = res.entries || [];
         this.total = Number.isFinite(res.total) ? res.total : this.entries.length;
         this.hasMore = Boolean(res.hasMore);
@@ -442,6 +489,7 @@ export default class KeepFiles extends View {
       this._queuedDirOverride = null;
       await this.loadFiles(queuedDir, cx);
     }
+    this.resumePendingReload();
   }
 
   async loadMore(cx: KeepCx | null = null): Promise<void> {
@@ -558,6 +606,7 @@ export default class KeepFiles extends View {
     const dragSafe = fileDragSafe();
     if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
       this.wasVisible = true;
+      this.pendingReload = false;
       this._pendingRootKey = k;
       this._scope?.spawn(async (c2, isClosed) => {
         try {
@@ -567,6 +616,8 @@ export default class KeepFiles extends View {
         }
         if (!isClosed()) c2.notify();
       });
+    } else if (!checking()) {
+      this.resumePendingReload();
     }
 
     const c = C();

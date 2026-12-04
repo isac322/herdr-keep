@@ -1274,6 +1274,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   assert.equal(core.titlebarLeftPadding(), 8);
   assert.equal(core.primaryEnterHint(), "Ctrl+↵");
 
+  // D3b: window().visible (herdr-app 0.1.18+): only an explicit false pauses work
+  const savedWinD3b = host.window;
+  assert.equal(core.isWindowVisible(), true, "Host without window().visible (0.1.17) keeps work running");
+  host.window = { ...savedWinD3b, visible: false };
+  assert.equal(core.isWindowVisible(), false, "visible: false pauses work");
+  host.window = { ...savedWinD3b, visible: true };
+  assert.equal(core.isWindowVisible(), true, "visible: true keeps work running");
+  host.window = null;
+  assert.equal(core.isWindowVisible(), true, "No window (herdr-app check) keeps work running");
+  host.window = savedWinD3b;
+
   // D4: Official agent logo definitions & non-terminal UI scale constants
   assert.equal(core.AGENT_DEFS.claude.tint, true);
   assert.equal(core.AGENT_DEFS.claude.icon, "mods/keep-sidebar/icons/harness-claude.svg");

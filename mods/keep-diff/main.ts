@@ -18,6 +18,7 @@ import {
   resolveShownTerminalContext,
   fetchGitDiff,
   isWindowsDriveRoot,
+  isWindowVisible,
   zedBtn,
   zedIconBtn,
   t,
@@ -46,6 +47,8 @@ export default class KeepDiff extends View {
   watchedRoot!: string | null;
   watcher!: FolderWatch | null;
   watchGen!: number;
+  pendingReload!: boolean;
+  reloadTimer!: object | null;
   collapsed!: { files: boolean; diff: boolean };
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -64,6 +67,8 @@ export default class KeepDiff extends View {
     this.watchedRoot = null;
     this.watcher = null;
     this.watchGen = 0;
+    this.pendingReload = false;
+    this.reloadTimer = null;
     this.collapsed = { files: false, diff: false };
   }
 
@@ -81,6 +86,41 @@ export default class KeepDiff extends View {
     this.watchedRoot = null;
   }
 
+  /** Leaving a location drops the reload held or queued for it; its next visit loads fresh. */
+  leaveLocation(): void {
+    this.pendingReload = false;
+    this.reloadTimer = null;
+  }
+
+  /** Refreshes after the watch debounce, so changes that land meanwhile share one git run. */
+  queueReload(): void {
+    if (this.reloadTimer) return;
+    const timer = {};
+    this.reloadTimer = timer;
+    this._scope?.spawn(async (c2, isClosed) => {
+      await c2.sleep(250);
+      // Superseded, or the location it was queued for was left.
+      if (this.reloadTimer !== timer || isClosed()) return;
+      this.reloadTimer = null;
+      // Hidden: render refreshes once the window shows. Loading: that fetch may predate the change.
+      // Focus elsewhere: hold it; render either returns here and refreshes or takes the new location.
+      const live = this.activeLoc();
+      const away = this.diffLocKey(live.cwd, live.on) !== this.diffLocKey(this.cwd, this.machine);
+      if (away || !isWindowVisible() || this._loader.loading) {
+        this.pendingReload = true;
+        return;
+      }
+      // Consumed as the request starts: a change landing during it holds a follow-up.
+      this.pendingReload = false;
+      await this.refresh(c2);
+    });
+  }
+
+  /** Runs a refresh held back while hidden or loading, once the window shows and the panel is idle. */
+  resumePendingReload(): void {
+    if (this.pendingReload && !this._loader.loading && isWindowVisible()) this.queueReload();
+  }
+
   ensureWatch(root: string, on: string | null, _cx: KeepCx): void {
     const localHome = home();
     if (checking() || on || !root || root === localHome || root === "/" || isWindowsDriveRoot(root)) {
@@ -91,16 +131,17 @@ export default class KeepDiff extends View {
     this.stopWatch();
     this.watchedRoot = root;
     const gen = ++this.watchGen;
-    this._scope?.spawn(async (c2, isClosed) => {
+    this._scope?.spawn(async (_c2, isClosed) => {
       try {
         while (!isClosed() && this.watchGen === gen) {
           const w = watchFolder(root);
           this.watcher = w;
           const paths = await w;
           if (isClosed() || this.watchGen !== gen || !paths?.length) break;
-          await c2.sleep(250);
-          if (isClosed() || this.watchGen !== gen) break;
-          await this.refresh(c2);
+          // Nobody sees the panel: skip git but keep waiting, so the folder's queued changes keep
+          // draining here. The window showing again re-renders this mod, which refreshes once.
+          if (isWindowVisible()) this.queueReload();
+          else this.pendingReload = true;
         }
       } catch {
         if (!isClosed() && this.watchGen === gen) this.stopWatch();
@@ -145,6 +186,7 @@ export default class KeepDiff extends View {
     this.machine = on ?? null;
     this.clearDiffData();
     this.stopWatch();
+    this.leaveLocation();
     return true;
   }
 
@@ -157,16 +199,19 @@ export default class KeepDiff extends View {
       this.machine = on ?? null;
       this.clearDiffData();
       this.stopWatch();
+      this.leaveLocation();
       if (!this._closed) cx?.notify();
       return;
     }
     this.syncTargetLocation(dir, on);
     let repoRoot: string | null = null;
+    let applied = false;
     const runRes = await this._loader.run(
       async (isStale) => {
         const diffRes = await fetchGitDiff(dir, on);
         const cur = this.activeLoc();
         if (isStale() || this._closed || this.diffLocKey(cur.cwd, cur.on) !== targetLocKey) return null;
+        applied = true;
         this.statusLines = Array.isArray(diffRes?.statusLines) ? diffRes.statusLines : [];
         this.lines = Array.isArray(diffRes?.diffLines) ? diffRes.diffLines : [];
         this.truncated = Boolean(diffRes?.truncated);
@@ -181,6 +226,14 @@ export default class KeepDiff extends View {
       { cx, showLoadingDelayMs: 0 }
     );
     if (this._closed || runRes.stale) return;
+    if (!applied) {
+      // Focus left while fetching, so the rows were dropped: still owed while this location is on screen.
+      if (this.diffLocKey(this.cwd, this.machine) === targetLocKey) {
+        this.pendingReload = true;
+        this.resumePendingReload();
+      }
+      return;
+    }
     const postLoc = this.activeLoc();
     if (
       this.diffLocKey(this.cwd, this.machine) !== targetLocKey ||
@@ -197,6 +250,7 @@ export default class KeepDiff extends View {
       this.stopWatch();
     }
     if (!this._closed) cx?.notify();
+    this.resumePendingReload();
   }
 
   sectionHead(c: ThemePalette, key: "files" | "diff", label: string, countText: string): Element {
@@ -265,10 +319,13 @@ export default class KeepDiff extends View {
     const triggerKey = `${targetLocKey || "none"}::${tabState}`;
     if ((!this.wasVisible || triggerKey !== this.lastTriggerKey) && !checking()) {
       this.wasVisible = true;
+      this.pendingReload = false;
       this.lastTriggerKey = triggerKey;
       this._scope?.spawn(async (c2) => {
         await this.refresh(c2);
       });
+    } else if (!checking()) {
+      this.resumePendingReload();
     }
 
     const c = C();
