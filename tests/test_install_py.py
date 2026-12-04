@@ -669,6 +669,39 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(svg_b.stat().st_mode), 0o600)
         self.assertFalse(backup_file.exists())
 
+    def test_released_durable_backup_is_not_replayed_over_later_user_edits(self):
+        import base64
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        newer_user_svg = b"<svg><!-- edited after ownership release --></svg>\n"
+        preview_path.write_bytes(newer_user_svg)
+
+        inst = load_install_module()
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(b"<svg><!-- stale older bytes --></svg>\n").decode("ascii"),
+                "mode": 0o600,
+                "released": True,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertEqual(preview_path.read_bytes(), newer_user_svg)
+        self.assertFalse(backup_file.exists())
+
     def test_untracked_preview_survives_uninstall_with_legacy_or_missing_ledger(self):
         user_svg_bytes = b"<svg><!-- untracked user svg --></svg>\n"
         preview_path = self.app_home / "layouts" / "keep.svg"

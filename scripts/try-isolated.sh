@@ -313,17 +313,38 @@ mkdir -p \
 # Suppress zsh's first-run interactive wizard when opening a fresh sandbox terminal.
 : > "$FAKE_HOME/.zshrc"
 
+is_native_executable() {
+  local bin="$1"
+  [[ -f "$bin" && -x "$bin" ]] || return 1
+  python3 - "$(uname -s)" "$bin" <<'PY'
+import sys
+os_name, path = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    head = f.read(4)
+if os_name == "Darwin":
+    macho = {
+        b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+    }
+    sys.exit(0 if head in macho else 1)
+sys.exit(0 if head == b"\x7fELF" else 1)
+PY
+}
+
 # Isolate herdr-app binary inside the sandbox BEFORE executing any --version or check command.
 prepare_sandbox_herdr_app() {
   local raw_bin real_bin
   raw_bin="${RESOLVED_APP_BIN:-$(command -v herdr-app)}"
-  real_bin="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$raw_bin")"
+  real_bin="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$raw_bin")" || return 1
 
   local candidate="$real_bin"
-  # Parse wrapper scripts (#!) without executing them; copy the target native executable if found, else fail closed.
-  if python3 -c 'import sys; sys.exit(0 if open(sys.argv[1],"rb").read(2)==b"#!" else 1)' "$candidate"; then
-    local wrapped
-    wrapped="$(python3 - "$candidate" <<'PY'
+  # Parse wrapper scripts (#!) without executing them; validate the target native executable before copying.
+  if ! is_native_executable "$candidate"; then
+    local wrapped=""
+    if python3 -c 'import sys; sys.exit(0 if open(sys.argv[1],"rb").read(2)==b"#!" else 1)' "$candidate" 2>/dev/null; then
+      wrapped="$(python3 - "$candidate" <<'PY'
 import os, re, shlex, sys
 text = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
 target = ""
@@ -349,10 +370,11 @@ for line in text.splitlines():
 print(target)
 PY
 )"
-    if [[ -n "$wrapped" && -x "$wrapped" ]]; then
+    fi
+    if [[ -n "$wrapped" ]] && is_native_executable "$wrapped"; then
       candidate="$wrapped"
     else
-      echo "ERROR: herdr-app resolved to a shell wrapper ($real_bin) whose target executable could not be isolated; pass --app-bin /path/to/native/herdr-app." >&2
+      echo "ERROR: herdr-app ($real_bin) is not a supported native executable or isolatable exec-wrapper; pass --app-bin /path/to/native/herdr-app." >&2
       return 1
     fi
   fi
@@ -361,25 +383,33 @@ PY
     local app_bundle rel_exe staged_exe
     app_bundle="${candidate%/Contents/MacOS/*}"
     rel_exe="${candidate#${app_bundle}/}"
-    cp -cR "$app_bundle" "$SANDBOX/Herdr.app" 2>/dev/null || cp -R "$app_bundle" "$SANDBOX/Herdr.app"
+    if ! { cp -cR "$app_bundle" "$SANDBOX/Herdr.app" 2>/dev/null || cp -R "$app_bundle" "$SANDBOX/Herdr.app"; }; then
+      echo "ERROR: failed to copy app bundle $app_bundle into sandbox" >&2
+      return 1
+    fi
     staged_exe="$SANDBOX/Herdr.app/$rel_exe"
-    ln -sf "$staged_exe" "$SANDBOX_BIN_DIR/herdr-app"
-    echo "$staged_exe"
+    if ! is_native_executable "$staged_exe"; then
+      echo "ERROR: staged app executable is not a native Mach-O binary: $staged_exe" >&2
+      return 1
+    fi
+    ln -sf "$staged_exe" "$SANDBOX_BIN_DIR/herdr-app" || return 1
+    SANDBOX_HERDR_APP="$staged_exe"
     return 0
   fi
 
-  if python3 -c 'import sys; data=open(sys.argv[1],"rb").read(2); sys.exit(1 if data==b"#!" else 0)' "$candidate"; then
-    cp -f "$candidate" "$SANDBOX_BIN_DIR/herdr-app"
-    chmod +x "$SANDBOX_BIN_DIR/herdr-app" 2>/dev/null || true
-    echo "$SANDBOX_BIN_DIR/herdr-app"
-    return 0
+  cp -f "$candidate" "$SANDBOX_BIN_DIR/herdr-app" || {
+    echo "ERROR: failed to copy $candidate into $SANDBOX_BIN_DIR/herdr-app" >&2
+    return 1
+  }
+  chmod +x "$SANDBOX_BIN_DIR/herdr-app" || return 1
+  if ! is_native_executable "$SANDBOX_BIN_DIR/herdr-app"; then
+    echo "ERROR: staged executable failed native binary validation: $SANDBOX_BIN_DIR/herdr-app" >&2
+    return 1
   fi
-
-  echo "ERROR: herdr-app executable ($candidate) is still a script wrapper; pass --app-bin /path/to/native/herdr-app." >&2
-  return 1
+  SANDBOX_HERDR_APP="$SANDBOX_BIN_DIR/herdr-app"
 }
 
-SANDBOX_HERDR_APP="$(prepare_sandbox_herdr_app)"
+prepare_sandbox_herdr_app
 
 # Create a clean git repo inside the sandbox independent of caller repository selectors, config, templates, or signing.
 EMPTY_GIT_TMPL="$SANDBOX/git-empty-template"
@@ -409,6 +439,11 @@ unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SOCKET HC_SCOPE \
       HERDR_APP_HOME HERDR_APP_ID HERDR_RELEASES_URL
 
 export PATH="$SANDBOX_BIN_DIR:$PATH"
+hash -r 2>/dev/null || true
+if [[ -z "$SANDBOX_HERDR_APP" || ! -x "$SANDBOX_HERDR_APP" || "$(command -v herdr-app)" != "$SANDBOX_BIN_DIR/herdr-app" ]]; then
+  echo "ERROR: failed to verify staged sandbox herdr-app executable on PATH" >&2
+  exit 1
+fi
 export HOME="$FAKE_HOME"
 export XDG_CONFIG_HOME="$FAKE_HOME/.config"
 export XDG_DATA_HOME="$FAKE_HOME/.local/share"

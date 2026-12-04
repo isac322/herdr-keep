@@ -228,7 +228,7 @@ def restore_layout_preview_backup(
     backup: object,
     rollback: "RollbackManager | None" = None,
 ) -> bool:
-    if not isinstance(backup, dict) or backup.get("path") != preview_rel_str:
+    if not isinstance(backup, dict) or backup.get("path") != preview_rel_str or backup.get("released") is True:
         return False
     posix_rel = is_canonical_rel_posix(preview_rel_str)
     if posix_rel is None:
@@ -1259,9 +1259,16 @@ def main() -> int:
             preview_rel = resolve_layout_preview_rel(expected_layout)
             preview_rel_str = preview_rel.as_posix() if preview_rel is not None else None
             prev_preview = prev_ledger.get("layoutPreview")
-            existing_durable = load_durable_preview_backup(app_home)
+            raw_durable = load_durable_preview_backup(app_home)
+            if isinstance(raw_durable, dict) and raw_durable.get("released") is True:
+                # Never replay a durable backup whose preview ownership was already released.
+                pending_durable_retire = True
+                existing_durable = None
+            else:
+                existing_durable = raw_durable
             durable_path = existing_durable.get("path") if isinstance(existing_durable, dict) else None
             backup_path = durable_preview_backup_path(app_home)
+            retired_durable_payload = dict(existing_durable) if isinstance(existing_durable, dict) else None
 
             # Reconcile any pending durable backup on its recorded path before applying a different preview declaration.
             if isinstance(durable_path, str) and is_canonical_rel_posix(durable_path) is not None and durable_path != preview_rel_str:
@@ -1656,6 +1663,12 @@ def main() -> int:
                     rollback=rollback,
                     git_hooks=args.git_hooks == "on" and has_daemon and platform != "windows",
                 )
+
+        if not args.daemon_only and pending_durable_retire:
+            retired_payload = retired_durable_payload or load_durable_preview_backup(app_home)
+            if isinstance(retired_payload, dict) and retired_payload.get("released") is not True:
+                rollback.snapshot_file(backup_path)
+                write_owner_only_json_atomic(backup_path, {**retired_payload, "released": True})
 
         write_json_tracked(ledger_path, ledger, rollback)
     except BaseException as exc:

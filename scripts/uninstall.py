@@ -16,10 +16,12 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from install import (  # noqa: E402
+    durable_preview_backup_path,
     is_canonical_rel_posix,
     load_durable_preview_backup,
     remove_durable_preview_backup,
     restore_layout_preview_backup,
+    write_owner_only_json_atomic,
 )
 
 ABSENT = "__ABSENT__"
@@ -170,15 +172,16 @@ def main() -> int:
         (app_home / "layouts" / f"{layout_name}.json").unlink(missing_ok=True)
         (app_home / "layouts" / ".state" / f"{layout_name}.json").unlink(missing_ok=True)
         durable_backup = load_durable_preview_backup(app_home)
+        durable_released = isinstance(durable_backup, dict) and durable_backup.get("released") is True
         durable_path = (
             durable_backup.get("path")
-            if isinstance(durable_backup, dict) and isinstance(durable_backup.get("path"), str)
+            if isinstance(durable_backup, dict) and not durable_released and isinstance(durable_backup.get("path"), str)
             else None
         )
         ledger_preview = ledger.get("layoutPreview")
         ledger_preview = ledger_preview if isinstance(ledger_preview, str) and ledger_preview else None
 
-        retire_durable = False
+        retire_durable = durable_released
         reconciled_ledger_preview = False
 
         if isinstance(durable_path, str) and is_canonical_rel_posix(durable_path) is not None:
@@ -200,11 +203,13 @@ def main() -> int:
             (app_home / "themes" / f"{theme_name}.json").unlink(missing_ok=True)
 
         if reconciled_ledger_preview or retire_durable:
-            # Release preview ownership in the ledger before retiring the durable recovery record.
+            # Release preview ownership in ledger and durable backup before retiring the backup file.
             for k in ("layoutPreview", "layoutPreviewBackup", "layoutPreviewBackupFile"):
                 ledger.pop(k, None)
             if ledger_path.is_file():
                 write_json(ledger_path, ledger)
+            if retire_durable and isinstance(durable_backup, dict) and not durable_released:
+                write_owner_only_json_atomic(durable_preview_backup_path(app_home), {**durable_backup, "released": True})
             if retire_durable:
                 remove_durable_preview_backup(app_home)
 
