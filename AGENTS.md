@@ -30,6 +30,8 @@ These UX and behavioral decisions are explicitly settled for `herdr-keep`:
 - **Single-pane bare shell exit**: Keep `herdr-app` default behavior (closing the tab when a single bare shell exits, letting daemon orphan cleanup prune the DB row after 5s); reserve `failed` badges for non-zero exits in multi-pane/agent contexts.
 - **Non-invasive installer defaults**: Default `scripts/install.py` and Nix Home Manager activation preserve the user's current layout (upgrading `layouts/.state/keep.json` constraints only). Switch to `keep` only when `--activate` is explicitly passed.
 - **Single dormant action bar**: When the active tab hosts `keep-dormant`, `keep-banner` suppresses duplicate `settled`/`snoozed` bars while keeping `woke` and system/peer alerts (`disconnected`, `incompatible`, `unauthorized`, `peer_problem`) visible.
+- **Ended sub-agents leave no row**: A child terminal that finishes, is killed, or is removed (`hc rm`) drops out of the `keep-subtabs` strip and has no sidebar row or parent-row summary. Only a reporting agent's nonzero, non-killed exit keeps the parent's `Sub: Err` badge, and only until the user views or settles that thread.
+- **Settle asks only about busy children**: Settling a parent whose live children are `working`, `pending_approval`, or `awaiting_input` opens the 3-button confirm (Cancel / Leave running / Stop and settle). Idle live children never trigger the confirm and are never killed by settle, unload, archive, or storage cleanup.
 
 ## Verification & Parity Gate
 

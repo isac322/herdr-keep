@@ -2703,7 +2703,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.terminals = [];
     host.focused = { space: null, tab: null, pane: null };
     host.layout.children[0].hidden = true;
-    host.rpcHandler = async (method) => {
+    const detachCalls = [];
+    host.rpcHandler = async (method, params) => {
+      if (method === "thread.detach_child") {
+        detachCalls.push(params);
+        return { detached: true };
+      }
       if (method === "state.snapshot") {
         return {
           local_core_id: "local-1",
@@ -2713,6 +2718,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               head_seq: 1,
               projects: {},
               threads: { "tb-local-old": { id: "tb-local-old", spaceId: "sp-l", title: "Old Local" } },
+              live_views: {
+                "tb-local-old": {
+                  children: { total: 1, items: [{ address: "t-local", machine: "local-hostname" }] },
+                  recentFailedChildren: [{ address: "t-failed-local", machine: "local-hostname" }],
+                },
+              },
               git_cache: {},
               pr_cache: {},
               settings: {},
@@ -2764,6 +2775,75 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(core.getState().threads["tb-local-old"]?.title, "Old Local");
     assert.equal(core.getState().threads["remote-a/tb-ra1"]?.title, "Remote A Thread");
     assert.equal(core.getState().threads["remote-b/tb-rb1"]?.title, "Remote B Thread");
+    const localView = core.getEffectiveThreadView("tb-local-old");
+    assert.equal(localView.children.items[0].machine, null);
+    assert.equal(localView.recentFailedChildren[0].machine, null);
+    assert.equal(core.resolveShownTerminalContext({ tab: "tb-local-old", shown: "t-local" })?.machine, null);
+
+    host.pushWsEvent({
+      type: "event",
+      core_id: "core-rem-a",
+      event: "live.updated",
+      data: {
+        machine: "remote-a",
+        threads: {
+          "tb-ra1": {
+            children: {
+              total: 2,
+              items: [{ address: "t5", machine: "remote-hostname", cwd: "/tmp/child" }, { address: "third-core/t6" }],
+            },
+            recentFailedChildren: [{ address: "t-ended", machine: "remote-hostname" }],
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    host.panes = [{ tab: "remote-a/tb-ra1", pane: "remote-a/p1", terminal: "remote-a/t1" }];
+    host.terminals = [{ address: "t5" }, { address: "remote-a/t5" }];
+    const remoteView = core.getEffectiveThreadView("remote-a/tb-ra1");
+    const [remoteChild, thirdCoreChild] = remoteView.children.items;
+    assert.equal(remoteChild.machine, "remote-a");
+    assert.equal(remoteView.recentFailedChildren[0].machine, "remote-a");
+    assert.equal(remoteView.recentFailedChildren[0].address, "remote-a/t-ended");
+    core.showSubAgent("remote-a/tb-ra1", remoteChild.address);
+    assert.equal(host.runs.at(-1)?.args?.terminal, "remote-a/t5", "remote focus cannot show the colliding local t5");
+    assert.equal(remoteChild.wireAddress, "t5");
+    assert.equal(thirdCoreChild.address, "third-core/t6");
+    assert.equal(core.showSubAgent("remote-a/tb-ra1", thirdCoreChild.address), false);
+    host.terminals.push({ address: "third-core/t6" });
+    assert.equal(core.showSubAgent("remote-a/tb-ra1", thirdCoreChild.address), true);
+    assert.equal(host.runs.at(-1)?.args?.terminal, "third-core/t6");
+
+    const parentSpace = {
+      id: "remote-a/sp-ra",
+      machine: "remote-a",
+      folder: "/tmp/parent",
+      tabs: [{ id: "remote-a/tb-ra1" }],
+    };
+    const localDecoy = { id: "sp-decoy", machine: null, folder: "/tmp/child", tabs: [] };
+    host.spaces = [
+      parentSpace,
+      localDecoy,
+      { id: "remote-a/sp-child", machine: "remote-a", folder: "/tmp/child/", tabs: [] },
+    ];
+    assert.equal(await core.detachChild("remote-a/tb-ra1", remoteChild.address), true);
+    assert.equal(detachCalls[0]?.space_id, "remote-a/sp-child");
+    assert.equal(detachCalls[0]?.tab_id, "tb-ra1");
+    assert.equal(detachCalls[0]?.terminal, "t5");
+
+    for (const parentFolder of ["/tmp/child", "/tmp/parent"]) {
+      host.spaces = [{ ...parentSpace, folder: parentFolder }, localDecoy];
+      host.runs.length = 0;
+      assert.equal(await core.detachChild("remote-a/tb-ra1", remoteChild.address), true);
+      assert.deepEqual(JSON.parse(JSON.stringify(host.runs.at(-1))), {
+        cmd: "terminal.keep",
+        args: { terminal: "remote-a/t5", place: "tab" },
+      });
+    }
+    assert.equal(detachCalls.length, 1, "same-space and unresolved detach use native Keep as Tab");
+    host.spaces = [];
+    host.panes = [];
+    host.terminals = [];
 
     // Local state.snapshot event replaces local threads WITHOUT wiping remote threads
     host.pushWsEvent({
@@ -4350,6 +4430,16 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(mSeenBox.length, 1, "selectThread enqueues thread.mark_seen when unread is true");
     assert.equal(mSeenBox[0].method, "thread.mark_seen");
     host.shared.set("keep.rpcOutbox", []);
+    coreSidebar.mutateState((d) => {
+      d.liveViews["tb-read"] = { children: { failed: 1, total: 0, items: [] } };
+    });
+    coreSidebar.selectThread("tb-read");
+    assert.equal(host.shared.get("keep.rpcOutbox")[0]?.method, "thread.mark_seen");
+    assert.equal(host.shared.get("keep.rpcOutbox")[0]?.params?.seen_turn, 3);
+    host.shared.set("keep.rpcOutbox", []);
+    coreSidebar.mutateState((d) => {
+      delete d.liveViews["tb-read"];
+    });
 
     host.wsMockActive = true;
     let releaseSlowDir;

@@ -8,8 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub const RECENT_FAILED_TTL_MS: i64 = 5 * 60 * 1000;
-pub const RECENT_FAILED_CAP: usize = 8;
 const MAX_PARENT_DEPTH: usize = 32;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -123,10 +121,10 @@ pub struct ChildTickSignals {
 pub struct LiveTerminalForest {
     children_by_tab: HashMap<String, Vec<ChildAgentView>>,
     tab_by_terminal: HashMap<String, String>,
-    recent_failed_by_tab: HashMap<String, Vec<(i64, ChildAgentView)>>,
-    acknowledged_failed_children: HashMap<String, HashSet<String>>,
+    recent_failed_by_tab: HashMap<String, BTreeMap<String, ChildAgentView>>,
+    // The bool distinguishes an ended failure from a live OSC error at the same address.
+    acknowledged_failed_children: HashMap<String, HashMap<String, bool>>,
     settled_child_snapshot: HashMap<String, HashSet<String>>,
-    last_seen_children: HashMap<String, ChildAgentView>,
     detached_from_tab: HashMap<String, (String, String)>,
 }
 
@@ -246,37 +244,61 @@ pub fn descendant_terminals_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> Ve
     out
 }
 
-pub fn active_descendant_tabs_in_snapshot(snap: &CoreSnapshot) -> HashSet<String> {
-    let mut active = HashSet::new();
-    let (live_tab_space, pane_by_term) = collect_snapshot_maps(snap);
-    for term in snap.terminals.values() {
-        if pane_by_term.contains_key(&term.address) {
-            continue;
-        }
-        let Some(ref parent_addr) = term.parent else {
-            continue;
-        };
-        if term.term_state == "finished" {
-            continue;
-        }
-        let status = effective_terminal_status(term, None);
-        if !matches!(
-            status.as_str(),
-            "working" | "pending_approval" | "awaiting_input"
-        ) {
-            continue;
-        }
-        if let Some((root_tab, _)) =
-            resolve_root_tab_static(parent_addr, snap, &pane_by_term, &live_tab_space)
-        {
-            active.insert(root_tab);
-        }
-    }
-    active
+/// Root tabs that still own pane-less live sub-agents, from one pass over the snapshot.
+/// `active` is the subset whose descendant is working or waiting on the user.
+#[derive(Default)]
+pub struct DescendantTabs {
+    pub live: HashSet<String>,
+    pub active: HashSet<String>,
 }
 
-pub fn has_active_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> bool {
-    active_descendant_tabs_in_snapshot(snap).contains(tab_id)
+pub fn descendant_tabs_in_snapshot(snap: &CoreSnapshot) -> DescendantTabs {
+    let mut out = DescendantTabs::default();
+    for_each_live_descendant(snap, |term, root_tab| {
+        if matches!(
+            effective_terminal_status(term, None).as_str(),
+            "working" | "pending_approval" | "awaiting_input"
+        ) {
+            out.active.insert(root_tab.clone());
+        }
+        out.live.insert(root_tab);
+        true
+    });
+    out
+}
+
+/// One tab's check; stops at the first live pane-less descendant instead of building every tab's set.
+pub(crate) fn has_live_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> bool {
+    let mut found = false;
+    for_each_live_descendant(snap, |_, root_tab| {
+        found = root_tab == tab_id;
+        !found
+    });
+    found
+}
+
+/// Visits each live terminal without a pane that resolves to a root tab; `visit` returns false to stop.
+fn for_each_live_descendant(
+    snap: &CoreSnapshot,
+    mut visit: impl FnMut(&CoreTerminal, String) -> bool,
+) {
+    let (live_tab_space, pane_by_term) = collect_snapshot_maps(snap);
+    for term in snap.terminals.values() {
+        if term.term_state == "finished" || pane_by_term.contains_key(&term.address) {
+            continue;
+        }
+        let Some(parent_addr) = &term.parent else {
+            continue;
+        };
+        let Some((root_tab, _)) =
+            resolve_root_tab_static(parent_addr, snap, &pane_by_term, &live_tab_space)
+        else {
+            continue;
+        };
+        if !visit(term, root_tab) {
+            return;
+        }
+    }
 }
 
 fn leaf_name(path: &str) -> Option<String> {
@@ -435,9 +457,8 @@ impl LiveTerminalForest {
         threads: &BTreeMap<String, ThreadRecord>,
         projects: &BTreeMap<String, ProjectRecord>,
         git_cache: &BTreeMap<String, GitInfoRecord>,
-        now_ms: i64,
+        _now_ms: i64,
     ) {
-        self.prune_recent_failed(now_ms);
         self.children_by_tab.clear();
         self.tab_by_terminal.clear();
         self.detached_from_tab.clear();
@@ -489,7 +510,6 @@ impl LiveTerminalForest {
             }
         }
 
-        let mut new_last_seen: HashMap<String, ChildAgentView> = HashMap::new();
         let mut proj_index: Option<ProjectLookupIndex> = None;
 
         for term in snap.terminals.values() {
@@ -509,6 +529,26 @@ impl LiveTerminalForest {
 
             self.tab_by_terminal
                 .insert(term.address.clone(), root_tab_id.clone());
+            let finished = term.term_state == "finished";
+            if finished
+                && (!term.agent_at_exit
+                    || term.exit_code.is_none_or(|code| code == 0)
+                    || term
+                        .reason
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case("killed"))
+                    || self
+                        .acknowledged_failed_children
+                        .get(&root_tab_id)
+                        .and_then(|acks| acks.get(&term.address))
+                        == Some(&true)
+                    || self
+                        .recent_failed_by_tab
+                        .get(&root_tab_id)
+                        .is_some_and(|pending| pending.contains_key(&term.address)))
+            {
+                continue;
+            }
 
             let parent_space_folder = live_tab_space
                 .get(&root_tab_id)
@@ -561,7 +601,11 @@ impl LiveTerminalForest {
                 };
 
             let agent = detect_terminal_agent_kind(term, None);
-            let status = effective_terminal_status(term, None);
+            let status = if finished {
+                "failed".to_string()
+            } else {
+                effective_terminal_status(term, None)
+            };
             let branch = resolve_git_branch(&child_cwd, git_cache)
                 .or_else(|| term.labels.get("git.branch").cloned());
             let project_name = if child_cwd.is_empty() {
@@ -602,46 +646,40 @@ impl LiveTerminalForest {
                 depth,
             };
 
-            if view.status == "failed" {
-                new_last_seen.insert(view.address.clone(), view.clone());
-            }
-            self.children_by_tab
-                .entry(root_tab_id)
-                .or_default()
-                .push(view);
-        }
-
-        // Preserve recently failed children (`reason != killed` and `exit_code != 0`) after `rm`.
-        for (addr, prev) in &self.last_seen_children {
-            if prev.status == "failed"
-                && !new_last_seen.contains_key(addr)
-                && !snap.terminals.contains_key(addr)
-                && live_tab_space.contains_key(&prev.root_tab_id)
-            {
-                let list = self
-                    .recent_failed_by_tab
-                    .entry(prev.root_tab_id.clone())
-                    .or_default();
-                if !list.iter().any(|(_, c)| c.address == prev.address) {
-                    list.push((now_ms, prev.clone()));
-                    if list.len() > RECENT_FAILED_CAP {
-                        list.drain(0..(list.len() - RECENT_FAILED_CAP));
-                    }
-                }
+            if finished {
+                self.recent_failed_by_tab
+                    .entry(root_tab_id)
+                    .or_default()
+                    .insert(term.address.clone(), view);
+            } else {
+                self.children_by_tab
+                    .entry(root_tab_id)
+                    .or_default()
+                    .push(view);
             }
         }
-        self.last_seen_children = new_last_seen;
 
-        // Prune acknowledged failed child IDs once the child is no longer in live `failed` state.
         let children_by_tab = &self.children_by_tab;
+        // A terminal Core recovered in place is live again: its earlier failure is no longer pending.
+        let live_addrs: HashSet<&str> = children_by_tab
+            .values()
+            .flatten()
+            .map(|child| child.address.as_str())
+            .collect();
+        self.recent_failed_by_tab.retain(|_, pending| {
+            pending.retain(|address, _| !live_addrs.contains(address.as_str()));
+            !pending.is_empty()
+        });
         self.acknowledged_failed_children.retain(|tab_id, addrs| {
-            let Some(items) = children_by_tab.get(tab_id) else {
-                return false;
-            };
-            addrs.retain(|a| {
-                items
-                    .iter()
-                    .any(|c| c.address == *a && c.status == "failed")
+            addrs.retain(|address, finished| {
+                let live = children_by_tab
+                    .get(tab_id)
+                    .and_then(|items| items.iter().find(|child| child.address == *address));
+                if *finished {
+                    live.is_none()
+                } else {
+                    live.is_some_and(|child| child.status == "failed")
+                }
             });
             !addrs.is_empty()
         });
@@ -656,35 +694,36 @@ impl LiveTerminalForest {
         }
     }
 
-    fn prune_recent_failed(&mut self, now_ms: i64) {
-        self.recent_failed_by_tab.retain(|_, list| {
-            list.retain(|(ts, _)| now_ms - *ts <= RECENT_FAILED_TTL_MS);
-            !list.is_empty()
-        });
+    pub fn clear_recent_failed(&mut self, tab_id: &str) -> bool {
+        let mut changed = false;
+        if let Some(items) = self.children_by_tab.get(tab_id) {
+            for child in items.iter().filter(|child| child.status == "failed") {
+                let acks = self
+                    .acknowledged_failed_children
+                    .entry(tab_id.to_string())
+                    .or_default();
+                if acks.get(&child.address) != Some(&false) {
+                    acks.insert(child.address.clone(), false);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(pending) = self.recent_failed_by_tab.remove(tab_id) {
+            self.acknowledged_failed_children
+                .entry(tab_id.to_string())
+                .or_default()
+                .extend(pending.into_keys().map(|address| (address, true)));
+            changed = true;
+        }
+        changed
     }
 
-    pub fn clear_recent_failed(&mut self, tab_id: &str) -> bool {
-        let removed_recent = self.recent_failed_by_tab.remove(tab_id).is_some();
-        let failed_live: HashSet<String> = self
-            .children_by_tab
-            .get(tab_id)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|c| c.status == "failed")
-                    .map(|c| c.address.clone())
-                    .collect()
+    pub fn has_pending_child_failure(&self, tab_id: &str) -> bool {
+        self.recent_failed_by_tab.contains_key(tab_id)
+            || self.children_by_tab.get(tab_id).is_some_and(|items| {
+                let acks = self.acknowledged_failed_children.get(tab_id);
+                items.iter().any(|child| unacked_live_failure(child, acks))
             })
-            .unwrap_or_default();
-        let ack_changed = if failed_live.is_empty() {
-            self.acknowledged_failed_children.remove(tab_id).is_some()
-        } else {
-            self.acknowledged_failed_children
-                .insert(tab_id.to_string(), failed_live.clone())
-                .as_ref()
-                != Some(&failed_live)
-        };
-        removed_recent || ack_changed
     }
 
     pub fn record_settled_children(&mut self, tab_id: &str) {
@@ -731,11 +770,10 @@ impl LiveTerminalForest {
                 items
                     .iter()
                     .filter(|c| {
-                        c.term_state != "finished"
-                            && matches!(
-                                c.status.as_str(),
-                                "working" | "pending_approval" | "awaiting_input"
-                            )
+                        matches!(
+                            c.status.as_str(),
+                            "working" | "pending_approval" | "awaiting_input"
+                        )
                     })
                     .map(|c| c.address.clone())
                     .collect()
@@ -750,17 +788,13 @@ impl LiveTerminalForest {
     }
 
     pub fn child_signals_for_tab(&self, tab_id: &str) -> ChildTickSignals {
-        let Some(items) = self.children_by_tab.get(tab_id) else {
-            let recent_fail = self
-                .recent_failed_by_tab
-                .get(tab_id)
-                .is_some_and(|v| !v.is_empty());
-            return ChildTickSignals {
-                child_failed: recent_fail,
-                ..Default::default()
-            };
+        let mut sig = ChildTickSignals {
+            child_failed: self.has_pending_child_failure(tab_id),
+            ..Default::default()
         };
-        let mut sig = ChildTickSignals::default();
+        let Some(items) = self.children_by_tab.get(tab_id) else {
+            return sig;
+        };
         let baseline = self.settled_child_snapshot.get(tab_id);
         for c in items {
             let active = matches!(
@@ -779,22 +813,6 @@ impl LiveTerminalForest {
             if matches!(c.status.as_str(), "pending_approval" | "awaiting_input") {
                 sig.has_attention_children = true;
             }
-            if c.status == "failed"
-                && !self
-                    .acknowledged_failed_children
-                    .get(tab_id)
-                    .is_some_and(|s| s.contains(&c.address))
-            {
-                sig.child_failed = true;
-            }
-        }
-        if !sig.child_failed
-            && self
-                .recent_failed_by_tab
-                .get(tab_id)
-                .is_some_and(|v| !v.is_empty())
-        {
-            sig.child_failed = true;
         }
         sig
     }
@@ -804,33 +822,31 @@ impl LiveTerminalForest {
         tab_id: &str,
         rec: &ThreadRecord,
         settings: &Value,
-        now_ms: i64,
+        _now_ms: i64,
     ) -> EffectiveThreadView {
         let items = self
             .children_by_tab
             .get(tab_id)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let recent_failed: Vec<ChildAgentView> = self
             .recent_failed_by_tab
             .get(tab_id)
-            .map(|list| {
-                list.iter()
-                    .filter(|(ts, c)| {
-                        now_ms - *ts <= RECENT_FAILED_TTL_MS
-                            && !items.iter().any(|live| live.address == c.address)
-                    })
-                    .map(|(_, c)| c.clone())
-                    .collect()
-            })
+            .map(|pending| pending.values().cloned().collect())
             .unwrap_or_default();
-
-        let rollup = build_rollup(items, &recent_failed);
-        let detached_pair = self.detached_from_tab.get(tab_id).cloned();
-        let mut view = project_with_rollup(rec, rollup, recent_failed, settings);
-        if let Some((parent_tab, term_addr)) = detached_pair {
-            view.detached_from_tab = Some(parent_tab);
-            view.detached_terminal = Some(term_addr);
+        let acks = self.acknowledged_failed_children.get(tab_id);
+        let rollup = build_rollup(items, &recent_failed, acks);
+        let mut view = project_with_rollup(
+            rec,
+            rollup,
+            recent_failed,
+            settings,
+            acks,
+            self.has_pending_child_failure(tab_id),
+        );
+        if let Some((parent_tab, term_addr)) = self.detached_from_tab.get(tab_id) {
+            view.detached_from_tab = Some(parent_tab.clone());
+            view.detached_terminal = Some(term_addr.clone());
         }
         view
     }
@@ -852,15 +868,30 @@ impl LiveTerminalForest {
         rec: &ThreadRecord,
         settings: &Value,
     ) -> EffectiveThreadView {
-        project_with_rollup(rec, ChildrenRollup::default(), Vec::new(), settings)
+        project_with_rollup(
+            rec,
+            ChildrenRollup::default(),
+            Vec::new(),
+            settings,
+            None,
+            false,
+        )
     }
 }
 
-fn build_rollup(items: Vec<ChildAgentView>, recent_failed: &[ChildAgentView]) -> ChildrenRollup {
+fn unacked_live_failure(child: &ChildAgentView, acks: Option<&HashMap<String, bool>>) -> bool {
+    child.status == "failed" && acks.and_then(|acks| acks.get(&child.address)) != Some(&false)
+}
+
+fn build_rollup(
+    items: &[ChildAgentView],
+    recent_failed: &[ChildAgentView],
+    acks: Option<&HashMap<String, bool>>,
+) -> ChildrenRollup {
     let mut rollup = ChildrenRollup {
         total: items.len(),
         highest_status: "idle".to_string(),
-        items,
+        items: items.to_vec(),
         ..Default::default()
     };
 
@@ -868,14 +899,16 @@ fn build_rollup(items: Vec<ChildAgentView>, recent_failed: &[ChildAgentView]) ->
         match c.status.as_str() {
             "working" => rollup.working += 1,
             "pending_approval" | "awaiting_input" => rollup.attention += 1,
-            "failed" => rollup.failed += 1,
+            "failed" if unacked_live_failure(c, acks) => rollup.failed += 1,
             "completed" | "plan_ready" => rollup.done += 1,
             _ => rollup.idle += 1,
         }
         if c.is_cross_project {
             rollup.has_cross_project = true;
         }
-        if status_priority(&c.status) > status_priority(&rollup.highest_status) {
+        if (c.status != "failed" || unacked_live_failure(c, acks))
+            && status_priority(&c.status) > status_priority(&rollup.highest_status)
+        {
             rollup.highest_status = c.status.clone();
             rollup.highest_status_kind = c.status_kind.clone();
             rollup.highest_status_msg = c.status_msg.clone();
@@ -913,9 +946,11 @@ fn effective_shelf_str(rec: &ThreadRecord) -> &'static str {
 fn find_highest_child<'a>(
     items: &'a [ChildAgentView],
     recent_failed: &'a [ChildAgentView],
+    acks: Option<&HashMap<String, bool>>,
 ) -> Option<&'a ChildAgentView> {
     items
         .iter()
+        .filter(|c| c.status != "failed" || unacked_live_failure(c, acks))
         .chain(recent_failed.iter())
         .max_by(|a, b| status_priority(&a.status).cmp(&status_priority(&b.status)))
 }
@@ -925,6 +960,8 @@ fn project_with_rollup(
     rollup: ChildrenRollup,
     recent_failed: Vec<ChildAgentView>,
     settings: &Value,
+    acks: Option<&HashMap<String, bool>>,
+    pending_child_failure: bool,
 ) -> EffectiveThreadView {
     let own_status = rec.last_status.clone();
     let own_prio = status_priority(&own_status);
@@ -937,7 +974,7 @@ fn project_with_rollup(
         effective_status_progress,
         attention_source,
     ) = if child_prio > own_prio {
-        let best_child = find_highest_child(&rollup.items, &recent_failed);
+        let best_child = find_highest_child(&rollup.items, &recent_failed, acks);
         let src = if matches!(
             rollup.highest_status.as_str(),
             "pending_approval" | "awaiting_input" | "failed" | "plan_ready"
@@ -1002,20 +1039,23 @@ fn project_with_rollup(
     );
     let active_child_count = rollup.working + rollup.attention;
     let any_busy = own_busy || active_child_count > 0;
+    let can_unload_or_archive = !own_busy && rollup.total == 0;
     let archive_blocked_reason = if own_busy {
         Some("self_busy".to_string())
     } else if rollup.attention > 0 {
         Some("child_attention".to_string())
     } else if rollup.working > 0 {
         Some("child_working".to_string())
+    } else if rollup.total > 0 {
+        Some("children_active".to_string())
     } else {
         None
     };
 
     let guards = ThreadGuards {
-        can_archive: !any_busy,
-        can_auto_unload: !any_busy,
-        can_auto_settle: !any_busy,
+        can_archive: can_unload_or_archive,
+        can_auto_unload: can_unload_or_archive,
+        can_auto_settle: !any_busy && !pending_child_failure,
         archive_blocked_reason,
         settle_needs_cascade_confirm: active_child_count > 0,
         active_child_count,
@@ -1210,11 +1250,29 @@ mod tests {
     }
 
     #[test]
-    fn captures_failed_child_into_recent_failed_until_ttl_or_clear() {
+    fn ended_agent_failures_survive_removal_until_acknowledged() {
         let mut snap = mk_snap();
-        snap.terminals.get_mut("t-sub-1").unwrap().term_state = "finished".into();
-        snap.terminals.get_mut("t-sub-1").unwrap().exit_code = Some(2);
-        snap.terminals.get_mut("t-sub-1").unwrap().status = "failed".into();
+        let child = snap.terminals.get_mut("t-sub-1").unwrap();
+        child.term_state = "finished".into();
+        child.exit_code = Some(1);
+        child.agent_at_exit = true;
+        child.status = "failed".into();
+        let grandchild = snap.terminals.get_mut("t-sub-2").unwrap();
+        grandchild.status = "idle".into();
+        grandchild.status_kind.clear();
+        grandchild.status_msg = None;
+
+        snap.terminals.insert(
+            "t-helper".into(),
+            CoreTerminal {
+                address: "t-helper".into(),
+                parent: Some("t-lead".into()),
+                term_state: "finished".into(),
+                exit_code: Some(1),
+                status: "failed".into(),
+                ..Default::default()
+            },
+        );
 
         // Killed child must never become failed
         snap.terminals.insert(
@@ -1224,6 +1282,7 @@ mod tests {
                 parent: Some("t-lead".into()),
                 term_state: "finished".into(),
                 exit_code: Some(137),
+                agent_at_exit: true,
                 reason: Some("killed".into()),
                 status: "idle".into(),
                 ..Default::default()
@@ -1242,38 +1301,68 @@ mod tests {
         );
         let mut forest = LiveTerminalForest::default();
         forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 1_000);
+        let retained = forest.project_thread("tb1", &threads["tb1"], &json!({}), 1_000);
+        assert_eq!(retained.children.failed, 1);
         assert_eq!(
-            forest
-                .project_thread("tb1", &threads["tb1"], &json!({}), 1_000)
-                .children
-                .failed,
-            1
+            retained.children.total, 1,
+            "only the live grandchild remains"
         );
+        assert_eq!(retained.recent_failed_children[0].address, "t-sub-1");
+        assert!(!retained.guards.can_auto_settle);
+        assert!(!retained.guards.can_auto_unload);
+        assert!(!retained.guards.can_archive);
+        assert!(!retained.guards.settle_needs_cascade_confirm);
 
-        // Simulate `rm`: remove both t-sub-1 and t-sub-killed
+        // Removing the failed agent and its idle descendant does not clear the pending failure.
         snap.terminals.remove("t-sub-1");
-        snap.terminals.remove("t-sub-killed");
-        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 2_000);
+        snap.terminals.remove("t-sub-2");
+        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 400_000);
 
-        let v = forest.project_thread("tb1", &threads["tb1"], &json!({}), 2_000);
+        let v = forest.project_thread("tb1", &threads["tb1"], &json!({}), 400_000);
         assert_eq!(v.recent_failed_children.len(), 1);
         assert_eq!(v.recent_failed_children[0].address, "t-sub-1");
+        assert!(forest.child_signals_for_tab("tb1").child_failed);
+        assert!(!v.guards.can_auto_settle);
+        assert!(v.guards.can_auto_unload);
+        assert!(forest.clear_recent_failed("tb1"));
+        assert!(!forest.child_signals_for_tab("tb1").child_failed);
+        let acknowledged = forest.project_thread("tb1", &threads["tb1"], &json!({}), 400_000);
+        assert!(acknowledged.guards.can_auto_settle);
+    }
 
-        // After TTL, recent failed expires
-        forest.rebuild(
-            &snap,
-            &threads,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            2_000 + RECENT_FAILED_TTL_MS + 1,
+    #[test]
+    fn pending_failure_clears_when_the_same_terminal_is_live_again() {
+        let mut snap = mk_snap();
+        let child = snap.terminals.get_mut("t-sub-1").unwrap();
+        child.term_state = "finished".into();
+        child.exit_code = Some(1);
+        child.agent_at_exit = true;
+        child.status = "failed".into();
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            "tb1".into(),
+            ThreadRecord {
+                id: "tb1".into(),
+                space_id: "sp1".into(),
+                last_status: "idle".into(),
+                ..Default::default()
+            },
         );
-        let v2 = forest.project_thread(
-            "tb1",
-            &threads["tb1"],
-            &json!({}),
-            2_000 + RECENT_FAILED_TTL_MS + 1,
-        );
-        assert!(v2.recent_failed_children.is_empty());
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 1_000);
+        assert!(forest.has_pending_child_failure("tb1"));
+
+        let revived = snap.terminals.get_mut("t-sub-1").unwrap();
+        revived.term_state = "live".into();
+        revived.exit_code = None;
+        revived.status = "working".into();
+        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 2_000);
+
+        assert!(!forest.has_pending_child_failure("tb1"));
+        let v = forest.project_thread("tb1", &threads["tb1"], &json!({}), 2_000);
+        assert!(v.recent_failed_children.is_empty());
+        assert_eq!(v.children.failed, 0);
+        assert_eq!(v.children.working, 1);
     }
 
     #[test]
@@ -1287,6 +1376,7 @@ mod tests {
                 cwd: "/tmp/repo/server".into(),
                 term_state: "finished".into(),
                 exit_code: Some(1),
+                agent_at_exit: true,
                 status: "failed".into(),
                 ..Default::default()
             },
@@ -1342,22 +1432,24 @@ mod tests {
 
         let mut forest = LiveTerminalForest::default();
         forest.rebuild(&snap, &threads, &BTreeMap::new(), &git_cache, 1_000);
-        // Before acknowledging, live failed child signals child_failed = true
+        let pending = forest.project_thread("tb1", &threads["tb1"], &json!({}), 1_000);
+        let sub_item = &pending.recent_failed_children[0];
+        assert!(!sub_item.is_cross_project);
+        assert!(!sub_item.is_cross_worktree);
+        assert_eq!(pending.children.failed, 1);
         assert!(forest.child_signals_for_tab("tb1").child_failed);
-        // After settle/acknowledge, live failed child stays acknowledged across rebuilds
-        forest.clear_recent_failed("tb1");
-        forest.rebuild(&snap, &threads, &BTreeMap::new(), &git_cache, 2_000);
-        assert!(!forest.child_signals_for_tab("tb1").child_failed);
 
+        assert!(forest.clear_recent_failed("tb1"));
+        forest.rebuild(&snap, &threads, &BTreeMap::new(), &git_cache, 2_000);
         let view = forest.project_thread("tb1", &threads["tb1"], &json!({}), 2_000);
-        let sub_item = view
+        assert!(!forest.child_signals_for_tab("tb1").child_failed);
+        assert!(view.recent_failed_children.is_empty());
+        assert_eq!(view.children.failed, 0);
+        assert!(view
             .children
             .items
             .iter()
-            .find(|c| c.address == "t-subdir-fail")
-            .unwrap();
-        assert!(!sub_item.is_cross_project);
-        assert!(!sub_item.is_cross_worktree);
+            .all(|child| child.term_state != "finished"));
         let wt_item = view
             .children
             .items
@@ -1367,6 +1459,10 @@ mod tests {
         assert!(!wt_item.is_cross_project);
         assert!(wt_item.is_cross_worktree);
         assert_eq!(wt_item.branch.as_deref(), Some("feat/wt"));
+
+        snap.terminals.remove("t-subdir-fail");
+        forest.rebuild(&snap, &threads, &BTreeMap::new(), &git_cache, 3_000);
+        assert!(!forest.child_signals_for_tab("tb1").child_failed);
     }
 
     #[test]

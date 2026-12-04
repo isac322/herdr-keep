@@ -213,6 +213,10 @@ pub struct CoreTerminal {
     pub status_msg: Option<String>,
     pub status_progress: Option<u8>,
     pub reported: bool,
+    pub ever_reported: bool,
+    pub has_root_agent_report: bool,
+    pub reported_by_spawn: bool,
+    pub agent_at_exit: bool,
     pub has_live_agent_status: bool,
     pub term_state: String,
     pub exit_code: Option<i32>,
@@ -222,6 +226,7 @@ pub struct CoreTerminal {
     pub program_is_shell: Option<bool>,
     pub program_is_agent: Option<bool>,
     pub foreground_pid: Option<u32>,
+    pub spawn_pid: Option<u32>,
     pub app: String,
     pub cwd: String,
     pub agent: String,
@@ -236,6 +241,7 @@ pub struct CoreTerminal {
     pub changed_at: Option<i64>,
     pub working_since: Option<i64>,
     pub created_ms: Option<i64>,
+    pub finished_ms: Option<i64>,
     pub parent: Option<String>,
     pub name: String,
     pub reason: Option<String>,
@@ -1964,6 +1970,28 @@ fn normalize_core_status(raw_state: &str, status_kind: &str) -> String {
     }
 }
 
+fn terminal_has_agent_identity(term: &CoreTerminal) -> bool {
+    term.program_is_agent == Some(true)
+        || (term.reported && term.has_root_agent_report)
+        || term.reported_by_spawn
+}
+
+fn track_spawn_agent_report(term: &mut CoreTerminal) {
+    // Core clears OSC status before sending its finish event. Remember a root report
+    // only while the foreground is still the directly spawned non-shell workload.
+    if terminal_program_is_shell(term)
+        || (term.foreground_pid.is_some() && term.foreground_pid != term.spawn_pid)
+    {
+        term.reported_by_spawn = false;
+    } else if term.spawn_pid.is_some()
+        && term.foreground_pid == term.spawn_pid
+        && term.reported
+        && term.has_root_agent_report
+    {
+        term.reported_by_spawn = true;
+    }
+}
+
 fn apply_status_value(
     entry: &mut CoreTerminal,
     v: &Value,
@@ -1971,6 +1999,10 @@ fn apply_status_value(
     fallback_now: bool,
 ) {
     let prev_status = entry.status.clone();
+    entry.has_root_agent_report = v
+        .get("app")
+        .and_then(Value::as_str)
+        .is_some_and(|app| !app.trim().is_empty());
     match v {
         Value::String(s) => {
             entry.status_kind.clear();
@@ -2031,6 +2063,7 @@ fn apply_status_value(
         }
         _ => {}
     }
+    entry.ever_reported |= entry.reported;
     if !entry.has_live_agent_status && terminal_program_is_shell(entry) {
         entry.app.clear();
         entry.agent = entry.program.clone();
@@ -2098,7 +2131,7 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
     if let Some(term_val) = params.get("terminal") {
         let data = params.get("data");
         if term_val.is_object() {
-            if let Some(t) = parse_terminal(term_val) {
+            if let Some(mut t) = parse_terminal(term_val) {
                 let addr = t.address.clone();
                 let title_cmp: Option<(String, String, String)> = {
                     let mut guard = client.snapshot.write().await;
@@ -2108,6 +2141,18 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                         client.bump_terminal_rev(&addr);
                         None
                     } else {
+                        if kind != "created" && kind != "restarted" {
+                            if let Some(prev) = snap.terminals.get(&addr) {
+                                t.ever_reported |= prev.ever_reported;
+                                if t.term_state == "finished" {
+                                    t.agent_at_exit |= if prev.term_state == "finished" {
+                                        prev.agent_at_exit && t.finished_ms == prev.finished_ms
+                                    } else {
+                                        terminal_has_agent_identity(prev)
+                                    };
+                                }
+                            }
+                        }
                         let cmp = if kind == "title" {
                             snap.terminals.get(&addr).and_then(|prev| {
                                 let mut prev_with_new_title = prev.clone();
@@ -2178,6 +2223,8 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                     .or_else(|| params.get("status_ms"))
                     .and_then(|x| x.as_i64());
 
+                // Core may clear the report in the same message that ends the terminal.
+                let was_agent = kind == "finished" && terminal_has_agent_identity(entry);
                 if let Some(st_val) = payload.get("status") {
                     apply_status_value(entry, st_val, status_ms, true);
                 }
@@ -2213,6 +2260,12 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                         .is_some_and(|r| r.eq_ignore_ascii_case("killed"));
                     entry.term_state = "finished".to_string();
                     entry.exit_code = exit_code;
+                    entry.finished_ms = payload
+                        .get("finished_ms")
+                        .or_else(|| params.get("finished_ms"))
+                        .and_then(Value::as_i64)
+                        .or(entry.finished_ms);
+                    entry.agent_at_exit |= was_agent || terminal_has_agent_identity(entry);
                     entry.status_kind.clear();
                     entry.status_msg = None;
                     entry.status_progress = None;
@@ -2263,6 +2316,7 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
 
                 let payload_status_is_null = matches!(payload.get("status"), Some(Value::Null));
                 if let Some(rep) = payload.get("reported").and_then(|v| v.as_bool()) {
+                    entry.ever_reported |= rep;
                     if !(rep && payload_status_is_null) {
                         entry.reported = rep;
                         if !rep && entry.status == "idle" {
@@ -2369,6 +2423,14 @@ async fn apply_terminal_event_to_snapshot_with_fetcher(
                         entry.program_is_shell = p_sh;
                         entry.program_is_agent = p_ag;
                     }
+                }
+                if kind == "finished" {
+                    entry.agent_at_exit |= entry.program_is_agent == Some(true);
+                    entry.reported = false;
+                    entry.has_live_agent_status = false;
+                    entry.has_root_agent_report = false;
+                } else {
+                    track_spawn_agent_report(entry);
                 }
                 if let Some(labels) = payload.get("labels").and_then(|v| v.as_object()) {
                     merge_labels(&mut entry.labels, labels, kind == "labels");
@@ -2801,6 +2863,10 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
             .and_then(|x| x.as_u64())
             .and_then(|n| u8::try_from(n.min(100)).ok()),
         reported: explicit_reported.unwrap_or(false),
+        ever_reported: explicit_reported.unwrap_or(false),
+        has_root_agent_report: false,
+        reported_by_spawn: false,
+        agent_at_exit: false,
         has_live_agent_status: false,
         term_state,
         exit_code,
@@ -2814,6 +2880,11 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         program_is_shell,
         program_is_agent,
         foreground_pid,
+        spawn_pid: v
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid > 0),
         app,
         cwd,
         agent,
@@ -2836,6 +2907,7 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         changed_at: v.get("changed_at").and_then(|x| x.as_i64()),
         working_since: v.get("working_since").and_then(|x| x.as_i64()),
         created_ms: v.get("created_ms").and_then(|x| x.as_i64()),
+        finished_ms: v.get("finished_ms").and_then(Value::as_i64),
         parent,
         name,
         reason,
@@ -2861,6 +2933,8 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         }
     }
     if term.term_state == "finished" {
+        term.agent_at_exit = terminal_has_agent_identity(&term);
+        term.has_root_agent_report = false;
         term.has_live_agent_status = false;
         term.reported = false;
         if terminal_program_is_shell(&term) {
@@ -2871,6 +2945,7 @@ pub fn parse_terminal(v: &Value) -> Option<CoreTerminal> {
         term.app.clear();
         term.agent = term.program.clone();
     }
+    track_spawn_agent_report(&mut term);
     Some(term)
 }
 
@@ -3694,6 +3769,49 @@ mod tests {
         assert_eq!(crashed.status, "failed");
         assert!(!crashed.has_live_agent_status);
         assert_eq!(crashed.agent, "codex");
+        assert!(crashed.agent_at_exit);
+    }
+
+    #[tokio::test]
+    async fn finish_attributes_core_status_clear_only_to_the_same_spawned_agent() {
+        let client = CoreClient::new(PathBuf::from("/nonexistent/herdr-core.sock"));
+        for (address, fallback_to_shell) in [("t-agent", false), ("t-shell", true)] {
+            let live = parse_terminal(&json!({
+                "address": address, "pid": 7, "foreground": { "pid": 7, "name": "python3" },
+                "reported": true, "status": { "app": "claude", "state": "working" }
+            }))
+            .unwrap();
+            Arc::make_mut(&mut *client.snapshot.write().await)
+                .terminals
+                .insert(address.into(), live);
+            let mut events = vec![
+                json!({"type":"status", "terminal": address, "data":{"status":null, "reported":true}}),
+                json!({"type":"turn", "terminal":address, "data":{"state":null,"turn":1}}),
+            ];
+            if fallback_to_shell {
+                events.push(
+                    json!({"type":"foreground", "terminal":address, "data":{"pid":8,"name":"sh"}}),
+                );
+            }
+            events.push(json!({
+                "type":"finished", "terminal":address, "data":{"exit_code":1,"finished_ms":123}
+            }));
+            for ev in events {
+                assert!(apply_terminal_event_to_snapshot(&client, &ev).await);
+            }
+            let snap = client.snapshot().await;
+            let term = &snap.terminals[address];
+            assert_eq!(term.agent_at_exit, !fallback_to_shell);
+            assert!(!term.reported);
+            assert!(term.ever_reported);
+            assert_eq!(term.finished_ms, Some(123));
+        }
+        let cold = parse_terminal(&json!({
+            "address":"t-cold", "state":"finished", "exit_code":1,
+            "reported":true, "status":null
+        }))
+        .unwrap();
+        assert!(!cold.agent_at_exit);
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ pub use crate::domain::project::{
     apply_project_upsert, canonical_project_identity, ProjectUpsertSpec,
 };
 use crate::domain::terminal_tree::{
-    descendant_terminals_in_snapshot, has_active_descendants_in_snapshot, ChildTickSignals,
+    descendant_terminals_in_snapshot, has_live_descendants_in_snapshot, ChildTickSignals,
     EffectiveThreadView, LiveTerminalForest,
 };
 use crate::domain::thread::{
@@ -4013,11 +4013,11 @@ pub async fn unload_local_thread_locked(
             return Ok(None);
         }
 
-        let has_active_children = has_active_descendants_in_snapshot(&snap, tab_id);
+        let has_live_children = has_live_descendants_in_snapshot(&snap, tab_id);
+        if has_live_children {
+            return Ok(None);
+        }
         if !force_allow_active {
-            if has_active_children {
-                return Ok(None);
-            }
             for p in &term_panes {
                 let t = p.terminal.as_ref().and_then(|a| snap.terminals.get(a));
                 let ns = normalize_pane_status(Some(p), t);
@@ -4578,7 +4578,7 @@ pub async fn unload_local_thread_locked(
                         snapshot: final_snapshot.clone(),
                         force: force_allow_active,
                         live_activity: Some(live_summary.activity.clone()),
-                        has_active_children,
+                        has_live_children,
                     },
                     &tctx,
                 )?;
@@ -4793,7 +4793,7 @@ pub async fn resume_local_thread_locked(
                             ThreadEvent::Archive {
                                 archived: false,
                                 live_activity: None,
-                                has_active_children: false,
+                                has_live_children: false,
                             },
                             &tctx,
                         )?;
@@ -5520,7 +5520,7 @@ pub async fn restore_closed_tab_dormant_locked(
                     ThreadEvent::Archive {
                         archived: false,
                         live_activity: None,
-                        has_active_children: false,
+                        has_live_children: false,
                     },
                     &tctx,
                 )?;
@@ -5536,7 +5536,7 @@ pub async fn restore_closed_tab_dormant_locked(
                         snapshot: ds_tx.clone(),
                         force: true,
                         live_activity: None,
-                        has_active_children: false,
+                        has_live_children: false,
                     },
                     &tctx,
                 )?;

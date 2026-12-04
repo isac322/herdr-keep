@@ -154,6 +154,7 @@ import {
   setBadge,
   checking,
 } from "herdr";
+import type { SpaceInfo } from "herdr";
 import * as _herdrNs from "herdr";
 
 export function getClaudePluginDir(): string {
@@ -3067,6 +3068,15 @@ function isSparseLiveViewWorthKeeping(view: any): boolean {
   return false;
 }
 
+function normalizeLiveViewChild(child: ChildAgentRef, machine: string | null): ChildAgentRef {
+  if (!child) return child;
+  const address = child.address;
+  if (machine && typeof address === "string" && address) {
+    return { ...child, machine, address: remoteScopedTabKey(machine, address), wireAddress: address };
+  }
+  return child.machine === machine ? child : { ...child, machine };
+}
+
 function normalizeLiveViewsMap(
   rawMap: Record<string, any> | null | undefined,
   isLocal: boolean,
@@ -3074,6 +3084,7 @@ function normalizeLiveViewsMap(
 ): Record<string, any> {
   const out: Record<string, any> = {};
   if (!rawMap || typeof rawMap !== "object") return out;
+  const childMachine = isLocal ? null : mAlias;
   for (const [rawId, view] of Object.entries(rawMap)) {
     if (!view || typeof view !== "object") continue;
     if (!isSparseLiveViewWorthKeeping(view)) continue;
@@ -3082,6 +3093,17 @@ function normalizeLiveViewsMap(
       ...view,
       tabId: tabKey,
       machine: isLocal ? (view.machine ?? null) : (view.machine ?? mAlias),
+      ...(view.children?.items && {
+        children: {
+          ...view.children,
+          items: view.children.items.map((child: ChildAgentRef) => normalizeLiveViewChild(child, childMachine)),
+        },
+      }),
+      ...(view.recentFailedChildren && {
+        recentFailedChildren: view.recentFailedChildren.map((child: ChildAgentRef) =>
+          normalizeLiveViewChild(child, childMachine)
+        ),
+      }),
     };
   }
   return out;
@@ -3646,9 +3668,11 @@ async function syncSnapshotFromDaemon(
 
 export function markTabSeen(tabId: string | null | undefined, seenTurn = 0): void {
   if (!tabId || (typeof checking === "function" && checking())) return;
-  const meta = getState().threads?.[tabId];
+  const st = getState();
+  const meta = st.threads?.[tabId];
   const nextSeen = Math.max(Number(seenTurn) || 0, meta?.lastTurn || 0);
-  if (!meta?.unread && (meta?.seenTurn || 0) >= nextSeen) return;
+  const hasFailedChild = (getEffectiveThreadView(tabId, st)?.children?.failed || 0) > 0;
+  if (!hasFailedChild && !meta?.unread && (meta?.seenTurn || 0) >= nextSeen) return;
   const m = getTabMachine(tabId);
   enqueueDaemonMutation({
     method: "thread.mark_seen",
@@ -4348,7 +4372,17 @@ const ATTENTION_LIVE_STATUSES: Record<string, true> = {
   plan_ready: true,
 };
 
-type ChildAgentRef = { address?: string; status?: string } | null | undefined;
+type ChildAgentRef =
+  | {
+      address?: string;
+      cwd?: string;
+      machine?: string | null;
+      status?: string;
+      termState?: string;
+      wireAddress?: string;
+    }
+  | null
+  | undefined;
 
 const SESSION_TOAST_KEY: Record<SessionToastStatus, string> = {
   approve: "toast.status.approve",
@@ -4500,10 +4534,13 @@ export function diffSessionNotices(
     if (meta?.archivedAt != null) {
       sig = "";
     } else if (childStatus) {
-      const pool = [...(view.children?.items || []), ...(view.recentFailedChildren || [])];
-      const child = pool.find((c: ChildAgentRef) => c?.status === view.effectiveStatus) || null;
+      const ended = view.recentFailedChildren?.find((c: ChildAgentRef) => c?.status === view.effectiveStatus);
+      const live = view.children?.items?.find(
+        (c: ChildAgentRef) => c?.status === view.effectiveStatus && c?.termState !== "finished"
+      );
+      const child = ended || live;
       sig = `child:${view.effectiveStatus}:${child?.address || ""}`;
-      notice = { tabId, status: childStatus, subAgent: true, terminal: child?.address || null };
+      notice = { tabId, status: childStatus, subAgent: true, terminal: ended ? null : live?.address || null };
     } else if (meta?.wokeFromSnooze && !ATTENTION_LIVE_STATUSES[view?.effectiveStatus ?? meta.lastStatus ?? ""]) {
       sig = `woke:${meta.snoozedUntil ?? ""}`;
       notice = { tabId, status: "woke", subAgent: false, terminal: null };
@@ -4547,7 +4584,7 @@ export function syncSessionNotices(): void {
       body: `${d.phrase} · ${d.place}`,
       level: status === "fail" ? "error" : "warning",
       action: n.terminal
-        ? { name: "agent.focus", args: { terminal: n.terminal } }
+        ? { name: "terminal.show", args: { terminal: n.terminal } }
         : { name: "tab.select", args: { id: n.tabId } },
       keep: { tabId: n.tabId, status, subAgent: n.subAgent },
     };
@@ -6700,7 +6737,7 @@ export function resolveShownTerminalContext(
   const child = view?.children?.items?.find((c: any) => c.address === shownAddr) || null;
   const cwd = child?.cwd || term?.cwd || null;
   const branch = child?.branch || term?.branch || null;
-  const machine = child?.machine ?? term?.machine ?? null;
+  const machine = child?.machine !== undefined ? child.machine : (term?.machine ?? null);
   return { address: shownAddr, tabId: f.tab, paneId: f.pane || null, cwd, branch, machine, term, child };
 }
 
@@ -6715,6 +6752,16 @@ export function showSubAgent(tabId: string | null | undefined, terminalAddress: 
   const paneId = targetPane?.pane || targetPane?.id || (f?.tab === tabId ? f?.pane : null);
   if (!paneId) return false;
   if (terminalAddress) {
+    const child: ChildAgentRef = getEffectiveThreadView(tabId)?.children?.items?.find(
+      (c: ChildAgentRef) => c?.address === terminalAddress
+    );
+    if (
+      child?.wireAddress === terminalAddress &&
+      terminalAddress.includes("/") &&
+      !terminals().some((term) => term.address === terminalAddress)
+    ) {
+      return false;
+    }
     run("terminal.show", { terminal: terminalAddress, pane: paneId });
   } else {
     run("terminal.show", { pane: paneId });
@@ -7317,17 +7364,25 @@ export function requestSettleThread(
   return settleThread(tabId, reason);
 }
 
+function childWireAddress(tabId: string, address: string): string {
+  const child: ChildAgentRef = getEffectiveThreadView(tabId)?.children?.items?.find(
+    (c: ChildAgentRef) => c?.address === address
+  );
+  return child?.wireAddress || address;
+}
+
 export async function killChild(
   tabId: string,
   address: string,
   internalOpts: { _delegatedFromUi?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId || !address) return false;
+  const wireAddress = childWireAddress(tabId, address);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
       kind: "kill_child",
       tabId,
-      address,
+      address: wireAddress,
       dedupeKey: `kill_child:${tabId}:${address}`,
     });
   }
@@ -7336,7 +7391,7 @@ export async function killChild(
   const machine = getTabMachine(metaKey);
   return Boolean(
     await sendDaemonRpc((c) =>
-      c.killChild(wireTabIdForMachine(metaKey, machine), address, resolveDaemonTarget(machine))
+      c.killChild(wireTabIdForMachine(metaKey, machine), wireAddress, resolveDaemonTarget(machine))
     )
   );
 }
@@ -7348,11 +7403,25 @@ export async function detachChild(
   internalOpts: { _delegatedFromUi?: boolean } | null = null
 ): Promise<boolean> {
   if (!tabId || !address) return false;
+  if (!internalOpts?._delegatedFromUi && !spaceId) {
+    const allSpaces = spaces();
+    const parentSpace = allSpaces.find((sp) => sp.tabs?.some((tab) => tab.id === tabId));
+    const child: ChildAgentRef = getEffectiveThreadView(tabId)?.children?.items?.find(
+      (c: ChildAgentRef) => c?.address === address
+    );
+    const childSpace = findProjectSpace(child?.cwd, child?.machine ?? null, allSpaces);
+    if (!childSpace || childSpace.id === parentSpace?.id) {
+      run("terminal.keep", { terminal: address, place: "tab" });
+      return true;
+    }
+    spaceId = childSpace.id;
+  }
+  const wireAddress = childWireAddress(tabId, address);
   if (!internalOpts?._delegatedFromUi && shouldDelegateLifecycleRpcToHeader()) {
     return enqueueDaemonAction({
       kind: "detach_child",
       tabId,
-      address,
+      address: wireAddress,
       spaceId,
       dedupeKey: `detach_child:${tabId}:${address}`,
     });
@@ -7362,7 +7431,7 @@ export async function detachChild(
   const machine = getTabMachine(metaKey);
   return Boolean(
     await sendDaemonRpc((c) =>
-      c.detachChild(wireTabIdForMachine(metaKey, machine), address, spaceId, resolveDaemonTarget(machine))
+      c.detachChild(wireTabIdForMachine(metaKey, machine), wireAddress, spaceId, resolveDaemonTarget(machine))
     )
   );
 }
@@ -7657,9 +7726,6 @@ export async function deleteThread(
 export function selectThread(tabId: string): void {
   const st = getState();
   const meta = st.threads[tabId];
-  const machine = getTabMachine(tabId);
-  const seenTurn = meta?.lastTurn || 0;
-  const needsMarkSeen = Boolean(meta && (meta.unread || (meta.seenTurn || 0) < seenTurn));
   const nextViewing = meta?.settled ? tabId : null;
   if ((st.ui?.viewingSettledTab || null) !== nextViewing) {
     setUi({ viewingSettledTab: nextViewing });
@@ -7672,19 +7738,7 @@ export function selectThread(tabId: string): void {
     }
   }
   run("tab.select", { id: tabId });
-  if (needsMarkSeen) {
-    enqueueDaemonMutation({
-      method: "thread.mark_seen",
-      params: {
-        ...toRpcTargetParams(resolveDaemonTarget(machine)),
-        tab_id: wireTabIdForMachine(tabId, machine),
-        seen_turn: seenTurn,
-      },
-      threadKey: tabId,
-      patch: { unread: false, seenTurn },
-      dedupeKey: `mark_seen:${tabId}`,
-    });
-  }
+  markTabSeen(tabId);
 }
 
 // =========================================================================
@@ -7784,6 +7838,15 @@ export async function unloadThread(
       });
       if (!res.unloaded) {
         clearFocusRetain(tabId);
+        const view = getEffectiveThreadView(tabId);
+        const hasLiveChildren =
+          view?.guards?.archiveBlockedReason === "children_active" ||
+          view?.children?.items?.some((child: ChildAgentRef) => child && child.termState !== "finished");
+        notify({
+          title: t("notify.cannotUnloadTitle"),
+          body: hasLiveChildren ? t("notify.cannotUnloadChildrenBody") : undefined,
+          level: "warning",
+        });
       }
       sweepUiFlightHints();
       syncHostChrome();
@@ -8024,7 +8087,9 @@ export function syncHostChrome(
     else if (!bannerNeeded && !bannerNode.hidden) run("layout.hide", { id: "banner" });
   }
   const activeView = activeFocused?.tab ? getEffectiveThreadView(activeFocused.tab, nextState) : null;
-  const subTabsNeeded = Boolean((activeView?.children?.total || 0) > 0 || activeFocused?.shown);
+  const subTabsNeeded = Boolean(
+    activeView?.children?.items?.some((child: ChildAgentRef) => child?.termState !== "finished") || activeFocused?.shown
+  );
   const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
   if (subTabsNode) {
     if (subTabsNeeded && subTabsNode.hidden) run("layout.show", { id: "sub-tabs" });
@@ -8303,6 +8368,18 @@ export function handleUndoToast(): void {
   }
 }
 
+function findProjectSpace(
+  folder: string | null | undefined,
+  machine: string | null,
+  allSpaces: SpaceInfo[] = spaces()
+) {
+  if (!folder) return undefined;
+  const normalized = normalizeFolderPath(folder);
+  return normalized
+    ? allSpaces.find((sp) => (sp.machine ?? null) === machine && normalizeFolderPath(sp.folder) === normalized)
+    : undefined;
+}
+
 export async function createNewThread({
   projectSpaceId,
   projectName = null,
@@ -8413,16 +8490,11 @@ export async function createNewThread({
   }
 
   // If project folder changed (e.g. worktree) or no target space exists, open in matching space or create one
-  const normTarget = normalizeFolderPath(targetFolder);
   const matchedSpace = isScratch
     ? null
     : targetSpaceId
-      ? spaces().find((sp: any) => sp.id === targetSpaceId && (sp.machine ?? null) === targetMachine)
-      : normTarget
-        ? spaces().find(
-            (sp: any) => (sp.machine ?? null) === targetMachine && normalizeFolderPath(sp.folder) === normTarget
-          )
-        : null;
+      ? spaces().find((sp) => sp.id === targetSpaceId && (sp.machine ?? null) === targetMachine)
+      : findProjectSpace(targetFolder, targetMachine);
 
   if (matchedSpace && !isWorktree) {
     run("tab.new", {

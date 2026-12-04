@@ -151,6 +151,8 @@ const EN = {
   "notify.cannotArchiveTitle": "Cannot archive active thread",
   "notify.cannotArchiveBody": "Stop or wait for the agent to finish before archiving.",
   "notify.cannotArchiveChildrenBody": "Stop or detach running sub-agents before archiving.",
+  "notify.cannotUnloadTitle": "Cannot unload thread",
+  "notify.cannotUnloadChildrenBody": "Stop or detach running sub-agents before unloading.",
   "confirm.cascadeSettleTitle": "Settle with active sub-agents?",
   "confirm.cascadeSettleMsg":
     "{n} sub-agent(s) are still running in the background. Leave them running or stop them now?",
@@ -796,6 +798,8 @@ const KO = {
   "notify.cannotArchiveTitle": "작업 중인 스레드는 보관할 수 없습니다",
   "notify.cannotArchiveBody": "에이전트 작업이 끝난 뒤 보관하세요.",
   "notify.cannotArchiveChildrenBody": "실행 중인 하위 에이전트를 중지하거나 분리한 뒤 보관하세요.",
+  "notify.cannotUnloadTitle": "스레드의 메모리를 해제할 수 없습니다",
+  "notify.cannotUnloadChildrenBody": "실행 중인 하위 에이전트를 중지하거나 분리한 뒤 메모리를 해제하세요.",
   "confirm.cascadeSettleTitle": "실행 중인 하위 에이전트와 함께 정리할까요?",
   "confirm.cascadeSettleMsg":
     "하위 에이전트 {n}개가 백그라운드에서 실행 중입니다. 계속 실행할지, 지금 중지할지 선택하세요.",

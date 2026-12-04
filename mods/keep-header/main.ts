@@ -308,6 +308,7 @@ export default class KeepHeader extends View {
       const syncSig = [
         f?.tab || "",
         f?.shown || "",
+        w?.active !== false ? "active" : "inactive",
         fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
         fTrack
           ? `${fTrack.currentTab || ""}:${fTrack.prevTab || ""}:${fTrack.prevTabVanished ? 1 : 0}:${fTrack.prevTabTransitionKind || ""}:${fTrack.changedAt || 0}`
@@ -359,15 +360,15 @@ export default class KeepHeader extends View {
           this._cancelFocusRetainTimer();
           this._cancelFocusRetainTimer = null;
         }
-        const curTabForSeen = f?.tab || allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.active)?.id || null;
         this._scope?.spawn(async (c2, isClosed) => {
           if (isClosed()) return;
           const prevRev = Number(shared("keep.stateRev")) || 0;
           const prevOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
           const prevResuming = JSON.stringify((shared("keep.ui") as Record<string, any> | null)?.resumingByTab || {});
           sweepUiFlightHints();
-          if (!chromeRes?.suppressMarkSeen && curTabForSeen && getState().threads?.[curTabForSeen]?.unread) {
-            markTabSeen(curTabForSeen);
+          const currentTab = focused()?.tab;
+          if (!chromeRes?.suppressMarkSeen && currentTab && currentTab === f?.tab && hostWindow()?.active !== false) {
+            markTabSeen(currentTab);
           }
           // Only the host's real focus counts: `tab.active` is per workspace, so a hidden
           // workspace's selected tab is not being looked at. While focus is in transition,

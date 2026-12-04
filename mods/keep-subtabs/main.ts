@@ -17,6 +17,18 @@ import {
 } from "../../src/keep_core.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
+type SubtabChild = {
+  address: string;
+  agent?: string;
+  branch?: string;
+  isCrossProject?: boolean;
+  isCrossWorktree?: boolean;
+  name?: string;
+  projectName?: string;
+  status?: string;
+  termState?: string;
+};
+
 function childStatusColor(c: ThemePalette, child: { status?: string } | null | undefined): Color {
   const st = child?.status || "idle";
   if (st === "pending_approval") return c.blocked;
@@ -54,7 +66,8 @@ export default class KeepSubtabs extends View {
     }
 
     const view = getEffectiveThreadView(tab.id, st);
-    const children: any[] = view?.children?.items || [];
+    const items: SubtabChild[] = view?.children?.items || [];
+    const children = items.filter((child) => child.termState !== "finished");
     const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
     if (children.length === 0 && !shownAddr) {
       return div().id("keep-subtabs-empty").w_full().h(0);
@@ -191,7 +204,6 @@ export default class KeepSubtabs extends View {
                   ? child.branch || t("subtabs.crossWorktreeTag")
                   : null;
               const label = child.name || child.agent || child.address;
-              const isLive = child.termState !== "finished";
               return tabItem(`subtab-child-${idx}`, {
                 active: shownAddr === child.address,
                 dotColor: childStatusColor(c, child),
@@ -199,7 +211,7 @@ export default class KeepSubtabs extends View {
                 contextChip: chip,
                 onSelect: () => showSubAgent(tab.id, child.address),
                 onDetach: () => detachChild(tab.id, child.address),
-                onKill: isLive ? () => killChild(tab.id, child.address) : null,
+                onKill: () => killChild(tab.id, child.address),
                 idx,
               });
             })

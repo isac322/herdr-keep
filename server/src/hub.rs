@@ -9,7 +9,7 @@ use crate::domain::settings::{
     validate_settings_patch,
 };
 use crate::domain::terminal_tree::{
-    detached_parent_tab_in_snapshot, has_active_descendants_in_snapshot, EffectiveThreadView,
+    detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot, EffectiveThreadView,
     LiveTerminalForest,
 };
 use crate::domain::thread::{
@@ -1548,9 +1548,6 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
-                    self.publish_local_live_views(&core_id).await;
-                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkUnread { tab_id, unread, .. } => {
@@ -1582,9 +1579,6 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
-                    self.publish_local_live_views(&core_id).await;
-                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadMarkSeen {
@@ -1632,6 +1626,7 @@ impl Hub {
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 if self.live_forest.write().await.clear_recent_failed(&tab_id) {
                     self.publish_local_live_views(&core_id).await;
+                    self.scheduler_notify.notify_one();
                 }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
@@ -1695,9 +1690,6 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
-                if self.live_forest.write().await.clear_recent_failed(&tab_id) {
-                    self.publish_local_live_views(&core_id).await;
-                }
                 Ok(json!({ "seq": seq, "thread": rec }))
             }
             DomainRequest::ThreadArchive {
@@ -1793,10 +1785,9 @@ impl Hub {
                 }
 
                 let (tctx, settings) = self.transition_ctx_and_settings();
-                let (live_activity, has_active_children) = if archived {
+                let (live_activity, has_live_children) = if archived {
                     let cs = self.core_client.snapshot().await;
-                    let kids_busy =
-                        cs.connected && has_active_descendants_in_snapshot(&cs, &tab_id);
+                    let kids_live = cs.connected && has_live_descendants_in_snapshot(&cs, &tab_id);
                     let act = if cs.connected
                         && cs
                             .panes
@@ -1807,7 +1798,7 @@ impl Hub {
                     } else {
                         None
                     };
-                    (act, kids_busy)
+                    (act, kids_live)
                 } else {
                     (None, false)
                 };
@@ -1836,7 +1827,7 @@ impl Hub {
                                     ThreadEvent::Archive {
                                         archived,
                                         live_activity: live_activity.clone(),
-                                        has_active_children,
+                                        has_live_children,
                                     },
                                     &tctx,
                                 )?;
@@ -5955,6 +5946,10 @@ mod tests {
                         "id": "tb1",
                         "name": "Parent",
                         "root": { "id": "p1", "type": "block", "content": { "terminal": "t-lead" } }
+                    }, {
+                        "id": "tb-idle",
+                        "name": "Idle Parent",
+                        "root": { "id": "p-idle", "type": "block", "content": { "terminal": "t-idle-parent" } }
                     }]
                 }]
             }),
@@ -5970,6 +5965,19 @@ mod tests {
                     "parent": "t-lead",
                     "name": "Worker",
                     "status": "working",
+                    "state": "live",
+                    "cwd": tmp.path().to_string_lossy()
+                }),
+                json!({
+                    "address": "t-idle-parent",
+                    "status": "idle",
+                    "state": "live",
+                    "cwd": tmp.path().to_string_lossy()
+                }),
+                json!({
+                    "address": "t-idle-child",
+                    "parent": "t-idle-parent",
+                    "status": "idle",
                     "state": "live",
                     "cwd": tmp.path().to_string_lossy()
                 }),
@@ -6041,6 +6049,54 @@ mod tests {
             .expect_err("active child must block archive");
         assert_eq!(arch_err.code, "thread_busy");
 
+        let arch_err = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadArchive {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-idle".into(),
+                    archived: true,
+                    resume_if_unloaded: None,
+                },
+            )
+            .await
+            .expect_err("idle live child must block archive");
+        assert_eq!(arch_err.code, "thread_busy");
+
+        for force in [false, true] {
+            let unload = hub
+                .execute_local_json(
+                    codec2.as_ref(),
+                    "core-local".into(),
+                    DomainRequest::ThreadUnload {
+                        target: TargetSpec::default(),
+                        tab_id: "tb-idle".into(),
+                        force,
+                    },
+                )
+                .await
+                .expect("unload refusal is a successful RPC");
+            assert_eq!(unload["unloaded"], json!(false));
+        }
+
+        let settle_idle = hub
+            .execute_local_json(
+                codec2.as_ref(),
+                "core-local".into(),
+                DomainRequest::ThreadSettle {
+                    target: TargetSpec::default(),
+                    tab_id: "tb-idle".into(),
+                    settled: true,
+                    reason: Some("manual".into()),
+                    resume_if_unloaded: None,
+                    cascade: None,
+                },
+            )
+            .await
+            .expect("idle live child needs no cascade confirmation");
+        assert_eq!(settle_idle["thread"]["settled"], json!(true));
+
         // Cascade kill_children settle stops child terminal and settles parent
         let settle_res = hub
             .execute_local_json(
@@ -6059,6 +6115,11 @@ mod tests {
             .expect("cascade settle");
         assert_eq!(settle_res["thread"]["settled"], json!(true));
         let st = mock.state.lock().unwrap();
+        assert!(st.terminals.contains_key("t-idle-child"));
+        assert!(!st
+            .calls
+            .iter()
+            .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-idle-child")));
         assert!(st
             .calls
             .iter()

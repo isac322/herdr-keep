@@ -6,7 +6,9 @@ pub(crate) use crate::domain::settings::{
     any_cleanup_rule_active, main_repo_root_from_common_dir, normalized_global_cleanup_rule,
     resolve_project_cleanup_rule, rule_is_active,
 };
-use crate::domain::terminal_tree::{active_descendant_tabs_in_snapshot, LiveTerminalForest};
+use crate::domain::terminal_tree::{
+    descendant_tabs_in_snapshot, has_live_descendants_in_snapshot, LiveTerminalForest,
+};
 use crate::domain::thread::{apply_event, ShelfState, ThreadEvent, ThreadState, TransitionCtx};
 use crate::domain::DomainError;
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, ThreadRecord};
@@ -522,7 +524,7 @@ pub async fn run_storage_cleanup(
         .and_then(|v| v.as_str())
         .unwrap_or("delete_thread");
 
-    let active_descendant_tabs = active_descendant_tabs_in_snapshot(&snap);
+    let descendant_tabs = descendant_tabs_in_snapshot(&snap);
     for sp in &snap.spaces {
         if sp.machine.is_some() {
             continue;
@@ -533,9 +535,8 @@ pub async fn run_storage_cleanup(
                 continue;
             };
             let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
-            let is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals))
-                || active_descendant_tabs.contains(&tab.id);
-            if is_busy || meta.pinned_at.is_some() {
+            let has_busy_pane = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
+            if has_busy_pane || meta.pinned_at.is_some() || descendant_tabs.live.contains(&tab.id) {
                 kept += 1;
                 continue;
             }
@@ -642,7 +643,9 @@ pub async fn run_storage_cleanup(
             let Some(cur_meta) = store.get_thread(&tab.id).ok().flatten() else {
                 continue;
             };
-            if cur_meta.pinned_at.is_some() {
+            if cur_meta.pinned_at.is_some()
+                || has_live_descendants_in_snapshot(&*core_client.snapshot().await, &tab.id)
+            {
                 kept += 1;
                 continue;
             }
@@ -786,6 +789,7 @@ pub async fn run_storage_cleanup(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn evaluate_deadlines_with_ctx(
     store: &Store,
     core_client: &CoreClient,
@@ -793,6 +797,7 @@ pub async fn evaluate_deadlines_with_ctx(
     core_id: &str,
     app_home: &Path,
     tab_locks: &TabLockRegistry,
+    forest: &tokio::sync::RwLock<LiveTerminalForest>,
     shared_ctx: Option<DeadlineEvalCtx>,
 ) -> Option<i64> {
     let span = tracing::info_span!(
@@ -857,7 +862,7 @@ pub async fn evaluate_deadlines_with_ctx(
             }
         };
 
-        let active_descendant_tabs = active_descendant_tabs_in_snapshot(&snap);
+        let descendant_tabs = descendant_tabs_in_snapshot(&snap);
         for sp in &snap.spaces {
             if sp.machine.is_some() {
                 continue;
@@ -867,14 +872,9 @@ pub async fn evaluate_deadlines_with_ctx(
                     continue;
                 };
                 let tab_panes: Vec<_> = snap.panes.iter().filter(|p| p.tab == tab.id).collect();
-                let has_live_term = tab_panes.iter().any(|p| {
-                    p.terminal
-                        .as_deref()
-                        .and_then(|a| snap.terminals.get(a))
-                        .is_some_and(|t| t.term_state != "finished")
-                });
-                let is_busy = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals))
-                    || active_descendant_tabs.contains(&tab.id);
+                let has_busy_pane = tab_panes.iter().any(|p| is_pane_busy(p, &snap.terminals));
+                let has_live_children = descendant_tabs.live.contains(&tab.id);
+                let is_busy = has_busy_pane || descendant_tabs.active.contains(&tab.id);
                 let is_snoozed = m.snoozed_until.is_some() && !m.woke_from_snooze;
                 if m.last_status == "working" {
                     if let Some(left_at) = m.working_left_at {
@@ -922,9 +922,9 @@ pub async fn evaluate_deadlines_with_ctx(
                     }
                 }
                 let has_term_pane = tab_panes.iter().any(|p| p.terminal.is_some());
+                let can_unload = !has_busy_pane && !has_live_children && has_term_pane;
                 let unload_eligible_pre = !m.unloaded
-                    && !is_busy
-                    && (has_live_term || has_term_pane)
+                    && can_unload
                     && ((m.settled && unload_settled)
                         || (m.snoozed_until.is_some() && !m.woke_from_snooze && unload_snoozed));
                 let unload_due = if unload_eligible_pre {
@@ -957,7 +957,9 @@ pub async fn evaluate_deadlines_with_ctx(
                 // lock) or a PR the poller saw reopen (its writes take it too), so decide on PRs only from the
                 // tab's rows re-read under the lock: a PR settle needs them all still finished, and an inactive
                 // settle that keeps threads with an open PR needs none open.
-                let tab_summary = if pr_settle_reason.is_some() || (days_settle_due && keep_prs) {
+                let can_auto_settle = (pr_settle_reason.is_some() || days_settle_due)
+                    && !forest.read().await.has_pending_child_failure(&tab.id);
+                let tab_summary = if can_auto_settle && (pr_settle_reason.is_some() || keep_prs) {
                     let rows: Vec<_> = store
                         .list_pending_prs()
                         .unwrap_or_default()
@@ -973,8 +975,9 @@ pub async fn evaluate_deadlines_with_ctx(
                 } else {
                     None
                 };
-                let days_settle_due =
-                    days_settle_due && !(keep_prs && tab_summary.as_ref().is_some_and(|p| p.open));
+                let days_settle_due = can_auto_settle
+                    && days_settle_due
+                    && !(keep_prs && tab_summary.as_ref().is_some_and(|p| p.open));
 
                 // 1. Wake snoozed threads (+ atomic CompoundResume on F-05 if unloaded & autoResumeOnUnsettle).
                 if let Some(until) = cur_m.snoozed_until {
@@ -1073,8 +1076,7 @@ pub async fn evaluate_deadlines_with_ctx(
 
                 // 4. Headless idle unload
                 let unload_eligible_now = !cur_m.unloaded
-                    && !is_busy
-                    && (has_live_term || has_term_pane)
+                    && can_unload
                     && ((cur_m.settled && unload_settled)
                         || (cur_m.snoozed_until.is_some()
                             && !cur_m.woke_from_snooze
@@ -1439,6 +1441,7 @@ pub fn spawn_background_loop(
                     &cid,
                     &app_home,
                     &tab_locks,
+                    &forest,
                     outcome.shared_ctx,
                 )
                 .await;
@@ -1725,6 +1728,7 @@ mod tests {
             "core-test",
             dir.path(),
             &tab_locks,
+            &Default::default(),
             None,
         )
         .await;
@@ -1755,6 +1759,86 @@ mod tests {
             "next_deadline respects post_activity + grace_ms (got {:?})",
             next_dl
         );
+    }
+
+    #[tokio::test]
+    async fn auto_settle_defers_unload_until_idle_child_finishes() {
+        use crate::protocol::domain::ThreadRecord;
+
+        let dir = TempDir::new().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store
+            .update_settings_patch(&Map::from_iter([
+                ("unloadSettledWhenIdle".into(), json!(true)),
+                ("unloadGraceSeconds".into(), json!(10)),
+                ("sidebarAutoSettleAfterDays".into(), json!(1)),
+            ]))
+            .unwrap();
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [{ "id": "sp1", "name": "demo", "folder": "/tmp/demo", "tabs": [
+                { "id": "tb", "name": "Parent", "root": { "id": "p", "type": "block", "content": { "terminal": "lead" } } }
+            ] }] }),
+            vec![
+                json!({ "address": "lead", "status": "idle", "state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "child", "parent": "lead", "status": "idle", "state": "live", "cwd": "/tmp/demo" }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let events = EventBus::new(32);
+        let tab_locks = TabLockRegistry::new();
+        let forest = Default::default();
+        let last_activity_at = now_ms() - 2 * 86_400_000;
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb".into(),
+                space_id: "sp1".into(),
+                title: "Parent".into(),
+                created_at: last_activity_at,
+                updated_at: last_activity_at,
+                last_activity_at,
+                last_status: "idle".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let tick = || {
+            evaluate_deadlines_with_ctx(
+                &store,
+                &core_client,
+                &events,
+                "core-test",
+                dir.path(),
+                &tab_locks,
+                &forest,
+                None,
+            )
+        };
+        tick().await;
+        let mut settled = store.get_thread("tb").unwrap().unwrap();
+        assert_eq!(settled.settled_reason.as_deref(), Some("inactive"));
+        assert!(!settled.unloaded);
+
+        // Move the settle timestamp past the grace period without sleeping.
+        settled.settled_at = Some(now_ms() - 20_000);
+        store.upsert_thread(&settled).unwrap();
+        tick().await;
+        assert!(!store.get_thread("tb").unwrap().unwrap().unloaded);
+        {
+            let st = mock.state.lock().unwrap();
+            assert_eq!(st.terminals["child"]["state"], "live");
+            assert!(!st.calls.iter().any(|(method, _)| method == "terminal.kill"));
+        }
+
+        mock.state
+            .lock()
+            .unwrap()
+            .terminals
+            .get_mut("child")
+            .unwrap()["state"] = json!("finished");
+        core_client.refresh_all().await.unwrap();
+        tick().await;
+        assert!(store.get_thread("tb").unwrap().unwrap().unloaded);
     }
 
     #[tokio::test]
@@ -2297,6 +2381,7 @@ mod tests {
             "core-test",
             dir.path(),
             &tab_locks,
+            &Default::default(),
             None,
         )
         .await;
@@ -2509,6 +2594,8 @@ mod tests {
                         "labels": { "keep.push.1-1-0": push_label, "keep.agent": "claude" } }),
                 json!({ "address": "t-busy", "status": "working", "term_state": "live", "cwd": "/tmp/demo" }),
                 json!({ "address": "t-mixed", "status": "idle", "term_state": "live", "cwd": "/tmp/demo" }),
+                json!({ "address": "t-agent-fail", "parent": "t-own", "state": "finished", "exit_code": 1,
+                        "program": { "key": "claude", "agent": true } }),
             ],
         );
         core_client.refresh_all().await.unwrap();
@@ -2630,6 +2717,15 @@ mod tests {
         resolve("tb-busy", "feat-busy", 8, "MERGED");
         resolve("tb-mixed", "feat-a", 9, "MERGED");
         resolve("tb-mixed", "feat-b", 10, "OPEN");
+        let mut pending_forest = LiveTerminalForest::default();
+        pending_forest.rebuild(
+            &snap,
+            &store.list_threads().unwrap(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now,
+        );
+        let forest = tokio::sync::RwLock::new(pending_forest);
 
         let eval = || {
             evaluate_deadlines_with_ctx(
@@ -2639,6 +2735,7 @@ mod tests {
                 "core-test",
                 dir.path(),
                 &tab_locks,
+                &forest,
                 None,
             )
         };
@@ -2650,6 +2747,14 @@ mod tests {
                 .filter(|r| r.tab_id == tab && !r.is_consumed())
                 .count()
         };
+        eval().await;
+        assert!(!store.get_thread("tb-own").unwrap().unwrap().settled);
+        assert_eq!(
+            pending_of("tb-own"),
+            1,
+            "pending child failure defers PR settlement"
+        );
+        assert!(forest.write().await.clear_recent_failed("tb-own"));
         eval().await;
 
         assert!(!store.get_thread("tb-guess").unwrap().unwrap().settled);
@@ -2783,6 +2888,7 @@ mod tests {
             "core-test",
             dir.path(),
             &TabLockRegistry::new(),
+            &Default::default(),
             None,
         )
         .await;
