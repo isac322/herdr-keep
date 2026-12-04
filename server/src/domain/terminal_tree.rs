@@ -254,6 +254,34 @@ pub struct DescendantTabs {
 
 pub fn descendant_tabs_in_snapshot(snap: &CoreSnapshot) -> DescendantTabs {
     let mut out = DescendantTabs::default();
+    for_each_live_descendant(snap, |term, root_tab| {
+        if matches!(
+            effective_terminal_status(term, None).as_str(),
+            "working" | "pending_approval" | "awaiting_input"
+        ) {
+            out.active.insert(root_tab.clone());
+        }
+        out.live.insert(root_tab);
+        true
+    });
+    out
+}
+
+/// One tab's check; stops at the first live pane-less descendant instead of building every tab's set.
+pub(crate) fn has_live_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> bool {
+    let mut found = false;
+    for_each_live_descendant(snap, |_, root_tab| {
+        found = root_tab == tab_id;
+        !found
+    });
+    found
+}
+
+/// Visits each live terminal without a pane that resolves to a root tab; `visit` returns false to stop.
+fn for_each_live_descendant(
+    snap: &CoreSnapshot,
+    mut visit: impl FnMut(&CoreTerminal, String) -> bool,
+) {
     let (live_tab_space, pane_by_term) = collect_snapshot_maps(snap);
     for term in snap.terminals.values() {
         if term.term_state == "finished" || pane_by_term.contains_key(&term.address) {
@@ -267,19 +295,10 @@ pub fn descendant_tabs_in_snapshot(snap: &CoreSnapshot) -> DescendantTabs {
         else {
             continue;
         };
-        if matches!(
-            effective_terminal_status(term, None).as_str(),
-            "working" | "pending_approval" | "awaiting_input"
-        ) {
-            out.active.insert(root_tab.clone());
+        if !visit(term, root_tab) {
+            return;
         }
-        out.live.insert(root_tab);
     }
-    out
-}
-
-pub(crate) fn has_live_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> bool {
-    descendant_tabs_in_snapshot(snap).live.contains(tab_id)
 }
 
 fn leaf_name(path: &str) -> Option<String> {
@@ -641,6 +660,16 @@ impl LiveTerminalForest {
         }
 
         let children_by_tab = &self.children_by_tab;
+        // A terminal Core recovered in place is live again: its earlier failure is no longer pending.
+        let live_addrs: HashSet<&str> = children_by_tab
+            .values()
+            .flatten()
+            .map(|child| child.address.as_str())
+            .collect();
+        self.recent_failed_by_tab.retain(|_, pending| {
+            pending.retain(|address, _| !live_addrs.contains(address.as_str()));
+            !pending.is_empty()
+        });
         self.acknowledged_failed_children.retain(|tab_id, addrs| {
             addrs.retain(|address, finished| {
                 let live = children_by_tab
@@ -1299,6 +1328,41 @@ mod tests {
         assert!(!forest.child_signals_for_tab("tb1").child_failed);
         let acknowledged = forest.project_thread("tb1", &threads["tb1"], &json!({}), 400_000);
         assert!(acknowledged.guards.can_auto_settle);
+    }
+
+    #[test]
+    fn pending_failure_clears_when_the_same_terminal_is_live_again() {
+        let mut snap = mk_snap();
+        let child = snap.terminals.get_mut("t-sub-1").unwrap();
+        child.term_state = "finished".into();
+        child.exit_code = Some(1);
+        child.agent_at_exit = true;
+        child.status = "failed".into();
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            "tb1".into(),
+            ThreadRecord {
+                id: "tb1".into(),
+                space_id: "sp1".into(),
+                last_status: "idle".into(),
+                ..Default::default()
+            },
+        );
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 1_000);
+        assert!(forest.has_pending_child_failure("tb1"));
+
+        let revived = snap.terminals.get_mut("t-sub-1").unwrap();
+        revived.term_state = "live".into();
+        revived.exit_code = None;
+        revived.status = "working".into();
+        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 2_000);
+
+        assert!(!forest.has_pending_child_failure("tb1"));
+        let v = forest.project_thread("tb1", &threads["tb1"], &json!({}), 2_000);
+        assert!(v.recent_failed_children.is_empty());
+        assert_eq!(v.children.failed, 0);
+        assert_eq!(v.children.working, 1);
     }
 
     #[test]
