@@ -195,6 +195,47 @@ fn push_coalesced_staged(
     staged.push_back(env);
 }
 
+fn drain_ev_rx_into_staged(
+    ev_rx: &mut Option<broadcast::Receiver<Arc<BroadcastEnvelope>>>,
+    ev_closed: &mut bool,
+    staged_events: &mut std::collections::VecDeque<Arc<BroadcastEnvelope>>,
+    schema_version: u32,
+    cid_ev: &str,
+) {
+    if *ev_closed {
+        return;
+    }
+    let Some(rx) = ev_rx.as_mut() else {
+        *ev_closed = true;
+        return;
+    };
+    loop {
+        match rx.try_recv() {
+            Ok(env) => {
+                if should_deliver_event(schema_version, &env.event) {
+                    push_coalesced_staged(staged_events, env, cid_ev);
+                }
+            }
+            Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                tracing::info_span!("ws.broadcast_lagged", lagged = n as i64).in_scope(|| {});
+                push_coalesced_staged(
+                    staged_events,
+                    Arc::new(BroadcastEnvelope::new(DomainEvent::SyncResetRequired {
+                        core_id: cid_ev.to_string(),
+                        reason: format!("broadcast_lagged:{n}"),
+                    })),
+                    cid_ev,
+                );
+            }
+            Err(broadcast::error::TryRecvError::Closed) => {
+                *ev_closed = true;
+                break;
+            }
+            Err(broadcast::error::TryRecvError::Empty) => break,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_coalesced_batch(
     batch: &mut Vec<OutFrame>,
@@ -1481,6 +1522,13 @@ async fn handle_ws_conn(
             let pace_active = ws_pace_until.is_some();
 
             if !pace_active && remaining_budget > 0 {
+                drain_ev_rx_into_staged(
+                    &mut ev_rx,
+                    &mut ev_closed,
+                    &mut staged_events,
+                    schema_version,
+                    &cid_ev,
+                );
                 if force_staged_event_first && !staged_events.is_empty() {
                     if let Some(env) = staged_events.pop_front() {
                         initial_bytes =
@@ -1518,14 +1566,6 @@ async fn handle_ws_conn(
                     };
                     initial_bytes = initial_bytes.saturating_add(approx_event_bytes(&env.event));
                     batch.push(OutFrame::Event(env));
-                }
-                if !staged_events.is_empty()
-                    && !batch.is_empty()
-                    && !batch.iter().any(|f| matches!(f, OutFrame::Event(_)))
-                {
-                    // A large (>=256 KiB) or single-slot RPC reply consumed this opportunity;
-                    // guarantee the staged event goes first in the next batch.
-                    force_staged_event_first = true;
                 }
             }
 
@@ -1669,12 +1709,22 @@ async fn handle_ws_conn(
                     None,
                     remaining_budget,
                 );
+                drain_ev_rx_into_staged(
+                    &mut ev_rx,
+                    &mut ev_closed,
+                    &mut staged_events,
+                    schema_version,
+                    &cid_ev,
+                );
 
                 let frames = batch.len();
                 let events_count = batch
                     .iter()
                     .filter(|f| matches!(f, OutFrame::Event(_)))
                     .count() as i64;
+                if events_count == 0 && !staged_events.is_empty() {
+                    force_staged_event_first = true;
+                }
 
                 let send_ok = if events_count > 0 {
                     let send_span = tracing::info_span!(
@@ -3393,6 +3443,98 @@ mod tests {
         assert!(
             ev_idx < second_rpc_idx,
             "staged event must preempt second >=256KiB RPC batch: {received:?}"
+        );
+
+        let _ = ws.close(None).await;
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn ws_server_fresh_broadcast_never_starves_behind_large_rpc_backlog() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let tok = "ws-fresh-bcast-secret".to_string();
+        let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let hub_srv = Arc::clone(&hub);
+        let tok_srv = tok.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_ws_conn(hub_srv, stream, tok_srv, slots).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        let hello = json!({
+            "type": "hello",
+            "id": "hw-fresh",
+            "token": tok,
+            "client": {
+                "kind": "herdr-app",
+                "name": "ws-fresh-test",
+                "version": "0.2.0",
+                "schema_version": 2,
+                "subscribe_events": true
+            }
+        });
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+
+        // With NO cooldown and an empty staged_events queue, enqueue two >=260 KiB RPC replies
+        // AND a fresh broadcast in hub.events so the writer must check ev_rx before letting
+        // large replies consume MAX_BATCH_BYTES forever.
+        let core_id = hub.local_core_id().await;
+        let big_pad = "y".repeat(260 * 1024);
+        for i in 1..=2 {
+            let req = json!({
+                "type": "req",
+                "id": format!("huge-{i}-{big_pad}"),
+                "method": "__fresh_probe__",
+                "params": {}
+            });
+            ws.feed(Message::Text(req.to_string().into()))
+                .await
+                .unwrap();
+        }
+        ws.flush().await.unwrap();
+        let _ = hub.events.send(DomainEvent::SyncResetRequired {
+            core_id,
+            reason: "fresh_must_not_starve".into(),
+        });
+
+        let mut received = Vec::new();
+        while received.len() < 3 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Message::Text(txt) = msg {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "event" {
+                    received.push(v["event"].as_str().unwrap_or("").to_string());
+                } else if v["type"] == "res" {
+                    let id = v["id"].as_str().unwrap_or("");
+                    received.push(format!("res:{}", &id[..6.min(id.len())]));
+                }
+            }
+        }
+        let ev_idx = received
+            .iter()
+            .position(|x| x == "sync.reset_required")
+            .expect("sync.reset_required missing");
+        let second_rpc_idx = received
+            .iter()
+            .position(|x| x == "res:huge-2")
+            .expect("second huge RPC missing");
+        assert!(
+            ev_idx < second_rpc_idx,
+            "fresh broadcast must preempt second >=256KiB RPC batch even when staged_events began empty: {received:?}"
         );
 
         let _ = ws.close(None).await;

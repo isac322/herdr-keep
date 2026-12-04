@@ -1395,6 +1395,9 @@ pub async fn reconcile_local_with_forest(
         let now = now_ms();
         let start_write_epoch = store.write_epoch();
         let snap = core_client.snapshot().await;
+        if snap.connected {
+            flush_deferred_orphan_cleanups(core_client).await;
+        }
         if snap.connected && !state.did_startup_reclaim {
             state.did_startup_reclaim = true;
             let reclaim_tids = store.take_startup_reclaim_terminals();
@@ -3465,6 +3468,7 @@ async fn cleanup_spawned_after_doc_update_err(
     if spawned_tids.is_empty() {
         return;
     }
+    let snap = core_client.snapshot().await;
     match err {
         crate::core_client::DocUpdateError::Definitive(_) => {
             match core_client.referenced_doc_terminals_with_version().await {
@@ -3475,14 +3479,21 @@ async fn cleanup_spawned_after_doc_update_err(
                         .cloned()
                         .collect();
                     if !orphaned.is_empty() {
-                        kill_and_rm_terminals(core_client, None, &orphaned).await;
+                        kill_and_rm_terminals(core_client, Some(&snap), &orphaned).await;
                     }
                 }
                 Err(doc_err) => {
                     tracing::warn!(
                         tab_id,
                         %doc_err,
-                        "deferring cleanup of spawned terminals after doc.set error because authoritative doc could not be read"
+                        "retaining spawned terminals for retry because authoritative doc could not be read"
+                    );
+                    core_client.record_deferred_orphan_cleanup(
+                        crate::core_client::DeferredOrphanCleanup {
+                            min_version: None,
+                            core_id: snap.core_id.clone(),
+                            tids: spawned_tids.to_vec(),
+                        },
                     );
                 }
             }
@@ -3497,26 +3508,86 @@ async fn cleanup_spawned_after_doc_update_err(
                     .cloned()
                     .collect();
                 if !orphaned.is_empty() {
-                    kill_and_rm_terminals(core_client, None, &orphaned).await;
+                    kill_and_rm_terminals(core_client, Some(&snap), &orphaned).await;
                 }
             }
-            Ok((observed_ver, _)) => {
-                tracing::warn!(
-                    tab_id,
-                    pre_write_version,
-                    ?observed_ver,
-                    "deferring cleanup of spawned terminals after uncertain doc.set because Core has not moved past pre_write_version"
-                );
+            Ok((observed_ver, referenced)) => {
+                let remaining: Vec<String> = spawned_tids
+                    .iter()
+                    .filter(|tid| !referenced.contains(tid.as_str()))
+                    .cloned()
+                    .collect();
+                if !remaining.is_empty() {
+                    tracing::warn!(
+                        tab_id,
+                        pre_write_version,
+                        ?observed_ver,
+                        "retaining spawned terminals for retry until Core advances past pre_write_version"
+                    );
+                    core_client.record_deferred_orphan_cleanup(
+                        crate::core_client::DeferredOrphanCleanup {
+                            min_version: Some(*pre_write_version),
+                            core_id: snap.core_id.clone(),
+                            tids: remaining,
+                        },
+                    );
+                }
             }
             Err(doc_err) => {
                 tracing::warn!(
                     tab_id,
                     pre_write_version,
                     %doc_err,
-                    "deferring cleanup of spawned terminals after uncertain doc.set because authoritative doc could not be read"
+                    "retaining spawned terminals for retry because authoritative doc could not be read"
+                );
+                core_client.record_deferred_orphan_cleanup(
+                    crate::core_client::DeferredOrphanCleanup {
+                        min_version: Some(*pre_write_version),
+                        core_id: snap.core_id.clone(),
+                        tids: spawned_tids.to_vec(),
+                    },
                 );
             }
         },
+    }
+}
+
+async fn flush_deferred_orphan_cleanups(core_client: &CoreClient) {
+    if !core_client.has_pending_orphan_cleanups() {
+        return;
+    }
+    let entries = core_client.take_pending_orphan_cleanups();
+    if entries.is_empty() {
+        return;
+    }
+    let snap = core_client.snapshot().await;
+    let Ok((observed_ver, referenced)) = core_client.referenced_doc_terminals_with_version().await
+    else {
+        for entry in entries {
+            core_client.record_deferred_orphan_cleanup(entry);
+        }
+        return;
+    };
+    for mut entry in entries {
+        if entry.core_id.is_some() && snap.core_id.is_some() && entry.core_id != snap.core_id {
+            continue;
+        }
+        entry.tids.retain(|tid| {
+            !referenced.contains(tid.as_str())
+                && (!snap.connected || snap.terminals.contains_key(tid))
+        });
+        if entry.tids.is_empty() {
+            continue;
+        }
+        let version_definitive = match entry.min_version {
+            None => true,
+            Some(min_ver) => observed_ver.is_some_and(|v| v > min_ver),
+        };
+        if version_definitive {
+            kill_and_rm_terminals(core_client, Some(&snap), &entry.tids).await;
+        } else {
+            core_client.record_deferred_orphan_cleanup(entry);
+        }
     }
 }
 
@@ -7685,12 +7756,82 @@ mod tests {
             "spawned terminal must not be killed while version <= pre_write_version"
         );
 
-        // Once Core advances to version == 2 without referencing t-spawn-unc, cleanup runs.
-        mock.state.lock().unwrap().doc_version = 2;
+        // Readback still at pre_write_version == 1 -> cleanup must defer and retain IDs for retry.
         cleanup_spawned_after_doc_update_err(&core_client, "tb-unc", &spawned, &err).await;
+        assert!(
+            core_client.has_pending_orphan_cleanups(),
+            "deferred terminal IDs must be retained for retry"
+        );
+        assert!(
+            mock.state
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key("t-spawn-unc"),
+            "spawned terminal must not be killed while version <= pre_write_version"
+        );
+
+        // Retrying flush while version is still 1 keeps the terminal alive and queued.
+        flush_deferred_orphan_cleanups(&core_client).await;
+        assert!(core_client.has_pending_orphan_cleanups());
+        assert!(mock
+            .state
+            .lock()
+            .unwrap()
+            .terminals
+            .contains_key("t-spawn-unc"));
+
+        // Once Core advances to version == 2 without referencing t-spawn-unc, deferred flush cleans it up.
+        mock.state.lock().unwrap().doc_version = 2;
+        flush_deferred_orphan_cleanups(&core_client).await;
+        assert!(!core_client.has_pending_orphan_cleanups());
         assert!(
             !mock.state.lock().unwrap().terminals.contains_key("t-spawn-unc"),
             "orphan spawned terminal should be cleaned up once version advances past pre_write_version"
+        );
+
+        // If a deferred terminal IS referenced in the doc once Core advances, retry drops without killing it.
+        mock.state.lock().unwrap().terminals.insert(
+            "t-spawn-kept".into(),
+            json!({
+                "address": "t-spawn-kept",
+                "status": "idle",
+                "term_state": "running",
+                "title": "claude",
+                "cwd": "/tmp"
+            }),
+        );
+        mock.state.lock().unwrap().doc_version = 2;
+        core_client.record_deferred_orphan_cleanup(crate::core_client::DeferredOrphanCleanup {
+            min_version: Some(2),
+            core_id: None,
+            tids: vec!["t-spawn-kept".into()],
+        });
+        {
+            let mut g = mock.state.lock().unwrap();
+            g.doc = json!({
+                "spaces": [{
+                    "id": "sp-1",
+                    "name": "s",
+                    "folder": "/tmp",
+                    "tabs": [{
+                        "id": "tb-kept",
+                        "title": "t",
+                        "root": { "type": "pane", "id": "p-1", "terminal": "t-spawn-kept" }
+                    }]
+                }]
+            });
+            g.doc_version = 3;
+        }
+        flush_deferred_orphan_cleanups(&core_client).await;
+        assert!(!core_client.has_pending_orphan_cleanups());
+        assert!(
+            mock.state
+                .lock()
+                .unwrap()
+                .terminals
+                .contains_key("t-spawn-kept"),
+            "committed terminal must not be killed by deferred orphan retry"
         );
     }
 }

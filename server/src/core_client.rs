@@ -140,6 +140,21 @@ impl TermBgQueue {
             }
         }
     }
+
+    async fn wait_closed_or_sleep(&self, dur: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + dur;
+        loop {
+            let notified = self.notify.notified();
+            if self.state.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
+        }
+    }
 }
 
 struct TermBgCloseGuard(Arc<TermBgQueue>);
@@ -312,6 +327,13 @@ impl std::fmt::Display for DocSetError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredOrphanCleanup {
+    pub min_version: Option<u64>,
+    pub core_id: Option<String>,
+    pub tids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocUpdateError {
     Definitive(String),
     Uncertain {
@@ -368,6 +390,9 @@ pub struct CoreClient {
     /// replaced wholesale or updated for a terminal so delayed fetches or superseded `refresh_all`
     /// results cannot resurrect stale state.
     terminal_revs: std::sync::Mutex<(u64, u64, HashMap<String, u64>)>,
+    /// Spawned terminals whose layout rollback cleanup was deferred because Core's doc state was
+    /// unavailable or had not yet moved past `pre_write_version`.
+    pending_orphan_cleanups: std::sync::Mutex<Vec<DeferredOrphanCleanup>>,
 }
 
 /// Whether a foreground argv or the words of a shell title (the typed command line, with `;` standing for any
@@ -574,7 +599,38 @@ impl CoreClient {
             push_commands: std::sync::Mutex::new(HashMap::new()),
             last_titles: std::sync::Mutex::new(HashMap::new()),
             terminal_revs: std::sync::Mutex::new((0, 0, HashMap::new())),
+            pending_orphan_cleanups: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn record_deferred_orphan_cleanup(&self, entry: DeferredOrphanCleanup) {
+        if entry.tids.is_empty() {
+            return;
+        }
+        let mut q = self
+            .pending_orphan_cleanups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 64 {
+            q.remove(0);
+        }
+        q.push(entry);
+    }
+
+    pub fn has_pending_orphan_cleanups(&self) -> bool {
+        !self
+            .pending_orphan_cleanups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    pub fn take_pending_orphan_cleanups(&self) -> Vec<DeferredOrphanCleanup> {
+        let mut q = self
+            .pending_orphan_cleanups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
     }
 
     fn bump_terminal_epoch(&self) {
@@ -860,7 +916,7 @@ impl CoreClient {
                         tokio::task::yield_now().await;
                     }
                 } else {
-                    applied_clean = true;
+                    applied_clean = false;
                     break;
                 }
             }
@@ -1477,11 +1533,24 @@ async fn run_terminal_subscription(
     let bg_worker_queue = Arc::clone(&bg_queue);
     let bg_client = Arc::clone(client);
     tokio::spawn(async move {
+        let mut refresh_backoff_ms = 100u64;
         while let Some((need_all, need_machines, fetch_reqs)) = bg_worker_queue.take_next().await {
             if need_all {
-                if let Ok(false) = bg_client.refresh_all_checked().await {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    bg_worker_queue.enqueue_refresh_all();
+                match bg_client.refresh_all_checked().await {
+                    Ok(true) => {
+                        refresh_backoff_ms = 100;
+                    }
+                    Ok(false) | Err(_) => {
+                        let wait_ms = refresh_backoff_ms;
+                        refresh_backoff_ms = (refresh_backoff_ms * 2).min(5_000);
+                        if bg_worker_queue
+                            .wait_closed_or_sleep(Duration::from_millis(wait_ms))
+                            .await
+                        {
+                            break;
+                        }
+                        bg_worker_queue.enqueue_refresh_all();
+                    }
                 }
             } else if need_machines {
                 let _ = bg_client.refresh_machines().await;
@@ -4076,6 +4145,69 @@ mod tests {
             "superseded terminal.list must be rejected and retried without restoring removed terminal"
         );
         assert!(list_count.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_all_checked_returns_false_when_terminal_list_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::platform::test_local_endpoint(dir.path(), "fail-termlist.sock");
+        let fail_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_srv = Arc::clone(&fail_list);
+        let mut listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let fail_c = Arc::clone(&fail_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = split_server(stream);
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    while br.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let frame = match method {
+                            "hello" => {
+                                json!({ "id": id, "ok": true, "result": { "core": { "id": "c-tl" } } })
+                            }
+                            "machine.list" => {
+                                json!({ "id": id, "ok": true, "result": { "machines": [] } })
+                            }
+                            "doc.get" => {
+                                json!({ "id": id, "ok": true, "result": { "value": { "spaces": [] }, "version": 1 } })
+                            }
+                            "terminal.list" => {
+                                if fail_c.load(std::sync::atomic::Ordering::Relaxed) {
+                                    json!({ "id": id, "ok": false, "error": { "code": -32000, "message": "temporary list failure" } })
+                                } else {
+                                    json!({ "id": id, "ok": true, "result": { "terminals": [] } })
+                                }
+                            }
+                            _ => json!({ "id": id, "ok": true, "result": {} }),
+                        };
+                        let s = format!("{frame}\n");
+                        if w.write_all(s.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = CoreClient::new(sock_path);
+        assert!(
+            !client.refresh_all_checked().await.unwrap(),
+            "failed terminal.list must report Ok(false) so subscription worker retries"
+        );
+        fail_list.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            client.refresh_all_checked().await.unwrap(),
+            "recovery terminal.list must report Ok(true)"
+        );
         srv.abort();
     }
 }
