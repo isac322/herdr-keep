@@ -3029,6 +3029,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     [`${repo}/plain.txt`]: "no indentation here\n",
     [`${repo}/deref.c`]:
       '/*\n * Doc.\n *\n * More.\n */\nint g; /* inline\n * a\n * b\n */ // see /* not a block\nchar *u = "http://x"; /* real\n * c\n * d\n */\nvoid f(int *ptr) {\n    * ptr = 0;\n}\n',
+    [`${repo}/tmpl.js`]: "const s = `\n/* not a comment\n`;\nfunction f() {\n    return 1;\n}\n",
     [`${repo}/README.md`]: "# Title\n\n![badge](https://example.com/b.svg)\n",
     [`${repo}/huge.md`]: `# Big\n\n${"x".repeat(200001)}`,
     // 70,000 Hangul syllables: under the limit in UTF-16 units, over it in UTF-8 bytes.
@@ -3080,30 +3081,25 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       [`${repo}/README.md`],
       { on: "peer-a" },
     ]);
-    // The daemon lists peers named `local` or `all` from this computer (#41); those rows must not drag.
+    view.machine = null;
+    // While a peer named `local` or `all` exists, the daemon can serve this computer's files under
+    // its name (#41), so no row is a drag source, whatever the listing or workspace says.
+    const savedMachines = host.machines;
     for (const alias of ["local", "all"]) {
-      view.machine = alias;
+      host.machines = [...savedMachines, { name: alias, status: "connected", layout: "ready" }];
       tree = view.render(cx);
       assert.equal(
-        findById(tree, `files-row-${alias}:${repo}/README.md`).node._meta.props.drag_paths,
+        findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
         undefined,
-        `a peer named "${alias}" is listed from this computer, so its rows are not drag sources`
+        `rows are not drag sources while a peer named "${alias}" exists`
       );
     }
-    view.machine = null;
-
-    // Cached local rows stop dragging as soon as the active workspace is a peer named `local`.
-    const savedLoc = view.activeLoc;
-    view.activeLoc = () => ({ cwd: repo, on: "local" });
+    host.machines = savedMachines;
     tree = view.render(cx);
-    assert.equal(
-      findById(tree, `files-row-:${repo}/README.md`).node?._meta.props.drag_paths,
-      undefined,
-      "local rows under a `local`-named peer workspace are not drag sources"
+    assert.ok(
+      findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
+      "drag returns without the alias"
     );
-    await flushAsync();
-    view.activeLoc = savedLoc;
-    await view.loadFiles(null, cx);
 
     // A machine switch publishes the new machine only with its listing, never on the old rows.
     let releaseListing;
@@ -3158,6 +3154,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       view.editorState.calls,
       [["set_tab_size", 4, false]],
       "lines inside /* */ blocks (inline-opened too, quotes respected) are skipped; `* ptr` counts as code"
+    );
+    await view.openPreview("tmpl.js", cx);
+    assert.deepEqual(
+      view.editorState.calls,
+      [["set_tab_size", 4, false]],
+      "a /* inside a multi-line template literal is text"
     );
     await view.openPreview("plain.txt", cx);
 

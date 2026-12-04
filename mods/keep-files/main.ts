@@ -12,6 +12,7 @@ import {
   readTextFile,
   theme,
   run,
+  machines,
   settings as hostSettings,
 } from "herdr";
 import type { FolderWatch } from "herdr";
@@ -81,13 +82,16 @@ function childPath(dir: string, name: string): string {
 }
 
 /**
- * Whether a listing for `machine` really came from that machine. The daemon routes the names
- * `local` and `all` to this computer (#41), so a peer with one of those names gets this
- * computer's files under the peer's name; such rows must not be dragged at all.
+ * Whether dragging file rows into terminals is safe. The daemon routes machines named `local`
+ * or `all` to this computer (#41). While such a peer exists, a listing, a shown terminal, or a
+ * workspace can pair this computer's paths with that peer's name in ways the panel can't see,
+ * so file drag stays off until the routing tells the two apart.
  */
-function listingMatchesMachine(machine: string | null): boolean {
-  const m = (machine || "").trim();
-  return m !== "local" && m !== "all";
+function fileDragSafe(): boolean {
+  return !machines().some((m) => {
+    const name = (m.name || "").trim();
+    return name === "local" || name === "all";
+  });
 }
 
 /** Root identity of a listing. This computer has no name, so a peer literally named `local` gets its own key. */
@@ -116,6 +120,8 @@ function detectIndent(text: string): { size: number; hardTabs: boolean } {
   let spaceLines = 0;
   let prev = 0;
   let inComment = false;
+  // Template literals may span lines; other quotes end with their line.
+  let quote = 0;
   const deltas = new Map<number, number>();
   let start = 0;
   for (let n = 0; n < INDENT_SAMPLE_LINES && start < text.length; n++) {
@@ -127,11 +133,10 @@ function detectIndent(text: string): { size: number; hardTabs: boolean } {
     while (i < end && text[i] === " ") i++;
     const ch = text[i];
     if (i === end || ch === "\r") continue;
-    // Lines that start inside a /* */ block sit wherever the comment style puts them, not on the
-    // code indent. One pass over the line tracks openers and closers, including inline ones.
-    const startsInComment = inComment;
-    // Quotes are tracked per line so a "//" or "/*" inside a string literal is not a delimiter.
-    let quote = 0;
+    // Lines that start inside a /* */ block or a template literal sit wherever that text puts
+    // them, not on the code indent. One pass over the line tracks delimiters outside quotes.
+    if (quote !== 96) quote = 0;
+    const startsInComment = inComment || quote === 96;
     for (let k = i; k < end; k++) {
       const a = text.charCodeAt(k);
       const b = text.charCodeAt(k + 1);
@@ -713,7 +718,7 @@ export default class KeepFiles extends View {
                             h_flex()
                               // The source is part of the identity, so a press on an old row never drags a new listing's path.
                               .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
-                              .when(listingMatchesMachine(this.machine) && listingMatchesMachine(on), (el) =>
+                              .when(fileDragSafe(), (el) =>
                                 el.drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
                               )
                               .w_full()
