@@ -47,8 +47,8 @@ export default class KeepDiff extends View {
   watchedRoot!: string | null;
   watcher!: FolderWatch | null;
   watchGen!: number;
-  pendingReload!: string | null;
-  reloadKey!: string | null;
+  pendingReload!: boolean;
+  reloadTimer!: object | null;
   collapsed!: { files: boolean; diff: boolean };
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -67,8 +67,8 @@ export default class KeepDiff extends View {
     this.watchedRoot = null;
     this.watcher = null;
     this.watchGen = 0;
-    this.pendingReload = null;
-    this.reloadKey = null;
+    this.pendingReload = false;
+    this.reloadTimer = null;
     this.collapsed = { files: false, diff: false };
   }
 
@@ -86,39 +86,36 @@ export default class KeepDiff extends View {
     this.watchedRoot = null;
   }
 
-  /** The location on screen; held reloads belong to it, not to a watch that may stop. */
-  shownKey(): string {
-    return this.diffLocKey(this.cwd, this.machine) || "";
+  /** Leaving a location drops the reload held or queued for it; its next visit loads fresh. */
+  leaveLocation(): void {
+    this.pendingReload = false;
+    this.reloadTimer = null;
   }
 
   /** Refreshes after the watch debounce, so changes that land meanwhile share one git run. */
   queueReload(): void {
-    const key = this.shownKey();
-    if (this.reloadKey === key) return;
-    this.reloadKey = key;
+    if (this.reloadTimer) return;
+    const timer = {};
+    this.reloadTimer = timer;
     this._scope?.spawn(async (c2, isClosed) => {
       await c2.sleep(250);
-      if (this.reloadKey === key) this.reloadKey = null;
-      if (isClosed() || this.shownKey() !== key) return;
+      // Superseded, or the location it was queued for was left.
+      if (this.reloadTimer !== timer || isClosed()) return;
+      this.reloadTimer = null;
       if (!isWindowVisible() || this._loader.loading) {
         // Hidden: render refreshes once the window shows. Loading: that fetch may predate the change.
-        this.pendingReload = key;
+        this.pendingReload = true;
         return;
       }
       // Consumed as the request starts: a change landing during it holds a follow-up.
-      this.pendingReload = null;
+      this.pendingReload = false;
       await this.refresh(c2);
     });
   }
 
   /** Runs a refresh held back while hidden or loading, once the window shows and the panel is idle. */
   resumePendingReload(): void {
-    if (this.pendingReload === null) return;
-    if (this.pendingReload !== this.shownKey()) {
-      this.pendingReload = null;
-      return;
-    }
-    if (!this._loader.loading && isWindowVisible()) this.queueReload();
+    if (this.pendingReload && !this._loader.loading && isWindowVisible()) this.queueReload();
   }
 
   ensureWatch(root: string, on: string | null, _cx: KeepCx): void {
@@ -141,7 +138,7 @@ export default class KeepDiff extends View {
           // Nobody sees the panel: skip git but keep waiting, so the folder's queued changes keep
           // draining here. The window showing again re-renders this mod, which refreshes once.
           if (isWindowVisible()) this.queueReload();
-          else this.pendingReload = this.shownKey();
+          else this.pendingReload = true;
         }
       } catch {
         if (!isClosed() && this.watchGen === gen) this.stopWatch();
@@ -186,6 +183,7 @@ export default class KeepDiff extends View {
     this.machine = on ?? null;
     this.clearDiffData();
     this.stopWatch();
+    this.leaveLocation();
     return true;
   }
 
@@ -198,6 +196,7 @@ export default class KeepDiff extends View {
       this.machine = on ?? null;
       this.clearDiffData();
       this.stopWatch();
+      this.leaveLocation();
       if (!this._closed) cx?.notify();
       return;
     }
@@ -307,7 +306,7 @@ export default class KeepDiff extends View {
     const triggerKey = `${targetLocKey || "none"}::${tabState}`;
     if ((!this.wasVisible || triggerKey !== this.lastTriggerKey) && !checking()) {
       this.wasVisible = true;
-      this.pendingReload = null;
+      this.pendingReload = false;
       this.lastTriggerKey = triggerKey;
       this._scope?.spawn(async (c2) => {
         await this.refresh(c2);

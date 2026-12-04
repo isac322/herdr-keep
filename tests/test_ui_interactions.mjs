@@ -8970,6 +8970,35 @@ for (const { view, props: p } of activeViews) {
         await settle();
         assert.equal(calls.files, beforeThird + 2, `${name}: the new folder's change still relists`);
         assert.equal(calls.filesCwd, "/tmp/alpha/third", `${name}: the relist targets the new folder`);
+
+        // Leaving a folder and coming back drops the debounce queued on the first visit.
+        host.watches.at(-1).fire(["third.ts"]);
+        await new Promise((r) => setTimeout(r, 20));
+        const beforeRevisit = calls.files;
+        await view.loadFiles("/tmp/alpha/other", cx);
+        await view.loadFiles("/tmp/alpha/third", cx);
+        await settle();
+        assert.equal(calls.files, beforeRevisit + 2, `${name}: a left visit's debounce sends nothing`);
+
+        // Focus moving to another workspace before the restore relist runs lists the new root instead.
+        host.window = { ...savedWinVis, visible: false };
+        host.watches.at(-1).fire(["third.ts"]);
+        await settle();
+        host.window = { ...savedWinVis, visible: true };
+        view.render(cx);
+        const beforeFocus = calls.files;
+        const savedPanesFocus = host.panes;
+        host.panes = host.panes.map((p) => (p.pane === "p1" ? { ...p, cwd: "/tmp/beta" } : p));
+        try {
+          await settle();
+          view.render(cx);
+          await settle();
+          assert.equal(view.cwd, "/tmp/beta", `${name}: focus on another root shows that root`);
+          assert.equal(calls.files, beforeFocus + 1, `${name}: only the new root is listed`);
+          assert.equal(calls.filesCwd, "/tmp/beta", `${name}: no relist of the folder left behind`);
+        } finally {
+          host.panes = savedPanesFocus;
+        }
       }
     } finally {
       view.close();
