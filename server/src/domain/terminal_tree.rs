@@ -168,7 +168,10 @@ pub fn resolve_root_tab_static(
             return None;
         }
         if let Some(pane) = pane_by_term.get(cur_addr) {
-            if live_tab_space.contains_key(&pane.tab) {
+            if live_tab_space
+                .get(&pane.tab)
+                .is_some_and(|(sp_id, _)| sp_id == &pane.space)
+            {
                 return Some((pane.tab.clone(), depth));
             }
             return None;
@@ -179,7 +182,11 @@ pub fn resolve_root_tab_static(
             continue;
         }
         if let Some(tab_lbl) = term.labels.get("herdr.tab") {
-            if live_tab_space.contains_key(tab_lbl) {
+            if live_tab_space.get(tab_lbl).is_some_and(|(sp_id, _)| {
+                term.labels
+                    .get("herdr.space")
+                    .is_none_or(|lbl_sp| lbl_sp == sp_id)
+            }) {
                 return Some((tab_lbl.clone(), depth));
             }
         }
@@ -196,7 +203,8 @@ type SnapshotTabMaps<'a> = (
 fn collect_snapshot_maps(snap: &CoreSnapshot) -> SnapshotTabMaps<'_> {
     let mut live_tab_space = HashMap::new();
     for sp in &snap.spaces {
-        if sp.machine.is_some() {
+        if sp.machine.is_some() || crate::workers::reconciler::tab_machine_prefix(&sp.id).is_some()
+        {
             continue;
         }
         for tab in &sp.tabs {
@@ -492,6 +500,12 @@ impl LiveTerminalForest {
 
         // Track detached tabs whose lead terminal still has `parent` pointing to another live tab.
         for p in &snap.panes {
+            if !live_tab_space
+                .get(&p.tab)
+                .is_some_and(|(sp_id, _)| sp_id == &p.space)
+            {
+                continue;
+            }
             let Some(ref tid) = p.terminal else {
                 continue;
             };
