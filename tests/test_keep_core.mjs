@@ -523,6 +523,58 @@ const t0 = 1_700_000_000_000;
   assert.equal(core.formatStatusAge(t0 - 59_000, t0), "");
   assert.equal(core.formatStatusAge(t0 - 240_000, t0), "4m");
   assert.equal(core.formatStatusAge(t0 - 2 * 3_600_000, t0), "2h");
+
+  // Core keeps since when a blocked report only switches kind, so the switched status reads as undated.
+  const blockedAs = (tabId, kind, since) =>
+    core.classifyThread(
+      mkTab({ id: tabId }),
+      mkSpace(),
+      { id: tabId, lastStatus: "blocked", settled: false },
+      baseSettings,
+      baseSt,
+      [{ ...pane("a", "blocked"), tab: tabId }],
+      termsOf(["a", "blocked", { report: { app: "claude", state: "blocked", kind } }]),
+      t0,
+      agentsOf(["a", "blocked", since])
+    );
+  assert.equal(blockedAs("tb-kind", "permission", t0 - 600_000).statusSince, t0 - 600_000);
+  const switched = blockedAs("tb-kind", "question", t0 - 600_000);
+  assert.equal(switched.badge?.id, "awaiting_input");
+  assert.equal(switched.statusSince, null, "a kind switch under the same since is not dated by the old wait");
+  assert.equal(blockedAs("tb-kind", "question", t0 - 600_000).statusSince, null, "and stays undated");
+  assert.equal(
+    blockedAs("tb-kind", "question", t0 - 30_000).statusSince,
+    t0 - 30_000,
+    "a new raw state dates the thread again"
+  );
+
+  // An unread mark over an idle agent shows Completed; the idle time is not when it completed.
+  const unreadIdle = core.classifyThread(
+    mkTab({ id: "tb-unread", active: false }),
+    mkSpace(),
+    { id: "tb-unread", lastStatus: "idle", settled: false, unread: true },
+    baseSettings,
+    baseSt,
+    [{ ...pane("a", "idle"), tab: "tb-unread" }],
+    termsOf(["a", "idle"]),
+    t0,
+    agentsOf(["a", "idle", t0 - 120_000])
+  );
+  assert.equal(unreadIdle.badge?.id, "completed");
+  assert.equal(core.threadStateSince(unreadIdle), null, "a synthetic Completed badge is undated");
+  const done = core.classifyThread(
+    mkTab({ id: "tb-done", active: false }),
+    mkSpace(),
+    { id: "tb-done", lastStatus: "done", settled: false },
+    baseSettings,
+    baseSt,
+    [{ ...pane("a", "done"), tab: "tb-done" }],
+    termsOf(["a", "done"]),
+    t0,
+    agentsOf(["a", "done", t0 - 120_000])
+  );
+  assert.equal(done.badge?.id, "completed");
+  assert.equal(core.threadStateSince(done), t0 - 120_000, "a live Completed state keeps its time");
 }
 
 // 2. settled -> working (frame-0 instant auto-unsettle)

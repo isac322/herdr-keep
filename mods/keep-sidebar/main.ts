@@ -196,6 +196,8 @@ export default class KeepSidebar extends View {
   hoveredRow!: string | null;
   workTickScheduled!: boolean;
   _cancelWorkTick!: (() => void) | null;
+  _workTickAt!: number;
+  _waitingRows!: ClassifiedThread[];
   _filterPress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _snoozePress!: ReturnType<typeof capturePopupTriggerPress> | null;
   _projMenuPress!: ReturnType<typeof capturePopupTriggerPress> | null;
@@ -271,6 +273,8 @@ export default class KeepSidebar extends View {
     this.searchQuery = "";
     this.workTickScheduled = false;
     this._cancelWorkTick = null;
+    this._workTickAt = 0;
+    this._waitingRows = [];
     this._filterPress = null;
     this._snoozePress = null;
     this._modelCache = null;
@@ -407,9 +411,7 @@ export default class KeepSidebar extends View {
   }
 
   close() {
-    this._cancelWorkTick?.();
-    this._cancelWorkTick = null;
-    this.workTickScheduled = false;
+    this.cancelWorkTick();
     this._scope?.close();
     this._scope = null;
     this.search?.release();
@@ -441,17 +443,12 @@ export default class KeepSidebar extends View {
   }
 
   /** One tick for live row durations: every second while a working time still shows seconds, else at the
-   *  next whole minute of any waiting badge (or 15s for long runs). */
+   *  next whole minute of any shown wait age (or 15s for long runs). */
   syncWorkingTimer(workingItems: ClassifiedThread[], waitingItems: ClassifiedThread[], now: number, cx: Context) {
     if (checking() || this._closed || (workingItems.length === 0 && waitingItems.length === 0)) {
-      if (this.workTickScheduled) {
-        this._cancelWorkTick?.();
-        this._cancelWorkTick = null;
-        this.workTickScheduled = false;
-      }
+      this.cancelWorkTick();
       return;
     }
-    if (this.workTickScheduled) return;
     let delay = 60000;
     if (workingItems.length > 0) {
       const anyShowsSeconds = workingItems.some((item) => Math.max(0, now - item.workingSince) < 3600000);
@@ -461,7 +458,13 @@ export default class KeepSidebar extends View {
     for (const item of waitingItems) {
       delay = Math.min(delay, Math.max(120, 60000 - (Math.max(0, now - item.statusSince) % 60000) + 25));
     }
+    const at = now + delay;
+    // A pending tick that fires in time stays; a later one (armed for a wait age before a row started
+    // working) is replaced so the working seconds keep counting.
+    if (this.workTickScheduled && this._workTickAt <= at + 50) return;
+    this.cancelWorkTick();
     this.workTickScheduled = true;
+    this._workTickAt = at;
     this._cancelWorkTick =
       this._scope?.after(
         delay,
@@ -473,6 +476,12 @@ export default class KeepSidebar extends View {
         },
         cx
       ) ?? null;
+  }
+
+  cancelWorkTick() {
+    this._cancelWorkTick?.();
+    this._cancelWorkTick = null;
+    this.workTickScheduled = false;
   }
 
   toggleSection(key: string) {
@@ -1104,6 +1113,8 @@ export default class KeepSidebar extends View {
     } else if (item.badge && item.badge.id !== "sleeping") {
       const needsYouSlot = (icon: string, color: Color, label: string) => {
         const waitAge = formatStatusAge(item.statusSince, now);
+        // Only a wait age this render can show (not a motion ghost) keeps the minute tick alive.
+        if (!inert && item.statusSince) this._waitingRows.push(item);
         return h_flex()
           .h(20)
           .gap(4)
@@ -1673,6 +1684,7 @@ export default class KeepSidebar extends View {
       return div();
     }
 
+    this._waitingRows = [];
     const s = getSettings();
     const st = getState();
     const allSpaces = spaces();
@@ -1970,16 +1982,9 @@ export default class KeepSidebar extends View {
       filterName,
     } = model;
     this._lastSearchFirstMatch = searchMatches[0] || null;
-    const liveRows = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows];
-    const activeWorkingItems = liveRows.filter((i) => i.isWorkingNow && i.workingSince);
-    // Rows whose needs-you badge shows how long it has waited (see needsYouSlot).
-    const waitingItems = liveRows.filter(
-      (i) =>
-        !i.isWorkingNow &&
-        i.statusSince &&
-        ["pending_approval", "awaiting_input", "plan_ready", "failed"].includes(i.badge?.id)
+    const activeWorkingItems = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows].filter(
+      (i) => i.isWorkingNow && i.workingSince
     );
-    this.syncWorkingTimer(activeWorkingItems, waitingItems, now, cx);
 
     const shortcut = buildShortcutMap();
     const secCollapsed = (k: string) => isSectionCollapsed(st, k);
@@ -2676,7 +2681,7 @@ export default class KeepSidebar extends View {
       if (tp) run("pane.focus", { pane: tp });
     };
 
-    return div()
+    const tree = div()
       .id("keep-sidebar-root")
       .size_full()
       .track_focus(this.handle!)
@@ -3149,5 +3154,7 @@ export default class KeepSidebar extends View {
             )
           )
       );
+    this.syncWorkingTimer(activeWorkingItems, this._waitingRows, now, cx);
+    return tree;
   }
 }

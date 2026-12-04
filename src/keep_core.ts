@@ -5156,11 +5156,32 @@ export function formatStatusAge(since: number | null | undefined, nowMs = Date.n
   return formatRelativeAge(since, "relative", nowMs);
 }
 
+// Herdr Core moves AgentInfo.since only when an agent's raw state changes, not when a blocked report
+// switches kind (permission -> question -> plan). Remember which status each time dated, per thread, so a
+// switch to another status under the same time reads as undated instead of inheriting the older wait.
+const _datedStatus = new Map<string, { status: string; since: number }>();
+
+export function datedStatusSince(
+  id: string | null | undefined,
+  status: string | null,
+  since: number | null
+): number | null {
+  if (!id || !status || since == null) return since;
+  const seen = _datedStatus.get(id);
+  if (seen && seen.since === since && seen.status !== status) return null;
+  if (!seen && _datedStatus.size >= 512) _datedStatus.clear();
+  _datedStatus.set(id, { status, since });
+  return since;
+}
+
 /** When the thread entered the state its badge shows: the run start while working, else the deciding
  *  agent's AgentInfo.since. Null when unknown (herdr-app before 0.1.19, sleeping or tab-only status). */
 export function threadStateSince(item: ClassifiedThread | null | undefined): number | null {
   if (!item?.badge) return null;
-  return (item.badge.id === "working" ? item.workingSince : item.statusSince) || null;
+  if (item.badge.id === "working") return item.workingSince || null;
+  // An unread mark can show Completed over an idle agent; that time dates the idle state, not a completion.
+  if (item.badge.id === "completed" && item.liveStatus !== "completed") return null;
+  return item.statusSince || null;
 }
 
 export function formatTimeLeft(ms: number): string {
@@ -7324,7 +7345,7 @@ export function classifyThread(
     status: liveStatus,
     agentKind: liveAgent,
     maxTurn,
-    since: statusSince,
+    since: reportedSince,
   } = pickHighestStatus(panesOfTab, termMap, agentMap, tab);
   const statusKind = meta?.statusKind || null;
   if (liveStatus === "pending_approval" && (statusKind === "question" || statusKind === "awaiting_input")) {
@@ -7337,6 +7358,7 @@ export function classifyThread(
           : "pending_approval"
         : meta.lastStatus;
   }
+  const statusSince = datedStatusSince(tab?.id || meta?.id, liveStatus, reportedSince);
 
   const snapValidAgent = meta?.snapshot?.agent && meta.snapshot.agent !== "shell" ? meta.snapshot.agent : null;
   const liveValidAgent = liveAgent && liveAgent !== "shell" ? liveAgent : null;
