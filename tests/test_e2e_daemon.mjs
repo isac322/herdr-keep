@@ -55,7 +55,7 @@ function startMockCore(sockPath, state = {}) {
   const subscribed = new Set();
   let nextSeq = 1;
   let docVersion = Number(state.docVersion) || 1;
-  let docValue = state.docValue || { spaces, panes, layout: {} };
+  let docValue = state.docValue === undefined ? { spaces, panes, layout: {} } : state.docValue;
   let nextTermSeq = 1;
 
   const emit = (method, params = {}) => {
@@ -83,6 +83,11 @@ function startMockCore(sockPath, state = {}) {
         const line = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 1);
         if (!line) continue;
+        if (subscribed.has(sock)) {
+          // Match herdr-core 0.1.23: once events.subscribe completes on a socket,
+          // that connection is push-only and ignores subsequent RPC requests.
+          continue;
+        }
         let msg;
         try {
           msg = JSON.parse(line);
@@ -108,7 +113,11 @@ function startMockCore(sockPath, state = {}) {
             })),
           };
         } else if (msg.method === "doc.get") {
-          result = { version: docVersion, value: docValue };
+          if (docValue == null) {
+            error = { code: -32004, message: "doc not found" };
+          } else {
+            result = { version: docVersion, value: docValue };
+          }
         } else if (msg.method === "doc.set") {
           const reqVer = msg.params?.version;
           if (reqVer != null && reqVer !== docVersion) {
@@ -187,12 +196,18 @@ function startMockCore(sockPath, state = {}) {
           machines.length = 0;
           machines.push(...nextMachines);
         },
-        setSpaces: (nextSpaces) => {
+        setSpaces: (nextSpaces, { inlineValue = true } = {}) => {
           spaces.length = 0;
           spaces.push(...nextSpaces);
-          docValue = { ...docValue, spaces: nextSpaces };
+          docValue = { ...(docValue || {}), spaces: nextSpaces };
           docVersion += 1;
-          emit("event", { type: "doc", name: "herdr-app", version: docVersion, value: docValue });
+          const ev = { type: "doc", data: { name: "herdr-app", version: docVersion } };
+          if (inlineValue) {
+            ev.name = "herdr-app";
+            ev.version = docVersion;
+            ev.value = docValue;
+          }
+          emit("event", ev);
         },
         setTerminals: (nextTerms) => {
           terminals.length = 0;
@@ -1977,6 +1992,139 @@ try {
       } catch {}
       try {
         fs.rmSync(qaTmp, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // E2E-20 (#31): Cold start with missing herdr-app doc picks up initial spaces & busy-child settle confirm
+  // -------------------------------------------------------------------------
+  {
+    const coldTmp = fs.mkdtempSync(path.join(shortTmpBase, "hk-i31-"));
+    const coldProj = path.join(coldTmp, "proj");
+    const coldHome = path.join(coldTmp, "home");
+    const coldAppHome = path.join(coldTmp, "app");
+    const coldStateDir = path.join(coldTmp, "state");
+    const coldSock = makeCoreSock(coldTmp, "core-cold");
+    fs.mkdirSync(coldProj, { recursive: true });
+    fs.mkdirSync(coldHome, { recursive: true });
+    fs.mkdirSync(coldAppHome, { recursive: true });
+    fs.mkdirSync(coldStateDir, { recursive: true });
+    const coldWsPath = path.join(coldStateDir, "ws.json");
+    const coldEnv = {
+      ...process.env,
+      HOME: coldHome,
+      HERDR_CORE_SOCK: coldSock,
+      HERDR_APP_HOME: coldAppHome,
+      HERDR_KEEPD_STATE_DIR: coldStateDir,
+      RUST_LOG: "error",
+    };
+    let coldCore = null;
+    let cCold = null;
+    try {
+      // Core starts with NO herdr-app doc (doc not found) and NO terminals, as on a real cold start.
+      coldCore = await startMockCore(coldSock, {
+        coreId: "core-i31-cold",
+        cwd: coldProj,
+        docVersion: 0,
+        docValue: null,
+        terminals: [],
+      });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: coldEnv, timeout: 20000 });
+      await waitForFile(coldWsPath);
+      const sdkCold = loadSdkClient(coldHome, { noTimers: true });
+      cCold = new sdkCold.KeepClient({
+        subscribeEvents: true,
+        autoReconnect: false,
+        clientKind: "herdr-app",
+        clientName: "cold-v2",
+        readWsConfig: async () => JSON.parse(await fsp.readFile(coldWsPath, "utf8")),
+        timerProvider: {
+          sleep: (ms) =>
+            new Promise((resolve) => {
+              const t = setTimeout(resolve, Math.max(0, Number(ms) || 0));
+              t.unref?.();
+            }),
+        },
+      });
+      await cCold.connect({ timeoutMs: 5000 });
+      const initSnap = await cCold.getSnapshot(null);
+      const initLocal = initSnap.machines[initSnap.local_core_id];
+      assert.equal(Object.keys(initLocal?.threads || {}).length, 0);
+
+      // Simulate herdr-app creating a tab + parent terminal + working child, and Core emitting a valueless doc event.
+      const pTerm = { address: "t-cp1", pid: 301, cwd: coldProj, status: "idle", state: "live", agent: "claude" };
+      const cTerm = {
+        address: "t-cc1",
+        parent: "t-cp1",
+        pid: 302,
+        cwd: coldProj,
+        status: "working",
+        state: "live",
+        agent: "codex",
+      };
+      coldCore.setTerminals([pTerm, cTerm]);
+      coldCore.emit("event", { type: "created", terminal: "t-cp1", data: { record: pTerm } });
+      coldCore.emit("event", { type: "created", terminal: "t-cc1", data: { record: cTerm } });
+      coldCore.setSpaces(
+        [
+          {
+            id: "sp-cold",
+            name: "Cold",
+            folder: coldProj,
+            tabs: [
+              {
+                id: "tb-cold",
+                name: "ColdParent",
+                active: true,
+                root: {
+                  type: "row",
+                  id: "tb-cold",
+                  children: [{ id: "p-cold", type: "block", content: { terminal: "t-cp1" } }],
+                },
+              },
+            ],
+          },
+        ],
+        { inlineValue: false }
+      );
+
+      // Must populate threads and liveViews within 2.5s WITHOUT restarting herdr-keepd.
+      const dl = Date.now() + 2500;
+      let localCold = null;
+      while (Date.now() < dl) {
+        const s = await cCold.getSnapshot(null);
+        localCold = s.machines[s.local_core_id];
+        if (
+          localCold?.threads?.["tb-cold"] &&
+          localCold?.liveViews?.["tb-cold"]?.guards?.settleNeedsCascadeConfirm === true
+        ) {
+          break;
+        }
+        await sleep(50);
+      }
+      assert.ok(
+        localCold?.threads?.["tb-cold"],
+        "E2E-20: cold-start herdr-keepd picks up initial tab without daemon restart"
+      );
+      assert.equal(
+        localCold?.liveViews?.["tb-cold"]?.guards?.settleNeedsCascadeConfirm,
+        true,
+        "E2E-20: liveViews reports settleNeedsCascadeConfirm=true for live working child"
+      );
+      console.log("PASS E2E-20 (#31): cold-start doc sync picks up initial tabs & busy child without restart");
+    } finally {
+      try {
+        await cCold?.disconnect();
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env: coldEnv, timeout: 20000 });
+      } catch {}
+      try {
+        await coldCore?.close();
+      } catch {}
+      try {
+        fs.rmSync(coldTmp, { recursive: true, force: true });
       } catch {}
     }
   }

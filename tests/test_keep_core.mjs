@@ -6073,3 +6073,133 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "PASS Part Q: TCP NDJSON chunk UTF-8/EINTR/hb/slot_id/fallback, WS<=4 RPC slot timeout, stateRev & buffering fixes"
   );
 }
+
+// ---------------------------------------------------------------------------
+// Part R: Settle & archive guards fall back to Core panes()/terminals() when Keep state is empty/stale
+// ---------------------------------------------------------------------------
+{
+  // R-1: Empty keepState.threads & liveViews with live working/blocked/grandchild children
+  resetHost({ agentStatus: "idle", metaOverride: { title: "ColdParent", lastStatus: "idle" } });
+  core.mutateState((d) => {
+    d.threads = {};
+    d.liveViews = {};
+  });
+  host.spaces = [
+    {
+      id: "sp1",
+      name: "Cold",
+      folder: "/tmp/repo",
+      machine: null,
+      tabs: [{ id: "tb1", name: "ColdParent", active: true }],
+    },
+    {
+      id: "sp-remote",
+      name: "Remote",
+      folder: "/tmp/repo",
+      machine: "qa-peer",
+      tabs: [{ id: "qa-peer/tb1", name: "RemoteParent", active: false }],
+    },
+  ];
+  host.panes = [
+    { pane: "p1", tab: "tb1", terminal: "t1", cwd: "/tmp/repo", status: "idle" },
+    { pane: "p-promo", tab: "tb-other", terminal: "t-promoted", cwd: "/tmp/repo", status: "working" },
+    { pane: "qa-peer/p1", tab: "qa-peer/tb1", terminal: "qa-peer/t1", cwd: "/tmp/repo", status: "idle" },
+  ];
+  host.terminals = [
+    { address: "t1", parent: null, state: "live", status: "idle", labels: { "herdr.tab": "tb1" } },
+    { address: "t-work", parent: "t1", state: "live", status: { app: "codex", state: "working" } },
+    {
+      address: "t-grand",
+      parent: "t-work",
+      state: "live",
+      status: { app: "codex", state: "blocked", kind: "question" },
+    },
+    { address: "t-idle", parent: "t1", state: "live", status: { app: "codex", state: "idle" } },
+    { address: "t-done", parent: "t1", state: "finished", status: "idle" },
+    { address: "t-killed", parent: "t1", state: "live", reason: "killed", status: "working" },
+    { address: "t-plan", parent: "t1", state: "live", status: { app: "codex", state: "blocked", kind: "plan" } },
+    { address: "t-promoted", parent: "t1", state: "live", status: "working" },
+    { address: "qa-peer/t1", parent: null, state: "live", status: "idle", labels: { "herdr.tab": "qa-peer/tb1" } },
+    { address: "qa-peer/t2", parent: "qa-peer/t1", state: "live", status: "working" },
+  ];
+
+  // Even with empty liveViews, requestSettleThread opens 3-button confirm for active local children (t-work + t-grand = 2)
+  host.overlays.length = 0;
+  core.requestSettleThread("tb1", true, "manual");
+  assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm", "empty liveViews + working child opens keep-confirm");
+  assert.equal(host.overlays.at(-1)?.spec?.props?.secondaryAction?.cascade, "keep_children");
+  assert.equal(host.overlays.at(-1)?.spec?.props?.action?.cascade, "kill_children");
+  assert.ok(
+    String(host.overlays.at(-1)?.spec?.props?.message || "").includes("2"),
+    `expected active child count 2, got: ${host.overlays.at(-1)?.spec?.props?.message}`
+  );
+
+  // Stale liveViews (liveViews[tb1] exists with activeChildCount: 0) still opens confirm from Core terminals()
+  core.mutateState((d) => {
+    d.liveViews = {
+      tb1: {
+        tabId: "tb1",
+        ownStatus: "idle",
+        effectiveStatus: "idle",
+        effectiveShelf: "active",
+        children: { total: 0, working: 0, attention: 0, items: [] },
+        guards: { canArchive: true, settleNeedsCascadeConfirm: false, activeChildCount: 0 },
+      },
+    };
+  });
+  host.overlays.length = 0;
+  core.requestSettleThread("tb1", true, "manual");
+  assert.equal(host.overlays.at(-1)?.spec?.mod, "keep-confirm", "stale liveViews + working child opens keep-confirm");
+
+  // Remote @peer tab with empty liveViews opens confirm for qa-peer/t2
+  host.overlays.length = 0;
+  core.requestSettleThread("qa-peer/tb1", true, "manual");
+  assert.equal(
+    host.overlays.at(-1)?.spec?.mod,
+    "keep-confirm",
+    "@peer tab with empty liveViews and working child opens keep-confirm"
+  );
+
+  // Cycle in parent chain must terminate without infinite loop, and errored child rolled up to
+  // "blocked" in host.agents() must NOT trigger busy-child settle confirm.
+  host.terminals = [
+    { address: "t1", parent: null, state: "live", status: "idle" },
+    { address: "t-idle", parent: "t1", state: "live", status: "idle" },
+    { address: "t-done", parent: "t1", state: "finished", status: "working" },
+    { address: "t-killed", parent: "t1", state: "live", reason: "killed", status: "working" },
+    { address: "t-plan", parent: "t1", state: "live", status: { state: "blocked", kind: "plan" } },
+    { address: "t-err", parent: "t1", state: "live", status: "error" },
+    { address: "t-promoted", parent: "t1", state: "live", status: "working" },
+    { address: "t-cyc-a", parent: "t-cyc-b", state: "live", status: "working" },
+    { address: "t-cyc-b", parent: "t-cyc-a", state: "live", status: "working" },
+  ];
+  host.agents = [{ address: "t-err", status: "blocked" }];
+  core.mutateState((d) => {
+    d.liveViews = {};
+  });
+  host.overlays.length = 0;
+  core.requestSettleThread("tb1", true, "manual");
+  assert.equal(
+    host.overlays.length,
+    0,
+    "idle/finished/killed/plan/error/promoted/cycle children settle without confirm"
+  );
+
+  // Sibling archiveThread blocks when liveViews is empty/stale and an idle live child exists
+  host.notifications.length = 0;
+  core.archiveThread("tb1", true);
+  assert.equal(host.notifications.at(-1)?.level, "warning", "archiveThread blocks when live child exists in Core");
+
+  // When only finished/killed/promoted children remain, archiveThread is not blocked by live child check
+  host.terminals = [
+    { address: "t1", parent: null, state: "live", status: "idle" },
+    { address: "t-done", parent: "t1", state: "finished", status: "idle" },
+    { address: "t-killed", parent: "t1", state: "live", reason: "killed", status: "idle" },
+    { address: "t-promoted", parent: "t1", state: "live", status: "working" },
+  ];
+  host.notifications.length = 0;
+  core.archiveThread("tb1", true);
+  assert.equal(host.notifications.length, 0, "archiveThread allows archiving when no live pane-less child exists");
+
+  console.log("PASS Part R: requestSettleThread & archiveThread Core fallback when liveViews is empty or stale");
+}
