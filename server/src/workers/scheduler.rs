@@ -1,4 +1,4 @@
-use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal};
+use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTerminal, CoreUpdate};
 use crate::domain::path::{
     canonical_existing_path_for_compare, canonical_folder_key, normalize_folder,
 };
@@ -21,8 +21,9 @@ use crate::workers::pending_prs::{
     PushTabCandidate, TabPendingSummary, PUSH_LABEL_PREFIX,
 };
 use crate::workers::reconciler::{
-    delete_local_thread_locked, normalize_pane_status, reconcile_local_with_forest,
-    resume_local_thread_locked, unload_local_thread_locked, CompoundResumeSpec, ReconcileState,
+    delete_local_thread_locked, flush_deferred_orphan_cleanups_batch, normalize_pane_status,
+    reconcile_local_with_forest, resume_local_thread_locked, unload_local_thread_locked,
+    CompoundResumeSpec, OrphanFlushOutcome, ReconcileState, ORPHAN_CLEANUP_BATCH_LIMIT,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -1257,6 +1258,100 @@ fn spawn_store_maintenance_loop(
     });
 }
 
+async fn wait_for_orphan_control_trigger(
+    ctrl_rx: &mut tokio::sync::broadcast::Receiver<CoreUpdate>,
+) -> bool {
+    loop {
+        match ctrl_rx.recv().await {
+            Ok(
+                CoreUpdate::DocChanged | CoreUpdate::DocWriteCompleted { .. } | CoreUpdate::Synced,
+            )
+            | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return true,
+            Ok(_) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+        }
+    }
+}
+
+fn spawn_orphan_cleanup_loop(
+    store: Arc<Store>,
+    core_client: Arc<CoreClient>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let notify = core_client.orphan_cleanup_notifier();
+        let mut ctrl_rx = core_client.subscribe_control_updates();
+        let mut ctrl_open = true;
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let outcome = if !store.has_deferred_orphan_cleanups() {
+                OrphanFlushOutcome::Idle
+            } else if !core_client.snapshot().await.connected {
+                OrphanFlushOutcome::PendingWait
+            } else {
+                flush_deferred_orphan_cleanups_batch(
+                    &store,
+                    &core_client,
+                    ORPHAN_CLEANUP_BATCH_LIMIT,
+                )
+                .await
+            };
+            match outcome {
+                OrphanFlushOutcome::MoreReady => {
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+                OrphanFlushOutcome::PendingWait => {
+                    if ctrl_open {
+                        tokio::select! {
+                            _ = shutdown.changed() => {
+                                if *shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = notify.notified() => {}
+                            ok = wait_for_orphan_control_trigger(&mut ctrl_rx) => {
+                                if !ok {
+                                    ctrl_open = false;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            _ = shutdown.changed() => {
+                                if *shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = notify.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        }
+                    }
+                }
+                OrphanFlushOutcome::Idle => {
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = notify.notified() => {}
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_background_loop(
     store: Arc<Store>,
@@ -1282,6 +1377,11 @@ pub fn spawn_background_loop(
         Arc::clone(&store),
         Arc::clone(&core_client),
         Arc::clone(&git_pr),
+        shutdown.clone(),
+    );
+    spawn_orphan_cleanup_loop(
+        Arc::clone(&store),
+        Arc::clone(&core_client),
         shutdown.clone(),
     );
     tokio::spawn(async move {

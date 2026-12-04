@@ -327,13 +327,6 @@ impl std::fmt::Display for DocSetError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeferredOrphanCleanup {
-    pub min_version: Option<u64>,
-    pub core_id: Option<String>,
-    pub tids: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocUpdateError {
     Definitive(String),
     Uncertain {
@@ -390,9 +383,8 @@ pub struct CoreClient {
     /// replaced wholesale or updated for a terminal so delayed fetches or superseded `refresh_all`
     /// results cannot resurrect stale state.
     terminal_revs: std::sync::Mutex<(u64, u64, HashMap<String, u64>)>,
-    /// Spawned terminals whose layout rollback cleanup was deferred because Core's doc state was
-    /// unavailable or had not yet moved past `pre_write_version`.
-    pending_orphan_cleanups: std::sync::Mutex<Vec<DeferredOrphanCleanup>>,
+    /// Wakes the dedicated orphan cleanup background loop when new deferred cleanups are stored.
+    orphan_cleanup_notify: Arc<tokio::sync::Notify>,
 }
 
 /// Whether a foreground argv or the words of a shell title (the typed command line, with `;` standing for any
@@ -599,38 +591,16 @@ impl CoreClient {
             push_commands: std::sync::Mutex::new(HashMap::new()),
             last_titles: std::sync::Mutex::new(HashMap::new()),
             terminal_revs: std::sync::Mutex::new((0, 0, HashMap::new())),
-            pending_orphan_cleanups: std::sync::Mutex::new(Vec::new()),
+            orphan_cleanup_notify: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
-    pub fn record_deferred_orphan_cleanup(&self, entry: DeferredOrphanCleanup) {
-        if entry.tids.is_empty() {
-            return;
-        }
-        let mut q = self
-            .pending_orphan_cleanups
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if q.len() >= 64 {
-            q.remove(0);
-        }
-        q.push(entry);
+    pub fn notify_orphan_cleanup(&self) {
+        self.orphan_cleanup_notify.notify_one();
     }
 
-    pub fn has_pending_orphan_cleanups(&self) -> bool {
-        !self
-            .pending_orphan_cleanups
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-    }
-
-    pub fn take_pending_orphan_cleanups(&self) -> Vec<DeferredOrphanCleanup> {
-        let mut q = self
-            .pending_orphan_cleanups
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *q)
+    pub fn orphan_cleanup_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.orphan_cleanup_notify)
     }
 
     fn bump_terminal_epoch(&self) {
@@ -2887,6 +2857,7 @@ pub(crate) mod test_mock {
         pub next_term_seq: u64,
         pub fail_on_run_call: Option<usize>,
         pub force_next_doc_set_conflict: bool,
+        pub fail_rm_terminals: HashMap<String, String>,
         run_call_count: usize,
     }
 
@@ -2922,6 +2893,7 @@ pub(crate) mod test_mock {
                 next_term_seq: 1,
                 fail_on_run_call: None,
                 force_next_doc_set_conflict: false,
+                fail_rm_terminals: HashMap::new(),
                 run_call_count: 0,
             }));
             let st_loop = Arc::clone(&state);
@@ -3050,8 +3022,12 @@ pub(crate) mod test_mock {
                                             .get("terminal")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
-                                        guard.terminals.remove(addr);
-                                        Ok(json!({ "ok": true }))
+                                        if let Some(err_msg) = guard.fail_rm_terminals.get(addr) {
+                                            Err(json!({ "code": -32000, "message": err_msg }))
+                                        } else {
+                                            guard.terminals.remove(addr);
+                                            Ok(json!({ "ok": true }))
+                                        }
                                     }
                                     "terminal.label" => {
                                         let addr = params

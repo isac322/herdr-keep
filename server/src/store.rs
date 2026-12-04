@@ -13,12 +13,21 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 const EVENT_LOG_RING_LIMIT: i64 = 500;
 const EVENT_LOG_PRUNE_INTERVAL: i64 = 50;
+const DEFERRED_ORPHAN_CLEANUPS_META_KEY: &str = "deferred_orphan_cleanups";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeferredOrphanCleanup {
+    pub min_version: Option<u64>,
+    pub core_id: Option<String>,
+    pub tids: Vec<String>,
+}
 /// Push SHAs kept per tracked branch; enough to match a PR head after force-pushes and follow-up commits.
 const PENDING_PR_MAX_SHAS: usize = 50;
 const PENDING_PR_SELECT: &str = "SELECT tab_id, repo, branch, shas_json, first_pushed_at, last_pushed_at, pr_number, pr_state, pr_url, checked_at, pr_title, pr_is_draft, pr_additions, pr_deletions, consumed_at, caused_settle_at FROM thread_pending_prs";
@@ -299,6 +308,7 @@ pub struct Store {
     conn: Mutex<Connection>,
     cache: RwLock<StoreReadCache>,
     startup_reclaim_terminals: Mutex<Vec<String>>,
+    has_deferred_orphan_cleanups: AtomicBool,
 }
 
 impl Store {
@@ -364,6 +374,7 @@ impl Store {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
+            has_deferred_orphan_cleanups: AtomicBool::new(false),
         };
         store.init_schema()?;
         {
@@ -384,6 +395,7 @@ impl Store {
             conn: Mutex::new(conn),
             cache: RwLock::new(StoreReadCache::default()),
             startup_reclaim_terminals: Mutex::new(Vec::new()),
+            has_deferred_orphan_cleanups: AtomicBool::new(false),
         };
         store.init_schema()?;
         {
@@ -432,6 +444,9 @@ impl Store {
         for row in rows {
             events.push_back(row?);
         }
+        let deferred = Self::load_deferred_orphan_cleanups_conn(&conn)?;
+        self.has_deferred_orphan_cleanups
+            .store(!deferred.is_empty(), Ordering::Release);
         let mut cache = self.cache_write();
         cache.head_seq = head_seq;
         cache.events = events;
@@ -919,6 +934,116 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub fn has_deferred_orphan_cleanups(&self) -> bool {
+        self.has_deferred_orphan_cleanups.load(Ordering::Acquire)
+    }
+
+    fn load_deferred_orphan_cleanups_conn(
+        conn: &Connection,
+    ) -> Result<Vec<DeferredOrphanCleanup>, StoreError> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![DEFERRED_ORPHAN_CLEANUPS_META_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(Vec::new());
+        };
+        let mut entries: Vec<DeferredOrphanCleanup> = parse_json_vec_or_empty(&raw);
+        entries.retain(|e| !e.tids.is_empty());
+        Ok(entries)
+    }
+
+    fn save_deferred_orphan_cleanups_conn(
+        &self,
+        conn: &Connection,
+        entries: &[DeferredOrphanCleanup],
+    ) -> Result<(), StoreError> {
+        let clean: Vec<&DeferredOrphanCleanup> =
+            entries.iter().filter(|e| !e.tids.is_empty()).collect();
+        if clean.is_empty() {
+            conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![DEFERRED_ORPHAN_CLEANUPS_META_KEY],
+            )?;
+            self.has_deferred_orphan_cleanups
+                .store(false, Ordering::Release);
+        } else {
+            let serialized = serde_json::to_string(&clean)?;
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![DEFERRED_ORPHAN_CLEANUPS_META_KEY, serialized],
+            )?;
+            self.has_deferred_orphan_cleanups
+                .store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Durably record terminal IDs awaiting orphan cleanup verification. Merges duplicate
+    /// `(min_version, core_id)` scopes and never evicts unresolved entries.
+    pub fn record_deferred_orphan_cleanup(
+        &self,
+        mut entry: DeferredOrphanCleanup,
+    ) -> Result<(), StoreError> {
+        let mut seen = HashSet::new();
+        entry.tids.retain(|tid| {
+            let trimmed = tid.trim();
+            !trimmed.is_empty() && seen.insert(tid.clone())
+        });
+        if entry.tids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn_lock();
+        let mut entries = Self::load_deferred_orphan_cleanups_conn(&conn)?;
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|e| e.min_version == entry.min_version && e.core_id == entry.core_id)
+        {
+            for tid in entry.tids {
+                if !existing.tids.iter().any(|cur| cur == &tid) {
+                    existing.tids.push(tid);
+                }
+            }
+        } else {
+            entries.push(entry);
+        }
+        self.save_deferred_orphan_cleanups_conn(&conn, &entries)
+    }
+
+    pub fn list_deferred_orphan_cleanups(&self) -> Result<Vec<DeferredOrphanCleanup>, StoreError> {
+        let conn = self.conn_lock();
+        Self::load_deferred_orphan_cleanups_conn(&conn)
+    }
+
+    /// Remove confirmed-resolved `resolved_tids` and entries scoped to a different `core_id`,
+    /// reloading under `conn_lock` so concurrently recorded entries are never overwritten.
+    /// Returns the count of remaining unresolved terminal IDs across all persisted entries.
+    pub fn prune_deferred_orphan_cleanups(
+        &self,
+        resolved_tids: &HashSet<String>,
+        current_core_id: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn_lock();
+        let mut entries = Self::load_deferred_orphan_cleanups_conn(&conn)?;
+        entries.retain_mut(|entry| {
+            if let (Some(entry_cid), Some(cur_cid)) = (entry.core_id.as_deref(), current_core_id) {
+                if entry_cid != cur_cid {
+                    return false;
+                }
+            }
+            if !resolved_tids.is_empty() {
+                entry.tids.retain(|tid| !resolved_tids.contains(tid));
+            }
+            !entry.tids.is_empty()
+        });
+        self.save_deferred_orphan_cleanups_conn(&conn, &entries)?;
+        Ok(entries.iter().map(|e| e.tids.len()).sum())
     }
 
     fn append_event_tx(
@@ -1990,6 +2115,9 @@ impl Store {
             deleted_projects,
         });
         {
+            let deferred = Self::load_deferred_orphan_cleanups_conn(&conn)?;
+            self.has_deferred_orphan_cleanups
+                .store(!deferred.is_empty(), Ordering::Release);
             let mut cache = self.cache_write();
             if cache.write_epoch == epoch_before {
                 cache.head_seq = head_seq;
@@ -2197,6 +2325,9 @@ impl Store {
         }
         tx.commit()?;
         {
+            let deferred = Self::load_deferred_orphan_cleanups_conn(&conn)?;
+            self.has_deferred_orphan_cleanups
+                .store(!deferred.is_empty(), Ordering::Release);
             let mut cache = self.cache_write();
             for event in &emitted {
                 cache.push_event(event.clone());
@@ -2551,6 +2682,9 @@ impl Store {
         }
         tx.commit()?;
         if !emitted.is_empty() {
+            let deferred = Self::load_deferred_orphan_cleanups_conn(&conn)?;
+            self.has_deferred_orphan_cleanups
+                .store(!deferred.is_empty(), Ordering::Release);
             let mut cache = self.cache_write();
             for ev in &emitted {
                 cache.push_event(ev.clone());
@@ -3471,6 +3605,9 @@ impl Store {
 
         tx.commit()?;
         if removed > 0 || !stale_git.is_empty() || !stale_prs.is_empty() {
+            let deferred = Self::load_deferred_orphan_cleanups_conn(&conn)?;
+            self.has_deferred_orphan_cleanups
+                .store(!deferred.is_empty(), Ordering::Release);
             let mut cache = self.cache_write();
             for cwd in stale_git {
                 cache.git_checked_at.remove(&format!("local::{cwd}"));

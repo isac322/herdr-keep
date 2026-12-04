@@ -24,6 +24,7 @@ const WS_MAX_BATCH_FRAMES: usize = 4;
 const WS_INTER_BATCH_PACE: std::time::Duration = std::time::Duration::from_millis(60);
 const LOCAL_MAX_BATCH_FRAMES: usize = 32;
 const MAX_BATCH_BYTES: usize = 256 * 1024;
+const MAX_EV_DRAIN_PER_PASS: usize = 64;
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 const TCP_NDJSON_HEARTBEAT_SECS: u64 = 12;
 
@@ -209,7 +210,7 @@ fn drain_ev_rx_into_staged(
         *ev_closed = true;
         return;
     };
-    loop {
+    for _ in 0..MAX_EV_DRAIN_PER_PASS {
         match rx.try_recv() {
             Ok(env) => {
                 if should_deliver_event(schema_version, &env.event) {
@@ -251,6 +252,7 @@ fn fill_coalesced_batch(
     max_frames: usize,
 ) {
     let mut batch_bytes = initial_bytes;
+    let mut ev_reads = 0usize;
     while batch.len() < max_frames && batch_bytes < MAX_BATCH_BYTES {
         let mut progressed = false;
         if !*out_closed && batch.len() < max_frames && batch_bytes < MAX_BATCH_BYTES {
@@ -266,9 +268,14 @@ fn fill_coalesced_batch(
                 }
             }
         }
-        if !*ev_closed && batch.len() < max_frames && batch_bytes < MAX_BATCH_BYTES {
+        if !*ev_closed
+            && ev_reads < MAX_EV_DRAIN_PER_PASS
+            && batch.len() < max_frames
+            && batch_bytes < MAX_BATCH_BYTES
+        {
             if let Some(rx) = ev_rx.as_deref_mut() {
-                loop {
+                while ev_reads < MAX_EV_DRAIN_PER_PASS {
+                    ev_reads += 1;
                     match rx.try_recv() {
                         Ok(env) if !should_deliver_event(schema_version, &env.event) => continue,
                         Ok(env)
@@ -3539,5 +3546,76 @@ mod tests {
 
         let _ = ws.close(None).await;
         let _ = srv.await;
+    }
+
+    #[test]
+    fn drain_ev_rx_into_staged_bounds_reads_per_pass() {
+        let (tx, rx) = broadcast::channel(256);
+        let mut ev_rx = Some(rx);
+        let mut ev_closed = false;
+        let mut staged = std::collections::VecDeque::new();
+        let total = MAX_EV_DRAIN_PER_PASS + 20;
+        for i in 0..total {
+            assert!(tx
+                .send(Arc::new(BroadcastEnvelope::new(
+                    DomainEvent::GitPrUpdated {
+                        core_id: "core-a".into(),
+                        git_count: i,
+                        pr_count: 0,
+                    }
+                )))
+                .is_ok());
+        }
+        drain_ev_rx_into_staged(&mut ev_rx, &mut ev_closed, &mut staged, 2, "core-a");
+        assert_eq!(staged.len(), MAX_EV_DRAIN_PER_PASS);
+        assert!(!ev_closed);
+
+        drain_ev_rx_into_staged(&mut ev_rx, &mut ev_closed, &mut staged, 2, "core-a");
+        assert_eq!(staged.len(), total);
+        assert!(!ev_closed);
+    }
+
+    #[test]
+    fn fill_coalesced_batch_bounds_coalesced_event_reads() {
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(8);
+        let (tx, mut rx) = broadcast::channel(256);
+        let mut out_closed = false;
+        let mut ev_closed = false;
+        let total = MAX_EV_DRAIN_PER_PASS + 20;
+        for _ in 0..total {
+            assert!(tx
+                .send(Arc::new(BroadcastEnvelope::new(
+                    DomainEvent::MachinesUpdated {
+                        core_id: "core-a".into(),
+                        machines: Vec::new(),
+                    },
+                )))
+                .is_ok());
+        }
+        let mut batch = Vec::new();
+        fill_coalesced_batch(
+            &mut batch,
+            0,
+            &mut out_rx,
+            Some(&mut rx),
+            &mut out_closed,
+            &mut ev_closed,
+            2,
+            "ws.broadcast_lagged",
+            "core-a",
+            None,
+            WS_MAX_BATCH_FRAMES,
+        );
+        assert_eq!(
+            batch.len(),
+            1,
+            "same coalesce key should collapse into 1 frame"
+        );
+        assert_eq!(
+            rx.len(),
+            20,
+            "excess events past MAX_EV_DRAIN_PER_PASS should remain queued for subsequent batches"
+        );
+        drop(out_tx);
     }
 }

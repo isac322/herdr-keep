@@ -22,7 +22,7 @@ use crate::protocol::domain::{
     DomainEvent, EventLogEntry, PaneLayoutNode, SecondaryPaneSnapshot, ThreadRecord, ThreadSnapshot,
 };
 use crate::protocol::EventBus;
-use crate::store::{now_ms, MutationPolicy, Store, StoreMutationError};
+use crate::store::{now_ms, DeferredOrphanCleanup, MutationPolicy, Store, StoreMutationError};
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use crate::workers::fs_api::detect_project_favicon;
 use crate::workers::git_cmd::run_git_async;
@@ -1395,9 +1395,6 @@ pub async fn reconcile_local_with_forest(
         let now = now_ms();
         let start_write_epoch = store.write_epoch();
         let snap = core_client.snapshot().await;
-        if snap.connected {
-            flush_deferred_orphan_cleanups(core_client).await;
-        }
         if snap.connected && !state.did_startup_reclaim {
             state.did_startup_reclaim = true;
             let reclaim_tids = store.take_startup_reclaim_terminals();
@@ -3459,7 +3456,87 @@ async fn kill_and_rm_terminals(
     }
 }
 
+pub(crate) const ORPHAN_CLEANUP_BATCH_LIMIT: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrphanFlushOutcome {
+    Idle,
+    MoreReady,
+    PendingWait,
+}
+
+fn is_terminal_absent_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("not_found")
+        || lower.contains("unknown terminal")
+        || lower.contains("no such terminal")
+        || lower.contains("does not exist")
+        || lower.contains("already removed")
+}
+
+async fn kill_and_rm_terminal_confirmed(
+    core_client: &CoreClient,
+    snap: Option<&CoreSnapshot>,
+    tid: &str,
+) -> bool {
+    let already_finished = snap
+        .and_then(|s| s.terminals.get(tid))
+        .is_some_and(|t| t.term_state == "finished");
+    if !already_finished {
+        let _ = core_client.kill_terminal(tid).await;
+    }
+    match core_client.rm_terminal(tid).await {
+        Ok(()) => true,
+        Err(e) if is_terminal_absent_err(&e) => true,
+        Err(e) => {
+            tracing::warn!(
+                tid,
+                error = %e,
+                "orphan terminal.rm failed; retaining for retry"
+            );
+            false
+        }
+    }
+}
+
+async fn kill_and_rm_terminals_returning_failed(
+    core_client: &CoreClient,
+    snap: Option<&CoreSnapshot>,
+    tids: &[String],
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    for tid in tids {
+        if !kill_and_rm_terminal_confirmed(core_client, snap, tid).await {
+            failed.push(tid.clone());
+        }
+    }
+    failed
+}
+
+fn persist_deferred_orphan_cleanup(
+    store: &Store,
+    core_client: &CoreClient,
+    min_version: Option<u64>,
+    core_id: Option<String>,
+    tids: Vec<String>,
+) {
+    if tids.is_empty() {
+        return;
+    }
+    if let Err(error) = store.record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+        min_version,
+        core_id,
+        tids,
+    }) {
+        tracing::warn!(%error, "failed to persist deferred orphan cleanup entry");
+    } else {
+        core_client.notify_orphan_cleanup();
+    }
+}
+
 async fn cleanup_spawned_after_doc_update_err(
+    store: &Store,
     core_client: &CoreClient,
     tab_id: &str,
     spawned_tids: &[String],
@@ -3479,7 +3556,19 @@ async fn cleanup_spawned_after_doc_update_err(
                         .cloned()
                         .collect();
                     if !orphaned.is_empty() {
-                        kill_and_rm_terminals(core_client, Some(&snap), &orphaned).await;
+                        let failed = kill_and_rm_terminals_returning_failed(
+                            core_client,
+                            Some(&snap),
+                            &orphaned,
+                        )
+                        .await;
+                        persist_deferred_orphan_cleanup(
+                            store,
+                            core_client,
+                            None,
+                            snap.core_id.clone(),
+                            failed,
+                        );
                     }
                 }
                 Err(doc_err) => {
@@ -3488,12 +3577,12 @@ async fn cleanup_spawned_after_doc_update_err(
                         %doc_err,
                         "retaining spawned terminals for retry because authoritative doc could not be read"
                     );
-                    core_client.record_deferred_orphan_cleanup(
-                        crate::core_client::DeferredOrphanCleanup {
-                            min_version: None,
-                            core_id: snap.core_id.clone(),
-                            tids: spawned_tids.to_vec(),
-                        },
+                    persist_deferred_orphan_cleanup(
+                        store,
+                        core_client,
+                        None,
+                        snap.core_id.clone(),
+                        spawned_tids.to_vec(),
                     );
                 }
             }
@@ -3508,7 +3597,16 @@ async fn cleanup_spawned_after_doc_update_err(
                     .cloned()
                     .collect();
                 if !orphaned.is_empty() {
-                    kill_and_rm_terminals(core_client, Some(&snap), &orphaned).await;
+                    let failed =
+                        kill_and_rm_terminals_returning_failed(core_client, Some(&snap), &orphaned)
+                            .await;
+                    persist_deferred_orphan_cleanup(
+                        store,
+                        core_client,
+                        None,
+                        snap.core_id.clone(),
+                        failed,
+                    );
                 }
             }
             Ok((observed_ver, referenced)) => {
@@ -3524,12 +3622,12 @@ async fn cleanup_spawned_after_doc_update_err(
                         ?observed_ver,
                         "retaining spawned terminals for retry until Core advances past pre_write_version"
                     );
-                    core_client.record_deferred_orphan_cleanup(
-                        crate::core_client::DeferredOrphanCleanup {
-                            min_version: Some(*pre_write_version),
-                            core_id: snap.core_id.clone(),
-                            tids: remaining,
-                        },
+                    persist_deferred_orphan_cleanup(
+                        store,
+                        core_client,
+                        Some(*pre_write_version),
+                        snap.core_id.clone(),
+                        remaining,
                     );
                 }
             }
@@ -3540,54 +3638,87 @@ async fn cleanup_spawned_after_doc_update_err(
                     %doc_err,
                     "retaining spawned terminals for retry because authoritative doc could not be read"
                 );
-                core_client.record_deferred_orphan_cleanup(
-                    crate::core_client::DeferredOrphanCleanup {
-                        min_version: Some(*pre_write_version),
-                        core_id: snap.core_id.clone(),
-                        tids: spawned_tids.to_vec(),
-                    },
+                persist_deferred_orphan_cleanup(
+                    store,
+                    core_client,
+                    Some(*pre_write_version),
+                    snap.core_id.clone(),
+                    spawned_tids.to_vec(),
                 );
             }
         },
     }
 }
 
-async fn flush_deferred_orphan_cleanups(core_client: &CoreClient) {
-    if !core_client.has_pending_orphan_cleanups() {
-        return;
+pub(crate) async fn flush_deferred_orphan_cleanups_batch(
+    store: &Store,
+    core_client: &CoreClient,
+    max_terminals: usize,
+) -> OrphanFlushOutcome {
+    if !store.has_deferred_orphan_cleanups() {
+        return OrphanFlushOutcome::Idle;
     }
-    let entries = core_client.take_pending_orphan_cleanups();
+    let entries = match store.list_deferred_orphan_cleanups() {
+        Ok(e) => e,
+        Err(error) => {
+            tracing::warn!(%error, "failed to load deferred orphan cleanups");
+            return OrphanFlushOutcome::PendingWait;
+        }
+    };
     if entries.is_empty() {
-        return;
+        return OrphanFlushOutcome::Idle;
     }
     let snap = core_client.snapshot().await;
     let Ok((observed_ver, referenced)) = core_client.referenced_doc_terminals_with_version().await
     else {
-        for entry in entries {
-            core_client.record_deferred_orphan_cleanup(entry);
-        }
-        return;
+        return OrphanFlushOutcome::PendingWait;
     };
-    for mut entry in entries {
+
+    let mut resolved_tids = HashSet::new();
+    let mut seen_attempted = HashSet::new();
+    let mut attempted = 0usize;
+    let mut hit_batch_cap = false;
+
+    for entry in entries {
         if entry.core_id.is_some() && snap.core_id.is_some() && entry.core_id != snap.core_id {
-            continue;
-        }
-        entry.tids.retain(|tid| {
-            !referenced.contains(tid.as_str())
-                && (!snap.connected || snap.terminals.contains_key(tid))
-        });
-        if entry.tids.is_empty() {
             continue;
         }
         let version_definitive = match entry.min_version {
             None => true,
             Some(min_ver) => observed_ver.is_some_and(|v| v > min_ver),
         };
-        if version_definitive {
-            kill_and_rm_terminals(core_client, Some(&snap), &entry.tids).await;
-        } else {
-            core_client.record_deferred_orphan_cleanup(entry);
+        for tid in entry.tids {
+            if referenced.contains(tid.as_str()) {
+                resolved_tids.insert(tid);
+                continue;
+            }
+            if !version_definitive {
+                continue;
+            }
+            if resolved_tids.contains(&tid) || seen_attempted.contains(&tid) {
+                continue;
+            }
+            if attempted >= max_terminals {
+                hit_batch_cap = true;
+                continue;
+            }
+            attempted += 1;
+            seen_attempted.insert(tid.clone());
+            if kill_and_rm_terminal_confirmed(core_client, Some(&snap), &tid).await {
+                resolved_tids.insert(tid);
+            }
         }
+    }
+
+    let remaining = store
+        .prune_deferred_orphan_cleanups(&resolved_tids, snap.core_id.as_deref())
+        .unwrap_or(1);
+    if remaining == 0 {
+        OrphanFlushOutcome::Idle
+    } else if hit_batch_cap && !resolved_tids.is_empty() {
+        OrphanFlushOutcome::MoreReady
+    } else {
+        OrphanFlushOutcome::PendingWait
     }
 }
 
@@ -4981,7 +5112,7 @@ pub async fn resume_local_thread_locked(
         .await;
 
     if let Err(e) = doc_res {
-        cleanup_spawned_after_doc_update_err(core_client, tab_id, &spawned_tids, &e).await;
+        cleanup_spawned_after_doc_update_err(store, core_client, tab_id, &spawned_tids, &e).await;
         return Err(check_core_disconnect_err(
             core_client.snapshot().await.connected,
             e.into_message(),
@@ -7724,6 +7855,7 @@ mod tests {
     #[tokio::test]
     async fn uncertain_doc_cleanup_waits_until_core_moves_past_pre_write_version() {
         let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
         let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
             dir.path(),
             json!({ "spaces": [] }),
@@ -7746,7 +7878,7 @@ mod tests {
         };
 
         // Readback still at pre_write_version == 1 -> cleanup must defer (terminal survives).
-        cleanup_spawned_after_doc_update_err(&core_client, "tb-unc", &spawned, &err).await;
+        cleanup_spawned_after_doc_update_err(&store, &core_client, "tb-unc", &spawned, &err).await;
         assert!(
             mock.state
                 .lock()
@@ -7756,11 +7888,11 @@ mod tests {
             "spawned terminal must not be killed while version <= pre_write_version"
         );
 
-        // Readback still at pre_write_version == 1 -> cleanup must defer and retain IDs for retry.
-        cleanup_spawned_after_doc_update_err(&core_client, "tb-unc", &spawned, &err).await;
+        // Repeated call deduplicates and retains IDs durably for retry.
+        cleanup_spawned_after_doc_update_err(&store, &core_client, "tb-unc", &spawned, &err).await;
         assert!(
-            core_client.has_pending_orphan_cleanups(),
-            "deferred terminal IDs must be retained for retry"
+            store.has_deferred_orphan_cleanups(),
+            "deferred terminal IDs must be retained durably for retry"
         );
         assert!(
             mock.state
@@ -7772,8 +7904,12 @@ mod tests {
         );
 
         // Retrying flush while version is still 1 keeps the terminal alive and queued.
-        flush_deferred_orphan_cleanups(&core_client).await;
-        assert!(core_client.has_pending_orphan_cleanups());
+        assert_eq!(
+            flush_deferred_orphan_cleanups_batch(&store, &core_client, ORPHAN_CLEANUP_BATCH_LIMIT)
+                .await,
+            OrphanFlushOutcome::PendingWait
+        );
+        assert!(store.has_deferred_orphan_cleanups());
         assert!(mock
             .state
             .lock()
@@ -7783,8 +7919,12 @@ mod tests {
 
         // Once Core advances to version == 2 without referencing t-spawn-unc, deferred flush cleans it up.
         mock.state.lock().unwrap().doc_version = 2;
-        flush_deferred_orphan_cleanups(&core_client).await;
-        assert!(!core_client.has_pending_orphan_cleanups());
+        assert_eq!(
+            flush_deferred_orphan_cleanups_batch(&store, &core_client, ORPHAN_CLEANUP_BATCH_LIMIT)
+                .await,
+            OrphanFlushOutcome::Idle
+        );
+        assert!(!store.has_deferred_orphan_cleanups());
         assert!(
             !mock.state.lock().unwrap().terminals.contains_key("t-spawn-unc"),
             "orphan spawned terminal should be cleaned up once version advances past pre_write_version"
@@ -7802,11 +7942,13 @@ mod tests {
             }),
         );
         mock.state.lock().unwrap().doc_version = 2;
-        core_client.record_deferred_orphan_cleanup(crate::core_client::DeferredOrphanCleanup {
-            min_version: Some(2),
-            core_id: None,
-            tids: vec!["t-spawn-kept".into()],
-        });
+        store
+            .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                min_version: Some(2),
+                core_id: None,
+                tids: vec!["t-spawn-kept".into()],
+            })
+            .unwrap();
         {
             let mut g = mock.state.lock().unwrap();
             g.doc = json!({
@@ -7823,8 +7965,12 @@ mod tests {
             });
             g.doc_version = 3;
         }
-        flush_deferred_orphan_cleanups(&core_client).await;
-        assert!(!core_client.has_pending_orphan_cleanups());
+        assert_eq!(
+            flush_deferred_orphan_cleanups_batch(&store, &core_client, ORPHAN_CLEANUP_BATCH_LIMIT)
+                .await,
+            OrphanFlushOutcome::Idle
+        );
+        assert!(!store.has_deferred_orphan_cleanups());
         assert!(
             mock.state
                 .lock()
@@ -7833,5 +7979,129 @@ mod tests {
                 .contains_key("t-spawn-kept"),
             "committed terminal must not be killed by deferred orphan retry"
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_orphan_cleanup_retains_on_rm_error_persists_across_reopen_and_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({ "spaces": [] }),
+            vec![
+                json!({ "address": "t-fail", "term_state": "running", "cwd": "/tmp" }),
+                json!({ "address": "t-b1", "term_state": "running", "cwd": "/tmp" }),
+                json!({ "address": "t-b2", "term_state": "running", "cwd": "/tmp" }),
+                json!({ "address": "t-b3", "term_state": "running", "cwd": "/tmp" }),
+                json!({ "address": "t-b4", "term_state": "running", "cwd": "/tmp" }),
+            ],
+        );
+        mock.state
+            .lock()
+            .unwrap()
+            .fail_rm_terminals
+            .insert("t-fail".into(), "temporary transport error".into());
+
+        // Store > 64 entries and simulate daemon restart by closing and reopening Store.
+        {
+            let store = Store::open(&db_path).unwrap();
+            for i in 0..70 {
+                store
+                    .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                        min_version: Some(i),
+                        core_id: None,
+                        tids: vec![],
+                    })
+                    .unwrap();
+            }
+            // Empty entries are ignored; store 70 distinct scopes with tids so none are evicted.
+            for i in 10..80 {
+                store
+                    .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                        min_version: Some(i),
+                        core_id: Some(format!("core-{i}")),
+                        tids: vec![format!("t-keep-{i}")],
+                    })
+                    .unwrap();
+            }
+            assert_eq!(store.list_deferred_orphan_cleanups().unwrap().len(), 70);
+        }
+
+        let reopened = Store::open(&db_path).unwrap();
+        assert!(reopened.has_deferred_orphan_cleanups());
+        assert_eq!(reopened.list_deferred_orphan_cleanups().unwrap().len(), 70);
+        // Switching to a different active core_id prunes entries belonging to old cores.
+        assert_eq!(
+            reopened
+                .prune_deferred_orphan_cleanups(&HashSet::new(), Some("local-box"))
+                .unwrap(),
+            0
+        );
+        assert!(!reopened.has_deferred_orphan_cleanups());
+
+        reopened
+            .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                min_version: None,
+                core_id: None,
+                tids: vec![
+                    "t-fail".into(),
+                    "t-b1".into(),
+                    "t-b2".into(),
+                    "t-b3".into(),
+                    "t-b4".into(),
+                ],
+            })
+            .unwrap();
+
+        // Batch 1 (limit 2): attempts t-fail (transient error -> retained) and t-b1 (succeeds).
+        assert_eq!(
+            flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 2).await,
+            OrphanFlushOutcome::MoreReady
+        );
+        assert!(
+            !mock.state.lock().unwrap().terminals.contains_key("t-b1"),
+            "first removable terminal should be removed in batch 1"
+        );
+        assert!(
+            mock.state.lock().unwrap().terminals.contains_key("t-fail"),
+            "transient rm failure must keep terminal ID queued for retry"
+        );
+        assert!(
+            mock.state.lock().unwrap().terminals.contains_key("t-b2"),
+            "batch cap of 2 must defer remaining terminals"
+        );
+
+        // Concurrent record during cleanup must not be clobbered by prune.
+        let mut resolved = HashSet::new();
+        resolved.insert("t-b1".into());
+        reopened
+            .record_deferred_orphan_cleanup(DeferredOrphanCleanup {
+                min_version: None,
+                core_id: None,
+                tids: vec!["t-concurrent".into()],
+            })
+            .unwrap();
+        reopened
+            .prune_deferred_orphan_cleanups(&resolved, Some("local-box"))
+            .unwrap();
+        let all_tids: Vec<String> = reopened
+            .list_deferred_orphan_cleanups()
+            .unwrap()
+            .into_iter()
+            .flat_map(|e| e.tids)
+            .collect();
+        assert!(all_tids.contains(&"t-fail".to_string()));
+        assert!(all_tids.contains(&"t-concurrent".to_string()));
+
+        // Terminal-absent error (e.g. already removed) clears the entry once encountered.
+        mock.state
+            .lock()
+            .unwrap()
+            .fail_rm_terminals
+            .insert("t-fail".into(), "terminal not found".into());
+        while flush_deferred_orphan_cleanups_batch(&reopened, &core_client, 2).await
+            == OrphanFlushOutcome::MoreReady
+        {}
+        assert!(!reopened.has_deferred_orphan_cleanups());
     }
 }
