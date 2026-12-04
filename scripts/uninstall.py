@@ -18,6 +18,7 @@ if _SCRIPTS_DIR not in sys.path:
 from install import (  # noqa: E402
     durable_preview_backup_path,
     is_canonical_rel_posix,
+    is_installer_owned_preview,
     load_durable_preview_backup,
     remove_durable_preview_backup,
     restore_layout_preview_backup,
@@ -196,7 +197,8 @@ def main() -> int:
                 target_preview = app_home / Path(*posix_rel.parts)
                 inline_backup = ledger.get("layoutPreviewBackup")
                 if not restore_layout_preview_backup(app_home, ledger_preview, inline_backup):
-                    target_preview.unlink(missing_ok=True)
+                    if is_installer_owned_preview(target_preview, ledger.get("layoutPreviewSha256s")):
+                        target_preview.unlink(missing_ok=True)
                 reconciled_ledger_preview = True
 
         for theme_name in theme_names:
@@ -204,7 +206,7 @@ def main() -> int:
 
         if reconciled_ledger_preview or retire_durable:
             # Release preview ownership in ledger and durable backup before retiring the backup file.
-            for k in ("layoutPreview", "layoutPreviewBackup", "layoutPreviewBackupFile"):
+            for k in ("layoutPreview", "layoutPreviewSha256s", "layoutPreviewBackup", "layoutPreviewBackupFile"):
                 ledger.pop(k, None)
             if ledger_path.is_file():
                 write_json(ledger_path, ledger)

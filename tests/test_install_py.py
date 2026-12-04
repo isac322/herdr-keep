@@ -702,6 +702,86 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(preview_path.read_bytes(), newer_user_svg)
         self.assertFalse(backup_file.exists())
 
+    def test_uninstall_retry_after_ledger_clear_and_edit_preserves_edited_svg(self):
+        import base64
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        user_edited_svg = b"<svg><!-- user edited right after uninstall ledger clear --></svg>\n"
+        preview_path.write_bytes(user_edited_svg)
+
+        inst = load_install_module()
+        bundled_sha = inst.sha256_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(b"<svg><!-- original pre-install --></svg>\n").decode("ascii"),
+                "mode": 0o600,
+                "installedSha256s": [bundled_sha],
+            },
+        )
+        # Simulate crash AFTER uninstall cleared preview keys from ledger BEFORE writing released=True
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        retry_un = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(retry_un.returncode, 0, retry_un.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_edited_svg)
+        self.assertFalse(backup_file.exists())
+
+    def test_uninstall_after_install_released_marker_and_stale_ledger_preserves_restored_svg(self):
+        import base64
+
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        restored_user_svg = b"<svg><!-- restored user svg --></svg>\n"
+        preview_path.write_bytes(restored_user_svg)
+
+        inst = load_install_module()
+        bundled_sha = inst.sha256_bytes((REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+        backup_file = inst.durable_preview_backup_path(self.app_home)
+        # Simulate crash AFTER install wrote released=True BEFORE ledger write removed layoutPreview
+        inst.write_owner_only_json_atomic(
+            backup_file,
+            {
+                "path": "layouts/keep.svg",
+                "b64": base64.b64encode(restored_user_svg).decode("ascii"),
+                "mode": 0o600,
+                "installedSha256s": [bundled_sha],
+                "released": True,
+            },
+        )
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps(
+                {
+                    "layout": "keep",
+                    "mods": ["keep-sidebar"],
+                    "layoutPreview": "layouts/keep.svg",
+                    "layoutPreviewSha256s": [bundled_sha],
+                    "layoutPreviewBackupFile": ".herdr-keep-backups/layout-preview-backup.json",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), restored_user_svg)
+        self.assertFalse(backup_file.exists())
+
     def test_untracked_preview_survives_uninstall_with_legacy_or_missing_ledger(self):
         user_svg_bytes = b"<svg><!-- untracked user svg --></svg>\n"
         preview_path = self.app_home / "layouts" / "keep.svg"
