@@ -237,9 +237,10 @@ export function bindModTimerContext(cx: KeepCx | Record<string, any> | null | un
   }
 
   const cxAny = cx as Record<string, any>;
+  let bindTask: { cancel?: () => void } | null = null;
   if (typeof cxAny.spawn === "function" && !entry.provider?.sleep) {
     try {
-      cxAny.spawn(async (cAsync: any) => {
+      bindTask = cxAny.spawn(async (cAsync: any) => {
         if (entry.disposed) return;
         const asyncProv = makeTimerProviderFromCx(cAsync);
         if (asyncProv) {
@@ -256,12 +257,16 @@ export function bindModTimerContext(cx: KeepCx | Record<string, any> | null | un
           };
           syncDefaultTimerProvider();
         }
-      });
+      }) as { cancel?: () => void } | null;
     } catch {}
   }
 
   return () => {
     entry.disposed = true;
+    try {
+      bindTask?.cancel?.();
+    } catch {}
+    bindTask = null;
     const idx = _modTimerEntries.indexOf(entry);
     if (idx >= 0) _modTimerEntries.splice(idx, 1);
     syncDefaultTimerProvider();
@@ -284,6 +289,7 @@ export function createViewScope(
     view._closed = false;
   }
   const cleanups = new Set<() => void>();
+  const tasks = new Set<{ cancel?: () => void }>();
   const unbindTimers = bindModTimerContext(cx);
   let closed = false;
   let gen = 0;
@@ -302,9 +308,10 @@ export function createViewScope(
     },
     spawn(fn, onError = null) {
       if (scope.closed || !cxAny || typeof cxAny.spawn !== "function") return null;
-      return cxAny.spawn(async (cAsync: any) => {
-        if (scope.closed) return;
+      let task: { cancel?: () => void } | null = null;
+      task = cxAny.spawn(async (cAsync: any) => {
         try {
+          if (scope.closed) return;
           await fn(cAsync, () => scope.closed);
         } catch (err) {
           if (!scope.closed && typeof onError === "function") {
@@ -313,13 +320,24 @@ export function createViewScope(
             } catch {}
           }
         } finally {
+          if (task) tasks.delete(task);
           if (!scope.closed) {
             try {
               cAsync?.notify?.();
             } catch {}
           }
         }
-      });
+      }) as { cancel?: () => void } | null;
+      if (task && typeof task.cancel === "function") {
+        if (scope.closed) {
+          try {
+            task.cancel();
+          } catch {}
+        } else {
+          tasks.add(task);
+        }
+      }
+      return task;
     },
     after(delayMs, fn, cxOverride = null) {
       if (scope.closed) return () => {};
@@ -361,6 +379,13 @@ export function createViewScope(
       gen++;
       if (view && typeof view === "object") {
         view._closed = true;
+      }
+      const activeTasks = [...tasks];
+      tasks.clear();
+      for (const task of activeTasks) {
+        try {
+          task?.cancel?.();
+        } catch {}
       }
       try {
         unbindTimers?.();

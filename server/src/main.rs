@@ -496,6 +496,9 @@ async fn run_serve(paths: DaemonPaths, opts: ServeLifecycleOpts) -> i32 {
     }
 
     hub.shutdown();
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let store_shutdown = std::sync::Arc::clone(&hub.store);
+    let _ = tokio::task::spawn_blocking(move || store_shutdown.checkpoint_and_vacuum(true)).await;
     platform::cleanup_local_endpoint(&paths.daemon_sock_path);
     let _ = fs::remove_file(&paths.ws_json_path);
     let _ = fs::remove_file(&paths.pid_path);

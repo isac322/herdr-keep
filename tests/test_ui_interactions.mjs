@@ -1665,11 +1665,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
   // Live 1s working timer: schedules tick ONLY when working threads exist & sidebar visible; cancels when hidden
   let workNotifyCount = 0;
+  const origCxNotify = cx.notify;
+  cx.notify = () => {
+    workNotifyCount++;
+    return origCxNotify?.();
+  };
   const scheduledWorkTimers = [];
   const timerCx = {
     ...cx,
     notify() {
-      workNotifyCount++;
+      throw new Error("syncWorkingTimer must not invoke stale render cx.notify()");
     },
     timer: {
       after(ms, fn) {
@@ -1677,25 +1682,29 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       },
     },
   };
-  view._cancelWorkTick?.();
-  view._cancelWorkTick = null;
-  view.workTickScheduled = false;
-  view.render(timerCx);
-  assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
-  assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
-  assert.ok(
-    scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050,
-    `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`
-  );
-  const cleanupsBeforeTick = view._scope?.cleanupCount;
-  scheduledWorkTimers[0].fn(timerCx);
-  assert.equal(view.workTickScheduled, false, "Timer callback clears workTickScheduled");
-  assert.equal(workNotifyCount, 1, "Timer callback triggers notify() when window is visible");
-  assert.equal(
-    view._scope?.cleanupCount,
-    cleanupsBeforeTick - 1,
-    "Fired one-shot timer removes itself from view scope cleanups"
-  );
+  try {
+    view._cancelWorkTick?.();
+    view._cancelWorkTick = null;
+    view.workTickScheduled = false;
+    view.render(timerCx);
+    assert.equal(view.workTickScheduled, true, "keep-sidebar arms 1s tick when working thread exists");
+    assert.equal(scheduledWorkTimers.length, 1, "keep-sidebar schedules single-shot working tick");
+    assert.ok(
+      scheduledWorkTimers[0].ms >= 120 && scheduledWorkTimers[0].ms <= 1050,
+      `Expected 1s working delay, got ${scheduledWorkTimers[0].ms}`
+    );
+    const cleanupsBeforeTick = view._scope?.cleanupCount;
+    scheduledWorkTimers[0].fn(timerCx);
+    assert.equal(view.workTickScheduled, false, "Timer callback clears workTickScheduled");
+    assert.equal(workNotifyCount, 1, "Timer callback triggers persistent scope notify() when window is visible");
+    assert.equal(
+      view._scope?.cleanupCount,
+      cleanupsBeforeTick - 1,
+      "Fired one-shot timer removes itself from view scope cleanups"
+    );
+  } finally {
+    cx.notify = origCxNotify;
+  }
 
   resetLayout({ sideHidden: true });
   view.render(timerCx);
@@ -3187,6 +3196,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   );
   setView.worktreeDirInput.set_value("/Volumes/FastSSD/wt");
   setView.worktreeDirInput.emit("change", {}, setCx);
+  await flushAsync();
   assert.equal(core.getSettings().worktreeBaseDir, "/Volumes/FastSSD/wt");
   const modifiedLocTree = setView.render(setCx);
   assert.ok(
@@ -3484,6 +3494,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(setView.worktreeDirInput.value(), pickedRemotePath);
   setView.worktreeDirInput.set_value("/srv/devbox-wt");
   setView.worktreeDirInput.emit("change", {}, setCx);
+  await flushAsync();
   assert.equal(core.getMachineSettings("devbox").worktreeBaseDir, "/srv/devbox-wt");
   assert.equal(core.getSettings().worktreeBaseDir, "", "Per-machine worktree override leaves local default untouched");
   clickElement(setView.render(setCx), "set-scope-reset");

@@ -2488,7 +2488,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 65));
 
     assert.equal(core.getState().threads["tb-agy-live"].title, "Fix login timeout");
     assert.equal(core.getState().threads["tb-agy-live"].snapshot?.sessionId, "33333333-4444-4555-8666-777777777777");
@@ -5733,6 +5733,45 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(authFail?.code, "unauthorized");
     assert.equal(wsAuthCalls, 0, "explicit hello_error does not fall back to WS");
     await authErrClient.disconnect();
+  }
+
+  // Verify scheduleSafeTimer cancels underlying after() Task handle, createViewScope cancels spawned tasks, and startDaemonSync uses deterministic slotId
+  {
+    let afterTaskCanceled = false;
+    const cancelTimer = clientMod.scheduleSafeTimer(5000, () => {}, {
+      after: () => ({
+        cancel() {
+          afterTaskCanceled = true;
+        },
+      }),
+    });
+    cancelTimer();
+    assert.equal(afterTaskCanceled, true, "scheduleSafeTimer invokes cancel() on provider.after task handle");
+
+    let spawnTaskCanceled = false;
+    const view = {};
+    const scope = core.createViewScope(view, {
+      spawn: () => ({
+        cancel() {
+          spawnTaskCanceled = true;
+        },
+      }),
+      timer: { after: () => ({ cancel() {} }) },
+    });
+    scope.spawn(async () => {});
+    scope.close();
+    assert.equal(spawnTaskCanceled, true, "createViewScope.close() cancels active spawned Task handles");
+
+    resetHost();
+    core.startDaemonSync({
+      timer: { after: (_ms, _fn) => ({ cancel() {} }) },
+      spawn: () => ({ cancel() {} }),
+      notify: () => {},
+    });
+    const syncClient = core.getDaemonClient();
+    assert.equal(syncClient?._replaceSlot, true, "startDaemonSync requests slot replacement");
+    assert.equal(syncClient?._slotId, "herdr-keep-header-main", "startDaemonSync uses deterministic slotId");
+    core.stopDaemonSync({ disconnect: true });
   }
 
   console.log(

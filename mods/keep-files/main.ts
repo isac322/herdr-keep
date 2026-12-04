@@ -133,7 +133,7 @@ export default class KeepFiles extends View {
     this.watchedDir = null;
   }
 
-  ensureWatch(dir: string, on: string | null, cx: KeepCx): void {
+  ensureWatch(dir: string, on: string | null, _cx: KeepCx): void {
     const localHome = home();
     if (checking() || on || !dir || dir === localHome || dir === "/") {
       this.stopWatch();
@@ -143,20 +143,20 @@ export default class KeepFiles extends View {
     this.stopWatch();
     this.watchedDir = dir;
     const gen = ++this.watchGen;
-    cx.spawn(async (c2) => {
+    this._scope?.spawn(async (c2, isClosed) => {
       try {
-        while (this.watchGen === gen) {
+        while (!isClosed() && this.watchGen === gen) {
           const w = watchFolder(dir);
           this.watcher = w;
           const paths = await w;
-          if (this.watchGen !== gen || !paths?.length) break;
+          if (isClosed() || this.watchGen !== gen || !paths?.length) break;
           await c2.sleep(250);
-          if (this.watchGen !== gen) break;
+          if (isClosed() || this.watchGen !== gen) break;
           await this.loadFiles(this.cwd, c2);
-          if (!this._closed && this.watchGen === gen) c2.notify();
+          if (!isClosed() && this.watchGen === gen) c2.notify();
         }
       } catch {
-        if (this.watchGen === gen) this.stopWatch();
+        if (!isClosed() && this.watchGen === gen) this.stopWatch();
       }
     });
   }
@@ -349,13 +349,13 @@ export default class KeepFiles extends View {
     if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
       this.wasVisible = true;
       this._pendingRootKey = k;
-      cx.spawn(async (c2) => {
+      this._scope?.spawn(async (c2, isClosed) => {
         try {
           await this.loadFiles(null, c2);
         } finally {
           if (this._pendingRootKey === k) this._pendingRootKey = null;
         }
-        c2.notify();
+        if (!isClosed()) c2.notify();
       });
     }
 

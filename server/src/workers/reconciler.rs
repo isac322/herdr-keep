@@ -39,6 +39,7 @@ use rand::Rng;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::Instrument;
 
@@ -503,6 +504,18 @@ fn extract_live_first_message(
     String::new()
 }
 
+fn live_claim_retry_ms(attempts: u32) -> i64 {
+    match attempts {
+        0 => 0,
+        1 => 1_500,
+        2 => 3_000,
+        3 => 5_000,
+        4 => 15_000,
+        5 => 30_000,
+        _ => 60_000,
+    }
+}
+
 fn insert_claimed_file(set: &mut BTreeSet<String>, raw: &str) {
     let tr = raw.trim();
     if tr.is_empty() {
@@ -513,8 +526,10 @@ fn insert_claimed_file(set: &mut BTreeSet<String>, raw: &str) {
     set.insert(clean_display_path(p));
     set.insert(clean_display_path(&canonical_path(p)));
     if let Some(exp) = expand_tilde_nonempty(tr) {
-        set.insert(clean_display_path(&exp));
-        set.insert(clean_display_path(&canonical_path(&exp)));
+        if exp != p {
+            set.insert(clean_display_path(&exp));
+            set.insert(clean_display_path(&canonical_path(&exp)));
+        }
     }
 }
 
@@ -726,6 +741,9 @@ fn maybe_enqueue_title_probe(
     state: &mut ReconcileState,
     pending_enrich: &mut Vec<PendingEnrichTask>,
 ) {
+    let empty_snap = CoreSnapshot::default();
+    let empty_threads = BTreeMap::new();
+    let mut claimed_cache = Some(claimed_by_tab.clone());
     enqueue_tab_probes(
         tab_id,
         tab_panes,
@@ -740,7 +758,9 @@ fn maybe_enqueue_title_probe(
         max_turn,
         rec_created_at,
         None,
-        claimed_by_tab,
+        &empty_snap,
+        &empty_threads,
+        &mut claimed_cache,
         jsonl_title_checked_at,
         session_discovery_checked_at,
         false,
@@ -749,6 +769,8 @@ fn maybe_enqueue_title_probe(
         pending_enrich,
     );
 }
+
+type ClaimedSessionsCache = HashMap<String, (BTreeSet<String>, BTreeSet<String>)>;
 
 #[allow(clippy::too_many_arguments)]
 fn enqueue_tab_probes(
@@ -765,18 +787,21 @@ fn enqueue_tab_probes(
     max_turn: i64,
     rec_created_at: i64,
     agent_started_at_ms: Option<i64>,
-    claimed_by_tab: &HashMap<String, (BTreeSet<String>, BTreeSet<String>)>,
+    snap_for_claims: &CoreSnapshot,
+    threads_for_claims: &BTreeMap<String, ThreadRecord>,
+    claimed_cache: &mut Option<ClaimedSessionsCache>,
     jsonl_title_checked_at: i64,
     session_discovery_checked_at: i64,
     enable_live_claim: bool,
     now: i64,
     state: &mut ReconcileState,
     pending_enrich: &mut Vec<PendingEnrichTask>,
-) {
+) -> Option<i64> {
     let Some((ag_kind, lead_term, sid, sfile)) =
         resolve_lead_agent_info(tab_panes, terminals, best_agent, rec, snapshot)
     else {
-        return;
+        state.live_claim_checked_at.remove(tab_id);
+        return None;
     };
 
     let tab_cwd = lead_term
@@ -801,29 +826,25 @@ fn enqueue_tab_probes(
         && lead_term.is_some_and(|t| t.term_state != "finished")
         && (sid.is_empty() || (ag_kind != "agy" && sfile.is_empty()))
         && !tab_cwd.is_empty();
-    let want_live_claim = if need_live_claim {
+    let (want_live_claim, live_claim_due) = if need_live_claim {
         let (last_claim_at, attempts) = state
             .live_claim_checked_at
             .get(tab_id)
             .copied()
             .unwrap_or((0, 0));
-        let retry_ms = if attempts == 0 {
-            0
-        } else if attempts <= 3 {
-            1_500
-        } else {
-            5_000
-        };
+        let retry_ms = live_claim_retry_ms(attempts);
         if last_claim_at == 0 || now - last_claim_at >= retry_ms {
+            let next_attempts = attempts.saturating_add(1);
             state
                 .live_claim_checked_at
-                .insert(tab_id.to_string(), (now, attempts.saturating_add(1)));
-            true
+                .insert(tab_id.to_string(), (now, next_attempts));
+            (true, Some(now + live_claim_retry_ms(next_attempts)))
         } else {
-            false
+            (false, Some(last_claim_at + retry_ms))
         }
     } else {
-        false
+        state.live_claim_checked_at.remove(tab_id);
+        (false, None)
     };
 
     let mut want_title =
@@ -851,7 +872,7 @@ fn enqueue_tab_probes(
     }
 
     if !want_title && !want_live_claim {
-        return;
+        return live_claim_due;
     }
 
     let fg_pid = lead_term.and_then(|t| t.foreground_pid);
@@ -864,6 +885,9 @@ fn enqueue_tab_probes(
 
     let key = if ag_kind == "agy" {
         let filter = if sid.is_empty() {
+            let claimed_by_tab = claimed_cache.get_or_insert_with(|| {
+                collect_claimed_sessions(snap_for_claims, threads_for_claims)
+            });
             Some(build_discovery_filter_for_tab(
                 tab_id,
                 Some(min_modified_ms),
@@ -888,6 +912,8 @@ fn enqueue_tab_probes(
             space_folder: sp_folder.to_string(),
         })
     } else if !tab_cwd.is_empty() {
+        let claimed_by_tab = claimed_cache
+            .get_or_insert_with(|| collect_claimed_sessions(snap_for_claims, threads_for_claims));
         let filter = build_discovery_filter_for_tab(
             tab_id,
             Some(min_modified_ms),
@@ -952,6 +978,7 @@ fn enqueue_tab_probes(
             agent_started_at_ms: Some(eff_started_at),
         });
     }
+    live_claim_due
 }
 
 fn parse_dormant_pane_snapshot(
@@ -1377,10 +1404,18 @@ pub async fn reconcile_local_with_forest(
         }
 
         let mut aliases_scanned = force_git || now - state.last_project_alias_scan_at >= 15_000;
+        let mut did_local_mutate = false;
         if aliases_scanned {
             state.last_project_alias_scan_at = now;
-            if let Err(error) = store.reconcile_project_aliases(core_id, None, Some(events)) {
-                tracing::warn!(%error, "project path reconciliation failed");
+            match store.reconcile_project_aliases(core_id, None, Some(events)) {
+                Ok(changed) => {
+                    if changed {
+                        did_local_mutate = true;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "project path reconciliation failed");
+                }
             }
         }
 
@@ -1393,12 +1428,6 @@ pub async fn reconcile_local_with_forest(
         let mut local_spaces = 0_i64;
         let mut total_tabs = 0_i64;
         let mut threads_written = 0_i64;
-        let mut did_local_mutate = false;
-
-        if aliases_scanned {
-            // Reconciling aliases may have updated projects/threads before snapshot.
-            did_local_mutate = true;
-        }
 
         let hysteresis_ms = settings
             .get("workingHysteresisMs")
@@ -1472,9 +1501,20 @@ pub async fn reconcile_local_with_forest(
         for p in &snap.panes {
             panes_by_tab.entry(p.tab.clone()).or_default().push(p);
         }
-        let claimed_by_tab = collect_claimed_sessions(&snap, &cur_threads);
+        let mut claimed_cache: Option<ClaimedSessionsCache> = None;
 
         let mut folders_to_refresh = Vec::new();
+        let mut seen_refresh_keys: HashSet<String> = HashSet::new();
+        let mut push_refresh_folder = |folder: &str| {
+            let trimmed = folder.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let dedup_key = normalize_folder(trimmed);
+            if seen_refresh_keys.insert(dedup_key) {
+                folders_to_refresh.push(trimmed.to_string());
+            }
+        };
         let mut finished_tabs = Vec::new();
         let mut active_tab_ids = HashSet::new();
         let mut pending_enrich = Vec::new();
@@ -1489,9 +1529,7 @@ pub async fn reconcile_local_with_forest(
                 continue;
             }
             local_spaces += 1;
-            if !sp.folder.is_empty() && !folders_to_refresh.contains(&sp.folder) {
-                folders_to_refresh.push(sp.folder.clone());
-            }
+            push_refresh_folder(&sp.folder);
 
             // Auto-register project when folder is a real local workspace directory (excluding linked worktrees on Tick 1)
             if sp.name != "No project" {
@@ -1499,7 +1537,7 @@ pub async fn reconcile_local_with_forest(
                     if norm_sp_folder != sp.folder {
                         // The sidebar also looks up Git metadata by the registered
                         // folder, which may be a subdirectory of the Git root.
-                        folders_to_refresh.push(norm_sp_folder.clone());
+                        push_refresh_folder(&norm_sp_folder);
                     }
                     if !aliases_scanned
                         && !cur_projects.contains_key(&pkey)
@@ -1509,6 +1547,7 @@ pub async fn reconcile_local_with_forest(
                         state.last_project_alias_scan_at = now;
                         match store.reconcile_project_aliases(core_id, None, Some(events)) {
                             Ok(true) => {
+                                did_local_mutate = true;
                                 cur_projects = store.list_projects().unwrap_or(cur_projects);
                             }
                             Ok(false) => {}
@@ -1517,9 +1556,9 @@ pub async fn reconcile_local_with_forest(
                             }
                         }
                     }
-                    if !is_scratch_folder(&norm_sp_folder, &settings)
-                        && !cur_projects.contains_key(&pkey)
+                    if !cur_projects.contains_key(&pkey)
                         && !deleted_projects.contains(&pkey)
+                        && !is_scratch_folder(&norm_sp_folder, &settings)
                     {
                         let lex_folder = normalize_folder(&sp.folder);
                         let gi = git_cache
@@ -2160,7 +2199,7 @@ pub async fn reconcile_local_with_forest(
                     {
                         state.live_claim_checked_at.remove(&tab.id);
                     }
-                    enqueue_tab_probes(
+                    if let Some(due) = enqueue_tab_probes(
                         &tab.id,
                         &cur_panes,
                         &tab_snap.terminals,
@@ -2178,7 +2217,9 @@ pub async fn reconcile_local_with_forest(
                         live_sum.max_turn,
                         rec.created_at,
                         rec.agent_started_at_ms,
-                        &claimed_by_tab,
+                        &snap,
+                        &cur_threads,
+                        &mut claimed_cache,
                         if post_was_created {
                             0
                         } else {
@@ -2193,20 +2234,9 @@ pub async fn reconcile_local_with_forest(
                         now,
                         state,
                         &mut pending_enrich,
-                    );
-                    if let Some(&(checked_at, attempts)) = state.live_claim_checked_at.get(&tab.id) {
-                        if rec.live_session_id.is_none()
-                            && live_sum
-                                .best_agent
-                                .as_deref()
-                                .is_some_and(|a| !a.is_empty() && a != "shell")
-                        {
-                            let retry_ms = if attempts <= 3 { 1_500 } else { 5_000 };
-                            let due = checked_at + retry_ms;
-                            live_claim_due_at = Some(
-                                live_claim_due_at.map(|c| c.min(due)).unwrap_or(due),
-                            );
-                        }
+                    ) {
+                        live_claim_due_at =
+                            Some(live_claim_due_at.map(|c| c.min(due)).unwrap_or(due));
                     }
                     cur_threads.insert(rec.id.clone(), rec);
                 }
@@ -2638,10 +2668,7 @@ pub async fn reconcile_local_with_forest(
 
         for term in snap.terminals.values() {
             if term.parent.is_some() {
-                let cwd = term.cwd.trim();
-                if !cwd.is_empty() && !folders_to_refresh.iter().any(|f| f == cwd) {
-                    folders_to_refresh.push(cwd.to_string());
-                }
+                push_refresh_folder(&term.cwd);
             }
         }
 
@@ -2770,7 +2797,7 @@ pub async fn reconcile_local_with_forest(
             || did_enrich_io
             || did_git_pr_io
             || store.write_epoch() != start_write_epoch
-            || fresh_snap != snap;
+            || (!Arc::ptr_eq(&fresh_snap, &snap) && *fresh_snap != *snap);
         let (fresh_threads, fresh_projects, fresh_git_cache) = if need_rebuild {
             (
                 store.list_threads().unwrap_or(cur_threads),
@@ -7479,5 +7506,83 @@ mod tests {
             "locked tab with pending auto-title must keep wake deadline"
         );
         assert!(rstate.pending_auto_title_by_tab.contains_key("tb1"));
+    }
+
+    #[tokio::test]
+    async fn hook_claimed_tab_clears_live_claim_checked_at_zero_spin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": dir.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-hook",
+                        "name": "omp",
+                        "active": true,
+                        "root": { "id": "p1", "type": "block", "content": { "terminal": "t1" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t1",
+                "status": "working",
+                "state": "live",
+                "cwd": dir.path().to_string_lossy(),
+                "foreground": { "program": "omp" }
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+        let store = std::sync::Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-hook".into(),
+                space_id: "sp1".into(),
+                title: "Existing Hook Claim".into(),
+                snapshot: Some(crate::protocol::domain::ThreadSnapshot {
+                    agent: "omp".into(),
+                    session_id: "sid-hook-1".into(),
+                    session_file: "/tmp/sid-hook-1.jsonl".into(),
+                    cwd: dir.path().to_string_lossy().into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let events = EventBus::new(16);
+        let tab_locks = TabLockRegistry::default();
+        let forest = tokio::sync::RwLock::new(LiveTerminalForest::default());
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+        let mut rstate = ReconcileState::default();
+        rstate
+            .live_claim_checked_at
+            .insert("tb-hook".into(), (now_ms() - 5_000, 1));
+        let outcome = reconcile_local_with_forest(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+            &forest,
+        )
+        .await;
+        assert!(
+            outcome.live_claim_due_at.is_none(),
+            "hook-claimed tab must not keep a past live_claim_due_at spin deadline"
+        );
+        assert!(
+            !rstate.live_claim_checked_at.contains_key("tb-hook"),
+            "hook-claimed tab must clear live_claim_checked_at"
+        );
     }
 }

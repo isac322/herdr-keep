@@ -29,7 +29,7 @@ impl TabLockRegistry {
     }
 
     fn get_or_insert_mutex(&self, tab_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut map = self.locks.lock().unwrap();
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > 256 {
             map.retain(|_, w| w.strong_count() > 0);
         }
@@ -63,7 +63,7 @@ impl TabLockRegistry {
 
     #[cfg(test)]
     fn active_entry_count(&self) -> usize {
-        let mut map = self.locks.lock().unwrap();
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, w| w.strong_count() > 0);
         map.len()
     }

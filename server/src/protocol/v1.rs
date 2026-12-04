@@ -5,6 +5,38 @@ use serde_json::{json, value::RawValue, Map, Value};
 
 pub struct V1Codec;
 
+struct EventDataRef<'a>(&'a DomainEvent);
+
+impl Serialize for EventDataRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_wire_data(serializer)
+    }
+}
+
+#[derive(Serialize)]
+struct EventLineEnvelope<'a> {
+    #[serde(rename = "type")]
+    typ: &'static str,
+    event: &'static str,
+    core_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seq: Option<i64>,
+    data: EventDataRef<'a>,
+}
+
+pub(crate) fn encode_v1_event_line(event: &DomainEvent) -> String {
+    let env = EventLineEnvelope {
+        typ: "event",
+        event: event.event_name(),
+        core_id: event.core_id(),
+        seq: event.seq(),
+        data: EventDataRef(event),
+    };
+    let mut s = serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string());
+    s.push('\n');
+    s
+}
+
 pub(crate) fn target_from_val(v: &Value) -> TargetSpec {
     let target_core = v
         .get("target_core")
@@ -346,6 +378,10 @@ impl WireCodec for V1Codec {
             frame["seq"] = json!(seq);
         }
         frame
+    }
+
+    fn encode_event_line(&self, event: &DomainEvent) -> String {
+        encode_v1_event_line(event)
     }
 
     fn describe(&self) -> Value {

@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, spaces, focused, nextCommand } from "herdr";
+import { checking, focused, nextCommand, props, spaces } from "herdr";
 import type { ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -38,16 +38,18 @@ export default class KeepDormant extends View {
     this._scope = createViewScope(this, cx);
     this.handle = cx.focus_handle();
     this.copied = false;
-    this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
-      while (!isClosed()) {
-        const cmd = await nextCommand().catch(() => null);
-        if (!cmd || isClosed()) break;
-        if (cmd === "focus") {
-          this.handle.focus();
-          c2.notify();
+    if (!checking()) {
+      this._scope.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
+        while (!isClosed()) {
+          const cmd = await nextCommand().catch(() => null);
+          if (!cmd || isClosed()) break;
+          if (cmd === "focus") {
+            this.handle.focus();
+            c2.notify();
+          }
         }
-      }
-    });
+      });
+    }
   }
 
   close(): void {

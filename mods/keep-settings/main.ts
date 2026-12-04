@@ -132,6 +132,7 @@ export default class KeepSettings extends View {
   copiedLogin!: string | null;
   copiedKeepdPrompt!: string | null;
   _syncingLocInputs!: boolean;
+  _locInputTimers!: Map<string, () => void>;
   _mkLocInput!: (key: string, placeholder: string, val?: string) => InputState;
   projectsDirInput!: InputState;
   worktreeDirInput!: InputState;
@@ -161,14 +162,46 @@ export default class KeepSettings extends View {
     this.copiedLogin = null;
     this.copiedKeepdPrompt = null;
     this._syncingLocInputs = false;
+    this._locInputTimers = new Map();
     const initMs = getMachineSettings(this.targetMachine);
     const mkLocInput = (key: string, placeholder: string, val: string = initMs[key] || ""): InputState => {
       const inp = trackInputFocus(InputState.new({ value: val, placeholder }));
-      inp.on("change", (_e, c2) => {
-        if (this._syncingLocInputs) return;
+      const flushLocInput = (notifyCx: KeepCx | Record<string, any> | null) => {
+        if (this._syncingLocInputs || this._closed) return;
+        const prevCancel = this._locInputTimers.get(key);
+        if (prevCancel) {
+          prevCancel();
+          this._locInputTimers.delete(key);
+        }
         updateMachineSettings(this.targetMachine, { [key]: inp.value().trim() });
+        notifyCx?.notify?.();
+      };
+      inp.on("change", (_e, c2) => {
+        if (this._syncingLocInputs || this._closed) return;
+        const prevCancel = this._locInputTimers.get(key);
+        if (prevCancel) {
+          prevCancel();
+          this._locInputTimers.delete(key);
+        }
+        const cancel =
+          this._scope?.after(
+            300,
+            () => {
+              this._locInputTimers.delete(key);
+              if (this._closed) return;
+              updateMachineSettings(this.targetMachine, { [key]: inp.value().trim() });
+              this._scope?.notify?.();
+            },
+            c2
+          ) ?? null;
+        if (cancel) {
+          this._locInputTimers.set(key, cancel);
+        } else {
+          updateMachineSettings(this.targetMachine, { [key]: inp.value().trim() });
+        }
         c2?.notify?.();
       });
+      inp.on("submit", (_e, c2) => flushLocInput(c2));
       return inp;
     };
     this._mkLocInput = mkLocInput;
@@ -236,9 +269,9 @@ export default class KeepSettings extends View {
     this.syncLocationInputsForMachine();
     if (this.tab === "agents") {
       this.agentsLoaded = false;
-      cx?.spawn?.(async (c2) => {
+      this._scope?.spawn(async (c2, isClosed) => {
         await this.refreshAgentsCheck();
-        c2?.notify?.();
+        if (!isClosed()) c2?.notify?.();
       });
     }
     cx?.notify?.();
@@ -267,6 +300,8 @@ export default class KeepSettings extends View {
 
   close(): void {
     this._closed = true;
+    for (const cancel of this._locInputTimers?.values() || []) cancel?.();
+    this._locInputTimers?.clear();
     this._scope?.close();
     this._scope = null;
     this.projectsDirInput?.release();
@@ -1682,11 +1717,11 @@ export default class KeepSettings extends View {
               variant: running ? "default" : "primary",
               disabled: running || !canCleanupNow,
               minW: 96,
-              onClick: (_e, cx) => {
+              onClick: () => {
                 if (running || !canCleanupNow) return;
-                cx.spawn(async (c2) => {
+                this._scope?.spawn(async (c2, isClosed) => {
                   await runStorageCleanup({ force: true, machine: this.targetMachine });
-                  c2.notify();
+                  if (!isClosed()) c2.notify();
                 });
               },
             })
@@ -1974,10 +2009,10 @@ export default class KeepSettings extends View {
               label: t("common.refresh"),
               icon: "refresh-cw",
               size: "xs",
-              onClick: (_e, cx) => {
-                cx.spawn(async (c2) => {
+              onClick: () => {
+                this._scope?.spawn(async (c2, isClosed) => {
                   await refreshMachinesList();
-                  c2.notify();
+                  if (!isClosed()) c2.notify();
                 });
               },
             })
@@ -2029,10 +2064,10 @@ export default class KeepSettings extends View {
                       label: t("daemon.reconnect"),
                       size: "xs",
                       minW: 78,
-                      onClick: (_e, cx) => {
-                        cx.spawn(async (c2) => {
+                      onClick: () => {
+                        this._scope?.spawn(async (c2, isClosed) => {
                           await reconnectDaemon();
-                          c2.notify();
+                          if (!isClosed()) c2.notify();
                         });
                       },
                     })
@@ -2316,12 +2351,12 @@ export default class KeepSettings extends View {
                               this.machineBusy[m.name] = true;
                               this.confirmRmMachine = null;
                               cx.notify();
-                              cx.spawn(async (c2) => {
+                              this._scope?.spawn(async (c2, isClosed) => {
                                 await hc(["machine", "rm", m.name]).catch(() => {});
                                 delete this.machineBusy[m.name];
                                 this.machineNotice = t("settings.removedMachineNotice", { name: m.name });
                                 await refreshMachinesList();
-                                c2.notify();
+                                if (!isClosed()) c2.notify();
                               });
                             },
                           })

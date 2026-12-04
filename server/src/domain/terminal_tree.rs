@@ -3,7 +3,7 @@ use crate::domain::path::canonical_folder_key;
 use crate::domain::project::canonical_project_identity;
 use crate::protocol::domain::{GitInfoRecord, ProjectRecord, ThreadRecord};
 use crate::workers::reconciler::{detect_terminal_agent_kind, normalize_pane_status};
-use crate::workers::sessions::clean_harness_title;
+use crate::workers::sessions::clean_harness_title_lexical;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -246,7 +246,8 @@ pub fn descendant_terminals_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> Ve
     out
 }
 
-pub fn has_active_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> bool {
+pub fn active_descendant_tabs_in_snapshot(snap: &CoreSnapshot) -> HashSet<String> {
+    let mut active = HashSet::new();
     let (live_tab_space, pane_by_term) = collect_snapshot_maps(snap);
     for term in snap.terminals.values() {
         if pane_by_term.contains_key(&term.address) {
@@ -255,25 +256,27 @@ pub fn has_active_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> 
         let Some(ref parent_addr) = term.parent else {
             continue;
         };
-        let Some((root_tab, _)) =
-            resolve_root_tab_static(parent_addr, snap, &pane_by_term, &live_tab_space)
-        else {
-            continue;
-        };
-        if root_tab != tab_id {
+        if term.term_state == "finished" {
             continue;
         }
         let status = effective_terminal_status(term, None);
-        if term.term_state != "finished"
-            && matches!(
-                status.as_str(),
-                "working" | "pending_approval" | "awaiting_input"
-            )
+        if !matches!(
+            status.as_str(),
+            "working" | "pending_approval" | "awaiting_input"
+        ) {
+            continue;
+        }
+        if let Some((root_tab, _)) =
+            resolve_root_tab_static(parent_addr, snap, &pane_by_term, &live_tab_space)
         {
-            return true;
+            active.insert(root_tab);
         }
     }
-    false
+    active
+}
+
+pub fn has_active_descendants_in_snapshot(snap: &CoreSnapshot, tab_id: &str) -> bool {
+    active_descendant_tabs_in_snapshot(snap).contains(tab_id)
 }
 
 fn leaf_name(path: &str) -> Option<String> {
@@ -336,29 +339,63 @@ fn is_same_or_descendant_path(child_canon: Option<&str>, parent_canon: Option<&s
         .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
 }
 
-fn resolve_project_name_for_cwd(
-    cwd: &str,
-    projects: &BTreeMap<String, ProjectRecord>,
-    git_cache: &BTreeMap<String, GitInfoRecord>,
-) -> Option<String> {
-    let trimmed = cwd.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let common_dir = resolve_git_common_dir(trimmed, git_cache);
-    let child_id = canonical_project_identity(trimmed).map(|(k, _)| k);
-    for proj in projects.values() {
-        let p_common = resolve_git_common_dir(&proj.folder, git_cache);
-        let p_id = canonical_project_identity(&proj.folder).map(|(k, _)| k);
-        if (common_dir.is_some() && common_dir == p_common)
-            || (child_id.is_some() && child_id == p_id)
-            || canonical_folder_key(trimmed)
-                .is_some_and(|ck| canonical_folder_key(&proj.folder).is_some_and(|pk| ck == pk))
-        {
-            return Some(proj.name.clone());
+struct ProjectLookupIndex {
+    by_common_dir: HashMap<String, String>,
+    by_proj_id: HashMap<String, String>,
+    by_canon_folder: HashMap<String, String>,
+}
+
+impl ProjectLookupIndex {
+    fn new(
+        projects: &BTreeMap<String, ProjectRecord>,
+        git_cache: &BTreeMap<String, GitInfoRecord>,
+    ) -> Self {
+        let mut by_common_dir = HashMap::new();
+        let mut by_proj_id = HashMap::new();
+        let mut by_canon_folder = HashMap::new();
+        for proj in projects.values() {
+            if let Some(common) = resolve_git_common_dir(&proj.folder, git_cache) {
+                by_common_dir
+                    .entry(common)
+                    .or_insert_with(|| proj.name.clone());
+            }
+            if let Some((pid, _)) = canonical_project_identity(&proj.folder) {
+                by_proj_id.entry(pid).or_insert_with(|| proj.name.clone());
+            }
+            if let Some(ck) = canonical_folder_key(&proj.folder) {
+                by_canon_folder
+                    .entry(ck)
+                    .or_insert_with(|| proj.name.clone());
+            }
+        }
+        Self {
+            by_common_dir,
+            by_proj_id,
+            by_canon_folder,
         }
     }
-    leaf_name(trimmed)
+
+    fn resolve_for_cwd(
+        &self,
+        trimmed_cwd: &str,
+        child_common: Option<&str>,
+        child_proj_id: Option<&str>,
+        child_cwd_canon: Option<&str>,
+    ) -> Option<String> {
+        if trimmed_cwd.is_empty() {
+            return None;
+        }
+        if let Some(name) = child_common.and_then(|c| self.by_common_dir.get(c)) {
+            return Some(name.clone());
+        }
+        if let Some(name) = child_proj_id.and_then(|p| self.by_proj_id.get(p)) {
+            return Some(name.clone());
+        }
+        if let Some(name) = child_cwd_canon.and_then(|ck| self.by_canon_folder.get(ck)) {
+            return Some(name.clone());
+        }
+        leaf_name(trimmed_cwd)
+    }
 }
 
 fn child_display_name(term: &CoreTerminal, agent: &str) -> String {
@@ -377,7 +414,7 @@ fn child_display_name(term: &CoreTerminal, agent: &str) -> String {
         if c.is_empty() {
             continue;
         }
-        let cleaned = clean_harness_title(c, &term.cwd, "");
+        let cleaned = clean_harness_title_lexical(c, &term.cwd, "");
         if !cleaned.is_empty() {
             return cleaned;
         }
@@ -453,6 +490,8 @@ impl LiveTerminalForest {
         }
 
         let mut new_last_seen: HashMap<String, ChildAgentView> = HashMap::new();
+        let proj_index =
+            (!snap.terminals.is_empty()).then(|| ProjectLookupIndex::new(projects, git_cache));
 
         for term in snap.terminals.values() {
             // Standalone / promoted pane terminals belong to their own tab, not as sub-agent tabs.
@@ -526,7 +565,14 @@ impl LiveTerminalForest {
             let status = effective_terminal_status(term, None);
             let branch = resolve_git_branch(&child_cwd, git_cache)
                 .or_else(|| term.labels.get("git.branch").cloned());
-            let project_name = resolve_project_name_for_cwd(&child_cwd, projects, git_cache);
+            let project_name = proj_index.as_ref().and_then(|idx| {
+                idx.resolve_for_cwd(
+                    &child_cwd,
+                    child_common.as_deref(),
+                    child_proj_id.as_deref(),
+                    child_cwd_canon.as_deref(),
+                )
+            });
             let view = ChildAgentView {
                 address: term.address.clone(),
                 parent: Some(parent_addr.clone()),
@@ -757,7 +803,7 @@ impl LiveTerminalForest {
         settings: &Value,
         now_ms: i64,
     ) -> EffectiveThreadView {
-        let mut items = self
+        let items = self
             .children_by_tab
             .get(tab_id)
             .cloned()
@@ -776,15 +822,13 @@ impl LiveTerminalForest {
             })
             .unwrap_or_default();
 
-        let rollup = build_rollup(&items, &recent_failed);
+        let rollup = build_rollup(items, &recent_failed);
         let detached_pair = self.detached_from_tab.get(tab_id).cloned();
         let mut view = project_with_rollup(rec, rollup, recent_failed, settings);
         if let Some((parent_tab, term_addr)) = detached_pair {
             view.detached_from_tab = Some(parent_tab);
             view.detached_terminal = Some(term_addr);
         }
-        // Keep `items` moved cleanly without extra allocation.
-        items.clear();
         view
     }
 
@@ -809,15 +853,15 @@ impl LiveTerminalForest {
     }
 }
 
-fn build_rollup(items: &[ChildAgentView], recent_failed: &[ChildAgentView]) -> ChildrenRollup {
+fn build_rollup(items: Vec<ChildAgentView>, recent_failed: &[ChildAgentView]) -> ChildrenRollup {
     let mut rollup = ChildrenRollup {
         total: items.len(),
         highest_status: "idle".to_string(),
-        items: items.to_vec(),
+        items,
         ..Default::default()
     };
 
-    for c in items {
+    for c in &rollup.items {
         match c.status.as_str() {
             "working" => rollup.working += 1,
             "pending_approval" | "awaiting_input" => rollup.attention += 1,

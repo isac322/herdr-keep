@@ -351,10 +351,14 @@ pub async fn refresh_pending_prs(
     let mut changed = false;
     let mut stale: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
     let mut live: BTreeMap<&str, Vec<&PendingPrRow>> = BTreeMap::new();
-    for row in rows
-        .iter()
-        .filter(|r| !r.is_terminal() || r.pr_state.as_deref() == Some("CLOSED"))
-    {
+    const CLOSED_PR_RECHECK_WINDOW_MS: i64 = 24 * 3600 * 1000;
+    for row in rows.iter().filter(|r| {
+        !r.is_terminal()
+            || (r.pr_state.as_deref() == Some("CLOSED")
+                && r.consumed_at == 0
+                && now.saturating_sub(r.checked_at.max(r.last_pushed_at))
+                    < CLOSED_PR_RECHECK_WINDOW_MS)
+    }) {
         let bucket = if row.pr_number.is_none() && row.last_pushed_at + UNRESOLVED_GRACE_MS < now {
             &mut stale
         } else {
@@ -366,11 +370,13 @@ pub async fn refresh_pending_prs(
         let Some(_guard) = tab_locks.try_lock(tab) else {
             continue;
         };
-        for row in tab_rows {
-            let _ = store.delete_pending_pr(row, core_id, events);
+        if store
+            .delete_pending_prs_for_tab(tab, tab_rows, core_id, events)
+            .unwrap_or(false)
+        {
+            changed = true;
+            wake.notify_one();
         }
-        changed = true;
-        wake.notify_one();
     }
 
     // Each distinct (repo, branch) is looked up once; a tab is applied when the last of its lookups returns.
@@ -461,13 +467,10 @@ fn apply_tab_lookups(
     let Some(_guard) = tab_locks.try_lock(tab) else {
         return false;
     };
-    let mut changed = false;
-    for (row, lookup) in updates {
-        changed |= store
-            .update_pending_pr_lookup(row, &lookup, now_ms(), core_id, events)
-            .unwrap_or(false);
-    }
-    changed
+    let refs: Vec<(&PendingPrRow, &PrLookup)> = updates.iter().map(|(r, l)| (*r, l)).collect();
+    store
+        .update_pending_pr_lookups_for_tab(tab, &refs, now_ms(), core_id, events)
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

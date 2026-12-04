@@ -54,7 +54,6 @@ fn register_slot_if_requested(
     slot_id: Option<&str>,
     subscribe_events: bool,
     client_kind: &str,
-    local_cid: &str,
 ) -> (Option<SlotGuard>, Option<watch::Receiver<bool>>) {
     let Some(sid) = slot_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return (None, None);
@@ -64,9 +63,9 @@ fn register_slot_if_requested(
     }
     let (evict_tx, evict_rx) = watch::channel(false);
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let slot = format!("{}:{}:{}", client_kind, local_cid, sid);
+    let slot = format!("{}:{}", client_kind, sid);
     let prev_tx = {
-        let mut map = slots.lock().unwrap();
+        let mut map = slots.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(slot.clone(), (conn_id, evict_tx))
             .map(|(_, tx)| tx)
     };
@@ -154,25 +153,61 @@ fn event_coalesce_key(ev: &DomainEvent) -> Option<(&'static str, &str, Option<&s
     }
 }
 
-fn approx_event_bytes(schema_version: u32, env: &BroadcastEnvelope) -> usize {
-    match schema_version {
-        1 => env.encode_v1_line().len(),
-        2 => env.encode_v2_line().len(),
+fn approx_event_bytes(ev: &DomainEvent) -> usize {
+    match ev {
+        DomainEvent::LiveUpdated { threads, .. } => threads.len().saturating_mul(256).max(128),
+        DomainEvent::StateSnapshot { snapshot, .. } => snapshot
+            .threads
+            .len()
+            .saturating_add(snapshot.projects.len())
+            .saturating_mul(256)
+            .max(256),
+        DomainEvent::MachinesUpdated { machines, .. } => {
+            machines.len().saturating_mul(256).max(128)
+        }
         _ => 256,
     }
+}
+
+fn push_coalesced_staged(
+    staged: &mut std::collections::VecDeque<Arc<BroadcastEnvelope>>,
+    env: Arc<BroadcastEnvelope>,
+    local_cid: &str,
+) {
+    if let Some(key) = event_coalesce_key(&env.event) {
+        if let Some(pos) = staged
+            .iter()
+            .position(|prev| event_coalesce_key(&prev.event) == Some(key))
+        {
+            staged[pos] = env;
+            return;
+        }
+    }
+    if staged.len() >= 512 {
+        staged.clear();
+        staged.push_back(Arc::new(BroadcastEnvelope::new(
+            DomainEvent::SyncResetRequired {
+                core_id: local_cid.to_string(),
+                reason: "ws_pace_overflow".to_string(),
+            },
+        )));
+        return;
+    }
+    staged.push_back(env);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn fill_coalesced_batch(
     batch: &mut Vec<OutFrame>,
     initial_bytes: usize,
-    out_rx: &mut mpsc::UnboundedReceiver<String>,
+    out_rx: &mut mpsc::Receiver<String>,
     mut ev_rx: Option<&mut broadcast::Receiver<Arc<BroadcastEnvelope>>>,
     out_closed: &mut bool,
     ev_closed: &mut bool,
     schema_version: u32,
     lagged_span_name: &'static str,
     local_cid: &str,
+    local_cid_filter: Option<&str>,
     max_frames: usize,
 ) {
     let mut batch_bytes = initial_bytes;
@@ -196,8 +231,13 @@ fn fill_coalesced_batch(
                 loop {
                     match rx.try_recv() {
                         Ok(env) if !should_deliver_event(schema_version, &env.event) => continue,
+                        Ok(env)
+                            if local_cid_filter.is_some_and(|cid| env.event.core_id() != cid) =>
+                        {
+                            continue;
+                        }
                         Ok(env) => {
-                            let approx = approx_event_bytes(schema_version, &env);
+                            let approx = approx_event_bytes(&env.event);
                             if let Some(key) = event_coalesce_key(&env.event) {
                                 if let Some(prev_idx) = batch.iter().position(|f| match f {
                                     OutFrame::Event(prev) => {
@@ -206,8 +246,7 @@ fn fill_coalesced_batch(
                                     _ => false,
                                 }) {
                                     if let OutFrame::Event(prev_env) = batch.remove(prev_idx) {
-                                        let prev_bytes =
-                                            approx_event_bytes(schema_version, &prev_env);
+                                        let prev_bytes = approx_event_bytes(&prev_env.event);
                                         batch_bytes = batch_bytes.saturating_sub(prev_bytes);
                                     }
                                 }
@@ -234,11 +273,8 @@ fn fill_coalesced_batch(
                                     core_id: local_cid.to_string(),
                                     reason: format!("broadcast_lagged:{n}"),
                                 }));
-                            let approx = approx_event_bytes(schema_version, &rst);
-                            batch_bytes = batch_bytes.saturating_add(approx);
                             batch.push(OutFrame::Event(rst));
-                            progressed = true;
-                            break;
+                            return;
                         }
                         Err(broadcast::error::TryRecvError::Closed) => {
                             *ev_closed = true;
@@ -371,38 +407,55 @@ pub async fn start_servers(hub: Arc<Hub>) -> Result<u16, String> {
     let expected_token = token.clone();
     let slots: SlotRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
     tokio::spawn(async move {
-        while let Ok((stream, _)) = tcp_listener.accept().await {
-            let _ = stream.set_nodelay(true);
-            let h = Arc::clone(&hub_ws);
-            let tok = expected_token.clone();
-            let reg = Arc::clone(&slots);
-            tokio::spawn(async move {
-                let mut peek_buf = [0u8; 1];
-                let peek_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    stream.peek(&mut peek_buf),
-                )
-                .await;
-                match peek_res {
-                    Ok(Ok(1)) if peek_buf[0] == b'{' => {
-                        handle_tcp_ndjson_conn(h, stream, tok, reg).await;
-                    }
-                    Ok(Ok(_)) => {
-                        handle_ws_conn(h, stream, tok, reg).await;
-                    }
-                    _ => {}
+        loop {
+            match tcp_listener.accept().await {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    let h = Arc::clone(&hub_ws);
+                    let tok = expected_token.clone();
+                    let reg = Arc::clone(&slots);
+                    tokio::spawn(async move {
+                        let mut peek_buf = [0u8; 1];
+                        let peek_res = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            stream.peek(&mut peek_buf),
+                        )
+                        .await;
+                        match peek_res {
+                            Ok(Ok(0)) => {}
+                            Ok(Ok(1)) if peek_buf[0] == b'{' => {
+                                handle_tcp_ndjson_conn(h, stream, tok, reg).await;
+                            }
+                            Ok(Ok(_)) => {
+                                handle_ws_conn(h, stream, tok, reg).await;
+                            }
+                            _ => {}
+                        }
+                    });
                 }
-            });
+                Err(e) => {
+                    tracing::warn!(error = %e, "tcp listener accept error; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
         }
     });
 
     let hub_local = Arc::clone(&hub);
     tokio::spawn(async move {
-        while let Ok(stream) = local_listener.accept().await {
-            let h = Arc::clone(&hub_local);
-            tokio::spawn(async move {
-                handle_local_conn(h, stream).await;
-            });
+        loop {
+            match local_listener.accept().await {
+                Ok(stream) => {
+                    let h = Arc::clone(&hub_local);
+                    tokio::spawn(async move {
+                        handle_local_conn(h, stream).await;
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "local listener accept error; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
         }
     });
 
@@ -704,22 +757,55 @@ async fn execute_decoded_request(
 struct ConnRequestDispatcher {
     hub: Arc<Hub>,
     codec: Arc<dyn WireCodec>,
-    out_tx: mpsc::UnboundedSender<String>,
-    scopes: HashMap<String, mpsc::UnboundedSender<(String, DomainRequest, tracing::Span)>>,
+    out_tx: mpsc::Sender<String>,
+    inflight: Arc<tokio::sync::Semaphore>,
+    scopes: HashMap<String, mpsc::Sender<(String, DomainRequest, tracing::Span)>>,
 }
 
 impl ConnRequestDispatcher {
-    fn new(
-        hub: Arc<Hub>,
-        codec: Arc<dyn WireCodec>,
-        out_tx: mpsc::UnboundedSender<String>,
-    ) -> Self {
+    fn new(hub: Arc<Hub>, codec: Arc<dyn WireCodec>, out_tx: mpsc::Sender<String>) -> Self {
         Self {
             hub,
             codec,
             out_tx,
+            inflight: Arc::new(tokio::sync::Semaphore::new(32)),
             scopes: HashMap::new(),
         }
+    }
+
+    fn spawn_scope_worker(&self) -> mpsc::Sender<(String, DomainRequest, tracing::Span)> {
+        let (scope_tx, mut scope_rx) =
+            mpsc::channel::<(String, DomainRequest, tracing::Span)>(1024);
+        let h = Arc::clone(&self.hub);
+        let c = Arc::clone(&self.codec);
+        let out = self.out_tx.clone();
+        let sem = Arc::clone(&self.inflight);
+        tokio::spawn(async move {
+            while let Ok(Some((item_id, item_req, item_span))) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), scope_rx.recv()).await
+            {
+                if out.is_closed() {
+                    break;
+                }
+                let Ok(_permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                if out.is_closed() {
+                    break;
+                }
+                let resp_str = async {
+                    let s = execute_decoded_request(&h, c.as_ref(), &item_id, item_req).await;
+                    tracing::Span::current().record("res.bytes", s.len() as i64);
+                    s
+                }
+                .instrument(item_span)
+                .await;
+                if out.send(resp_str).await.is_err() {
+                    break;
+                }
+            }
+        });
+        scope_tx
     }
 
     fn dispatch(&mut self, raw: &str, transport_span_name: &'static str) {
@@ -752,53 +838,57 @@ impl ConnRequestDispatcher {
                     req_span.record("rpc.method", method.as_str());
                 }
                 req_span.record("res.bytes", reply.len() as i64);
-                let _ = self.out_tx.send(reply);
+                let _ = self.out_tx.try_send(reply);
             }
             DecodedFrame::Ready { id, method, req } => {
                 req_span.record("rpc.method", method.as_str());
                 if let Some(scope) = req.mutation_scope() {
+                    let mut item = Some((id, req, req_span));
                     if let Some(tx) = self.scopes.get(&scope) {
-                        if tx.send((id.clone(), req.clone(), req_span.clone())).is_ok() {
-                            return;
+                        match tx.try_send(item.take().unwrap()) {
+                            Ok(()) => return,
+                            Err(mpsc::error::TrySendError::Full((item_id, _, _))) => {
+                                let err = self.codec.encode_error(
+                                    &item_id,
+                                    "overloaded",
+                                    "Too many queued requests for scope",
+                                    None,
+                                );
+                                let _ = self
+                                    .out_tx
+                                    .try_send(serde_json::to_string(&err).unwrap_or_default());
+                                return;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(returned)) => {
+                                item = Some(returned);
+                            }
                         }
                     }
-                    let (scope_tx, mut scope_rx) =
-                        mpsc::unbounded_channel::<(String, DomainRequest, tracing::Span)>();
-                    let h = Arc::clone(&self.hub);
-                    let c = Arc::clone(&self.codec);
-                    let out = self.out_tx.clone();
-                    tokio::spawn(async move {
-                        while let Some((item_id, item_req, item_span)) = scope_rx.recv().await {
-                            if out.is_closed() {
-                                break;
-                            }
-                            let resp_str = async {
-                                let s = execute_decoded_request(&h, c.as_ref(), &item_id, item_req)
-                                    .await;
-                                tracing::Span::current().record("res.bytes", s.len() as i64);
-                                s
-                            }
-                            .instrument(item_span)
-                            .await;
-                            if out.send(resp_str).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    let _ = scope_tx.send((id, req, req_span));
+                    self.scopes.retain(|_, tx| !tx.is_closed());
+                    let scope_tx = self.spawn_scope_worker();
+                    if let Some(pending_item) = item {
+                        let _ = scope_tx.try_send(pending_item);
+                    }
                     self.scopes.insert(scope, scope_tx);
                 } else {
                     let h = Arc::clone(&self.hub);
                     let c = Arc::clone(&self.codec);
                     let out = self.out_tx.clone();
+                    let sem = Arc::clone(&self.inflight);
                     tokio::spawn(
                         async move {
                             if out.is_closed() {
                                 return;
                             }
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
+                            if out.is_closed() {
+                                return;
+                            }
                             let s = execute_decoded_request(&h, c.as_ref(), &id, req).await;
                             tracing::Span::current().record("res.bytes", s.len() as i64);
-                            let _ = out.send(s);
+                            let _ = out.send(s).await;
                         }
                         .instrument(req_span),
                     );
@@ -853,78 +943,83 @@ async fn handle_tcp_ndjson_conn(
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
-    let (codec, client_kind, subscribe_events, local_cid, replace_slot, slot_id): (
-        Arc<dyn WireCodec>,
-        String,
-        bool,
-        String,
-        bool,
-        Option<String>,
-    ) = match negotiate_first_frame(&hub, first_line.trim(), Some(&expected_token), false)
-        .instrument(hs_span)
-        .await
-    {
-        Ok((codec, welcome, client_kind, subscribe_events, local_cid, replace_slot, slot_id)) => {
-            let mut msg = serde_json::to_string(&welcome).unwrap_or_default();
-            msg.push('\n');
-            let write_ok = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                writer.write_all(msg.as_bytes()).await?;
-                writer.flush().await
-            })
+    let (codec, client_kind, subscribe_events, local_cid, _app_guard, _slot_guard, mut evict_rx) =
+        match negotiate_first_frame(&hub, first_line.trim(), Some(&expected_token), false)
+            .instrument(hs_span)
             .await
-            .is_ok_and(|r| r.is_ok());
-            if !write_ok {
-                return;
-            }
-            (
+        {
+            Ok((
                 codec,
+                welcome,
                 client_kind,
                 subscribe_events,
                 local_cid,
                 replace_slot,
                 slot_id,
-            )
-        }
-        Err((err_json, _)) => {
-            let mut msg = serde_json::to_string(&err_json).unwrap_or_default();
-            msg.push('\n');
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                writer.write_all(msg.as_bytes()).await?;
-                writer.flush().await
-            })
-            .await;
-            return;
-        }
-    };
+            )) => {
+                let app_guard = AppClientGuard::maybe_track(&hub, &client_kind);
+                let (slot_guard, evict_rx) = register_slot_if_requested(
+                    &slots,
+                    replace_slot,
+                    slot_id.as_deref(),
+                    subscribe_events,
+                    &client_kind,
+                );
+                let mut msg = serde_json::to_string(&welcome).unwrap_or_default();
+                msg.push('\n');
+                let write_ok = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    writer.write_all(msg.as_bytes()).await?;
+                    writer.flush().await
+                })
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if !write_ok {
+                    return;
+                }
+                (
+                    codec,
+                    client_kind,
+                    subscribe_events,
+                    local_cid,
+                    app_guard,
+                    slot_guard,
+                    evict_rx,
+                )
+            }
+            Err((err_json, _)) => {
+                let mut msg = serde_json::to_string(&err_json).unwrap_or_default();
+                msg.push('\n');
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    writer.write_all(msg.as_bytes()).await?;
+                    writer.flush().await
+                })
+                .await;
+                return;
+            }
+        };
 
-    let _app_guard = AppClientGuard::maybe_track(&hub, &client_kind);
-    let (_slot_guard, mut evict_rx) = register_slot_if_requested(
-        &slots,
-        replace_slot,
-        slot_id.as_deref(),
-        subscribe_events,
-        &client_kind,
-        &local_cid,
-    );
-
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(1024);
     let mut ev_rx = subscribe_events.then(|| hub.events.subscribe());
     let codec_ev = Arc::clone(&codec);
     let cid_ev = local_cid.clone();
+    let peer_cid_filter = (client_kind == "peer").then(|| cid_ev.clone());
     let mut writer_evict_rx = evict_rx.clone();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let mut writer_shutdown_rx = shutdown_rx.clone();
     let writer_shutdown_tx = shutdown_tx.clone();
+    let writer_kind = client_kind.clone();
 
     let mut writer_task = tokio::spawn(async move {
         let mut batch: Vec<OutFrame> = Vec::with_capacity(LOCAL_MAX_BATCH_FRAMES);
         let mut out_closed = false;
         let mut ev_closed = ev_rx.is_none();
         let schema_version = codec_ev.schema_version();
-        let mut hb_interval =
-            tokio::time::interval(std::time::Duration::from_secs(TCP_NDJSON_HEARTBEAT_SECS));
+        let hb_dur = std::time::Duration::from_secs(TCP_NDJSON_HEARTBEAT_SECS);
+        let mut hb_interval = tokio::time::interval(hb_dur);
         hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         hb_interval.tick().await;
+        let mut last_write = tokio::time::Instant::now();
+        let mut close_reason = "channels_closed";
 
         loop {
             batch.clear();
@@ -932,13 +1027,29 @@ async fn handle_tcp_ndjson_conn(
             if out_closed && ev_closed {
                 break;
             }
-            if *writer_shutdown_rx.borrow()
-                || writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow())
-            {
+            if *writer_shutdown_rx.borrow() {
+                close_reason = "shutdown";
                 break;
             }
+            if writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                close_reason = "evicted";
+                break;
+            }
+            if last_write.elapsed() >= hb_dur {
+                let hb_ok = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    writer.write_all(b"{\"type\":\"hb\"}\n").await?;
+                    writer.flush().await
+                })
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if !hb_ok {
+                    close_reason = "hb_write_failed";
+                    break;
+                }
+                last_write = tokio::time::Instant::now();
+                hb_interval.reset();
+            }
             tokio::select! {
-                biased;
                 evict_res = async {
                     match writer_evict_rx.as_mut() {
                         Some(rx) => rx.changed().await,
@@ -946,7 +1057,10 @@ async fn handle_tcp_ndjson_conn(
                     }
                 } => {
                     match evict_res {
-                        Ok(()) if writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) => break,
+                        Ok(()) if writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) => {
+                            close_reason = "evicted";
+                            break;
+                        }
                         Ok(()) => {}
                         Err(_) => {
                             writer_evict_rx = None;
@@ -955,10 +1069,30 @@ async fn handle_tcp_ndjson_conn(
                 }
                 sd_res = writer_shutdown_rx.changed() => {
                     match sd_res {
-                        Ok(()) if *writer_shutdown_rx.borrow() => break,
+                        Ok(()) if *writer_shutdown_rx.borrow() => {
+                            close_reason = "shutdown";
+                            break;
+                        }
                         Ok(()) => {}
-                        Err(_) => break,
+                        Err(_) => {
+                            close_reason = "shutdown";
+                            break;
+                        }
                     }
+                }
+                _ = hb_interval.tick() => {
+                    let hb_ok = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        writer.write_all(b"{\"type\":\"hb\"}\n").await?;
+                        writer.flush().await
+                    })
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    if !hb_ok {
+                        close_reason = "hb_write_failed";
+                        break;
+                    }
+                    last_write = tokio::time::Instant::now();
+                    continue;
                 }
                 res = out_rx.recv(), if !out_closed => {
                     match res {
@@ -982,7 +1116,13 @@ async fn handle_tcp_ndjson_conn(
                             if !should_deliver_event(schema_version, &env.event) {
                                 continue;
                             }
-                            initial_bytes = approx_event_bytes(schema_version, &env);
+                            if peer_cid_filter
+                                .as_deref()
+                                .is_some_and(|cid| env.event.core_id() != cid)
+                            {
+                                continue;
+                            }
+                            initial_bytes = approx_event_bytes(&env.event);
                             batch.push(OutFrame::Event(env));
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -993,25 +1133,13 @@ async fn handle_tcp_ndjson_conn(
                                     reason: format!("broadcast_lagged:{n}"),
                                 },
                             ));
-                            initial_bytes = approx_event_bytes(schema_version, &rst);
+                            initial_bytes = approx_event_bytes(&rst.event);
                             batch.push(OutFrame::Event(rst));
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             ev_closed = true;
                         }
                     }
-                }
-                _ = hb_interval.tick() => {
-                    let hb_ok = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                        writer.write_all(b"{\"type\":\"hb\"}\n").await?;
-                        writer.flush().await
-                    })
-                    .await
-                    .is_ok_and(|r| r.is_ok());
-                    if !hb_ok {
-                        break;
-                    }
-                    continue;
                 }
                 else => break,
             }
@@ -1027,6 +1155,7 @@ async fn handle_tcp_ndjson_conn(
                     schema_version,
                     "tcp.broadcast_lagged",
                     &cid_ev,
+                    peer_cid_filter.as_deref(),
                     LOCAL_MAX_BATCH_FRAMES,
                 );
 
@@ -1084,20 +1213,30 @@ async fn handle_tcp_ndjson_conn(
                     .is_ok_and(|r| r.is_ok())
                 };
                 if !write_ok {
+                    close_reason = "write_timeout_or_error";
                     break;
                 }
+                last_write = tokio::time::Instant::now();
+                hb_interval.reset();
             }
             if out_closed && ev_closed {
                 break;
             }
         }
+        tracing::debug!(client = %writer_kind, reason = close_reason, "tcp ndjson writer closed");
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer.shutdown()).await;
         let _ = writer_shutdown_tx.send(true);
     });
 
     let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
+    let read_close_reason;
     loop {
-        if *shutdown_rx.borrow() || evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if *shutdown_rx.borrow() {
+            read_close_reason = "shutdown";
+            break;
+        }
+        if evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            read_close_reason = "evicted";
             break;
         }
         tokio::select! {
@@ -1109,7 +1248,10 @@ async fn handle_tcp_ndjson_conn(
                 }
             } => {
                 match evict_res {
-                    Ok(()) if evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) => break,
+                    Ok(()) if evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) => {
+                        read_close_reason = "evicted";
+                        break;
+                    }
                     Ok(()) => {}
                     Err(_) => {
                         evict_rx = None;
@@ -1118,9 +1260,15 @@ async fn handle_tcp_ndjson_conn(
             }
             sd_res = shutdown_rx.changed() => {
                 match sd_res {
-                    Ok(()) if *shutdown_rx.borrow() => break,
+                    Ok(()) if *shutdown_rx.borrow() => {
+                        read_close_reason = "writer_closed";
+                        break;
+                    }
                     Ok(()) => {}
-                    Err(_) => break,
+                    Err(_) => {
+                        read_close_reason = "writer_closed";
+                        break;
+                    }
                 }
             }
             res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
@@ -1139,11 +1287,19 @@ async fn handle_tcp_ndjson_conn(
                         }
                         dispatcher.dispatch(tr, "tcp.request");
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => {
+                        read_close_reason = "eof";
+                        break;
+                    }
+                    Err(_) => {
+                        read_close_reason = "read_error";
+                        break;
+                    }
                 }
             }
         }
     }
+    tracing::debug!(client = %client_kind, reason = read_close_reason, "tcp ndjson reader closed");
     let _ = shutdown_tx.send(true);
     drop(dispatcher);
 
@@ -1181,18 +1337,21 @@ async fn handle_ws_conn(
                     "server_schema_range": { "min": range.min, "max": range.max },
                     "server_version": SERVER_RELEASE_VERSION,
                 });
-                let _ = ws_tx
-                    .send(Message::Text(
-                        serde_json::to_string(&err).unwrap_or_default().into(),
-                    ))
-                    .await;
-                let _ = ws_tx
-                    .send(Message::Close(Some(CloseFrame {
-                        code: CloseCode::Library(4408),
-                        reason: "handshake_required".into(),
-                    })))
-                    .await;
-                let _ = ws_tx.close().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    let _ = ws_tx
+                        .send(Message::Text(
+                            serde_json::to_string(&err).unwrap_or_default().into(),
+                        ))
+                        .await;
+                    let _ = ws_tx
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Library(4408),
+                            reason: "handshake_required".into(),
+                        })))
+                        .await;
+                    let _ = ws_tx.close().await;
+                })
+                .await;
                 return;
             }
         };
@@ -1203,69 +1362,75 @@ async fn handle_ws_conn(
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
-    let (codec, client_kind, subscribe_events, local_cid, replace_slot, slot_id): (
-        Arc<dyn WireCodec>,
-        String,
-        bool,
-        String,
-        bool,
-        Option<String>,
-    ) = match negotiate_first_frame(&hub, &first_raw, Some(&expected_token), false)
-        .instrument(hs_span)
-        .await
-    {
-        Ok((codec, welcome, client_kind, subscribe_events, local_cid, replace_slot, slot_id)) => {
-            if ws_tx
-                .send(Message::Text(
-                    serde_json::to_string(&welcome).unwrap_or_default().into(),
-                ))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            (
+    let (codec, _client_kind, subscribe_events, local_cid, _app_guard, _slot_guard, mut evict_rx) =
+        match negotiate_first_frame(&hub, &first_raw, Some(&expected_token), false)
+            .instrument(hs_span)
+            .await
+        {
+            Ok((
                 codec,
+                welcome,
                 client_kind,
                 subscribe_events,
                 local_cid,
                 replace_slot,
                 slot_id,
-            )
-        }
-        Err((err_json, close_code)) => {
-            let _ = ws_tx
-                .send(Message::Text(
-                    serde_json::to_string(&err_json).unwrap_or_default().into(),
-                ))
+            )) => {
+                let app_guard = AppClientGuard::maybe_track(&hub, &client_kind);
+                let (slot_guard, evict_rx) = register_slot_if_requested(
+                    &slots,
+                    replace_slot,
+                    slot_id.as_deref(),
+                    subscribe_events,
+                    &client_kind,
+                );
+                let send_ok = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    ws_tx.send(Message::Text(
+                        serde_json::to_string(&welcome).unwrap_or_default().into(),
+                    )),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if !send_ok {
+                    return;
+                }
+                (
+                    codec,
+                    client_kind,
+                    subscribe_events,
+                    local_cid,
+                    app_guard,
+                    slot_guard,
+                    evict_rx,
+                )
+            }
+            Err((err_json, close_code)) => {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    let _ = ws_tx
+                        .send(Message::Text(
+                            serde_json::to_string(&err_json).unwrap_or_default().into(),
+                        ))
+                        .await;
+                    let _ = ws_tx
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Library(close_code),
+                            reason: err_json
+                                .get("code")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("handshake_failed")
+                                .to_string()
+                                .into(),
+                        })))
+                        .await;
+                    let _ = ws_tx.close().await;
+                })
                 .await;
-            let _ = ws_tx
-                .send(Message::Close(Some(CloseFrame {
-                    code: CloseCode::Library(close_code),
-                    reason: err_json
-                        .get("code")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("handshake_failed")
-                        .to_string()
-                        .into(),
-                })))
-                .await;
-            let _ = ws_tx.close().await;
-            return;
-        }
-    };
+                return;
+            }
+        };
 
-    let _app_guard = AppClientGuard::maybe_track(&hub, &client_kind);
-    let (_slot_guard, mut evict_rx) = register_slot_if_requested(
-        &slots,
-        replace_slot,
-        slot_id.as_deref(),
-        subscribe_events,
-        &client_kind,
-        &local_cid,
-    );
-
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(1024);
     let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let mut ev_rx = subscribe_events.then(|| hub.events.subscribe());
     let codec_ev = Arc::clone(&codec);
@@ -1277,17 +1442,22 @@ async fn handle_ws_conn(
 
     let mut writer_task = tokio::spawn(async move {
         let mut batch: Vec<OutFrame> = Vec::with_capacity(WS_MAX_BATCH_FRAMES);
+        let mut staged_events: std::collections::VecDeque<Arc<BroadcastEnvelope>> =
+            std::collections::VecDeque::new();
         let mut out_closed = false;
         let mut ev_closed = ev_rx.is_none();
         let mut pong_closed = false;
         let schema_version = codec_ev.schema_version();
         let mut ws_sent_at: std::collections::VecDeque<tokio::time::Instant> =
             std::collections::VecDeque::with_capacity(WS_MAX_BATCH_FRAMES);
+        let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_interval.tick().await;
 
         loop {
             batch.clear();
             let mut initial_bytes = 0usize;
-            if out_closed && ev_closed {
+            if out_closed && ev_closed && staged_events.is_empty() {
                 break;
             }
             if *writer_shutdown_rx.borrow()
@@ -1309,116 +1479,165 @@ async fn handle_ws_conn(
                 None
             };
             let pace_active = ws_pace_until.is_some();
-            tokio::select! {
-                biased;
-                evict_res = async {
-                    match writer_evict_rx.as_mut() {
-                        Some(rx) => rx.changed().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match evict_res {
-                        Ok(()) if writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) => break,
-                        Ok(()) => {}
-                        Err(_) => {
-                            writer_evict_rx = None;
+
+            if !pace_active && !staged_events.is_empty() {
+                while batch.len() < remaining_budget && initial_bytes < MAX_BATCH_BYTES {
+                    let Some(env) = staged_events.pop_front() else {
+                        break;
+                    };
+                    initial_bytes = initial_bytes.saturating_add(approx_event_bytes(&env.event));
+                    batch.push(OutFrame::Event(env));
+                }
+            }
+
+            if batch.is_empty() {
+                tokio::select! {
+                    biased;
+                    evict_res = async {
+                        match writer_evict_rx.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
                         }
-                    }
-                }
-                sd_res = writer_shutdown_rx.changed() => {
-                    match sd_res {
-                        Ok(()) if *writer_shutdown_rx.borrow() => break,
-                        Ok(()) => {}
-                        Err(_) => break,
-                    }
-                }
-                pong_res = pong_rx.recv(), if !pong_closed => {
-                    match pong_res {
-                        Some(payload) => {
-                            if ws_tx.send(Message::Pong(payload.into())).await.is_err()
-                                || ws_tx.flush().await.is_err()
-                            {
-                                break;
+                    } => {
+                        match evict_res {
+                            Ok(()) if writer_evict_rx.as_ref().is_some_and(|rx| *rx.borrow()) => break,
+                            Ok(()) => {}
+                            Err(_) => {
+                                writer_evict_rx = None;
                             }
-                            continue;
-                        }
-                        None => {
-                            pong_closed = true;
                         }
                     }
-                }
-                _ = async {
-                    match ws_pace_until {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                }, if pace_active => {
-                    continue;
-                }
-                res = out_rx.recv(), if !out_closed && !pace_active => {
-                    match res {
-                        Some(txt) => {
-                            initial_bytes = txt.len();
-                            batch.push(OutFrame::Rpc(txt));
-                        }
-                        None => {
-                            out_closed = true;
+                    sd_res = writer_shutdown_rx.changed() => {
+                        match sd_res {
+                            Ok(()) if *writer_shutdown_rx.borrow() => break,
+                            Ok(()) => {}
+                            Err(_) => break,
                         }
                     }
-                }
-                ev_res = async {
-                    match ev_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                }, if !ev_closed && !pace_active => {
-                    match ev_res {
-                        Ok(env) => {
-                            if !should_deliver_event(schema_version, &env.event) {
+                    pong_res = pong_rx.recv(), if !pong_closed => {
+                        match pong_res {
+                            Some(payload) => {
+                                let ok = tokio::time::timeout(
+                                    std::time::Duration::from_secs(10),
+                                    async {
+                                        ws_tx.send(Message::Pong(payload.into())).await?;
+                                        ws_tx.flush().await
+                                    },
+                                )
+                                .await
+                                .is_ok_and(|r| r.is_ok());
+                                if !ok {
+                                    break;
+                                }
+                                ping_interval.reset();
                                 continue;
                             }
-                            initial_bytes = match schema_version {
-                                1 => env.encode_v1_ws_text().len(),
-                                2 => env.encode_v2_ws_text().len(),
-                                _ => 256,
-                            };
-                            batch.push(OutFrame::Event(env));
-                        }
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::info_span!("ws.broadcast_lagged", lagged = n as i64).in_scope(|| {});
-                            let rst = Arc::new(BroadcastEnvelope::new(
-                                DomainEvent::SyncResetRequired {
-                                    core_id: cid_ev.clone(),
-                                    reason: format!("broadcast_lagged:{n}"),
-                                },
-                            ));
-                            initial_bytes = match schema_version {
-                                1 => rst.encode_v1_ws_text().len(),
-                                2 => rst.encode_v2_ws_text().len(),
-                                _ => 128,
-                            };
-                            batch.push(OutFrame::Event(rst));
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            ev_closed = true;
+                            None => {
+                                pong_closed = true;
+                            }
                         }
                     }
+                    res = out_rx.recv(), if !out_closed => {
+                        match res {
+                            Some(txt) => {
+                                initial_bytes = txt.len();
+                                batch.push(OutFrame::Rpc(txt));
+                            }
+                            None => {
+                                out_closed = true;
+                            }
+                        }
+                    }
+                    _ = async {
+                        match ws_pace_until {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    }, if pace_active => {
+                        continue;
+                    }
+                    ev_res = async {
+                        match ev_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if !ev_closed => {
+                        match ev_res {
+                            Ok(env) => {
+                                if !should_deliver_event(schema_version, &env.event) {
+                                    continue;
+                                }
+                                if pace_active {
+                                    push_coalesced_staged(&mut staged_events, env, &cid_ev);
+                                    continue;
+                                }
+                                initial_bytes = approx_event_bytes(&env.event);
+                                batch.push(OutFrame::Event(env));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(n)) => {
+                                tracing::info_span!("ws.broadcast_lagged", lagged = n as i64).in_scope(|| {});
+                                let rst = Arc::new(BroadcastEnvelope::new(
+                                    DomainEvent::SyncResetRequired {
+                                        core_id: cid_ev.clone(),
+                                        reason: format!("broadcast_lagged:{n}"),
+                                    },
+                                ));
+                                if pace_active {
+                                    staged_events.push_back(rst);
+                                    continue;
+                                }
+                                initial_bytes = approx_event_bytes(&rst.event);
+                                batch.push(OutFrame::Event(rst));
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                ev_closed = true;
+                                if pace_active {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    _ = ping_interval.tick() => {
+                        let ok = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            async {
+                                ws_tx.send(Message::Ping(Vec::new().into())).await?;
+                                ws_tx.flush().await
+                            },
+                        )
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                        if !ok {
+                            break;
+                        }
+                        continue;
+                    }
+                    else => break,
                 }
-                else => break,
             }
 
             if !batch.is_empty() {
+                let rpc_only_during_pace = pace_active;
                 fill_coalesced_batch(
                     &mut batch,
                     initial_bytes,
                     &mut out_rx,
-                    ev_rx.as_mut(),
+                    if rpc_only_during_pace {
+                        None
+                    } else {
+                        ev_rx.as_mut()
+                    },
                     &mut out_closed,
                     &mut ev_closed,
                     schema_version,
                     "ws.broadcast_lagged",
                     &cid_ev,
-                    remaining_budget,
+                    None,
+                    if rpc_only_during_pace {
+                        LOCAL_MAX_BATCH_FRAMES
+                    } else {
+                        remaining_budget
+                    },
                 );
 
                 let frames = batch.len() as i64;
@@ -1427,38 +1646,42 @@ async fn handle_ws_conn(
                     .filter(|f| matches!(f, OutFrame::Event(_)))
                     .count() as i64;
 
-                let send_res = if events_count > 0 {
+                let send_ok = if events_count > 0 {
                     let send_span = tracing::info_span!(
                         "ws.broadcast_send",
                         bytes = tracing::field::Empty,
                         frames = frames,
                         events = events_count
                     );
-                    async {
-                        let mut total_bytes = 0usize;
-                        for frame in batch.drain(..) {
-                            match frame {
-                                OutFrame::Rpc(txt) => {
-                                    total_bytes = total_bytes.saturating_add(txt.len());
-                                    ws_tx.feed(Message::Text(txt.into())).await?;
-                                }
-                                OutFrame::Event(env) => {
-                                    let encoded = encode_ws_event(codec_ev.as_ref(), &env);
-                                    total_bytes = total_bytes.saturating_add(encoded.len());
-                                    ws_tx
-                                        .feed(Message::Text(encoded.into_owned().into()))
-                                        .await?;
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        async {
+                            let mut total_bytes = 0usize;
+                            for frame in batch.drain(..) {
+                                match frame {
+                                    OutFrame::Rpc(txt) => {
+                                        total_bytes = total_bytes.saturating_add(txt.len());
+                                        ws_tx.feed(Message::Text(txt.into())).await?;
+                                    }
+                                    OutFrame::Event(env) => {
+                                        let encoded = encode_ws_event(codec_ev.as_ref(), &env);
+                                        total_bytes = total_bytes.saturating_add(encoded.len());
+                                        ws_tx
+                                            .feed(Message::Text(encoded.into_owned().into()))
+                                            .await?;
+                                    }
                                 }
                             }
+                            ws_tx.flush().await?;
+                            tracing::Span::current().record("bytes", total_bytes as i64);
+                            Ok::<(), tokio_tungstenite::tungstenite::Error>(())
                         }
-                        ws_tx.flush().await?;
-                        tracing::Span::current().record("bytes", total_bytes as i64);
-                        Ok::<(), tokio_tungstenite::tungstenite::Error>(())
-                    }
-                    .instrument(send_span)
+                        .instrument(send_span),
+                    )
                     .await
+                    .is_ok_and(|r| r.is_ok())
                 } else {
-                    async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
                         for frame in batch.drain(..) {
                             if let OutFrame::Rpc(txt) = frame {
                                 ws_tx.feed(Message::Text(txt.into())).await?;
@@ -1466,21 +1689,23 @@ async fn handle_ws_conn(
                         }
                         ws_tx.flush().await?;
                         Ok::<(), tokio_tungstenite::tungstenite::Error>(())
-                    }
+                    })
                     .await
+                    .is_ok_and(|r| r.is_ok())
                 };
 
-                if send_res.is_err() {
+                if !send_ok {
                     break;
                 }
-                if frames > 0 {
+                ping_interval.reset();
+                if events_count > 0 {
                     let sent_now = tokio::time::Instant::now();
-                    for _ in 0..frames {
+                    for _ in 0..events_count {
                         ws_sent_at.push_back(sent_now);
                     }
                 }
             }
-            if out_closed && ev_closed {
+            if out_closed && ev_closed && staged_events.is_empty() {
                 break;
             }
         }
@@ -1545,23 +1770,25 @@ async fn handle_ws_conn(
 async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
     let (read_half, mut write_half) = split_server(stream);
     let mut reader = BufReader::new(read_half);
-    let mut first_line = String::new();
-    match tokio::time::timeout(
+    let first_line = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        reader.read_line(&mut first_line),
+        read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES),
     )
     .await
     {
-        Ok(Ok(n)) if n > 0 => {}
+        Ok(Ok(Some(line))) => line,
         _ => return,
-    }
+    };
 
     if let Ok(Value::Object(ref obj)) = serde_json::from_str::<Value>(first_line.trim()) {
         if obj.get("type").and_then(|x| x.as_str()) == Some("daemon_shutdown") {
-            let _ = write_half
-                .write_all(b"{\"type\":\"daemon_shutdown_ack\",\"ok\":true}\n")
-                .await;
-            let _ = write_half.flush().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let _ = write_half
+                    .write_all(b"{\"type\":\"daemon_shutdown_ack\",\"ok\":true}\n")
+                    .await;
+                let _ = write_half.flush().await;
+            })
+            .await;
             hub.shutdown();
             return;
         }
@@ -1574,44 +1801,50 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         client.schema = tracing::field::Empty,
         client.kind = tracing::field::Empty
     );
-    let (codec, subscribe_events, local_cid): (Arc<dyn WireCodec>, bool, String) =
-        match negotiate_first_frame(&hub, first_line.trim(), None, true)
-            .instrument(hs_span)
+    let (codec, client_kind, subscribe_events, local_cid): (
+        Arc<dyn WireCodec>,
+        String,
+        bool,
+        String,
+    ) = match negotiate_first_frame(&hub, first_line.trim(), None, true)
+        .instrument(hs_span)
+        .await
+    {
+        Ok((codec, welcome, client_kind, subscribe_events, local_cid, _replace_slot, _slot_id)) => {
+            let mut s = serde_json::to_string(&welcome).unwrap_or_default();
+            s.push('\n');
+            let ok = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                write_half.write_all(s.as_bytes()).await?;
+                write_half.flush().await
+            })
             .await
-        {
-            Ok((
-                codec,
-                welcome,
-                _client_kind,
-                subscribe_events,
-                local_cid,
-                _replace_slot,
-                _slot_id,
-            )) => {
-                let mut s = serde_json::to_string(&welcome).unwrap_or_default();
-                s.push('\n');
-                if write_half.write_all(s.as_bytes()).await.is_err()
-                    || write_half.flush().await.is_err()
-                {
-                    return;
-                }
-                (codec, subscribe_events, local_cid)
-            }
-            Err((err_json, _)) => {
-                let mut s = serde_json::to_string(&err_json).unwrap_or_default();
-                s.push('\n');
-                let _ = write_half.write_all(s.as_bytes()).await;
-                let _ = write_half.flush().await;
+            .is_ok_and(|r| r.is_ok());
+            if !ok {
                 return;
             }
-        };
+            (codec, client_kind, subscribe_events, local_cid)
+        }
+        Err((err_json, _)) => {
+            let mut s = serde_json::to_string(&err_json).unwrap_or_default();
+            s.push('\n');
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let _ = write_half.write_all(s.as_bytes()).await;
+                let _ = write_half.flush().await;
+            })
+            .await;
+            return;
+        }
+    };
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(1024);
     let mut ev_rx = subscribe_events.then(|| hub.events.subscribe());
     let codec_ev = Arc::clone(&codec);
     let cid_ev = local_cid.clone();
+    let peer_cid_filter = (client_kind == "peer").then(|| cid_ev.clone());
+    let (ev_stop_tx, mut ev_stop_rx) = watch::channel(false);
+    let (writer_shutdown_tx, mut writer_shutdown_rx) = watch::channel(false);
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
         let mut batch: Vec<OutFrame> = Vec::with_capacity(LOCAL_MAX_BATCH_FRAMES);
         let mut out_closed = false;
@@ -1621,11 +1854,20 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
         loop {
             batch.clear();
             let mut initial_bytes = 0usize;
+            if *ev_stop_rx.borrow() {
+                ev_closed = true;
+            }
             if out_closed && ev_closed {
                 break;
             }
             tokio::select! {
                 biased;
+                res = ev_stop_rx.changed(), if !ev_closed => {
+                    if res.is_err() || *ev_stop_rx.borrow() {
+                        ev_closed = true;
+                    }
+                    continue;
+                }
                 res = out_rx.recv(), if !out_closed => {
                     match res {
                         Some(txt) => {
@@ -1648,11 +1890,13 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                             if !should_deliver_event(schema_version, &env.event) {
                                 continue;
                             }
-                            initial_bytes = match schema_version {
-                                1 => env.encode_v1_line().len(),
-                                2 => env.encode_v2_line().len(),
-                                _ => 256,
-                            };
+                            if peer_cid_filter
+                                .as_deref()
+                                .is_some_and(|cid| env.event.core_id() != cid)
+                            {
+                                continue;
+                            }
+                            initial_bytes = approx_event_bytes(&env.event);
                             batch.push(OutFrame::Event(env));
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -1663,11 +1907,7 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                                     reason: format!("broadcast_lagged:{n}"),
                                 },
                             ));
-                            initial_bytes = match schema_version {
-                                1 => rst.encode_v1_line().len(),
-                                2 => rst.encode_v2_line().len(),
-                                _ => 128,
-                            };
+                            initial_bytes = approx_event_bytes(&rst.event);
                             batch.push(OutFrame::Event(rst));
                         }
                         Err(broadcast::error::RecvError::Closed) => {
@@ -1689,6 +1929,7 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                     schema_version,
                     "unix.broadcast_lagged",
                     &cid_ev,
+                    peer_cid_filter.as_deref(),
                     LOCAL_MAX_BATCH_FRAMES,
                 );
 
@@ -1698,37 +1939,41 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                     .filter(|f| matches!(f, OutFrame::Event(_)))
                     .count() as i64;
 
-                let send_res = if events_count > 0 {
+                let send_ok = if events_count > 0 {
                     let send_span = tracing::info_span!(
                         "unix.broadcast_send",
                         bytes = tracing::field::Empty,
                         frames = frames,
                         events = events_count
                     );
-                    async {
-                        let mut total_bytes = 0usize;
-                        for frame in batch.drain(..) {
-                            match frame {
-                                OutFrame::Rpc(txt) => {
-                                    total_bytes = total_bytes.saturating_add(txt.len() + 1);
-                                    writer.write_all(txt.as_bytes()).await?;
-                                    writer.write_all(b"\n").await?;
-                                }
-                                OutFrame::Event(env) => {
-                                    let encoded = encode_unix_event(codec_ev.as_ref(), &env);
-                                    total_bytes = total_bytes.saturating_add(encoded.len());
-                                    writer.write_all(encoded.as_bytes()).await?;
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        async {
+                            let mut total_bytes = 0usize;
+                            for frame in batch.drain(..) {
+                                match frame {
+                                    OutFrame::Rpc(txt) => {
+                                        total_bytes = total_bytes.saturating_add(txt.len() + 1);
+                                        writer.write_all(txt.as_bytes()).await?;
+                                        writer.write_all(b"\n").await?;
+                                    }
+                                    OutFrame::Event(env) => {
+                                        let encoded = encode_unix_event(codec_ev.as_ref(), &env);
+                                        total_bytes = total_bytes.saturating_add(encoded.len());
+                                        writer.write_all(encoded.as_bytes()).await?;
+                                    }
                                 }
                             }
+                            writer.flush().await?;
+                            tracing::Span::current().record("bytes", total_bytes as i64);
+                            std::io::Result::Ok(())
                         }
-                        writer.flush().await?;
-                        tracing::Span::current().record("bytes", total_bytes as i64);
-                        std::io::Result::Ok(())
-                    }
-                    .instrument(send_span)
+                        .instrument(send_span),
+                    )
                     .await
+                    .is_ok_and(|r| r.is_ok())
                 } else {
-                    async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
                         for frame in batch.drain(..) {
                             if let OutFrame::Rpc(txt) = frame {
                                 writer.write_all(txt.as_bytes()).await?;
@@ -1737,11 +1982,12 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                         }
                         writer.flush().await?;
                         std::io::Result::Ok(())
-                    }
+                    })
                     .await
+                    .is_ok_and(|r| r.is_ok())
                 };
 
-                if send_res.is_err() {
+                if !send_ok {
                     break;
                 }
             }
@@ -1749,25 +1995,47 @@ async fn handle_local_conn(hub: Arc<Hub>, stream: LocalServerStream) {
                 break;
             }
         }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer.shutdown()).await;
+        let _ = writer_shutdown_tx.send(true);
     });
 
     let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), Arc::clone(&codec), out_tx);
     loop {
-        let mut buf = String::new();
-        match reader.read_line(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let tr = buf.trim().to_string();
-                if tr.is_empty() {
-                    continue;
+        if *writer_shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            sd_res = writer_shutdown_rx.changed() => {
+                match sd_res {
+                    Ok(()) if *writer_shutdown_rx.borrow() => break,
+                    Ok(()) => {}
+                    Err(_) => break,
                 }
-                dispatcher.dispatch(&tr, "unix.request");
+            }
+            res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
+                match res {
+                    Ok(Some(line)) => {
+                        let tr = line.trim();
+                        if tr.is_empty() {
+                            continue;
+                        }
+                        dispatcher.dispatch(tr, "unix.request");
+                    }
+                    Ok(None) | Err(_) => break,
+                }
             }
         }
     }
+    let _ = ev_stop_tx.send(true);
     drop(dispatcher);
 
-    writer_task.abort();
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 #[cfg(test)]
@@ -1805,10 +2073,10 @@ mod tests {
     fn coalesced_batch_caps_at_max_frames_and_max_bytes() {
         let bus = crate::protocol::EventBus::new(128);
         let mut ev_rx = bus.subscribe();
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(1024);
 
         for i in 0..40 {
-            out_tx.send(format!("rpc-{i}")).unwrap();
+            out_tx.try_send(format!("rpc-{i}")).unwrap();
             let _ = bus.send(DomainEvent::CleanupStatus {
                 core_id: "c1".into(),
                 cleanup: json!({"i": i}),
@@ -1828,17 +2096,18 @@ mod tests {
             1,
             "ws.broadcast_lagged",
             "c1",
+            None,
             WS_MAX_BATCH_FRAMES,
         );
         assert_eq!(batch.len(), WS_MAX_BATCH_FRAMES);
 
         // Byte cap check
         drop(ev_rx);
-        let (big_tx, mut big_rx) = mpsc::unbounded_channel::<String>();
+        let (big_tx, mut big_rx) = mpsc::channel::<String>(16);
         let mut ev_rx2 = bus.subscribe();
         let big = "x".repeat(MAX_BATCH_BYTES + 10);
-        big_tx.send(big.clone()).unwrap();
-        big_tx.send("after".into()).unwrap();
+        big_tx.try_send(big.clone()).unwrap();
+        big_tx.try_send("after".into()).unwrap();
         let mut batch2 = vec![OutFrame::Rpc(big_rx.try_recv().unwrap())];
         fill_coalesced_batch(
             &mut batch2,
@@ -1850,6 +2119,7 @@ mod tests {
             1,
             "ws.broadcast_lagged",
             "c1",
+            None,
             LOCAL_MAX_BATCH_FRAMES,
         );
         assert_eq!(batch2.len(), 1);
@@ -1866,7 +2136,7 @@ mod tests {
             });
         }
 
-        let (_out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (_out_tx, mut out_rx) = mpsc::channel::<String>(16);
         let mut batch = Vec::new();
         let mut out_closed = false;
         let mut ev_closed = false;
@@ -1880,6 +2150,7 @@ mod tests {
             1,
             "ws.broadcast_lagged",
             "core-lag",
+            None,
             LOCAL_MAX_BATCH_FRAMES,
         );
         assert!(
@@ -1969,7 +2240,7 @@ mod tests {
             })
             .unwrap();
         let codec = codec_for(1).expect("codec v1");
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(1024);
         let mut dispatcher = ConnRequestDispatcher::new(Arc::clone(&hub), codec, out_tx);
 
         // Send 3 renames on the same thread in strict order + an un-scoped protocol.describe
@@ -2053,13 +2324,14 @@ mod tests {
         fill_coalesced_batch(
             &mut b1,
             0,
-            &mut mpsc::unbounded_channel().1,
+            &mut mpsc::channel(1).1,
             Some(&mut rx1),
             &mut oc,
             &mut ec,
             1,
             "ws.broadcast_lagged",
             "c1",
+            None,
             WS_MAX_BATCH_FRAMES,
         );
         assert_eq!(b1.len(), 1);
@@ -2072,13 +2344,14 @@ mod tests {
         fill_coalesced_batch(
             &mut b2,
             0,
-            &mut mpsc::unbounded_channel().1,
+            &mut mpsc::channel(1).1,
             Some(&mut rx2),
             &mut oc,
             &mut ec,
             2,
             "ws.broadcast_lagged",
             "c1",
+            None,
             WS_MAX_BATCH_FRAMES,
         );
         assert_eq!(b2.len(), 2);
@@ -2118,13 +2391,14 @@ mod tests {
         fill_coalesced_batch(
             &mut batch,
             0,
-            &mut mpsc::unbounded_channel().1,
+            &mut mpsc::channel(1).1,
             Some(&mut rx),
             &mut oc,
             &mut ec,
             2,
             "tcp.broadcast_lagged",
             "c1",
+            None,
             LOCAL_MAX_BATCH_FRAMES,
         );
         // Should keep peer LiveUpdated, StatePatch(seq=1), and latest local LiveUpdated moved to tail (3 frames total).
@@ -2574,6 +2848,63 @@ mod tests {
         );
 
         let _ = ws.close(None).await;
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn local_conn_peer_filters_non_local_events() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = build_ws_test_hub(tmp.path()).await;
+        let local_cid = hub.local_core_id().await;
+        let sock_path = tmp.path().join("peer-filter.sock");
+        let mut listener = crate::platform::LocalListener::bind(&sock_path).expect("bind");
+        let hub_srv = Arc::clone(&hub);
+        let srv = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_local_conn(hub_srv, stream).await;
+        });
+
+        let client = crate::platform::connect_local(&sock_path).await.unwrap();
+        let (cr, mut cw) = crate::platform::split_client(client);
+        let mut cr = BufReader::new(cr);
+        let hello = json!({
+            "type": "peer_hello",
+            "id": "ph-filter",
+            "peer_core_id": "remote-peer",
+            "peer_version": SERVER_RELEASE_VERSION,
+            "schema_range": { "min": 1, "max": 2 }
+        });
+        cw.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+        cw.flush().await.unwrap();
+        let mut welcome_line = String::new();
+        cr.read_line(&mut welcome_line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(welcome_line.trim()).unwrap()["type"],
+            json!("peer_welcome")
+        );
+
+        let _ = hub.events.send(DomainEvent::CleanupStatus {
+            core_id: "remote-other".into(),
+            cleanup: json!({ "from": "other" }),
+        });
+        let _ = hub.events.send(DomainEvent::CleanupStatus {
+            core_id: local_cid.clone(),
+            cleanup: json!({ "from": "local" }),
+        });
+
+        let mut ev_line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cr.read_line(&mut ev_line),
+        )
+        .await
+        .expect("peer event timeout")
+        .unwrap();
+        let ev_val: Value = serde_json::from_str(ev_line.trim()).unwrap();
+        assert_eq!(ev_val["core_id"], json!(local_cid));
+        assert_eq!(ev_val["data"]["cleanup"]["from"], json!("local"));
+
+        drop(cw);
         let _ = srv.await;
     }
 }

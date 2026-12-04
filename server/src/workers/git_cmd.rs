@@ -96,11 +96,13 @@ pub fn run_git_blocking(
         buf
     });
     let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1_u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now_inst = Instant::now();
+                if now_inst >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = out_handle.join();
@@ -110,7 +112,14 @@ pub fn run_git_blocking(
                         secs: timeout.as_secs(),
                     });
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                let remaining_ms = deadline.duration_since(now_inst).as_millis() as u64;
+                std::thread::sleep(Duration::from_millis(poll_ms.min(remaining_ms.max(1))));
+                poll_ms = match poll_ms {
+                    1 => 2,
+                    2 => 5,
+                    5 => 10,
+                    _ => 25,
+                };
             }
             Err(e) => {
                 let _ = child.kill();

@@ -8,16 +8,66 @@ use crate::workers::pending_prs::{
     repo_spec_from_remote_url, resolve_tracking_ref, split_push_reflog_path, ObservedPush,
 };
 use futures_util::future::join_all;
-use notify::{Event, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
-use tokio::time::Duration;
+use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
+use tokio::time::{Duration, Instant};
 use tracing::Instrument;
+
+struct InflightGuard<K: Eq + std::hash::Hash + Clone> {
+    map: Arc<std::sync::Mutex<HashMap<K, Arc<watch::Sender<bool>>>>>,
+    key: K,
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Drop for InflightGuard<K> {
+    fn drop(&mut self) {
+        let _ = self.tx.send(true);
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = guard.get(&self.key) {
+            if Arc::ptr_eq(cur, &self.tx) {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+type InflightMap<K> = Arc<std::sync::Mutex<HashMap<K, Arc<watch::Sender<bool>>>>>;
+type PushReflogSeenMap = Arc<std::sync::Mutex<HashMap<String, Vec<(String, i64)>>>>;
+
+fn acquire_inflight_leader<K: Eq + std::hash::Hash + Clone>(
+    map: &InflightMap<K>,
+    key: K,
+) -> Result<InflightGuard<K>, watch::Receiver<bool>> {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return Err(existing.subscribe());
+    }
+    let (tx, _) = watch::channel(false);
+    let tx_arc = Arc::new(tx);
+    guard.insert(key.clone(), Arc::clone(&tx_arc));
+    Ok(InflightGuard {
+        map: Arc::clone(map),
+        key,
+        tx: tx_arc,
+    })
+}
+
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    let pre = prefix.trim_end_matches('/');
+    if pre.is_empty() {
+        return false;
+    }
+    p == pre
+        || p.strip_prefix(pre)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
 
 fn main_repo_dir_from_common(common_dir: &str) -> Option<String> {
     let norm = common_dir.trim().replace('\\', "/");
@@ -58,12 +108,14 @@ pub struct GitPrWorker {
     _watcher: Mutex<Option<notify::RecommendedWatcher>>,
     git_mem: RwLock<HashMap<String, GitInfoRecord>>,
     pr_mem: RwLock<HashMap<(String, String), PrInfoRecord>>,
+    inflight_git: InflightMap<String>,
+    inflight_pr: InflightMap<(String, String)>,
     /// Entries (new sha, time), in order, of each remote-tracking reflog (canonical path) already seen, so only
     /// entries git appends afterwards count as new pushes. Git only appends, and expiry drops the oldest entries,
     /// so the seen entries that remain are the start of the log and whatever follows is new. Comparing entries
     /// rather than offsets or raw lines survives `git reflog expire` (with or without `--rewrite`), a deleted and
     /// recreated branch log, and the same push repeated within one second (A, B, A again).
-    reflog_seen: std::sync::Mutex<HashMap<String, Vec<(String, i64)>>>,
+    reflog_seen: PushReflogSeenMap,
     observed_pushes: std::sync::Mutex<Vec<ObservedPush>>,
     /// Notified whenever a push lands in `observed_pushes`, so the scheduler attributes it right away.
     pub push_notify: Arc<Notify>,
@@ -157,11 +209,20 @@ impl GitPrWorker {
         let tx_cb = watch_tx.clone();
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(ev) = res {
+                if !matches!(
+                    ev.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                ) {
+                    return;
+                }
                 for p in ev.paths {
                     #[cfg(unix)]
                     let s = p.to_string_lossy().to_string();
                     #[cfg(windows)]
                     let s = p.to_string_lossy().replace('\\', "/");
+                    if s.ends_with(".lock") || s.contains("/.git/objects/") {
+                        continue;
+                    }
                     let _ = tx_cb.send(s);
                 }
             }
@@ -173,86 +234,110 @@ impl GitPrWorker {
             _watcher: Mutex::new(watcher_res.ok()),
             git_mem: RwLock::new(HashMap::new()),
             pr_mem: RwLock::new(HashMap::new()),
-            reflog_seen: std::sync::Mutex::new(HashMap::new()),
+            inflight_git: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            inflight_pr: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            reflog_seen: Arc::new(std::sync::Mutex::new(HashMap::new())),
             observed_pushes: std::sync::Mutex::new(Vec::new()),
             push_notify: Arc::new(Notify::new()),
         });
 
-        // Background debouncer for .git changes
+        // Background trailing-edge debouncer for .git changes (300ms quiet window, 1500ms max wait)
         let w_ref = Arc::downgrade(&worker);
         tokio::spawn(async move {
             let mut pending = BTreeSet::<String>::new();
             loop {
-                tokio::select! {
-                    Some(path_str) = watch_rx.recv() => {
-                        pending.insert(path_str);
-                        // Coalesce burst events for 300ms
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                let Some(first_path) = watch_rx.recv().await else {
+                    break;
+                };
+                pending.insert(first_path);
+                let max_deadline = Instant::now() + Duration::from_millis(1500);
+                loop {
+                    let now_i = Instant::now();
+                    if now_i >= max_deadline {
                         while let Ok(more) = watch_rx.try_recv() {
                             pending.insert(more);
                         }
-                        if let Some(w) = w_ref.upgrade() {
-                            let reflogs: Vec<String> = pending
-                                .iter()
-                                .filter(|p| p.contains("/logs/refs/remotes/"))
-                                .cloned()
-                                .collect();
-                            if !reflogs.is_empty() {
-                                w.collect_observed_pushes(&reflogs).await;
+                        break;
+                    }
+                    let quiet = Duration::from_millis(300).min(max_deadline.duration_since(now_i));
+                    match tokio::time::timeout(quiet, watch_rx.recv()).await {
+                        Ok(Some(more)) => {
+                            pending.insert(more);
+                            while let Ok(extra) = watch_rx.try_recv() {
+                                pending.insert(extra);
                             }
-                            let git_cache = store.list_git_cache().unwrap_or_default();
-                            let mut target_cwds = Vec::new();
-                            for rec in git_cache.values() {
-                                if !rec.is_git {
-                                    continue;
-                                }
-                                let norm_cwd = rec.cwd.replace('\\', "/");
-                                let norm_cd = rec.common_dir.as_ref().map(|cd| cd.replace('\\', "/"));
-                                let hit = pending.iter().any(|p| {
-                                    p.starts_with(&norm_cwd)
-                                        || norm_cd
-                                            .as_ref()
-                                            .map(|cd| p.starts_with(cd))
-                                            .unwrap_or(false)
-                                });
-                                if hit {
-                                    target_cwds.push(rec.cwd.clone());
-                                }
-                            }
-                            pending.clear();
-                            if !target_cwds.is_empty() {
-                                let folders_len = target_cwds.len() as i64;
-                                let db_span = tracing::info_span!(
-                                    "worker.git_pr.debounce_batch",
-                                    folders_count = folders_len
-                                );
-                                async {
-                                    let cid = core_id_fn();
-                                    let poll_secs = store
-                                        .get_settings_map()
-                                        .ok()
-                                        .and_then(|m| m.get("prPollSeconds").and_then(|v| v.as_i64()))
-                                        .unwrap_or(60)
-                                        .clamp(10, 3600);
-                                    let res = w
-                                        .refresh_folders_detailed(&store, &events, &cid, target_cwds, true, poll_secs)
-                                        .await;
-                                    if res.git_changed > 0 || res.pr_changed > 0 {
-                                        let _ = events.send(DomainEvent::GitPrUpdated {
-                                            core_id: cid,
-                                            git_count: res.git_changed,
-                                            pr_count: res.pr_changed,
-                                        });
-                                    }
-                                }
-                                .instrument(db_span)
-                                .await;
-                            }
-                        } else {
-                            break;
+                        }
+                        Ok(None) => return,
+                        Err(_) => break,
+                    }
+                }
+                if let Some(w) = w_ref.upgrade() {
+                    let reflogs: Vec<String> = pending
+                        .iter()
+                        .filter(|p| p.contains("/logs/refs/remotes/"))
+                        .cloned()
+                        .collect();
+                    if !reflogs.is_empty() {
+                        w.collect_observed_pushes(&reflogs).await;
+                    }
+                    let git_cache = store.list_git_cache().unwrap_or_default();
+                    let mut target_cwds = Vec::new();
+                    for rec in git_cache.values() {
+                        if !rec.is_git {
+                            continue;
+                        }
+                        let norm_cwd = rec.cwd.replace('\\', "/");
+                        let norm_cd = rec.common_dir.as_ref().map(|cd| cd.replace('\\', "/"));
+                        let hit = pending.iter().any(|p| {
+                            path_matches_prefix(p, &norm_cwd)
+                                || norm_cd
+                                    .as_ref()
+                                    .is_some_and(|cd| path_matches_prefix(p, cd))
+                        });
+                        if hit {
+                            target_cwds.push(rec.cwd.clone());
                         }
                     }
-                    else => break,
+                    pending.clear();
+                    if !target_cwds.is_empty() {
+                        let folders_len = target_cwds.len() as i64;
+                        let db_span = tracing::info_span!(
+                            "worker.git_pr.debounce_batch",
+                            folders_count = folders_len
+                        );
+                        async {
+                            let cid = core_id_fn();
+                            let poll_secs = store
+                                .get_settings_map()
+                                .ok()
+                                .and_then(|m| m.get("prPollSeconds").and_then(|v| v.as_i64()))
+                                .unwrap_or(60)
+                                .clamp(10, 3600);
+                            // Local `.git` events force local git status refresh, NOT a GitHub `gh pr view` storm.
+                            let res = w
+                                .refresh_folders_with_modes(
+                                    &store,
+                                    &events,
+                                    &cid,
+                                    target_cwds,
+                                    true,
+                                    false,
+                                    poll_secs,
+                                )
+                                .await;
+                            if res.git_changed > 0 || res.pr_changed > 0 {
+                                let _ = events.send(DomainEvent::GitPrUpdated {
+                                    core_id: cid,
+                                    git_count: res.git_changed,
+                                    pr_count: res.pr_changed,
+                                });
+                            }
+                        }
+                        .instrument(db_span)
+                        .await;
+                    }
+                } else {
+                    break;
                 }
             }
         });
@@ -265,39 +350,158 @@ impl GitPrWorker {
         if norm_common.is_empty() || norm_common == "/" {
             return;
         }
-        let mut set = self.watched_dirs.lock().await;
-        let path = Path::new(common_dir);
-        if !path.is_dir() {
+        let path_owned = common_dir.to_string();
+        let heads_dir = Path::new(common_dir).join("refs").join("heads");
+        let norm_heads = heads_dir.to_string_lossy().replace('\\', "/");
+        let logs_dir = Path::new(common_dir).join("logs");
+        let norm_logs = logs_dir.to_string_lossy().replace('\\', "/");
+
+        let (need_common, need_heads, need_logs) = {
+            let set = self.watched_dirs.lock().await;
+            (
+                !set.contains(&norm_common),
+                !set.contains(&norm_heads),
+                !set.contains(&norm_logs),
+            )
+        };
+        if !need_common && !need_heads && !need_logs {
             return;
         }
-        let heads_dir = path.join("refs").join("heads");
-        let norm_heads = heads_dir.to_string_lossy().replace('\\', "/");
-        let logs_dir = path.join("logs");
-        let norm_logs = logs_dir.to_string_lossy().replace('\\', "/");
+
+        let (common_is_dir, heads_is_dir, logs_is_dir) = tokio::task::spawn_blocking({
+            let p = path_owned.clone();
+            let h = heads_dir.clone();
+            let l = logs_dir.clone();
+            move || (Path::new(&p).is_dir(), h.is_dir(), l.is_dir())
+        })
+        .await
+        .unwrap_or((false, false, false));
+
+        if !common_is_dir {
+            return;
+        }
+
+        if need_logs && logs_is_dir {
+            let seen_ref = Arc::clone(&self.reflog_seen);
+            let remotes_logs = logs_dir.join("refs").join("remotes");
+            let _ = tokio::task::spawn_blocking(move || {
+                Self::prime_push_reflogs_into(&seen_ref, &remotes_logs);
+            })
+            .await;
+        }
+
+        let mut set = self.watched_dirs.lock().await;
         let mut guard = self._watcher.lock().await;
         if let Some(w) = &mut *guard {
-            if !set.contains(&norm_common) && w.watch(path, RecursiveMode::NonRecursive).is_ok() {
+            if !set.contains(&norm_common)
+                && w.watch(Path::new(&path_owned), RecursiveMode::NonRecursive)
+                    .is_ok()
+            {
                 set.insert(norm_common);
             }
-            if heads_dir.is_dir()
+            if heads_is_dir
                 && !set.contains(&norm_heads)
                 && w.watch(&heads_dir, RecursiveMode::Recursive).is_ok()
             {
                 set.insert(norm_heads);
             }
-            // Remote-tracking reflogs record every successful push (`update by push`).
-            if logs_dir.is_dir() && !set.contains(&norm_logs) {
-                self.prime_push_reflogs(&logs_dir.join("refs").join("remotes"));
-                if w.watch(&logs_dir, RecursiveMode::Recursive).is_ok() {
-                    set.insert(norm_logs);
-                }
+            if logs_is_dir
+                && !set.contains(&norm_logs)
+                && w.watch(&logs_dir, RecursiveMode::Recursive).is_ok()
+            {
+                set.insert(norm_logs);
             }
         }
     }
 
-    /// Marks every existing remote-tracking reflog line as seen, so only pushes made from now on are reported.
+    pub async fn prune_inactive_watches(
+        &self,
+        active_common_dirs: &HashSet<String>,
+        active_folders: &HashSet<String>,
+        now_ms: i64,
+    ) {
+        let mut keep_watch_prefixes: Vec<String> = Vec::with_capacity(active_common_dirs.len());
+        for cd in active_common_dirs {
+            let norm = cd.replace('\\', "/").trim_end_matches('/').to_string();
+            if !norm.is_empty() {
+                keep_watch_prefixes.push(norm);
+            }
+        }
+        let stale_dirs: Vec<String> = {
+            let mut set = self.watched_dirs.lock().await;
+            let to_remove: Vec<String> = set
+                .iter()
+                .filter(|d| {
+                    !keep_watch_prefixes
+                        .iter()
+                        .any(|pre| path_matches_prefix(d, pre))
+                })
+                .cloned()
+                .collect();
+            for d in &to_remove {
+                set.remove(d);
+            }
+            to_remove
+        };
+        if !stale_dirs.is_empty() {
+            let mut guard = self._watcher.lock().await;
+            if let Some(w) = &mut *guard {
+                for d in &stale_dirs {
+                    let _ = w.unwatch(Path::new(d));
+                }
+            }
+        }
+        {
+            let mut gm = self.git_mem.write().unwrap_or_else(|e| e.into_inner());
+            gm.retain(|cwd, rec| {
+                active_folders.contains(cwd)
+                    || rec
+                        .canonical_cwd
+                        .as_deref()
+                        .is_some_and(|c| active_folders.contains(c))
+                    || now_ms - rec.checked_at < 30 * 60 * 1000
+            });
+        }
+        {
+            let active_roots: HashSet<String> = self
+                .git_mem
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|g| g.is_git && !g.root.is_empty())
+                .map(|g| g.root.clone())
+                .collect();
+            let mut pm = self.pr_mem.write().unwrap_or_else(|e| e.into_inner());
+            pm.retain(|(root, _), rec| {
+                active_roots.contains(root) || now_ms - rec.checked_at < 30 * 60 * 1000
+            });
+        }
+        if !stale_dirs.is_empty() {
+            let mut seen = self.reflog_seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.retain(|k, _| {
+                keep_watch_prefixes
+                    .iter()
+                    .any(|pre| path_matches_prefix(k, pre))
+            });
+        }
+    }
+
+    #[cfg(test)]
     fn prime_push_reflogs(&self, root: &Path) {
-        let mut seen = self.reflog_seen.lock().unwrap();
+        Self::prime_push_reflogs_into(&self.reflog_seen, root);
+    }
+
+    #[cfg(test)]
+    fn read_new_pushes(&self, key: &str) -> Vec<(String, i64)> {
+        Self::read_new_pushes_from(&self.reflog_seen, key)
+    }
+
+    /// Marks every existing remote-tracking reflog line as seen, so only pushes made from now on are reported.
+    fn prime_push_reflogs_into(
+        seen_map: &std::sync::Mutex<HashMap<String, Vec<(String, i64)>>>,
+        root: &Path,
+    ) {
+        let mut collected = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -308,33 +512,44 @@ impl GitPrWorker {
                 if p.is_dir() {
                     stack.push(p);
                 } else if let (Some(key), Ok(bytes)) = (reflog_key(&p), std::fs::read(&p)) {
-                    seen.entry(key).or_insert_with(|| {
-                        complete_reflog_lines(&bytes)
-                            .filter_map(|l| reflog_line_identity(&l))
-                            .collect()
-                    });
+                    let entries: Vec<(String, i64)> = complete_reflog_lines(&bytes)
+                        .filter_map(|l| reflog_line_identity(&l))
+                        .collect();
+                    collected.push((key, entries));
                 }
+            }
+        }
+        if !collected.is_empty() {
+            let mut seen = seen_map.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, entries) in collected {
+                seen.entry(key).or_insert(entries);
             }
         }
     }
 
     /// `(new sha, ms)` of the `update by push` entries a reflog gained since it was last seen.
-    fn read_new_pushes(&self, key: &str) -> Vec<(String, i64)> {
-        let mut seen = self.reflog_seen.lock().unwrap();
+    fn read_new_pushes_from(
+        seen_map: &std::sync::Mutex<HashMap<String, Vec<(String, i64)>>>,
+        key: &str,
+    ) -> Vec<(String, i64)> {
         let bytes = match std::fs::read(key) {
             Ok(bytes) => bytes,
             Err(e) => {
                 // Deleted (branch removed): a recreated log starts over. Other errors keep the state.
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    seen.remove(key);
+                    seen_map
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(key);
                 }
                 return Vec::new();
             }
         };
-        let before = seen.entry(key.to_string()).or_default();
         let entries: Vec<((String, i64), String)> = complete_reflog_lines(&bytes)
             .filter_map(|l| Some((reflog_line_identity(&l)?, l)))
             .collect();
+        let mut seen = seen_map.lock().unwrap_or_else(|e| e.into_inner());
+        let before = seen.entry(key.to_string()).or_default();
         let ids: Vec<&(String, i64)> = entries.iter().map(|(id, _)| id).collect();
         // The longest tail of what was seen that the log still starts with; the rest of the log is new.
         let kept = (0..before.len())
@@ -366,22 +581,32 @@ impl GitPrWorker {
     /// Reads new pushes from changed remote-tracking reflogs and queues them for attribution.
     async fn collect_observed_pushes(&self, paths: &[String]) {
         let now = now_ms();
-        let mut found = Vec::new();
-        for path in paths {
-            let Some(key) = reflog_key(Path::new(path)) else {
-                continue;
-            };
-            let Some((common_dir, tracking)) = split_push_reflog_path(&key) else {
-                continue;
-            };
-            let pushes: Vec<(String, i64)> = self
-                .read_new_pushes(&key)
-                .into_iter()
-                .filter(|(_, at)| *at >= now - PUSH_REFLOG_MAX_AGE_MS)
-                .collect();
-            if pushes.is_empty() {
-                continue;
+        let paths_owned = paths.to_vec();
+        let seen_ref = Arc::clone(&self.reflog_seen);
+        let parsed_batches = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for path in &paths_owned {
+                let Some(key) = reflog_key(Path::new(path)) else {
+                    continue;
+                };
+                let Some((common_dir, tracking)) = split_push_reflog_path(&key) else {
+                    continue;
+                };
+                let pushes: Vec<(String, i64)> = Self::read_new_pushes_from(&seen_ref, &key)
+                    .into_iter()
+                    .filter(|(_, at)| *at >= now - PUSH_REFLOG_MAX_AGE_MS)
+                    .collect();
+                if !pushes.is_empty() {
+                    out.push((common_dir, tracking, pushes));
+                }
             }
+            out
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut found = Vec::new();
+        for (common_dir, tracking, pushes) in parsed_batches {
             let Some((repo, branch)) = resolve_push_target(&common_dir, &tracking).await else {
                 continue;
             };
@@ -397,7 +622,10 @@ impl GitPrWorker {
             }));
         }
         if !found.is_empty() {
-            self.observed_pushes.lock().unwrap().extend(found);
+            self.observed_pushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(found);
             self.push_notify.notify_one();
         }
     }
@@ -489,6 +717,16 @@ impl GitPrWorker {
                     }
                 }
             }
+            let _inflight_guard =
+                match acquire_inflight_leader(&self.inflight_git, folder.to_string()) {
+                    Ok(g) => g,
+                    Err(mut rx) => {
+                        let _ = rx.wait_for(|&done| done).await;
+                        tracing::Span::current().record("cache_hit", true);
+                        tracing::Span::current().record("updated", false);
+                        return self.mem_get_git(folder).map(|r| (r, false));
+                    }
+                };
             tracing::Span::current().record("cache_hit", false);
 
             let folder_path = Path::new(folder);
@@ -736,11 +974,31 @@ impl GitPrWorker {
                     }
                 }
             }
+            let _inflight_guard = match acquire_inflight_leader(
+                &self.inflight_pr,
+                (root.to_string(), branch.to_string()),
+            ) {
+                Ok(g) => g,
+                Err(mut rx) => {
+                    let _ = rx.wait_for(|&done| done).await;
+                    tracing::Span::current().record("cache_hit", true);
+                    tracing::Span::current().record("updated", false);
+                    return self.mem_get_pr(root, branch).map(|r| (r, false));
+                }
+            };
             tracing::Span::current().record("cache_hit", false);
 
-            let gh_out = if is_safe_git_ref_token(branch)
-                && git_config_has_remote(common_dir, root)
-            {
+            let has_remote = if is_safe_git_ref_token(branch) {
+                let cd_own = common_dir.map(str::to_string);
+                let root_own = root.to_string();
+                tokio::task::spawn_blocking(move || git_config_has_remote(cd_own.as_deref(), &root_own))
+                    .await
+                    .unwrap_or(true)
+            } else {
+                false
+            };
+
+            let gh_out = if has_remote {
                 let gh_cwd = common_dir.and_then(main_repo_dir_from_common);
                 let _permit = self.sem.acquire().await.ok()?;
                 let mut gh_cmd = Command::new("gh");
@@ -780,7 +1038,7 @@ impl GitPrWorker {
                 deletions: None,
             };
 
-            let mut definitely_none = !git_config_has_remote(common_dir, root);
+            let mut definitely_none = is_safe_git_ref_token(branch) && !has_remote;
             if !definitely_none {
                 if let Some(Ok(Ok(o))) = gh_out {
                     if o.status.success() {
@@ -866,6 +1124,21 @@ impl GitPrWorker {
         force: bool,
         poll_secs: i64,
     ) -> RefreshFoldersResult {
+        self.refresh_folders_with_modes(store, events, core_id, folders, force, force, poll_secs)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn refresh_folders_with_modes(
+        &self,
+        store: &Store,
+        events: &EventBus,
+        core_id: &str,
+        folders: Vec<String>,
+        force_git: bool,
+        force_pr: bool,
+        poll_secs: i64,
+    ) -> RefreshFoldersResult {
         let mut uniq = BTreeSet::new();
         for f in folders {
             let tr = f.trim();
@@ -876,7 +1149,9 @@ impl GitPrWorker {
         let span = tracing::info_span!(
             "worker.git_pr.refresh_folders",
             folders_count = uniq.len() as i64,
-            force = force,
+            force = force_git || force_pr,
+            force_git = force_git,
+            force_pr = force_pr,
             git_updated = tracing::field::Empty,
             pr_updated = tracing::field::Empty
         );
@@ -884,7 +1159,7 @@ impl GitPrWorker {
             // Phase 1: concurrent git refresh across unique folders (semaphore bounds subprocesses)
             let git_futs = uniq
                 .iter()
-                .map(|f| self.refresh_git_info_detailed(store, events, core_id, f, force));
+                .map(|f| self.refresh_git_info_detailed(store, events, core_id, f, force_git));
             let git_results = join_all(git_futs).await;
 
             let mut res = RefreshFoldersResult::default();
@@ -915,7 +1190,7 @@ impl GitPrWorker {
                         common_dir.as_deref(),
                         br,
                         poll_secs,
-                        force,
+                        force_pr,
                     )
                 });
                 let pr_results = join_all(pr_futs).await;

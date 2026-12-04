@@ -192,11 +192,14 @@ export function scheduleSafeTimer(
       if (typeof p.after === "function") {
         try {
           let localCancelled = false;
-          p.after(delay, () => {
+          const handle = p.after(delay, () => {
             if (!cancelled && !localCancelled) fn();
-          });
+          }) as { cancel?: () => void } | null | undefined;
           activeCancel = () => {
             localCancelled = true;
+            try {
+              handle?.cancel?.();
+            } catch {}
           };
           return true;
         } catch {
@@ -279,13 +282,16 @@ export async function closeSocketWithTimeout(
       return;
     }
     let cancelTimer: (() => void) | null = null;
-    await Promise.race([
-      (p as Promise<unknown>).catch(() => {}),
-      new Promise<void>((resolve) => {
-        cancelTimer = scheduleSafeTimer(timeoutMs, resolve, { provider, onCancel: resolve });
-      }),
-    ]);
-    (cancelTimer as (() => void) | null)?.();
+    try {
+      await Promise.race([
+        (p as Promise<unknown>).catch(() => {}),
+        new Promise<void>((resolve) => {
+          cancelTimer = scheduleSafeTimer(timeoutMs, resolve, { provider, onCancel: resolve });
+        }),
+      ]);
+    } finally {
+      (cancelTimer as (() => void) | null)?.();
+    }
   } catch {}
 }
 
@@ -1025,6 +1031,8 @@ export class KeepClient {
     let authTerminal = false;
     let otherTerminalError = false;
     let sawServerHandshakeReply = false;
+    let closedSocketInLoop = false;
+    let loopErrMsg: string | null = null;
     try {
       while (!this._closed && gen === this._gen && this._ws === ws) {
         let txtRaw: string | null = null;
@@ -1120,6 +1128,7 @@ export class KeepClient {
               managedByApp: Boolean(msg.managed_by_app),
             });
             this._resolveConnectWaiters(err);
+            closedSocketInLoop = true;
             await closeSocketWithTimeout(ws, 500, this.timerProvider);
             break;
           }
@@ -1159,6 +1168,7 @@ export class KeepClient {
               freshCfg = await this.readWsConfig();
             } catch {}
             if (this._closed || gen !== this._gen) {
+              closedSocketInLoop = true;
               await closeSocketWithTimeout(ws, 500, this.timerProvider);
               break;
             }
@@ -1171,6 +1181,7 @@ export class KeepClient {
               negotiatedSchema: null,
             });
             this._resolveConnectWaiters(err);
+            closedSocketInLoop = true;
             await closeSocketWithTimeout(ws, 500, this.timerProvider);
             if (freshKey && freshKey !== endpointKey) {
               // Token/port updated on disk since read — retry quickly.
@@ -1192,6 +1203,7 @@ export class KeepClient {
             negotiatedSchema: null,
           });
           this._resolveConnectWaiters(err);
+          closedSocketInLoop = true;
           await closeSocketWithTimeout(ws, 500, this.timerProvider);
           break;
         }
@@ -1218,6 +1230,7 @@ export class KeepClient {
         }
       }
     } catch (e: any) {
+      if (e?.message) loopErrMsg = String(e.message);
       if (isTcp && !sawServerHandshakeReply && canFallbackToWs && !this._closed && gen === this._gen) {
         this._markTcpUnsupported(tcpCacheKey);
       }
@@ -1231,7 +1244,9 @@ export class KeepClient {
         this._connectWaiters.length > 0 &&
         (this._connectingGen === gen || (gen === this._gen && this.statusInfo.status === "connecting"))
       ) {
-        this._resolveConnectWaiters(new KeepClientError("disconnected", "Connection closed during handshake"));
+        this._resolveConnectWaiters(
+          new KeepClientError("disconnected", loopErrMsg || "Connection closed during handshake")
+        );
       } else if (this._connectingGen === gen) {
         this._connectingGen = null;
         this._notifyPendingWaiters();
@@ -1240,8 +1255,11 @@ export class KeepClient {
         this._ws = null;
         this._isTcp = false;
       }
+      if (!closedSocketInLoop && ws) {
+        closeSocketWithTimeout(ws, 500, this.timerProvider).catch(() => {});
+      }
       if (gen === this._gen) {
-        this._rejectAllPending("disconnected", "Connection closed");
+        this._rejectAllPending("disconnected", loopErrMsg || "Connection closed");
         this._flushWsSlotWaiters(true);
       }
       if (!this._closed && gen === this._gen) {
@@ -1250,7 +1268,7 @@ export class KeepClient {
         } else {
           if (!incompatible && !otherTerminalError) {
             const errCode = this.statusInfo.errorCode || "disconnected";
-            const msg = this.statusInfo.message || "Connection closed";
+            const msg = this.statusInfo.message || loopErrMsg || "Connection closed";
             const failure = this.statusInfo.lastFailure || { status: "disconnected", errorCode: errCode, message: msg };
             this._setStatus({ status: "disconnected", errorCode: errCode, message: msg, lastFailure: failure });
           }
@@ -1414,10 +1432,13 @@ export class KeepClient {
               this._pending.delete(id);
               this._notifyPendingWaiters();
               if (method !== "protocol.describe" && this._ws === ws && !this._closed) {
+                const pingStartedAt = Date.now();
                 this.ping(2500).catch((pingErr) => {
+                  const readDuringPing = this._lastReadAt >= pingStartedAt;
                   if (
                     this._ws === ws &&
                     !pingErr?.isSlotAdmissionTimeout &&
+                    !readDuringPing &&
                     (isClosedSocketError(pingErr) || pingErr?.code === "timeout")
                   ) {
                     this._invalidateBrokenSocket(ws, pingErr);

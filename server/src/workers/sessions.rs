@@ -412,7 +412,7 @@ pub fn is_auto_placeholder_title(name: &str, space_name: &str) -> bool {
     if after_harness != tr && strip_spinner_prefixes(after_harness) != after_harness {
         return true;
     }
-    clean_harness_title(tr, "", space_name).is_empty()
+    clean_harness_title_lexical(tr, "", space_name).is_empty()
 }
 
 fn strip_xml_blocks(raw: &str) -> String {

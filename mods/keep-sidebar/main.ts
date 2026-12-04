@@ -213,6 +213,7 @@ export default class KeepSidebar extends View {
   /** The newest user mark already explained by a move, per thread. */
   _userMovesSeen!: Map<string, number>;
   _moves!: Map<string, SidebarMove>;
+  _moveTimers!: Map<string, Array<() => void>>;
   _moveSeq!: number;
 
   createSearchInput() {
@@ -285,6 +286,7 @@ export default class KeepSidebar extends View {
     this._motionSeeded = false;
     this._userMovesSeen = new Map();
     this._moves = new Map();
+    this._moveTimers = new Map();
     this._moveSeq = 0;
 
     this.createSearchInput();
@@ -292,113 +294,115 @@ export default class KeepSidebar extends View {
     setShared("frame.welcomed", "finished");
     closeOverlay("frame-welcome");
 
-    this._scope.spawn(async (cCmd, isClosed) => {
-      while (!isClosed()) {
-        const cmd = await nextCommand().catch(() => null);
-        if (!cmd || isClosed()) break;
-        const f = focused();
-        const tabId = f?.tab;
-        if (cmd === "toggle_settle" && tabId) {
-          const meta = getState().threads[tabId];
-          requestSettleThread(tabId, !meta?.settled, "shortcut");
-        } else if (cmd === "open_snooze" && tabId) {
-          toggleAnchoredPopup({
-            triggerId: `cmd-snz-${tabId}`,
-            mod: "keep-snooze",
-            width: UI.popupSnoozeW,
-            props: { tabId },
-          });
-        } else if (cmd === "toggle_pin" && tabId) {
-          const meta = getState().threads[tabId];
-          if (meta?.pinnedAt != null) unpinThread(tabId);
-          else pinThread(tabId);
-        } else if (cmd === "toggle_panel") {
-          toggleRightPanel(getState().ui.rightPanelTab || "diff", cCmd);
-        } else if (cmd === "snooze_5s" && tabId) {
-          snoozeThread(tabId, Date.now() + 5000);
-        } else if (cmd === "archive_cur" && tabId) {
-          archiveThread(tabId, true);
-        } else if (cmd === "unload_cur" && tabId) {
-          await unloadThread(tabId, true);
-        } else if (cmd === "resume_cur" && tabId) {
-          await resumeThread(tabId);
-        } else if (cmd === "run_cleanup") {
-          await runStorageCleanup({ force: true });
-        } else if (cmd === "test_grace_2") {
-          updateSettings({ unloadGraceSeconds: 2 });
-        } else if (cmd === "test_wt_0") {
-          const curWc = getSettings().worktreeCleanup;
-          updateSettings({ worktreeCleanup: { ...curWc, worktreeSettledAfterDays: 0 } });
-        } else if (cmd === "restore_defaults") {
-          const curWc = getSettings().worktreeCleanup;
-          updateSettings({
-            boringSidebarEnabled: false,
-            unloadGraceSeconds: 10,
-            worktreeCleanup: { ...curWc, worktreeSettledAfterDays: null },
-          });
-          this.searchQuery = "";
-          this.search.set_value("");
-          setUi({ rightPanelTab: "diff", projectFilter: null, searchQuery: "" });
-        } else if (cmd === "toggle_boring_sidebar") {
-          updateSettings({ boringSidebarEnabled: !getSettings().boringSidebarEnabled });
-        } else if (cmd === "open_settings_general") {
-          openSettingsDialog({ tab: "general" });
-        } else if (cmd === "open_settings_storage") {
-          openSettingsDialog({ tab: "storage" });
-        } else if (cmd === "open_settings_threads") {
-          openSettingsDialog({ tab: "threads" });
-        } else if (cmd === "open_settings_memory") {
-          openSettingsDialog({ tab: "memory" });
-        } else if (cmd === "open_settings_machines") {
-          openSettingsDialog({ tab: "machines" });
-        } else if (cmd === "open_settings_agents") {
-          openSettingsDialog({ tab: "agents" });
-        } else if (cmd === "open_new_project") {
-          openNewProjectDialog({});
-        } else if (cmd === "test_folder_browser") {
-          openNewProjectDialog({ openBrowser: true });
-        } else if (cmd === "open_project_filter") {
-          toggleAnchoredPopup({
-            triggerId: "cmd-filter",
-            mod: "keep-project-filter",
-            width: UI.popupFilterW,
-            props: {},
-          });
-        } else if (cmd === "open_prs") {
-          openPrsDialog({});
-        } else if (cmd === "open_context_menu" && tabId) {
-          toggleAnchoredPopup({
-            triggerId: `cmd-cm-${tabId}`,
-            mod: "keep-context-menu",
-            width: UI.popupMenuW,
-            props: { tabId, spaceId: f?.space },
-          });
-        } else if (cmd === "open_diff") {
-          openRightPanel("diff", cCmd);
-        } else if (cmd === "open_files") {
-          openRightPanel("files", cCmd);
-        } else if (cmd === "open_details") {
-          openRightPanel("details", cCmd);
-        } else if (cmd === "focus_search") {
-          this.search?.focus?.();
-          cCmd.notify();
-          this._scope?.after?.(
-            35,
-            () => {
-              if (
-                !this._closed &&
-                !(shared("keep.activePopup") as ActivePopupState | null)?.open &&
-                String(this.searchQuery || "").trim().length > 0 &&
-                !isInputFocused(this.search)
-              ) {
-                this.search?.focus?.();
-              }
-            },
-            cCmd
-          );
+    if (!checking()) {
+      this._scope.spawn(async (cCmd, isClosed) => {
+        while (!isClosed()) {
+          const cmd = await nextCommand().catch(() => null);
+          if (!cmd || isClosed()) break;
+          const f = focused();
+          const tabId = f?.tab;
+          if (cmd === "toggle_settle" && tabId) {
+            const meta = getState().threads[tabId];
+            requestSettleThread(tabId, !meta?.settled, "shortcut");
+          } else if (cmd === "open_snooze" && tabId) {
+            toggleAnchoredPopup({
+              triggerId: `cmd-snz-${tabId}`,
+              mod: "keep-snooze",
+              width: UI.popupSnoozeW,
+              props: { tabId },
+            });
+          } else if (cmd === "toggle_pin" && tabId) {
+            const meta = getState().threads[tabId];
+            if (meta?.pinnedAt != null) unpinThread(tabId);
+            else pinThread(tabId);
+          } else if (cmd === "toggle_panel") {
+            toggleRightPanel(getState().ui.rightPanelTab || "diff", cCmd);
+          } else if (cmd === "snooze_5s" && tabId) {
+            snoozeThread(tabId, Date.now() + 5000);
+          } else if (cmd === "archive_cur" && tabId) {
+            archiveThread(tabId, true);
+          } else if (cmd === "unload_cur" && tabId) {
+            await unloadThread(tabId, true);
+          } else if (cmd === "resume_cur" && tabId) {
+            await resumeThread(tabId);
+          } else if (cmd === "run_cleanup") {
+            await runStorageCleanup({ force: true });
+          } else if (cmd === "test_grace_2") {
+            updateSettings({ unloadGraceSeconds: 2 });
+          } else if (cmd === "test_wt_0") {
+            const curWc = getSettings().worktreeCleanup;
+            updateSettings({ worktreeCleanup: { ...curWc, worktreeSettledAfterDays: 0 } });
+          } else if (cmd === "restore_defaults") {
+            const curWc = getSettings().worktreeCleanup;
+            updateSettings({
+              boringSidebarEnabled: false,
+              unloadGraceSeconds: 10,
+              worktreeCleanup: { ...curWc, worktreeSettledAfterDays: null },
+            });
+            this.searchQuery = "";
+            this.search.set_value("");
+            setUi({ rightPanelTab: "diff", projectFilter: null, searchQuery: "" });
+          } else if (cmd === "toggle_boring_sidebar") {
+            updateSettings({ boringSidebarEnabled: !getSettings().boringSidebarEnabled });
+          } else if (cmd === "open_settings_general") {
+            openSettingsDialog({ tab: "general" });
+          } else if (cmd === "open_settings_storage") {
+            openSettingsDialog({ tab: "storage" });
+          } else if (cmd === "open_settings_threads") {
+            openSettingsDialog({ tab: "threads" });
+          } else if (cmd === "open_settings_memory") {
+            openSettingsDialog({ tab: "memory" });
+          } else if (cmd === "open_settings_machines") {
+            openSettingsDialog({ tab: "machines" });
+          } else if (cmd === "open_settings_agents") {
+            openSettingsDialog({ tab: "agents" });
+          } else if (cmd === "open_new_project") {
+            openNewProjectDialog({});
+          } else if (cmd === "test_folder_browser") {
+            openNewProjectDialog({ openBrowser: true });
+          } else if (cmd === "open_project_filter") {
+            toggleAnchoredPopup({
+              triggerId: "cmd-filter",
+              mod: "keep-project-filter",
+              width: UI.popupFilterW,
+              props: {},
+            });
+          } else if (cmd === "open_prs") {
+            openPrsDialog({});
+          } else if (cmd === "open_context_menu" && tabId) {
+            toggleAnchoredPopup({
+              triggerId: `cmd-cm-${tabId}`,
+              mod: "keep-context-menu",
+              width: UI.popupMenuW,
+              props: { tabId, spaceId: f?.space },
+            });
+          } else if (cmd === "open_diff") {
+            openRightPanel("diff", cCmd);
+          } else if (cmd === "open_files") {
+            openRightPanel("files", cCmd);
+          } else if (cmd === "open_details") {
+            openRightPanel("details", cCmd);
+          } else if (cmd === "focus_search") {
+            this.search?.focus?.();
+            cCmd.notify();
+            this._scope?.after?.(
+              35,
+              () => {
+                if (
+                  !this._closed &&
+                  !(shared("keep.activePopup") as ActivePopupState | null)?.open &&
+                  String(this.searchQuery || "").trim().length > 0 &&
+                  !isInputFocused(this.search)
+                ) {
+                  this.search?.focus?.();
+                }
+              },
+              cCmd
+            );
+          }
         }
-      }
-    });
+      });
+    }
   }
 
   close() {
@@ -414,6 +418,10 @@ export default class KeepSidebar extends View {
     this.topScroll = null;
     for (const handle of Object.values(this.shelfScrolls || {})) handle?.release?.();
     this.shelfScrolls = {};
+    for (const cancels of this._moveTimers?.values() || []) {
+      for (const cancel of cancels) cancel?.();
+    }
+    this._moveTimers?.clear();
     this._moves?.clear();
     this._motionPrev = null;
   }
@@ -440,7 +448,7 @@ export default class KeepSidebar extends View {
           this._cancelWorkTick = null;
           this.workTickScheduled = false;
           if (this._closed || hostWindow?.()?.visible === false) return;
-          cx?.notify?.();
+          this._scope?.notify?.();
         },
         cx
       ) ?? null;
@@ -607,23 +615,37 @@ export default class KeepSidebar extends View {
    * so each step redraws through the view scope's async context.
    */
   armMove(plan: SidebarMovePlan, fromItem: ClassifiedThread | null, toItem: ClassifiedThread | null, cx: Context) {
+    const prevCancels = this._moveTimers.get(plan.tabId);
+    if (prevCancels) {
+      for (const c of prevCancels) c?.();
+      this._moveTimers.delete(plan.tabId);
+    }
     const seq = ++this._moveSeq;
     const marks = sidebarMoveMarks(plan);
     const landAt = plan.kind === "glide" ? Date.now() + marks[2] : null;
     this._moves.set(plan.tabId, { ...plan, seq, step: 0, fromItem, toItem, landAt, fade: null, track: null });
+    const cancels: Array<() => void> = [];
     marks.forEach((at, idx) => {
-      this._scope?.after(
+      const cancel = this._scope?.after(
         at,
         () => {
           const cur = this._moves.get(plan.tabId);
           if (!cur || cur.seq !== seq) return;
-          if (idx === marks.length - 1) this._moves.delete(plan.tabId);
-          else cur.step = idx + 1;
+          if (idx === marks.length - 1) {
+            this._moves.delete(plan.tabId);
+            this._moveTimers.delete(plan.tabId);
+          } else {
+            cur.step = idx + 1;
+          }
           this._scope?.notify();
         },
         cx
       );
+      if (cancel) cancels.push(cancel);
     });
+    if (cancels.length > 0) {
+      this._moveTimers.set(plan.tabId, cancels);
+    }
   }
 
   /**
@@ -1704,10 +1726,10 @@ export default class KeepSidebar extends View {
     const activeLocale = getActiveLocale();
     if (!checking() && activeLocale !== this._searchLocale && !this._localeSyncPending) {
       this._localeSyncPending = true;
-      cx.spawn(async (c2) => {
+      this._scope?.spawn(async (c2, isClosed) => {
         await c2.sleep(0);
         this._localeSyncPending = false;
-        if (this._closed) return;
+        if (isClosed()) return;
         this.syncSearchLocale();
         c2.notify();
       });
