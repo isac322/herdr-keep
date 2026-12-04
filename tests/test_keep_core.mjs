@@ -6140,7 +6140,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         if (params?.tab_id === "tb-det-err") {
           throw new Error("parent missing");
         }
-        if (params?.tab_id === "tb-det-slow" || params?.tab_id === "tb-det-nav") {
+        if (
+          params?.tab_id === "tb-det-slow" ||
+          params?.tab_id === "tb-det-nav" ||
+          params?.tab_id === "tb-det-del" ||
+          params?.tab_id === "tb-det-navdel"
+        ) {
           return await new Promise((r) => {
             resolveInflight = r;
             const cb = notifyInflight;
@@ -6289,25 +6294,112 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "must not hijack focus after native tab.prev/tab.next navigation while RPC was pending"
     );
 
-    // 5c) Legacy v0.2.2 peer omitting parentTab verifies returned terminal against detachedTerminal
-    core.mutateState((d) => {
-      d.liveViews["box-a/tb-pdet-v2old"] = {
-        tabId: "box-a/tb-pdet-v2old",
-        detachedFromTab: "box-a/tb-wrong-parent",
-        detachedTerminal: "box-a/t-cached",
-      };
-      d.liveViews["box-a/tb-pparent"] = {
-        tabId: "box-a/tb-pparent",
-        children: { total: 1, items: [{ address: "box-a/t-real", status: "working", termState: "live" }] },
-      };
+    // 5c) delete_thread patch + fallback before reply (with NO user navigation) still selects tb-parent
+    host.spaces[0].tabs.push({ id: "tb-det-del", name: "Del", active: false });
+    host.focused = { space: "sp-local", tab: "tb-det-del", pane: "p-del" };
+    core.syncHostChrome(core.getState(), host.focused, host.spaces);
+    const inflightDelReady = waitInflight();
+    const pDel = core.reattachThread("tb-det-del");
+    await inflightDelReady;
+    host.pushWsEvent({
+      type: "event",
+      event: "state.patch",
+      core_id: "c-r",
+      seq: 2,
+      data: { kind: "delete_thread", entity_id: "tb-det-del", payload: {} },
     });
-    host.runs.length = 0;
-    host.focused = { space: "box-a/sp-peer", tab: "box-a/tb-pdet-v2old", pane: "p-old" };
-    assert.equal(await core.reattachThread("box-a/tb-pdet-v2old"), true);
-    assert.ok(
-      host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "box-a/tb-pparent"),
-      "legacy v0.2.2 mismatch resolves actual parent via returned terminal instead of stale detachedFromTab"
+    await new Promise((r) => setTimeout(r, 25));
+    host.spaces = host.spaces.map((sp) =>
+      sp.id === "sp-local" ? { ...sp, tabs: sp.tabs.filter((t) => t.id !== "tb-det-del") } : sp
     );
+    host.focused = { space: "sp-local", tab: "tb-0", pane: "p0" };
+    const chromeAfterTombstoneFallback = core.syncHostChrome(core.getState(), host.focused, host.spaces);
+    assert.equal(
+      chromeAfterTombstoneFallback.suppressMarkSeen,
+      true,
+      "tombstoned reattaching tab fallback still suppresses markTabSeen"
+    );
+    host.runs.length = 0;
+    resolveInflight?.({ reattached: true, terminal: "t-del", parentTab: "tb-parent" });
+    assert.equal(await pDel, true);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+      "delete_thread + host fallback before reply still selects tb-parent"
+    );
+
+    // 5d) noteTabNav() before tab removal prevents hijack even if header hasn't observed switch yet
+    host.spaces[0].tabs.push({ id: "tb-det-navdel", name: "NavDel", active: false });
+    host.focused = { space: "sp-local", tab: "tb-det-navdel", pane: "p-nd" };
+    core.syncHostChrome(core.getState(), host.focused, host.spaces);
+    const inflightNdReady = waitInflight();
+    const pNd = core.reattachThread("tb-det-navdel");
+    await inflightNdReady;
+    core.noteTabNav();
+    host.spaces = host.spaces.map((sp) =>
+      sp.id === "sp-local" ? { ...sp, tabs: sp.tabs.filter((t) => t.id !== "tb-det-navdel") } : sp
+    );
+    host.focused = { space: "sp-local", tab: "tb-0", pane: "p0" };
+    core.syncHostChrome(core.getState(), host.focused, host.spaces);
+    host.runs.length = 0;
+    resolveInflight?.({ reattached: true, terminal: "t-nd", parentTab: "tb-parent" });
+    assert.equal(await pNd, true);
+    assert.ok(
+      !host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "tb-parent"),
+      "noteTabNav before tab removal prevents focus hijack"
+    );
+
+    // 5e) Legacy v0.2.2 peer omitting parentTab waits for live.updated when reply beats event
+    const timerCx = {
+      timer: {
+        after: (ms, fn) => {
+          const t = setTimeout(fn, ms);
+          return () => clearTimeout(t);
+        },
+      },
+    };
+    const unbindTimer = core.bindModTimerContext(timerCx);
+    try {
+      core.mutateState((d) => {
+        d.liveViews["box-a/tb-pdet-v2old"] = {
+          tabId: "box-a/tb-pdet-v2old",
+          detachedFromTab: "box-a/tb-wrong-parent",
+          detachedTerminal: "box-a/t-cached",
+        };
+        delete d.liveViews["box-a/tb-pparent"];
+      });
+      host.runs.length = 0;
+      host.focused = { space: "box-a/sp-peer", tab: "box-a/tb-pdet-v2old", pane: "p-old" };
+      const pOld = core.reattachThread("box-a/tb-pdet-v2old");
+      setTimeout(() => {
+        host.pushWsEvent({
+          type: "event",
+          event: "live.updated",
+          core_id: "c-peer",
+          data: {
+            machine: "box-a",
+            threads: {
+              "tb-pparent": {
+                tabId: "tb-pparent",
+                children: {
+                  total: 1,
+                  working: 1,
+                  attention: 0,
+                  failed: 0,
+                  items: [{ address: "t-real", status: "working", termState: "live" }],
+                },
+              },
+            },
+          },
+        });
+      }, 30);
+      assert.equal(await pOld, true);
+      assert.ok(
+        host.runs.some((r) => r.cmd === "tab.select" && r.args?.id === "box-a/tb-pparent"),
+        "legacy v0.2.2 mismatch resolves actual parent after reply-before-event live.updated arrives"
+      );
+    } finally {
+      unbindTimer();
+    }
 
     // 6) Error surfaces toast
     core.clearToast();

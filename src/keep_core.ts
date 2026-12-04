@@ -1916,8 +1916,9 @@ export function trackObservedFocus(
     prevTab && prevTabHasDormant && (!prevWasDormant || justBecameDormantBeforeBounce || !isRawThreadUnloaded(prevTab))
   );
   const prevTabBecameLive = Boolean(prevTab && prevWasDormant && !prevTabHasDormant && prevTabHasLiveTerm);
+  const prevTabSuppressedDelete = pendingDel.has(prevTab) && !_reattachingTabs.has(prevTab);
   const prevTabVanished = Boolean(
-    prevTab && !pendingDel.has(prevTab) && (!prevTabStillInSpaces || prevTabBecameDormant || prevTabBecameLive)
+    prevTab && !prevTabSuppressedDelete && (!prevTabStillInSpaces || prevTabBecameDormant || prevTabBecameLive)
   );
   const prevTabTransitionKind = !prevTabVanished
     ? null
@@ -2041,7 +2042,7 @@ export function reconcileFocusRetain(
       activeFocused?.tab &&
       activeFocused.tab !== prevTab &&
       track?.prevTabVanished &&
-      !pendingDel.has(prevTab) &&
+      (!pendingDel.has(prevTab) || _reattachingTabs.has(prevTab)) &&
       !userSelectedCurrent
     ) {
       if (
@@ -2112,6 +2113,7 @@ export function reconcileFocusRetain(
 const _resumingTabs = new Map<string, number>();
 const _unloadingTabs = new Map<string, number>();
 const _reattachingTabs = new Set<string>();
+const _liveViewWaiters = new Set<(liveViews: Record<string, any>) => void>();
 const LOCAL_FLIGHT_TTL_MS = 30000;
 const ACTION_QUEUE_SHARED_KEY = "keep.rpcActions";
 const ACTION_QUEUE_MAX_ENTRIES = 50;
@@ -2759,6 +2761,8 @@ function forceResetTransientRpcState(): void {
   _resumingTabs.clear();
   _unloadingTabs.clear();
   _reattachingTabs.clear();
+  for (const w of _liveViewWaiters) w(getState().liveViews || {});
+  _liveViewWaiters.clear();
   _activeRpcDispatchCount = 0;
   notifyRpcIdleWaiters();
   const stale = _daemonClient;
@@ -3154,6 +3158,8 @@ function applyLiveUpdatedEvent(ev: Record<string, any>): void {
     }
     d.liveViews = { ...liveViews, ...nextForHost };
   });
+  const latestLv = getState().liveViews || {};
+  for (const w of Array.from(_liveViewWaiters)) w(latestLv);
 }
 
 function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined): void {
@@ -7640,6 +7646,44 @@ export async function detachChild(
   );
 }
 
+export function noteTabNav(): void {
+  if (typeof checking === "function" && checking()) return;
+  setShared("keep.lastUserNavAt", Date.now());
+}
+
+function findLiveViewParentForChild(liveViews: Record<string, any> | null | undefined, addr: string): string | null {
+  for (const [lvTabId, lv] of Object.entries(liveViews || {})) {
+    if (lv?.children?.items?.some((c: ChildAgentRef) => c?.address === addr)) return lvTabId;
+  }
+  return null;
+}
+
+function waitForLiveViewChildParent(addr: string, timeoutMs = 350): Promise<string | null> {
+  const immediate = findLiveViewParentForChild(getState().liveViews, addr);
+  if (immediate) return Promise.resolve(immediate);
+  if (!hasLiveTimerProvider()) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let done = false;
+    let cancelTimer: (() => void) | null = null;
+    const finish = (found: string | null) => {
+      if (done) return;
+      done = true;
+      _liveViewWaiters.delete(onLv);
+      if (cancelTimer) {
+        cancelTimer();
+        cancelTimer = null;
+      }
+      resolve(found);
+    };
+    const onLv = (lv: Record<string, any>) => {
+      const hit = findLiveViewParentForChild(lv, addr);
+      if (hit) finish(hit);
+    };
+    _liveViewWaiters.add(onLv);
+    cancelTimer = scheduleSafeTimer(timeoutMs, () => finish(null), { onCancel: () => finish(null) });
+  });
+}
+
 export async function reattachThread(
   tabId: string,
   internalOpts: { _delegatedFromUi?: boolean } | null = null
@@ -7661,6 +7705,7 @@ export async function reattachThread(
     typeof shared === "function" ? (shared("keep.lastUserSelect") as { tabId?: string; at?: number } | null) : null;
   const preSelAt = Number(preSel?.at || 0);
   const preSelTab = preSel?.tabId || null;
+  const preNavAt = Number((typeof shared === "function" ? shared("keep.lastUserNavAt") : 0) || 0);
   const startedAt = Date.now();
   _reattachingTabs.add(metaKey);
   if (tabId !== metaKey) _reattachingTabs.add(tabId);
@@ -7676,13 +7721,7 @@ export async function reattachThread(
       const rawTerm = typeof res.terminal === "string" && res.terminal ? res.terminal : null;
       const scopedTerm = rawTerm ? (machine ? remoteScopedTabKey(machine, rawTerm) : rawTerm) : null;
       if (scopedTerm && fallbackDetachedTerminal && scopedTerm !== fallbackDetachedTerminal) {
-        resolvedFallbackParent = null;
-        for (const [lvTabId, lv] of Object.entries(getState().liveViews || {})) {
-          if (lv?.children?.items?.some((c: ChildAgentRef) => c?.address === scopedTerm)) {
-            resolvedFallbackParent = lvTabId;
-            break;
-          }
-        }
+        resolvedFallbackParent = await waitForLiveViewChildParent(scopedTerm);
       }
     }
     const targetParent = scopedParent || resolvedFallbackParent;
@@ -7699,6 +7738,8 @@ export async function reattachThread(
         lastSel?.tabId !== tabId &&
         lastSel?.tabId !== metaKey &&
         lastSel?.tabId !== targetParent;
+      const lastNavAt = Number((typeof shared === "function" ? shared("keep.lastUserNavAt") : 0) || 0);
+      const userTriggeredNav = lastNavAt > preNavAt && lastNavAt >= startedAt;
       const curTabNow = typeof focused === "function" ? focused()?.tab || null : null;
       const focusTrack =
         typeof shared === "function" ? (shared("keep.focusTrack") as Record<string, any> | null) : null;
@@ -7709,7 +7750,8 @@ export async function reattachThread(
           curTabNow !== tabId &&
           curTabNow !== metaKey &&
           curTabNow !== targetParent &&
-          (tabStillInSpaces ||
+          (userTriggeredNav ||
+            tabStillInSpaces ||
             (focusTrack?.currentTab === curTabNow &&
               !focusTrack?.prevTabVanished &&
               Number(focusTrack?.changedAt || 0) >= startedAt))

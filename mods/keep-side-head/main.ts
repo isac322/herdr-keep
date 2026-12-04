@@ -11,6 +11,7 @@ import {
   titlebarLeftPadding,
   buildShortcutMap,
   zedIconBtn,
+  noteTabNav,
 } from "../../src/keep_core.ts";
 
 export default class KeepSideHead extends View {
@@ -63,7 +64,10 @@ export default class KeepSideHead extends View {
               icon: "chevron-left",
               tip: prevTip,
               quiet,
-              onClick: () => run("tab.prev"),
+              onClick: () => {
+                noteTabNav();
+                run("tab.prev");
+              },
             })
           )
           .child(
@@ -72,7 +76,10 @@ export default class KeepSideHead extends View {
               icon: "chevron-right",
               tip: nextTip,
               quiet,
-              onClick: () => run("tab.next"),
+              onClick: () => {
+                noteTabNav();
+                run("tab.next");
+              },
             })
           )
       );

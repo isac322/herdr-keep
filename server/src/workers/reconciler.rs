@@ -3476,49 +3476,29 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
         }
     }
 
-    if should_focus_preferred {
-        if let Some((_, ref pref_sp_id, ref pref_tab_id)) = preferred_target {
-            for key in ["focused_tab", "focusedTab"] {
-                let matches = val
-                    .get(key)
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab);
-                if matches {
-                    val[key] = json!(pref_tab_id);
-                }
-            }
-            if removed_space_matched_focus || focused_tab_matched {
-                for key in ["focused_space", "focusedSpace"] {
-                    if val.get(key).is_some_and(|v| !v.is_null()) {
-                        val[key] = json!(pref_sp_id);
-                    }
-                }
-            }
-        }
+    let (tab_rep, space_rep, force_space_focus) = if should_focus_preferred {
+        let (_, sp_id, tab_id) = preferred_target.as_ref().unwrap();
+        (Some(tab_id.clone()), Some(sp_id.clone()), true)
     } else {
-        for key in ["focused_tab", "focusedTab"] {
-            let matches = val
-                .get(key)
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab);
-            if matches {
-                if let Some(ref rep) = first_rem_tab {
-                    val[key] = json!(rep);
-                } else {
-                    val[key] = Value::Null;
-                }
-            }
+        (first_rem_tab, first_rem_space, false)
+    };
+    for key in ["focused_tab", "focusedTab"] {
+        if val
+            .get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s == removed_tab_id || normalize_tab_id(s) == bare_tab)
+        {
+            val[key] = tab_rep.as_ref().map_or(Value::Null, |r| json!(r));
         }
-        if let Some(rem_sp) = removed_space_id {
-            for key in ["focused_space", "focusedSpace"] {
-                if val.get(key).and_then(|v| v.as_str()) == Some(rem_sp) {
-                    if let Some(ref rep) = first_rem_space {
-                        val[key] = json!(rep);
-                    } else {
-                        val[key] = Value::Null;
-                    }
-                }
-            }
+    }
+    for key in ["focused_space", "focusedSpace"] {
+        let matches = if force_space_focus {
+            val.get(key).is_some_and(|v| !v.is_null())
+        } else {
+            removed_space_id.is_some_and(|r| val.get(key).and_then(|v| v.as_str()) == Some(r))
+        };
+        if matches {
+            val[key] = space_rep.as_ref().map_or(Value::Null, |r| json!(r));
         }
     }
     if let Some(recent) = val.get_mut("recent").and_then(|v| v.as_array_mut()) {
@@ -8713,5 +8693,40 @@ mod tests {
         assert!(omitted_active["spaces"][0]["tabs"][1]
             .get("active")
             .is_none());
+
+        // 6) Cross-space with focused_space + per-tab active (no focused_tab) and surviving sibling updates focused_space
+        let mut space_focus_with_sibling = json!({
+            "focused_space": "sp-det",
+            "spaces": [
+                {
+                    "id": "sp-det",
+                    "active": true,
+                    "tabs": [{ "id": "tb-sib", "active": false }]
+                },
+                {
+                    "id": "sp-parent",
+                    "active": false,
+                    "tabs": [
+                        { "id": "tb-0", "active": true },
+                        { "id": "tb-parent", "active": false }
+                    ]
+                }
+            ]
+        });
+        scrub_doc_after_tab_removed_with_focus(
+            &mut space_focus_with_sibling,
+            "tb-det",
+            None,
+            Some("tb-parent"),
+        );
+        assert_eq!(
+            space_focus_with_sibling["focused_space"],
+            json!("sp-parent")
+        );
+        assert_eq!(space_focus_with_sibling["spaces"][1]["active"], json!(true));
+        assert_eq!(
+            space_focus_with_sibling["spaces"][1]["tabs"][1]["active"],
+            json!(true)
+        );
     }
 }
