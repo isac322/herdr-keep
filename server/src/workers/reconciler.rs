@@ -3337,23 +3337,31 @@ pub(crate) fn infer_space_machine(sp: &Value) -> Option<&str> {
     })
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum FocusedScope {
+    Known(Option<String>),
+    Ambiguous,
+}
+
 fn infer_active_space_machine(
     sp: &Value,
     focused_tab_bare: Option<&str>,
     removed_meta: RemovedTabFocusMeta<'_>,
     removed_tab_machine: Option<&str>,
-) -> Option<String> {
+) -> FocusedScope {
     if let Some(m) = infer_space_machine(sp) {
-        return Some(m.to_string());
+        return FocusedScope::Known(Some(m.to_string()));
     }
     let sp_id = sp.get("id").and_then(|v| v.as_str());
     if sp_id.is_some()
         && removed_meta.removed_from_space_id == sp_id
         && removed_meta.removed_tab_was_active == Some(true)
     {
-        return removed_tab_machine.map(str::to_string);
+        return FocusedScope::Known(removed_tab_machine.map(str::to_string));
     }
-    let tabs = sp.get("tabs").and_then(|v| v.as_array())?;
+    let Some(tabs) = sp.get("tabs").and_then(|v| v.as_array()) else {
+        return FocusedScope::Known(None);
+    };
     if let Some(ft) = focused_tab_bare {
         let mut ft_matches = tabs
             .iter()
@@ -3362,9 +3370,9 @@ fn infer_active_space_machine(
             .map(tab_machine_prefix);
         if let Some(first_m) = ft_matches.next() {
             return if ft_matches.all(|m| m == first_m) {
-                first_m.map(str::to_string)
+                FocusedScope::Known(first_m.map(str::to_string))
             } else {
-                None
+                FocusedScope::Ambiguous
             };
         }
     }
@@ -3372,21 +3380,30 @@ fn infer_active_space_machine(
         .iter()
         .find(|tb| tb.get("active").and_then(|v| v.as_bool()) == Some(true))
     {
-        return active_tb
-            .get("id")
-            .and_then(|v| v.as_str())
-            .and_then(tab_machine_prefix)
-            .map(str::to_string);
+        return FocusedScope::Known(
+            active_tb
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(tab_machine_prefix)
+                .map(str::to_string),
+        );
     }
-    let mut prefs = tabs
+    let prefs: Vec<Option<&str>> = tabs
         .iter()
         .filter_map(|tb| tb.get("id").and_then(|v| v.as_str()))
-        .map(tab_machine_prefix);
-    let first = prefs.next()?;
-    if prefs.all(|m| m == first) {
-        first.map(str::to_string)
+        .map(tab_machine_prefix)
+        .collect();
+    let Some(&first) = prefs.first() else {
+        return FocusedScope::Known(None);
+    };
+    if prefs.iter().all(|&m| m == first) {
+        FocusedScope::Known(first.map(str::to_string))
+    } else if prefs.iter().any(|m| m.is_none()) {
+        // Space contains bare local tabs alongside unrelated qualified tabs; treat as local
+        // unless `focused_tab` itself matches multiple machines (handled above).
+        FocusedScope::Known(None)
     } else {
-        None
+        FocusedScope::Ambiguous
     }
 }
 
@@ -3410,10 +3427,6 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
     preferred_focus_tab: Option<&str>,
     removed_meta: RemovedTabFocusMeta<'_>,
 ) {
-    enum FocusedScope {
-        Known(Option<String>),
-        Ambiguous,
-    }
     let removed_tab_machine = tab_machine_prefix(removed_tab_id);
     let space_machines: HashMap<String, String> = val
         .get("spaces")
@@ -3461,35 +3474,41 @@ pub(crate) fn scrub_doc_after_tab_removed_with_focus(
             })
             .unwrap_or_default();
         if active_spaces.len() == 1 {
-            let active_m = infer_active_space_machine(
+            match infer_active_space_machine(
                 active_spaces[0],
                 focused_tab_bare.as_deref(),
                 removed_meta,
                 removed_tab_machine,
-            );
-            if removed_meta.removed_space_was_active == Some(true)
-                && active_m.as_deref() != removed_tab_machine
-            {
-                FocusedScope::Ambiguous
-            } else {
-                FocusedScope::Known(active_m)
+            ) {
+                FocusedScope::Ambiguous => FocusedScope::Ambiguous,
+                FocusedScope::Known(active_m) => {
+                    if removed_meta.removed_space_was_active == Some(true)
+                        && active_m.as_deref() != removed_tab_machine
+                    {
+                        FocusedScope::Ambiguous
+                    } else {
+                        FocusedScope::Known(active_m)
+                    }
+                }
             }
         } else if active_spaces.len() > 1 {
-            let first_m = infer_active_space_machine(
+            let first_scope = infer_active_space_machine(
                 active_spaces[0],
                 focused_tab_bare.as_deref(),
                 removed_meta,
                 removed_tab_machine,
             );
-            if active_spaces.iter().all(|s| {
-                infer_active_space_machine(
-                    s,
-                    focused_tab_bare.as_deref(),
-                    removed_meta,
-                    removed_tab_machine,
-                ) == first_m
-            }) {
-                FocusedScope::Known(first_m)
+            if matches!(first_scope, FocusedScope::Known(_))
+                && active_spaces.iter().all(|s| {
+                    infer_active_space_machine(
+                        s,
+                        focused_tab_bare.as_deref(),
+                        removed_meta,
+                        removed_tab_machine,
+                    ) == first_scope
+                })
+            {
+                first_scope
             } else {
                 FocusedScope::Ambiguous
             }
@@ -9622,6 +9641,55 @@ mod tests {
         assert_eq!(
             mixed_local_active_space["spaces"][0]["tabs"][1]["active"],
             json!(true)
+        );
+
+        // 13e. Active space holding mixed foreign peer prefixes (`peer1/...`, `peer2/...`) and
+        // zero bare local tabs must be treated as Ambiguous (never misclassified as local),
+        // preserving `focused_tab: "tb-det"` when local `tb-det` is removed from an inactive space.
+        let mut mixed_foreign_active_space = json!({
+            "focused_tab": "tb-det",
+            "spaces": [
+                {
+                    "id": "sp-mixed",
+                    "active": true,
+                    "tabs": [
+                        { "id": "peer1/tb-a" },
+                        { "id": "peer2/tb-b" }
+                    ]
+                },
+                {
+                    "id": "sp-local",
+                    "active": false,
+                    "tabs": [
+                        { "id": "tb-p0", "active": true },
+                        { "id": "tb-parent", "active": false }
+                    ]
+                }
+            ]
+        });
+        scrub_doc_after_tab_removed_with_focus(
+            &mut mixed_foreign_active_space,
+            "tb-det",
+            None,
+            Some("tb-parent"),
+            RemovedTabFocusMeta {
+                removed_from_space_id: Some("sp-local"),
+                removed_tab_was_active: Some(false),
+                removed_space_was_active: Some(false),
+            },
+        );
+        assert_eq!(mixed_foreign_active_space["focused_tab"], json!("tb-det"));
+        assert_eq!(
+            mixed_foreign_active_space["spaces"][0]["active"],
+            json!(true)
+        );
+        assert_eq!(
+            mixed_foreign_active_space["spaces"][1]["active"],
+            json!(false)
+        );
+        assert_eq!(
+            mixed_foreign_active_space["spaces"][1]["tabs"][1]["active"],
+            json!(false)
         );
     }
 

@@ -208,6 +208,9 @@ fn collect_snapshot_maps(snap: &CoreSnapshot) -> SnapshotTabMaps<'_> {
             continue;
         }
         for tab in &sp.tabs {
+            if crate::workers::reconciler::tab_machine_prefix(&tab.id).is_some() {
+                continue;
+            }
             live_tab_space.insert(tab.id.clone(), (sp.id.clone(), sp.folder.clone()));
         }
     }
@@ -474,26 +477,37 @@ impl LiveTerminalForest {
         let mut live_tab_space: HashMap<String, (String, String)> = HashMap::new();
         let mut space_by_id: HashMap<String, (&str, &str)> = HashMap::new();
         for sp in &snap.spaces {
-            if sp.machine.is_some() {
+            if sp.machine.is_some()
+                || crate::workers::reconciler::tab_machine_prefix(&sp.id).is_some()
+            {
                 continue;
             }
             space_by_id.insert(sp.id.clone(), (&sp.folder, &sp.name));
             for tab in &sp.tabs {
+                if crate::workers::reconciler::tab_machine_prefix(&tab.id).is_some() {
+                    continue;
+                }
                 live_tab_space.insert(tab.id.clone(), (sp.id.clone(), sp.folder.clone()));
             }
         }
 
-        // Map every terminal directly rendered inside a pane to its owning tab.
+        // Map every terminal directly rendered inside a pane to its owning tab,
+        // while scoping tab/cwd ownership strictly to verified local space/tab pairs.
         let mut pane_by_term: HashMap<String, &CorePane> = HashMap::new();
         let mut parent_tab_lead_cwd: HashMap<String, String> = HashMap::new();
         for p in &snap.panes {
             if let Some(ref tid) = p.terminal {
                 pane_by_term.insert(tid.clone(), p);
-                self.tab_by_terminal.insert(tid.clone(), p.tab.clone());
-                if !p.cwd.is_empty() {
-                    parent_tab_lead_cwd
-                        .entry(p.tab.clone())
-                        .or_insert_with(|| p.cwd.clone());
+                if live_tab_space
+                    .get(&p.tab)
+                    .is_some_and(|(sp_id, _)| sp_id == &p.space)
+                {
+                    self.tab_by_terminal.insert(tid.clone(), p.tab.clone());
+                    if !p.cwd.is_empty() {
+                        parent_tab_lead_cwd
+                            .entry(p.tab.clone())
+                            .or_insert_with(|| p.cwd.clone());
+                    }
                 }
             }
         }
@@ -1597,5 +1611,115 @@ mod tests {
         let view = forest.project_thread("tb-det", &threads["tb-det"], &json!({}), 1_000);
         assert_eq!(view.detached_from_tab.as_deref(), Some("tb-parent-a"));
         assert_eq!(view.detached_terminal.as_deref(), Some("t-det-1"));
+    }
+
+    #[test]
+    fn forest_and_descendant_snapshot_isolate_peer_spaces_and_panes() {
+        let mut snap = CoreSnapshot {
+            spaces: vec![
+                // Peer space (even without `machine` set) using `peer/` prefix listed BEFORE local
+                crate::core_client::CoreSpace {
+                    id: "peer/sp-peer".into(),
+                    name: "peer-repo".into(),
+                    folder: "/tmp/peer-other".into(),
+                    machine: None,
+                    tabs: vec![CoreTab {
+                        id: "tb-local".into(),
+                        space_id: "peer/sp-peer".into(),
+                        index: 1,
+                        name: "Peer".into(),
+                        active: false,
+                        changed_at: None,
+                        working_since: None,
+                    }],
+                    ..Default::default()
+                },
+                crate::core_client::CoreSpace {
+                    id: "sp-local".into(),
+                    name: "local-repo".into(),
+                    folder: "/tmp/local-repo".into(),
+                    machine: None,
+                    tabs: vec![
+                        CoreTab {
+                            id: "tb-local".into(),
+                            space_id: "sp-local".into(),
+                            index: 1,
+                            name: "Local".into(),
+                            active: true,
+                            changed_at: None,
+                            working_since: None,
+                        },
+                        CoreTab {
+                            id: "peer/qualified-in-untagged".into(),
+                            space_id: "sp-local".into(),
+                            index: 2,
+                            name: "Foreign".into(),
+                            active: false,
+                            changed_at: None,
+                            working_since: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            panes: vec![
+                CorePane {
+                    pane: "p-peer".into(),
+                    tab: "tb-local".into(),
+                    space: "peer/sp-peer".into(),
+                    terminal: Some("t-peer".into()),
+                    cwd: "/tmp/peer-other".into(),
+                    ..Default::default()
+                },
+                CorePane {
+                    pane: "p-local".into(),
+                    tab: "tb-local".into(),
+                    space: "sp-local".into(),
+                    terminal: Some("t-local".into()),
+                    cwd: "/tmp/local-repo".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        for (addr, parent, cwd) in [
+            ("t-peer", None, "/tmp/peer-other"),
+            ("t-peer-child", Some("t-peer"), "/tmp/peer-other"),
+            ("t-local", None, "/tmp/local-repo"),
+            ("t-local-child", Some("t-local"), "/tmp/local-repo/sub"),
+        ] {
+            snap.terminals.insert(
+                addr.into(),
+                CoreTerminal {
+                    address: addr.into(),
+                    parent: parent.map(str::to_string),
+                    term_state: "live".into(),
+                    cwd: cwd.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            descendant_terminals_in_snapshot(&snap, "tb-local"),
+            vec!["t-local-child".to_string()]
+        );
+
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            "tb-local".into(),
+            ThreadRecord {
+                id: "tb-local".into(),
+                space_id: "sp-local".into(),
+                last_status: "idle".into(),
+                ..Default::default()
+            },
+        );
+        let mut forest = LiveTerminalForest::default();
+        forest.rebuild(&snap, &threads, &BTreeMap::new(), &BTreeMap::new(), 1_000);
+        let view = forest.project_thread("tb-local", &threads["tb-local"], &json!({}), 1_000);
+        assert_eq!(view.children.total, 1);
+        assert_eq!(view.children.items[0].address, "t-local-child");
+        // Cross-project flag uses local lead cwd (/tmp/local-repo), NOT /tmp/peer-other
+        assert!(!view.children.items[0].is_cross_project);
     }
 }
