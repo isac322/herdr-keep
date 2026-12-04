@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import filecmp
 import hashlib
 import json
@@ -17,7 +18,7 @@ import tarfile
 import tempfile
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ABSENT = "__ABSENT__"
 LEDGER_NAME = ".herdr-keep-install.json"
@@ -139,13 +140,74 @@ def resolve_layout_preview_rel(layout_data: dict) -> Path | None:
     raw = layout_data.get("preview")
     if raw is None:
         return None
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("layout 'preview' must be a non-empty relative path string")
-    norm = raw.strip().replace("\\", "/")
-    rel = Path(norm)
-    if rel.is_absolute() or norm.startswith("/") or ".." in rel.parts or rel.parts in ((), (".",)):
-        raise ValueError(f"layout 'preview' must be a safe relative path: {raw!r}")
-    return rel
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or "\\" in raw or raw.startswith("/"):
+        raise ValueError(f"layout 'preview' must be a canonical relative POSIX path: {raw!r}")
+    posix_rel = PurePosixPath(raw)
+    if (
+        posix_rel.is_absolute()
+        or posix_rel.as_posix() != raw
+        or ".." in posix_rel.parts
+        or posix_rel.parts in ((), (".",))
+    ):
+        raise ValueError(f"layout 'preview' must be a canonical relative POSIX path: {raw!r}")
+    return Path(*posix_rel.parts)
+
+
+def _is_canonical_rel_posix(raw: object) -> PurePosixPath | None:
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or "\\" in raw or raw.startswith("/"):
+        return None
+    posix_rel = PurePosixPath(raw)
+    if (
+        posix_rel.is_absolute()
+        or posix_rel.as_posix() != raw
+        or ".." in posix_rel.parts
+        or posix_rel.parts in ((), (".",))
+    ):
+        return None
+    return posix_rel
+
+
+def restore_layout_preview_backup(
+    app_home: Path,
+    preview_rel_str: str,
+    backup: object,
+    rollback: "RollbackManager | None" = None,
+) -> bool:
+    if not isinstance(backup, dict) or backup.get("path") != preview_rel_str:
+        return False
+    posix_rel = _is_canonical_rel_posix(preview_rel_str)
+    if posix_rel is None:
+        return False
+    target = app_home / Path(*posix_rel.parts)
+    if isinstance(backup.get("symlink"), str):
+        if rollback is not None:
+            rollback.snapshot_file(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_link = target.parent / f".tmp-{os.getpid()}-link-{target.name}"
+        try:
+            tmp_link.unlink(missing_ok=True)
+            os.symlink(backup["symlink"], tmp_link)
+            os.replace(tmp_link, target)
+        except OSError:
+            tmp_link.unlink(missing_ok=True)
+            raise
+        return True
+    if isinstance(backup.get("b64"), str):
+        raw_bytes = base64.b64decode(backup["b64"].encode("ascii"))
+        if rollback is not None:
+            rollback.snapshot_file(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.parent / f".tmp-{os.getpid()}-{target.name}"
+        try:
+            tmp.write_bytes(raw_bytes)
+            if target.exists() and not target.is_symlink():
+                ensure_owner_writable(target)
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return True
+    return False
 
 
 def validate_or_clean_layout_state(
@@ -1129,27 +1191,41 @@ def main() -> int:
             preview_rel = resolve_layout_preview_rel(expected_layout)
             preview_rel_str = preview_rel.as_posix() if preview_rel is not None else None
             prev_preview = prev_ledger.get("layoutPreview")
+            prev_backup = prev_ledger.get("layoutPreviewBackup")
             if isinstance(prev_preview, str) and prev_preview and prev_preview != preview_rel_str:
-                prev_norm = prev_preview.strip().replace("\\", "/")
-                prev_rel = Path(prev_norm)
-                if (
-                    not prev_rel.is_absolute()
-                    and not prev_norm.startswith("/")
-                    and ".." not in prev_rel.parts
-                    and prev_rel.parts not in ((), (".",))
-                ):
-                    old_preview_path = app_home / prev_rel
-                    if old_preview_path.is_file() or old_preview_path.is_symlink():
-                        rollback.snapshot_file(old_preview_path)
-                        old_preview_path.unlink(missing_ok=True)
+                prev_posix = _is_canonical_rel_posix(prev_preview)
+                if prev_posix is not None:
+                    if not restore_layout_preview_backup(app_home, prev_preview, prev_backup, rollback):
+                        old_preview_path = app_home / Path(*prev_posix.parts)
+                        if old_preview_path.is_file() or old_preview_path.is_symlink():
+                            rollback.snapshot_file(old_preview_path)
+                            old_preview_path.unlink(missing_ok=True)
             if preview_rel is not None:
                 dst_preview = app_home / preview_rel
+                if prev_preview == preview_rel_str:
+                    if isinstance(prev_backup, dict) and prev_backup.get("path") == preview_rel_str:
+                        ledger["layoutPreviewBackup"] = prev_backup
+                    else:
+                        ledger.pop("layoutPreviewBackup", None)
+                elif dst_preview.is_symlink():
+                    ledger["layoutPreviewBackup"] = {
+                        "path": preview_rel_str,
+                        "symlink": os.readlink(dst_preview),
+                    }
+                elif dst_preview.is_file():
+                    ledger["layoutPreviewBackup"] = {
+                        "path": preview_rel_str,
+                        "b64": base64.b64encode(dst_preview.read_bytes()).decode("ascii"),
+                    }
+                else:
+                    ledger.pop("layoutPreviewBackup", None)
                 rollback.track_dir(dst_preview.parent)
                 dst_preview.parent.mkdir(parents=True, exist_ok=True)
                 copy_file_tracked(root / preview_rel, dst_preview, rollback)
                 ledger["layoutPreview"] = preview_rel_str
             else:
                 ledger.pop("layoutPreview", None)
+                ledger.pop("layoutPreviewBackup", None)
             validate_or_clean_layout_state(
                 app_home,
                 layout_name,

@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ABSENT = "__ABSENT__"
 LEDGER_NAME = ".herdr-keep-install.json"
@@ -157,19 +158,50 @@ def main() -> int:
             shutil.rmtree(app_home / "mods" / mod_name, ignore_errors=True)
 
         (app_home / "layouts" / f"{layout_name}.json").unlink(missing_ok=True)
-        (app_home / "layouts" / f"{layout_name}.svg").unlink(missing_ok=True)
         (app_home / "layouts" / ".state" / f"{layout_name}.json").unlink(missing_ok=True)
         preview_rel = ledger.get("layoutPreview")
-        if isinstance(preview_rel, str) and preview_rel.strip():
-            norm_preview = preview_rel.strip().replace("\\", "/")
-            rel_path = Path(norm_preview)
+        if (
+            isinstance(preview_rel, str)
+            and preview_rel
+            and preview_rel == preview_rel.strip()
+            and "\\" not in preview_rel
+            and not preview_rel.startswith("/")
+        ):
+            posix_rel = PurePosixPath(preview_rel)
             if (
-                not rel_path.is_absolute()
-                and not norm_preview.startswith("/")
-                and ".." not in rel_path.parts
-                and rel_path.parts not in ((), (".",))
+                not posix_rel.is_absolute()
+                and posix_rel.as_posix() == preview_rel
+                and ".." not in posix_rel.parts
+                and posix_rel.parts not in ((), (".",))
             ):
-                (app_home / rel_path).unlink(missing_ok=True)
+                target_preview = app_home / Path(*posix_rel.parts)
+                backup = ledger.get("layoutPreviewBackup")
+                restored = False
+                if isinstance(backup, dict) and backup.get("path") == preview_rel:
+                    if isinstance(backup.get("symlink"), str):
+                        target_preview.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_link = target_preview.parent / f".tmp-{os.getpid()}-link-{target_preview.name}"
+                        try:
+                            tmp_link.unlink(missing_ok=True)
+                            os.symlink(backup["symlink"], tmp_link)
+                            os.replace(tmp_link, target_preview)
+                        except OSError:
+                            tmp_link.unlink(missing_ok=True)
+                            raise
+                        restored = True
+                    elif isinstance(backup.get("b64"), str):
+                        raw_bytes = base64.b64decode(backup["b64"].encode("ascii"))
+                        target_preview.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = target_preview.parent / f".tmp-{os.getpid()}-{target_preview.name}"
+                        try:
+                            tmp.write_bytes(raw_bytes)
+                            os.replace(tmp, target_preview)
+                        except BaseException:
+                            tmp.unlink(missing_ok=True)
+                            raise
+                        restored = True
+                if not restored:
+                    target_preview.unlink(missing_ok=True)
         for theme_name in theme_names:
             (app_home / "themes" / f"{theme_name}.json").unlink(missing_ok=True)
 

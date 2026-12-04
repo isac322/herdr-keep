@@ -340,6 +340,70 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(len(EXPECTED_MODS), 19)
         self.assertIn("keep-subtabs", EXPECTED_MODS)
 
+    def test_legacy_existing_preview_is_backed_up_and_restored_on_uninstall(self):
+        # Legacy install without layoutPreview ledger entry, but user-authored layouts/keep.svg
+        self.app_home.mkdir(parents=True, exist_ok=True)
+        user_svg_bytes = b"<svg><!-- user-authored preview --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+        preview_path.write_bytes(user_svg_bytes)
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep", "mods": ["keep-sidebar"]}),
+            encoding="utf-8",
+        )
+
+        # Upgrade install backs up pre-existing preview and preserves backup across re-install
+        for _ in range(2):
+            proc = run_script(
+                INSTALL_PY,
+                ["--app-home", str(self.app_home), "--no-native", "--no-check", "--gemini-hooks=off", "--git-hooks=off"],
+                home_dir=self.fake_home,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(preview_path.read_bytes(), (REPO_ROOT / "layouts" / "keep.svg").read_bytes())
+
+        ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger.get("layoutPreview"), "layouts/keep.svg")
+        self.assertEqual(ledger.get("layoutPreviewBackup", {}).get("path"), "layouts/keep.svg")
+
+        # Uninstall restores exact pre-existing user bytes instead of deleting
+        un_proc = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_proc.returncode, 0, un_proc.stderr)
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
+    def test_untracked_preview_survives_uninstall_with_legacy_or_missing_ledger(self):
+        user_svg_bytes = b"<svg><!-- untracked user svg --></svg>\n"
+        preview_path = self.app_home / "layouts" / "keep.svg"
+        preview_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Case 1: legacy ledger without layoutPreview
+        preview_path.write_bytes(user_svg_bytes)
+        (self.app_home / ".herdr-keep-install.json").write_text(
+            json.dumps({"layout": "keep"}),
+            encoding="utf-8",
+        )
+        un_legacy = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_legacy.returncode, 0, un_legacy.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
+        # Case 2: missing ledger entirely
+        un_missing = run_script(
+            UNINSTALL_PY,
+            ["--app-home", str(self.app_home), "--no-restart-daemon"],
+            home_dir=self.fake_home,
+        )
+        self.assertEqual(un_missing.returncode, 0, un_missing.stderr)
+        self.assertEqual(preview_path.read_bytes(), user_svg_bytes)
+
 def load_install_module():
     import importlib.util
 
@@ -583,6 +647,25 @@ class TestGitPushHook(unittest.TestCase):
                     if target_id in protected_nodes and isinstance(patch, dict):
                         self.assertNotIn("hidden", patch)
                         self.assertNotIn("size", patch)
+
+    def test_resolve_layout_preview_rel_rejects_noncanonical_paths(self):
+        self.assertEqual(self.inst.resolve_layout_preview_rel({"preview": "layouts/keep.svg"}), Path("layouts/keep.svg"))
+        self.assertIsNone(self.inst.resolve_layout_preview_rel({}))
+        for bad in (
+            "",
+            "   ",
+            " layouts/keep.svg",
+            "layouts/keep.svg ",
+            "./layouts/keep.svg",
+            "layouts//keep.svg",
+            "layouts\\keep.svg",
+            "/layouts/keep.svg",
+            "../keep.svg",
+            "layouts/../keep.svg",
+            123,
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
+                self.inst.resolve_layout_preview_rel({"preview": bad})
 
 
 
