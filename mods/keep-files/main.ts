@@ -80,6 +80,16 @@ function childPath(dir: string, name: string): string {
   return `${base}/${name.replace(/\/$/, "")}`;
 }
 
+/**
+ * The machine whose files a listing for `machine` actually shows. The daemon routes the names
+ * `local` and `all` to this computer, so a peer with one of those names gets a local listing,
+ * and its rows must drag as local paths.
+ */
+function listingSource(machine: string | null): string | null {
+  const m = (machine || "").trim();
+  return m && m !== "local" && m !== "all" ? m : null;
+}
+
 /** UTF-8 size of `text`, counted only until it passes `cap`. */
 function utf8Size(text: string, cap: number): number {
   let bytes = 0;
@@ -681,7 +691,7 @@ export default class KeepFiles extends View {
                             h_flex()
                               // The source is part of the identity, so a press on an old row never drags a new listing's path.
                               .id(`files-row-${this.machine || ""}:${this.cwd}/${entry}`)
-                              .drag_paths([childPath(this.cwd || "/", entry)], { on: this.machine })
+                              .drag_paths([childPath(this.cwd || "/", entry)], { on: listingSource(this.machine) })
                               .w_full()
                               .h(36)
                               .pr(12)

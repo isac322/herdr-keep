@@ -3079,6 +3079,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       [`${repo}/README.md`],
       { on: "peer-a" },
     ]);
+    // The daemon lists peers named `local` or `all` from this computer, so their rows drag as local paths.
+    for (const alias of ["local", "all"]) {
+      view.machine = alias;
+      tree = view.render(cx);
+      assert.deepEqual(
+        plain(findById(tree, `files-row-${alias}:${repo}/README.md`).node._meta.props.drag_paths),
+        [[`${repo}/README.md`], { on: null }],
+        `a "${alias}" listing is local`
+      );
+    }
     view.machine = null;
 
     // A machine switch publishes the new machine only with its listing, never on the old rows.
