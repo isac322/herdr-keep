@@ -2140,6 +2140,81 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   resetLayout({ panelHidden: false });
 }
 
+// --- (6b) AgentInfo.since (herdr-app 0.1.19+): sidebar wait age, details "Since" row, header pill tooltip ---
+{
+  const prev = { panes: host.panes, terminals: host.terminals, agents: host.agents };
+  const blockedSince = Date.now() - 5 * 60_000 - 5_000;
+  // term1 blocks; with othersIdle the working fixture thread (term2) goes idle so only the wait age ticks.
+  const block = (since, { othersIdle = false } = {}) => {
+    const st = (addr, s) => (addr === "term1" ? "blocked" : othersIdle && addr === "term2" ? "idle" : s);
+    host.panes = prev.panes.map((p) => (p.terminal ? { ...p, status: st(p.terminal, p.status) } : p));
+    host.terminals = prev.terminals.map((tm) => ({ ...tm, status: st(tm.address, tm.status) }));
+    host.agents = prev.agents.map((a) => ({
+      ...a,
+      status: st(a.address, a.status),
+      ...(a.address === "term1" ? { since } : {}),
+    }));
+  };
+  try {
+    resetLayout({ panelTab: "details", panelHidden: false });
+    const sb = mountView("keep-sidebar");
+    const dt = mountView("keep-details");
+    const hd = mountView("keep-header");
+    const sinceRow = core.t("details.since");
+
+    // Only waiting rows: one tick at the next whole minute of the wait age.
+    block(blockedSince, { othersIdle: true });
+    const rowText = collectText(findById(sb.view.render(sb.cx), "th-item-tb1").node);
+    assert.ok(rowText.includes(core.t("badge.shortApprove")), `blocked row shows Approve: ${rowText}`);
+    assert.ok(rowText.includes("5m"), `blocked row shows how long it has waited: ${rowText}`);
+    assert.equal(sb.view.workTickScheduled, true, "a dated needs-you badge keeps the row timer running");
+    assert.ok(sb.view._workTickAt - Date.now() > 30_000, "a wait age alone ticks at the minute, not every second");
+    // A row that starts working must not wait behind that minute tick.
+    block(blockedSince);
+    sb.view.render(sb.cx);
+    assert.ok(sb.view._workTickAt - Date.now() <= 1_100, "a working row re-arms the tick for its seconds");
+
+    assert.ok(collectText(dt.view.render(dt.cx)).includes(sinceRow), "details shows when the state began");
+    assert.notEqual(dt.view._cancelSinceTick, null, "a visible Since row ticks its age");
+    assert.equal((dt.view._sinceTickAt - 25 - blockedSince) % 60_000, 0, "the tick lands on the age's next minute");
+    const pendingTick = dt.view._cancelSinceTick;
+    dt.view.render(dt.cx);
+    assert.equal(dt.view._cancelSinceTick, pendingTick, "a re-render for the same minute keeps the pending tick");
+    // A peer clock ahead of ours: the deadline is anchored on since, so renders keep one timer.
+    const aheadSince = Date.now() + 30_000;
+    block(aheadSince);
+    dt.view.render(dt.cx);
+    const aheadTick = dt.view._cancelSinceTick;
+    assert.equal(dt.view._sinceTickAt, aheadSince + 60_025, "a future since ticks one minute after it");
+    dt.view.render(dt.cx);
+    assert.equal(dt.view._cancelSinceTick, aheadTick, "a future since keeps the pending tick across renders");
+    block(blockedSince);
+    const tip = collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill");
+    assert.ok(
+      typeof tip === "string" && tip.startsWith("Since "),
+      `header status pill tooltip dates the state: ${tip}`
+    );
+
+    // herdr-app 0.1.17/0.1.18 send no since: the badge, details and header fall back to undated.
+    block(undefined);
+    const legacyText = collectText(findById(sb.view.render(sb.cx), "th-item-tb1").node);
+    assert.ok(legacyText.includes(core.t("badge.shortApprove")), "legacy host still shows the badge");
+    assert.ok(!legacyText.includes("5m"), `legacy host shows no wait age: ${legacyText}`);
+    assert.ok(!collectText(dt.view.render(dt.cx)).includes(sinceRow), "legacy host omits the Since row");
+    assert.equal(dt.view._cancelSinceTick, null, "no Since row, no details tick");
+    assert.equal(
+      collectTooltips(hd.view.render(hd.cx)).get("hdr-status-pill"),
+      undefined,
+      "legacy host leaves the status pill without a tooltip"
+    );
+  } finally {
+    host.panes = prev.panes;
+    host.terminals = prev.terminals;
+    host.agents = prev.agents;
+    resetLayout({ panelTab: "diff", panelHidden: false });
+  }
+}
+
 // --- (7) keep-diff: async daemon RPC refresh, section toggle, virtual list, stopWatch on hidden ---
 {
   const diffCalls = [];

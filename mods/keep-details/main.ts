@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { focused, spaces, panes, terminals, agents, layout } from "herdr";
+import { focused, spaces, panes, terminals, agents, layout, checking } from "herdr";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -19,6 +19,7 @@ import {
   resumeThread,
   formatRelativeAge,
   formatTimeClock,
+  threadStateSince,
   copyToClipboard,
   middleTruncate,
   openExternalUrl,
@@ -39,15 +40,52 @@ export default class KeepDetails extends View {
   _scope!: ViewScope | null;
   _closed!: boolean;
   collapsed!: { state: boolean; workspace: boolean };
+  /** The Since row's start time while it is on screen, so its age can tick. */
+  _shownSince!: number | null;
+  _cancelSinceTick!: (() => void) | null;
+  _sinceTickAt!: number;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this.collapsed = { state: false, workspace: false };
+    this._shownSince = null;
+    this._cancelSinceTick = null;
+    this._sinceTickAt = 0;
   }
 
   close(): void {
+    this.cancelSinceTick();
     this._scope?.close();
     this._scope = null;
+  }
+
+  cancelSinceTick(): void {
+    this._cancelSinceTick?.();
+    this._cancelSinceTick = null;
+  }
+
+  /** Herdr redraws a mod only when its inputs change, so a visible Since age re-renders at each whole minute.
+   *  The deadline comes from the clock the age was drawn with, and a pending tick for the same deadline stays. */
+  syncSinceTick(now: number, cx: Context): void {
+    const since = this._shownSince;
+    if (since == null || checking() || !this._scope) {
+      this.cancelSinceTick();
+      return;
+    }
+    // Anchored on `since`, so every render in one minute (even with a peer clock ahead of ours) gets the same deadline.
+    const at = since + (Math.floor(Math.max(0, now - since) / 60000) + 1) * 60000 + 25;
+    if (this._cancelSinceTick && this._sinceTickAt === at) return;
+    this.cancelSinceTick();
+    this._sinceTickAt = at;
+    this._cancelSinceTick =
+      this._scope.after(
+        Math.max(25, at - Date.now()),
+        () => {
+          this._cancelSinceTick = null;
+          this._scope?.notify?.();
+        },
+        cx
+      ) ?? null;
   }
 
   sectionHead(c: ThemePalette, key: "state" | "workspace", label: string, _borderTop: boolean): Element {
@@ -110,7 +148,15 @@ export default class KeepDetails extends View {
       );
   }
 
-  render(_cx: Context): Element {
+  render(cx: Context): Element {
+    const now = Date.now();
+    this._shownSince = null;
+    const el = this.renderDetails(now);
+    this.syncSinceTick(now, cx);
+    return el;
+  }
+
+  renderDetails(now: number): Element {
     const lTree = layout() as { root?: unknown } | null;
     const panelActive =
       findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab || "diff";
@@ -147,6 +193,21 @@ export default class KeepDetails extends View {
     const stateRows: Array<(alt: boolean) => Element> = [];
     if (info.badge?.label) {
       stateRows.push((alt) => this.kv(c, t("details.badge"), info.badge.label, { valColor: info.badge.color, alt }));
+      const since = threadStateSince(info);
+      if (since) {
+        if (!this.collapsed.state) this._shownSince = since;
+        stateRows.push((alt) =>
+          this.kv(
+            c,
+            t("details.since"),
+            t("details.sinceValue", {
+              time: formatTimeClock(since, s.timestampFormat),
+              age: formatRelativeAge(since, "relative", now),
+            }),
+            { alt }
+          )
+        );
+      }
     }
     if (info.settled) {
       stateRows.push((alt) =>

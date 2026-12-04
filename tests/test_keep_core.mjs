@@ -432,6 +432,192 @@ const t0 = 1_700_000_000_000;
   assert.equal(res.badge?.label, "Working");
 }
 
+// 1b. AgentInfo.since (herdr-app 0.1.19+) dates the badge's state; older hosts omit it.
+{
+  const agentsOf = (...rows) => new Map(rows.map(([address, status, since]) => [address, { address, status, since }]));
+  const termsOf = (...rows) =>
+    new Map(rows.map(([address, status, extra]) => [address, { address, status, ...extra }]));
+  const pane = (terminal, status) => ({ pane: `p-${terminal}`, tab: "tb1", terminal, status, cwd: "/tmp/repo" });
+
+  // The blocked pane decides, so its time is the tab's, even next to an older working sibling.
+  const mixed = core.pickHighestStatus(
+    [pane("w", "working"), pane("b", "blocked")],
+    termsOf(["w", "working"], ["b", "blocked"]),
+    agentsOf(["w", "working", t0 - 600_000], ["b", "blocked", t0 - 90_000]),
+    { id: "tb1", status: "blocked" }
+  );
+  assert.equal(mixed.status, "pending_approval");
+  assert.equal(mixed.since, t0 - 90_000, "since follows the pane that decides the status");
+
+  // Two panes waiting on the same thing: the tab has waited since the earlier one.
+  const tied = core.pickHighestStatus(
+    [pane("a", "blocked"), pane("b", "blocked")],
+    termsOf(["a", "blocked"], ["b", "blocked"]),
+    agentsOf(["a", "blocked", t0 - 30_000], ["b", "blocked", t0 - 300_000])
+  );
+  assert.equal(tied.since, t0 - 300_000, "ties keep the earliest start");
+
+  // herdr-app 0.1.17/0.1.18: agents carry no since, so nothing is dated.
+  const legacy = core.pickHighestStatus(
+    [pane("a", "blocked")],
+    termsOf(["a", "blocked"]),
+    new Map([["a", { address: "a", status: "blocked" }]])
+  );
+  assert.equal(legacy.status, "pending_approval");
+  assert.equal(legacy.since, null, "a host without AgentInfo.since dates nothing");
+
+  // Only the tab reports the status: no agent time belongs to it.
+  const tabOnly = core.pickHighestStatus([pane("a", "idle")], termsOf(["a", "idle"]), agentsOf(["a", "idle", t0]), {
+    id: "tb1",
+    status: "working",
+  });
+  assert.equal(tabOnly.status, "working");
+  assert.equal(tabOnly.since, null, "a tab-level status has no agent start time");
+
+  // A nonzero exit fails the pane; the agent's last report is not when it exited.
+  const exited = core.pickHighestStatus(
+    [pane("a", "idle")],
+    termsOf(["a", "idle", { state: "finished", exit_code: 2 }]),
+    agentsOf(["a", "idle", t0 - 5_000])
+  );
+  assert.equal(exited.status, "failed");
+  assert.equal(exited.since, null, "an exit-code failure is not dated by the agent report");
+
+  // classifyThread: a waiting thread exposes statusSince; the details/header helper picks it.
+  const waiting = core.classifyThread(
+    mkTab(),
+    mkSpace(),
+    { id: "tb1", lastStatus: "blocked", settled: false },
+    baseSettings,
+    baseSt,
+    [pane("a", "blocked")],
+    termsOf(["a", "blocked"]),
+    t0,
+    agentsOf(["a", "blocked", t0 - 240_000])
+  );
+  assert.equal(waiting.badge?.id, "pending_approval");
+  assert.equal(waiting.statusSince, t0 - 240_000);
+  assert.equal(core.threadStateSince(waiting), t0 - 240_000);
+
+  // Working: the daemon's run start leads; the agent's time fills in only when nothing else knows.
+  const workingWith = (meta, tab) =>
+    core.classifyThread(
+      mkTab(tab),
+      mkSpace(),
+      { id: "tb1", lastStatus: "working", settled: false, ...meta },
+      baseSettings,
+      baseSt,
+      [pane("a", "working")],
+      termsOf(["a", "working"]),
+      t0,
+      agentsOf(["a", "working", t0 - 50_000])
+    );
+  assert.equal(workingWith({ workingSince: t0 - 900_000 }, {}).workingSince, t0 - 900_000, "daemon run start wins");
+  assert.equal(workingWith({}, { working_since: t0 - 700_000 }).workingSince, t0 - 700_000, "tab working_since next");
+  const agentOnly = workingWith({}, {});
+  assert.equal(agentOnly.workingSince, t0 - 50_000, "AgentInfo.since fills a missing run start");
+  assert.equal(core.threadStateSince(agentOnly), t0 - 50_000, "a working badge is dated by its run start");
+
+  // Sidebar wait age: nothing under a minute or without a time, minutes after that.
+  assert.equal(core.formatStatusAge(null, t0), "");
+  assert.equal(core.formatStatusAge(t0 - 59_000, t0), "");
+  assert.equal(core.formatStatusAge(t0 - 240_000, t0), "4m");
+  assert.equal(core.formatStatusAge(t0 - 2 * 3_600_000, t0), "2h");
+
+  // Core keeps since when a blocked report only switches kind, so the switched status reads as undated.
+  const blockedAs = (tabId, kind, since) =>
+    core.classifyThread(
+      mkTab({ id: tabId }),
+      mkSpace(),
+      { id: tabId, lastStatus: "blocked", settled: false },
+      baseSettings,
+      baseSt,
+      [{ ...pane("a", "blocked"), tab: tabId }],
+      termsOf(["a", "blocked", { report: { app: "claude", state: "blocked", kind } }]),
+      t0,
+      agentsOf(["a", "blocked", since])
+    );
+  assert.equal(blockedAs("tb-kind", "permission", t0 - 600_000).statusSince, t0 - 600_000);
+  const switched = blockedAs("tb-kind", "question", t0 - 600_000);
+  assert.equal(switched.badge?.id, "awaiting_input");
+  assert.equal(switched.statusSince, null, "a kind switch under the same since is not dated by the old wait");
+  assert.equal(blockedAs("tb-kind", "question", t0 - 600_000).statusSince, null, "and stays undated");
+  assert.equal(
+    blockedAs("tb-kind", "permission", t0 - 600_000).statusSince,
+    null,
+    "switching back does not revive the first subtype's age"
+  );
+  assert.equal(
+    blockedAs("tb-kind", "question", t0 - 30_000).statusSince,
+    t0 - 30_000,
+    "a new raw state dates the thread again"
+  );
+
+  // Another pane winning for a while must not erase pane A's observed switch.
+  const twoPane = (aKind, bStatus, bSince) =>
+    core.pickHighestStatus(
+      [pane("ka", "blocked"), pane("kb", bStatus)],
+      termsOf(
+        ["ka", "blocked", { report: { app: "claude", state: "blocked", kind: aKind } }],
+        ["kb", bStatus, { report: { app: "codex", state: bStatus, kind: "permission" } }]
+      ),
+      agentsOf(["ka", "blocked", t0 - 600_000], ["kb", bStatus, bSince])
+    );
+  assert.equal(twoPane("permission", "idle", t0 - 900_000).since, t0 - 600_000);
+  assert.equal(twoPane("question", "idle", t0 - 900_000).since, null, "pane A switched kind: undated");
+  const bWins = twoPane("question", "blocked", t0 - 5_000);
+  assert.equal(bWins.status, "pending_approval");
+  assert.equal(bWins.since, t0 - 5_000, "pane B dates its own approval");
+  assert.equal(
+    twoPane("question", "idle", t0 - 1_000).since,
+    null,
+    "after B resolves, A's switched time stays undated"
+  );
+
+  // keepd reports a question before the host's pane does: the approval's time must not date the Input badge.
+  const daemonFirst = core.classifyThread(
+    mkTab({ id: "tb-daemon" }),
+    mkSpace(),
+    { id: "tb-daemon", lastStatus: "blocked", statusKind: "question", settled: false },
+    baseSettings,
+    baseSt,
+    [{ ...pane("dq", "blocked"), tab: "tb-daemon" }],
+    termsOf(["dq", "blocked", { report: { app: "claude", state: "blocked", kind: "permission" } }]),
+    t0,
+    agentsOf(["dq", "blocked", t0 - 600_000])
+  );
+  assert.equal(daemonFirst.badge?.id, "awaiting_input");
+  assert.equal(daemonFirst.statusSince, null, "a daemon-refined subtype is undated");
+
+  // An unread mark over an idle agent shows Completed; the idle time is not when it completed.
+  const unreadIdle = core.classifyThread(
+    mkTab({ id: "tb-unread", active: false }),
+    mkSpace(),
+    { id: "tb-unread", lastStatus: "idle", settled: false, unread: true },
+    baseSettings,
+    baseSt,
+    [{ ...pane("u", "idle"), tab: "tb-unread" }],
+    termsOf(["u", "idle"]),
+    t0,
+    agentsOf(["u", "idle", t0 - 120_000])
+  );
+  assert.equal(unreadIdle.badge?.id, "completed");
+  assert.equal(core.threadStateSince(unreadIdle), null, "a synthetic Completed badge is undated");
+  const done = core.classifyThread(
+    mkTab({ id: "tb-done", active: false }),
+    mkSpace(),
+    { id: "tb-done", lastStatus: "done", settled: false },
+    baseSettings,
+    baseSt,
+    [{ ...pane("d", "done"), tab: "tb-done" }],
+    termsOf(["d", "done"]),
+    t0,
+    agentsOf(["d", "done", t0 - 120_000])
+  );
+  assert.equal(done.badge?.id, "completed");
+  assert.equal(core.threadStateSince(done), t0 - 120_000, "a live Completed state keeps its time");
+}
+
 // 2. settled -> working (frame-0 instant auto-unsettle)
 {
   const res = core.classifyThread(
