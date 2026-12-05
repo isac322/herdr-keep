@@ -51,21 +51,39 @@ assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block remo
 assert.equal(lNodes["sub-tabs"]?.content?.mod, "keep-subtabs", "sub-tabs block mounts keep-subtabs");
 assert.equal(lNodes["sub-tabs"]?.hidden, true, "sub-tabs block hidden by default");
 assert.equal(lNodes["active-tab"]?.content?.tab, "active", "active-tab renders directly inside work-body");
-assert.equal(lNodes["active-tab"]?.content?.pane?.radius, 0, "default pane uses square 0px corners");
+const assertZeroPaneRadius = (node, loc = "layouts/keep.json") => {
+  let count = 0;
+  if (!node || typeof node !== "object") return count;
+  if (Array.isArray(node)) {
+    node.forEach((item, idx) => {
+      count += assertZeroPaneRadius(item, `${loc}[${idx}]`);
+    });
+    return count;
+  }
+  if (node.pane && typeof node.pane === "object" && "radius" in node.pane) {
+    assert.equal(node.pane.radius, 0, `${loc}.pane.radius must be 0 (Option B square layout)`);
+    count++;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k !== "pane") count += assertZeroPaneRadius(v, `${loc}.${k}`);
+  }
+  return count;
+};
+assert.ok(assertZeroPaneRadius(layoutJson) >= 4, "layouts/keep.json checks active-tab and all pane_gaps presets");
 assert.equal(lNodes["active-tab"]?.content?.pane?.header?.content?.mod, "keep-pane", "pane header uses keep-pane mod");
-for (const gapKey of ["off", "8", "12"]) {
-  assert.equal(
-    layoutJson.options?.pane_gaps?.set?.[gapKey]?.["active-tab"]?.content?.pane?.radius,
-    0,
-    `pane_gaps=${gapKey} preserves 0px pane radius`
-  );
+
+const overlayMods = manifest.mods.filter((m) => m.manifest?.overlay);
+assert.ok(overlayMods.length >= 8, "Expected overlay mods in manifest.json");
+for (const m of overlayMods) {
+  const ov = m.manifest.overlay;
+  assert.equal(ov.frame, "none", `${m.name}: overlay must use frameless frame: "none"`);
+  if (ov.kind === "dialog") {
+    assert.equal(ov.width, 1, `${m.name}: dialog overlay uses full-window backdrop width: 1`);
+    assert.equal(ov.height, 1, `${m.name}: dialog overlay uses full-window backdrop height: 1`);
+  } else if (ov.kind === "popup") {
+    assert.ok(typeof ov.width === "number" && ov.width > 0, `${m.name}: popup overlay defines positive width`);
+  }
 }
-const ntManifest = manifest.mods.find((m) => m.name === "keep-new-thread")?.manifest?.overlay;
-assert.deepEqual(
-  ntManifest,
-  { kind: "dialog", frame: "none", width: 1, height: 1 },
-  "keep-new-thread manifest uses frameless 1x1 overlay"
-);
 const npManifest = manifest.mods.find((m) => m.name === "keep-new-project")?.manifest?.overlay;
 assert.deepEqual(
   npManifest,
@@ -73,43 +91,27 @@ assert.deepEqual(
   "keep-new-project manifest uses frameless 1x1 overlay"
 );
 const setModEntry = manifest.mods.find((m) => m.name === "keep-settings");
-const setManifest = setModEntry?.manifest?.overlay;
-assert.deepEqual(
-  setManifest,
-  { kind: "dialog", frame: "none", width: 1, height: 1 },
-  "keep-settings manifest uses frameless 1x1 overlay"
-);
 assert.equal(setModEntry?.folderBrowser, true, "keep-settings enables folderBrowser for remote location picking");
-const prsManifest = manifest.mods.find((m) => m.name === "keep-prs")?.manifest?.overlay;
-assert.deepEqual(
-  prsManifest,
-  { kind: "dialog", frame: "none", width: 1, height: 1 },
-  "keep-prs manifest uses frameless 1x1 overlay"
-);
 const cfManifest = manifest.mods.find((m) => m.name === "keep-confirm")?.manifest?.overlay;
 assert.deepEqual(
   cfManifest,
   { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 },
   "keep-confirm manifest keeps modal: true with frameless 1x1 overlay"
 );
-
-const snzManifest = manifest.mods.find((m) => m.name === "keep-snooze")?.manifest?.overlay;
-assert.deepEqual(
-  snzManifest,
-  { kind: "popup", frame: "none", width: 264 },
-  "keep-snooze manifest uses frameless popup"
+assert.equal(
+  manifest.mods.find((m) => m.name === "keep-snooze")?.manifest?.overlay?.width,
+  264,
+  "keep-snooze popup width 264"
 );
-const pfManifest = manifest.mods.find((m) => m.name === "keep-project-filter")?.manifest?.overlay;
-assert.deepEqual(
-  pfManifest,
-  { kind: "popup", frame: "none", width: 244 },
-  "keep-project-filter manifest uses frameless popup"
+assert.equal(
+  manifest.mods.find((m) => m.name === "keep-project-filter")?.manifest?.overlay?.width,
+  244,
+  "keep-project-filter popup width 244"
 );
-const cmManifest = manifest.mods.find((m) => m.name === "keep-context-menu")?.manifest?.overlay;
-assert.deepEqual(
-  cmManifest,
-  { kind: "popup", frame: "none", width: 244 },
-  "keep-context-menu manifest uses frameless popup"
+assert.equal(
+  manifest.mods.find((m) => m.name === "keep-context-menu")?.manifest?.overlay?.width,
+  244,
+  "keep-context-menu popup width 244"
 );
 
 const darkThemeJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", "keep.json"), "utf8"));
@@ -5932,7 +5934,11 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     });
     if (expectedElevation === "popup") {
       assert.equal(shadow2xlCount, 0, `${label}: compact native popup should not render oversized 3-tier shadow_2xl`);
-      assert.equal(shadowMdCount, 0, `${label}: compact native popup relies on herdr-app native frame shadow`);
+      assert.equal(
+        shadowMdCount,
+        0,
+        `${label}: frameless square popup omits drop shadow (uses 1px floatEdge + rimTop)`
+      );
       let rootId = null;
       walkTree(tree, (n) => {
         if (!rootId && typeof n._meta?.id === "string") {
@@ -11027,11 +11033,100 @@ console.log(
   try {
     const c = core.C();
 
-    // 1. zedPill uses 2px micro-rounding; zedSwitch preserves full pill track
+    // 1. zedPill uses 2px micro-rounding (sm & xs), optional maxW truncation, stop_propagation; zedSwitch preserves full pill
     const pillEl = core.zedPill(c, { id: "optb-pill", label: "PR #1", tone: "done" });
     assert.equal(pillEl._meta.props.rounded, 2, "Option B: zedPill uses rounded(2)");
+    let pillClicked = false;
+    const xsPill = core.zedPill(c, {
+      id: "optb-pill-xs",
+      label: "feature/very-long-branch",
+      tone: "accent",
+      size: "xs",
+      maxW: 96,
+      fontWeight: "semibold",
+      onClick: () => {
+        pillClicked = true;
+      },
+    });
+    assert.equal(xsPill._meta.props.rounded, 2, "Option B: zedPill size=xs uses rounded(2)");
+    assert.equal(xsPill._meta.props.h, 18, "Option B: zedPill size=xs uses h(18)");
+    assert.equal(
+      xsPill._meta.children[0]?._meta?.props?.max_w,
+      96,
+      "Option B: zedPill forwards maxW to child max_w(96)"
+    );
+    assert.ok(
+      "overflow_hidden" in (xsPill._meta.children[0]?._meta?.props || {}),
+      "Option B: zedPill maxW child truncates overflow"
+    );
+    const xsClickCx = makeCx();
+    xsPill._meta.handlers.click({}, xsClickCx);
+    assert.equal(pillClicked, true, "zedPill onClick fires");
+    assert.equal(xsClickCx._stopped, true, "zedPill onClick calls cx.stop_propagation()");
     const swEl = core.zedSwitch(c, "optb-sw", true, () => {});
     assert.ok("rounded_full" in swEl._meta.props, "Option B: zedSwitch preserves rounded_full");
+
+    // 1b. zedInputBar, zedInputField & trackInputFocus Option B invariants
+    const barCx = makeCx();
+    const barInput = core.trackInputFocus(gpuiBaseMock.InputState.new(barCx, {}), {
+      onFocus: () => {},
+    });
+    assert.equal(core.isInputFocused(barInput), false);
+    const barUnfocused = core.zedInputBar(c, {
+      id: "optb-bar",
+      input: barInput,
+      cx: barCx,
+      leading: gpuiKitMock.div().id("optb-lead"),
+      trailing: [null, false, gpuiKitMock.div().id("optb-trail")],
+    });
+    assert.equal(barUnfocused._meta.props.rounded, 0, "zedInputBar uses 0px square corners");
+    assert.equal(barUnfocused._meta.props.bg, c.inputBg, "unfocused zedInputBar uses tonal c.inputBg");
+    assert.equal("border_1" in barUnfocused._meta.props, false, "unfocused zedInputBar omits 1px box border");
+    assert.equal("border_b" in barUnfocused._meta.props, false, "unfocused zedInputBar omits bottom focus border");
+    assert.ok(findById(barUnfocused, "optb-lead"), "zedInputBar renders leading slot");
+    assert.ok(findById(barUnfocused, "optb-trail"), "zedInputBar renders truthy trailing items");
+
+    let notifyCount = 0;
+    const focusCx = { ...makeCx(), notify: () => notifyCount++ };
+    barInput.emit("focus", {}, focusCx);
+    assert.equal(core.isInputFocused(barInput), true, "trackInputFocus flips focused true on focus");
+    assert.equal(notifyCount, 1, "trackInputFocus notifies by default on focus");
+    const barFocused = core.zedInputBar(c, {
+      id: "optb-bar",
+      input: barInput,
+      cx: focusCx,
+      focused: core.isInputFocused(barInput),
+    });
+    assert.equal(barFocused._meta.props.border_b, 2, "focused zedInputBar draws 2px bottom ring border");
+    barInput.emit("blur", {}, focusCx);
+    assert.equal(core.isInputFocused(barInput), false, "trackInputFocus flips focused false on blur");
+    assert.equal(notifyCount, 2, "trackInputFocus notifies by default on blur");
+    const barInvalid = core.zedInputBar(c, {
+      id: "optb-bar-err",
+      input: barInput,
+      cx: barCx,
+      invalid: true,
+    });
+    assert.equal(barInvalid._meta.props.border_b, 2, "invalid zedInputBar draws 2px bottom border");
+    assert.equal(barInvalid._meta.props.bg, c.errorSurface, "invalid zedInputBar uses errorSurface bg");
+    assert.equal(barInvalid._meta.props.border_color, c.error, "invalid zedInputBar sets error border_color");
+    barInput.release();
+
+    const silentInput = core.trackInputFocus(gpuiBaseMock.InputState.new(barCx, {}), { notify: false });
+    let silentNotified = 0;
+    const silentCx = { ...makeCx(), notify: () => silentNotified++ };
+    silentInput.emit("focus", {}, silentCx);
+    assert.equal(silentNotified, 0, "trackInputFocus({ notify: false }) suppresses cx.notify()");
+    const fieldDefault = core.zedInputField(c, silentInput, silentCx, {
+      focused: core.isInputFocused(silentInput),
+    });
+    assert.equal(fieldDefault._meta.props.rounded, 0, "zedInputField uses rounded(0)");
+    assert.equal(fieldDefault._meta.props.bg, c.inputBg, "zedInputField uses tonal c.inputBg");
+    assert.equal(fieldDefault._meta.props.border_b, 2, "focused zedInputField draws 2px bottom focus border");
+    const fieldQuiet = core.zedInputField(c, silentInput, silentCx, { quiet: true, focused: false });
+    assert.equal(fieldQuiet._meta.props.bg, "#00000000", "quiet unfocused zedInputField uses transparent bg");
+    assert.equal("border_b" in fieldQuiet._meta.props, false, "quiet unfocused zedInputField omits border_b");
+    silentInput.release();
 
     // 2. zedPopupFrame uses 0px corners, border_1, and top rim highlight (in all 3 popup mods)
     for (const [modName, frameId, viewProps] of [
@@ -11043,12 +11138,12 @@ console.log(
       const tree = view.render(cx);
       const frame = findById(tree, frameId)?.node;
       assert.ok(frame, `Option B: ${modName} renders ${frameId}`);
-      assert.equal(frame._meta.props.rounded, 0, `Option B: ${frameId} uses 0px corners`);
+      assert.equal(frame._meta.props.rounded, 0, `Option B: ${modName} renders ${frameId} with 0px corners`);
       assert.ok("border_1" in frame._meta.props, `Option B: ${frameId} draws crisp 1px outer float border`);
       view.close?.();
     }
 
-    // 3. keep-new-project checkbox uses 0px corners
+    // 3. keep-new-project checkbox uses 0px corners; scratch pill in keep-new-thread uses rounded(2)
     const { view: npOptBView, cx: npOptBCx } = mountView("keep-new-project", {});
     const npOptBTree = npOptBView.render(npOptBCx);
     const chkRow = findById(npOptBTree, "np-open-tab")?.node;
@@ -11056,7 +11151,19 @@ console.log(
     assert.equal(chkBox?._meta?.props?.rounded, 0, "Option B: np-open-tab checkbox uses rounded(0)");
     npOptBView.close?.();
 
-    // 4. keep-header state track & winControls use 0px without border_1
+    const { view: ntOptBView, cx: ntOptBCx } = mountView("keep-new-thread", {});
+    const ntOptBTree = ntOptBView.render(ntOptBCx);
+    let scratchPillRounded = null;
+    walkTree(ntOptBTree, (n) => {
+      const txt = collectText(n).join("");
+      if (txt === core.t("newThread.scratchPill") && n._meta?.props?.rounded === 2) {
+        scratchPillRounded = n._meta.props.rounded;
+      }
+    });
+    assert.equal(scratchPillRounded, 2, "Option B: keep-new-thread scratch tag uses zedPill rounded(2)");
+    ntOptBView.close?.();
+
+    // 4. keep-header state track & winControls use 0px; startRename focuses hdr-rename-wrap with border_b(2)
     const savedWin = host.window;
     host.window = { ...host.window, platform: "linux", buttons: true, maximized: false };
     const { view: hdrOptBView, cx: hdrOptBCx } = mountView("keep-header", {});
@@ -11074,10 +11181,17 @@ console.log(
       0,
       "Option B: hdr-win-max rounded(0)"
     );
+    hdrOptBView.startRename(savedFocused.tab || "tb1", hdrOptBCx);
+    const hdrRenameWrap = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
+    assert.equal(
+      hdrRenameWrap?._meta?.props?.border_b,
+      2,
+      "Option B: hdr-rename-wrap draws 2px bottom focus ring via trackInputFocus"
+    );
     hdrOptBView.close?.();
     host.window = savedWin;
 
-    // 5. keep-toast omits redundant inner border_1 & uses rounded(0) Copy button
+    // 5. keep-toast omits redundant inner border_1, uses rounded(0) Copy button & rounded_full avatar dot
     const { view: ktOptBView, cx: ktOptBCx } = mountView("keep-toast", {
       overlay: "ov-toast-optb",
       title: "Login",
@@ -11089,6 +11203,64 @@ console.log(
     const copyBtn = findById(ktOptBTree, "toast-login-copy")?.node;
     assert.equal(copyBtn?._meta?.props?.rounded, 0, "Option B: toast-login-copy uses zedBtn rounded(0)");
     ktOptBView.close?.();
+
+    const { view: ktDotView, cx: ktDotCx } = mountView("keep-toast", {
+      overlay: "ov-toast-dot",
+      title: "Alpha",
+      body: "alpha / 1",
+      level: "done",
+      action: { name: "agent.focus", args: { terminal: "term1" } },
+    });
+    const ktDotIcon = findById(ktDotView.render(ktDotCx), "toast-agent-icon")?.node;
+    const ktStatusDot = ktDotIcon?._meta?.children?.[1];
+    assert.ok(
+      "rounded_full" in (ktStatusDot?._meta?.props || {}),
+      "Option B: keep-toast session avatar status dot uses rounded_full"
+    );
+    ktDotView.close?.();
+
+    // 5b. keep-sidebar Needs Attention settles preserve 0px square action button while woke pill uses rounded(2)
+    seedWorkspace();
+    host.panes = host.panes.map((p) => (p.tab === "tb1" || p.tab === "tb2" ? { ...p, status: "idle" } : p));
+    host.terminals = host.terminals.map((tm) =>
+      tm.address === "term1" || tm.address === "term2" ? { ...tm, status: "idle" } : tm
+    );
+    host.agents = host.agents.map((ag) =>
+      ag.address === "term1" || ag.address === "term2" ? { ...ag, status: "idle" } : ag
+    );
+    core.updateSettings({ uxGroupAttention: true, uxGroupBy: "project" });
+    core.mutateState((d) => {
+      d.ui.projectFilter = null;
+      d.ui.collapsedSections = {};
+      d.threads.tb1 = {
+        ...(d.threads.tb1 || { id: "tb1", spaceId: "sp1" }),
+        lastStatus: "idle",
+        settled: false,
+        snoozedUntil: null,
+        wokeFromSnooze: true,
+      };
+      d.threads.tb2 = {
+        ...(d.threads.tb2 || { id: "tb2", spaceId: "sp1" }),
+        lastStatus: "completed",
+        unread: true,
+        settled: false,
+        snoozedUntil: null,
+        wokeFromSnooze: false,
+      };
+    });
+    const { view: sbOptBView, cx: sbOptBCx } = mountView("keep-sidebar");
+    sbOptBView._modelCache = null;
+    const sbOptBTree = sbOptBView.render(sbOptBCx);
+    const wokePill = findById(sbOptBTree, "ra-woke-tb1")?.node;
+    assert.equal(wokePill?._meta?.props?.rounded, 2, "Option B: woke badge uses zedPill rounded(2)");
+    const attnSettleBtn = findById(sbOptBTree, "ra-attn-stl-tb2")?.node;
+    assert.ok(attnSettleBtn, "Needs Attention renders ra-attn-stl-tb2");
+    assert.equal(
+      attnSettleBtn?._meta?.props?.rounded,
+      undefined,
+      "Option B: Needs Attention Settle action button stays 0px square"
+    );
+    sbOptBView.close?.();
 
     // 6. keep-context-menu cleanup policy segments omit border_1 and thread rename uses border_b(2)
     const { view: cmProjView, cx: cmProjCx } = mountView("keep-context-menu", {
@@ -11150,7 +11322,7 @@ console.log(
     assert.ok(host.runs.some((r) => r.cmd === "pane.close" && r.args?.pane === "pane-optb"));
     paneView.close?.();
 
-    console.log("PASS (21): Option B 0px structure, 2px zedPill, toast/menu cleanup, and keep-pane");
+    console.log("PASS (21): Option B 0px structure, 2px zedPill, input primitives, toast/menu cleanup, and keep-pane");
   } finally {
     host.spaces = savedSpaces;
     host.panes = savedPanes;

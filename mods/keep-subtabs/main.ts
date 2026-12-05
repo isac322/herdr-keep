@@ -9,6 +9,7 @@ import {
   t,
   createViewScope,
   zedIconBtn,
+  zedPill,
   flexTruncateText,
   getState,
   getEffectiveThreadView,
@@ -594,19 +595,12 @@ export default class KeepSubtabs extends View {
                 .child(div().id("subtabs-overflow-divider").flex_none().w(1).h(18).mx(4).bg(c.border))
                 .when(ov.estHidden > 0, (e2) =>
                   e2.child(
-                    div()
-                      .id("subtabs-overflow-count")
-                      .flex_none()
-                      .h(18)
-                      .px(6)
-                      .rounded(2)
-                      .bg(c.raised)
-                      .flex()
-                      .items_center()
-                      .text_size(UI.fsMeta)
-                      .font_semibold()
-                      .text_color(c.muted)
-                      .child(`+${ov.estHidden}`)
+                    zedPill(c, {
+                      id: "subtabs-overflow-count",
+                      label: `+${ov.estHidden}`,
+                      size: "xs",
+                      fontWeight: "semibold",
+                    })
                   )
                 )
                 .child(

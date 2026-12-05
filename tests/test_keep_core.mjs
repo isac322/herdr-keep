@@ -120,6 +120,7 @@ const mockModules = {
   "gpui-base": {
     h_flex: chainProxy,
     v_flex: chainProxy,
+    Input: { new: chainProxy },
   },
   "fs/promises": {
     ...fsp,
@@ -6013,9 +6014,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   };
 
-  for (const themeName of ["keep.json", "keep-light.json"]) {
+  const keepManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"), "utf8"));
+  const themeIds = keepManifest.themes || ["keep", "keep-light"];
+  assert.ok(themeIds.length >= 2, "manifest.json must declare at least dark and light themes");
+
+  for (const themeId of themeIds) {
+    const themeName = themeId.endsWith(".json") ? themeId : `${themeId}.json`;
     const themeObj = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", themeName), "utf8"));
     const cols = themeObj.colors;
+    const isDark = relLuminance(themeObj.colors?.surface || themeObj.background) < 0.25;
     assert.ok(typeof cols.ring === "string" && cols.ring.startsWith("#"), `${themeName}: defines ring token`);
     for (const bgKey of ["surface", "chrome", "popover", "raised"]) {
       for (const fgKey of ["foreground", "muted", "dim"]) {
@@ -6027,17 +6034,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
     }
     assert.ok(contrastRatio(cols.accent_foreground, cols.accent) >= 4.5, `${themeName}: accent button contrast >= 4.5`);
-  }
 
-  // Also test C() semantic surface/text pairs in BOTH dark & light modes (fallback + real theme tokens)
-  for (const [label, isDark, themeFile] of [
-    ["dark", true, "keep.json"],
-    ["light", false, "keep-light.json"],
-  ]) {
-    const themeCols = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", themeFile), "utf8")).colors;
+    // Also test C() semantic surface/text pairs for every registered theme (fallback + real theme tokens)
     for (const [modeLabel, tMock] of [
-      [`${label}-fallback`, {}],
-      [`${label}-theme`, themeCols],
+      [`${themeId}-fallback`, {}],
+      [`${themeId}-theme`, cols],
     ]) {
       const semUi = loadEsmInVm(UI_PATH, {
         "./keep_i18n.js": i18nMod,

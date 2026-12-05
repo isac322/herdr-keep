@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import type { Element } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, InputState, Scrollbar, v_virtual_list } from "gpui-base";
 import type { KeepCx, ThemePalette, ViewScope } from "./keep_types.ts";
 import {
   I,
@@ -10,11 +10,12 @@ import {
   listMachineDirectories,
   zedIconBtn,
   zedBtn,
+  zedInputField,
+  zedInputBar,
   zedDlgFoot,
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
-  isInputFocused,
   flexTruncateText,
   scheduleSafeTimer,
 } from "./keep_core.ts";
@@ -78,14 +79,8 @@ export class FolderBrowserController {
     this.error = null;
     this.showHidden = false;
     this._loader = new AsyncLoader({ view: this as unknown as { notify?: () => void } & Record<string, any> });
-    this.pathInput = trackInputFocus(InputState.new({ placeholder: t("browser.pathPlaceholder") }), {
-      onFocus: (_e, c2) => c2?.notify?.(),
-      onBlur: (_e, c2) => c2?.notify?.(),
-    });
-    this.filterInput = trackInputFocus(InputState.new({ placeholder: t("browser.filterPlaceholder") }), {
-      onFocus: (_e, c2) => c2?.notify?.(),
-      onBlur: (_e, c2) => c2?.notify?.(),
-    });
+    this.pathInput = trackInputFocus(InputState.new({ placeholder: t("browser.pathPlaceholder") }));
+    this.filterInput = trackInputFocus(InputState.new({ placeholder: t("browser.filterPlaceholder") }));
     this.filterInput.on("change", (_e, c2) => {
       if (this._settingFilter || this._closed) return;
       this.filterQuery = this.filterInput.value();
@@ -330,14 +325,11 @@ export class FolderBrowserController {
               })
             )
             .child(
-              Input.new(this.pathInput)
-                .flex_1()
-                .min_w(0)
-                .px(8)
-                .bg(isInputFocused(this.pathInput, cx) ? c.inputBg : "#00000000")
-                .when(isInputFocused(this.pathInput, cx), (el) => el.border_b(2).border_color(c.focusBorder))
-                .text_size(UI.fsControl)
-                .text_color(c.fg)
+              zedInputField(c, this.pathInput, cx, {
+                quiet: true,
+                flex: true,
+                px: 8,
+              })
             )
             .child(
               zedBtn(c, {
@@ -393,27 +385,16 @@ export class FolderBrowserController {
         )
         // Live filter bar (monotone step contrast)
         .child(
-          h_flex()
-            .id("fb-filter-wrap")
-            .flex_none()
-            .h(32)
-            .px(10)
-            .gap(6)
-            .bg(c.inputBg)
-            .when(isInputFocused(this.filterInput, cx), (el) => el.border_b(2).border_color(c.focusBorder))
-            .items_center()
-            .on_key_down((ev, c2) => {
-              const nk = normalizeKey(ev);
-              if (nk.key === "escape" && nk.unmodified && this.filterQuery) {
-                c2.stop_propagation();
-                this.clearFilter(c2);
-              }
-            })
-            .child(svg(I("search")).w(13).h(13).flex_none().text_color(c.dim))
-            .child(Input.new(this.filterInput).flex_1().min_w(0).text_size(UI.fsControl).text_color(c.fg))
-            .when(Boolean(this.filterQuery), (el) =>
-              el.child(
-                zedIconBtn(c, {
+          zedInputBar(c, {
+            id: "fb-filter-wrap",
+            input: this.filterInput,
+            cx,
+            h: 32,
+            px: 10,
+            gap: 6,
+            leading: svg(I("search")).w(13).h(13).flex_none().text_color(c.dim),
+            trailing: this.filterQuery
+              ? zedIconBtn(c, {
                   id: "fb-filter-clear",
                   icon: "x",
                   tip: t("browser.clearFilterTip"),
@@ -422,8 +403,15 @@ export class FolderBrowserController {
                   iconSize: 12,
                   onClick: (_e, c2) => this.clearFilter(c2),
                 })
-              )
-            )
+              : null,
+            onKeyDown: (ev, c2) => {
+              const nk = normalizeKey(ev);
+              if (nk.key === "escape" && nk.unmodified && this.filterQuery) {
+                c2.stop_propagation();
+                this.clearFilter(c2);
+              }
+            },
+          })
         )
         .child(
           h_flex()
