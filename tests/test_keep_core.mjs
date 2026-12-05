@@ -4178,9 +4178,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         err.code = "peer_offline";
         throw err;
       }
-      if (method === "thread.pin" && (failMode === "target_offline" || failMode === "legacy_target_offline")) {
+      if (
+        method === "thread.pin" &&
+        (failMode === "target_offline" || failMode === "legacy_target_offline" || failMode === "write_outcome_unknown")
+      ) {
         throw Object.assign(new Error("target offline"), {
-          code: "target_offline",
+          code: failMode === "write_outcome_unknown" ? failMode : "target_offline",
           details: failMode === "target_offline" ? { not_sent: true } : undefined,
         });
       }
@@ -4457,32 +4460,36 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       probes[0]();
       await nextTurn();
     };
-    failMode = "legacy_target_offline";
-    coreOutbox.clearToast();
-    for (const [machine, id, seq] of [
-      ["gpu-remote", "rem-gpu", 1000],
-      ["cpu-remote", "rem-cpu", 10],
-    ]) {
-      const wireTab = `legacy-${id}`;
-      const tab = `${machine}/${wireTab}`;
-      targetedSnapshots.set(machine, {
-        local_core_id: id,
-        snapshot: { core_id: id, machine, head_seq: seq, threads: { [wireTab]: { id: wireTab, pinnedAt: 1 } } },
-      });
-      seenMethods.length = 0;
-      coreOutbox.pinThread(tab);
-      await nextTurn();
-      assert.equal(coreOutbox.getState().ui.checkingResult, true, "legacy target_offline is not proof of non-delivery");
-      assert.equal(coreOutbox.getState().ui.toast, null);
-      await deliverResultProbes();
-      assert.equal(
-        coreOutbox.getState().threads[tab]?.pinnedAt,
-        1,
-        `${machine}'s authoritative snapshot replaces the optimistic pin`
-      );
-      assert.equal(coreOutbox.getState().ui.checkingResult, false, "peer sequence numbers are independent");
-      assert.equal(coreOutbox.getState().ui.toast, null);
-      assert.equal(seenMethods.filter(({ method }) => method === "thread.pin").length, 1);
+    // An unmarked target_offline (older hub) and write_outcome_unknown (a reply from a replaced
+    // peer history) both leave delivery unknown: reconcile, never resend.
+    for (const [pass, mode] of ["legacy_target_offline", "write_outcome_unknown"].entries()) {
+      failMode = mode;
+      coreOutbox.clearToast();
+      for (const [machine, id, seq] of [
+        ["gpu-remote", "rem-gpu", 1000 + pass],
+        ["cpu-remote", "rem-cpu", 10 + pass],
+      ]) {
+        const wireTab = `${mode}-${id}`;
+        const tab = `${machine}/${wireTab}`;
+        targetedSnapshots.set(machine, {
+          local_core_id: id,
+          snapshot: { core_id: id, machine, head_seq: seq, threads: { [wireTab]: { id: wireTab, pinnedAt: 1 } } },
+        });
+        seenMethods.length = 0;
+        coreOutbox.pinThread(tab);
+        await nextTurn();
+        assert.equal(coreOutbox.getState().ui.checkingResult, true, `${mode} is not proof of non-delivery`);
+        assert.equal(coreOutbox.getState().ui.toast, null);
+        await deliverResultProbes();
+        assert.equal(
+          coreOutbox.getState().threads[tab]?.pinnedAt,
+          1,
+          `${machine}'s authoritative snapshot replaces the optimistic pin`
+        );
+        assert.equal(coreOutbox.getState().ui.checkingResult, false, "peer sequence numbers are independent");
+        assert.equal(coreOutbox.getState().ui.toast, null);
+        assert.equal(seenMethods.filter(({ method }) => method === "thread.pin").length, 1);
+      }
     }
 
     failMode = "settings_timeout";

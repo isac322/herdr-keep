@@ -232,10 +232,15 @@ impl PeerStateEntry {
         self.snapshot.as_ref().and_then(|s| s.history.as_deref())
     }
 
-    fn origin(&self) -> AckOrigin {
+    /// The origin of a write handed to the worker of `generation` (the sender actually used).
+    /// The cached history counts only if it is that worker's; otherwise the write belongs to the
+    /// history that worker installs, or to a replaced worker that `record_ack` rejects.
+    fn origin_for(&self, generation: u64) -> AckOrigin {
         AckOrigin {
-            generation: self.generation,
-            history: self.history().map(str::to_owned),
+            generation,
+            history: (self.generation == generation)
+                .then(|| self.history().map(str::to_owned))
+                .flatten(),
         }
     }
 
@@ -620,7 +625,7 @@ impl Hub {
             }
             let is_connected = peer_st.as_ref().is_some_and(|st| st.state == "connected");
 
-            let (req_tx, alias, retry_notify) = {
+            let (req_tx, alias, retry_notify, sender_generation) = {
                 let conns = self.peer_conns.lock().await;
                 let Some(p) = conns.get(remote_cid) else {
                     return Err(RpcErr::peer_not_sent(format!(
@@ -632,6 +637,7 @@ impl Hub {
                     p.req_tx.clone(),
                     p.local_alias.clone(),
                     Arc::clone(&p.retry_notify),
+                    p.generation,
                 )
             };
             if !is_connected {
@@ -655,7 +661,7 @@ impl Hub {
                 .read()
                 .await
                 .get(remote_cid)
-                .map(PeerStateEntry::origin);
+                .map(|e| e.origin_for(sender_generation));
             let mut res = exchange_peer_request(&req_tx, req_id, fwd, wait_timeout).await?;
 
             stamp_forwarded_response(&mut res, &alias);
@@ -666,9 +672,10 @@ impl Hub {
                 };
                 if !recorded {
                     // The write ran on a store the current history replaced, so its outcome is
-                    // unknown here; an unmarked `target_offline` makes the client reconcile.
+                    // unknown. Clients reconcile on this code; older clients drop the entry
+                    // instead of resending a write that may have run.
                     return Err(RpcErr::new(
-                        "target_offline",
+                        "write_outcome_unknown",
                         format!("Remote peer '{remote_cid}' changed while the write was in flight"),
                     ));
                 }
@@ -4785,11 +4792,11 @@ mod tests {
             generation: 1,
             ..Default::default()
         };
-        let before_baseline = entry.origin();
+        let before_baseline = entry.origin_for(1);
         entry.snapshot = snap("old");
         assert!(entry.record_ack(&before_baseline, 500));
         assert_eq!(entry.acked_seq, 500);
-        let under_old = entry.origin();
+        let under_old = entry.origin_for(1);
         // A replacement worker installs its restored snapshot while a write sent to the old
         // worker is still in flight; that reply must not move the new history's floor.
         entry.generation = 2;
@@ -4799,13 +4806,24 @@ mod tests {
             !entry.record_ack(&before_baseline, 1000),
             "a replaced worker's write"
         );
+        assert!(
+            !entry.record_ack(&entry.origin_for(1), 1000),
+            "the old sender paired with the new snapshot"
+        );
         assert_eq!(entry.acked_seq, 500);
         // A restore inside the same worker replaces the history too.
-        let under_replacement = entry.origin();
+        let under_replacement = entry.origin_for(2);
         entry.snapshot = snap("restored");
         assert!(!entry.record_ack(&under_replacement, 1000));
-        assert!(entry.record_ack(&entry.origin(), 11));
+        assert!(entry.record_ack(&entry.origin_for(2), 11));
         assert_eq!(entry.acked_seq, 500, "the floor only rises");
+        // The selected sender can be a newer worker than the cached entry. The cached history
+        // is the old worker's, so the write belongs to whatever the new worker installs.
+        let to_newer_sender = entry.origin_for(3);
+        entry.generation = 3;
+        entry.snapshot = snap("third");
+        assert!(entry.record_ack(&to_newer_sender, 600));
+        assert_eq!(entry.acked_seq, 600);
     }
 
     #[test]

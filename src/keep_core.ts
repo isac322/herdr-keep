@@ -2820,7 +2820,13 @@ function rpcNotWritten(err: MutationRpcError | null): boolean {
 }
 
 function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
-  return err?.code === "timeout" || err?.code === "disconnected" || err?.code === "target_offline";
+  return (
+    err?.code === "timeout" ||
+    err?.code === "disconnected" ||
+    err?.code === "target_offline" ||
+    // A peer write whose reply came from a replaced history: it may have run.
+    err?.code === "write_outcome_unknown"
+  );
 }
 
 /**
