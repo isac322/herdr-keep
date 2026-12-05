@@ -922,6 +922,7 @@ export function flexTruncateText(
     color = null,
     weight = null,
     fontWeight = null,
+    fontFamily = null,
     align = "left",
     flex = true,
     maxW = null,
@@ -931,6 +932,7 @@ export function flexTruncateText(
     color?: Color | null;
     weight?: string | null;
     fontWeight?: string | null;
+    fontFamily?: string | null;
     align?: "left" | "right" | string;
     flex?: boolean;
     maxW?: number | null;
@@ -947,6 +949,7 @@ export function flexTruncateText(
   if (!childEl && color) inner = inner.text_color(color);
   if (!childEl && effWeight === "semibold") inner = inner.font_semibold();
   else if (!childEl && effWeight === "medium") inner = inner.font_medium();
+  if (!childEl && fontFamily) inner = inner.font_family(fontFamily);
   if (!childEl && align === "right") inner = inner.text_right();
   let wrap = flex ? div().flex_1().min_w(0).overflow_hidden() : div().min_w(0).overflow_hidden();
   if (maxW != null) wrap = wrap.max_w(maxW);

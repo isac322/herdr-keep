@@ -1998,6 +1998,14 @@ export class KeepClient {
     );
   }
 
+  gitFetch(folder: string, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "git.fetch",
+      { ...toTargetParams(target), folder },
+      { timeoutMs: this._rpcTimeout(target, 45000) }
+    );
+  }
+
   prList(folders: string[] = [], target: KeepTarget = null): Promise<any> {
     return this.request(
       "pr.list",

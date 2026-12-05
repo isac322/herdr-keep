@@ -43,6 +43,8 @@ import {
   zedColHead,
   t,
   setUi,
+  getFileViewerSoftWrap,
+  setFileViewerSoftWrap,
   logicalWindowWidth,
   isSidebarHidden,
   closeLeftSidebar,
@@ -81,8 +83,7 @@ const DEFAULT_INDENT = { size: 2, hardTabs: false };
 // Linux shapes tabs at 4 columns; matching it keeps indent guides on the tab stops.
 const HARD_TAB_SIZE = 4;
 
-// Viewer preferences outlive a single view so reopening the panel keeps them.
-const viewerPrefs = { softWrap: true };
+// Viewer soft-wrap preference now persists locally via keep_core.ts.
 
 interface EditorSpec {
   language: string;
@@ -319,7 +320,7 @@ export default class KeepFiles extends View {
       language: spec.language,
       readonly: true,
       value: spec.value,
-      soft_wrap: viewerPrefs.softWrap,
+      soft_wrap: getFileViewerSoftWrap(),
       ...(spec.fontFamily ? { font_family: spec.fontFamily } : {}),
       syntax: {
         keyword: th.ansi5,
@@ -341,9 +342,10 @@ export default class KeepFiles extends View {
   }
 
   toggleSoftWrap(cx: KeepCx): void {
-    viewerPrefs.softWrap = !viewerPrefs.softWrap;
+    const nextWrap = !getFileViewerSoftWrap();
+    setFileViewerSoftWrap(nextWrap);
     const es = this.editorState;
-    if (es && typeof es.set_soft_wrap === "function") es.set_soft_wrap(viewerPrefs.softWrap);
+    if (es && typeof es.set_soft_wrap === "function") es.set_soft_wrap(nextWrap);
     else if (this.editorSpec) this.buildEditor(this.editorSpec);
     cx.notify();
   }
@@ -1062,7 +1064,7 @@ export default class KeepFiles extends View {
                             id: "files-preview-wrap",
                             icon: "wrap-text",
                             tip: t("files.softWrap"),
-                            active: viewerPrefs.softWrap,
+                            active: getFileViewerSoftWrap(),
                             size: 26,
                             iconSize: 13,
                             onClick: (_e, c2) => this.toggleSoftWrap(c2),

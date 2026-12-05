@@ -14,6 +14,8 @@ import {
   snoozeThread,
   wakeThread,
   formatTimeLeft,
+  getRememberedCustomSnooze,
+  setRememberedCustomSnooze,
   markPopupOpened,
   markPopupClosed,
   closePopupAction,
@@ -40,9 +42,9 @@ export default class KeepSnooze extends View {
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     bindPopupEscapeKey(cx);
-    this.customText = "45m";
+    this.customText = getRememberedCustomSnooze();
     this.invalid = false;
-    this.input = trackInputFocus(InputState.new({ placeholder: t("snooze.placeholder"), value: "45m" }), {
+    this.input = trackInputFocus(InputState.new({ placeholder: t("snooze.placeholder"), value: this.customText }), {
       initialFocused: true,
     });
     this.input.on("change", (_e, c2) => {
@@ -101,6 +103,7 @@ export default class KeepSnooze extends View {
     const id = this.tabId();
     const until = this.parseCustomMs(this.customText);
     if (id && until) {
+      setRememberedCustomSnooze(this.customText);
       snoozeThread(id, until);
       closePopupAction(props());
     } else if (cx) {

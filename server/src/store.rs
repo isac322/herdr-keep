@@ -608,17 +608,22 @@ impl Store {
                  );
 
                  CREATE TABLE IF NOT EXISTS git_cache (
-                    cwd         TEXT PRIMARY KEY,
-                    checked_at  INTEGER NOT NULL,
-                    is_git      INTEGER NOT NULL DEFAULT 0,
-                    root        TEXT NOT NULL DEFAULT '',
-                    common_dir  TEXT,
-                    branch      TEXT,
-                    is_worktree INTEGER NOT NULL DEFAULT 0,
-                    dirty       INTEGER NOT NULL DEFAULT 0,
-                    ahead_count INTEGER NOT NULL DEFAULT 0,
-                    ahead_known INTEGER NOT NULL DEFAULT 0,
-                    canonical_cwd TEXT
+                    cwd           TEXT PRIMARY KEY,
+                    checked_at    INTEGER NOT NULL,
+                    is_git        INTEGER NOT NULL DEFAULT 0,
+                    root          TEXT NOT NULL DEFAULT '',
+                    common_dir    TEXT,
+                    branch        TEXT,
+                    is_worktree   INTEGER NOT NULL DEFAULT 0,
+                    dirty         INTEGER NOT NULL DEFAULT 0,
+                    ahead_count   INTEGER NOT NULL DEFAULT 0,
+                    ahead_known   INTEGER NOT NULL DEFAULT 0,
+                    canonical_cwd TEXT,
+                    repo_identity TEXT,
+                    remote_url    TEXT,
+                    remote_forge  TEXT,
+                    remote_slug   TEXT,
+                    default_branch TEXT
                  );
 
                  CREATE TABLE IF NOT EXISTS pr_cache (
@@ -844,6 +849,17 @@ impl Store {
 
         if !Self::table_has_column(&conn, "git_cache", "canonical_cwd")? {
             conn.execute_batch("ALTER TABLE git_cache ADD COLUMN canonical_cwd TEXT;")?;
+        }
+        for col in [
+            "repo_identity",
+            "remote_url",
+            "remote_forge",
+            "remote_slug",
+            "default_branch",
+        ] {
+            if !Self::table_has_column(&conn, "git_cache", col)? {
+                conn.execute_batch(&format!("ALTER TABLE git_cache ADD COLUMN {col} TEXT;"))?;
+            }
         }
         // Additive column (no `user_version` bump): per-terminal turn-start counter.
         if !Self::table_has_column(&conn, "threads", "turn_starts")? {
@@ -1450,6 +1466,11 @@ impl Store {
             ahead_count: r.get(8)?,
             ahead_known: r.get::<_, i64>(9)? != 0,
             canonical_cwd: r.get(10)?,
+            repo_identity: r.get(11)?,
+            remote_url: r.get(12)?,
+            remote_forge: r.get(13)?,
+            remote_slug: r.get(14)?,
+            default_branch: r.get(15)?,
         })
     }
 
@@ -1469,7 +1490,7 @@ impl Store {
         conn: &Connection,
     ) -> Result<BTreeMap<String, GitInfoRecord>, StoreError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd FROM git_cache",
+            "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd, repo_identity, remote_url, remote_forge, remote_slug, default_branch FROM git_cache",
         )?;
         let mut out = BTreeMap::new();
         let rows = stmt.query_map([], Self::row_to_git_record)?;
@@ -1500,7 +1521,7 @@ impl Store {
     ) -> Result<Option<GitInfoRecord>, StoreError> {
         Ok(conn
             .prepare_cached(
-                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd FROM git_cache WHERE cwd = ?1",
+                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd, repo_identity, remote_url, remote_forge, remote_slug, default_branch FROM git_cache WHERE cwd = ?1",
             )?
             .query_row(params![cwd], Self::row_to_git_record)
             .optional()?)
@@ -3235,8 +3256,8 @@ impl Store {
         rec: &GitInfoRecord,
     ) -> Result<(), StoreError> {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO git_cache(cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO git_cache(cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd, repo_identity, remote_url, remote_forge, remote_slug, default_branch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(cwd) DO UPDATE SET
                 checked_at = excluded.checked_at,
                 is_git = excluded.is_git,
@@ -3247,7 +3268,12 @@ impl Store {
                 dirty = excluded.dirty,
                 ahead_count = excluded.ahead_count,
                 ahead_known = excluded.ahead_known,
-                canonical_cwd = excluded.canonical_cwd",
+                canonical_cwd = excluded.canonical_cwd,
+                repo_identity = excluded.repo_identity,
+                remote_url = excluded.remote_url,
+                remote_forge = excluded.remote_forge,
+                remote_slug = excluded.remote_slug,
+                default_branch = excluded.default_branch",
         )?;
         stmt.execute(params![
             rec.cwd,
@@ -3261,6 +3287,11 @@ impl Store {
             rec.ahead_count,
             if rec.ahead_known { 1 } else { 0 },
             rec.canonical_cwd,
+            rec.repo_identity,
+            rec.remote_url,
+            rec.remote_forge,
+            rec.remote_slug,
+            rec.default_branch,
         ])?;
         Ok(())
     }
@@ -3283,7 +3314,7 @@ impl Store {
         span.record("db.lock_wait_us", wait_us);
         let existing = {
             let mut stmt = conn.prepare_cached(
-                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd
+                "SELECT cwd, checked_at, is_git, root, common_dir, branch, is_worktree, dirty, ahead_count, ahead_known, canonical_cwd, repo_identity, remote_url, remote_forge, remote_slug, default_branch
                  FROM git_cache WHERE cwd = ?1",
             )?;
             stmt.query_row(params![rec.cwd], Self::row_to_git_record)
@@ -4289,6 +4320,7 @@ mod tests {
             dirty: false,
             ahead_count: 0,
             ahead_known: true,
+            ..Default::default()
         };
         let (eff1, ch1, ev1) = store.upsert_git_cache_if_changed(&g1).unwrap();
         assert!(ch1);

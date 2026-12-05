@@ -726,7 +726,7 @@ enum DecodedFrame {
     Ready {
         id: String,
         method: String,
-        req: DomainRequest,
+        req: Box<DomainRequest>,
     },
     ErrReply {
         method: String,
@@ -759,7 +759,11 @@ fn decode_request_text(codec: &dyn WireCodec, raw: &str) -> DecodedFrame {
     let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
 
     match codec.decode_request(&method, params) {
-        Ok(req) => DecodedFrame::Ready { id, method, req },
+        Ok(req) => DecodedFrame::Ready {
+            id,
+            method,
+            req: Box::new(req),
+        },
         Err(e) => {
             let code = match e {
                 crate::protocol::ProtocolError::UnknownMethod(_) => "unknown_method",
@@ -890,7 +894,7 @@ impl ConnRequestDispatcher {
             DecodedFrame::Ready { id, method, req } => {
                 req_span.record("rpc.method", method.as_str());
                 if let Some(scope) = req.mutation_scope() {
-                    let mut item = Some((id, req, req_span));
+                    let mut item = Some((id, *req, req_span));
                     if let Some(tx) = self.scopes.get(&scope) {
                         match tx.try_send(item.take().unwrap()) {
                             Ok(()) => return,
@@ -933,7 +937,7 @@ impl ConnRequestDispatcher {
                             if out.is_closed() {
                                 return;
                             }
-                            let s = execute_decoded_request(&h, c.as_ref(), &id, req).await;
+                            let s = execute_decoded_request(&h, c.as_ref(), &id, *req).await;
                             tracing::Span::current().record("res.bytes", s.len() as i64);
                             let _ = out.send(s).await;
                         }

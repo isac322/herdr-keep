@@ -2059,6 +2059,7 @@ mod tests {
                     dirty: false,
                     ahead_count: 0,
                     ahead_known: true,
+                    ..Default::default()
                 })
                 .unwrap();
         }
@@ -2241,6 +2242,7 @@ mod tests {
                 dirty: false,
                 ahead_count: 0,
                 ahead_known: true,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2355,6 +2357,7 @@ mod tests {
                 dirty: false,
                 ahead_count: 0,
                 ahead_known: true,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2601,6 +2604,7 @@ mod tests {
                     dirty: *dirty,
                     ahead_count: *ahead_count,
                     ahead_known: *ahead_known,
+                    ..Default::default()
                 })
                 .unwrap();
         }
@@ -2700,6 +2704,7 @@ mod tests {
                 dirty: false,
                 ahead_count: 0,
                 ahead_known: true,
+                ..Default::default()
             })
             .unwrap();
         store

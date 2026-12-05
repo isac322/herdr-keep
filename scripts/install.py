@@ -537,7 +537,7 @@ def validate_or_clean_layout_state(
             reason = "invalid layout state root"
         else:
             ids = collect_node_ids(root)
-            required_ids = {"sidebar", "work", "header", "sub-tabs", "active-tab"}
+            required_ids = {"sidebar", "work", "header", "sub-tabs", "work-content", "active-tab", "project-home"}
             if not required_ids.issubset(ids):
                 reason = f"missing required nodes {sorted(required_ids - ids)}"
             else:

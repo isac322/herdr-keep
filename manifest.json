@@ -44,6 +44,7 @@
     { "name": "keep-settings", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } }, "folderBrowser": true },
     { "name": "keep-prs", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "width": 1, "height": 1 } } },
     { "name": "keep-confirm", "manifest": { "place": "none", "overlay": { "kind": "dialog", "frame": "none", "modal": true, "width": 1, "height": 1 } } },
-    { "name": "keep-pane", "manifest": { "place": "none" } }
+    { "name": "keep-pane", "manifest": { "place": "none" } },
+    { "name": "keep-project-home", "manifest": { "place": "none", "focusable": true } }
   ]
 }

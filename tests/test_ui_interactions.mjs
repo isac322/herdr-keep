@@ -16,11 +16,15 @@ const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"
 const layoutJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
 const programsJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
 
-assert.equal(manifest.mods.length, 20, "Expected exactly 20 mods");
+assert.equal(manifest.mods.length, 21, "Expected exactly 21 mods");
 assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
 assert.ok(
   manifest.mods.some((m) => m.name === "keep-subtabs"),
   "keep-subtabs must be in manifest"
+);
+assert.ok(
+  manifest.mods.some((m) => m.name === "keep-project-home"),
+  "keep-project-home must be in manifest"
 );
 assert.ok(
   manifest.mods.some((m) => m.name === "keep-pane"),
@@ -50,7 +54,10 @@ assert.equal(lNodes["work-stack"], undefined, "work-body must NOT use full-windo
 assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block removed in favor of centered dialog");
 assert.equal(lNodes["sub-tabs"]?.content?.mod, "keep-subtabs", "sub-tabs block mounts keep-subtabs");
 assert.equal(lNodes["sub-tabs"]?.hidden, true, "sub-tabs block hidden by default");
-assert.equal(lNodes["active-tab"]?.content?.tab, "active", "active-tab renders directly inside work-body");
+assert.equal(lNodes["work-content"]?.type, "stack", "work-content wraps active-tab and project-home");
+assert.equal(lNodes["work-content"]?.active, "active-tab", "work-content defaults to active-tab");
+assert.equal(lNodes["project-home"]?.content?.mod, "keep-project-home", "project-home block mounts keep-project-home");
+assert.equal(lNodes["active-tab"]?.content?.tab, "active", "active-tab renders inside work-content stack");
 const assertZeroPaneRadius = (node, loc = "layouts/keep.json") => {
   let count = 0;
   if (!node || typeof node !== "object") return count;
@@ -140,7 +147,7 @@ assert.equal(programsJson.programs?.omo?.icon, "mods/keep-sidebar/icons/omo-nati
 assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
 
 console.log(
-  "PASS UI-Struct: manifest (20 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, 0px pane radius, keep-pane, sub-tabs), 5 harness assets"
+  "PASS UI-Struct: manifest (21 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, 0px pane radius, keep-pane, sub-tabs, work-content/project-home), 5 harness assets"
 );
 
 // ---------------------------------------------------------------------------
@@ -465,7 +472,15 @@ const resetLayout = ({ sideHidden = false, panelHidden = false, panelTab = "diff
     children: [
       { id: "sidebar", hidden: sideHidden, anim: sideHidden ? "closed" : "open" },
       { id: "banner", hidden: bannerHidden },
-      { id: "active-tab", children: [] },
+      {
+        id: "work-content",
+        type: "stack",
+        active: "active-tab",
+        children: [
+          { id: "active-tab", children: [] },
+          { id: "project-home", children: [] },
+        ],
+      },
       {
         id: "panel",
         hidden: panelHidden,
@@ -592,13 +607,20 @@ const herdrMock = {
   ],
   run: (cmd, args) => {
     host.runs.push({ cmd, args });
-    if (cmd === "layout.select" && args?.stack === "work-stack" && args?.child) {
-      const ws = host.layout.children.find((c) => c.id === "work-stack");
-      if (ws) ws.active = args.child;
-    } else if (cmd === "layout.select" && args?.stack === "panel-body" && args?.child) {
-      const pn = host.layout.children.find((c) => c.id === "panel");
-      const pb = pn?.children?.find((c) => c.id === "panel-body");
-      if (pb) pb.active = args.child;
+    if (cmd === "layout.select" && args?.stack && args?.child) {
+      const findStack = (node) => {
+        if (!node || typeof node !== "object") return null;
+        if (node.id === args.stack) return node;
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) {
+            const hit = findStack(ch);
+            if (hit) return hit;
+          }
+        }
+        return null;
+      };
+      const stNode = findStack(host.layout);
+      if (stNode) stNode.active = args.child;
     }
   },
   openOverlay: (spec) => {
@@ -1315,16 +1337,23 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(core.getState().threads.tb1?.titleSource, "manual");
   assert.equal(view._renameInput, null, "Submitting inline rename releases InputState immediately");
 
-  // Breadcrumb opens compact centered keep-new-thread non-modal dialog
+  // Non-scratch breadcrumb opens Project Home view (instead of keep-new-thread dialog)
   const preOv = host.overlays.length;
   clickElement(getTree(), "hdr-project-crumb");
-  assert.equal(host.overlays.length, preOv + 1, "hdr-project-crumb opens keep-new-thread dialog");
-  assert.equal(host.overlays.at(-1).spec.mod, "keep-new-thread");
-  assert.equal(host.overlays.at(-1).spec.kind, "dialog");
-  assert.equal(host.overlays.at(-1).spec.modal, undefined, "keep-new-thread dialog is non-modal");
-  assert.equal(host.overlays.at(-1).spec.frame, "none");
-  assert.equal(host.overlays.at(-1).spec.width, 1);
-  assert.equal(host.overlays.at(-1).spec.height, 1);
+  assert.equal(
+    host.overlays.length,
+    preOv,
+    "hdr-project-crumb opens Project Home without spawning modal/dialog overlay"
+  );
+  assert.equal(core.isProjectHomeOpen(), true, "hdr-project-crumb opens Project Home");
+  assert.ok(
+    host.runs.some(
+      (r) => r.cmd === "layout.select" && r.args?.stack === "work-content" && r.args?.child === "project-home"
+    ),
+    "openProjectHome selects project-home inside work-content"
+  );
+  core.closeProjectHome();
+  assert.equal(core.isProjectHomeOpen(), false, "closeProjectHome restores active-tab");
 
   core.updateSettings({ uxGroupAttention: true });
   clickElement(getTree(), "hdr-primary-act");
@@ -1503,7 +1532,13 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   clickElement(getTree(), `pg-menu-${alphaKey}`);
   assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
   assert.equal(host.overlays.at(-1).spec.props?.mode, "project", "pg-menu opens project context menu");
-  clickElement(getTree(), `pg-hdr-${alphaKey}`); // collapse group without triggering pg-menu
+  clickElement(getTree(), `pg-chevron-${alphaKey}`); // collapse group without opening Project Home
+  assert.equal(core.isProjectCollapsedLocal(alphaKey), true, "pg-chevron collapses project group");
+  clickElement(getTree(), `pg-chevron-${alphaKey}`);
+  assert.equal(core.isProjectCollapsedLocal(alphaKey), false, "pg-chevron expands project group");
+  clickElement(getTree(), `pg-hdr-${alphaKey}`); // project header opens Project Home
+  assert.equal(core.isProjectHomeOpen(), true, "pg-hdr opens Project Home in By Project mode");
+  core.closeProjectHome();
   clickElement(getTree(), "sb-footer-mode");
   assert.equal(core.getSettings().boringSidebarEnabled, false, "sb-footer-mode toggles back to Inbox");
 
@@ -4507,11 +4542,16 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     clickElement(a2Tree, "np-query-clear");
     assert.equal(npView.query, "");
 
-    // Open-after-add toggle
+    // Open-after-add defaults to true and remembers local toggle
+    assert.equal(npView.openTabNow, true, "Open-after-add defaults to checked (Project Home)");
     clickElement(npView.render(npCx), "np-open-tab");
-    assert.equal(npView.openTabNow, true);
+    assert.equal(npView.openTabNow, false, "Clicking np-open-tab unchecks Open-after-add");
+    assert.equal(core.getSettings().addProjectOpenHome, false);
+    clickElement(npView.render(npCx), "np-open-tab");
+    assert.equal(npView.openTabNow, true, "Clicking np-open-tab re-checks Open-after-add");
+    assert.equal(core.getSettings().addProjectOpenHome, true);
 
-    // Local Finder pick registers immediately without extra confirm step
+    // Local Finder pick registers immediately and navigates to Project Home when openTabNow=true
     const prevPick = host.pickFolderResult;
     host.pickFolderResult = "/Users/tester/picked-immediate";
     const runsPrePick = host.runs.length;
@@ -4521,12 +4561,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       core.getState().projects[pickedProjKey],
       "Local Finder selection registers project immediately without confirm dialog"
     );
+    assert.equal(core.isProjectHomeOpen(), true, "Open-after-add navigates to Project Home on Finder pick");
     assert.ok(
       host.runs
         .slice(runsPrePick)
-        .some((r) => r.cmd === "space.new" && r.args?.folder === "/Users/tester/picked-immediate"),
-      "Open-after-add launches space immediately on Finder pick"
+        .some((r) => r.cmd === "layout.select" && r.args?.stack === "work-content" && r.args?.child === "project-home"),
+      "Open-after-add selects project-home inside work-content"
     );
+    core.closeProjectHome();
     host.pickFolderResult = prevPick;
 
     // Git URL clone + double-submit guard
@@ -4587,6 +4629,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       const clonedKey = core.projectStorageKey(null, "/Users/tester/workspace/demo-clone");
       assert.ok(core.getState().projects[clonedKey], "Successful git clone registers cloned project");
       assert.ok(host.closedOverlays.includes(npCloneProps.overlay), "Successful clone closes overlay");
+      assert.equal(core.isProjectHomeOpen(), true, "Successful git clone navigates to Project Home");
+      core.closeProjectHome();
 
       // Invalid direct path keeps overlay open & renders inline error
       const { view: npErrView, cx: npErrCx } = mountView("keep-new-project", {});
@@ -4697,6 +4741,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         core.updateSettings({ projectsBaseDir: prevProjectsBase || "" });
       }
     } finally {
+      core.closeProjectHome();
       core.stopDaemonSync({ disconnect: true });
       core.clearToast();
       host.wsMockActive = false;
@@ -5627,6 +5672,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "Deleted tombstone tab is hidden from keep-sidebar"
       );
     } finally {
+      core.closeProjectHome();
       core.stopDaemonSync({ disconnect: true });
       host.spaces = prevSpacesUi;
       host.panes = prevPanesUi;
@@ -5784,7 +5830,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   );
   const npKoTxt = textStr(npM);
   assert.ok(
-    npKoTxt.includes("추가 후 바로 열기") && npKoTxt.includes("호스트") && !npKoTxt.includes("newProject."),
+    npKoTxt.includes("추가 후 프로젝트 홈 열기") && npKoTxt.includes("호스트") && !npKoTxt.includes("newProject."),
     "keep-new-project A2 renders Korean without raw i18n keys"
   );
   const dmKo = textStr(dmM);
@@ -8507,6 +8553,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       await core.deleteThread("qa-peer/tb-r", true);
       assert.equal(host.shared.get("keep.focusRetain"), null, "deleteThread cancels active focusRetain");
     } finally {
+      core.closeProjectHome();
       core.stopDaemonSync({ disconnect: true });
       host.wsMockActive = savedWsActive;
       host.rpcHandler = savedRpcHandler;
@@ -8970,6 +9017,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "PASS 1B-4..1B-7: alpha.unread protection, Cycle 2 race, pre-patch/vanish hold, manual switch, state.snapshot unload focus retention"
       );
     } finally {
+      core.closeProjectHome();
       core.stopDaemonSync({ disconnect: true });
       host.wsMockActive = savedWsActive;
       host.rpcHandler = savedRpcHandler;
@@ -9327,6 +9375,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         "PASS 1E-ab: lifecycle RPC delegation to keep-header, rawDomainState projection check, error rollback"
       );
     } finally {
+      core.closeProjectHome();
       core.stopDaemonSync({ disconnect: true });
       await core.releaseTransientRpcClient().catch(() => {});
       host.wsMockActive = savedWsActive;
@@ -11348,6 +11397,263 @@ console.log(
 
     console.log("PASS (21): Option B 0px structure, 2px zedPill, input primitives, toast/menu cleanup, and keep-pane");
   } finally {
+    host.spaces = savedSpaces;
+    host.panes = savedPanes;
+    host.focused = savedFocused;
+  }
+}
+
+// --- (22) keep-project-home, multi-machine pickers, branch-before-machine tags & baseRef launch ---
+{
+  const savedSpaces = host.spaces;
+  const savedPanes = host.panes;
+  const savedFocused = host.focused;
+  const origWs = host.wsMockActive;
+  const origRpcHandler = host.rpcHandler;
+  const phRpcCalls = [];
+
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    host.wsMockActive = true;
+    host.rpcHandler = async (method, params) => {
+      phRpcCalls.push({ method, params });
+      if (method === "fs.branches") {
+        return {
+          ok: true,
+          isGit: true,
+          current: "main",
+          upstreamDefault: "upstream/main",
+          upstreamDefaultRef: "refs/remotes/upstream/main",
+          supportsBaseRef: true,
+          repoIdentity: "github.com/acme/api",
+          branches: [
+            {
+              name: "upstream/main",
+              shortName: "main",
+              ref: "refs/remotes/upstream/main",
+              remote: "upstream",
+              kind: "remote",
+              isDefault: true,
+              committerDate: 1700000000,
+            },
+            {
+              name: "origin/main",
+              shortName: "main",
+              ref: "refs/remotes/origin/main",
+              remote: "origin",
+              kind: "remote",
+              committerDate: 1699999000,
+            },
+            {
+              name: "feat/existing",
+              shortName: "feat/existing",
+              ref: "refs/heads/feat/existing",
+              kind: "local",
+              checkedOutIn: "/Users/tester/acme/.worktrees/wt-1",
+              committerDate: 1699998000,
+            },
+          ],
+          worktrees: [{ path: "/Users/tester/acme/.worktrees/wt-1", branch: "feat/existing" }],
+        };
+      }
+      if (method === "protocol.describe") {
+        return {
+          schema_version: 2,
+          methods: ["state.snapshot", "fs.branches", "git.fetch", "workspace.prepare_thread"],
+        };
+      }
+      if (method === "git.fetch") {
+        return { ok: true };
+      }
+      if (method === "workspace.prepare_thread") {
+        return { ok: true, cwd: "/Users/tester/acme/.worktrees/ph-test", branch: params.name, argv: ["claude"] };
+      }
+      if (method === "thread.resume_or_new" || method === "space.new") {
+        return { ok: true };
+      }
+      return {};
+    };
+
+    core.mutateState((d) => {
+      d.machines = {
+        ...d.machines,
+        "core-local": { core_id: "core-local", machine: null, head_seq: 1 },
+        "core-gpu": { core_id: "core-gpu", machine: "gpu-box", head_seq: 1 },
+      };
+      d.peers = [{ name: "gpu-box", core_id: "core-gpu", connected: false }];
+      d.gitCache = {
+        ...(d.gitCache || {}),
+        "local::/Users/tester/acme": {
+          isGit: true,
+          branch: "main",
+          dirty: true,
+          repoIdentity: "github.com/acme/api",
+          remoteUrl: "https://github.com/acme/api.git",
+          remoteForge: "github",
+          remoteSlug: "acme/api",
+          defaultBranch: "upstream/main",
+        },
+        "gpu-box::/srv/acme": {
+          isGit: true,
+          branch: "feat/gpu",
+          repoIdentity: "github.com/acme/api",
+          remoteUrl: "https://github.com/acme/api.git",
+          remoteForge: "github",
+          remoteSlug: "acme/api",
+          defaultBranch: "upstream/main",
+        },
+      };
+    });
+    host.spaces = [
+      {
+        id: "sp-acme-loc",
+        name: "acme-api",
+        folder: "/Users/tester/acme",
+        machine: null,
+        tabs: [{ id: "tb-acme-1", name: "API fix" }],
+      },
+      {
+        id: "sp-acme-wt",
+        name: "acme-api",
+        folder: "/Users/tester/acme/.worktrees/wt-1",
+        machine: null,
+        tabs: [{ id: "tb-acme-wt", name: "WT thread" }],
+      },
+      { id: "gpu/sp-acme-rem", name: "acme-api", folder: "/srv/acme", machine: "gpu-box", tabs: [] },
+    ];
+
+    const unified = core.getUnifiedProjects(core.getState(), host.spaces, core.getSettings());
+    const acmeProj = unified.find((u) => u.repoIdentity === "github.com/acme/api");
+    assert.ok(acmeProj && acmeProj.bindings.length === 2, "(22): unified multi-machine project built");
+
+    // keep-project-filter pf-home-* opens Project Home
+    const { view: pfView, cx: pfCx, props: pfProps } = mountView("keep-project-filter", {});
+    const pfTree = pfView.render(pfCx);
+    const homeBtnId = collectIds(pfTree).find((id) => id.startsWith("pf-home-"));
+    assert.ok(homeBtnId, "(22): keep-project-filter renders pf-home-* button");
+    clickElement(pfTree, homeBtnId);
+    assert.equal(core.isProjectHomeOpen(), true, "(22): pf-home-* opens Project Home");
+    assert.ok(host.closedOverlays.includes(pfProps.overlay), "(22): pf-home-* closes filter popover");
+    pfView.close?.();
+
+    // Mount Project Home pointing to offline gpu-box binding explicitly, verify zero-shift offline notice + switch to online local host
+    core.openProjectHome(acmeProj.projectId, { bindingKey: "gpu-box::/srv/acme" });
+    const { view: phView, cx: phCx } = mountView("keep-project-home", {});
+    let phTree = phView.render(phCx);
+    assert.ok(
+      collectIds(phTree).includes("ph-offline-switch"),
+      "(22): offline binding renders ph-offline-switch without shifting controls"
+    );
+    clickElement(phTree, "ph-offline-switch");
+    assert.equal(
+      core.getState().ui.projectHomeBindingKey,
+      "local::/Users/tester/acme",
+      "(22): ph-offline-switch switches to online local binding"
+    );
+
+    await flushAsync();
+    phTree = phView.render(phCx);
+    clickElement(phTree, "ph-mode-worktree");
+    assert.equal(
+      core.getRememberedWorktreeMode(null, "/Users/tester/acme"),
+      "worktree",
+      "(22): ph-mode-worktree saves per-binding worktree mode"
+    );
+
+    clickElement(phView.render(phCx), "ph-trigger-base");
+    phTree = phView.render(phCx);
+    assert.ok(
+      collectIds(phTree).includes("ph-base-fetch"),
+      "(22): ph-trigger-base opens base branch popover with fetch button"
+    );
+    clickElement(phTree, "ph-base-fetch");
+    await flushAsync();
+    assert.ok(
+      phRpcCalls.some((c) => c.method === "git.fetch"),
+      "(22): ph-base-fetch invokes git.fetch RPC"
+    );
+
+    clickElement(phView.render(phCx), "ph-base-origin/main");
+    phView.branchInput.set_value("feat/ph-launch");
+    clickElement(phView.render(phCx), "ph-cta-start");
+    await flushAsync();
+    const prepCall = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
+    assert.ok(prepCall, "(22): ph-cta-start invokes workspace.prepare_thread");
+    assert.equal(
+      prepCall.params?.base_ref,
+      "refs/remotes/origin/main",
+      "(22): Project Home passes full ref for explicit pick"
+    );
+
+    // Existing checked-out worktree attaches in worktree folder instead of rejecting
+    core.openProjectHome(acmeProj.projectId, { bindingKey: "local::/Users/tester/acme" });
+    phRpcCalls.length = 0;
+    phView.branchInput.set_value("feat/existing");
+    clickElement(phView.render(phCx), "ph-cta-start");
+    await flushAsync();
+    const attachCall = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
+    assert.equal(attachCall?.params?.folder, "/Users/tester/acme/.worktrees/wt-1");
+    assert.equal(attachCall?.params?.worktree_mode, "local");
+
+    // Linked worktree threads belong to local::/Users/tester/acme binding (no phantom extra host)
+    const buckets = phView.projectThreadBuckets(acmeProj);
+    assert.equal(
+      buckets.hasMultiHostThreads,
+      false,
+      "(22): worktrees on local machine count as 1 host, not multi-host"
+    );
+
+    // Fixed geometry invariants across online/offline/mode switches
+    const rowH = findById(phTree, "ph-input-row")?.node?._meta?.props?.h;
+    assert.equal(rowH, 34, "(22): ph-input-row maintains fixed h=34px");
+
+    phView.close?.();
+    core.closeProjectHome();
+
+    // Legacy binding projectFilter normalizes cleanly to unified remote project in sidebar
+    const legacyBindingFilter =
+      acmeProj.memberKeys?.find((k) => k !== acmeProj.projectId) || acmeProj.bindings?.[0]?.projectKey;
+    assert.ok(legacyBindingFilter, "(22): acmeProj has a legacy member key for alias filter test");
+    core.setUi({ projectFilter: legacyBindingFilter });
+    const { view: sbFiltView, cx: sbFiltCx } = mountView("keep-sidebar", {});
+    const sbFiltText = collectText(sbFiltView.render(sbFiltCx)).join(" ");
+    assert.ok(sbFiltText.includes("API fix"), "(22): legacy binding filter key still matches unified project rows");
+    sbFiltView.close?.();
+    core.setUi({ projectFilter: null });
+
+    // toggleRightPanel(null) closes an open Files tab instead of switching to Diff
+    host.runs.length = 0;
+    host.layout.children.find((c) => c.id === "panel").hidden = false;
+    host.layout.children.find((c) => c.id === "panel").children[0].active = "files";
+    core.updateSettings({ rightPanelTab: "diff" });
+    core.toggleRightPanel(null);
+    assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "panel"));
+    host.layout.children.find((c) => c.id === "panel").hidden = true;
+    host.layout.children.find((c) => c.id === "panel").children[0].active = "diff";
+
+    // keep-new-thread renders branch BEFORE host count pill in right-hand row tags
+    const { view: ntView, cx: ntCx } = mountView("keep-new-thread", {});
+    const ntTree = ntView.render(ntCx);
+    const acmeRow =
+      findById(ntTree, `nt-pr-${acmeProj.projectId}`)?.node ||
+      findById(ntTree, `nt-pr-${acmeProj.memberKeys[0]}`)?.node ||
+      findById(ntTree, `nt-pr-${acmeProj.bindings[0].projectKey}`)?.node;
+    assert.ok(acmeRow, "(22): keep-new-thread renders acme project row");
+    const rowTexts = collectText(acmeRow).join(" | ");
+    const brPos = rowTexts.indexOf("main");
+    const hostPos = Math.max(rowTexts.indexOf("hosts"), rowTexts.indexOf("호스트"));
+    assert.ok(brPos >= 0 && hostPos > brPos, `(22): keep-new-thread places git branch before host badge (${rowTexts})`);
+    ntView.close?.();
+
+    console.log(
+      "PASS (22): keep-project-home (multi-machine, offline recovery, fetch, base_ref, 0 leaks) & keep-new-thread branch-first order"
+    );
+  } finally {
+    core.closeProjectHome();
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = origWs;
+    host.rpcHandler = origRpcHandler;
     host.spaces = savedSpaces;
     host.panes = savedPanes;
     host.focused = savedFocused;

@@ -8,6 +8,13 @@ import {
   I,
   UI,
   getSettings,
+  updateSettings,
+  getAllProjects,
+  findUnifiedProjectByKey,
+  openProjectHome,
+  bindingPrefKey,
+  isMachineOnline,
+  getRememberedBrowsePath,
   getMachineSettings,
   hasMachineOverride,
   isMacPlatform,
@@ -88,6 +95,7 @@ export default class KeepNewProject extends View {
   scanning!: boolean;
   error!: string | null;
   cloneBase!: string;
+  fallbackNotice!: string | null;
   browser!: FolderBrowserController;
   queryInput!: InputState;
   handle!: FocusHandle;
@@ -111,8 +119,21 @@ export default class KeepNewProject extends View {
       >["fields"],
     });
     this._submitting = false;
-    this.machine = p.machine || null;
-    this.openTabNow = Boolean(p.openTabNow);
+    const s = getSettings();
+    if (p.machine !== undefined) {
+      this.machine = p.machine || null;
+      this.fallbackNotice = null;
+    } else {
+      const remHost = s.lastAddProjectMachine ?? null;
+      if (remHost && !isMachineOnline(remHost)) {
+        this.machine = null;
+        this.fallbackNotice = t("newProject.offlineHostFallback");
+      } else {
+        this.machine = remHost;
+        this.fallbackNotice = null;
+      }
+    }
+    this.openTabNow = p.openTabNow !== undefined ? Boolean(p.openTabNow) : s.addProjectOpenHome !== false;
     this.browsing = Boolean(p.openBrowser);
     this.query = "";
     this.selectedIdx = 0;
@@ -234,6 +255,8 @@ export default class KeepNewProject extends View {
     this.selectedIdx = 0;
     this.discoveredRepos = [];
     this.cloneBase = "";
+    this.fallbackNotice = null;
+    updateSettings({ lastAddProjectMachine: next });
     this.queryInput.focus();
     cx.notify();
     if (!checking()) {
@@ -253,18 +276,25 @@ export default class KeepNewProject extends View {
     if (!folder || !isKeepLayoutActive()) return;
     const saved = registerProject({ name: name ?? undefined, folder, machine: machine ?? null });
     if (this.openTabNow) {
-      run("space.new", {
-        name: saved?.name || name || undefined,
-        folder,
-        machine: machine ?? "",
-        focus: true,
-      });
+      const bKey = bindingPrefKey(machine ?? null, folder);
+      const uProj = findUnifiedProjectByKey(bKey);
+      const opened = openProjectHome(uProj?.projectId || saved?.key || bKey, { bindingKey: bKey });
+      if (!opened) {
+        run("space.new", {
+          name: saved?.name || name || undefined,
+          folder,
+          machine: machine ?? "",
+          focus: true,
+        });
+      }
     }
     closeOverlay(props()?.overlay);
   }
 
   getBrowserStartDir(explicitFolder: string | null = null): string {
     if (explicitFolder && String(explicitFolder).trim()) return String(explicitFolder).trim();
+    const remBrowse = getRememberedBrowsePath(this.machine);
+    if (remBrowse) return remBrowse;
     const cfg = getMachineSettings(this.machine)?.projectsBaseDir?.trim() || "";
     if (!this.machine) {
       return cfg ? this.cloneBase || home() : home();
@@ -692,6 +722,21 @@ export default class KeepNewProject extends View {
           })
         )
         // 3. Borderless Zebra Repo / Action List
+        .when(Boolean(this.fallbackNotice), (el) =>
+          el.child(
+            h_flex()
+              .id("np-offline-fallback")
+              .flex_none()
+              .w_full()
+              .px(11)
+              .py(5)
+              .gap(6)
+              .bg(c.blockedSurface)
+              .items_center()
+              .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
+              .child(flexTruncateText(this.fallbackNotice!, { size: UI.fsMeta, color: c.blocked }))
+          )
+        )
         .child(
           v_flex()
             .flex_1()
@@ -710,6 +755,26 @@ export default class KeepNewProject extends View {
               items.map((item, i) => {
                 const on = i === safeIdx;
                 const badgeTxt = item.kind === "repo" ? item.branch : item.badge;
+                const existingProjects = getAllProjects();
+                const rawItemPath = item.kind === "clone" ? item.destPath : item.path;
+                const normItemPath = normalizeFolderPath(rawItemPath || "");
+                const alreadyBound = Boolean(
+                  normItemPath &&
+                    existingProjects.some(
+                      (ep) =>
+                        (ep.machine ?? null) === (this.machine ?? null) &&
+                        normalizeFolderPath(ep.folder) === normItemPath
+                    )
+                );
+                const repoLinkMatch =
+                  !alreadyBound && item.kind === "repo"
+                    ? existingProjects.find((ep) => !ep.isScratch && ep.name && ep.name === item.name) || null
+                    : null;
+                const linkBadge = alreadyBound
+                  ? t("newProject.addedLabel")
+                  : repoLinkMatch
+                    ? t("newProject.linksToProj", { name: repoLinkMatch.name })
+                    : null;
                 return h_flex()
                   .id(item.id)
                   .w_full()
@@ -779,6 +844,19 @@ export default class KeepNewProject extends View {
                       .flex_none()
                       .gap(6)
                       .items_center()
+                      .when(Boolean(linkBadge), (e2) =>
+                        e2.child(
+                          div()
+                            .px(6)
+                            .h(19)
+                            .bg(alreadyBound ? c.raised : c.accentSurface)
+                            .flex()
+                            .items_center()
+                            .text_size(UI.fsMeta)
+                            .text_color(alreadyBound ? c.dim : c.accentText)
+                            .child(linkBadge!)
+                        )
+                      )
                       .when(Boolean(badgeTxt), (e2) =>
                         e2.child(
                           zedPill(c, {
@@ -839,6 +917,7 @@ export default class KeepNewProject extends View {
                 .hover((sh) => sh.bg(c.hover))
                 .on_click((_e, c2) => {
                   this.openTabNow = !this.openTabNow;
+                  updateSettings({ addProjectOpenHome: this.openTabNow });
                   this.queryInput.focus();
                   c2.notify();
                 })
@@ -860,7 +939,7 @@ export default class KeepNewProject extends View {
                     .text_size(UI.fsControl)
                     .font_medium()
                     .text_color(this.openTabNow ? c.fg : c.muted)
-                    .child(t("newProject.openAfterAdd"))
+                    .child(t("newProject.openHomeAfterAdd"))
                 )
             )
             .child(

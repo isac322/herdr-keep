@@ -13,6 +13,7 @@ import {
   isPanelOpen,
   getPanelAnim,
   findLayoutNode,
+  getRememberedRightPanelTab,
   zedIconBtn,
 } from "../../src/keep_core.ts";
 
@@ -35,7 +36,7 @@ export default class KeepPanelHead extends View {
     const c = C();
     const lTree = layout() as Record<string, any> | null;
     const stackActive = findLayoutNode(lTree?.root || lTree, "panel-body")?.active;
-    const activeTab = stackActive || getState().ui.rightPanelTab || "diff";
+    const activeTab = stackActive || getRememberedRightPanelTab() || getState().ui.rightPanelTab || "diff";
     const panelOut = getPanelAnim() !== "open";
     const onHeadSize = (sz: Size, c2: Context): void => {
       if (!sz || sz.width <= 0) return;
