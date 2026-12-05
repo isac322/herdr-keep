@@ -4586,15 +4586,20 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
     }
 
-    // A replacement override map is never resent on its own: cached settings can be stale after a reconnect.
-    {
+    // A settings write is never resent on its own: its values were captured when it was queued, and the
+    // daemon can hold newer settings after a reconnect. Covers a composed override map and a whole rule.
+    const overrideDelta = { "proj-k": { mode: "off" } };
+    for (const [label, patch, projectOverrideDelta] of [
+      ["override map", { projectCleanupOverrides: overrideDelta }, overrideDelta],
+      ["worktreeCleanup rule", { worktreeCleanup: { mode: "custom", days: 14 } }, null],
+    ]) {
       coreOutbox.clearToast();
       const daemon = coreOutbox.getDaemonClient();
       const realRequest = daemon.request;
-      let overrideSends = 0;
+      let settingsSends = 0;
       daemon.request = function (method, params, opts) {
         if (method === "settings.update") {
-          overrideSends++;
+          settingsSends++;
           const err = new Error("Socket replaced");
           err.code = "disconnected";
           err.notSent = true;
@@ -4603,20 +4608,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         return realRequest.call(this, method, params, opts);
       };
       try {
-        const delta = { "proj-k": { mode: "off" } };
         host.shared.set("keep.rpcOutbox", [
           {
-            id: "ob-override",
+            id: "ob-settings",
             createdAt: Date.now(),
             method: "settings.update",
-            params: { patch: { projectCleanupOverrides: delta } },
+            params: { patch },
             threadKey: null,
             patch: null,
             dedupeKey: null,
             projectKey: null,
             projectPatch: null,
             projectRemove: false,
-            projectOverrideDelta: delta,
+            projectOverrideDelta,
           },
         ]);
         await coreOutbox.flushDaemonRpcOutbox();
@@ -4624,9 +4628,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       } finally {
         daemon.request = realRequest;
       }
-      assert.equal(overrideSends, 1, "an unsent override map is not resent automatically");
-      assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "the unsent override map leaves the outbox");
-      assert.equal(coreOutbox.getState().ui.toast?.message, "Not sent", "the unsent override map shows Not sent");
+      assert.equal(settingsSends, 1, `an unsent ${label} is not resent automatically`);
+      assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, `the unsent ${label} leaves the outbox`);
+      assert.equal(coreOutbox.getState().ui.toast?.message, "Not sent", `the unsent ${label} shows Not sent`);
     }
 
     // A Delete whose write may have reached the daemon is not repeated locally: no space or tab is closed.

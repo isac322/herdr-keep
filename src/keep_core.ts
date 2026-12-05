@@ -2926,9 +2926,10 @@ async function dispatchOutboxEntry(
   } catch (error) {
     if (!readRpcOutbox().some((item) => item.id === entry.id)) return false;
     const err = error as MutationRpcError | null;
-    // A replacement override map is composed from cached settings, which can be stale right after a
-    // reconnect, so it is never sent again on its own: it ends as "Not sent".
-    if (rpcSocketLostBeforeSend(err) && !queued.resent && !queued.projectOverrideDelta) {
+    // A settings write carries values captured when it was queued (whole rules, a composed override map).
+    // After a reconnect the daemon may hold newer settings, so it is never sent again on its own: it ends
+    // as "Not sent" and the confirmed settings from the snapshot stay.
+    if (rpcSocketLostBeforeSend(err) && !queued.resent && !entry.method.startsWith("settings.")) {
       // The daemon never saw it: queue it again. The next flush sends it now if the socket is back, or
       // after the reconnect.
       setShared(
