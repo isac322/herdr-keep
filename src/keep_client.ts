@@ -1505,6 +1505,7 @@ export class KeepClient {
       const writeTimeoutMs = Math.min(Math.max(timeoutMs, 1000), 8000);
       try {
         return await new Promise((resolve, reject) => {
+          let timerGone = false;
           const cancelTimer = scheduleSafeTimer(
             timeoutMs,
             () => {
@@ -1528,15 +1529,17 @@ export class KeepClient {
             },
             {
               provider: this.timerProvider,
+              // No timer is left to bound the reply (the timer provider was torn down), possibly before the
+              // request was registered. The request ends here, is never written later, and is not a lost
+              // socket, so nothing resends it.
               onCancel: () => {
-                if (this._pending.has(id)) {
-                  this._pending.delete(id);
-                  this._notifyPendingWaiters();
-                  reject(new KeepClientError("disconnected", `Request ${method} cancelled on teardown`));
-                }
+                timerGone = true;
+                if (this._pending.delete(id)) this._notifyPendingWaiters();
+                reject(new KeepClientError("cancelled", `Request ${method} cancelled on teardown`));
               },
             }
           );
+          if (timerGone) return;
           this._pending.set(id, { resolve, reject, cancelTimer });
           // A request that already settled (timed out or torn down while queued) is never written later.
           const beforeWrite = (): boolean => {

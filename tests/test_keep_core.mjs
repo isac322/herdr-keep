@@ -4082,6 +4082,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   // 1. KeepClient operates with NO global setTimeout/clearTimeout/TextDecoder and decodes UTF-8 Uint8Array frames
   const rawHangIds = new Set();
+  const rawSettleTabs = [];
   const rawWsMod = {
     WebSocket: {
       connect: async () => {
@@ -4109,6 +4110,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               };
               queueMicrotask(() => pushFrame(new Uint8Array(Buffer.from(JSON.stringify(w), "utf8"))));
             } else if (msg.type === "req") {
+              if (msg.method === "thread.settle") rawSettleTabs.push(msg.params?.tab_id);
               if (rawHangIds.has(msg.method)) return;
               let result = {};
               if (msg.method === "fs.repos") {
@@ -4193,6 +4195,27 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "KeepClient.request triggers KeepClientError('timeout') via timerProvider.sleep"
   );
   rawHangIds.delete("fs.stat");
+
+  // A request whose timer provider is gone ends as "cancelled" at once: it is never written, never hangs
+  // without a deadline, and is not mistaken for a lost socket.
+  const liveProvider = qjsClient.timerProvider;
+  qjsClient.timerProvider = {
+    sleep: () => {
+      throw new Error("mod closed");
+    },
+  };
+  rawHangIds.add("thread.settle");
+  const goneErr = await Promise.race([
+    qjsClient.request("thread.settle", { tab_id: "tb-gone" }).catch((err) => err),
+    new Promise((r) => setTimeout(() => r("hung"), 500)),
+  ]);
+  qjsClient.timerProvider = liveProvider;
+  rawHangIds.delete("thread.settle");
+  assert.equal(goneErr?.code, "cancelled", "a request with no timer left is cancelled, not left hanging");
+  assert.equal(goneErr?.notSent, true, "a cancelled request never reached write()");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(rawSettleTabs.filter((tab) => tab === "tb-gone").length, 0, "a cancelled request is never written");
+  assert.equal(qjsClient.isBusy(), false, "a cancelled request leaves the client idle");
   await qjsClient.disconnect({ keepReconnectFalse: true });
 
   // 2. showToast/clearToast & bindModTimerContext auto-expiry in no-timer coreQjs

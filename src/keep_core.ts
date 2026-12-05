@@ -2842,10 +2842,13 @@ function rpcNotWritten(err: MutationRpcError | null): boolean {
 }
 
 /** The socket was lost before the frame left this client, so the daemon has not seen it and sending it
- * again over a fresh socket cannot run it twice. A hub that could not reach the peer (`not_sent`) and a
- * deadline that passed while the frame waited (a busy slot or write queue) stay "Not sent". */
+ * again over a fresh socket cannot run it twice. A hub that could not reach the peer (`not_sent`), a
+ * deadline that passed while the frame waited (a busy slot or write queue), and a request cancelled
+ * because its timer was torn down stay "Not sent". */
 function rpcSocketLostBeforeSend(err: MutationRpcError | null): boolean {
-  return err?.notSent === true && err?.details?.not_sent !== true && err?.code !== "timeout";
+  return (
+    err?.notSent === true && err?.details?.not_sent !== true && err?.code !== "timeout" && err?.code !== "cancelled"
+  );
 }
 
 function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
