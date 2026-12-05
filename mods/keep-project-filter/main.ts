@@ -13,6 +13,7 @@ import {
   getSettings,
   setUi,
   getAllProjects,
+  openProjectHome,
   markPopupOpened,
   markPopupClosed,
   closePopupAction,
@@ -231,23 +232,38 @@ export default class KeepProjectFilter extends View {
                         .gap(3)
                         .when(isSel, (el) => el.child(svg(I("check")).w(13).h(13).text_color(c.done)))
                         .when(!isScratchProj, (el) =>
-                          el.child(
-                            zedIconBtn(c, {
-                              id: menuTriggerId,
-                              icon: "more-vertical",
-                              tip: t("sidebar.projectMenuTip"),
-                              size: 22,
-                              iconSize: 13,
-                              quiet: true,
-                              onMouseDown: (ev) => {
-                                this._menuBounds = captureAnchorBounds(ev);
-                              },
-                              onClick: (ev) => {
-                                openProjMenu(ev, this._menuBounds);
-                                this._menuBounds = null;
-                              },
-                            })
-                          )
+                          el
+                            .child(
+                              zedIconBtn(c, {
+                                id: `pf-home-${p.key}`,
+                                icon: "home",
+                                tip: t("projectHome.openTip"),
+                                size: 22,
+                                iconSize: 12,
+                                quiet: true,
+                                onClick: () => {
+                                  openProjectHome(p.persistedKey || p.key);
+                                  closePopupAction(props());
+                                },
+                              })
+                            )
+                            .child(
+                              zedIconBtn(c, {
+                                id: menuTriggerId,
+                                icon: "more-vertical",
+                                tip: t("sidebar.projectMenuTip"),
+                                size: 22,
+                                iconSize: 13,
+                                quiet: true,
+                                onMouseDown: (ev) => {
+                                  this._menuBounds = captureAnchorBounds(ev);
+                                },
+                                onClick: (ev) => {
+                                  openProjMenu(ev, this._menuBounds);
+                                  this._menuBounds = null;
+                                },
+                              })
+                            )
                         )
                     ),
                 });

@@ -295,6 +295,7 @@ impl WireCodec for V1Codec {
                 folder: opt_str(&params, &["folder"]).unwrap_or_default(),
                 worktree_mode: opt_str(&params, &["worktree_mode", "worktreeMode"]),
                 branch_name: opt_str(&params, &["branch_name", "branchName"]),
+                base_ref: opt_str(&params, &["base_ref", "baseRef"]),
                 is_scratch: opt_bool(&params, &["is_scratch", "isScratch"]).unwrap_or(false),
                 agent: opt_str(&params, &["agent", "agentKind"]),
                 name: opt_str(&params, &["name"]),
@@ -649,15 +650,20 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
             folder,
             worktree_mode,
             branch_name,
+            base_ref,
             is_scratch,
             agent,
             name,
             prompt_text,
             ..
-        } => (
-            "workspace.prepare_thread".into(),
-            json!({ "folder": folder, "worktree_mode": worktree_mode, "branch_name": branch_name, "is_scratch": is_scratch, "agent": agent, "name": name, "prompt_text": prompt_text }),
-        ),
+        } => {
+            let mut p = json!({ "folder": folder, "worktree_mode": worktree_mode, "branch_name": branch_name, "is_scratch": is_scratch, "agent": agent, "name": name, "prompt_text": prompt_text });
+            if let Some(br) = base_ref {
+                p["base_ref"] = json!(br);
+            }
+            ("workspace.prepare_thread".into(), p)
+        }
+        DomainRequest::GitFetch { folder, .. } => ("git.fetch".into(), json!({ "folder": folder })),
         DomainRequest::GitRefresh { folders, force, .. } => (
             "git.refresh".into(),
             json!({ "folders": folders, "force": force }),

@@ -3,7 +3,6 @@ import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, spaces, focused, knownAgents, home, checking } from "herdr";
 import type { SpaceInfo } from "herdr";
-import type { KeepCx, ProjectMeta, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
   I,
@@ -14,6 +13,16 @@ import {
   renderProjectIcon,
   getState,
   getAllProjects,
+  getUnifiedProjects,
+  findUnifiedProjectByKey,
+  getDefaultOnlineBinding,
+  isMachineOnline,
+  getRememberedLastAgent,
+  getRememberedWorktreeMode,
+  setRememberedWorktreeMode,
+  setRememberedProjectMachine,
+  getRememberedScratchMachine,
+  setRememberedScratchMachine,
   createNewThread,
   refreshGitInfo,
   listMachineBranches,
@@ -36,7 +45,10 @@ import {
   anyInputFocused,
   flexTruncateText,
   t,
+  type UnifiedBinding,
+  type UnifiedProject,
 } from "../../src/keep_core.ts";
+import type { KeepCx, ProjectMeta, ViewScope } from "../../src/keep_types.ts";
 
 const AGENT_CHOICES = ["claude", "codex", "omp", "omo", "agy", "shell"];
 
@@ -46,6 +58,9 @@ type NewThreadTargetItem = ProjectMeta & {
   isScratch: boolean;
   machine?: string | null;
   folder?: string;
+  bindings?: UnifiedBinding[];
+  memberKeys?: string[];
+  remote?: { forge: string; slug: string; url: string } | null;
 };
 
 export default class KeepNewThread extends View {
@@ -59,11 +74,16 @@ export default class KeepNewThread extends View {
   error!: string | null;
   query!: string;
   showAgents!: boolean;
+  showMachines!: boolean;
+  showBasePicker!: boolean;
   installedMap!: Record<string, boolean>;
   agent!: string;
   worktreeMode!: string;
+  baseRef!: string | null;
+  defaultBranch!: string | null;
   isScratch!: boolean;
   selectedProjKey!: string;
+  selectedBindingKey!: string | null;
   spaceId!: string | null;
   machine!: string | null;
   folder!: string;
@@ -82,28 +102,32 @@ export default class KeepNewThread extends View {
     this.error = null;
     this.query = "";
     this.showAgents = false;
+    this.showMachines = false;
+    this.showBasePicker = false;
+    this.baseRef = null;
+    this.defaultBranch = null;
+    this.selectedBindingKey = null;
     this.installedMap = {};
 
-    const st = getState();
     const p = props() || {};
-    const savedAgent = p.agent || st.ui?.lastAgent || "claude";
+    const savedAgent = p.agent || getRememberedLastAgent() || "claude";
     this.agent = AGENT_CHOICES.includes(savedAgent) ? savedAgent : "claude";
     this.worktreeMode = "local";
 
-    const projects = getAllProjects().filter((pr) => !pr.isScratch && pr.key !== SCRATCH_PROJECT_KEY);
+    const unified = getUnifiedProjects().filter((up) => !up.isScratch && up.projectId !== SCRATCH_PROJECT_KEY);
     const curFocus = focused();
     const curSpace =
       spaces().find((s) => s.id === (p.projectSpaceId || curFocus?.space)) || spaces().find((s) => s.active) || null;
-    const matchedProj = p.isScratch
+    const matchedUnified = p.isScratch
       ? null
-      : (p.projectKey ? projects.find((pr) => pr.key === p.projectKey) : null) ||
-        (p.projectSpaceId ? projects.find((pr) => (pr.spaceIds || []).includes(p.projectSpaceId)) : null) ||
-        (curSpace ? projects.find((pr) => (pr.spaceIds || []).includes(curSpace.id)) : null) ||
-        projects[0] ||
+      : (p.projectKey ? findUnifiedProjectByKey(p.projectKey) : null) ||
+        (p.projectSpaceId ? unified.find((up) => up.spaceIds.includes(p.projectSpaceId)) : null) ||
+        (curSpace ? unified.find((up) => up.spaceIds.includes(curSpace.id)) : null) ||
+        unified[0] ||
         null;
 
-    this.applyTarget(matchedProj, {
-      forceScratch: Boolean(p.isScratch) || !matchedProj,
+    this.applyTarget(matchedUnified, {
+      forceScratch: Boolean(p.isScratch) || !matchedUnified,
       spaceId: p.projectSpaceId,
       machine: p.machine,
       folder: p.folder,
@@ -156,7 +180,7 @@ export default class KeepNewThread extends View {
   }
 
   applyTarget(
-    proj: ProjectMeta | null,
+    target: UnifiedProject | NewThreadTargetItem | ProjectMeta | null,
     {
       forceScratch = false,
       spaceId = undefined,
@@ -171,26 +195,93 @@ export default class KeepNewThread extends View {
       curSpace?: SpaceInfo | null;
     } = {}
   ): void {
-    const isScr = Boolean(forceScratch || !proj || proj.isScratch || proj.key === SCRATCH_PROJECT_KEY);
+    const uProj: UnifiedProject | null =
+      target && "bindings" in target && Array.isArray(target.bindings)
+        ? (target as UnifiedProject)
+        : target && !forceScratch
+          ? findUnifiedProjectByKey((target as any).projectId || (target as any).key)
+          : null;
+    const isScr = Boolean(
+      forceScratch ||
+        !target ||
+        target.isScratch ||
+        (uProj && (uProj.isScratch || uProj.projectId === SCRATCH_PROJECT_KEY)) ||
+        (target as any).key === SCRATCH_PROJECT_KEY
+    );
     this.isScratch = isScr;
-    this.selectedProjKey = isScr || !proj ? SCRATCH_PROJECT_KEY : proj.key;
-    this.spaceId = isScr || !proj ? null : spaceId || proj.spaceIds?.[0] || null;
-    this.machine =
-      machine !== undefined ? machine || null : isScr || !proj ? null : (proj.machine ?? curSpace?.machine ?? null);
-    this.folder = isScr || !proj ? "" : folder || proj.folder || curSpace?.folder || (this.machine ? "~" : home());
-    this.worktreeMode = "local";
+    this.showMachines = false;
+    this.showBasePicker = false;
     this.branches = [];
     this.branchesLoading = false;
 
-    const st = getState();
-    const cachedGit =
-      !isScr && this.folder
-        ? st.gitCache?.[locKey(this.machine, this.folder)] ||
-          st.gitCache?.[this.folder] ||
-          (proj?.root ? st.gitCache?.[locKey(this.machine, proj.root)] || st.gitCache?.[proj.root] : null) ||
-          null
+    if (isScr || !target) {
+      this.selectedProjKey = SCRATCH_PROJECT_KEY;
+      this.selectedBindingKey = null;
+      this.spaceId = null;
+      this.machine = machine !== undefined ? machine || null : getRememberedScratchMachine();
+      this.folder = "";
+      this.worktreeMode = "local";
+      this.baseRef = null;
+      this.defaultBranch = null;
+      this.isGit = false;
+      return;
+    }
+
+    const explicitBinding =
+      uProj && (machine !== undefined || folder !== undefined)
+        ? uProj.bindings.find(
+            (b) =>
+              (machine === undefined || (b.machine ?? null) === (machine || null)) && (!folder || b.folder === folder)
+          ) || null
         : null;
-    this.isGit = Boolean(cachedGit?.isGit || proj?.commonDir);
+    const activeBinding = explicitBinding || (uProj ? getDefaultOnlineBinding(uProj) : null);
+
+    this.selectedProjKey = uProj?.projectId || (target as any).key;
+    this.selectedBindingKey = activeBinding?.bindingKey || null;
+    this.spaceId = spaceId || activeBinding?.spaceIds?.[0] || target.spaceIds?.[0] || null;
+    this.machine =
+      machine !== undefined
+        ? machine || null
+        : activeBinding
+          ? activeBinding.machine
+          : ((target as any).machine ?? curSpace?.machine ?? null);
+    this.folder =
+      folder || activeBinding?.folder || (target as any).folder || curSpace?.folder || (this.machine ? "~" : home());
+
+    const st = getState();
+    const cachedGit = this.folder
+      ? st.gitCache?.[locKey(this.machine, this.folder)] ||
+        st.gitCache?.[this.folder] ||
+        (activeBinding?.root || (target as any).root
+          ? st.gitCache?.[locKey(this.machine, activeBinding?.root || (target as any).root)] ||
+            st.gitCache?.[activeBinding?.root || (target as any).root]
+          : null) ||
+        null
+      : null;
+    this.isGit = Boolean(activeBinding?.isGit || cachedGit?.isGit || (target as any).commonDir);
+    this.defaultBranch = cachedGit?.defaultBranch || activeBinding?.defaultBranch || null;
+    this.baseRef = this.defaultBranch;
+    this.worktreeMode = this.isGit ? getRememberedWorktreeMode(this.machine, this.folder) : "local";
+  }
+
+  applyBindingForProject(projKey: string, binding: UnifiedBinding, cx: KeepCx | null = null): void {
+    this.selectedBindingKey = binding.bindingKey;
+    this.machine = binding.machine ?? null;
+    this.folder = binding.folder;
+    this.spaceId = binding.spaceIds?.[0] || null;
+    this.isGit = Boolean(binding.isGit);
+    this.defaultBranch = binding.defaultBranch || null;
+    this.baseRef = this.defaultBranch;
+    this.worktreeMode = this.isGit ? getRememberedWorktreeMode(this.machine, this.folder) : "local";
+    this.branches = [];
+    this.branchesLoading = false;
+    this.showMachines = false;
+    this.showBasePicker = false;
+    if (binding.online) {
+      setRememberedProjectMachine(projKey, binding.bindingKey);
+    }
+    cx?.notify?.();
+    this.refreshAsync(cx);
   }
 
   refreshAsync(_cx: KeepCx | null): void {
@@ -274,13 +365,39 @@ export default class KeepNewThread extends View {
     if (this._closed || bGen !== this._branchGen) return;
     this.branchesLoading = false;
     this.branches = Array.isArray(brRes?.branches) ? brRes.branches : [];
+    const upDef = brRes?.upstreamDefault || brRes?.defaultBranch || null;
+    if (upDef) {
+      this.defaultBranch = upDef;
+      if (!this.baseRef) this.baseRef = upDef;
+    }
   }
 
   getTargetItems(): NewThreadTargetItem[] {
-    const all = getAllProjects();
-    const repos = all.filter((pr) => !pr.isScratch && pr.key !== SCRATCH_PROJECT_KEY);
+    const unified = getUnifiedProjects().filter((up) => !up.isScratch && up.projectId !== SCRATCH_PROJECT_KEY);
     const items: NewThreadTargetItem[] = [
-      ...repos.map((pr) => ({ ...pr, key: String(pr.key), name: String(pr.name || ""), isScratch: false })),
+      ...unified.map((up): NewThreadTargetItem => {
+        const defB = getDefaultOnlineBinding(up) || up.bindings[0];
+        return {
+          key: up.projectId,
+          persistedKey: defB?.persistedKey || null,
+          persisted: up.bindings.some((b) => b.persisted),
+          name: up.name,
+          isScratch: false,
+          machine: defB?.machine ?? null,
+          folder: defB?.folder || "",
+          root: defB?.root || "",
+          commonDir: defB?.commonDir || null,
+          color: up.color,
+          customColor: up.customColor,
+          faviconPath: up.faviconPath,
+          spaceIds: up.spaceIds,
+          updatedAt: up.updatedAt,
+          createdAt: up.createdAt,
+          bindings: up.bindings,
+          memberKeys: up.memberKeys,
+          remote: up.remote,
+        };
+      }),
       { key: SCRATCH_PROJECT_KEY, name: "No project", isScratch: true, machine: null, folder: "" },
     ];
     const q = this.query.trim().toLowerCase();
@@ -293,7 +410,10 @@ export default class KeepNewThread extends View {
       return (
         item.name.toLowerCase().includes(q) ||
         (item.machine || "").toLowerCase().includes(q) ||
-        (item.folder || "").toLowerCase().includes(q)
+        (item.folder || "").toLowerCase().includes(q) ||
+        (item.bindings || []).some(
+          (b) => (b.machine || "").toLowerCase().includes(q) || (b.folder || "").toLowerCase().includes(q)
+        )
       );
     });
   }
@@ -312,14 +432,7 @@ export default class KeepNewThread extends View {
   ): void {
     if (!item || item.key === this.selectedProjKey) return;
     if (item.isScratch) {
-      this.isScratch = true;
-      this.selectedProjKey = SCRATCH_PROJECT_KEY;
-      this.spaceId = null;
-      this.folder = "";
-      this.isGit = false;
-      this.worktreeMode = "local";
-      this.branches = [];
-      this.branchesLoading = false;
+      this.applyTarget(null, { forceScratch: true });
     } else {
       this.applyTarget(item, { forceScratch: false });
     }
@@ -331,12 +444,15 @@ export default class KeepNewThread extends View {
     this.machine = name || null;
     this.isScratch = true;
     this.selectedProjKey = SCRATCH_PROJECT_KEY;
+    this.selectedBindingKey = null;
     this.spaceId = null;
     this.folder = "";
     this.isGit = false;
     this.worktreeMode = "local";
+    this.baseRef = null;
     this.branches = [];
     this.branchesLoading = false;
+    setRememberedScratchMachine(this.machine);
     cx.notify();
     this.refreshAsync(cx);
   }
@@ -367,16 +483,29 @@ export default class KeepNewThread extends View {
     cx?.notify?.();
 
     const isScr = Boolean(matched?.isScratch);
+    const activeBinding =
+      !isScr && matched?.bindings
+        ? matched.bindings.find((b) => b.bindingKey === this.selectedBindingKey) ||
+          getDefaultOnlineBinding({ projectId: matched.key, bindings: matched.bindings } as any)
+        : null;
+    const effMachine = isScr
+      ? this.machine
+      : activeBinding
+        ? activeBinding.machine
+        : (matched?.machine ?? this.machine);
+    const effFolder = isScr ? "" : activeBinding?.folder || matched?.folder || this.folder;
+    const effSpaceId = isScr ? null : this.spaceId || activeBinding?.spaceIds?.[0] || matched?.spaceIds?.[0] || null;
     const ov = props()?.overlay;
     try {
       const res = await createNewThread({
-        projectSpaceId: isScr ? null : this.spaceId || matched?.spaceIds?.[0] || null,
+        projectSpaceId: effSpaceId,
         projectName: isScr ? "No project" : matched?.name || null,
-        machine: isScr ? this.machine : (matched?.machine ?? this.machine),
-        folder: isScr ? "" : matched?.folder || this.folder,
+        machine: effMachine,
+        folder: effFolder,
         name: "",
         worktreeMode: !isScr && this.isGit ? this.worktreeMode : "local",
         branchName: this.branchInput.value().trim(),
+        baseRef: !isScr && this.isGit && this.worktreeMode === "worktree" ? this.baseRef : null,
         agentKind: this.agent,
         isScratch: isScr,
       });
@@ -562,16 +691,34 @@ export default class KeepNewThread extends View {
                   filtered.map((item, idx) => {
                     const on = this.selectedProjKey === item.key;
                     const rowId = item.isScratch ? "nt-no-project" : `nt-pr-${item.key}`;
+                    const activeItemBinding =
+                      !item.isScratch && item.bindings
+                        ? (on ? item.bindings.find((b) => b.bindingKey === this.selectedBindingKey) : null) ||
+                          getDefaultOnlineBinding({ projectId: item.key, bindings: item.bindings } as any) ||
+                          item.bindings[0]
+                        : null;
+                    const rowMachine = activeItemBinding ? activeItemBinding.machine : item.machine;
+                    const rowFolder = activeItemBinding?.folder || item.folder;
+                    const rowRoot = activeItemBinding?.root || item.root;
                     const gi =
-                      !item.isScratch && item.folder
-                        ? st.gitCache?.[locKey(item.machine ?? null, item.folder)] ||
-                          st.gitCache?.[item.folder] ||
-                          (item.root
-                            ? st.gitCache?.[locKey(item.machine ?? null, item.root)] || st.gitCache?.[item.root]
+                      !item.isScratch && rowFolder
+                        ? st.gitCache?.[locKey(rowMachine ?? null, rowFolder)] ||
+                          st.gitCache?.[rowFolder] ||
+                          (rowRoot
+                            ? st.gitCache?.[locKey(rowMachine ?? null, rowRoot)] || st.gitCache?.[rowRoot]
                             : null) ||
                           null
                         : null;
                     const branchTxt = gi?.isGit && gi?.branch ? gi.branch : null;
+                    const multiHostEnv = machineOpts.length > 1;
+                    const isMultiBindingRow = Boolean(!item.isScratch && item.bindings && item.bindings.length > 1);
+                    const hostPillLabel = isMultiBindingRow
+                      ? t("newThread.hostsCount", { n: item.bindings!.length })
+                      : multiHostEnv && !item.isScratch
+                        ? rowMachine
+                          ? `@${rowMachine}`
+                          : t("newThread.modeLocalShort")
+                        : null;
                     const label = item.isScratch ? t("common.noProject") : item.name;
                     const rowBg = on ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000";
 
@@ -613,11 +760,6 @@ export default class KeepNewThread extends View {
                           .child(
                             flexTruncateText(label, { size: UI.fsBody, weight: "medium", color: on ? c.fg : c.muted })
                           )
-                          .when(Boolean(item.machine), (e2) =>
-                            e2.child(
-                              div().text_size(UI.fsMeta).text_color(c.accentText).flex_none().child(`@${item.machine}`)
-                            )
-                          )
                       )
                       .child(
                         h_flex()
@@ -637,6 +779,19 @@ export default class KeepNewThread extends View {
                                 .child(branchTxt)
                             )
                           )
+                          .when(Boolean(hostPillLabel), (e2) =>
+                            e2.child(
+                              div()
+                                .px(5)
+                                .h(19)
+                                .bg(rowMachine && !isMultiBindingRow ? c.accentSurface : c.raised)
+                                .flex()
+                                .items_center()
+                                .text_size(UI.fsMeta)
+                                .text_color(rowMachine && !isMultiBindingRow ? c.accentText : c.dim)
+                                .child(hostPillLabel!)
+                            )
+                          )
                           .when(item.isScratch, (e2) =>
                             e2.child(
                               div()
@@ -650,7 +805,7 @@ export default class KeepNewThread extends View {
                                 .child(t("newThread.scratchPill"))
                             )
                           )
-                          // Permanent return-key slot keeps branch/scratch tags aligned across active/inactive rows
+                          // Permanent return-key slot keeps branch & machine tags aligned across active/inactive rows
                           .child(
                             h_flex()
                               .w(18)
@@ -770,16 +925,196 @@ export default class KeepNewThread extends View {
                           )
                       )
                     )
+                    .when(
+                      !noMatches && !isScratch && Boolean(selectedItem?.bindings && selectedItem.bindings.length > 1),
+                      (el) =>
+                        el.child(
+                          div()
+                            .relative()
+                            .flex_none()
+                            .child(
+                              h_flex()
+                                .id("nt-machine-toggle")
+                                .w(120)
+                                .h(22)
+                                .px(6)
+                                .gap(5)
+                                .items_center()
+                                .justify_between()
+                                .bg(c.chrome)
+                                .cursor_pointer()
+                                .hover((sh) => sh.bg(c.hover))
+                                .on_click((_e, c2) => {
+                                  this.showMachines = !this.showMachines;
+                                  this.showBasePicker = false;
+                                  this.showAgents = false;
+                                  c2.notify();
+                                })
+                                .child(
+                                  h_flex()
+                                    .flex_1()
+                                    .min_w(0)
+                                    .gap(4)
+                                    .items_center()
+                                    .child(
+                                      svg(I(this.machine ? "server" : "monitor"))
+                                        .w(11)
+                                        .h(11)
+                                        .flex_none()
+                                        .text_color(c.muted)
+                                    )
+                                    .child(
+                                      flexTruncateText(this.machine ? `@${this.machine}` : t("common.thisComputer"), {
+                                        size: UI.fsMeta,
+                                        color: c.fg,
+                                      })
+                                    )
+                                )
+                                .child(svg(I("chevron-down")).w(10).h(10).flex_none().text_color(c.dim))
+                            )
+                            .when(this.showMachines && Boolean(selectedItem?.bindings?.length), (e2) =>
+                              e2.child(
+                                div()
+                                  .absolute()
+                                  .left(0)
+                                  .bottom(26)
+                                  .child(
+                                    zedFloatCard(c, {
+                                      id: "nt-machine-popover",
+                                      width: 210,
+                                      radius: 0,
+                                      bg: c.popover,
+                                      elevation: "popup",
+                                      child: v_flex()
+                                        .w_full()
+                                        .py(3)
+                                        .children(
+                                          (selectedItem!.bindings || []).map((bd) => {
+                                            const onB = bd.bindingKey === this.selectedBindingKey;
+                                            return h_flex()
+                                              .id(`nt-bd-${bd.bindingKey}`)
+                                              .w_full()
+                                              .h(28)
+                                              .px(9)
+                                              .gap(6)
+                                              .items_center()
+                                              .justify_between()
+                                              .bg(onB ? c.selected : "#00000000")
+                                              .cursor_pointer()
+                                              .hover((sh) => {
+                                                if (!onB) sh.bg(c.hover);
+                                              })
+                                              .on_click((_ev, c2) =>
+                                                this.applyBindingForProject(selectedItem!.key, bd, c2)
+                                              )
+                                              .child(
+                                                flexTruncateText(
+                                                  bd.machine ? `@${bd.machine}` : t("common.thisComputer"),
+                                                  {
+                                                    size: UI.fsSub,
+                                                    color: bd.online ? c.fg : c.dim,
+                                                  }
+                                                )
+                                              )
+                                              .when(!bd.online, (e3) =>
+                                                e3.child(
+                                                  div()
+                                                    .text_size(UI.fsMeta)
+                                                    .text_color(c.blocked)
+                                                    .child(t("projectHome.offline"))
+                                                )
+                                              );
+                                          })
+                                        ),
+                                    })
+                                  )
+                              )
+                            )
+                        )
+                    )
                     .when(!noMatches && worktreeAllowed && activeWorktreeMode === "worktree", (el) =>
                       el
-                        .child(svg(I("git-branch")).w(13).h(13).flex_none().text_color(c.accentText))
                         .child(
                           div()
-                            .text_size(UI.fsMeta)
-                            .font_medium()
-                            .text_color(c.muted)
+                            .relative()
                             .flex_none()
-                            .child(t("details.branch"))
+                            .child(
+                              h_flex()
+                                .id("nt-base-toggle")
+                                .h(22)
+                                .px(6)
+                                .gap(4)
+                                .items_center()
+                                .bg(c.chrome)
+                                .cursor_pointer()
+                                .hover((sh) => sh.bg(c.hover))
+                                .on_click((_e, c2) => {
+                                  this.showBasePicker = !this.showBasePicker;
+                                  this.showMachines = false;
+                                  this.showAgents = false;
+                                  c2.notify();
+                                })
+                                .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("newThread.baseFrom")))
+                                .child(
+                                  flexTruncateText(this.baseRef || this.defaultBranch || "HEAD", {
+                                    size: UI.fsMeta,
+                                    color: c.fg,
+                                    maxW: 110,
+                                  })
+                                )
+                                .child(svg(I("chevron-down")).w(10).h(10).flex_none().text_color(c.dim))
+                            )
+                            .when(this.showBasePicker, (e2) => {
+                              const opts = [
+                                ...(this.defaultBranch ? [this.defaultBranch] : []),
+                                "HEAD",
+                                ...this.branches
+                                  .map((b) => String(b?.name || ""))
+                                  .filter((n) => n && n !== this.defaultBranch && n !== "HEAD")
+                                  .slice(0, 8),
+                              ];
+                              return e2.child(
+                                div()
+                                  .absolute()
+                                  .left(0)
+                                  .bottom(26)
+                                  .child(
+                                    zedFloatCard(c, {
+                                      id: "nt-base-popover",
+                                      width: 220,
+                                      radius: 0,
+                                      bg: c.popover,
+                                      elevation: "popup",
+                                      child: v_flex()
+                                        .w_full()
+                                        .py(3)
+                                        .children(
+                                          opts.map((refName) => {
+                                            const onR = (this.baseRef || this.defaultBranch || "HEAD") === refName;
+                                            return h_flex()
+                                              .id(`nt-br-${refName}`)
+                                              .w_full()
+                                              .h(26)
+                                              .px(9)
+                                              .bg(onR ? c.selected : "#00000000")
+                                              .items_center()
+                                              .justify_between()
+                                              .cursor_pointer()
+                                              .hover((sh) => {
+                                                if (!onR) sh.bg(c.hover);
+                                              })
+                                              .on_click((_ev, c2) => {
+                                                this.baseRef = refName;
+                                                this.showBasePicker = false;
+                                                c2.notify();
+                                              })
+                                              .child(flexTruncateText(refName, { size: UI.fsMeta, color: c.fg }));
+                                          })
+                                        ),
+                                    })
+                                  )
+                              );
+                            })
                         )
                         .child(
                           Input.new(this.branchInput)
@@ -977,6 +1312,13 @@ export default class KeepNewThread extends View {
                                   })
                                   .on_click((_e, c2) => {
                                     this.worktreeMode = opt.value;
+                                    if (
+                                      !isScratch &&
+                                      this.folder &&
+                                      (opt.value === "local" || opt.value === "worktree")
+                                    ) {
+                                      setRememberedWorktreeMode(this.machine, this.folder, opt.value);
+                                    }
                                     if (opt.value === "worktree") {
                                       setInputFocusTracked(this.branchInput, true);
                                       setInputFocusTracked(this.searchInput, false);
@@ -1010,7 +1352,7 @@ export default class KeepNewThread extends View {
                         variant: "primary",
                         flush: true,
                         minW: 100,
-                        disabled: noMatches || this._submitting,
+                        disabled: noMatches || this._submitting || (!isScratch && !isMachineOnline(this.machine)),
                         onClick: (_e, c2) => this.triggerSubmit(c2),
                       })
                     )

@@ -17,6 +17,7 @@ import {
   isInputFocused,
   flexTruncateText,
   scheduleSafeTimer,
+  setRememberedBrowsePath,
 } from "./keep_core.ts";
 
 const PAGE_LIMIT = 100;
@@ -215,6 +216,9 @@ export class FolderBrowserController {
         this.cwd = resolvedCwd;
         this.cwdValid = Boolean((res as Record<string, any>).ok !== false && !res.error && resolvedCwd.trim());
         this.isGit = Boolean(res.isGit);
+        if (this.cwdValid) {
+          setRememberedBrowsePath(this.machine, this.cwd);
+        }
         this.dirs = res.dirs || [];
         this.total = Number.isFinite(res.total) ? res.total : this.dirs.length;
         this.hasMore = Boolean(res.hasMore);

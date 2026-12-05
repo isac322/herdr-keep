@@ -29,8 +29,8 @@ use crate::store::{now_ms, CachedSyncOutcome, MutationPolicy, Store, StoreMutati
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::fs_api::{
     clone_repo, detect_project_favicon, discover_repos_with_warnings, git_diff_for_dir_async,
-    list_branches, list_dirs, list_files, prepare_thread_workspace, probe_agents, read_file_text,
-    stat_path,
+    git_fetch_prune, list_branches, list_dirs, list_files, prepare_thread_workspace, probe_agents,
+    read_file_text, stat_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
@@ -2543,6 +2543,7 @@ impl Hub {
                 folder,
                 worktree_mode,
                 branch_name,
+                base_ref,
                 is_scratch,
                 agent,
                 name,
@@ -2556,6 +2557,7 @@ impl Hub {
                         &folder,
                         worktree_mode.as_deref(),
                         branch_name.as_deref(),
+                        base_ref.as_deref(),
                         is_scratch,
                         agent.as_deref(),
                         name.as_deref(),
@@ -2566,6 +2568,12 @@ impl Hub {
                 })
                 .await
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(res)
+            }
+            DomainRequest::GitFetch { folder, .. } => {
+                let res = tokio::task::spawn_blocking(move || git_fetch_prune(&folder))
+                    .await
+                    .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
                 Ok(res)
             }
             DomainRequest::GitRefresh { folders, force, .. } => {

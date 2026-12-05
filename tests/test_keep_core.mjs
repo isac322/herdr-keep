@@ -8225,3 +8225,167 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.layout = savedLayout;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Part T: Local-only prefs (items 1,2,3,5,6,7 + project/machine/worktree prefs),
+//         custom relative snooze guard, & multi-machine getUnifiedProjects
+// ---------------------------------------------------------------------------
+{
+  const origWs = host.wsMockActive;
+  const origRpcHandler = host.rpcHandler;
+  const origWrite = host.writeTextFileImpl;
+  const origRead = host.readTextFileImpl;
+  const savedSpaces = host.spaces;
+
+  const files = new Map();
+  const rpcCalls = [];
+  host.wsMockActive = true;
+  host.rpcHandler = async (method, params) => {
+    rpcCalls.push({ method, params });
+    if (method === "settings.update") return { ok: true };
+    if (method === "state.snapshot") {
+      return { local_core_id: "core-local", machines: {}, peers: [] };
+    }
+    return {};
+  };
+  host.writeTextFileImpl = async (p, content) => {
+    files.set(p, content);
+  };
+  host.readTextFileImpl = async (p) => {
+    if (files.has(p)) return files.get(p);
+    throw new Error(`ENOENT: ${p}`);
+  };
+
+  try {
+    core.setRememberedProjectMachine("proj:acme", "gpu-box::/srv/acme");
+    core.setRememberedWorktreeMode("gpu-box", "/srv/acme", "worktree");
+    core.updateSettings({
+      lastAddProjectMachine: "gpu-box",
+      addProjectOpenHome: false,
+      lastAgent: "codex",
+      rightPanelTab: "files",
+    });
+    core.toggleCollapsedProjectKey("proj:acme");
+    core.toggleShelfCollapsedLocal("settled");
+    core.setFileViewerSoftWrap(false);
+    core.setRememberedScratchMachine("devbox");
+    core.setRememberedBrowsePath("gpu-box", "/srv/acme");
+    core.setRememberedCustomSnooze("2h");
+    core.setRememberedCustomSnooze("09:30"); // clock string must be ignored
+    assert.equal(core.getRememberedCustomSnooze(), "2h", "Relative snooze duration is kept while HH:MM is ignored");
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    const localEntry = Array.from(files.entries()).find(([p]) => p.endsWith("keep-local-prefs.json"));
+    assert.ok(localEntry, "All local-only prefs flush to keep-local-prefs.json");
+    const parsed = JSON.parse(localEntry[1]);
+    assert.equal(parsed.lastMachineByProject["proj:acme"], "gpu-box::/srv/acme");
+    assert.equal(parsed.worktreeModeByBinding["gpu-box::/srv/acme"], "worktree");
+    assert.equal(parsed.lastAddProjectMachine, "gpu-box");
+    assert.equal(parsed.addProjectOpenHome, false);
+    assert.equal(parsed.lastAgent, "codex");
+    assert.deepEqual(parsed.collapsedProjectKeys, ["proj:acme"]);
+    assert.deepEqual(parsed.collapsedShelves, { snoozed: true, settled: false });
+    assert.equal(parsed.rightPanelTab, "files");
+    assert.equal(parsed.fileViewerSoftWrap, false);
+    assert.equal(parsed.lastScratchMachine, "devbox");
+    assert.equal(parsed.lastBrowsePathByMachine["gpu-box"], "/srv/acme");
+    assert.equal(parsed.lastCustomSnooze, "2h");
+
+    // Local prefs must never sync via settings.update RPC
+    const leakedToSync = rpcCalls
+      .filter((c) => c.method === "settings.update")
+      .some((c) => {
+        const patchKeys = Object.keys(c.params?.patch || {});
+        return patchKeys.some((k) =>
+          [
+            "lastMachineByProject",
+            "worktreeModeByBinding",
+            "lastAddProjectMachine",
+            "addProjectOpenHome",
+            "lastAgent",
+            "collapsedProjectKeys",
+            "collapsedShelves",
+            "rightPanelTab",
+            "fileViewerSoftWrap",
+            "lastScratchMachine",
+            "lastBrowsePathByMachine",
+            "lastCustomSnooze",
+          ].includes(k)
+        );
+      });
+    assert.equal(leakedToSync, false, "LOCAL_ONLY_PREF_KEYS never leak into settings.update RPC");
+
+    // Multi-machine getUnifiedProjects + getDefaultOnlineBinding fallback when remembered host is offline
+    const savedState = core.getState();
+    core.mutateState((d) => {
+      d.machines = {
+        ...d.machines,
+        "core-local": { core_id: "core-local", machine: null, head_seq: 1 },
+        "core-gpu": { core_id: "core-gpu", machine: "gpu-box", head_seq: 1 },
+      };
+      d.peers = [{ name: "gpu-box", core_id: "core-gpu", connected: false }];
+      d.gitCache = {
+        "local::/Users/tester/acme": {
+          isGit: true,
+          branch: "main",
+          repoIdentity: "github.com/acme/api",
+          remoteUrl: "https://github.com/acme/api.git",
+          remoteForge: "github",
+          remoteSlug: "acme/api",
+          defaultBranch: "upstream/main",
+        },
+        "gpu-box::/srv/acme": {
+          isGit: true,
+          branch: "feat/x",
+          repoIdentity: "github.com/acme/api",
+          remoteUrl: "https://github.com/acme/api.git",
+          remoteForge: "github",
+          remoteSlug: "acme/api",
+          defaultBranch: "upstream/main",
+        },
+      };
+    });
+    const fakeSpaces = [
+      { id: "sp-loc-acme", name: "acme", folder: "/Users/tester/acme", machine: null, tabs: [] },
+      { id: "gpu/sp-gpu-acme", name: "acme", folder: "/srv/acme", machine: "gpu-box", tabs: [] },
+    ];
+    const unified = core.getUnifiedProjects(core.getState(), fakeSpaces, core.getSettings());
+    const acmeUnified = unified.find((u) => u.repoIdentity === "github.com/acme/api");
+    assert.ok(acmeUnified, "getUnifiedProjects groups machines by repoIdentity");
+    assert.equal(acmeUnified.bindings.length, 2, "Unified acme project exposes 2 machine bindings");
+    core.setRememberedProjectMachine(acmeUnified.projectId, "gpu-box::/srv/acme");
+    const pickedDefault = core.getDefaultOnlineBinding(acmeUnified);
+    assert.equal(
+      pickedDefault?.bindingKey,
+      "local::/Users/tester/acme",
+      "getDefaultOnlineBinding skips offline remembered binding and chooses online local binding"
+    );
+    void savedState;
+
+    console.log(
+      "PASS Part T: local-only prefs (12 keys), custom snooze relative filter, & unified multi-machine projects"
+    );
+  } finally {
+    core.updateSettings({
+      addProjectOpenHome: true,
+      collapsedProjectKeys: [],
+      collapsedShelves: { snoozed: true, settled: true },
+      rightPanelTab: "diff",
+      fileViewerSoftWrap: true,
+      lastScratchMachine: null,
+      lastAddProjectMachine: null,
+      lastAgent: null,
+      lastCustomSnooze: "45m",
+      lastMachineByProject: {},
+      worktreeModeByBinding: {},
+      lastBrowsePathByMachine: {},
+    });
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = origWs;
+    host.rpcHandler = origRpcHandler;
+    host.writeTextFileImpl = origWrite;
+    host.readTextFileImpl = origRead;
+    host.spaces = savedSpaces;
+  }
+}

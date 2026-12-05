@@ -380,6 +380,16 @@ pub struct GitInfoRecord {
     pub ahead_count: i64,
     #[serde(default)]
     pub ahead_known: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_forge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
 }
 
 impl GitInfoRecord {
@@ -395,6 +405,11 @@ impl GitInfoRecord {
             && self.dirty == other.dirty
             && self.ahead_count == other.ahead_count
             && self.ahead_known == other.ahead_known
+            && self.repo_identity == other.repo_identity
+            && self.remote_url == other.remote_url
+            && self.remote_forge == other.remote_forge
+            && self.remote_slug == other.remote_slug
+            && self.default_branch == other.default_branch
     }
 }
 
@@ -711,10 +726,15 @@ pub enum DomainRequest {
         folder: String,
         worktree_mode: Option<String>,
         branch_name: Option<String>,
+        base_ref: Option<String>,
         is_scratch: bool,
         agent: Option<String>,
         name: Option<String>,
         prompt_text: Option<String>,
+    },
+    GitFetch {
+        target: TargetSpec,
+        folder: String,
     },
     GitRefresh {
         target: TargetSpec,
@@ -771,6 +791,7 @@ impl DomainRequest {
             | Self::FsBranches { target, .. }
             | Self::EnvProbeAgents { target }
             | Self::WorkspacePrepareThread { target, .. }
+            | Self::GitFetch { target, .. }
             | Self::GitRefresh { target, .. }
             | Self::PrList { target, .. }
             | Self::CleanupRun { target, .. } => Some(target),
@@ -815,6 +836,7 @@ impl DomainRequest {
             Self::FsBranches { .. } => "fs.branches",
             Self::EnvProbeAgents { .. } => "env.probe_agents",
             Self::WorkspacePrepareThread { .. } => "workspace.prepare_thread",
+            Self::GitFetch { .. } => "git.fetch",
             Self::GitRefresh { .. } => "git.refresh",
             Self::PrList { .. } => "pr.list",
             Self::CleanupRun { .. } => "cleanup.run",
@@ -900,6 +922,7 @@ impl DomainRequest {
             | Self::FsBranches { .. }
             | Self::EnvProbeAgents { .. }
             | Self::WorkspacePrepareThread { .. }
+            | Self::GitFetch { .. }
             | Self::GitRefresh { .. }
             | Self::PrList { .. }
             | Self::PeerRefresh => None,
@@ -935,6 +958,7 @@ impl DomainRequest {
             | Self::FsBranches { target, .. }
             | Self::EnvProbeAgents { target }
             | Self::WorkspacePrepareThread { target, .. }
+            | Self::GitFetch { target, .. }
             | Self::GitRefresh { target, .. }
             | Self::PrList { target, .. }
             | Self::CleanupRun { target, .. }

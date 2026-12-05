@@ -40,6 +40,10 @@ impl WireCodec for V2Codec {
                 target,
                 tab_id: req_str(&params, &["tab_id", "tabId"])?,
             }),
+            "git.fetch" => Ok(DomainRequest::GitFetch {
+                target,
+                folder: req_str(&params, &["folder", "cwd", "path"])?,
+            }),
             _ => V1Codec.decode_request(method, params),
         }
     }
@@ -80,6 +84,9 @@ impl WireCodec for V2Codec {
             ),
             DomainRequest::ThreadReattachChild { tab_id, .. } => {
                 ("thread.reattach_child".into(), json!({ "tab_id": tab_id }))
+            }
+            DomainRequest::GitFetch { folder, .. } => {
+                ("git.fetch".into(), json!({ "folder": folder }))
             }
             other => V1Codec.encode_request(other),
         }
@@ -128,6 +135,7 @@ impl WireCodec for V2Codec {
                     "thread.kill_child",
                     "thread.detach_child",
                     "thread.reattach_child",
+                    "git.fetch",
                 ] {
                     if !methods.iter().any(|x| x.as_str() == Some(m)) {
                         methods.push(json!(m));

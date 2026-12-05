@@ -40,6 +40,13 @@ import {
   classifyThread,
   resolveEffectiveProject,
   getAllProjects,
+  getUnifiedProjects,
+  findUnifiedProjectByKey,
+  openProjectHome,
+  isProjectCollapsedLocal,
+  toggleCollapsedProjectKey,
+  isShelfCollapsedLocal,
+  toggleShelfCollapsedLocal,
   removeProject,
   createViewScope,
   normalizeKey,
@@ -150,6 +157,8 @@ type SidebarProjectEntry = ProjectMeta & {
   spaceIds: any[];
   rows: ClassifiedThread[];
   totalThreads: number;
+  bindings?: any[];
+  isMultiMachine?: boolean;
 };
 
 type SidebarProjectGroup = SidebarProjectEntry & {
@@ -182,7 +191,12 @@ function isSectionCollapsed(
   key: string
 ): boolean {
   const map = st?.ui?.collapsedSections || {};
-  return Object.hasOwn(map, key) ? Boolean(map[key]) : DEFAULT_COLLAPSED_SHELVES.has(key);
+  if (Object.hasOwn(map, key)) return Boolean(map[key]);
+  if (key.startsWith("proj:")) return isProjectCollapsedLocal(key.slice(5));
+  if (key === "attn" || key === "working" || key === "snoozed" || key === "settled") {
+    return isShelfCollapsedLocal(key);
+  }
+  return DEFAULT_COLLAPSED_SHELVES.has(key);
 }
 
 export default class KeepSidebar extends View {
@@ -490,9 +504,15 @@ export default class KeepSidebar extends View {
   }
 
   toggleSection(key: string) {
+    const nextVal = !isSectionCollapsed(getState(), key);
+    if (key.startsWith("proj:")) {
+      toggleCollapsedProjectKey(key.slice(5));
+    } else if (key === "attn" || key === "working" || key === "snoozed" || key === "settled") {
+      toggleShelfCollapsedLocal(key);
+    }
     mutateUi((u) => {
       if (!u.collapsedSections) u.collapsedSections = {};
-      u.collapsedSections[key] = !isSectionCollapsed({ ui: u }, key);
+      u.collapsedSections[key] = nextVal;
     });
   }
 
@@ -938,7 +958,8 @@ export default class KeepSidebar extends View {
     inAttn = false,
     now = Date.now(),
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
-    inert = false
+    inert = false,
+    showHostInFolder = false
   ): Element {
     if (s.uxCompactRows && (item.isWorkingNow || item.snoozedActive || item.settled)) {
       return this.slimRow(
@@ -1381,7 +1402,8 @@ export default class KeepSidebar extends View {
     mode = "slim",
     now = Date.now(),
     /** Display-only copy (departing ghost, flight): no hover, clicks or actions. */
-    inert = false
+    inert = false,
+    showHostInFolder = false
   ): Element {
     const isSel = item.tabId === activeTabId;
     const isHov = !inert && this.hoveredRow === item.tabId;
@@ -1658,7 +1680,7 @@ export default class KeepSidebar extends View {
                   .child(
                     flexTruncateText(item.title, { size: UI.fsControl, color: mode === "settled" ? c.muted : c.fg })
                   )
-                  .when(mode !== "folder" && Boolean(item.machine), (el) =>
+                  .when((mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
                     el.child(
                       div()
                         .px(4)
@@ -1804,10 +1826,16 @@ export default class KeepSidebar extends View {
       s.showRepoFavicons !== false ? 1 : 0,
       s.boringSidebarMultilineRows ? 1 : 0,
       s.workingHysteresisMs || 0,
+      (s.collapsedProjectKeys || []).join(","),
+      JSON.stringify(s.collapsedShelves || {}),
+      st.ui?.projectHomeKey || "",
       settledLimit,
       expandedSettled ? 1 : 0,
       Object.entries(st.gitCache || {})
-        .map(([k, g]) => `${k}:${g?.branch || ""}:${g?.isWorktree ? 1 : 0}:${g?.dirty ? 1 : 0}:${g?.aheadCount || 0}`)
+        .map(
+          ([k, g]) =>
+            `${k}:${g?.branch || ""}:${g?.isWorktree ? 1 : 0}:${g?.dirty ? 1 : 0}:${g?.aheadCount || 0}:${g?.repoIdentity || ""}`
+        )
         .join(";"),
       Object.entries(st.prCache || {})
         .map(
@@ -1830,10 +1858,31 @@ export default class KeepSidebar extends View {
       const agentMap = new Map(allAgents.map((a) => [a.address, a]));
       const items: ClassifiedThread[] = [];
       const projectsMap = new Map<string, SidebarProjectEntry>();
-      for (const proj of getAllProjects(st, allSpaces, s)) {
-        projectsMap.set(proj.key, {
-          ...proj,
-          spaceIds: [...(proj.spaceIds || [])],
+      const memberToUnified = new Map<string, string>();
+      const unifiedList = getUnifiedProjects(st, allSpaces, s);
+      for (const up of unifiedList) {
+        const primaryB = up.bindings[0] || null;
+        for (const mk of up.memberKeys || [up.projectId]) {
+          memberToUnified.set(mk, up.projectId);
+        }
+        projectsMap.set(up.projectId, {
+          key: up.projectId,
+          persistedKey: primaryB?.persistedKey || null,
+          persisted: up.bindings.some((b) => b.persisted),
+          machine: up.bindings.length === 1 ? (primaryB?.machine ?? null) : null,
+          name: up.name,
+          folder: primaryB?.folder || "",
+          root: primaryB?.root || "",
+          commonDir: primaryB?.commonDir || null,
+          color: up.color,
+          customColor: up.customColor,
+          faviconPath: up.faviconPath,
+          isScratch: up.isScratch,
+          spaceIds: [...(up.spaceIds || [])],
+          bindings: up.bindings,
+          isMultiMachine: up.bindings.length > 1,
+          updatedAt: up.updatedAt,
+          createdAt: up.createdAt,
           rows: [],
           totalThreads: 0,
         });
@@ -1841,10 +1890,12 @@ export default class KeepSidebar extends View {
       for (const sp of allSpaces) {
         const gi = st.gitCache?.[locKey(sp.machine, sp.folder)] || st.gitCache?.[sp.folder] || null;
         const proj = resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
-        if (proj.isScratch && !projectsMap.has(proj.key)) {
-          projectsMap.set(proj.key, {
+        const mappedKey =
+          memberToUnified.get(proj.key) || findUnifiedProjectByKey(proj.key, st, allSpaces, s)?.projectId || proj.key;
+        if (proj.isScratch && !projectsMap.has(mappedKey)) {
+          projectsMap.set(mappedKey, {
             ...proj,
-            key: proj.key,
+            key: mappedKey,
             persisted: false,
             persistedKey: null,
             spaceIds: [sp.id],
@@ -1854,12 +1905,12 @@ export default class KeepSidebar extends View {
             totalThreads: 0,
           });
         }
-        const pEntry = projectsMap.get(proj.key);
+        const pEntry = projectsMap.get(mappedKey);
         for (const tab of sp.tabs || []) {
           if (isTabPendingDeletion(tab.id)) continue;
           const tabPanes = panesByTab.get(tab.id) || [];
           const item = classifyThread(tab, sp, st.threads[tab.id], s, st, tabPanes, termMap, now, agentMap, c);
-          item.projectKey = proj.key;
+          item.projectKey = mappedKey;
           item.projectName = pEntry?.name || proj.name;
           item.projectColor = pEntry?.color || null;
           item.projectFavicon = pEntry?.faviconPath || "";
@@ -2102,9 +2153,11 @@ export default class KeepSidebar extends View {
       }
 
       if (projectGroups.length > 0) {
+        const activeHomeKey = st.ui?.projectHomeKey || null;
         for (const pg of projectGroups) {
           const pSecKey = `proj:${pg.key}`;
           const col = secCollapsed(pSecKey);
+          const isHomeActive = Boolean(activeHomeKey && activeHomeKey === pg.key);
           const pgMenuId = `pg-menu-${pg.key}`;
           const projMenuProps = {
             mode: "project",
@@ -2133,12 +2186,14 @@ export default class KeepSidebar extends View {
             h_flex()
               .w_full()
               .h(36)
-              .px(12)
-              .bg(c.chrome)
+              .pr(12)
+              .pl(isHomeActive ? 3 : 6)
+              .border_l(isHomeActive ? 3 : 0)
+              .border_color(c.selRail)
+              .bg(isHomeActive ? c.selected : c.chrome)
               .items_center()
               .justify_between()
               .gap(4)
-              .hover((sh) => sh.bg(c.hover))
               .when(!pg.isScratch, (el) =>
                 el.on_mouse_down("right", (ev, c2) => {
                   c2?.stop_propagation?.();
@@ -2147,13 +2202,15 @@ export default class KeepSidebar extends View {
               )
               .child(
                 h_flex()
-                  .id(`pg-hdr-${pg.key}`)
-                  .flex_1()
+                  .id(`pg-chevron-${pg.key}`)
+                  .w(26)
                   .h_full()
-                  .gap(7)
+                  .flex_none()
                   .items_center()
-                  .min_w(0)
+                  .justify_center()
                   .cursor_pointer()
+                  .hover((sh) => sh.bg(c.hover))
+                  .on_mouse_down("left", (_e, c2) => c2?.stop_propagation?.())
                   .on_click(() => this.toggleSection(pSecKey))
                   .child(
                     svg(I(col ? "chevron-right" : "chevron-down"))
@@ -2162,6 +2219,25 @@ export default class KeepSidebar extends View {
                       .flex_none()
                       .text_color(c.dim)
                   )
+              )
+              .child(
+                h_flex()
+                  .id(`pg-hdr-${pg.key}`)
+                  .flex_1()
+                  .h_full()
+                  .px(4)
+                  .gap(7)
+                  .items_center()
+                  .min_w(0)
+                  .cursor_pointer()
+                  .when(!pg.isScratch, (el) => el.tooltip(t("projectHome.openTip")))
+                  .hover((sh) => {
+                    if (!isHomeActive) sh.bg(c.hover);
+                  })
+                  .on_click(() => {
+                    if (pg.isScratch) this.toggleSection(pSecKey);
+                    else openProjectHome(pg.key);
+                  })
                   .child(
                     renderProjectIcon(pg.name, {
                       isScratch: Boolean(pg.isScratch),
@@ -2171,8 +2247,14 @@ export default class KeepSidebar extends View {
                       faviconPath: pg.faviconPath,
                     })
                   )
-                  .child(flexTruncateText(pg.name, { size: UI.fsControl, weight: "medium", color: c.fg }))
-                  .when(Boolean(pg.machine), (e3) =>
+                  .child(
+                    flexTruncateText(pg.name, {
+                      size: UI.fsControl,
+                      weight: isHomeActive ? "semibold" : "medium",
+                      color: c.fg,
+                    })
+                  )
+                  .when(!pg.isMultiMachine && Boolean(pg.machine), (e3) =>
                     e3.child(
                       div()
                         .px(5)
@@ -2183,7 +2265,7 @@ export default class KeepSidebar extends View {
                         .text_size(UI.fsMeta)
                         .text_color(c.muted)
                         .flex_none()
-                        .child(pg.machine)
+                        .child(`@${pg.machine}`)
                     )
                   )
               )
@@ -2243,7 +2325,9 @@ export default class KeepSidebar extends View {
           topCursorY += 36;
           if (!col) {
             for (const item of pg.rows) {
-              groupChildren.push(this.slimRow(c, item, s, activeTabId, "folder", now));
+              groupChildren.push(
+                this.slimRow(c, item, s, activeTabId, "folder", now, false, Boolean(pg.isMultiMachine))
+              );
               topCursorY += this.slimRowHeight(item, s, "folder");
             }
             if (pg.rows.length === 0) {

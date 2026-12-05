@@ -1183,6 +1183,17 @@ const LOCAL_ONLY_PREF_KEYS = new Set([
   "confirmThreadDelete",
   "confirmTerminalClose",
   "collapsedProjectKeys",
+  "collapsedShelves",
+  "lastMachineByProject",
+  "worktreeModeByBinding",
+  "lastAddProjectMachine",
+  "addProjectOpenHome",
+  "lastAgent",
+  "rightPanelTab",
+  "fileViewerSoftWrap",
+  "lastScratchMachine",
+  "lastBrowsePathByMachine",
+  "lastCustomSnooze",
   "language",
 ]);
 
@@ -1266,6 +1277,17 @@ export const DEFAULT_SETTINGS: KeepSettings = {
   autoResumeOnUnsettle: true,
   projectOrder: [],
   collapsedProjectKeys: [],
+  collapsedShelves: { snoozed: true, settled: true },
+  lastMachineByProject: {},
+  worktreeModeByBinding: {},
+  lastAddProjectMachine: null,
+  addProjectOpenHome: true,
+  lastAgent: null,
+  rightPanelTab: "diff",
+  fileViewerSoftWrap: true,
+  lastScratchMachine: null,
+  lastBrowsePathByMachine: {},
+  lastCustomSnooze: "45m",
   prPollSeconds: 60,
   workingHysteresisMs: 2000,
   language: "system",
@@ -1294,6 +1316,15 @@ function cloneMachineSettingsMap(rawMap: Record<string, any> | null | undefined)
   return out;
 }
 
+function cloneStringMap(rawMap: Record<string, any> | null | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return out;
+  for (const [k, v] of Object.entries(rawMap)) {
+    if (typeof v === "string" && v.trim()) out[k] = v.trim();
+  }
+  return out;
+}
+
 function mergeSettings(raw: unknown): KeepSettings {
   const r = raw && typeof raw === "object" ? (raw as Record<string, any>) : null;
   const s: KeepSettings = { ...DEFAULT_SETTINGS, ...(r || {}) };
@@ -1305,6 +1336,33 @@ function mergeSettings(raw: unknown): KeepSettings {
   }
   if (!Array.isArray(s.projectOrder)) s.projectOrder = [];
   if (!Array.isArray(s.collapsedProjectKeys)) s.collapsedProjectKeys = [];
+  const rawShelves = r?.collapsedShelves && typeof r.collapsedShelves === "object" ? r.collapsedShelves : {};
+  const nextShelves: Record<string, boolean> = { snoozed: true, settled: true };
+  for (const [k, v] of Object.entries(rawShelves)) {
+    if (typeof v === "boolean") nextShelves[k] = v;
+  }
+  s.collapsedShelves = nextShelves;
+  s.lastMachineByProject = cloneStringMap(r?.lastMachineByProject);
+  const rawWtModes =
+    r?.worktreeModeByBinding && typeof r.worktreeModeByBinding === "object" ? r.worktreeModeByBinding : {};
+  const nextWtModes: Record<string, "local" | "worktree"> = {};
+  for (const [k, v] of Object.entries(rawWtModes)) {
+    if (v === "local" || v === "worktree") nextWtModes[k] = v;
+  }
+  s.worktreeModeByBinding = nextWtModes;
+  s.lastAddProjectMachine =
+    typeof r?.lastAddProjectMachine === "string" && r.lastAddProjectMachine.trim()
+      ? r.lastAddProjectMachine.trim()
+      : null;
+  s.addProjectOpenHome = r?.addProjectOpenHome !== false;
+  s.lastAgent = typeof r?.lastAgent === "string" && r.lastAgent.trim() ? r.lastAgent.trim() : null;
+  s.rightPanelTab = r?.rightPanelTab === "files" || r?.rightPanelTab === "details" ? r.rightPanelTab : "diff";
+  s.fileViewerSoftWrap = r?.fileViewerSoftWrap !== false;
+  s.lastScratchMachine =
+    typeof r?.lastScratchMachine === "string" && r.lastScratchMachine.trim() ? r.lastScratchMachine.trim() : null;
+  s.lastBrowsePathByMachine = cloneStringMap(r?.lastBrowsePathByMachine);
+  s.lastCustomSnooze =
+    typeof r?.lastCustomSnooze === "string" && r.lastCustomSnooze.trim() ? r.lastCustomSnooze.trim() : "45m";
   return s;
 }
 
@@ -1639,6 +1697,15 @@ export async function loadSettingsFromDisk(): Promise<KeepSettings> {
     ...(localPrefs && typeof localPrefs === "object" ? localPrefs : {}),
   });
   setShared("keep.settings", merged);
+  if (merged.lastAgent || merged.rightPanelTab) {
+    const curUi = getUi();
+    const uiPatch: Partial<KeepUiState> = {};
+    if (!curUi.lastAgent && merged.lastAgent) uiPatch.lastAgent = merged.lastAgent;
+    if (merged.rightPanelTab && curUi.rightPanelTab !== merged.rightPanelTab) {
+      uiPatch.rightPanelTab = merged.rightPanelTab;
+    }
+    if (Object.keys(uiPatch).length > 0) setUi(uiPatch);
+  }
   if (!localPrefs) {
     await saveLocalPrefsToDisk(merged);
   }
@@ -4633,12 +4700,187 @@ const DEFAULT_UI_STATE: KeepUiState = {
   expandedOlderSettled: false,
   collapsedSections: {},
   viewingSettledTab: null,
+  projectHomeKey: null,
+  projectHomeBindingKey: null,
+  projectHomePrevTabId: null,
   rightPanelTab: "diff",
   toast: null,
   undoStack: [],
   lastAgent: null,
   dismissedPeerAlerts: [],
 };
+
+// =========================================================================
+// Local-Only Remembered UX Preferences (`keep-local-prefs.json`)
+// =========================================================================
+
+export function bindingPrefKey(machine: string | null | undefined, folder: string | null | undefined): string {
+  const mPrefix =
+    machine && String(machine).trim() && String(machine).trim() !== "local" ? String(machine).trim() : "local";
+  const normFolder = normalizeFolderPath(folder) || "";
+  return `${mPrefix}::${normFolder}`;
+}
+
+export function isMachineOnline(machine: string | null | undefined): boolean {
+  const m = machine && String(machine).trim() && String(machine).trim() !== "local" ? String(machine).trim() : null;
+  if (!m) return true;
+  const peer = getDaemonPeers().find((p) => p?.name === m);
+  return Boolean(peer && peer.state === "connected" && !peer.protocol_mismatch);
+}
+
+export function getRememberedWorktreeMode(
+  machine: string | null | undefined,
+  folder: string | null | undefined
+): "local" | "worktree" {
+  const key = bindingPrefKey(machine, folder);
+  const mode = getSettings().worktreeModeByBinding?.[key];
+  return mode === "worktree" ? "worktree" : "local";
+}
+
+export function setRememberedWorktreeMode(
+  machine: string | null | undefined,
+  folder: string | null | undefined,
+  mode: "local" | "worktree"
+): void {
+  const key = bindingPrefKey(machine, folder);
+  if (!key || key === "local::") return;
+  const cur = cloneStringMap(getSettings().worktreeModeByBinding);
+  const nextVal: "local" | "worktree" = mode === "worktree" ? "worktree" : "local";
+  if (cur[key] === nextVal) return;
+  cur[key] = nextVal;
+  updateSettings({ worktreeModeByBinding: cur as Record<string, "local" | "worktree"> });
+}
+
+export function getRememberedProjectMachine(projectId: string | null | undefined): string | null {
+  const pid = String(projectId || "").trim();
+  if (!pid) return null;
+  const val = getSettings().lastMachineByProject?.[pid];
+  return typeof val === "string" && val.trim() ? val.trim() : null;
+}
+
+export function setRememberedProjectMachine(
+  projectId: string | null | undefined,
+  bindingKey: string | null | undefined
+): void {
+  const pid = String(projectId || "").trim();
+  const bk = String(bindingKey || "").trim();
+  if (!pid || !bk) return;
+  const cur = cloneStringMap(getSettings().lastMachineByProject);
+  if (cur[pid] === bk) return;
+  cur[pid] = bk;
+  updateSettings({ lastMachineByProject: cur });
+}
+
+export function getRememberedLastAgent(): string | null {
+  const uiAgent = getUi().lastAgent;
+  if (typeof uiAgent === "string" && uiAgent.trim()) return uiAgent.trim();
+  const diskAgent = getSettings().lastAgent;
+  return typeof diskAgent === "string" && diskAgent.trim() ? diskAgent.trim() : null;
+}
+
+export function getRememberedScratchMachine(): string | null {
+  const rem = getSettings().lastScratchMachine;
+  if (!rem) return null;
+  return isMachineOnline(rem) ? rem : null;
+}
+
+export function setRememberedScratchMachine(machine: string | null | undefined): void {
+  const nextVal =
+    machine && String(machine).trim() && String(machine).trim() !== "local" ? String(machine).trim() : null;
+  if (getSettings().lastScratchMachine === nextVal) return;
+  updateSettings({ lastScratchMachine: nextVal });
+}
+
+export function getRememberedBrowsePath(machine: string | null | undefined): string | null {
+  const mk = normalizeMachineKey(machine);
+  const val = getSettings().lastBrowsePathByMachine?.[mk];
+  return typeof val === "string" && val.trim() ? val.trim() : null;
+}
+
+export function setRememberedBrowsePath(machine: string | null | undefined, rawPath: string | null | undefined): void {
+  const mk = normalizeMachineKey(machine);
+  const clean = String(rawPath || "").trim();
+  if (!clean) return;
+  const cur = cloneStringMap(getSettings().lastBrowsePathByMachine);
+  if (cur[mk] === clean) return;
+  cur[mk] = clean;
+  updateSettings({ lastBrowsePathByMachine: cur });
+}
+
+export function isRelativeSnoozeDurationText(raw: string | null | undefined): boolean {
+  const s = String(raw || "").trim();
+  if (!s || /^(\d{1,2}):(\d{2})$/.test(s)) return false;
+  return /^(\d+(?:\.\d+)?)\s*(m|min|mins|분|h|hr|hrs|시간|d|day|days|일)?$/i.test(s);
+}
+
+export function getRememberedCustomSnooze(): string {
+  const v = getSettings().lastCustomSnooze;
+  return isRelativeSnoozeDurationText(v) ? String(v).trim() : "45m";
+}
+
+export function setRememberedCustomSnooze(raw: string | null | undefined): void {
+  const clean = String(raw || "").trim();
+  if (!isRelativeSnoozeDurationText(clean)) return;
+  if (getSettings().lastCustomSnooze === clean) return;
+  updateSettings({ lastCustomSnooze: clean });
+}
+
+export function getFileViewerSoftWrap(): boolean {
+  return getSettings().fileViewerSoftWrap !== false;
+}
+
+export function setFileViewerSoftWrap(val: boolean): void {
+  const next = Boolean(val);
+  if (getSettings().fileViewerSoftWrap === next) return;
+  updateSettings({ fileViewerSoftWrap: next });
+}
+
+export function getRememberedRightPanelTab(): "diff" | "files" | "details" {
+  const sTab = getSettings().rightPanelTab;
+  if (sTab === "files" || sTab === "details" || sTab === "diff") return sTab;
+  const uiTab = getUi().rightPanelTab;
+  return uiTab === "files" || uiTab === "details" ? uiTab : "diff";
+}
+
+export function isProjectCollapsedLocal(projectKey: string): boolean {
+  const k = String(projectKey || "").trim();
+  if (!k) return false;
+  const cols = getSettings().collapsedProjectKeys || [];
+  return cols.includes(k);
+}
+
+export function toggleCollapsedProjectKey(projectKey: string): boolean {
+  const k = String(projectKey || "").trim();
+  if (!k) return false;
+  const prev = Array.isArray(getSettings().collapsedProjectKeys) ? [...getSettings().collapsedProjectKeys] : [];
+  const idx = prev.indexOf(k);
+  let collapsed = false;
+  if (idx >= 0) {
+    prev.splice(idx, 1);
+    collapsed = false;
+  } else {
+    prev.push(k);
+    collapsed = true;
+  }
+  updateSettings({ collapsedProjectKeys: prev });
+  return collapsed;
+}
+
+export function isShelfCollapsedLocal(shelfKey: string): boolean {
+  const map = getSettings().collapsedShelves || { snoozed: true, settled: true };
+  if (Object.prototype.hasOwnProperty.call(map, shelfKey)) {
+    return Boolean(map[shelfKey]);
+  }
+  return shelfKey === "snoozed" || shelfKey === "settled";
+}
+
+export function toggleShelfCollapsedLocal(shelfKey: string): boolean {
+  const prev = { snoozed: true, settled: true, ...(getSettings().collapsedShelves || {}) };
+  const nextVal = !isShelfCollapsedLocal(shelfKey);
+  prev[shelfKey] = nextVal;
+  updateSettings({ collapsedShelves: prev });
+  return nextVal;
+}
 
 function normalizeUiState(rawUi: any): KeepUiState {
   const src = rawUi && typeof rawUi === "object" ? rawUi : {};
@@ -5546,8 +5788,9 @@ export function computeBannerModel(
     }) || null;
 
   const tabHasDormantPane = Boolean(activeFocused?.tab && paneTabHasDormant(allPanes, activeFocused.tab));
+  const homeOpen = Boolean(nextState.ui?.projectHomeKey);
   let threadBanner: BannerModel["threadBanner"] = null;
-  if (curMeta && activeFocused?.tab) {
+  if (!homeOpen && curMeta && activeFocused?.tab) {
     if (curMeta.wokeFromSnooze) {
       threadBanner = { kind: "woke", tabId: activeFocused.tab, meta: curMeta, isUnloaded: Boolean(curMeta.unloaded) };
     } else if (!tabHasDormantPane && curMeta.snoozedUntil && curMeta.snoozedUntil > now) {
@@ -6670,12 +6913,29 @@ export async function listMachineBranches(
   repoRoot: string | null;
   current: string | null;
   defaultBranch: string | null;
+  upstreamDefault: string | null;
+  repoIdentity: string | null;
+  remote: { forge: string; slug: string; url: string } | null;
+  worktrees: Array<{ path: string; branch: string }>;
   branches: any[];
   error: string | null;
 }> {
   const targetFolder = String(folder || "").trim();
+  const emptyRes = {
+    ok: false,
+    isGit: false,
+    repoRoot: null,
+    current: null,
+    defaultBranch: null,
+    upstreamDefault: null,
+    repoIdentity: null,
+    remote: null,
+    worktrees: [],
+    branches: [],
+    error: null,
+  };
   if (!targetFolder || (typeof checking === "function" && checking())) {
-    return { ok: false, isGit: false, repoRoot: null, current: null, defaultBranch: null, branches: [], error: null };
+    return emptyRes;
   }
   try {
     const res = (await sendDaemonRpc((c) => c.fsBranches(targetFolder, resolveDaemonTarget(machine)))) as Record<
@@ -6683,28 +6943,50 @@ export async function listMachineBranches(
       any
     > | null;
     if (res && typeof res === "object") {
+      const defBr = res.upstreamDefault || res.defaultBranch || null;
       return {
         ok: Boolean(res.ok),
         isGit: Boolean(res.isGit),
         repoRoot: res.repoRoot || null,
         current: res.current || null,
-        defaultBranch: res.defaultBranch || null,
+        defaultBranch: defBr,
+        upstreamDefault: defBr,
+        repoIdentity: res.repoIdentity || null,
+        remote: res.remote && typeof res.remote === "object" ? res.remote : null,
+        worktrees: Array.isArray(res.worktrees) ? res.worktrees : [],
         branches: Array.isArray(res.branches) ? res.branches : [],
         error: res.error || null,
       };
     }
   } catch (e: any) {
     return {
-      ok: false,
-      isGit: false,
-      repoRoot: null,
-      current: null,
-      defaultBranch: null,
-      branches: [],
+      ...emptyRes,
       error: formatDaemonError(e, machine),
     };
   }
-  return { ok: false, isGit: false, repoRoot: null, current: null, defaultBranch: null, branches: [], error: null };
+  return emptyRes;
+}
+
+export async function gitFetchMachine(
+  folder: string | null | undefined,
+  machine: string | null = null
+): Promise<{ ok: boolean; error?: string | null }> {
+  const targetFolder = String(folder || "").trim();
+  if (!targetFolder || (typeof checking === "function" && checking())) {
+    return { ok: false, error: null };
+  }
+  try {
+    const res = (await sendDaemonRpc((c) => c.gitFetch(targetFolder, resolveDaemonTarget(machine)))) as Record<
+      string,
+      any
+    > | null;
+    if (res && typeof res === "object") {
+      return { ok: Boolean(res.ok), error: res.error || null };
+    }
+  } catch (e: any) {
+    return { ok: false, error: formatDaemonError(e, machine) };
+  }
+  return { ok: false, error: formatDaemonError(null, machine) };
 }
 
 export async function readMachineFile(
@@ -7296,6 +7578,225 @@ export function getAllProjects(
   }
 
   return Array.from(map.values());
+}
+
+export interface UnifiedBinding {
+  bindingKey: string;
+  projectKey: string;
+  persistedKey: string | null;
+  persisted: boolean;
+  machine: string | null;
+  folder: string;
+  root: string;
+  commonDir: string | null;
+  spaceIds: string[];
+  online: boolean;
+  isGit: boolean;
+  currentBranch: string | null;
+  dirty: boolean;
+  aheadCount: number;
+  defaultBranch: string | null;
+}
+
+export interface UnifiedProject {
+  projectId: string;
+  name: string;
+  color: string | null;
+  customColor: boolean;
+  faviconPath: string;
+  isScratch: boolean;
+  repoIdentity: string | null;
+  remote: { forge: string; slug: string; url: string } | null;
+  spaceIds: string[];
+  memberKeys: string[];
+  bindings: UnifiedBinding[];
+  updatedAt: number;
+  createdAt: number;
+}
+
+function lookupProjectGitInfo(curSt: KeepState, p: ProjectMeta): Record<string, any> | null {
+  return (
+    curSt.gitCache?.[locKey(p.machine, p.folder)] ||
+    curSt.gitCache?.[p.folder] ||
+    (p.root ? curSt.gitCache?.[locKey(p.machine, p.root)] || curSt.gitCache?.[p.root] : null) ||
+    null
+  );
+}
+
+export function getUnifiedProjects(
+  st: KeepState | null = null,
+  allSpaces: any[] | null = null,
+  settings: KeepSettings | null = null
+): UnifiedProject[] {
+  const curSt = st || getState();
+  const s = settings || getSettings();
+  const groupingMode = s.sidebarProjectGroupingMode || "repository";
+  const rawProjects = getAllProjects(curSt, allSpaces, s);
+  const grouped = new Map<string, UnifiedProject>();
+
+  for (const p of rawProjects) {
+    const isScratch = Boolean(p.isScratch || p.key === SCRATCH_PROJECT_KEY);
+    const gi = isScratch ? null : lookupProjectGitInfo(curSt, p);
+    const repoIdentity = !isScratch && gi?.repoIdentity ? String(gi.repoIdentity) : null;
+    const remote =
+      !isScratch && gi?.remoteUrl && gi?.remoteSlug
+        ? {
+            forge: String(gi.remoteForge || "other"),
+            slug: String(gi.remoteSlug),
+            url: String(gi.remoteUrl),
+          }
+        : null;
+    const projectId = isScratch
+      ? SCRATCH_PROJECT_KEY
+      : groupingMode !== "separate" && repoIdentity
+        ? `remote:${repoIdentity}`
+        : p.key;
+
+    const binding: UnifiedBinding = {
+      bindingKey: isScratch ? SCRATCH_PROJECT_KEY : bindingPrefKey(p.machine ?? null, p.folder),
+      projectKey: p.key,
+      persistedKey: p.persistedKey || null,
+      persisted: Boolean(p.persisted),
+      machine: p.machine ?? null,
+      folder: p.folder || "",
+      root: p.root || p.folder || "",
+      commonDir: p.commonDir || null,
+      spaceIds: Array.isArray(p.spaceIds) ? [...p.spaceIds] : [],
+      online: isMachineOnline(p.machine ?? null),
+      isGit: Boolean(gi?.isGit || p.commonDir || gi?.commonDir),
+      currentBranch: gi?.branch || null,
+      dirty: Boolean(gi?.dirty),
+      aheadCount: Number(gi?.aheadCount || 0),
+      defaultBranch: gi?.defaultBranch || null,
+    };
+
+    const existing = grouped.get(projectId);
+    if (!existing) {
+      grouped.set(projectId, {
+        projectId,
+        name: p.name,
+        color: p.color || null,
+        customColor: Boolean(p.customColor),
+        faviconPath: p.faviconPath || "",
+        isScratch,
+        repoIdentity,
+        remote,
+        spaceIds: [...binding.spaceIds],
+        memberKeys: [p.key],
+        bindings: [binding],
+        updatedAt: p.updatedAt || 0,
+        createdAt: p.createdAt || 0,
+      });
+    } else {
+      existing.bindings.push(binding);
+      if (!existing.memberKeys.includes(p.key)) existing.memberKeys.push(p.key);
+      for (const sid of binding.spaceIds) {
+        if (!existing.spaceIds.includes(sid)) existing.spaceIds.push(sid);
+      }
+      if (!existing.remote && remote) existing.remote = remote;
+      if (!existing.color && p.color) {
+        existing.color = p.color;
+        existing.customColor = Boolean(p.customColor);
+      }
+      if (!existing.faviconPath && p.faviconPath) existing.faviconPath = p.faviconPath;
+      // Prefer local checkout's project name over remote unless already local
+      if (binding.machine == null && existing.bindings[0]?.machine != null && p.name) {
+        existing.name = p.name;
+      }
+      existing.updatedAt = Math.max(existing.updatedAt, p.updatedAt || 0);
+      if (p.createdAt) {
+        existing.createdAt = existing.createdAt ? Math.min(existing.createdAt, p.createdAt) : p.createdAt;
+      }
+    }
+  }
+
+  for (const up of grouped.values()) {
+    up.bindings.sort((a, b) => {
+      if (a.machine == null && b.machine != null) return -1;
+      if (a.machine != null && b.machine == null) return 1;
+      return String(a.machine || "").localeCompare(String(b.machine || ""));
+    });
+  }
+
+  return Array.from(grouped.values());
+}
+
+export function findUnifiedProjectByKey(
+  keyOrId: string | null | undefined,
+  st: KeepState | null = null,
+  allSpaces: any[] | null = null,
+  settings: KeepSettings | null = null
+): UnifiedProject | null {
+  const q = String(keyOrId || "").trim();
+  if (!q) return null;
+  const all = getUnifiedProjects(st, allSpaces, settings);
+  return (
+    all.find(
+      (up) =>
+        up.projectId === q ||
+        up.memberKeys.includes(q) ||
+        up.bindings.some((b) => b.bindingKey === q || b.projectKey === q || b.persistedKey === q)
+    ) || null
+  );
+}
+
+export function getDefaultOnlineBinding(
+  uProj: UnifiedProject | null | undefined,
+  _settings: KeepSettings | null = null
+): UnifiedBinding | null {
+  if (!uProj || !uProj.bindings.length) return null;
+  const remKey = getRememberedProjectMachine(uProj.projectId);
+  const rem = remKey ? uProj.bindings.find((b) => b.bindingKey === remKey || b.projectKey === remKey) || null : null;
+  if (rem && rem.online) return rem;
+  const localOnline = uProj.bindings.find((b) => b.machine == null && b.online);
+  if (localOnline) return localOnline;
+  const firstOnline = uProj.bindings.find((b) => b.online);
+  if (firstOnline) return firstOnline;
+  return rem || uProj.bindings[0];
+}
+
+export function isProjectHomeOpen(st: KeepState | null = null): boolean {
+  const ui = st?.ui || getUi();
+  return Boolean(ui.projectHomeKey);
+}
+
+export function openProjectHome(
+  keyOrId: string | null | undefined,
+  opts: { bindingKey?: string | null; prevTabId?: string | null } = {}
+): boolean {
+  const uProj = findUnifiedProjectByKey(keyOrId);
+  if (!uProj || uProj.isScratch) return false;
+  const curUi = getUi();
+  const prevTabId =
+    opts.prevTabId ??
+    (!curUi.projectHomeKey ? focused()?.tab || curUi.projectHomePrevTabId || null : curUi.projectHomePrevTabId || null);
+  const explicit = opts.bindingKey
+    ? uProj.bindings.find((b) => b.bindingKey === opts.bindingKey || b.projectKey === opts.bindingKey) || null
+    : null;
+  const binding = explicit || getDefaultOnlineBinding(uProj);
+  setUi({
+    projectHomeKey: uProj.projectId,
+    projectHomeBindingKey: binding?.bindingKey || null,
+    projectHomePrevTabId: prevTabId,
+  });
+  if (binding?.online && uProj.bindings.length > 1) {
+    setRememberedProjectMachine(uProj.projectId, binding.bindingKey);
+  }
+  run("layout.select", { stack: "work-content", child: "project-home" });
+  syncHostChrome();
+  return true;
+}
+
+export function closeProjectHome(): boolean {
+  const curUi = getUi();
+  if (!curUi.projectHomeKey) return false;
+  setUi({
+    projectHomeKey: null,
+    projectHomeBindingKey: null,
+  });
+  run("layout.select", { stack: "work-content", child: "active-tab" });
+  syncHostChrome();
+  return true;
 }
 
 export function normalizeTabId(tabId: string | null | undefined): string {
@@ -9039,6 +9540,10 @@ export async function deleteThread(
 
 export function selectThread(tabId: string): void {
   const st = getState();
+  if (st.ui?.projectHomeKey) {
+    setUi({ projectHomeKey: null, projectHomeBindingKey: null });
+    run("layout.select", { stack: "work-content", child: "active-tab" });
+  }
   const meta = st.threads[tabId];
   const nextViewing = meta?.settled ? tabId : null;
   if ((st.ui?.viewingSettledTab || null) !== nextViewing) {
@@ -9337,15 +9842,23 @@ export function syncHostChrome(
     if (bannerNeeded && bannerNode.hidden) run("layout.show", { id: "banner" });
     else if (!bannerNeeded && !bannerNode.hidden) run("layout.hide", { id: "banner" });
   }
+  const homeOpen = Boolean(nextState.ui?.projectHomeKey);
   const { tabId: activeTabId } = resolveFocusedTab(activeFocused, allSpaces);
   const subtabChildren = activeTabId ? resolveSubtabChildren(activeTabId, nextState, panesArg, termsArg) : [];
   const subTabsNeeded = Boolean(
-    subtabChildren.length > 0 || (typeof activeFocused?.shown === "string" && activeFocused.shown)
+    !homeOpen && (subtabChildren.length > 0 || (typeof activeFocused?.shown === "string" && activeFocused.shown))
   );
   const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
   if (subTabsNode) {
     if (subTabsNeeded && subTabsNode.hidden) run("layout.show", { id: "sub-tabs" });
     else if (!subTabsNeeded && !subTabsNode.hidden) run("layout.hide", { id: "sub-tabs" });
+  }
+  const workContentNode = findLayoutNode(lTree?.root || lTree, "work-content");
+  if (workContentNode) {
+    const desiredWorkChild = homeOpen ? "project-home" : "active-tab";
+    if (workContentNode.active && workContentNode.active !== desiredWorkChild) {
+      run("layout.select", { stack: "work-content", child: desiredWorkChild });
+    }
   }
 
   // Memoize host dock badge & window title updates so identical values cause 0 calls
@@ -9532,6 +10045,9 @@ export function openRightPanel(tabName: string, cx: KeepCx | Record<string, any>
     }
   }
   setUi({ rightPanelTab: tabName });
+  if (tabName === "diff" || tabName === "files" || tabName === "details") {
+    updateSettings({ rightPanelTab: tabName });
+  }
   run("layout.select", { stack: "panel-body", child: tabName });
   if (wasClosed) {
     cancelPanelAnimTimer();
@@ -9577,14 +10093,18 @@ export function closeRightPanel(cx: KeepCx | Record<string, any> | null = null):
   }
 }
 
-export function toggleRightPanel(tabName: string, cx: KeepCx | Record<string, any> | null = null): void {
+export function toggleRightPanel(tabName?: string | null, cx: KeepCx | Record<string, any> | null = null): void {
   const lTree = layout() as Record<string, any> | null | undefined;
-  const activeTab = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || getState().ui.rightPanelTab;
+  const activeTab =
+    findLayoutNode(lTree?.root || lTree, "panel-body")?.active ||
+    getRememberedRightPanelTab() ||
+    getState().ui.rightPanelTab;
+  const targetTab = tabName || activeTab || "diff";
   const open = isPanelOpen("panel");
-  if (open && activeTab === tabName && getPanelAnim() !== "closing") {
+  if (open && activeTab === targetTab && getPanelAnim() !== "closing") {
     closeRightPanel(cx);
   } else {
-    openRightPanel(tabName, cx);
+    openRightPanel(targetTab, cx);
   }
 }
 
@@ -9640,6 +10160,7 @@ export async function createNewThread({
   name,
   worktreeMode,
   branchName,
+  baseRef = null,
   agentKind,
   promptText,
   isScratch = false,
@@ -9651,6 +10172,7 @@ export async function createNewThread({
   name?: string | null;
   worktreeMode?: string | null;
   branchName?: string | null;
+  baseRef?: string | null;
   agentKind?: string | null;
   promptText?: string | null;
   isScratch?: boolean;
@@ -9672,6 +10194,7 @@ export async function createNewThread({
           folder: targetFolder,
           worktree_mode: isScratch ? null : worktreeMode,
           branch_name: branchName,
+          ...(baseRef ? { base_ref: baseRef } : {}),
           is_scratch: Boolean(isScratch),
           agent: agentKind,
           name,
@@ -9747,8 +10270,23 @@ export async function createNewThread({
     }
   }
 
-  // Remember last used agent for quick launcher defaults
-  if (agentKind) setUi({ lastAgent: agentKind });
+  // Remember last used agent, machine, and workspace isolation locally
+  if (agentKind) {
+    setUi({ lastAgent: agentKind });
+    updateSettings({ lastAgent: agentKind });
+  }
+  if (isScratch) {
+    setRememberedScratchMachine(targetMachine);
+  } else if (baseProjectFolder) {
+    if (worktreeMode === "local" || worktreeMode === "worktree") {
+      setRememberedWorktreeMode(targetMachine, baseProjectFolder, worktreeMode);
+    }
+  }
+
+  if (getUi().projectHomeKey) {
+    setUi({ projectHomeKey: null, projectHomeBindingKey: null });
+    run("layout.select", { stack: "work-content", child: "active-tab" });
+  }
 
   // Persist parent project in st.projects before opening/reusing its space
   const fallbackBaseName = baseProjectFolder
@@ -9761,6 +10299,10 @@ export async function createNewThread({
     : String(projectName || "").trim() || matchedById?.name || fallbackBaseName || "Project";
   if (!isScratch && baseProjectFolder) {
     registerProject({ name: resolvedProjectName, folder: baseProjectFolder, machine: targetMachine });
+    const uProj = findUnifiedProjectByKey(bindingPrefKey(targetMachine, baseProjectFolder));
+    if (uProj && uProj.bindings.length > 1) {
+      setRememberedProjectMachine(uProj.projectId, bindingPrefKey(targetMachine, baseProjectFolder));
+    }
   }
 
   // If project folder changed (e.g. worktree) or no target space exists, open in matching space or create one

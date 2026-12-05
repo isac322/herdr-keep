@@ -48,6 +48,7 @@
     "fs.branches",
     "env.probe_agents",
     "workspace.prepare_thread",
+    "git.fetch",
     "git.refresh",
     "pr.list",
     "cleanup.run",

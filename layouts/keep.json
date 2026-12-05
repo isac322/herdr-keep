@@ -237,33 +237,47 @@
           },
           "children": [
             {
-              "id": "active-tab",
-              "type": "block",
-              "content": {
-                "tab": "active",
-                "pane": {
-                  "gap": 4,
-                  "radius": 0,
-                  "background": "background",
-                  "lone": false,
-                  "border": {
-                    "width": 0,
-                    "color": "border"
-                  },
-                  "focus": {
-                    "width": 1,
-                    "color": "accent"
-                  },
-                  "header": {
-                    "content": {
-                      "mod": "keep-pane"
-                    },
-                    "height": 34,
-                    "position": "top",
-                    "reveal": "hover"
+              "id": "work-content",
+              "type": "stack",
+              "active": "active-tab",
+              "children": [
+                {
+                  "id": "active-tab",
+                  "type": "block",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "gap": 4,
+                      "radius": 0,
+                      "background": "background",
+                      "lone": false,
+                      "border": {
+                        "width": 0,
+                        "color": "border"
+                      },
+                      "focus": {
+                        "width": 1,
+                        "color": "accent"
+                      },
+                      "header": {
+                        "content": {
+                          "mod": "keep-pane"
+                        },
+                        "height": 34,
+                        "position": "top",
+                        "reveal": "hover"
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "project-home",
+                  "type": "block",
+                  "content": {
+                    "mod": "keep-project-home"
                   }
                 }
-              }
+              ]
             },
             {
               "id": "panel",

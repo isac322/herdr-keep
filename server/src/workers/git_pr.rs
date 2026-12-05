@@ -774,6 +774,7 @@ impl GitPrWorker {
                         dirty: false,
                         ahead_count: 0,
                         ahead_known: false,
+                        ..Default::default()
                     };
                     return match store.upsert_git_cache_if_changed_with_bus(
                         core_id,
@@ -901,6 +902,23 @@ impl GitPrWorker {
                 }
             }
 
+            let root_for_meta = root.clone();
+            let (remote_meta, default_branch) = {
+                let _permit = self.sem.acquire().await.ok()?;
+                tokio::task::spawn_blocking(move || {
+                    let p = Path::new(&root_for_meta);
+                    let meta = crate::workers::fs_api::resolve_repo_remote_metadata(p);
+                    let def = crate::workers::fs_api::resolve_upstream_default_branch(p);
+                    (meta, def)
+                })
+                .await
+                .unwrap_or((None, None))
+            };
+            let (repo_identity, remote_forge, remote_slug, remote_url) = match remote_meta {
+                Some((id, forge, slug, url)) => (Some(id), Some(forge), Some(slug), Some(url)),
+                None => (None, None, None, None),
+            };
+
             let checked_at = now_ms();
             self.ensure_watching(&common_dir).await;
 
@@ -917,6 +935,11 @@ impl GitPrWorker {
                 dirty,
                 ahead_count,
                 ahead_known,
+                repo_identity,
+                remote_url,
+                remote_forge,
+                remote_slug,
+                default_branch,
             };
             match store.upsert_git_cache_if_changed_with_bus(core_id, &rec, Some(events)) {
                 Ok((eff, changed, _)) => {

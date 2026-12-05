@@ -99,7 +99,7 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
   - Alert **`banner`** (`40px`, `keep-banner`, hidden unless triggered): shows `daemon.offline`, schema mismatch (`server_too_old` / `client_too_old`), remote `herdr-keepd` `not_installed` alerts (with **Refresh** and **Machines** buttons), or active-thread **Snoozed** / **Settled** / **Woke** banners.
   - Sub-agent bar **`sub-tabs`** (`34px`, `keep-subtabs`, hidden unless the focused thread has child agents or is viewing a sub-agent): pinned `Main` tab + horizontal scrollable child tabs showing status dot and inline distinct branch/cross-project context, hover-revealed `↗` detach and stop controls, overflow `+N` / step controls, and switching via native `terminal.show`.
   - Main **`work-body`** split row (`padding: 0`, `gap: 0`):
-    - **`active-tab`**: hosts the active terminal panes (`gap: 4`, `radius: 6`, `focus` border `1px` `accent`, hover `pane` header `34px`) or **`keep-dormant`** placeholder when an idle/settled thread's PTY was unloaded cleanly.
+    - **`work-content`** stack (`active: "active-tab"`): switches between **`active-tab`** (hosting active terminal panes with `gap: 4`, `radius: 0`, `focus` border `1px` `accent`, hover `keep-pane` header `34px`, or **`keep-dormant`** placeholder) and **`project-home`** (**`keep-project-home`**, vertical-centered thread launcher + multi-machine project view).
     - Collapsible right **`panel`** (`436px` default, `min: 300`, `max: 840`, hidden by default): **`panel-head`** (`42px`) switching a stack between **`keep-diff`** (Changes), **`keep-files`**, and **`keep-details`**.
 
 ## How it behaves
@@ -115,8 +115,8 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 ## Built from
 
 - **Layout & Themes**: `layouts/keep.json`, `themes/keep.json`, `themes/keep-light.json`, `manifest.json`.
-- **Mods (20 total)**:
-  - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-subtabs`, `keep-banner`, `keep-toast`, `keep-dormant` (`focusable: true`), `keep-pane`, `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`.
+- **Mods (21 total)**:
+  - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-subtabs`, `keep-banner`, `keep-toast`, `keep-project-home` (`focusable: true`), `keep-dormant` (`focusable: true`), `keep-pane`, `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`.
   - Popups/dialogs: `keep-snooze`, `keep-project-filter`, `keep-context-menu`, `keep-new-thread`, `keep-new-project`, `keep-settings`, `keep-prs`, `keep-confirm`.
 - **Shared TypeScript SDK & Localization**: `src/keep_client.ts` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 2`), `src/keep_core.ts`, `src/keep_i18n.ts` (EN/KO), `src/keep_folder_browser.ts`, `src/icons/`.
 - **Sidecar Daemon & Hooks**: `server/` (`herdr-keepd` Rust binary, SQLite WAL `state.db`, `git_pr`/`fs_api`/`reconciler`/`scheduler`/`sessions` workers, `hub.rs` SSH peer manager), `agent-hooks/claude-plugin/`, `config/programs.keep.json`, `config/keys.{macos,linux}.json`, `bin/herdr-hook-json.sh`.

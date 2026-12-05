@@ -43,6 +43,12 @@ import {
   buildShortcutMap,
   openExternalUrl,
   openNewThreadDialog,
+  openPrsDialog,
+  openProjectHome,
+  closeProjectHome,
+  isProjectHomeOpen,
+  findUnifiedProjectByKey,
+  getRememberedRightPanelTab,
   capturePopupTriggerPress,
   toggleAnchoredPopup,
   closeActivePopup,
@@ -126,6 +132,10 @@ export default class KeepHeader extends View {
         this._asyncCx = c2;
         await loadSettingsFromDisk();
         if (isClosed()) return;
+        const savedTab = getRememberedRightPanelTab();
+        if (savedTab && savedTab !== "diff") {
+          run("layout.select", { stack: "panel-body", child: savedTab });
+        }
         startDaemonSync(c2);
         c2.notify();
         await refreshLocalHostLabel();
@@ -141,7 +151,7 @@ export default class KeepHeader extends View {
             toggleLeftSidebar(cCmd);
             cCmd.notify();
           } else if (cmd === "toggle_panel") {
-            toggleRightPanel(getState().ui.rightPanelTab || "diff", cCmd);
+            toggleRightPanel(getRememberedRightPanelTab(), cCmd);
           } else if (cmd === "flush_outbox") {
             flushDaemonRpcOutbox(cCmd).catch(() => {});
           } else if (cmd === "flush_actions") {
@@ -318,6 +328,8 @@ export default class KeepHeader extends View {
         resolvedFocusTabId,
         f?.shown || "",
         w?.active !== false ? "active" : "inactive",
+        st.ui?.projectHomeKey || "",
+        st.ui?.projectHomeBindingKey || "",
         subTabsNode ? (subTabsNode.hidden ? "1" : "0") : "none",
         bannerNode ? (bannerNode.hidden ? "1" : "0") : "none",
         fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
@@ -446,6 +458,114 @@ export default class KeepHeader extends View {
     const compactXs = this.headerBucket === "xs";
     const compactSm = this.headerBucket === "sm" || compactXs;
 
+    if (isProjectHomeOpen(st)) {
+      const homeProj = findUnifiedProjectByKey(st.ui.projectHomeKey, st, allSpaces, s);
+      const prevTabId = st.ui.projectHomePrevTabId || null;
+      const prevMeta = prevTabId ? st.threads?.[prevTabId] : null;
+      const prevTabObj = prevTabId ? allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.id === prevTabId) : null;
+      const backLabel = prevMeta?.title || prevTabObj?.name || t("projectHome.backToThread");
+      const hasBackTarget = Boolean(prevTabId && (prevTabObj || prevMeta));
+      const projPrCount = homeProj
+        ? Object.values(st.prCache || {}).filter(
+            (pr) =>
+              pr &&
+              !pr.none &&
+              String(pr.state || "").toUpperCase() === "OPEN" &&
+              homeProj.bindings.some((b) => b.root && pr.root === b.root)
+          ).length
+        : 0;
+      return h_flex()
+        .id("keep-header-root")
+        .size_full()
+        .pl(padL)
+        .pr(12)
+        .items_center()
+        .justify_between()
+        .gap(10)
+        .overflow_hidden()
+        .on_size_change(onHdrSize)
+        .bg(c.canvas)
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .flex_1()
+            .min_w(0)
+            .when(sideHidden, (el) =>
+              el.child(
+                zedIconBtn(c, {
+                  id: "hdr-show-sidebar",
+                  icon: "sidebar",
+                  tip: tipWithKey(t("header.showSidebar"), "keep-header.toggle_sidebar"),
+                  quiet,
+                  onClick: (_e, cx) => toggleLeftSidebar(cx),
+                })
+              )
+            )
+            .when(hasBackTarget, (el) =>
+              el.child(
+                zedBtn(c, {
+                  id: "ph-back-btn",
+                  label: backLabel,
+                  icon: "chevron-left",
+                  variant: "ghost",
+                  size: "xs",
+                  onClick: () => closeProjectHome(),
+                })
+              )
+            )
+        )
+        .child(
+          h_flex()
+            .flex_none()
+            .gap(6)
+            .items_center()
+            .when(Boolean(homeProj?.remote?.slug), (el) =>
+              el.child(
+                h_flex()
+                  .id("ph-remote-link")
+                  .h(26)
+                  .px(6)
+                  .gap(4)
+                  .items_center()
+                  .cursor_pointer()
+                  .hover((sh) => sh.bg(c.hover))
+                  .on_click(() => {
+                    if (homeProj?.remote?.url) openExternalUrl(homeProj.remote.url);
+                  })
+                  .child(
+                    flexTruncateText(homeProj!.remote!.slug, {
+                      size: 11.5,
+                      color: c.dim,
+                      maxW: 190,
+                    })
+                  )
+                  .child(svg(I("external-link")).w(10).h(10).flex_none().text_color(c.dim))
+              )
+            )
+            .when(projPrCount > 0, (el) =>
+              el.child(
+                h_flex()
+                  .id("ph-hdr-prs")
+                  .h(26)
+                  .px(6)
+                  .gap(4)
+                  .items_center()
+                  .cursor_pointer()
+                  .hover((sh) => sh.bg(c.hover))
+                  .on_click(() => openPrsDialog())
+                  .child(
+                    div()
+                      .text_size(11.5)
+                      .text_color(c.dim)
+                      .child(t("projectHome.openPrsCount", { n: projPrCount }))
+                  )
+              )
+            )
+            .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!))
+        );
+    }
+
     if (!sp || !tab) {
       return h_flex()
         .id("keep-header-root")
@@ -570,19 +690,15 @@ export default class KeepHeader extends View {
                 .px(compactXs ? 4 : 8)
                 .cursor_pointer()
                 .hover((sh) => sh.bg(c.hover))
-                .tooltip(
-                  proj.isScratch
-                    ? t("header.newThreadScratchTip")
-                    : t("header.newThreadInTip", { name: proj.name || sp.name || t("common.project") })
-                )
+                .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
                 .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                .on_click(() =>
-                  openNewThreadDialog(
-                    proj.isScratch
-                      ? { isScratch: true, machine: sp.machine ?? null }
-                      : { projectKey: proj.key, projectSpaceId: sp.id, folder: sp.folder, machine: sp.machine ?? null }
-                  )
-                )
+                .on_click(() => {
+                  if (proj.isScratch) {
+                    openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
+                  } else {
+                    openProjectHome(proj.persistedKey || proj.key, { prevTabId: tab.id });
+                  }
+                })
                 .child(
                   renderProjectIcon(proj.name, {
                     isScratch: Boolean(proj.isScratch),

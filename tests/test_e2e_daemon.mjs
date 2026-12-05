@@ -588,7 +588,8 @@ try {
       desc.methods.includes("fs.read") &&
       desc.methods.includes("thread.kill_child") &&
       desc.methods.includes("thread.detach_child") &&
-      desc.methods.includes("thread.reattach_child")
+      desc.methods.includes("thread.reattach_child") &&
+      desc.methods.includes("git.fetch")
   );
 
   const snap0 = await clientA.getSnapshot(null);
@@ -644,6 +645,94 @@ try {
     "F-07: pinThread on non-existent tab rejects with not_found"
   );
   console.log("PASS E2E-6: valid handshake + protocol.describe + fs/diff/probe/prepare + F-07 NotFound RPCs");
+
+  // E2E-21: Upstream default branch (--no-track), git.fetch, repoIdentity & base_ref worktree creation
+  {
+    const e2e21Dir = fs.mkdtempSync(path.join(rootTmp, "e2e21-up-"));
+    const bareUp = path.join(e2e21Dir, "upstream.git");
+    const seedClone = path.join(e2e21Dir, "seed");
+    const devClone = path.join(e2e21Dir, "dev");
+    const gitRun = (cwd, args) =>
+      execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+    execFileSync("git", ["init", "--bare", "--initial-branch=main", bareUp], { stdio: "pipe" });
+    execFileSync("git", ["clone", bareUp, seedClone], { stdio: "pipe" });
+    gitRun(seedClone, ["config", "user.email", "e2e@example.com"]);
+    gitRun(seedClone, ["config", "user.name", "E2E"]);
+    gitRun(seedClone, ["config", "commit.gpgsign", "false"]);
+    gitRun(seedClone, ["checkout", "-B", "main"]);
+    fs.writeFileSync(path.join(seedClone, "up.txt"), "v1\n");
+    gitRun(seedClone, ["add", "."]);
+    gitRun(seedClone, ["commit", "-m", "v1"]);
+    gitRun(seedClone, ["push", "-u", "origin", "main"]);
+    execFileSync("git", ["clone", bareUp, devClone], { stdio: "pipe" });
+    gitRun(devClone, ["config", "user.email", "e2e@example.com"]);
+    gitRun(devClone, ["config", "user.name", "E2E"]);
+    gitRun(devClone, ["config", "commit.gpgsign", "false"]);
+    gitRun(devClone, ["remote", "add", "upstream", bareUp]);
+    gitRun(devClone, ["fetch", "upstream"]);
+    gitRun(devClone, ["branch", "local-v1", "HEAD"]);
+
+    // Advance upstream/main with v2
+    fs.writeFileSync(path.join(seedClone, "up.txt"), "v2-upstream\n");
+    gitRun(seedClone, ["add", "."]);
+    gitRun(seedClone, ["commit", "-m", "v2-upstream"]);
+    gitRun(seedClone, ["push", "origin", "main"]);
+
+    // Before git.fetch, devClone's upstream/main still points at v1
+    const fetchRes = await clientA.gitFetch(devClone);
+    assert.equal(fetchRes.ok, true, "E2E-21: git.fetch succeeds on repo with upstream remote");
+
+    // Attach a non-fetched hosted remote URL to verify repoIdentity normalization in E2E
+    gitRun(devClone, ["remote", "add", "forge", "https://github.com/e2e-org/up-test.git"]);
+    const brRes = await clientA.fsBranches(devClone);
+    assert.equal(brRes.isGit, true);
+    assert.equal(brRes.upstreamDefault, "upstream/main", "E2E-21: fsBranches detects upstream/main");
+    assert.equal(
+      brRes.repoIdentity,
+      "github.com/e2e-org/up-test",
+      "E2E-21: fsBranches includes normalized repoIdentity"
+    );
+
+    // prepareThread with worktree_mode=worktree and omitted base_ref uses upstream/main + --no-track
+    const prepUp = await clientA.prepareThread({
+      folder: devClone,
+      is_scratch: false,
+      agent: "codex",
+      worktree_mode: "worktree",
+      name: "feat/e2e-up",
+    });
+    assert.equal(prepUp.ok, true, `E2E-21: prepareThread worktree failed: ${prepUp.error}`);
+    assert.equal(prepUp.isWorktree, true, "E2E-21: prepareThread creates git worktree");
+    assert.ok(fs.existsSync(path.join(prepUp.folder, "up.txt")));
+    assert.equal(
+      fs.readFileSync(path.join(prepUp.folder, "up.txt"), "utf8"),
+      "v2-upstream\n",
+      "E2E-21: default worktree branches from fetched upstream/main"
+    );
+    const trackingOut = gitRun(prepUp.folder, [
+      "for-each-ref",
+      "--format=%(upstream:short)",
+      "refs/heads/feat/e2e-up",
+    ]).trim();
+    assert.equal(trackingOut, "", "E2E-21: --no-track leaves no upstream tracking config");
+
+    // prepareThread with explicit base_ref="local-v1" branches from v1
+    const prepCustom = await clientA.prepareThread({
+      folder: devClone,
+      is_scratch: false,
+      agent: "codex",
+      worktree_mode: "worktree",
+      name: "feat/e2e-origin",
+      base_ref: "local-v1",
+    });
+    assert.equal(prepCustom.ok, true, `E2E-21: prepareThread custom base_ref failed: ${prepCustom.error}`);
+    assert.equal(
+      fs.readFileSync(path.join(prepCustom.folder, "up.txt"), "utf8"),
+      "v1\n",
+      "E2E-21: explicit base_ref branches from local-v1 instead of upstream/main"
+    );
+    console.log("PASS E2E-21: git.fetch + upstream/main default --no-track worktree & explicit base_ref");
+  }
 
   // 7. Two-client real-time WebSocket state.patch broadcast
   const receivedEvents = [];
