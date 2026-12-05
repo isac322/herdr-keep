@@ -1364,6 +1364,7 @@ export function zedPill(
     id = null,
     label,
     tone = "neutral",
+    surface = "tinted",
     size = "sm",
     maxW = null,
     fontWeight = "medium",
@@ -1377,6 +1378,7 @@ export function zedPill(
     id?: string | null;
     label: string;
     tone?: "neutral" | "done" | "working" | "blocked" | "indigo" | "error" | "accent" | "violet" | string;
+    surface?: "tinted" | "raised";
     size?: "sm" | "xs";
     maxW?: number | null;
     fontWeight?: "medium" | "semibold";
@@ -1399,6 +1401,7 @@ export function zedPill(
     violet: { bg: c.violetSurface, fg: c.violet },
   };
   const toneStyle = tones[tone] || tones.neutral;
+  const pillBg = surface === "raised" ? c.raised : toneStyle.bg;
   const isXs = size === "xs";
   const h = isXs ? 18 : 22;
   const px = isXs ? 5 : 7;
@@ -1406,7 +1409,7 @@ export function zedPill(
   const iconDim = isXs ? 11 : 12;
   const fs = isXs ? UI.fsMeta : UI.fsSub;
 
-  let el = h_flex().flex_none().h(h).px(px).rounded(2).bg(toneStyle.bg).items_center().gap(gap);
+  let el = h_flex().flex_none().h(h).px(px).rounded(2).bg(pillBg).items_center().gap(gap);
   if (id) el = el.id(id);
   if (tooltip && id) el = el.tooltip(tooltip);
   if (onClick && id) {

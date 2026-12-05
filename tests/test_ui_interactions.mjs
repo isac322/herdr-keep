@@ -77,41 +77,29 @@ assert.ok(overlayMods.length >= 8, "Expected overlay mods in manifest.json");
 for (const m of overlayMods) {
   const ov = m.manifest.overlay;
   assert.equal(ov.frame, "none", `${m.name}: overlay must use frameless frame: "none"`);
-  if (ov.kind === "dialog") {
-    assert.equal(ov.width, 1, `${m.name}: dialog overlay uses full-window backdrop width: 1`);
-    assert.equal(ov.height, 1, `${m.name}: dialog overlay uses full-window backdrop height: 1`);
-  } else if (ov.kind === "popup") {
-    assert.ok(typeof ov.width === "number" && ov.width > 0, `${m.name}: popup overlay defines positive width`);
-  }
 }
-const npManifest = manifest.mods.find((m) => m.name === "keep-new-project")?.manifest?.overlay;
-assert.deepEqual(
-  npManifest,
-  { kind: "dialog", frame: "none", width: 1, height: 1 },
-  "keep-new-project manifest uses frameless 1x1 overlay"
-);
+for (const [modName, expected] of [
+  ["keep-new-thread", { kind: "dialog", frame: "none", width: 1, height: 1 }],
+  ["keep-new-project", { kind: "dialog", frame: "none", width: 1, height: 1 }],
+  ["keep-settings", { kind: "dialog", frame: "none", width: 1, height: 1 }],
+  ["keep-prs", { kind: "dialog", frame: "none", width: 1, height: 1 }],
+  ["keep-confirm", { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 }],
+  ["keep-snooze", { kind: "popup", frame: "none", width: 264 }],
+  ["keep-project-filter", { kind: "popup", frame: "none", width: 244 }],
+  ["keep-context-menu", { kind: "popup", frame: "none", width: 244 }],
+]) {
+  assert.deepEqual(
+    manifest.mods.find((m) => m.name === modName)?.manifest?.overlay,
+    expected,
+    `${modName} manifest matches expected overlay config`
+  );
+}
 const setModEntry = manifest.mods.find((m) => m.name === "keep-settings");
 assert.equal(setModEntry?.folderBrowser, true, "keep-settings enables folderBrowser for remote location picking");
-const cfManifest = manifest.mods.find((m) => m.name === "keep-confirm")?.manifest?.overlay;
-assert.deepEqual(
-  cfManifest,
-  { kind: "dialog", frame: "none", modal: true, width: 1, height: 1 },
-  "keep-confirm manifest keeps modal: true with frameless 1x1 overlay"
-);
 assert.equal(
-  manifest.mods.find((m) => m.name === "keep-snooze")?.manifest?.overlay?.width,
-  264,
-  "keep-snooze popup width 264"
-);
-assert.equal(
-  manifest.mods.find((m) => m.name === "keep-project-filter")?.manifest?.overlay?.width,
-  244,
-  "keep-project-filter popup width 244"
-);
-assert.equal(
-  manifest.mods.find((m) => m.name === "keep-context-menu")?.manifest?.overlay?.width,
-  244,
-  "keep-context-menu popup width 244"
+  manifest.mods.find((m) => m.name === "keep-new-project")?.folderBrowser,
+  true,
+  "keep-new-project enables folderBrowser"
 );
 
 const darkThemeJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", "keep.json"), "utf8"));
@@ -11063,6 +11051,8 @@ console.log(
     xsPill._meta.handlers.click({}, xsClickCx);
     assert.equal(pillClicked, true, "zedPill onClick fires");
     assert.equal(xsClickCx._stopped, true, "zedPill onClick calls cx.stop_propagation()");
+    const raisedDonePill = core.zedPill(c, { label: "main", tone: "done", surface: "raised", size: "xs" });
+    assert.equal(raisedDonePill._meta.props.bg, c.raised, "Option B: zedPill surface=raised uses c.raised fill");
     const swEl = core.zedSwitch(c, "optb-sw", true, () => {});
     assert.ok("rounded_full" in swEl._meta.props, "Option B: zedSwitch preserves rounded_full");
 
@@ -11187,6 +11177,20 @@ console.log(
       hdrRenameWrap?._meta?.props?.border_b,
       2,
       "Option B: hdr-rename-wrap draws 2px bottom focus ring via trackInputFocus"
+    );
+    hdrOptBView._renameInput.emit("blur", {}, hdrOptBCx);
+    const hdrRenameBlurred = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
+    assert.equal(
+      "border_b" in (hdrRenameBlurred?._meta?.props || {}),
+      false,
+      "Option B: blurring hdr-rename-wrap removes bottom focus ring via trackInputFocus"
+    );
+    hdrOptBView._renameInput.emit("focus", {}, hdrOptBCx);
+    const hdrRenameRefocused = findById(hdrOptBView.render(hdrOptBCx), "hdr-rename-wrap")?.node;
+    assert.equal(
+      hdrRenameRefocused?._meta?.props?.border_b,
+      2,
+      "Option B: refocusing hdr-rename-wrap restores bottom focus ring via trackInputFocus"
     );
     hdrOptBView.close?.();
     host.window = savedWin;

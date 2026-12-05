@@ -691,6 +691,7 @@ export default class KeepNewProject extends View {
                           zedPill(c, {
                             label: badgeTxt!,
                             tone: item.kind === "repo" ? "done" : "neutral",
+                            surface: "raised",
                             size: "xs",
                           })
                         )

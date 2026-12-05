@@ -6015,11 +6015,26 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   };
 
   const keepManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"), "utf8"));
-  const themeIds = keepManifest.themes || ["keep", "keep-light"];
-  assert.ok(themeIds.length >= 2, "manifest.json must declare at least dark and light themes");
+  const keepLayout = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
+  const themeIds = keepManifest.themes || [];
+  assert.ok(
+    Array.isArray(themeIds) && themeIds.length >= 2,
+    "manifest.json must declare at least dark and light themes"
+  );
+  assert.equal(new Set(themeIds).size, themeIds.length, "manifest.json themes entries must be distinct");
+  for (const id of themeIds) {
+    assert.ok(
+      typeof id === "string" && id.length > 0 && !id.endsWith(".json"),
+      `theme ID "${id}" must omit .json suffix`
+    );
+  }
+  assert.ok(
+    themeIds.includes(keepLayout.theme?.dark) && themeIds.includes(keepLayout.theme?.light),
+    "manifest.json themes must register layouts/keep.json configured dark and light theme IDs"
+  );
 
   for (const themeId of themeIds) {
-    const themeName = themeId.endsWith(".json") ? themeId : `${themeId}.json`;
+    const themeName = `${themeId}.json`;
     const themeObj = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", themeName), "utf8"));
     const cols = themeObj.colors;
     const isDark = relLuminance(themeObj.colors?.surface || themeObj.background) < 0.25;
@@ -6074,7 +6089,24 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     }
   }
 
-  // Also test C() dynamic derivation on herdr-app built-in moss (dark) and paper (light) themes
+  // Keep Light with overridden colors.surface=#c0c0c0 preserves WCAG AA contrast on raised surface pill pairs
+  {
+    const keepLightCols = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", "keep-light.json"), "utf8")).colors;
+    const overriddenUi = loadEsmInVm(UI_PATH, {
+      "./keep_i18n.js": i18nMod,
+      "./keep_client.js": clientMod,
+      herdr: {
+        ...mockModules.herdr,
+        settings: () => ({ ...host.settings, dark: false }),
+        theme: () => ({ ...keepLightCols, surface: "#c0c0c0" }),
+      },
+    });
+    const ovPal = overriddenUi.C();
+    assert.ok(
+      contrastRatio(ovPal.done, ovPal.raised) >= 4.5,
+      `keep-light surface=#c0c0c0: done (${ovPal.done}) on raised (${ovPal.raised}) must stay >= 4.5`
+    );
+  }
   const builtInThemes = [
     [
       "moss",
