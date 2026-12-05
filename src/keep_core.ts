@@ -9699,18 +9699,21 @@ export async function createNewThread({
     const e = err as MutationRpcError | null;
     // Launch without preparation only when the daemon or peer is confirmed unavailable. Connection
     // errors look the same for a stopped daemon and a reset socket, so an unsent request is followed
-    // by a read-only probe: a daemon that answers gets the failure reported ("Not sent", retry from
-    // the launcher). A request that may have been written is never launched around: preparation may
-    // have run ("Result unknown"). A daemon error reply keeps the existing fallback.
+    // by a read-only probe. Only a probe with no client to send through (no daemon configured) or
+    // one that could not connect confirms the daemon is down; an answer, a timeout, or a
+    // cancellation leaves the launcher open with "Not sent". A request that may have been written is
+    // never launched around: preparation may have run ("Result unknown"). A daemon error reply keeps
+    // the existing fallback.
     const targetUnreachable =
       (e?.code === "target_offline" || e?.code === "peer_offline") && e?.details?.not_sent === true;
     if (!targetUnreachable) {
       if (rpcNotWritten(e)) {
-        const daemonAnswers = await sendDaemonRpc((c) => c.describe()).then(
-          (res) => res != null,
-          () => false
+        const daemonDown = await sendDaemonRpc((c) => c.describe()).then(
+          (res) => res == null,
+          (probeErr: MutationRpcError | null) =>
+            rpcNotWritten(probeErr) && (probeErr?.code === "daemon_offline" || probeErr?.code === "connect_failed")
         );
-        if (daemonAnswers) return { ok: false, error: t("toast.notSent") };
+        if (!daemonDown) return { ok: false, error: t("toast.notSent") };
       } else if (rpcDeliveryUnknown(e)) {
         return { ok: false, error: t("toast.resultUnknown") };
       }

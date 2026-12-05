@@ -2431,6 +2431,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       ["a written preparation lost with the socket", rpcErr("disconnected", false), null, "Result unknown — check"],
       ["an unreachable target", rpcErr("target_offline", true), null, null],
       ["an unreachable daemon", rpcErr("connect_failed", true), rpcErr("connect_failed", true), null],
+      ["a probe that timed out", rpcErr("disconnected", true), rpcErr("timeout", true), "Not sent"],
+      ["a probe that was cancelled", rpcErr("disconnected", true), rpcErr("cancelled", true), "Not sent"],
+      ["a probe lost after write", rpcErr("disconnected", true), rpcErr("disconnected", false), "Not sent"],
       ["a daemon error reply", rpcErr("rpc_error", false), null, null],
     ]) {
       host.shared.delete?.("keep.daemonStatus");
