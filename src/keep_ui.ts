@@ -3,7 +3,7 @@
 
 import { div, svg } from "gpui-kit";
 import type { ClickEvent, Color, Context, Element, FocusHandle, KeyEvent, MouseButtonEvent } from "gpui-kit";
-import { h_flex, v_flex, type InputState } from "gpui-base";
+import { h_flex, v_flex, Input, type InputState } from "gpui-base";
 import { settings as hostSettings, theme, shared, checking } from "herdr";
 import { normalizeLocale, translate, type Locale } from "./keep_i18n.ts";
 import { scheduleSafeTimer, setDefaultTimerProvider, registerLiveTimerResolver } from "./keep_client.ts";
@@ -596,10 +596,12 @@ export function trackInputFocus<T extends InputState | null | undefined>(
   input: T,
   {
     initialFocused = false,
+    notify = true,
     onFocus = null,
     onBlur = null,
   }: {
     initialFocused?: boolean;
+    notify?: boolean;
     onFocus?: ((ev: any, cx: Context) => void) | null;
     onBlur?: ((ev: any, cx: Context) => void) | null;
   } = {}
@@ -613,12 +615,14 @@ export function trackInputFocus<T extends InputState | null | undefined>(
         inpAny.on("focus", (ev: any, cx: Context) => {
           _inputFocusState.set(input, true);
           onFocus?.(ev, cx);
+          if (notify) cx?.notify?.();
         });
       } catch {}
       try {
         inpAny.on("blur", (ev: any, cx: Context) => {
           _inputFocusState.set(input, false);
           onBlur?.(ev, cx);
+          if (notify) cx?.notify?.();
         });
       } catch {}
     }
@@ -981,7 +985,7 @@ export function flexRowClipped({
 }
 
 // ---------------------------------------------------------------------------
-// Shared Variation C (Monotone Step Bleed) & Shadow Primitives
+// Shared Option B (Carbon-Style) & Shadow Primitives
 // ---------------------------------------------------------------------------
 
 export function zedIconBtn(
@@ -1231,12 +1235,139 @@ export function zedRailRow(
   return row.child(content);
 }
 
+export function zedInputField(
+  c: ThemePalette,
+  input: InputState,
+  cx: KeepCx | Context | null = null,
+  {
+    quiet = false,
+    invalid = false,
+    focused = null,
+    textSize = UI.fsControl,
+    w = null,
+    h = null,
+    hFull = false,
+    px = null,
+    flex = false,
+  }: {
+    quiet?: boolean;
+    invalid?: boolean;
+    focused?: boolean | null;
+    textSize?: number;
+    w?: number | null;
+    h?: number | null;
+    hFull?: boolean;
+    px?: number | null;
+    flex?: boolean;
+  } = {}
+): Element {
+  const isFocused = focused ?? isInputFocused(input, cx);
+  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
+  let el = Input.new(input)
+    .rounded(0)
+    .bg(bg)
+    .when(invalid || isFocused, (x) => x.border_b(2).border_color(invalid ? c.error : c.focusBorder))
+    .text_size(textSize)
+    .text_color(c.fg);
+  if (flex) el = el.flex_1().min_w(0);
+  if (w != null) el = el.w(w);
+  if (hFull) el = el.h_full();
+  else if (h != null) el = el.h(h);
+  if (px != null) el = el.px(px);
+  return el;
+}
+
+export function zedInputBar(
+  c: ThemePalette,
+  {
+    id = null,
+    input,
+    cx = null,
+    h = 34,
+    flush = false,
+    px = null,
+    gap = null,
+    flex = false,
+    minW = null,
+    maxW = null,
+    textSize = UI.fsControl,
+    quiet = false,
+    hoverBg = null,
+    invalid = false,
+    focused = null,
+    leading = null,
+    trailing = null,
+    inputPadX = null,
+    inputPadR = null,
+    onKeyDown = null,
+  }: {
+    id?: string | null;
+    input: InputState;
+    cx?: KeepCx | Context | null;
+    h?: number;
+    flush?: boolean;
+    px?: number | null;
+    gap?: number | null;
+    flex?: boolean;
+    minW?: number | null;
+    maxW?: number | null;
+    textSize?: number;
+    quiet?: boolean;
+    hoverBg?: Color | null;
+    invalid?: boolean;
+    focused?: boolean | null;
+    leading?: Element | null;
+    trailing?: Element | Array<Element | null | undefined | false> | null;
+    inputPadX?: number | null;
+    inputPadR?: number | null;
+    onKeyDown?: ((ev: KeyEvent, cx: Context) => void) | null;
+  }
+): Element {
+  const isFocused = focused ?? isInputFocused(input, cx);
+  const padX = px ?? (flush ? 0 : 10);
+  const itemGap = gap ?? (flush ? 0 : 6);
+  const bg: Color = invalid ? c.errorSurface : quiet && !isFocused ? "#00000000" : c.inputBg;
+  let wrap = h_flex()
+    .when(flex, (x) => x.flex_1().min_w(0))
+    .when(!flex, (x) => x.flex_none().w_full())
+    .h(h)
+    .rounded(0)
+    .px(padX)
+    .gap(itemGap)
+    .bg(bg)
+    .when(invalid || isFocused, (x) => x.border_b(2).border_color(invalid ? c.error : c.focusBorder))
+    .when(Boolean(hoverBg && !isFocused && !invalid), (x) => x.hover((sh) => sh.bg(hoverBg!)))
+    .items_center();
+  if (id) wrap = wrap.id(id);
+  if (minW != null) wrap = wrap.min_w(minW);
+  if (maxW != null) wrap = wrap.max_w(maxW);
+  if (onKeyDown) wrap = wrap.on_key_down(onKeyDown);
+  if (leading) wrap = wrap.child(leading);
+
+  let inpEl = Input.new(input).flex_1().min_w(0).text_size(textSize).text_color(c.fg);
+  if (inputPadX != null) inpEl = inpEl.px(inputPadX);
+  else if (flush && !leading) inpEl = inpEl.px(8);
+  if (inputPadR != null) inpEl = inpEl.pr(inputPadR);
+  else if (flush && leading) inpEl = inpEl.pr(6);
+  wrap = wrap.child(inpEl);
+
+  const trailList = Array.isArray(trailing) ? trailing : trailing ? [trailing] : [];
+  for (const item of trailList) {
+    if (item) wrap = wrap.child(item);
+  }
+  return wrap;
+}
+
 export function zedPill(
   c: ThemePalette,
   {
     id = null,
     label,
     tone = "neutral",
+    surface = "tinted",
+    size = "sm",
+    maxW = null,
+    fontWeight = "medium",
     dot = false,
     pulseDot = false,
     icon = null,
@@ -1247,6 +1378,10 @@ export function zedPill(
     id?: string | null;
     label: string;
     tone?: "neutral" | "done" | "working" | "blocked" | "indigo" | "error" | "accent" | "violet" | string;
+    surface?: "tinted" | "raised";
+    size?: "sm" | "xs";
+    maxW?: number | null;
+    fontWeight?: "medium" | "semibold";
     dot?: boolean;
     pulseDot?: boolean;
     icon?: string | null;
@@ -1266,7 +1401,15 @@ export function zedPill(
     violet: { bg: c.violetSurface, fg: c.violet },
   };
   const toneStyle = tones[tone] || tones.neutral;
-  let el = h_flex().flex_none().h(22).px(7).rounded(2).bg(toneStyle.bg).items_center().gap(4);
+  const pillBg = surface === "raised" ? c.raised : toneStyle.bg;
+  const isXs = size === "xs";
+  const h = isXs ? 18 : 22;
+  const px = isXs ? 5 : 7;
+  const gap = isXs ? 3 : 4;
+  const iconDim = isXs ? 11 : 12;
+  const fs = isXs ? UI.fsMeta : UI.fsSub;
+
+  let el = h_flex().flex_none().h(h).px(px).rounded(2).bg(pillBg).items_center().gap(gap);
   if (id) el = el.id(id);
   if (tooltip && id) el = el.tooltip(tooltip);
   if (onClick && id) {
@@ -1274,7 +1417,10 @@ export function zedPill(
       .cursor_pointer()
       .hover((sh) => sh.opacity(0.88))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click(onClick);
+      .on_click((ev, cx) => {
+        cx?.stop_propagation?.();
+        onClick(ev, cx);
+      });
   }
   if (dot) {
     let dotEl = div().w(5).h(5).rounded_full().bg(toneStyle.fg);
@@ -1282,11 +1428,15 @@ export function zedPill(
     el = el.child(dotEl);
   }
   if (icon) {
-    let iconEl = svg(I(icon)).w(12).h(12).flex_none().text_color(toneStyle.fg);
+    let iconEl = svg(I(icon)).w(iconDim).h(iconDim).flex_none().text_color(toneStyle.fg);
     if (spin) iconEl = iconEl.spin(900);
     el = el.child(iconEl);
   }
-  return el.child(div().text_size(UI.fsSub).font_medium().text_color(toneStyle.fg).child(label));
+  if (maxW != null) {
+    return el.child(flexTruncateText(label, { size: fs, color: toneStyle.fg, weight: fontWeight, flex: false, maxW }));
+  }
+  const textEl = div().text_size(fs).text_color(toneStyle.fg).child(label);
+  return el.child(fontWeight === "semibold" ? textEl.font_semibold() : textEl.font_medium());
 }
 
 export function zedKbd(c: ThemePalette, text: string): Element {

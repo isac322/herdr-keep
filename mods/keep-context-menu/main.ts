@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, openOverlay, closeOverlay, run, panes, terminals, spaces } from "herdr";
+import { v_flex, h_flex, InputState } from "gpui-base";
+import { props, closeOverlay, run, panes, terminals, spaces } from "herdr";
 import {
   C,
   I,
@@ -44,6 +44,7 @@ import {
   zedRailRow,
   zedIconBtn,
   zedBtn,
+  zedInputBar,
   zedKbd,
   zedPopupFrame,
   bindPopupEscapeKey,
@@ -52,7 +53,6 @@ import {
   normalizeKey,
   trackInputFocus,
   setInputFocusTracked,
-  isInputFocused,
   anyInputFocused,
   flexTruncateText,
 } from "../../src/keep_core.ts";
@@ -100,10 +100,7 @@ export default class KeepContextMenu extends View {
     this.handle = cx.focus_handle();
     const p = props();
     if (p?.mode === "project") {
-      this.renameInput = trackInputFocus(InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") }), {
-        onFocus: (_e, c2) => c2?.notify?.(),
-        onBlur: (_e, c2) => c2?.notify?.(),
-      });
+      this.renameInput = trackInputFocus(InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") }));
       this._settingRename = true;
       this.renameInput.set_value(p.projectName || "");
       this._settingRename = false;
@@ -669,36 +666,22 @@ export default class KeepContextMenu extends View {
               .bg(c.popover)
               .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.renameProjectLabel")))
               .child(
-                h_flex()
-                  .w_full()
-                  .h(28)
-                  .p(0)
-                  .gap(0)
-                  .bg(c.inputBg)
-                  .when(isInputFocused(this.renameInput, cx), (b) => b.border_b(2).border_color(c.focusBorder))
-                  .items_center()
-                  .child(
-                    div()
-                      .flex_1()
-                      .min_w(0)
-                      .h_full()
-                      .px(8)
-                      .flex()
-                      .items_center()
-                      .child(Input.new(this.renameInput!).w_full().text_size(UI.fsControl).text_color(c.fg))
-                  )
-                  .child(
-                    zedIconBtn(c, {
-                      id: "cm-proj-rename-ok",
-                      icon: "check",
-                      tip: t("common.confirm"),
-                      flush: true,
-                      bg: c.raised,
-                      size: 28,
-                      iconSize: 13,
-                      onClick: (_e, c2) => this.commitProjectRename(c2, true),
-                    })
-                  )
+                zedInputBar(c, {
+                  input: this.renameInput!,
+                  cx,
+                  h: 28,
+                  flush: true,
+                  trailing: zedIconBtn(c, {
+                    id: "cm-proj-rename-ok",
+                    icon: "check",
+                    tip: t("common.confirm"),
+                    flush: true,
+                    bg: c.raised,
+                    size: 28,
+                    iconSize: 13,
+                    onClick: (_e, c2) => this.commitProjectRename(c2, true),
+                  }),
+                })
               )
           )
         )
@@ -781,38 +764,23 @@ export default class KeepContextMenu extends View {
               .bg(c.raised)
               .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("header.renameThread")))
               .child(
-                h_flex()
-                  .id("cm-thread-rename-bar")
-                  .w_full()
-                  .h(28)
-                  .p(0)
-                  .gap(0)
-                  .bg(c.inputBg)
-                  .border_b(2)
-                  .border_color(c.focusBorder)
-                  .items_center()
-                  .child(
-                    div()
-                      .flex_1()
-                      .min_w(0)
-                      .h_full()
-                      .px(8)
-                      .flex()
-                      .items_center()
-                      .child(Input.new(this.renameInput!).w_full().text_size(UI.fsControl).text_color(c.fg))
-                  )
-                  .child(
-                    zedIconBtn(c, {
-                      id: "cm-thread-rename-ok",
-                      icon: "check",
-                      tip: t("common.confirm"),
-                      flush: true,
-                      bg: c.raised,
-                      size: 28,
-                      iconSize: 13,
-                      onClick: (_e, c2) => this.commitThreadRename(c2),
-                    })
-                  )
+                zedInputBar(c, {
+                  id: "cm-thread-rename-bar",
+                  input: this.renameInput!,
+                  cx,
+                  h: 28,
+                  flush: true,
+                  trailing: zedIconBtn(c, {
+                    id: "cm-thread-rename-ok",
+                    icon: "check",
+                    tip: t("common.confirm"),
+                    flush: true,
+                    bg: c.raised,
+                    size: 28,
+                    iconSize: 13,
+                    onClick: (_e, c2) => this.commitThreadRename(c2),
+                  }),
+                })
               )
           )
         )

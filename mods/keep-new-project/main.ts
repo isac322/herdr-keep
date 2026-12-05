@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import { props, closeOverlay, pickFolder, run, home, checking } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -25,13 +25,14 @@ import {
   registerProject,
   zedIconBtn,
   zedBtn,
+  zedInputBar,
+  zedPill,
   zedKbd,
   zedDialogFrame,
   createViewScope,
   AsyncLoader,
   normalizeKey,
   trackInputFocus,
-  isInputFocused,
   flexTruncateText,
   t,
 } from "../../src/keep_core.ts";
@@ -118,8 +119,6 @@ export default class KeepNewProject extends View {
 
     this.queryInput = trackInputFocus(InputState.new({ placeholder: t("newProject.searchPlaceholder") }), {
       initialFocused: !this.browsing,
-      onFocus: (_e, c2) => c2?.notify?.(),
-      onBlur: (_e, c2) => c2?.notify?.(),
     });
     this.queryInput.on("change", (_e, c2) => {
       this.query = this.queryInput.value();
@@ -557,26 +556,21 @@ export default class KeepNewProject extends View {
         )
         // 2. Stepped Search / Path / Git URL Input + Flush Browse Button
         .child(
-          h_flex()
-            .flex_none()
-            .h(36)
-            .p(0)
-            .gap(0)
-            .bg(c.inputBg)
-            .when(isInputFocused(this.queryInput, cx), (el) => el.border_b(2).border_color(c.focusBorder))
-            .items_center()
-            .child(
-              h_flex()
-                .flex_none()
-                .w(34)
-                .h_full()
-                .items_center()
-                .justify_center()
-                .child(svg(I("search")).w(14).h(14).text_color(c.muted))
-            )
-            .child(Input.new(this.queryInput).flex_1().min_w(0).pr(6).text_size(UI.fsBody).text_color(c.fg))
-            .when(this.query.length > 0, (el) =>
-              el.child(
+          zedInputBar(c, {
+            input: this.queryInput,
+            cx,
+            h: 36,
+            flush: true,
+            textSize: UI.fsBody,
+            leading: h_flex()
+              .flex_none()
+              .w(34)
+              .h_full()
+              .items_center()
+              .justify_center()
+              .child(svg(I("search")).w(14).h(14).text_color(c.muted)),
+            trailing: [
+              this.query.length > 0 &&
                 zedIconBtn(c, {
                   id: "np-query-clear",
                   icon: "x",
@@ -592,10 +586,7 @@ export default class KeepNewProject extends View {
                     this.queryInput.focus();
                     c2.notify();
                   },
-                })
-              )
-            )
-            .child(
+                }),
               zedBtn(c, {
                 id: "np-browse",
                 label: pickLabel,
@@ -603,8 +594,9 @@ export default class KeepNewProject extends View {
                 flush: true,
                 minW: 88,
                 onClick: (_e, c2) => c2.spawn(async (c3) => this.browse(c3)),
-              })
-            )
+              }),
+            ],
+          })
         )
         // 3. Borderless Zebra Repo / Action List
         .child(
@@ -696,15 +688,12 @@ export default class KeepNewProject extends View {
                       .items_center()
                       .when(Boolean(badgeTxt), (e2) =>
                         e2.child(
-                          div()
-                            .px(6)
-                            .h(19)
-                            .bg(c.raised)
-                            .flex()
-                            .items_center()
-                            .text_size(UI.fsMeta)
-                            .text_color(item.kind === "repo" ? c.done : c.dim)
-                            .child(badgeTxt!)
+                          zedPill(c, {
+                            label: badgeTxt!,
+                            tone: item.kind === "repo" ? "done" : "neutral",
+                            surface: "raised",
+                            size: "xs",
+                          })
                         )
                       )
                       .child(

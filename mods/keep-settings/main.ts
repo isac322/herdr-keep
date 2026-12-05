@@ -9,7 +9,7 @@ import {
   type Element,
   type FocusHandle,
 } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
 import {
   props,
   closeOverlay,
@@ -76,6 +76,7 @@ import {
   copyToClipboard,
   zedIconBtn,
   zedBtn,
+  zedInputField,
   zedRailRow,
   zedPill,
   zedKbd,
@@ -166,10 +167,7 @@ export default class KeepSettings extends View {
     this._pendingLocEdits = new Map();
     const initMs = getMachineSettings(this.targetMachine);
     const mkLocInput = (key: string, placeholder: string, val: string = initMs[key] || ""): InputState => {
-      const inp = trackInputFocus(InputState.new({ value: val, placeholder }), {
-        onFocus: (_e, c2) => c2?.notify?.(),
-        onBlur: (_e, c2) => c2?.notify?.(),
-      });
+      const inp = trackInputFocus(InputState.new({ value: val, placeholder }));
       const flushLocInput = (notifyCx: KeepCx | Record<string, any> | null) => {
         if (this._syncingLocInputs || this._closed) return;
         this.cancelPendingLocEdit(key);
@@ -1222,14 +1220,12 @@ export default class KeepSettings extends View {
           .gap(0)
           .items_center()
           .child(
-            Input.new(inputRef)
-              .w(196)
-              .h_full()
-              .px(9)
-              .bg(c.inputBg)
-              .when(isInputFocused(inputRef, cx), (el) => el.border_b(2).border_color(c.focusBorder))
-              .text_size(UI.fsSub)
-              .text_color(c.fg)
+            zedInputField(c, inputRef, cx, {
+              w: 196,
+              hFull: true,
+              px: 9,
+              textSize: UI.fsSub,
+            })
           )
           .child(
             zedBtn(c, {

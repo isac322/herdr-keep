@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element } from "gpui-kit";
-import { h_flex, InputState, Input } from "gpui-base";
+import { h_flex, InputState } from "gpui-base";
 import {
   spaces,
   panes,
@@ -48,11 +48,14 @@ import {
   closeActivePopup,
   zedIconBtn,
   zedBtn,
+  zedInputBar,
   zedPill,
   t,
   createViewScope,
   flexTruncateText,
   normalizeKey,
+  trackInputFocus,
+  setInputFocusTracked,
   loadSettingsFromDisk,
   refreshLocalHostLabel,
   setSyncTimerProviderFromCx,
@@ -192,11 +195,14 @@ export default class KeepHeader extends View {
     const curTitle = st.threads?.[tabId]?.title || (tab?.name && tab.name !== String(tab?.index) ? tab.name : "") || "";
     closeActivePopup("action");
     if (!this._renameInput) {
-      this._renameInput = InputState.new({ placeholder: t("header.renamePlaceholder") });
+      this._renameInput = trackInputFocus(InputState.new({ placeholder: t("header.renamePlaceholder") }), {
+        initialFocused: true,
+      });
       this._renameInput.on("submit", (_e, c2) => this.commitRename(c2));
     }
     this._renameTabId = tabId;
     this._renameInput.set_value(curTitle);
+    setInputFocusTracked(this._renameInput, true);
     this._renameInput.focus();
     cx?.notify?.();
   }
@@ -608,27 +614,18 @@ export default class KeepHeader extends View {
             .child(div().flex_none().text_size(UI.fsBody).text_color(c.dim).child("/"))
             .when(isRenamingCur, (el) =>
               el.child(
-                h_flex()
-                  .id("hdr-rename-wrap")
-                  .flex_1()
-                  .min_w(80)
-                  .max_w(260)
-                  .h(28)
-                  .px(6)
-                  .gap(4)
-                  .bg(c.inputBg)
-                  .border_b(2)
-                  .border_color(c.focusBorder)
-                  .items_center()
-                  .on_key_down((ev, c2) => {
-                    const nk = normalizeKey(ev);
-                    if (nk.key === "escape" && nk.unmodified) {
-                      c2?.stop_propagation?.();
-                      this.cancelRename(c2);
-                    }
-                  })
-                  .child(Input.new(this._renameInput!).flex_1().min_w(0).text_size(UI.fsBody).text_color(c.fg))
-                  .child(
+                zedInputBar(c, {
+                  id: "hdr-rename-wrap",
+                  input: this._renameInput!,
+                  cx,
+                  flex: true,
+                  minW: 80,
+                  maxW: 260,
+                  h: 28,
+                  px: 6,
+                  gap: 4,
+                  textSize: UI.fsBody,
+                  trailing: [
                     zedIconBtn(c, {
                       id: "hdr-rename-ok",
                       icon: "check",
@@ -636,9 +633,7 @@ export default class KeepHeader extends View {
                       size: 22,
                       iconSize: 13,
                       onClick: (_e, c2) => this.commitRename(c2),
-                    })
-                  )
-                  .child(
+                    }),
                     zedIconBtn(c, {
                       id: "hdr-rename-cancel",
                       icon: "x",
@@ -646,8 +641,16 @@ export default class KeepHeader extends View {
                       size: 22,
                       iconSize: 13,
                       onClick: (_e, c2) => this.cancelRename(c2),
-                    })
-                  )
+                    }),
+                  ],
+                  onKeyDown: (ev, c2) => {
+                    const nk = normalizeKey(ev);
+                    if (nk.key === "escape" && nk.unmodified) {
+                      c2?.stop_propagation?.();
+                      this.cancelRename(c2);
+                    }
+                  },
+                })
               )
             )
             .when(!isRenamingCur, (el) =>
@@ -676,23 +679,12 @@ export default class KeepHeader extends View {
             )
             .when(Boolean(info.branch) && !compactSm, (el) =>
               el.child(
-                h_flex()
-                  .flex_none()
-                  .h(22)
-                  .px(7)
-                  .rounded(2)
-                  .bg(c.raised)
-                  .items_center()
-                  .gap(5)
-                  .child(svg(I("git-branch")).w(13).h(13).text_color(c.dim))
-                  .child(
-                    flexTruncateText(info.branch, {
-                      size: UI.fsSub,
-                      color: c.muted,
-                      flex: false,
-                      maxW: compactSm ? 96 : 156,
-                    })
-                  )
+                zedPill(c, {
+                  label: info.branch!,
+                  icon: "git-branch",
+                  tone: "neutral",
+                  maxW: compactSm ? 96 : 156,
+                })
               )
             )
             // This thread's own PRs, open ones first; extra ones fold into a `+N` pill.

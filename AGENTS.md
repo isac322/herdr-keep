@@ -16,7 +16,7 @@ Read [RECIPE.md](RECIPE.md) for layout assembly and installer behavior, and [doc
 ## Scoped Rules & Project Skills (Read Before Editing)
 
 - Editing Rust daemon code (`server/**`) -> read [.agents/rules/daemon-state-and-cas.md](.agents/rules/daemon-state-and-cas.md).
-- Editing mods, shared SDK, layouts, or themes (`mods/**`, `src/**`, `layouts/**`, `themes/**`) -> read [.agents/rules/gpui-quickjs-mods.md](.agents/rules/gpui-quickjs-mods.md).
+- Editing mods, shared SDK, layouts, themes, or mod manifests (`mods/**`, `src/**`, `layouts/**`, `themes/**`, `manifest.json`) -> read [.agents/rules/gpui-quickjs-mods.md](.agents/rules/gpui-quickjs-mods.md).
 - Running isolated Docker real-GUI QA -> use `.agents/skills/herdr-keep-real-gui-qa/SKILL.md`.
 - Cutting a release -> use `.agents/skills/herdr-keep-release/SKILL.md`.
 
@@ -32,6 +32,7 @@ These UX and behavioral decisions are explicitly settled for `herdr-keep`:
 - **Single dormant action bar**: When the active tab hosts `keep-dormant`, `keep-banner` suppresses duplicate `settled`/`snoozed` bars while keeping `woke` and system/peer alerts (`disconnected`, `incompatible`, `unauthorized`, `peer_problem`) visible.
 - **Ended sub-agents leave no row**: A child terminal that finishes, is killed, or is removed (`hc rm`) drops out of the `keep-subtabs` strip and has no sidebar row or parent-row summary. Only a reporting agent's nonzero, non-killed exit keeps the parent's `Sub: Err` badge, and only until the user views or settles that thread.
 - **Settle asks only about busy children**: Settling a parent whose live children are `working`, `pending_approval`, or `awaiting_input` opens the 3-button confirm (Cancel / Leave running / Stop and settle). Idle live children never trigger the confirm and are never killed by settle, unload, archive, or storage cleanup.
+- **Option B (Carbon-style) visual & theme contract**: Keep `0px` corners on all structural chrome, panes, buttons, inputs, checkboxes, dialogs, and frameless popups (`rounded(2)` strictly for inline status/metadata pills via `zedPill`; `rounded_full()` only for switches, status dots, and swatches; squircle only for agent/project icons), prefer tonal surface stepping and `2px` bottom focus underlines over `1px` box borders, and derive all UI colors dynamically via `C()` with WCAG AA (`>= 4.5:1`) contrast across Herdr themes (exact tokens, shared primitives, and host boundaries in `.agents/rules/gpui-quickjs-mods.md`).
 
 ## Verification & Parity Gate
 

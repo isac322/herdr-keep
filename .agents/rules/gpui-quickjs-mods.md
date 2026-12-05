@@ -1,15 +1,17 @@
 ---
-description: "Invariants and runtime pitfalls for Herdr QuickJS/GPUI mods (mods/keep-*, src/keep_*.ts, layouts/, themes/)"
+description: "Invariants and Option B UI/theme contracts for Herdr QuickJS/GPUI mods (mods/keep-*, src/keep_*.ts, layouts/, themes/, manifest.json)"
 globs:
   - "mods/**"
   - "src/**"
   - "layouts/**"
   - "themes/**"
+  - "manifest.json"
 paths:
   - "mods/**"
   - "src/**"
   - "layouts/**"
   - "themes/**"
+  - "manifest.json"
 ---
 
 # QuickJS / GPUI Mods & Client SDK Rules
@@ -47,3 +49,12 @@ paths:
 - Sidebar search `Escape` handling (`KeepSidebar`) must clear filter/search state across stages and restore active terminal focus via `pane.focus`.
 - Keep `FolderBrowserController` scoped with synchronous `notify()` and `cwdValid` checks before submission. Keep `keep-diff` loading state explicit—never flash `"Clean"` while a diff fetch is in flight.
 - Maintain 100% EN/KO key parity in `src/keep_i18n.ts` with zero unused translation keys or SVG icons (`src/icons/`).
+
+## 6. Option B (Carbon-Style) Visual & Theme System
+
+- **Corner radius boundaries**: Keep `0px` (`rounded(0)`) across all structure, panes (`layouts/keep.json` `pane.radius: 0`), dialogs, popups, buttons, inputs, checkboxes, and tracks. Reserve `rounded(2)` strictly for status/metadata pills via `zedPill` (never action buttons), `rounded_full()` for `zedSwitch`/status dots/swatches, and squircles only for `renderProjectIcon`/`renderAgentIcon`.
+- **Tonal steps over borders**: Separate chrome and bands using `C()` surface steps (`canvas`→`chrome`→`surface`→`popover`→`raised`→`hover`/`selected`), not `border_1()`. Reserve `border_1()` for floating card/popup edges (`c.floatEdge` + top `c.rimTop`), checkboxes, swatch rings, and active pane focus.
+- **Inputs & focus**: Build all text inputs with `zedInputBar` (composite bars) or `zedInputField` (bare inline fields) using `c.inputBg` by default (`quiet: true` uses transparent `#00000000` when unfocused for sidebar search and folder path; `invalid: true` uses `c.errorSurface` for invalid input like Snooze), `0px`, and `border_b(2)` in `c.focusBorder` (`c.error` when invalid). Always wrap `InputState` in `trackInputFocus(...)` (auto-notifies on focus/blur; `InputState` has no `is_focused()`).
+- **Frameless overlays**: Declare `"frame": "none"` on every popup/dialog overlay in both `manifest.json` and `openOverlay`/`toggleAnchoredPopup`. Render popups in `zedPopupFrame` (zero `shadow_*`) and dialogs in `zedDialogFrame`.
+- **Dynamic theme & typography**: Derive all colors from `C()` (`c.accentText` for text/icons, never `c.accent`; keep `"ring"` in every `themes/*.json` and register new `theme()` keys in `_paletteCacheKey`). Use `UI.fs*` and `hostCodeFont()` instead of numeric `text_size` or raw `hostSettings().font_family`.
+- **Host boundaries**: Keep `keep-toast` free of inner `border_1()` and preserve `keep-pane` (`0px` buttons + `zedPill`); host toast window chrome and native `terminal_menu` cannot be restyled from mods.

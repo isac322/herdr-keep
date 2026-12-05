@@ -72,7 +72,7 @@ docker exec herdr-keep-qa-1 bash -lc '
   python3 /repo/scripts/install.py --app-home "$HOME/.config/herdr-app" \
     --no-native --no-restart-daemon --reset-layout-state --activate
   ```
-  Notice `scripts/install.py` runs `herdr-app check` across all 19 mods automatically whenever `herdr-app` is on `PATH`.
+  Notice `scripts/install.py` runs `herdr-app check` across all 20 mods automatically whenever `herdr-app` is on `PATH`.
 - Never put runtime state or logs into `/repo` (mounted `:ro`); write screenshots and temp files inside the container or a dedicated scratch dir.
 
 ## 3. Multi-Machine SSH Peer QA Setup
