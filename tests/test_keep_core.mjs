@@ -1684,14 +1684,20 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.equal(hungErr?.notSent, false, "a request already handed to write() is delivery-unknown");
       assert.equal(frames.filter((f) => f.method === "hang").length, 1, "a written request is never resent");
 
-      // 2. write() itself rejects: the bytes may have reached the daemon, so a mutation is not resent.
+      // 2. write() itself rejects: the bytes may have reached the daemon, so a mutation is not resent even
+      // without `_retried`, while a read is sent once more.
       await client.connect();
-      const writeErr = await client
-        .request("thread.settle", { tab_id: "write-fails" }, { _retried: true })
-        .catch((err) => err);
+      const writeErr = await client.request("thread.settle", { tab_id: "write-fails" }).catch((err) => err);
       assert.equal(writeErr?.code, "disconnected");
       assert.equal(writeErr?.notSent, false, "a rejected write() is delivery-unknown, not unsent");
       assert.equal(settles("write-fails").length, 1, "a mutation whose write() rejected is not resent");
+      await client.connect();
+      await client.request("fs.stat", { tab_id: "write-fails" }).catch((err) => err);
+      assert.equal(
+        frames.filter((f) => f.method === "fs.stat").length,
+        2,
+        "a read whose write() rejected is sent once more"
+      );
 
       // 3. A Settle times out while still queued behind a stalled write: unsent, and never written later.
       await client.connect();

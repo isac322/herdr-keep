@@ -38,6 +38,23 @@ const SLOW_RETRY_INCOMPATIBLE_MS = 15000;
 const MIN_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
+// Reads the daemon can run twice with no effect. Only these are sent again after a write() that may have
+// delivered the frame; anything else (thread, project, settings, fs.clone, cleanup, prepare_thread, ...)
+// is left delivery-unknown for the caller to reconcile.
+const IDEMPOTENT_RPC_METHODS = new Set([
+  "protocol.describe",
+  "state.snapshot",
+  "sync.since",
+  "fs.stat",
+  "fs.dirs",
+  "fs.files",
+  "fs.read",
+  "fs.repos",
+  "fs.branches",
+  "fs.diff",
+  "env.probe_agents",
+  "pr.list",
+]);
 const TCP_READ_CHUNK_BYTES = 65536;
 const WS_MAX_INFLIGHT_RPCS = 4;
 const WS_MAX_INFLIGHT_PER_TARGET = 2;
@@ -1554,8 +1571,9 @@ export class KeepClient {
               this._notifyPendingWaiters();
               if (isClosedSocketError(err)) {
                 this._invalidateBrokenSocket(ws, err);
-                // Callers that must not run twice pass `_retried: true`; anything else is resent once.
-                if (!_retried && !this._closed) {
+                // A frame that never reached write() is resent for any method; one that may have reached the
+                // daemon only for a read. Callers that reconcile on their own pass `_retried: true`.
+                if (!_retried && !this._closed && (!attempt.written || IDEMPOTENT_RPC_METHODS.has(method))) {
                   resolve(this._requestAttempt(method, params, { timeoutMs, _retried: true }, attempt));
                   return;
                 }
