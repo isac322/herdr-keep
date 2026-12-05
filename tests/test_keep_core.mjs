@@ -4702,8 +4702,56 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       [["local::/tmp/project-b", "local::/tmp/project-c"]],
       "the second write replaces the map without resurrecting the first edit"
     );
+    // Local project cleanup edits compose the same way: a dropped edit is not carried forward.
+    const projectNames = (map) =>
+      Object.keys(map || {})
+        .map((k) => k.split("/").pop())
+        .sort();
+    const heldLocalSlots = [0, 1].map((i) =>
+      coreOutbox
+        .getDaemonClient()
+        .request("thread.settle", { tab_id: `saturated-local-override-${i}` }, { timeoutMs: 30000 })
+    );
+    await nextTurn();
+    seenMethods.length = 0;
+    coreOutbox.updateSettings({ projectCleanupOverrides: { "/tmp/project-d": customRule } });
+    coreOutbox.updateSettings({ projectCleanupOverrides: { "/tmp/project-e": customRule } });
+    await nextTurn();
+    assert.deepEqual(projectNames(coreOutbox.getSettings().projectCleanupOverrides), ["project-d", "project-e"]);
+    assert.equal(rpcDeadlines.size, 1, "only the first local project edit is waiting for admission");
+    const [expireLocalOverride] = rpcDeadlines;
+    rpcDeadlines.delete(expireLocalOverride);
+    expireLocalOverride();
+    await nextTurn();
+    assert.deepEqual(
+      projectNames(coreOutbox.getSettings().projectCleanupOverrides),
+      ["project-e"],
+      "dropping a local edit removes it from the projected map"
+    );
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(heldLocalSlots);
+    await nextTurn();
+    assert.deepEqual(
+      seenMethods
+        .filter(({ method }) => method === "settings.update")
+        .map(({ params }) => projectNames(params.patch.projectCleanupOverrides)),
+      [["project-e"]],
+      "the second local write does not resurrect the dropped edit"
+    );
 
-    // A resync after a peer store restore starts a new sequence history below the old ACK.
+    // A restarted peer (store restored) disconnects first, which clears its ACK; the resync
+    // snapshot then sets the new baseline below the old ACK.
+    host._activeWsPush?.({
+      type: "event",
+      event: "peer.status",
+      data: { name: "gpu-remote", core_id: "rem-gpu", state: "disconnected" },
+    });
+    host._activeWsPush?.({
+      type: "event",
+      event: "peer.status",
+      data: { name: "gpu-remote", core_id: "rem-gpu", state: "connected" },
+    });
+    await nextTurn();
     const restoredSettings = { unloadGraceSeconds: 77 };
     fullSnapshotOverride = {
       seq: 1,
@@ -4746,6 +4794,33 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
       78,
       "the new history's ACK applies and still guards against older events"
+    );
+    // reset_required can be plain event overflow with the peer still connected; the composite
+    // snapshot then carries the hub's cached peer state, which must not undo the peer ACK.
+    fullSnapshotOverride = {
+      seq: 1,
+      local_core_id: "local-1",
+      machines: {
+        "local-1": { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+        "rem-gpu": {
+          ...settingsSnapshot.snapshot,
+          core_id: "rem-gpu",
+          machine: "gpu-remote",
+          head_seq: 1,
+          settings: restoredSettings,
+          settings_overrides: restoredSettings,
+        },
+      },
+      peers: coreOutbox.getDaemonPeers(),
+    };
+    host._activeWsPush?.({ type: "event", event: "sync.reset_required", data: { reason: "ws_pace_overflow" } });
+    await nextTurn();
+    await nextTurn();
+    fullSnapshotOverride = null;
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "an overflow reset keeps the peer ACK against a cached peer snapshot"
     );
     // An ordinary reconnect resync is the same history: a stale snapshot must not undo the ACK.
     fullSnapshotOverride = {

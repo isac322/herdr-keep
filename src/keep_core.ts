@@ -1477,7 +1477,15 @@ export function getSettings(): KeepSettings {
           overrides.projectCleanupOverrides = mergeProjectCleanupOverridesMap(prevMap, entry.projectOverrideDelta, mk);
         }
       } else {
+        const prevMap = settings.projectCleanupOverrides;
         Object.assign(settings, pickKeys(patch, SYNCED_SETTINGS_KEYS));
+        if (entry.projectOverrideDelta) {
+          settings.projectCleanupOverrides = mergeProjectCleanupOverridesMap(
+            prevMap,
+            entry.projectOverrideDelta,
+            "local"
+          );
+        }
       }
     } else {
       const keys: string[] = entry.params.key ? [entry.params.key] : MACHINE_SCOPED_KEYS;
@@ -1695,6 +1703,7 @@ export function updateSettings(patch: Partial<KeepSettings>): KeepSettings {
     enqueueDaemonMutation({
       method: "settings.update",
       params: { patch: syncedPatch },
+      projectOverrideDelta: patch.projectCleanupOverrides ? { ...patch.projectCleanupOverrides } : null,
     });
     return getSettings();
   }
@@ -2792,7 +2801,20 @@ function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
 /** The daemon replaces the whole override map, so build it from confirmed settings when sending. */
 function composeProjectOverrideEntry(entry: OutboxEntry): OutboxEntry {
   const machine = outboxMachine(entry);
-  if (!machine || !entry.projectOverrideDelta) return entry;
+  if (machine === undefined || !entry.projectOverrideDelta) return entry;
+  if (machine === null) {
+    const confirmed = mergeSettings(shared("keep.settings")).projectCleanupOverrides;
+    const merged = mergeProjectCleanupOverridesMap(confirmed, entry.projectOverrideDelta, "local");
+    const composed: OutboxEntry = {
+      ...entry,
+      params: { ...entry.params, patch: { ...entry.params.patch, projectCleanupOverrides: merged } },
+    };
+    setShared(
+      OUTBOX_SHARED_KEY,
+      readRpcOutbox().map((item) => (item.id === entry.id ? composed : item))
+    );
+    return composed;
+  }
   const mk = normalizeMachineKey(machine);
   const confirmed = mergeSettings(shared("keep.settings")).machineSettings?.[mk]?.projectCleanupOverrides;
   const peerMap = (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk]?.projectCleanupOverrides;
@@ -3931,9 +3953,10 @@ async function syncSnapshotFromDaemon(
     _syncBuffering = true;
     _bufferedSyncEvents = [];
     try {
-      // Only a daemon-declared new sequence history supersedes these ACKs: reset_required for
-      // every machine, or a local sync_since snapshot for the local one. Ordinary deltas and
-      // cached peer snapshots stay guarded.
+      // A local snapshot requested after these ACKs reads the local store as it is now, so it
+      // supersedes the local ACK even from a restored or replaced core. Peer parts of a resync may
+      // come from the hub's cache (reset_required can be plain event overflow), so peer ACKs
+      // stay until that peer disconnects.
       const acksBeforeSync = new Map(_settingsAckSeqByMachine);
       const localCid = _daemonClient.statusInfo?.localCoreId || null;
       const lastSeq = localCid ? _lastSeqByCore.get(localCid) : undefined;
@@ -4016,7 +4039,7 @@ async function syncSnapshotFromDaemon(
         refreshDaemonPeers().catch(() => {});
       } else {
         const snapRes = (await _daemonClient.getSnapshot(null)) as Record<string, any> | null;
-        if (forceFull) releaseSettingsAcks(acksBeforeSync);
+        releaseSettingsAcks(acksBeforeSync, null);
         applyServerFullSnapshot(snapRes);
         _syncedMachines.add("local");
       }
