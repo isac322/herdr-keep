@@ -393,12 +393,15 @@ function toTargetParams(target: KeepTarget): Record<string, string> {
 export class KeepClientError extends Error {
   code: string;
   details: any;
+  /** True only when the request frame never reached `write()`, so the daemon cannot have run it. */
+  notSent: boolean;
 
   constructor(code: string, message?: string | null, details: any = null) {
     super(message || code);
     this.name = "KeepClientError";
     this.code = code || "client_error";
     this.details = details;
+    this.notSent = details?.not_sent === true;
   }
 }
 
@@ -756,7 +759,13 @@ export class KeepClient {
     }
   }
 
-  _enqueueWrite(ws: KeepSocketLike, obj: string | Record<string, unknown>, writeTimeoutMs = 8000): Promise<void> {
+  /** `beforeWrite` runs just before the frame reaches `write()`; returning false skips the write. */
+  _enqueueWrite(
+    ws: KeepSocketLike,
+    obj: string | Record<string, unknown>,
+    writeTimeoutMs = 8000,
+    beforeWrite: (() => boolean) | null = null
+  ): Promise<void> {
     const rawLine = typeof obj === "string" ? obj : JSON.stringify(obj);
     const isTcp = this._isTcp;
     const wireLine = isTcp && !rawLine.endsWith("\n") ? `${rawLine}\n` : rawLine;
@@ -764,6 +773,7 @@ export class KeepClient {
       .catch(() => {})
       .then(async () => {
         if (this._ws !== ws) throw new KeepClientError("disconnected", "Socket replaced");
+        if (beforeWrite && !beforeWrite()) return;
         const writePromise = Promise.resolve(ws.write(wireLine));
         if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
           await writePromise;
@@ -1405,10 +1415,44 @@ export class KeepClient {
   async request(
     method: string,
     params: Record<string, any> = {},
-    opts: { timeoutMs?: number; _retried?: boolean } = {}
+    opts: { timeoutMs?: number; _retried?: boolean; mutation?: boolean } = {}
   ): Promise<any> {
-    const _retried = Boolean(opts?._retried);
     const timeoutMs = opts?.timeoutMs ?? this._rpcTimeout(params, DEFAULT_RPC_TIMEOUT_MS);
+    const attempt = { written: false };
+    try {
+      return await this._requestOnce(method, params, timeoutMs, attempt);
+    } catch (err: any) {
+      // A frame that never reached write() cannot have run, so one more try over a fresh connection is
+      // safe for any request. Once write() was entered the outcome is unknown: a read may be resent, a
+      // mutation never is (the caller reconciles from a snapshot instead).
+      const resendUnsafe = attempt.written && opts?.mutation === true;
+      if (resendUnsafe || opts?._retried || this._closed || err?.code === "timeout" || !isClosedSocketError(err)) {
+        throw err;
+      }
+      return await this._requestOnce(method, params, timeoutMs, { written: false });
+    }
+  }
+
+  async _requestOnce(
+    method: string,
+    params: Record<string, any>,
+    timeoutMs: number,
+    attempt: { written: boolean }
+  ): Promise<any> {
+    try {
+      return await this._requestAttempt(method, params, timeoutMs, attempt);
+    } catch (err: any) {
+      if (!attempt.written && err && typeof err === "object") err.notSent = true;
+      throw err;
+    }
+  }
+
+  async _requestAttempt(
+    method: string,
+    params: Record<string, any>,
+    timeoutMs: number,
+    attempt: { written: boolean }
+  ): Promise<any> {
     if (this._closed) {
       throw new KeepClientError("disconnected", "Client disconnected");
     }
@@ -1419,11 +1463,8 @@ export class KeepClient {
         try {
           await this.connect({ timeoutMs: Math.min(timeoutMs, 10000) });
         } catch (err) {
-          if (!_retried && !this._closed && isClosedSocketError(err)) {
-            if (this._ws === staleWs && !this._connectingGen) {
-              await this.disconnect({ keepReconnectFalse: false });
-            }
-            return await this.request(method, params, { timeoutMs, _retried: true });
+          if (!this._closed && isClosedSocketError(err) && this._ws === staleWs && !this._connectingGen) {
+            await this.disconnect({ keepReconnectFalse: false });
           }
           throw err;
         }
@@ -1511,17 +1552,19 @@ export class KeepClient {
             }
           );
           this._pending.set(id, { resolve, reject, cancelTimer });
-          this._enqueueWrite(ws, { type: "req", id, method, params }, writeTimeoutMs).catch((err) => {
+          // A request that already settled (timed out or torn down while queued) is never written later.
+          const beforeWrite = (): boolean => {
+            if (!this._pending.has(id)) return false;
+            attempt.written = true;
+            return true;
+          };
+          this._enqueueWrite(ws, { type: "req", id, method, params }, writeTimeoutMs, beforeWrite).catch((err) => {
             if (this._pending.has(id)) {
               cancelTimer();
               this._pending.delete(id);
               this._notifyPendingWaiters();
               if (isClosedSocketError(err)) {
                 this._invalidateBrokenSocket(ws, err);
-                if (!_retried && !this._closed) {
-                  resolve(this.request(method, params, { timeoutMs, _retried: true }));
-                  return;
-                }
                 reject(new KeepClientError("disconnected", err?.message));
                 return;
               }

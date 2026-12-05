@@ -2316,10 +2316,9 @@ function retainFocusForUnloadedTransitions(
 const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
 const OUTBOX_MAX_ENTRIES = 200;
 const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
-const NOT_WRITTEN_RPC_CODES = ["peer_offline", "daemon_offline", "connect_failed", "handshake_failed"];
 const SILENT_DROP_OUTBOX_ERR_CODES = new Set(["deleted", "thread_deleted"]);
 const SILENT_OUTBOX_METHODS = new Set(["thread.mark_seen", "thread.ack_dormant_pane"]);
-const MUTATION_RPC_OPTIONS = { _retried: true, timeoutMs: 20000 };
+const MUTATION_RPC_OPTIONS = { timeoutMs: 20000, mutation: true };
 let _outboxSeq = 0;
 let _outboxFlushRunning = false;
 let _outboxFlushToken = 0;
@@ -2612,7 +2611,11 @@ async function requestResultSnapshot(machine: string | null, reconnect = false):
   if (!client || (!reconnect && !client.isConnected())) return;
   try {
     // An all-machines snapshot has cached peer data. Ask the owner of the mutation.
-    const res = await client.request("state.snapshot", { machine: machine || "local" }, MUTATION_RPC_OPTIONS);
+    const res = await client.request(
+      "state.snapshot",
+      { machine: machine || "local" },
+      { timeoutMs: MUTATION_RPC_OPTIONS.timeoutMs }
+    );
     if (client !== _daemonClient || !res?.snapshot || (res.snapshot.machine ?? null) !== machine) return;
     const coreId = res.snapshot.core_id ?? res.local_core_id ?? res.core_id;
     if (typeof coreId !== "string" || !coreId) return;
@@ -2828,15 +2831,12 @@ type MutationRpcError = {
   code?: string;
   message?: string;
   details?: { not_sent?: boolean };
-  isSlotAdmissionTimeout?: boolean;
+  /** Set by KeepClient: the frame never reached the socket, or the hub reports it never reached the peer. */
+  notSent?: boolean;
 };
 
 function rpcNotWritten(err: MutationRpcError | null): boolean {
-  return (
-    Boolean(err?.isSlotAdmissionTimeout) ||
-    (err?.code === "target_offline" && err.details?.not_sent === true) ||
-    NOT_WRITTEN_RPC_CODES.includes(err?.code || "")
-  );
+  return err?.notSent === true;
 }
 
 function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
@@ -8211,10 +8211,20 @@ async function callLifecycleMutation(
   const id = handOffLifecycleAction(entry, delegated);
   let checkingResult = false;
   try {
-    const res = await sendDaemonRpc((client) => client.request(method, params, MUTATION_RPC_OPTIONS), {
-      _autoStartRetried: true,
-    });
+    let dispatched = false;
+    const res = await sendDaemonRpc(
+      (client) => {
+        dispatched = true;
+        return client.request(method, params, MUTATION_RPC_OPTIONS);
+      },
+      { _autoStartRetried: true }
+    );
     if (!readActionFlight().some((item) => item.id === id)) return null;
+    if (!dispatched) {
+      // No client to send through (checking mode, or the client was replaced): nothing reached the daemon.
+      showToast(t("toast.notSent"));
+      return null;
+    }
     if (!replyFromReplacedHistory(entry.machine, res)) return res;
     checkingResult = true;
     markLifecycleResultUnknown(entry, id);

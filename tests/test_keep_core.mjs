@@ -1609,6 +1609,105 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await client.disconnect();
     }
 
+    // Delivery boundary: a request that never reached write() is retried on a fresh socket (it cannot have
+    // run); once write() was entered it is never resent, and a request that settles while still queued is
+    // never written later.
+    {
+      const frames = [];
+      const releaseHang = [];
+      let sockCount = 0;
+      const client = new clientMod.KeepClient({
+        autoReconnect: false,
+        readWsConfig: async () => ({ url: "ws://127.0.0.1:4444/ws", token: "tok" }),
+        connectSocket: async () => {
+          const sock = ++sockCount;
+          const q = [];
+          const w = [];
+          let closed = false;
+          const push = (obj) => {
+            const s = JSON.stringify(obj);
+            if (w.length > 0) w.shift().resolve(s);
+            else q.push(s);
+          };
+          return {
+            write: async (raw) => {
+              const msg = JSON.parse(String(raw));
+              if (msg.type === "hello") {
+                queueMicrotask(() =>
+                  push({
+                    type: "welcome",
+                    id: msg.id,
+                    ok: true,
+                    negotiated_schema: 2,
+                    server_schema_range: { min: 1, max: 2 },
+                    server_version: "0.1.6",
+                    local_core_id: "c1",
+                    session: "default",
+                  })
+                );
+                return;
+              }
+              frames.push({ sock, method: msg.method, tab: msg.params?.tab_id ?? null });
+              if (msg.method === "hang") {
+                await new Promise((resolve) => releaseHang.push(resolve));
+              } else if (msg.params?.tab_id === "write-fails") {
+                throw new Error("socket closed");
+              }
+              queueMicrotask(() => push({ type: "res", id: msg.id, ok: true, result: { ok: true } }));
+            },
+            read: () => {
+              if (q.length > 0) return Promise.resolve(q.shift());
+              if (closed) return Promise.reject(new Error("closed"));
+              return new Promise((resolve, reject) => w.push({ resolve, reject }));
+            },
+            close: async () => {
+              closed = true;
+              while (w.length > 0) w.shift().reject(new Error("closed"));
+            },
+          };
+        },
+      });
+      const settles = (tab) => frames.filter((f) => f.method === "thread.settle" && f.tab === tab);
+      await client.connect();
+
+      // 1. The socket drops while a Settle waits behind an in-flight write.
+      const hung = client.request("hang", {}, { timeoutMs: 60000, mutation: true }).catch((err) => err);
+      const queued = client.request("thread.settle", { tab_id: "queued" }, { timeoutMs: 60000, mutation: true });
+      await new Promise((r) => setTimeout(r, 5));
+      client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
+      assert.deepEqual(await queued, { ok: true }, "an unwritten Settle commits over the new socket");
+      assert.deepEqual(
+        settles("queued").map((f) => f.sock),
+        [2],
+        "the unwritten Settle is written exactly once, on the new socket"
+      );
+      const hungErr = await hung;
+      assert.equal(hungErr?.notSent, false, "a request already handed to write() is delivery-unknown");
+      assert.equal(frames.filter((f) => f.method === "hang").length, 1, "a written request is never resent");
+
+      // 2. write() itself rejects: the bytes may have reached the daemon, so it is not resent.
+      const writeErr = await client
+        .request("thread.settle", { tab_id: "write-fails" }, { mutation: true })
+        .catch((err) => err);
+      assert.equal(writeErr?.code, "disconnected");
+      assert.equal(writeErr?.notSent, false, "a rejected write() is delivery-unknown, not unsent");
+      assert.equal(settles("write-fails").length, 1, "a rejected write() is not retried");
+
+      // 3. A Settle times out while still queued behind a stalled write: unsent, and never written later.
+      await client.connect();
+      const stalled = client.request("hang", {}, { timeoutMs: 60000, mutation: true });
+      const late = await client
+        .request("thread.settle", { tab_id: "late" }, { timeoutMs: 30, mutation: true })
+        .catch((err) => err);
+      assert.equal(late?.code, "timeout");
+      assert.equal(late?.notSent, true, "a request that timed out before write() is unsent");
+      while (releaseHang.length > 0) releaseHang.shift()();
+      assert.deepEqual(await stalled, { ok: true });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(settles("late").length, 0, "a settled request is never written after its timeout");
+      await client.disconnect();
+    }
+
     // Closed KeepClient(autoReconnect:true) never resurrects on stale request() or reconnect()
     {
       const closedClient = new clientMod.KeepClient({
@@ -3805,7 +3904,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         }
         if (params?.machine === "rem-down") {
           const err = new Error("peer offline");
-          err.code = "peer_offline";
+          err.code = "target_offline";
+          err.details = { not_sent: true };
           throw err;
         }
         return { ok: true };
@@ -4220,7 +4320,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
       if (method === "thread.settle" && params?.machine === "gpu-remote" && failMode === "peer_offline") {
         const err = new Error("peer offline");
-        err.code = "peer_offline";
+        err.code = "target_offline";
+        err.details = { not_sent: true };
         throw err;
       }
       if (
