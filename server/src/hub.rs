@@ -220,20 +220,36 @@ struct PeerStateEntry {
     acked_seq: i64,
 }
 
+/// The worker and sequence history a forwarded write was handed to.
+struct AckOrigin {
+    generation: u64,
+    /// `None` while that worker has not installed its first snapshot yet.
+    history: Option<String>,
+}
+
 impl PeerStateEntry {
-    /// The sequence history of the cached snapshot. A replacement worker's first read always
-    /// installs a new token, so this also tells worker generations apart.
     fn history(&self) -> Option<&str> {
         self.snapshot.as_ref().and_then(|s| s.history.as_deref())
     }
 
-    /// Raises the ACK floor only while the snapshot is still from the history the request was
-    /// sent under. A reply that resumes after a newer read installed another history belongs to
-    /// the old store, so it must not raise the new history's floor.
-    fn record_ack(&mut self, sent_under: Option<&str>, seq: i64) {
-        if self.history() == sent_under {
-            self.acked_seq = self.acked_seq.max(seq);
+    fn origin(&self) -> AckOrigin {
+        AckOrigin {
+            generation: self.generation,
+            history: self.history().map(str::to_owned),
         }
+    }
+
+    /// Raises the ACK floor for a reply from the worker and history the write was sent to, and
+    /// returns whether it did. A write sent before the worker's first snapshot belongs to the
+    /// history that snapshot installs. A reply from a replaced worker, or from a history a newer
+    /// read replaced, executed on a store that is gone, so it is not recorded.
+    fn record_ack(&mut self, sent: &AckOrigin, seq: i64) -> bool {
+        let same_history = sent.history.is_none() || sent.history.as_deref() == self.history();
+        if self.generation != sent.generation || !same_history {
+            return false;
+        }
+        self.acked_seq = self.acked_seq.max(seq);
+        true
     }
 }
 
@@ -633,20 +649,28 @@ impl Hub {
             } else {
                 Duration::from_secs(15)
             };
-            // The history the write is sent under; a reply that comes back after a newer read
-            // replaced it is not recorded.
-            let sent_under = self
+            // The worker and history the write is handed to; see `record_ack`.
+            let sent = self
                 .peers_state
                 .read()
                 .await
                 .get(remote_cid)
-                .and_then(|e| e.history().map(str::to_owned));
+                .map(PeerStateEntry::origin);
             let mut res = exchange_peer_request(&req_tx, req_id, fwd, wait_timeout).await?;
 
             stamp_forwarded_response(&mut res, &alias);
             if let Some(seq) = res.get("seq").and_then(|x| x.as_i64()) {
-                if let Some(entry) = self.peers_state.write().await.get_mut(remote_cid) {
-                    entry.record_ack(sent_under.as_deref(), seq);
+                let recorded = match (&sent, self.peers_state.write().await.get_mut(remote_cid)) {
+                    (Some(sent), Some(entry)) => entry.record_ack(sent, seq),
+                    _ => false,
+                };
+                if !recorded {
+                    // The write ran on a store the current history replaced, so its outcome is
+                    // unknown here; an unmarked `target_offline` makes the client reconcile.
+                    return Err(RpcErr::new(
+                        "target_offline",
+                        format!("Remote peer '{remote_cid}' changed while the write was in flight"),
+                    ));
                 }
             }
             Ok(res)
@@ -4748,28 +4772,39 @@ mod tests {
     }
 
     #[test]
-    fn ack_from_a_replaced_history_does_not_raise_the_floor() {
+    fn ack_is_recorded_only_for_the_worker_and_history_that_ran_the_write() {
         let snap = |history: &str| {
             Some(Arc::new(MachineStateSnapshot {
                 history: Some(history.into()),
                 ..Default::default()
             }))
         };
+        // A worker accepts a write before its first snapshot; that snapshot then installs the
+        // history the write ran under, so the ACK still counts.
         let mut entry = PeerStateEntry {
-            snapshot: snap("old"),
+            generation: 1,
             ..Default::default()
         };
-        entry.record_ack(Some("old"), 500);
-        assert_eq!(
-            entry.acked_seq, 500,
-            "a reply under the current history is recorded"
-        );
+        let before_baseline = entry.origin();
+        entry.snapshot = snap("old");
+        assert!(entry.record_ack(&before_baseline, 500));
+        assert_eq!(entry.acked_seq, 500);
+        let under_old = entry.origin();
         // A replacement worker installs its restored snapshot while a write sent to the old
         // worker is still in flight; that reply must not move the new history's floor.
+        entry.generation = 2;
         entry.snapshot = snap("replacement");
-        entry.record_ack(Some("old"), 1000);
+        assert!(!entry.record_ack(&under_old, 1000));
+        assert!(
+            !entry.record_ack(&before_baseline, 1000),
+            "a replaced worker's write"
+        );
         assert_eq!(entry.acked_seq, 500);
-        entry.record_ack(Some("replacement"), 11);
+        // A restore inside the same worker replaces the history too.
+        let under_replacement = entry.origin();
+        entry.snapshot = snap("restored");
+        assert!(!entry.record_ack(&under_replacement, 1000));
+        assert!(entry.record_ack(&entry.origin(), 11));
         assert_eq!(entry.acked_seq, 500, "the floor only rises");
     }
 
