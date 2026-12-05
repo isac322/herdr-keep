@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import { props, closeOverlay, spaces, focused, knownAgents, home, checking } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
@@ -34,6 +34,9 @@ import {
   locKey,
   zedIconBtn,
   zedBtn,
+  zedInputBar,
+  zedInputField,
+  zedPill,
   zedKbd,
   zedFloatCard,
   zedDialogFrame,
@@ -135,10 +138,7 @@ export default class KeepNewThread extends View {
       curSpace,
     });
 
-    this.searchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.searchPlaceholder") }), {
-      onFocus: (_e, c2) => c2?.notify?.(),
-      onBlur: (_e, c2) => c2?.notify?.(),
-    });
+    this.searchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.searchPlaceholder") }));
     this.searchInput.on("change", (_e, c2) => {
       this.query = this.searchInput.value();
       this.error = null;
@@ -147,10 +147,7 @@ export default class KeepNewThread extends View {
     });
     this.searchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
-    this.branchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.branchPlaceholder") }), {
-      onFocus: (_e, c2) => c2?.notify?.(),
-      onBlur: (_e, c2) => c2?.notify?.(),
-    });
+    this.branchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.branchPlaceholder") }));
     this.branchInput.on("change", (_e, c2) => {
       this.error = null;
       c2?.notify?.();
@@ -633,27 +630,21 @@ export default class KeepNewThread extends View {
             .size_full()
             // 1. Flush Command Search Header (Monotone Step Bleed)
             .child(
-              h_flex()
-                .flex_none()
-                .h(36)
-                .w_full()
-                .p(0)
-                .gap(0)
-                .bg(c.inputBg)
-                .when(isInputFocused(this.searchInput, cx), (el) => el.border_b(2).border_color(c.focusBorder))
-                .items_center()
-                .child(
-                  h_flex()
-                    .flex_none()
-                    .w(36)
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .child(svg(I("search")).w(UI.icon).h(UI.icon).text_color(c.muted))
-                )
-                .child(Input.new(this.searchInput).flex_1().min_w(0).pr(6).text_size(UI.fsBody).text_color(c.fg))
-                .when(this.query.length > 0, (el) =>
-                  el.child(
+              zedInputBar(c, {
+                input: this.searchInput,
+                cx,
+                h: 36,
+                flush: true,
+                textSize: UI.fsBody,
+                leading: h_flex()
+                  .flex_none()
+                  .w(36)
+                  .h_full()
+                  .items_center()
+                  .justify_center()
+                  .child(svg(I("search")).w(UI.icon).h(UI.icon).text_color(c.muted)),
+                trailing: [
+                  this.query.length > 0 &&
                     zedIconBtn(c, {
                       id: "nt-search-clear",
                       icon: "x",
@@ -668,10 +659,7 @@ export default class KeepNewThread extends View {
                         this.searchInput.focus();
                         c2.notify();
                       },
-                    })
-                  )
-                )
-                .child(
+                    }),
                   zedIconBtn(c, {
                     id: "nt-close",
                     icon: "x",
@@ -681,8 +669,9 @@ export default class KeepNewThread extends View {
                     size: 36,
                     iconSize: 14,
                     onClick: () => closeOverlay(props()?.overlay),
-                  })
-                )
+                  }),
+                ],
+              })
             )
             // 2. Borderless Project List + Flush Add Project Row
             .child(
@@ -782,44 +771,18 @@ export default class KeepNewThread extends View {
                           .flex_none()
                           .gap(6)
                           .items_center()
-                          .when(Boolean(branchTxt), (e2) =>
-                            e2.child(
-                              div()
-                                .px(6)
-                                .h(19)
-                                .bg(c.raised)
-                                .flex()
-                                .items_center()
-                                .text_size(UI.fsMeta)
-                                .text_color(c.dim)
-                                .child(branchTxt)
-                            )
-                          )
+                          .when(Boolean(branchTxt), (e2) => e2.child(zedPill(c, { label: branchTxt!, size: "xs" })))
                           .when(Boolean(hostPillLabel), (e2) =>
                             e2.child(
-                              div()
-                                .px(5)
-                                .h(19)
-                                .bg(rowMachine && !isMultiBindingRow ? c.accentSurface : c.raised)
-                                .flex()
-                                .items_center()
-                                .text_size(UI.fsMeta)
-                                .text_color(rowMachine && !isMultiBindingRow ? c.accentText : c.dim)
-                                .child(hostPillLabel!)
+                              zedPill(c, {
+                                label: hostPillLabel!,
+                                size: "xs",
+                                tone: rowMachine && !isMultiBindingRow ? "accent" : "neutral",
+                              })
                             )
                           )
                           .when(item.isScratch, (e2) =>
-                            e2.child(
-                              div()
-                                .px(6)
-                                .h(19)
-                                .bg(c.raised)
-                                .flex()
-                                .items_center()
-                                .text_size(UI.fsMeta)
-                                .text_color(c.dim)
-                                .child(t("newThread.scratchPill"))
-                            )
+                            e2.child(zedPill(c, { label: t("newThread.scratchPill"), size: "xs" }))
                           )
                           // Permanent return-key slot keeps branch & machine tags aligned across active/inactive rows
                           .child(
@@ -1165,17 +1128,12 @@ export default class KeepNewThread extends View {
                             })
                         )
                         .child(
-                          Input.new(this.branchInput)
-                            .flex_1()
-                            .min_w(0)
-                            .h(22)
-                            .px(6)
-                            .bg(c.inputBg)
-                            .when(isInputFocused(this.branchInput, cx), (el) =>
-                              el.border_b(2).border_color(c.focusBorder)
-                            )
-                            .text_size(UI.fsSub)
-                            .text_color(c.fg)
+                          zedInputField(c, this.branchInput, cx, {
+                            flex: true,
+                            h: 22,
+                            px: 6,
+                            textSize: UI.fsSub,
+                          })
                         )
                     )
                     .when(!noMatches && isScratch && machineOpts.length > 1, (el) =>

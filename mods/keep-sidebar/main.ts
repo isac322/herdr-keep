@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Color, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
 import {
   spaces,
   panes,
@@ -92,6 +92,8 @@ import {
   refreshMachinesList,
   getMachineOptions,
   zedIconBtn,
+  zedInputBar,
+  zedPill,
   zedRailRow,
   zedBtn,
   t,
@@ -235,10 +237,7 @@ export default class KeepSidebar extends View {
 
   createSearchInput() {
     this._searchLocale = getActiveLocale();
-    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }), {
-      onFocus: (_e, c2) => c2?.notify?.(),
-      onBlur: (_e, c2) => c2?.notify?.(),
-    });
+    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }));
     this.search.on("change", (_e, c2) => {
       this.searchQuery = this.search.value();
       setUi({ searchQuery: this.searchQuery });
@@ -262,8 +261,6 @@ export default class KeepSidebar extends View {
     try {
       next = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder"), value: prevVal }), {
         initialFocused: wasFocused,
-        onFocus: (_e, c2) => c2?.notify?.(),
-        onBlur: (_e, c2) => c2?.notify?.(),
       });
       next.on("change", (_e, c2) => {
         this.searchQuery = next!.value();
@@ -930,16 +927,12 @@ export default class KeepSidebar extends View {
           .gap(6)
           .items_center()
           .child(
-            div()
-              .px(7)
-              .h(20)
-              .bg(c.indigoSurface)
-              .flex()
-              .items_center()
-              .text_size(UI.fsMeta)
-              .font_medium()
-              .text_color(c.indigo)
-              .child(`${count}`)
+            zedPill(c, {
+              label: `${count}`,
+              tone: "indigo",
+              size: "xs",
+              fontWeight: "medium",
+            })
           )
           .child(
             svg(I(collapsed ? "chevron-right" : "chevron-down"))
@@ -994,16 +987,7 @@ export default class KeepSidebar extends View {
       : item.projectName || item.space?.name || t("common.project");
 
     const hostBadge = item.machine
-      ? div()
-          .px(5)
-          .h(17)
-          .rounded(2)
-          .bg(c.raised)
-          .flex()
-          .items_center()
-          .text_size(UI.fsMeta)
-          .text_color(c.muted)
-          .child(item.machine)
+      ? zedPill(c, { label: item.machine, size: "xs" })
       : svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim);
 
     const snoozeTriggerId = `ra-snz-${item.tabId}`;
@@ -1064,26 +1048,15 @@ export default class KeepSidebar extends View {
           })
         );
     } else if (item.wokeFromSnooze) {
-      let wokePill = h_flex()
-        .id(`ra-woke-${item.tabId}`)
-        .h(20)
-        .px(6)
-        .bg(c.blockedSurface)
-        .gap(4)
-        .items_center()
-        .child(svg(I("bell")).w(11).h(11).text_color(c.blocked))
-        .child(div().text_size(UI.fsMeta).font_medium().text_color(c.blocked).child(t("badge.shortWoke")));
-      if (!inert) {
-        wokePill = wokePill
-          .cursor_pointer()
-          .tooltip(t("sidebar.dismissWokeTip"))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => {
-            cx?.stop_propagation?.();
-            dismissWoke(item.tabId);
-          });
-      }
-      rightSlot = wokePill;
+      rightSlot = zedPill(c, {
+        id: `ra-woke-${item.tabId}`,
+        label: t("badge.shortWoke"),
+        icon: "bell",
+        tone: "blocked",
+        size: "xs",
+        tooltip: inert ? null : t("sidebar.dismissWokeTip"),
+        onClick: inert ? null : () => dismissWoke(item.tabId),
+      });
     } else if (inAttn && (item.unread || item.liveStatus === "completed") && !item.isBlocked && !item.isWorkingNow) {
       let settlePill = h_flex()
         .id(`ra-attn-stl-${item.tabId}`)
@@ -1681,19 +1654,7 @@ export default class KeepSidebar extends View {
                     flexTruncateText(item.title, { size: UI.fsControl, color: mode === "settled" ? c.muted : c.fg })
                   )
                   .when((mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
-                    el.child(
-                      div()
-                        .px(4)
-                        .h(16)
-                        .rounded(2)
-                        .bg(c.raised)
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .text_size(UI.fsMeta)
-                        .text_color(c.muted)
-                        .child(item.machine)
-                    )
+                    el.child(zedPill(c, { label: item.machine!, size: "xs" }))
                   )
               )
               .child(h_flex().min_w(68).flex_none().justify_end().items_center().child(rightSlot)),
@@ -2264,18 +2225,7 @@ export default class KeepSidebar extends View {
                     })
                   )
                   .when(!pg.isMultiMachine && Boolean(pg.machine), (e3) =>
-                    e3.child(
-                      div()
-                        .px(5)
-                        .h(17)
-                        .bg(c.raised)
-                        .flex()
-                        .items_center()
-                        .text_size(UI.fsMeta)
-                        .text_color(c.muted)
-                        .flex_none()
-                        .child(`@${pg.machine}`)
-                    )
+                    e3.child(zedPill(c, { label: `@${pg.machine}`, size: "xs" }))
                   )
               )
               .child(
@@ -2853,18 +2803,40 @@ export default class KeepSidebar extends View {
               .gap(4)
               .items_center()
               .child(
-                h_flex()
-                  .id("sb-search-wrap")
-                  .flex_1()
-                  .min_w(0)
-                  .h(34)
-                  .px(10)
-                  .gap(7)
-                  .bg(isInputFocused(this.search, cx) ? c.inputBg : "#00000000")
-                  .when(isInputFocused(this.search, cx), (el) => el.border_b(2).border_color(c.focusBorder))
-                  .hover((sh) => sh.bg(c.hover))
-                  .items_center()
-                  .on_key_down((ev, c2) => {
+                zedInputBar(c, {
+                  id: "sb-search-wrap",
+                  input: this.search,
+                  cx,
+                  flex: true,
+                  h: 34,
+                  px: 10,
+                  gap: 7,
+                  textSize: UI.fsBody,
+                  quiet: true,
+                  hoverBg: c.hover,
+                  leading: svg(I("search")).w(15).h(15).flex_none().text_color(c.muted),
+                  trailing:
+                    q.length > 0
+                      ? div()
+                          .id("sb-search-clear")
+                          .w(22)
+                          .h(22)
+                          .flex_none()
+                          .flex()
+                          .items_center()
+                          .justify_center()
+                          .cursor_pointer()
+                          .hover((sh) => sh.bg(c.selected))
+                          .on_click((_e, c2) => {
+                            this.searchQuery = "";
+                            this.search.set_value("");
+                            if (st.ui.searchQuery) setUi({ searchQuery: "" });
+                            focusActiveTerminal();
+                            c2?.notify();
+                          })
+                          .child(svg(I("x")).w(13).h(13).text_color(c.muted))
+                      : null,
+                  onKeyDown: (ev, c2) => {
                     const nk = normalizeKey(ev);
                     if (nk.key === "escape" && nk.unmodified) {
                       c2.stop_propagation();
@@ -2882,31 +2854,8 @@ export default class KeepSidebar extends View {
                         focusActiveTerminal();
                       }
                     }
-                  })
-                  .child(svg(I("search")).w(15).h(15).flex_none().text_color(c.muted))
-                  .child(Input.new(this.search).flex_1().min_w(0).text_size(UI.fsBody).text_color(c.fg))
-                  .when(q.length > 0, (el) =>
-                    el.child(
-                      div()
-                        .id("sb-search-clear")
-                        .w(22)
-                        .h(22)
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover((sh) => sh.bg(c.selected))
-                        .on_click((_e, c2) => {
-                          this.searchQuery = "";
-                          this.search.set_value("");
-                          if (st.ui.searchQuery) setUi({ searchQuery: "" });
-                          focusActiveTerminal();
-                          c2?.notify();
-                        })
-                        .child(svg(I("x")).w(13).h(13).text_color(c.muted))
-                    )
-                  )
+                  },
+                })
               )
               .when(projectsMap.size > 0, (el) =>
                 el.child(

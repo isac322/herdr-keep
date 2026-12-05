@@ -170,7 +170,9 @@ export default class KeepToast extends View {
           .flex_none()
           .size(20)
           .child(renderAgentIcon(s.agent, 20, { c }))
-          .child(div().absolute().right(-3).bottom(-3).size(10).rounded(5).border_2().border_color(c.popover).bg(tone))
+          .child(
+            div().absolute().right(-3).bottom(-3).size(10).rounded_full().border_2().border_color(c.popover).bg(tone)
+          )
       )
       .child(
         v_flex()

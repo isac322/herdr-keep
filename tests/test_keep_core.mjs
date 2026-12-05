@@ -120,6 +120,7 @@ const mockModules = {
   "gpui-base": {
     h_flex: chainProxy,
     v_flex: chainProxy,
+    Input: { new: chainProxy },
   },
   "fs/promises": {
     ...fsp,
@@ -6013,9 +6014,30 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   };
 
-  for (const themeName of ["keep.json", "keep-light.json"]) {
+  const keepManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"), "utf8"));
+  const keepLayout = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
+  const themeIds = keepManifest.themes || [];
+  assert.ok(
+    Array.isArray(themeIds) && themeIds.length >= 2,
+    "manifest.json must declare at least dark and light themes"
+  );
+  assert.equal(new Set(themeIds).size, themeIds.length, "manifest.json themes entries must be distinct");
+  for (const id of themeIds) {
+    assert.ok(
+      typeof id === "string" && id.length > 0 && !id.endsWith(".json"),
+      `theme ID "${id}" must omit .json suffix`
+    );
+  }
+  assert.ok(
+    themeIds.includes(keepLayout.theme?.dark) && themeIds.includes(keepLayout.theme?.light),
+    "manifest.json themes must register layouts/keep.json configured dark and light theme IDs"
+  );
+
+  for (const themeId of themeIds) {
+    const themeName = `${themeId}.json`;
     const themeObj = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", themeName), "utf8"));
     const cols = themeObj.colors;
+    const isDark = relLuminance(themeObj.colors?.surface || themeObj.background) < 0.25;
     assert.ok(typeof cols.ring === "string" && cols.ring.startsWith("#"), `${themeName}: defines ring token`);
     for (const bgKey of ["surface", "chrome", "popover", "raised"]) {
       for (const fgKey of ["foreground", "muted", "dim"]) {
@@ -6027,17 +6049,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
     }
     assert.ok(contrastRatio(cols.accent_foreground, cols.accent) >= 4.5, `${themeName}: accent button contrast >= 4.5`);
-  }
 
-  // Also test C() semantic surface/text pairs in BOTH dark & light modes (fallback + real theme tokens)
-  for (const [label, isDark, themeFile] of [
-    ["dark", true, "keep.json"],
-    ["light", false, "keep-light.json"],
-  ]) {
-    const themeCols = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", themeFile), "utf8")).colors;
+    // Also test C() semantic surface/text pairs for every registered theme (fallback + real theme tokens)
     for (const [modeLabel, tMock] of [
-      [`${label}-fallback`, {}],
-      [`${label}-theme`, themeCols],
+      [`${themeId}-fallback`, {}],
+      [`${themeId}-theme`, cols],
     ]) {
       const semUi = loadEsmInVm(UI_PATH, {
         "./keep_i18n.js": i18nMod,
@@ -6073,7 +6089,24 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     }
   }
 
-  // Also test C() dynamic derivation on herdr-app built-in moss (dark) and paper (light) themes
+  // Keep Light with overridden colors.surface=#c0c0c0 preserves WCAG AA contrast on raised surface pill pairs
+  {
+    const keepLightCols = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", "keep-light.json"), "utf8")).colors;
+    const overriddenUi = loadEsmInVm(UI_PATH, {
+      "./keep_i18n.js": i18nMod,
+      "./keep_client.js": clientMod,
+      herdr: {
+        ...mockModules.herdr,
+        settings: () => ({ ...host.settings, dark: false }),
+        theme: () => ({ ...keepLightCols, surface: "#c0c0c0" }),
+      },
+    });
+    const ovPal = overriddenUi.C();
+    assert.ok(
+      contrastRatio(ovPal.done, ovPal.raised) >= 4.5,
+      `keep-light surface=#c0c0c0: done (${ovPal.done}) on raised (${ovPal.raised}) must stay >= 4.5`
+    );
+  }
   const builtInThemes = [
     [
       "moss",

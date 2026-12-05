@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import { props, focused } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -21,13 +21,13 @@ import {
   closePopupAction,
   openSettingsDialog,
   zedBtn,
+  zedInputBar,
   zedRailRow,
   zedPopupFrame,
   bindPopupEscapeKey,
   createViewScope,
   normalizeKey,
   trackInputFocus,
-  isInputFocused,
   flexTruncateText,
 } from "../../src/keep_core.ts";
 
@@ -46,8 +46,6 @@ export default class KeepSnooze extends View {
     this.invalid = false;
     this.input = trackInputFocus(InputState.new({ placeholder: t("snooze.placeholder"), value: this.customText }), {
       initialFocused: true,
-      onFocus: (_e, c2) => c2?.notify?.(),
-      onBlur: (_e, c2) => c2?.notify?.(),
     });
     this.input.on("change", (_e, c2) => {
       this.customText = this.input.value();
@@ -138,41 +136,33 @@ export default class KeepSnooze extends View {
         .bg(c.popover)
         // Flush Picker Input Bar at top
         .child(
-          h_flex()
-            .w_full()
-            .h(34)
-            .p(0)
-            .gap(0)
-            .bg(this.invalid ? c.errorSurface : c.inputBg)
-            .when(this.invalid || isInputFocused(this.input, cx), (el) =>
-              el.border_b(2).border_color(this.invalid ? c.error : c.focusBorder)
-            )
-            .items_center()
-            .child(
-              h_flex()
-                .flex_none()
-                .w(30)
-                .h_full()
-                .items_center()
-                .justify_center()
-                .child(
-                  svg(I("alarm-clock"))
-                    .w(14)
-                    .h(14)
-                    .text_color(this.invalid ? c.error : c.dim)
-                )
-            )
-            .child(Input.new(this.input).flex_1().min_w(0).pr(6).text_size(UI.fsControl).text_color(c.fg))
-            .child(
-              zedBtn(c, {
-                id: "snz-custom-go",
-                label: t("snooze.set"),
-                variant: "primary",
-                flush: true,
-                minW: 46,
-                onClick: (_e, c2) => this.applyCustom(c2),
-              })
-            )
+          zedInputBar(c, {
+            input: this.input,
+            cx,
+            h: 34,
+            flush: true,
+            invalid: this.invalid,
+            leading: h_flex()
+              .flex_none()
+              .w(30)
+              .h_full()
+              .items_center()
+              .justify_center()
+              .child(
+                svg(I("alarm-clock"))
+                  .w(14)
+                  .h(14)
+                  .text_color(this.invalid ? c.error : c.dim)
+              ),
+            trailing: zedBtn(c, {
+              id: "snz-custom-go",
+              label: t("snooze.set"),
+              variant: "primary",
+              flush: true,
+              minW: 46,
+              onClick: (_e, c2) => this.applyCustom(c2),
+            }),
+          })
         )
         .when(this.invalid, (el) =>
           el.child(
