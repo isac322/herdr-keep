@@ -38,6 +38,22 @@ const SLOW_RETRY_INCOMPATIBLE_MS = 15000;
 const MIN_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
+// Reads the daemon can run twice with no effect. Only these are sent again after a closed socket; any
+// other request fails, with `notSent` when its frame never reached write(), and the caller decides.
+const IDEMPOTENT_RPC_METHODS = new Set([
+  "protocol.describe",
+  "state.snapshot",
+  "sync.since",
+  "fs.stat",
+  "fs.dirs",
+  "fs.files",
+  "fs.read",
+  "fs.repos",
+  "fs.branches",
+  "fs.diff",
+  "env.probe_agents",
+  "pr.list",
+]);
 const TCP_READ_CHUNK_BYTES = 65536;
 const WS_MAX_INFLIGHT_RPCS = 4;
 const WS_MAX_INFLIGHT_PER_TARGET = 2;
@@ -393,12 +409,15 @@ function toTargetParams(target: KeepTarget): Record<string, string> {
 export class KeepClientError extends Error {
   code: string;
   details: any;
+  /** True only when the request frame never reached `write()`, so the daemon cannot have run it. */
+  notSent: boolean;
 
   constructor(code: string, message?: string | null, details: any = null) {
     super(message || code);
     this.name = "KeepClientError";
     this.code = code || "client_error";
     this.details = details;
+    this.notSent = details?.not_sent === true;
   }
 }
 
@@ -756,7 +775,13 @@ export class KeepClient {
     }
   }
 
-  _enqueueWrite(ws: KeepSocketLike, obj: string | Record<string, unknown>, writeTimeoutMs = 8000): Promise<void> {
+  /** `beforeWrite` runs just before the frame reaches `write()`; returning false skips the write. */
+  _enqueueWrite(
+    ws: KeepSocketLike,
+    obj: string | Record<string, unknown>,
+    writeTimeoutMs = 8000,
+    beforeWrite: (() => boolean) | null = null
+  ): Promise<void> {
     const rawLine = typeof obj === "string" ? obj : JSON.stringify(obj);
     const isTcp = this._isTcp;
     const wireLine = isTcp && !rawLine.endsWith("\n") ? `${rawLine}\n` : rawLine;
@@ -764,6 +789,7 @@ export class KeepClient {
       .catch(() => {})
       .then(async () => {
         if (this._ws !== ws) throw new KeepClientError("disconnected", "Socket replaced");
+        if (beforeWrite && !beforeWrite()) return;
         const writePromise = Promise.resolve(ws.write(wireLine));
         if (!hasLiveTimerProvider(this.timerProvider) || !writeTimeoutMs || writeTimeoutMs <= 0) {
           await writePromise;
@@ -1407,6 +1433,23 @@ export class KeepClient {
     params: Record<string, any> = {},
     opts: { timeoutMs?: number; _retried?: boolean } = {}
   ): Promise<any> {
+    const attempt = { written: false };
+    try {
+      return await this._requestAttempt(method, params, opts, attempt);
+    } catch (err: any) {
+      // The transport is the only layer that knows whether the frame reached write(). The client never
+      // resends after a failed write; the caller decides, with fresh state, whether to send again.
+      if (!attempt.written && err && typeof err === "object") err.notSent = true;
+      throw err;
+    }
+  }
+
+  async _requestAttempt(
+    method: string,
+    params: Record<string, any>,
+    opts: { timeoutMs?: number; _retried?: boolean },
+    attempt: { written: boolean }
+  ): Promise<any> {
     const _retried = Boolean(opts?._retried);
     const timeoutMs = opts?.timeoutMs ?? this._rpcTimeout(params, DEFAULT_RPC_TIMEOUT_MS);
     if (this._closed) {
@@ -1419,11 +1462,12 @@ export class KeepClient {
         try {
           await this.connect({ timeoutMs: Math.min(timeoutMs, 10000) });
         } catch (err) {
-          if (!_retried && !this._closed && isClosedSocketError(err)) {
+          // Nothing was sent yet; only a read is tried over one more connection. A mutation fails `notSent`.
+          if (!_retried && !this._closed && IDEMPOTENT_RPC_METHODS.has(method) && isClosedSocketError(err)) {
             if (this._ws === staleWs && !this._connectingGen) {
               await this.disconnect({ keepReconnectFalse: false });
             }
-            return await this.request(method, params, { timeoutMs, _retried: true });
+            return await this._requestAttempt(method, params, { timeoutMs, _retried: true }, attempt);
           }
           throw err;
         }
@@ -1478,6 +1522,7 @@ export class KeepClient {
       const writeTimeoutMs = Math.min(Math.max(timeoutMs, 1000), 8000);
       try {
         return await new Promise((resolve, reject) => {
+          let timerGone = false;
           const cancelTimer = scheduleSafeTimer(
             timeoutMs,
             () => {
@@ -1501,25 +1546,34 @@ export class KeepClient {
             },
             {
               provider: this.timerProvider,
+              // No timer is left to bound the reply (the timer provider was torn down), possibly before the
+              // request was registered. The request ends here, is never written later, and is not a lost
+              // socket, so nothing resends it.
               onCancel: () => {
-                if (this._pending.has(id)) {
-                  this._pending.delete(id);
-                  this._notifyPendingWaiters();
-                  reject(new KeepClientError("disconnected", `Request ${method} cancelled on teardown`));
-                }
+                timerGone = true;
+                if (this._pending.delete(id)) this._notifyPendingWaiters();
+                reject(new KeepClientError("cancelled", `Request ${method} cancelled on teardown`));
               },
             }
           );
+          if (timerGone) return;
           this._pending.set(id, { resolve, reject, cancelTimer });
-          this._enqueueWrite(ws, { type: "req", id, method, params }, writeTimeoutMs).catch((err) => {
+          // A request that already settled (timed out or torn down while queued) is never written later.
+          const beforeWrite = (): boolean => {
+            if (!this._pending.has(id)) return false;
+            attempt.written = true;
+            return true;
+          };
+          this._enqueueWrite(ws, { type: "req", id, method, params }, writeTimeoutMs, beforeWrite).catch((err) => {
             if (this._pending.has(id)) {
               cancelTimer();
               this._pending.delete(id);
               this._notifyPendingWaiters();
               if (isClosedSocketError(err)) {
                 this._invalidateBrokenSocket(ws, err);
-                if (!_retried && !this._closed) {
-                  resolve(this.request(method, params, { timeoutMs, _retried: true }));
+                // Only a read is sent again; a mutation fails here and its caller reports it.
+                if (!_retried && !this._closed && IDEMPOTENT_RPC_METHODS.has(method)) {
+                  resolve(this._requestAttempt(method, params, { timeoutMs, _retried: true }, attempt));
                   return;
                 }
                 reject(new KeepClientError("disconnected", err?.message));

@@ -1609,6 +1609,129 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await client.disconnect();
     }
 
+    // Delivery boundary: the client marks a request that never reached write() as notSent and never resends
+    // a mutation on its own (the caller reports it); a request that settles while still queued is never
+    // written later.
+    {
+      const frames = [];
+      const releaseHang = [];
+      let sockCount = 0;
+      let failConnects = 0;
+      const client = new clientMod.KeepClient({
+        autoReconnect: false,
+        readWsConfig: async () => ({ url: "ws://127.0.0.1:4444/ws", token: "tok" }),
+        connectSocket: async () => {
+          if (failConnects > 0) {
+            failConnects--;
+            throw new Error("connection reset");
+          }
+          const sock = ++sockCount;
+          const q = [];
+          const w = [];
+          let closed = false;
+          const push = (obj) => {
+            const s = JSON.stringify(obj);
+            if (w.length > 0) w.shift().resolve(s);
+            else q.push(s);
+          };
+          return {
+            write: async (raw) => {
+              const msg = JSON.parse(String(raw));
+              if (msg.type === "hello") {
+                queueMicrotask(() =>
+                  push({
+                    type: "welcome",
+                    id: msg.id,
+                    ok: true,
+                    negotiated_schema: 2,
+                    server_schema_range: { min: 1, max: 2 },
+                    server_version: "0.1.6",
+                    local_core_id: "c1",
+                    session: "default",
+                  })
+                );
+                return;
+              }
+              frames.push({ sock, method: msg.method, tab: msg.params?.tab_id ?? null });
+              if (msg.method === "hang") {
+                await new Promise((resolve) => releaseHang.push(resolve));
+              } else if (msg.params?.tab_id === "write-fails") {
+                throw new Error("socket closed");
+              }
+              queueMicrotask(() => push({ type: "res", id: msg.id, ok: true, result: { ok: true } }));
+            },
+            read: () => {
+              if (q.length > 0) return Promise.resolve(q.shift());
+              if (closed) return Promise.reject(new Error("closed"));
+              return new Promise((resolve, reject) => w.push({ resolve, reject }));
+            },
+            close: async () => {
+              closed = true;
+              while (w.length > 0) w.shift().reject(new Error("closed"));
+            },
+          };
+        },
+      });
+      const settles = (tab) => frames.filter((f) => f.method === "thread.settle" && f.tab === tab);
+      await client.connect();
+
+      // 1. The socket drops while a Settle waits behind an in-flight write.
+      const hung = client.request("hang", {}, { timeoutMs: 60000 }).catch((err) => err);
+      const queued = client.request("thread.settle", { tab_id: "queued" }, { timeoutMs: 60000 }).catch((err) => err);
+      await new Promise((r) => setTimeout(r, 5));
+      client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
+      const queuedErr = await queued;
+      assert.equal(queuedErr?.notSent, true, "a Settle still queued behind a write is unsent");
+      assert.equal(settles("queued").length, 0, "the client does not resend an unsent Settle on its own");
+      const hungErr = await hung;
+      assert.equal(hungErr?.notSent, false, "a request already handed to write() is delivery-unknown");
+      assert.equal(frames.filter((f) => f.method === "hang").length, 1, "a written request is never resent");
+
+      // 2. write() itself rejects: the bytes may have reached the daemon. A mutation is not resent; a read
+      // is sent once more.
+      await client.connect();
+      const writeErr = await client.request("thread.settle", { tab_id: "write-fails" }).catch((err) => err);
+      assert.equal(writeErr?.code, "disconnected");
+      assert.equal(writeErr?.notSent, false, "a rejected write() is delivery-unknown, not unsent");
+      assert.equal(settles("write-fails").length, 1, "a mutation whose write() rejected is not resent");
+      await client.connect();
+      await client.request("fs.stat", { tab_id: "write-fails" }).catch((err) => err);
+      assert.equal(
+        frames.filter((f) => f.method === "fs.stat").length,
+        2,
+        "a read whose write() rejected is sent once more"
+      );
+
+      // 3. A Settle times out while still queued behind a stalled write: unsent, and never written later.
+      await client.connect();
+      const stalled = client.request("hang", {}, { timeoutMs: 60000 });
+      const late = await client.request("thread.settle", { tab_id: "late" }, { timeoutMs: 30 }).catch((err) => err);
+      assert.equal(late?.code, "timeout");
+      assert.equal(late?.notSent, true, "a request that timed out before write() is unsent");
+      while (releaseHang.length > 0) releaseHang.shift()();
+      assert.deepEqual(await stalled, { ok: true });
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(settles("late").length, 0, "a settled request is never written after its timeout");
+
+      // 4. The socket is gone and the first reconnect fails: a Settle is unsent and not tried again, a read
+      // gets one more connection.
+      client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
+      failConnects = 1;
+      const reconnectErr = await client.request("thread.settle", { tab_id: "reconnect" }).catch((err) => err);
+      assert.equal(reconnectErr?.notSent, true, "a Settle whose reconnect failed is unsent");
+      assert.equal(settles("reconnect").length, 0, "a Settle is not sent over a second connection attempt");
+      client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
+      failConnects = 1;
+      const statsBefore = frames.filter((f) => f.method === "fs.stat").length;
+      await client.request("fs.stat", { tab_id: "reconnect" });
+      assert.equal(
+        frames.filter((f) => f.method === "fs.stat").length,
+        statsBefore + 1,
+        "a read is sent once over a second connection attempt"
+      );
+      await client.disconnect();
+    }
+
     // Closed KeepClient(autoReconnect:true) never resurrects on stale request() or reconnect()
     {
       const closedClient = new clientMod.KeepClient({
@@ -2295,6 +2418,37 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       scrAddCall?.args?.folder?.startsWith("/Volumes/FastSSD/scratch/"),
       "createNewThread places scratch folder under scratchBaseDir"
     );
+
+    // A failed preparation launches without it only when the daemon or peer is confirmed unavailable,
+    // whatever connection status the launcher had: an unsent request is followed by a read-only
+    // probe, and a daemon that answers gets "Not sent"; a request that may have been written gets
+    // "Result unknown". A daemon error reply keeps the existing fallback.
+    const rpcErr = (code, notSent) =>
+      Object.assign(new Error(code), { code, ...(notSent ? { details: { not_sent: true } } : {}) });
+    for (const [label, prepareErr, describeErr, expectError] of [
+      ["an unsent connector reset", rpcErr("connect_failed", true), null, "Not sent"],
+      ["an EOF before welcome", rpcErr("disconnected", true), null, "Not sent"],
+      ["a written preparation lost with the socket", rpcErr("disconnected", false), null, "Result unknown — check"],
+      ["an unreachable target", rpcErr("target_offline", true), null, null],
+      ["an unreachable daemon", rpcErr("connect_failed", true), rpcErr("connect_failed", true), null],
+      ["a probe that timed out", rpcErr("disconnected", true), rpcErr("timeout", true), "Not sent"],
+      ["a probe that was cancelled", rpcErr("disconnected", true), rpcErr("cancelled", true), "Not sent"],
+      ["a probe lost after write", rpcErr("disconnected", true), rpcErr("disconnected", false), "Not sent"],
+      ["a daemon error reply", rpcErr("rpc_error", false), null, null],
+    ]) {
+      host.shared.delete?.("keep.daemonStatus");
+      host.runs.length = 0;
+      host.rpcHandler = async (method) => {
+        if (method === "workspace.prepare_thread") throw prepareErr;
+        if (method === "protocol.describe" && describeErr) throw describeErr;
+        return {};
+      };
+      const res = await core.createNewThread({ isScratch: true, agentKind: "shell", name: "note" });
+      const launched = host.runs.some((c) => c.cmd === "space.new");
+      assert.equal(launched, expectError === null, `${label} launches only when nothing reachable failed`);
+      assert.equal(res.ok, expectError === null, `${label} returns ok only when it launches`);
+      if (expectError) assert.equal(res.error, expectError, `${label} shows ${expectError}`);
+    }
 
     // discoverMachineRepos sends search roots to fs.repos RPC and excludes already-registered repos
     const tmpScan = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-discover-"));
@@ -3805,7 +3959,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         }
         if (params?.machine === "rem-down") {
           const err = new Error("peer offline");
-          err.code = "peer_offline";
+          err.code = "target_offline";
+          err.details = { not_sent: true };
           throw err;
         }
         return { ok: true };
@@ -3982,6 +4137,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
   // 1. KeepClient operates with NO global setTimeout/clearTimeout/TextDecoder and decodes UTF-8 Uint8Array frames
   const rawHangIds = new Set();
+  const rawSettleTabs = [];
   const rawWsMod = {
     WebSocket: {
       connect: async () => {
@@ -4009,6 +4165,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               };
               queueMicrotask(() => pushFrame(new Uint8Array(Buffer.from(JSON.stringify(w), "utf8"))));
             } else if (msg.type === "req") {
+              if (msg.method === "thread.settle") rawSettleTabs.push(msg.params?.tab_id);
               if (rawHangIds.has(msg.method)) return;
               let result = {};
               if (msg.method === "fs.repos") {
@@ -4093,6 +4250,27 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "KeepClient.request triggers KeepClientError('timeout') via timerProvider.sleep"
   );
   rawHangIds.delete("fs.stat");
+
+  // A request whose timer provider is gone ends as "cancelled" at once: it is never written, never hangs
+  // without a deadline, and is not mistaken for a lost socket.
+  const liveProvider = qjsClient.timerProvider;
+  qjsClient.timerProvider = {
+    sleep: () => {
+      throw new Error("mod closed");
+    },
+  };
+  rawHangIds.add("thread.settle");
+  const goneErr = await Promise.race([
+    qjsClient.request("thread.settle", { tab_id: "tb-gone" }).catch((err) => err),
+    new Promise((r) => setTimeout(() => r("hung"), 500)),
+  ]);
+  qjsClient.timerProvider = liveProvider;
+  rawHangIds.delete("thread.settle");
+  assert.equal(goneErr?.code, "cancelled", "a request with no timer left is cancelled, not left hanging");
+  assert.equal(goneErr?.notSent, true, "a cancelled request never reached write()");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(rawSettleTabs.filter((tab) => tab === "tb-gone").length, 0, "a cancelled request is never written");
+  assert.equal(qjsClient.isBusy(), false, "a cancelled request leaves the client idle");
   await qjsClient.disconnect({ keepReconnectFalse: true });
 
   // 2. showToast/clearToast & bindModTimerContext auto-expiry in no-timer coreQjs
@@ -4220,17 +4398,24 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
       if (method === "thread.settle" && params?.machine === "gpu-remote" && failMode === "peer_offline") {
         const err = new Error("peer offline");
-        err.code = "peer_offline";
+        err.code = "target_offline";
+        err.details = { not_sent: true };
         throw err;
       }
       if (
         method === "thread.pin" &&
-        (failMode === "target_offline" || failMode === "legacy_target_offline" || failMode === "write_outcome_unknown")
+        (failMode === "target_offline" ||
+          failMode === "legacy_target_offline" ||
+          failMode === "write_outcome_unknown" ||
+          failMode === "cancelled")
       ) {
         throw Object.assign(new Error("target offline"), {
-          code: failMode === "write_outcome_unknown" ? failMode : "target_offline",
+          code: failMode === "write_outcome_unknown" || failMode === "cancelled" ? failMode : "target_offline",
           details: failMode === "target_offline" ? { not_sent: true } : undefined,
         });
+      }
+      if (method === "thread.delete" && failMode === "delete_lost") {
+        throw Object.assign(new Error("socket closed"), { code: "disconnected" });
       }
       if (method === "settings.update" && failMode === "settings_timeout") {
         throw Object.assign(new Error("Lost settings reply"), { code: "timeout" });
@@ -4400,6 +4585,80 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "peer.status connected does not resend a handed-off failure"
     );
 
+    // A mutation whose frame never left the client is reported "Not sent" and never sent again on its own:
+    // a replay would carry intent captured at the click (the children a Stop & settle confirmed, a Snooze
+    // deadline, settings values, a composed override map) into a state that may have moved on.
+    const overrideDelta = { "proj-k": { mode: "off" } };
+    for (const [label, method, params, threadKey, projectOverrideDelta] of [
+      ["Settle", "thread.settle", { tab_id: "tb-k", settled: true }, "tb-k", null],
+      ["Stop & settle", "thread.settle", { tab_id: "tb-k", settled: true, cascade: "kill_children" }, "tb-k", null],
+      ["Snooze", "thread.snooze", { tab_id: "tb-k", until_ms: Date.now() + 60_000 }, "tb-k", null],
+      [
+        "worktreeCleanup rule",
+        "settings.update",
+        { patch: { worktreeCleanup: { mode: "custom", days: 14 } } },
+        null,
+        null,
+      ],
+      ["override map", "settings.update", { patch: { projectCleanupOverrides: overrideDelta } }, null, overrideDelta],
+    ]) {
+      coreOutbox.clearToast();
+      const daemon = coreOutbox.getDaemonClient();
+      const realRequest = daemon.request;
+      let sends = 0;
+      daemon.request = function (m, p, opts) {
+        if (m === method) {
+          sends++;
+          const err = new Error("Socket replaced");
+          err.code = "disconnected";
+          err.notSent = true;
+          return Promise.reject(err);
+        }
+        return realRequest.call(this, m, p, opts);
+      };
+      try {
+        host.shared.set("keep.rpcOutbox", [
+          {
+            id: "ob-unsent",
+            createdAt: Date.now(),
+            method,
+            params,
+            threadKey,
+            patch: null,
+            dedupeKey: null,
+            projectKey: null,
+            projectPatch: null,
+            projectRemove: false,
+            ...(projectOverrideDelta ? { projectOverrideDelta } : {}),
+          },
+        ]);
+        await coreOutbox.flushDaemonRpcOutbox();
+        await new Promise((r) => setTimeout(r, 30));
+      } finally {
+        daemon.request = realRequest;
+      }
+      assert.equal(sends, 1, `an unsent ${label} is not resent automatically`);
+      assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, `the unsent ${label} leaves the outbox`);
+      assert.equal(coreOutbox.getState().ui.toast?.message, "Not sent", `the unsent ${label} shows Not sent`);
+    }
+
+    // A Delete whose write may have reached the daemon is not repeated locally: no space or tab is closed.
+    {
+      coreOutbox.clearToast();
+      failMode = "delete_lost";
+      host.runs.length = 0;
+      const ok = await coreOutbox.deleteThread("tb-k", true);
+      failMode = "permanent";
+      assert.equal(ok, false, "a possibly delivered Delete is not reported done");
+      assert.equal(
+        host.runs.filter((r) => r.cmd === "space.close" || r.cmd === "tab.close").length,
+        0,
+        "a possibly delivered Delete closes nothing locally"
+      );
+      assert.equal(coreOutbox.getState().ui.toast?.message, coreOutbox.t("toast.resultUnknown"));
+      coreOutbox.clearToast();
+    }
+
     coreOutbox.clearToast();
     failMode = "target_offline";
     host.shared.set("keep.rpcOutbox", [
@@ -4508,7 +4767,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     };
     // An unmarked target_offline (older hub) and write_outcome_unknown (a reply from a replaced
     // peer history) both leave delivery unknown: reconcile, never resend.
-    for (const [pass, mode] of ["legacy_target_offline", "write_outcome_unknown"].entries()) {
+    for (const [pass, mode] of ["legacy_target_offline", "write_outcome_unknown", "cancelled"].entries()) {
       failMode = mode;
       coreOutbox.clearToast();
       for (const [machine, id, seq] of [

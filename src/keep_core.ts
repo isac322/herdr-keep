@@ -2316,10 +2316,9 @@ function retainFocusForUnloadedTransitions(
 const OUTBOX_SHARED_KEY = "keep.rpcOutbox";
 const OUTBOX_MAX_ENTRIES = 200;
 const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
-const NOT_WRITTEN_RPC_CODES = ["peer_offline", "daemon_offline", "connect_failed", "handshake_failed"];
 const SILENT_DROP_OUTBOX_ERR_CODES = new Set(["deleted", "thread_deleted"]);
 const SILENT_OUTBOX_METHODS = new Set(["thread.mark_seen", "thread.ack_dormant_pane"]);
-const MUTATION_RPC_OPTIONS = { _retried: true, timeoutMs: 20000 };
+const MUTATION_RPC_OPTIONS = { timeoutMs: 20000 };
 let _outboxSeq = 0;
 let _outboxFlushRunning = false;
 let _outboxFlushToken = 0;
@@ -2612,7 +2611,11 @@ async function requestResultSnapshot(machine: string | null, reconnect = false):
   if (!client || (!reconnect && !client.isConnected())) return;
   try {
     // An all-machines snapshot has cached peer data. Ask the owner of the mutation.
-    const res = await client.request("state.snapshot", { machine: machine || "local" }, MUTATION_RPC_OPTIONS);
+    const res = await client.request(
+      "state.snapshot",
+      { machine: machine || "local" },
+      { timeoutMs: MUTATION_RPC_OPTIONS.timeoutMs }
+    );
     if (client !== _daemonClient || !res?.snapshot || (res.snapshot.machine ?? null) !== machine) return;
     const coreId = res.snapshot.core_id ?? res.local_core_id ?? res.core_id;
     if (typeof coreId !== "string" || !coreId) return;
@@ -2828,15 +2831,12 @@ type MutationRpcError = {
   code?: string;
   message?: string;
   details?: { not_sent?: boolean };
-  isSlotAdmissionTimeout?: boolean;
+  /** Set by KeepClient: the frame never reached the socket, or the hub reports it never reached the peer. */
+  notSent?: boolean;
 };
 
 function rpcNotWritten(err: MutationRpcError | null): boolean {
-  return (
-    Boolean(err?.isSlotAdmissionTimeout) ||
-    (err?.code === "target_offline" && err.details?.not_sent === true) ||
-    NOT_WRITTEN_RPC_CODES.includes(err?.code || "")
-  );
+  return err?.notSent === true;
 }
 
 function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
@@ -2844,6 +2844,8 @@ function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
     err?.code === "timeout" ||
     err?.code === "disconnected" ||
     err?.code === "target_offline" ||
+    // A timer torn down after the frame reached write(): the daemon may have run it.
+    err?.code === "cancelled" ||
     // A peer write whose reply came from a replaced history: it may have run.
     err?.code === "write_outcome_unknown"
   );
@@ -8211,10 +8213,20 @@ async function callLifecycleMutation(
   const id = handOffLifecycleAction(entry, delegated);
   let checkingResult = false;
   try {
-    const res = await sendDaemonRpc((client) => client.request(method, params, MUTATION_RPC_OPTIONS), {
-      _autoStartRetried: true,
-    });
+    let dispatched = false;
+    const res = await sendDaemonRpc(
+      (client) => {
+        dispatched = true;
+        return client.request(method, params, MUTATION_RPC_OPTIONS);
+      },
+      { _autoStartRetried: true }
+    );
     if (!readActionFlight().some((item) => item.id === id)) return null;
+    if (!dispatched) {
+      // No client to send through (checking mode, or the client was replaced): nothing reached the daemon.
+      showToast(t("toast.notSent"));
+      return null;
+    }
     if (!replyFromReplacedHistory(entry.machine, res)) return res;
     checkingResult = true;
     markLifecycleResultUnknown(entry, id);
@@ -8989,11 +9001,14 @@ export async function deleteThread(
     }
   } catch (err: any) {
     const code = err?.code || "";
-    const isOffline = !code || code === "daemon_offline" || code === "connect_failed" || code === "disconnected";
-    if (!isOffline) {
+    const offline = code === "daemon_offline" || code === "connect_failed" || code === "disconnected";
+    if (!offline || err?.notSent !== true) {
+      // A delete that may have reached the daemon is not repeated locally: closing the space now could
+      // take a tab opened meanwhile. The snapshot shows whether it ran.
       if (!(typeof checking === "function" && checking())) {
-        showToast(formatDaemonError(err, machine));
+        showToast(offline ? t("toast.resultUnknown") : formatDaemonError(err, machine));
       }
+      if (offline && _daemonSyncOwner) syncSnapshotFromDaemon().catch(() => {});
       return false;
     }
   }
@@ -9681,6 +9696,28 @@ export async function createNewThread({
     }
   } catch (err) {
     daemonErr = err;
+    const e = err as MutationRpcError | null;
+    // Launch without preparation only when the daemon or peer is confirmed unavailable. Connection
+    // errors look the same for a stopped daemon and a reset socket, so an unsent request is followed
+    // by a read-only probe. Only a probe with no client to send through (no daemon configured) or
+    // one that could not connect confirms the daemon is down; an answer, a timeout, or a
+    // cancellation leaves the launcher open with "Not sent". A request that may have been written is
+    // never launched around: preparation may have run ("Result unknown"). A daemon error reply keeps
+    // the existing fallback.
+    const targetUnreachable =
+      (e?.code === "target_offline" || e?.code === "peer_offline") && e?.details?.not_sent === true;
+    if (!targetUnreachable) {
+      if (rpcNotWritten(e)) {
+        const daemonDown = await sendDaemonRpc((c) => c.describe()).then(
+          (res) => res == null,
+          (probeErr: MutationRpcError | null) =>
+            rpcNotWritten(probeErr) && (probeErr?.code === "daemon_offline" || probeErr?.code === "connect_failed")
+        );
+        if (!daemonDown) return { ok: false, error: t("toast.notSent") };
+      } else if (rpcDeliveryUnknown(e)) {
+        return { ok: false, error: t("toast.resultUnknown") };
+      }
+    }
   }
 
   if (!daemonPrepared && !isScratch && worktreeMode === "worktree" && !(typeof checking === "function" && checking())) {
