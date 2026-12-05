@@ -65,6 +65,7 @@
     "thread_busy",
     "thread_deleted",
     "target_offline",
+    "write_outcome_unknown",
     "core_disconnected",
     "not_found",
     "internal_error"
@@ -106,6 +107,7 @@
         "core_id": { "type": "string" },
         "machine": { "type": ["string", "null"] },
         "head_seq": { "type": "integer" },
+        "history": { "type": "string" },
         "projects": { "type": "object" },
         "threads": { "type": "object" },
         "liveViews": {

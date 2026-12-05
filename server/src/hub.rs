@@ -47,7 +47,7 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -97,7 +97,7 @@ struct LocalSnapshotBorrowed<'a> {
 #[serde(untagged)]
 enum MachineEntry<'a> {
     Local(LocalSnapshotBorrowed<'a>),
-    Remote(Cow<'a, MachineStateSnapshot>),
+    Remote(Box<Cow<'a, MachineStateSnapshot>>),
 }
 
 #[derive(Serialize)]
@@ -156,19 +156,106 @@ impl RpcErr {
             details: None,
         }
     }
+
+    fn peer_not_sent(message: impl Into<String>) -> Self {
+        Self {
+            details: Some(json!({ "not_sent": true })),
+            ..Self::new("target_offline", message)
+        }
+    }
 }
 
-type PeerRpcRequest = (
-    String,
-    DomainRequest,
-    oneshot::Sender<Result<Value, RpcErr>>,
-);
+type PeerRpcReply = oneshot::Sender<Result<Value, RpcErr>>;
+
+struct PeerRpcRequest {
+    id: String,
+    req: DomainRequest,
+    reply: PeerRpcReply,
+    delivery: Arc<PeerDelivery>,
+}
+
+const PEER_QUEUED: u8 = 0;
+const PEER_HANDED_OFF: u8 = 1;
+const PEER_WITHDRAWN: u8 = 2;
+
+struct PeerDelivery {
+    deadline: tokio::time::Instant,
+    phase: AtomicU8,
+}
+
+impl PeerDelivery {
+    fn try_handoff(&self) -> bool {
+        tokio::time::Instant::now() < self.deadline
+            && self
+                .phase
+                .compare_exchange(
+                    PEER_QUEUED,
+                    PEER_HANDED_OFF,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+
+    fn withdraw(&self) -> bool {
+        self.phase.swap(PEER_WITHDRAWN, Ordering::Relaxed) == PEER_HANDED_OFF
+    }
+}
+
+struct WithdrawPeerRequest<'a>(&'a PeerDelivery);
+
+impl Drop for WithdrawPeerRequest<'_> {
+    fn drop(&mut self) {
+        self.0.withdraw();
+    }
+}
 
 #[derive(Clone, Default)]
 struct PeerStateEntry {
     status: Option<PeerStatusInfo>,
     snapshot: Option<Arc<MachineStateSnapshot>>,
     generation: u64,
+    /// Highest seq of a write this hub relayed an ACK for. It can run ahead of the worker's event
+    /// cursor and outlives worker replacement, so a store restored below it is a new history.
+    acked_seq: i64,
+}
+
+/// The worker and sequence history a forwarded write was handed to.
+struct AckOrigin {
+    generation: u64,
+    /// `None` while that worker has not installed its first snapshot yet.
+    history: Option<String>,
+}
+
+impl PeerStateEntry {
+    fn history(&self) -> Option<&str> {
+        self.snapshot.as_ref().and_then(|s| s.history.as_deref())
+    }
+
+    /// The origin of a write handed to the worker of `generation` (the sender actually used).
+    /// The cached history counts only if it is that worker's; otherwise the write belongs to the
+    /// history that worker installs, or to a replaced worker that `record_ack` rejects.
+    fn origin_for(&self, generation: u64) -> AckOrigin {
+        AckOrigin {
+            generation,
+            history: (self.generation == generation)
+                .then(|| self.history().map(str::to_owned))
+                .flatten(),
+        }
+    }
+
+    /// Raises the ACK floor for a reply from the worker and history the write was sent to, and
+    /// returns whether it did. A write sent before the worker's first snapshot belongs to the
+    /// history that snapshot installs. A reply from a replaced worker, or from a history a newer
+    /// read replaced, executed on a store that is gone, so it is not recorded.
+    fn record_ack(&mut self, sent: &AckOrigin, seq: i64) -> bool {
+        let same_history = sent.history.is_none() || sent.history.as_deref() == self.history();
+        if self.generation != sent.generation || !same_history {
+            return false;
+        }
+        self.acked_seq = self.acked_seq.max(seq);
+        true
+    }
 }
 
 struct PeerConnection {
@@ -450,10 +537,10 @@ impl Hub {
                 if let Some(cid) = self.alias_to_core.read().await.get(&alias).cloned() {
                     return Ok(Some(cid));
                 }
-                Err(RpcErr::new(
-                    "target_offline",
-                    format!("Unknown or disconnected remote machine '{}'", alias),
-                ))
+                Err(RpcErr::peer_not_sent(format!(
+                    "Unknown or disconnected remote machine '{}'",
+                    alias
+                )))
             }
         }
     }
@@ -531,28 +618,26 @@ impl Hub {
                             p.retry_notify.notify_one();
                         }
                     }
-                    return Err(RpcErr::new(
-                        "target_offline",
-                        st.message.clone().unwrap_or_else(|| {
-                            format!("Remote peer '{}' is {}", st.name, st.state)
-                        }),
-                    ));
+                    return Err(RpcErr::peer_not_sent(st.message.clone().unwrap_or_else(
+                        || format!("Remote peer '{}' is {}", st.name, st.state),
+                    )));
                 }
             }
             let is_connected = peer_st.as_ref().is_some_and(|st| st.state == "connected");
 
-            let (req_tx, alias, retry_notify) = {
+            let (req_tx, alias, retry_notify, sender_generation) = {
                 let conns = self.peer_conns.lock().await;
                 let Some(p) = conns.get(remote_cid) else {
-                    return Err(RpcErr::new(
-                        "target_offline",
-                        format!("Remote peer '{}' is not connected", remote_cid),
-                    ));
+                    return Err(RpcErr::peer_not_sent(format!(
+                        "Remote peer '{}' is not connected",
+                        remote_cid
+                    )));
                 };
                 (
                     p.req_tx.clone(),
                     p.local_alias.clone(),
                     Arc::clone(&p.retry_notify),
+                    p.generation,
                 )
             };
             if !is_connected {
@@ -565,22 +650,44 @@ impl Hub {
                 target.machine = Some("local".to_string());
             }
             let req_id = format!("fwd-{}", self.next_fwd_id.fetch_add(1, Ordering::Relaxed));
-            let (tx, rx) = oneshot::channel();
-            req_tx
-                .send((req_id, fwd, tx))
-                .await
-                .map_err(|_| RpcErr::new("target_offline", "Peer request channel closed"))?;
             let wait_timeout = if is_connected {
                 Duration::from_secs(120)
             } else {
                 Duration::from_secs(15)
             };
-            let mut res = tokio::time::timeout(wait_timeout, rx)
+            // The worker and history the write is handed to; see `record_ack`.
+            let sent = self
+                .peers_state
+                .read()
                 .await
-                .map_err(|_| RpcErr::new("target_offline", "Remote peer request timed out"))?
-                .map_err(|_| RpcErr::new("target_offline", "Remote peer dropped response"))??;
+                .get(remote_cid)
+                .map(|e| e.origin_for(sender_generation));
+            let mut res = exchange_peer_request(&req_tx, req_id, fwd, wait_timeout).await?;
 
             stamp_forwarded_response(&mut res, &alias);
+            if let Some(seq) = res.get("seq").and_then(|x| x.as_i64()) {
+                // `Some(history)` when recorded: the history the write ran under, if known yet.
+                let recorded = match (&sent, self.peers_state.write().await.get_mut(remote_cid)) {
+                    (Some(sent), Some(entry)) => entry
+                        .record_ack(sent, seq)
+                        .then(|| entry.history().map(str::to_owned)),
+                    _ => None,
+                };
+                let Some(history) = recorded else {
+                    // The write ran on a store the current history replaced, so its outcome is
+                    // unknown. Clients reconcile on this code; older clients drop the entry
+                    // instead of resending a write that may have run.
+                    return Err(RpcErr::new(
+                        "write_outcome_unknown",
+                        format!("Remote peer '{remote_cid}' changed while the write was in flight"),
+                    ));
+                };
+                // The reply can still queue behind a newer snapshot on the client's socket; the
+                // history lets the client tell it apart.
+                if let (Some(history), Some(obj)) = (history, res.as_object_mut()) {
+                    obj.insert("history".into(), Value::String(history));
+                }
+            }
             Ok(res)
         }
         .instrument(span)
@@ -704,7 +811,8 @@ impl Hub {
                                 } else {
                                     Cow::Borrowed(rsnap.as_ref())
                                 };
-                                machines_map.insert(rcid.as_str(), MachineEntry::Remote(entry));
+                                machines_map
+                                    .insert(rcid.as_str(), MachineEntry::Remote(Box::new(entry)));
                             }
                             tracing::Span::current().record("threads", total_threads);
                             tracing::Span::current().record("projects", total_projects);
@@ -3263,9 +3371,83 @@ fn build_remote_connect_script(session: Option<&str>) -> String {
     )
 }
 
+async fn exchange_peer_request(
+    req_tx: &mpsc::Sender<PeerRpcRequest>,
+    id: String,
+    req: DomainRequest,
+    wait_timeout: Duration,
+) -> Result<Value, RpcErr> {
+    let delivery = Arc::new(PeerDelivery {
+        deadline: tokio::time::Instant::now() + wait_timeout,
+        phase: AtomicU8::new(PEER_QUEUED),
+    });
+    let _withdraw_on_drop = WithdrawPeerRequest(&delivery);
+    let (reply, rx) = oneshot::channel();
+    let exchange = async {
+        req_tx
+            .send(PeerRpcRequest {
+                id,
+                req,
+                reply,
+                delivery: Arc::clone(&delivery),
+            })
+            .await
+            .map_err(|_| ())?;
+        rx.await.map_err(|_| ())
+    };
+    let result = tokio::time::timeout_at(delivery.deadline, exchange).await;
+    match result {
+        Ok(Ok(reply)) => reply,
+        _ if !delivery.withdraw() => Err(RpcErr::peer_not_sent(
+            "Peer request did not reach the writer",
+        )),
+        Err(_) => Err(RpcErr::new("timeout", "Remote peer request timed out")),
+        Ok(Err(())) => Err(RpcErr::new("disconnected", "Remote peer dropped response")),
+    }
+}
+
+async fn hand_off_peer_request(
+    request: PeerRpcRequest,
+    out_tx: &mpsc::Sender<String>,
+    frame: String,
+    pending: &mut HashMap<String, PeerRpcReply>,
+) -> bool {
+    let PeerRpcRequest {
+        id,
+        mut reply,
+        delivery,
+        ..
+    } = request;
+    let permit = tokio::select! {
+        _ = reply.closed() => return true,
+        permit = out_tx.reserve() => permit,
+    };
+    let Ok(permit) = permit else {
+        let _ = reply.send(Err(RpcErr::peer_not_sent("Peer writer closed")));
+        return false;
+    };
+    // The timeout and the writer compete for ownership only once a write slot is available.
+    if !reply.is_closed() && delivery.try_handoff() {
+        permit.send(frame);
+        pending.insert(id, reply);
+    }
+    true
+}
+
+fn fail_pending_peer_requests(pending: HashMap<String, PeerRpcReply>, msg: &str) {
+    for (_, tx) in pending {
+        let _ = tx.send(Err(RpcErr::new("disconnected", msg)));
+    }
+}
+
 fn drain_queued_peer_requests(req_rx: &mut mpsc::Receiver<PeerRpcRequest>, code: &str, msg: &str) {
-    while let Ok((_, _, tx)) = req_rx.try_recv() {
-        let _ = tx.send(Err(RpcErr::new(code, msg)));
+    while let Ok(request) = req_rx.try_recv() {
+        let err = if code == "target_offline" {
+            RpcErr::peer_not_sent(msg)
+        } else {
+            RpcErr::new(code, msg)
+        };
+        let _ = request.reply.send(Err(err));
     }
 }
 
@@ -3315,6 +3497,7 @@ async fn run_ssh_peer_loop(
     let mut hub_shutdown = hub.subscribe_shutdown();
     let mut backoff_ms = 1000u64;
     let mut last_seq: i64 = 0;
+    let mut history = PeerHistory::default();
 
     loop {
         if *stop_rx.borrow() || *hub_shutdown.borrow() {
@@ -3980,6 +4163,8 @@ async fn run_ssh_peer_loop(
         // Hydrate via state.snapshot or sync.since
         let mut sync_req_seq: u64 = 1;
         let mut active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+        // Read before each sync request, so every ACK it holds was committed before that read.
+        let mut sync_acked = peer_acked_seq(&hub, &core_id).await;
         let init_req = if last_seq > 0 {
             json!({ "type": "req", "id": active_sync_req_id, "method": "sync.since", "params": { "after_seq": last_seq } })
         } else {
@@ -3990,7 +4175,7 @@ async fn run_ssh_peer_loop(
         let _ = out_tx.send(init_line).await;
 
         const REMOTE_LIVE_THROTTLE: Duration = Duration::from_millis(200);
-        let mut pending: HashMap<String, oneshot::Sender<Result<Value, RpcErr>>> = HashMap::new();
+        let mut pending: HashMap<String, PeerRpcReply> = HashMap::new();
         let mut synced_initial = false;
         let mut sync_started_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
         let mut buffered_patches: Vec<(i64, String, String, Value)> = Vec::new();
@@ -4019,6 +4204,7 @@ async fn run_ssh_peer_loop(
                 }
                 _ = &mut sync_timeout_sleep, if sync_started_at.is_some() => {
                     tracing::warn!(peer = %core_id, req_id = %active_sync_req_id, "peer sync response timed out; reconnecting");
+                    history.note_cursor(last_seq);
                     last_seq = 0;
                     break;
                 }
@@ -4036,20 +4222,22 @@ async fn run_ssh_peer_loop(
                         }
                     }
                 }
-                Some((id, req, tx)) = req_rx.recv() => {
+                Some(request) = req_rx.recv() => {
+                    if request.reply.is_closed() {
+                        continue;
+                    }
                     if pending.len() >= 128 {
                         pending.retain(|_, t| !t.is_closed());
                     }
                     let Some(codec) = codec_for(negotiated).or_else(|| codec_for(1)) else {
-                        let _ = tx.send(Err(RpcErr::new("internal_error", "Missing wire codec")));
+                        let _ = request.reply.send(Err(RpcErr::new("internal_error", "Missing wire codec")));
                         continue;
                     };
-                    let (method, params) = codec.encode_request(&req);
-                    pending.insert(id.clone(), tx);
-                    let frame = json!({ "type": "req", "id": id, "method": method, "params": params });
+                    let (method, params) = codec.encode_request(&request.req);
+                    let frame = json!({ "type": "req", "id": request.id, "method": method, "params": params });
                     let mut out = serde_json::to_string(&frame).unwrap_or_default();
                     out.push('\n');
-                    if out_tx.send(out).await.is_err() {
+                    if !hand_off_peer_request(request, &out_tx, out, &mut pending).await {
                         break;
                     }
                 }
@@ -4074,6 +4262,7 @@ async fn run_ssh_peer_loop(
                                 if let Some(snap_val) = snap_opt {
                                     match serde_json::from_value::<MachineStateSnapshot>(snap_val.clone()) {
                                         Ok(mut ms) => {
+                                            let read_from = last_seq;
                                             last_seq = ms.head_seq;
                                             if ms.live_views.is_empty() && !ms.threads.is_empty() {
                                                 for (tid, tr) in &ms.threads {
@@ -4087,28 +4276,40 @@ async fn run_ssh_peer_loop(
                                                 }
                                             }
                                             stamp_machine_alias(&mut ms, &local_alias);
-                                            {
-                                                let mut pstate = hub.peers_state.write().await;
-                                                let entry = pstate.entry(core_id.clone()).or_default();
-                                                if entry.generation <= generation {
-                                                    entry.snapshot = Some(Arc::new(ms.clone()));
-                                                    if let Some(ref mut st) = entry.status {
-                                                        st.head_seq = last_seq;
-                                                    }
+                                            // Tag, cache and publish under one generation check: a
+                                            // retired worker must not broadcast over its replacement.
+                                            let mut pstate = hub.peers_state.write().await;
+                                            let entry = pstate.entry(core_id.clone()).or_default();
+                                            if entry.generation <= generation {
+                                                let epoch = history.epoch;
+                                                ms.history = Some(history.fresh_read(read_from, ms.head_seq, sync_acked));
+                                                if history.epoch != epoch {
+                                                    // ACKs of the old history do not bound the new one.
+                                                    entry.acked_seq = entry.acked_seq.min(ms.head_seq);
                                                 }
+                                                entry.snapshot = Some(Arc::new(ms.clone()));
+                                                if let Some(ref mut st) = entry.status {
+                                                    st.head_seq = last_seq;
+                                                }
+                                                let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: ms });
                                             }
-                                            let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: ms });
                                         }
                                         Err(e) => {
                                             tracing::warn!(peer = %core_id, error = %e, "failed to parse remote snapshot; resetting sync");
+                                            history.note_cursor(last_seq);
                                             last_seq = 0;
                                             break;
                                         }
                                     }
                                 } else if res.get("mode").and_then(|x| x.as_str()) == Some("delta") {
-                                    if let Some(hseq) = res.get("head_seq").and_then(|x| x.as_i64()) {
-                                        last_seq = last_seq.max(hseq);
+                                    let hseq = res.get("head_seq").and_then(|x| x.as_i64()).unwrap_or(last_seq);
+                                    if history.delta_rewinds(last_seq, hseq, sync_acked) {
+                                        tracing::warn!(peer = %core_id, head_seq = hseq, "peer store is behind a write it acknowledged; forcing a full read");
+                                        history.note_cursor(last_seq.max(sync_acked));
+                                        last_seq = 0;
+                                        break;
                                     }
+                                    last_seq = last_seq.max(hseq);
                                     if let Some(arr) = res.get("events").and_then(|x| x.as_array()) {
                                         for ev_val in arr {
                                             if let Some(seq) = ev_val.get("seq").and_then(|x| x.as_i64()) {
@@ -4148,6 +4349,7 @@ async fn run_ssh_peer_loop(
                                     }
                                 } else if snap_opt.is_none() {
                                     tracing::warn!(peer = %core_id, "peer sync returned neither snapshot nor delta; reconnecting");
+                                    history.note_cursor(last_seq);
                                     last_seq = 0;
                                     break;
                                 }
@@ -4188,6 +4390,7 @@ async fn run_ssh_peer_loop(
                                 ).await;
                             } else {
                                 // sync-init rejected/errored: reset cursor and reconnect cleanly
+                                history.note_cursor(last_seq);
                                 last_seq = 0;
                                 break;
                             }
@@ -4221,6 +4424,7 @@ async fn run_ssh_peer_loop(
                                 if !synced_initial {
                                     if buffered_patches.len() >= MAX_BUFFERED_PATCHES {
                                         tracing::warn!(peer = %core_id, "buffered_patches limit reached during sync; resetting");
+                                        history.note_cursor(last_seq);
                                         last_seq = 0;
                                         break;
                                     }
@@ -4233,6 +4437,7 @@ async fn run_ssh_peer_loop(
                                     synced_initial = false;
                                     sync_req_seq = sync_req_seq.wrapping_add(1);
                                     active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+                                    sync_acked = peer_acked_seq(&hub, &core_id).await;
                                     sync_started_at = Some(tokio::time::Instant::now());
                                     sync_timeout_sleep.as_mut().reset(tokio::time::Instant::now() + PEER_SYNC_TIMEOUT);
                                     let catchup_req = json!({
@@ -4307,6 +4512,7 @@ async fn run_ssh_peer_loop(
                             live_flush_armed = false;
                             sync_req_seq = sync_req_seq.wrapping_add(1);
                             active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+                            sync_acked = peer_acked_seq(&hub, &core_id).await;
                             sync_started_at = Some(tokio::time::Instant::now());
                             sync_timeout_sleep.as_mut().reset(tokio::time::Instant::now() + PEER_SYNC_TIMEOUT);
                             let reset_req = json!({
@@ -4328,17 +4534,9 @@ async fn run_ssh_peer_loop(
 
         reader_task.abort();
         writer_task.abort();
-        for (_, tx) in pending.drain() {
-            let _ = tx.send(Err(RpcErr::new(
-                "target_offline",
-                format!("Remote peer '{}' disconnected", local_alias),
-            )));
-        }
-        drain_queued_peer_requests(
-            &mut req_rx,
-            "target_offline",
-            &format!("Remote peer '{}' disconnected", local_alias),
-        );
+        let msg = format!("Remote peer '{}' disconnected", local_alias);
+        fail_pending_peer_requests(pending, &msg);
+        drain_queued_peer_requests(&mut req_rx, "target_offline", &msg);
         let _ = child.kill().await;
         let _ = child.wait().await;
         if stop_requested {
@@ -4382,11 +4580,12 @@ async fn run_ssh_peer_loop(
         backoff_ms = (backoff_ms * 2).min(30_000);
     }
 
-    drain_queued_peer_requests(
-        &mut req_rx,
-        "target_offline",
-        "Peer connection loop stopped",
-    );
+    req_rx.close();
+    while let Some(request) = req_rx.recv().await {
+        let _ = request
+            .reply
+            .send(Err(RpcErr::peer_not_sent("Peer connection loop stopped")));
+    }
     let mut conns = hub.peer_conns.lock().await;
     if conns
         .get(&core_id)
@@ -4394,6 +4593,81 @@ async fn run_ssh_peer_loop(
     {
         conns.remove(&core_id);
     }
+}
+
+/// One peer's sequence history as seen by this hub process. Seqs compare only within one
+/// history, so clients scope their settings ACK watermarks to the token from `fresh_read`.
+/// History numbers come from one process-wide counter, so a replacement worker for the same
+/// peer never reuses a token its predecessor handed out.
+struct PeerHistory {
+    /// Highest seq seen in the current history, kept across the `last_seq = 0` resets that only
+    /// force a full resync.
+    observed: i64,
+    epoch: u64,
+}
+
+fn next_peer_history() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Default for PeerHistory {
+    fn default() -> Self {
+        Self {
+            observed: 0,
+            epoch: next_peer_history(),
+        }
+    }
+}
+
+impl PeerHistory {
+    fn note_cursor(&mut self, last_seq: i64) {
+        self.observed = self.observed.max(last_seq);
+    }
+
+    /// Lowest head this history can have: everything seen, or acknowledged to clients.
+    fn floor(&self, last_seq: i64, acked: i64) -> i64 {
+        self.observed.max(last_seq).max(acked)
+    }
+
+    /// A sync read of the peer's whole store. Events that arrive during the sync are buffered
+    /// and do not move `last_seq`, and `acked` was read before the request, so everything below
+    /// the floor was committed before this read: a lower head means the store started over
+    /// (restored), which starts a new history.
+    fn fresh_read(&mut self, last_seq: i64, head_seq: i64, acked: i64) -> String {
+        if head_seq < self.floor(last_seq, acked) {
+            self.epoch = next_peer_history();
+        }
+        self.observed = head_seq;
+        peer_history_token(self.epoch)
+    }
+
+    /// A delta read whose head is below the floor came from a restored store; it cannot
+    /// continue this history and needs a full read.
+    fn delta_rewinds(&self, last_seq: i64, head_seq: i64, acked: i64) -> bool {
+        head_seq < self.floor(last_seq, acked)
+    }
+}
+
+async fn peer_acked_seq(hub: &Hub, core_id: &str) -> i64 {
+    hub.peers_state
+        .read()
+        .await
+        .get(core_id)
+        .map_or(0, |e| e.acked_seq)
+}
+
+/// The boot part changes when the hub restarts; its first read follows every write it had
+/// acknowledged, so a new hub may start a new history.
+fn peer_history_token(epoch: u64) -> String {
+    static BOOT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:x}-{:x}", std::process::id(), nanos)
+    });
+    format!("{}:{epoch}", *BOOT)
 }
 
 async fn update_peer_status_guarded(
@@ -4465,6 +4739,124 @@ fn is_safe_ssh_target(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_history_names_a_new_history_only_when_the_store_starts_over() {
+        let mut h = PeerHistory::default();
+        let first = h.fresh_read(0, 1000, 0);
+        // Same history: a later read and a reconnect read at or above what was seen.
+        assert_eq!(h.fresh_read(1000, 1000, 0), first);
+        assert_eq!(h.fresh_read(1000, 1200, 0), first);
+        // A store restored below what the hub had seen starts a new history.
+        let restored = h.fresh_read(1200, 1, 0);
+        assert_ne!(restored, first);
+        assert_eq!(h.fresh_read(1, 5, 0), restored);
+    }
+
+    #[test]
+    fn peer_history_survives_cursor_resets() {
+        let mut h = PeerHistory::default();
+        let first = h.fresh_read(0, 10, 0);
+        // Events moved the cursor to 900, then a sync timeout reset it to 0 to force a full read.
+        h.note_cursor(900);
+        assert_eq!(
+            h.fresh_read(0, 950, 0),
+            first,
+            "a full read above the old cursor is the same history"
+        );
+        h.note_cursor(990);
+        assert_ne!(
+            h.fresh_read(0, 3, 0),
+            first,
+            "a full read below the old cursor is a new history"
+        );
+    }
+
+    #[test]
+    fn replacement_peer_worker_starts_a_distinct_history() {
+        // The old worker named a history and the client keeps an ACK under it. A replacement
+        // worker reading a restored store must not hand out that same token again.
+        let mut old = PeerHistory::default();
+        let old_token = old.fresh_read(0, 1000, 0);
+        let mut replacement = PeerHistory::default();
+        assert_ne!(replacement.fresh_read(0, 1, 0), old_token);
+        // A restart inside the old worker also gets a token neither worker used before.
+        let restored = old.fresh_read(1000, 1, 0);
+        assert_ne!(restored, old_token);
+        assert_ne!(restored, replacement.fresh_read(1, 1, 0));
+    }
+
+    #[test]
+    fn ack_is_recorded_only_for_the_worker_and_history_that_ran_the_write() {
+        let snap = |history: &str| {
+            Some(Arc::new(MachineStateSnapshot {
+                history: Some(history.into()),
+                ..Default::default()
+            }))
+        };
+        // A worker accepts a write before its first snapshot; that snapshot then installs the
+        // history the write ran under, so the ACK still counts.
+        let mut entry = PeerStateEntry {
+            generation: 1,
+            ..Default::default()
+        };
+        let before_baseline = entry.origin_for(1);
+        entry.snapshot = snap("old");
+        assert!(entry.record_ack(&before_baseline, 500));
+        assert_eq!(entry.acked_seq, 500);
+        let under_old = entry.origin_for(1);
+        // A replacement worker installs its restored snapshot while a write sent to the old
+        // worker is still in flight; that reply must not move the new history's floor.
+        entry.generation = 2;
+        entry.snapshot = snap("replacement");
+        assert!(!entry.record_ack(&under_old, 1000));
+        assert!(
+            !entry.record_ack(&before_baseline, 1000),
+            "a replaced worker's write"
+        );
+        assert!(
+            !entry.record_ack(&entry.origin_for(1), 1000),
+            "the old sender paired with the new snapshot"
+        );
+        assert_eq!(entry.acked_seq, 500);
+        // A restore inside the same worker replaces the history too.
+        let under_replacement = entry.origin_for(2);
+        entry.snapshot = snap("restored");
+        assert!(!entry.record_ack(&under_replacement, 1000));
+        assert!(entry.record_ack(&entry.origin_for(2), 11));
+        assert_eq!(entry.acked_seq, 500, "the floor only rises");
+        // The selected sender can be a newer worker than the cached entry. The cached history
+        // is the old worker's, so the write belongs to whatever the new worker installs.
+        let to_newer_sender = entry.origin_for(3);
+        entry.generation = 3;
+        entry.snapshot = snap("third");
+        assert!(entry.record_ack(&to_newer_sender, 600));
+        assert_eq!(entry.acked_seq, 600);
+    }
+
+    #[test]
+    fn peer_restored_below_an_acked_write_is_a_new_history() {
+        // The client holds ACK 1000 while the event cursor is still 900; the peer restores to 950.
+        let mut h = PeerHistory::default();
+        let first = h.fresh_read(0, 900, 0);
+        assert!(
+            h.delta_rewinds(900, 950, 1000),
+            "a delta below the ACK needs a full read"
+        );
+        assert!(
+            !h.delta_rewinds(900, 1000, 1000),
+            "a delta that reaches the ACK continues the history"
+        );
+        assert_ne!(
+            h.fresh_read(0, 950, 1000),
+            first,
+            "a full read below the ACK is a new history"
+        );
+        // An ACK that ran ahead of the cursor in the same history keeps the token.
+        let mut same = PeerHistory::default();
+        let token = same.fresh_read(0, 900, 0);
+        assert_eq!(same.fresh_read(900, 1000, 1000), token);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -4564,6 +4956,7 @@ mod tests {
             deleted_tabs: Vec::new(),
             deleted_projects: Vec::new(),
             live_views: BTreeMap::new(),
+            history: None,
         };
 
         let proj_payload = json!({
@@ -5375,6 +5768,146 @@ mod tests {
             "expected lead + secondary terminal.run calls, got {}",
             run_count
         );
+    }
+
+    fn peer_snapshot_request() -> DomainRequest {
+        DomainRequest::StateSnapshot {
+            target: TargetSpec::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_request_not_written_reports_target_offline() {
+        let (req_tx, mut req_rx) = mpsc::channel(1);
+        let (result, ()) = tokio::join!(
+            exchange_peer_request(
+                &req_tx,
+                "queued".into(),
+                peer_snapshot_request(),
+                Duration::from_secs(1)
+            ),
+            async {
+                // Leave the frame in req_rx: it never reaches the writer.
+                tokio::task::yield_now().await;
+                drain_queued_peer_requests(&mut req_rx, "target_offline", "Peer disconnected");
+            }
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "target_offline");
+        assert_eq!(err.details, Some(json!({ "not_sent": true })));
+
+        drop(req_rx);
+        let err = exchange_peer_request(
+            &req_tx,
+            "rejected".into(),
+            peer_snapshot_request(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "target_offline");
+    }
+
+    #[tokio::test]
+    async fn peer_request_deadline_before_writer_is_not_sent() {
+        let (req_tx, mut req_rx) = mpsc::channel(1);
+        let err = exchange_peer_request(
+            &req_tx,
+            "queued".into(),
+            peer_snapshot_request(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "target_offline");
+        assert_eq!(err.details, Some(json!({ "not_sent": true })));
+        let request = req_rx.try_recv().unwrap();
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        let mut pending = HashMap::new();
+        assert!(hand_off_peer_request(request, &out_tx, "expired".into(), &mut pending).await);
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn peer_request_cancelled_before_writer_is_not_written() {
+        let (req_tx, mut req_rx) = mpsc::channel(1);
+        let mut exchange = Box::pin(exchange_peer_request(
+            &req_tx,
+            "cancelled".into(),
+            peer_snapshot_request(),
+            Duration::from_secs(1),
+        ));
+        assert!(futures_util::poll!(&mut exchange).is_pending());
+        let request = req_rx.try_recv().unwrap();
+        drop(exchange);
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        let mut pending = HashMap::new();
+        assert!(hand_off_peer_request(request, &out_tx, "cancelled".into(), &mut pending).await);
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn peer_request_deadline_while_writer_is_full_is_not_sent() {
+        let (req_tx, mut req_rx) = mpsc::channel(1);
+        let (out_tx, mut out_rx) = mpsc::channel(1);
+        out_tx.send("busy".to_string()).await.unwrap();
+        let (result, ()) = tokio::join!(
+            exchange_peer_request(
+                &req_tx,
+                "blocked".into(),
+                peer_snapshot_request(),
+                Duration::from_millis(30)
+            ),
+            async {
+                let request = req_rx.recv().await.unwrap();
+                let mut pending = HashMap::new();
+                assert!(
+                    hand_off_peer_request(request, &out_tx, "blocked".into(), &mut pending).await
+                );
+                assert_eq!(out_rx.try_recv().unwrap(), "busy");
+                assert!(out_rx.try_recv().is_err());
+            }
+        );
+        assert_eq!(result.unwrap_err().code, "target_offline");
+    }
+
+    #[tokio::test]
+    async fn peer_request_handed_to_writer_reports_unknown_delivery() {
+        for (fail, expected) in [
+            ("timeout", "timeout"),
+            ("drop", "disconnected"),
+            ("disconnect", "disconnected"),
+        ] {
+            let (req_tx, mut req_rx) = mpsc::channel(1);
+            let (result, ()) = tokio::join!(
+                exchange_peer_request(
+                    &req_tx,
+                    "written".into(),
+                    peer_snapshot_request(),
+                    if fail == "timeout" {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_secs(1)
+                    }
+                ),
+                async {
+                    let request = req_rx.recv().await.unwrap();
+                    let (out_tx, mut out_rx) = mpsc::channel(1);
+                    let mut pending = HashMap::new();
+                    assert!(
+                        hand_off_peer_request(request, &out_tx, "written".into(), &mut pending)
+                            .await
+                    );
+                    assert_eq!(out_rx.try_recv().unwrap(), "written");
+                    match fail {
+                        "timeout" => pending.get_mut("written").unwrap().closed().await,
+                        "disconnect" => fail_pending_peer_requests(pending, "Peer disconnected"),
+                        _ => drop(pending),
+                    }
+                }
+            );
+            assert_eq!(result.unwrap_err().code, expected, "{fail}");
+        }
     }
 
     #[test]
@@ -6394,6 +6927,7 @@ mod tests {
                         ..Default::default()
                     })),
                     generation: 1,
+                    acked_seq: 0,
                 },
             );
         }
@@ -6548,6 +7082,7 @@ mod tests {
                         ..Default::default()
                     })),
                     generation: 1,
+                    acked_seq: 0,
                 },
             );
             pstate.insert(
@@ -6573,6 +7108,7 @@ mod tests {
                         ..Default::default()
                     })),
                     generation: 1,
+                    acked_seq: 0,
                 },
             );
         }

@@ -40,6 +40,7 @@ const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
 const TCP_READ_CHUNK_BYTES = 65536;
 const WS_MAX_INFLIGHT_RPCS = 4;
+const WS_MAX_INFLIGHT_PER_TARGET = 2;
 const TCP_UNSUPPORTED_TTL_MS = 60_000;
 
 type TcpConnectFn = (host: string, port: number) => Promise<KeepTcpSocket>;
@@ -365,6 +366,14 @@ function decodeMessageText(raw: string | Uint8Array | unknown): string {
   return String(raw ?? "");
 }
 
+const TARGET_FIELD_ALIAS = { target_core: "targetCore", machine: "on" } as const;
+
+function readTargetField(fields: Record<string, unknown>, key: keyof typeof TARGET_FIELD_ALIAS): string {
+  // Undefined fields are omitted on the wire; an explicit null takes precedence over the alias.
+  const value = fields[key] === undefined ? fields[TARGET_FIELD_ALIAS[key]] : fields[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
 function toTargetParams(target: KeepTarget): Record<string, string> {
   if (!target) return {};
   if (typeof target === "string") {
@@ -372,9 +381,10 @@ function toTargetParams(target: KeepTarget): Record<string, string> {
   }
   if (typeof target === "object") {
     const out: Record<string, string> = {};
-    if (target.targetCore) out.target_core = target.targetCore;
-    if (target.target_core) out.target_core = target.target_core;
-    if (target.machine) out.machine = target.machine;
+    const core = target.target_core?.trim() || target.targetCore?.trim();
+    const machine = target.machine?.trim();
+    if (core) out.target_core = core;
+    if (machine) out.machine = machine;
     return out;
   }
   return {};
@@ -422,6 +432,11 @@ interface ConnectWaiterEntry {
   cancelTimer?: (() => void) | null;
 }
 
+interface WsSlotWaiter {
+  target: string;
+  wake: (granted: boolean) => boolean;
+}
+
 export class KeepClient {
   session: string;
   clientKind: string;
@@ -443,8 +458,9 @@ export class KeepClient {
   _tcpUnsupportedUntil: Map<string, number>;
   _eventQueue: Array<{ gen: number; ev: KeepRpcEvent }>;
   _eventDrainScheduled: boolean;
-  _wsInFlightCount: number;
-  _wsSlotWaiters: Array<(granted: boolean) => void>;
+  private _wsActiveTargets: string[];
+  private _wsSlotWaiters: WsSlotWaiter[];
+  private _wsPeerCores: Map<string, string> | null;
   _closed: boolean;
   _gen: number;
   _nextId: number;
@@ -490,8 +506,9 @@ export class KeepClient {
     this._tcpUnsupportedUntil = new Map();
     this._eventQueue = [];
     this._eventDrainScheduled = false;
-    this._wsInFlightCount = 0;
+    this._wsActiveTargets = [];
     this._wsSlotWaiters = [];
+    this._wsPeerCores = null;
     this._closed = false;
     this._gen = 0;
     this._nextId = 1;
@@ -641,19 +658,58 @@ export class KeepClient {
     this._notifyPendingWaiters();
   }
 
+  private _rememberWsPeer(peer: unknown): void {
+    if (
+      peer &&
+      typeof peer === "object" &&
+      "name" in peer &&
+      "core_id" in peer &&
+      typeof peer.name === "string" &&
+      typeof peer.core_id === "string" &&
+      peer.name &&
+      peer.core_id
+    ) {
+      this._wsPeerCores ??= new Map();
+      const aliases = this._wsPeerCores;
+      const alias = `machine:${peer.name}`;
+      const core = `core:${peer.core_id}`;
+      const previous = aliases.get(alias);
+      if (previous === core) return;
+      aliases.set(alias, core);
+      if (previous) this._flushWsSlotWaiters();
+    }
+  }
+
+  private _wsSlotTarget(params: Record<string, unknown>): string {
+    const core = readTargetField(params, "target_core");
+    if (core && core !== "local" && core !== "all" && core !== this.statusInfo.localCoreId) return `core:${core}`;
+    const machine = readTargetField(params, "machine");
+    return machine && machine !== "local" && machine !== "all" ? `machine:${machine}` : "local";
+  }
+
+  private _canTakeWsSlot(target: string): boolean {
+    if (this._wsActiveTargets.length >= WS_MAX_INFLIGHT_RPCS) return false;
+    const core = this._wsPeerCores?.get(target) ?? target;
+    let active = 0;
+    for (const held of this._wsActiveTargets) {
+      if ((this._wsPeerCores?.get(held) ?? held) === core && ++active === WS_MAX_INFLIGHT_PER_TARGET) return false;
+    }
+    return true;
+  }
+
   _flushWsSlotWaiters(forceReject = false): void {
     if (forceReject) {
-      while (this._wsSlotWaiters.length > 0) {
-        const wake = this._wsSlotWaiters.shift();
-        wake?.(false);
-      }
+      for (const waiter of this._wsSlotWaiters.splice(0)) waiter.wake(false);
       return;
     }
-    while (this._wsInFlightCount < WS_MAX_INFLIGHT_RPCS && this._wsSlotWaiters.length > 0) {
-      const wake = this._wsSlotWaiters.shift();
-      if (!wake) continue;
-      this._wsInFlightCount++;
-      wake(true);
+    for (let i = 0; i < this._wsSlotWaiters.length && this._wsActiveTargets.length < WS_MAX_INFLIGHT_RPCS; ) {
+      const waiter = this._wsSlotWaiters[i];
+      if (!this._canTakeWsSlot(waiter.target)) {
+        i++;
+        continue;
+      }
+      this._wsSlotWaiters.splice(i, 1);
+      if (waiter.wake(true)) this._wsActiveTargets.push(waiter.target);
     }
   }
 
@@ -1215,6 +1271,9 @@ export class KeepClient {
             pending.cancelTimer?.();
             this._notifyPendingWaiters();
             if (msg.ok) {
+              if (!isTcp && Array.isArray(msg.result?.peers)) {
+                for (const peer of msg.result.peers) this._rememberWsPeer(peer);
+              }
               pending.resolve(msg.result);
             } else {
               const eObj = msg.error || {};
@@ -1225,6 +1284,7 @@ export class KeepClient {
         }
 
         if (msg.type === "event") {
+          if (!isTcp && msg.event === "peer.status") this._rememberWsPeer(msg.data);
           this._eventQueue.push({ gen, ev: msg as KeepRpcEvent });
           this._scheduleEventDrain();
         }
@@ -1375,42 +1435,34 @@ export class KeepClient {
           this.statusInfo.message || "Not connected"
         );
       }
-      let heldWsSlot = false;
-      if (!this._isTcp) {
-        if (this._wsInFlightCount < WS_MAX_INFLIGHT_RPCS) {
-          this._wsInFlightCount++;
-          heldWsSlot = true;
+      const wsTarget = this._isTcp ? null : this._wsSlotTarget(params);
+      if (wsTarget !== null) {
+        if (this._canTakeWsSlot(wsTarget)) {
+          this._wsActiveTargets.push(wsTarget);
         } else {
           await new Promise<void>((resolve, reject) => {
             let settled = false;
             let cancelSlotTimer: (() => void) | null = null;
-            const wake = (granted: boolean): void => {
-              if (settled) {
-                if (granted) {
-                  this._wsInFlightCount = Math.max(0, this._wsInFlightCount - 1);
-                  this._flushWsSlotWaiters();
+            const waiter: WsSlotWaiter = {
+              target: wsTarget,
+              wake: (granted) => {
+                if (settled) return false;
+                settled = true;
+                cancelSlotTimer?.();
+                if (!granted || this._closed || this._ws !== ws) {
+                  reject(new KeepClientError("disconnected", "Connection closed while waiting for RPC slot"));
+                  return false;
                 }
-                return;
-              }
-              settled = true;
-              cancelSlotTimer?.();
-              if (!granted || this._closed || this._ws !== ws) {
-                if (granted) {
-                  this._wsInFlightCount = Math.max(0, this._wsInFlightCount - 1);
-                  this._flushWsSlotWaiters();
-                }
-                reject(new KeepClientError("disconnected", "Connection closed while waiting for RPC slot"));
-                return;
-              }
-              heldWsSlot = true;
-              resolve();
+                resolve();
+                return true;
+              },
             };
             cancelSlotTimer = scheduleSafeTimer(
               timeoutMs,
               () => {
                 if (settled) return;
                 settled = true;
-                const idx = this._wsSlotWaiters.indexOf(wake);
+                const idx = this._wsSlotWaiters.indexOf(waiter);
                 if (idx >= 0) this._wsSlotWaiters.splice(idx, 1);
                 const slotErr = new KeepClientError("timeout", `Request ${method} timed out waiting for WS slot`);
                 (slotErr as any).isSlotAdmissionTimeout = true;
@@ -1418,7 +1470,7 @@ export class KeepClient {
               },
               this.timerProvider
             );
-            this._wsSlotWaiters.push(wake);
+            this._wsSlotWaiters.push(waiter);
           });
         }
       }
@@ -1470,14 +1522,16 @@ export class KeepClient {
                   resolve(this.request(method, params, { timeoutMs, _retried: true }));
                   return;
                 }
+                reject(new KeepClientError("disconnected", err?.message));
+                return;
               }
               reject(err);
             }
           });
         });
       } finally {
-        if (heldWsSlot) {
-          this._wsInFlightCount = Math.max(0, this._wsInFlightCount - 1);
+        if (wsTarget !== null) {
+          this._wsActiveTargets.splice(this._wsActiveTargets.indexOf(wsTarget), 1);
           this._flushWsSlotWaiters();
         }
       }

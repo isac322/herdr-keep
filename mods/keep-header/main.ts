@@ -375,7 +375,7 @@ export default class KeepHeader extends View {
           if (isClosed()) return;
           const prevRev = Number(shared("keep.stateRev")) || 0;
           const prevOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
-          const prevResuming = JSON.stringify((shared("keep.ui") as Record<string, any> | null)?.resumingByTab || {});
+          const prevFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
           sweepUiFlightHints();
           const currentTab = focused()?.tab;
           if (!chromeRes?.suppressMarkSeen && currentTab && currentTab === f?.tab && hostWindow()?.active !== false) {
@@ -387,8 +387,8 @@ export default class KeepHeader extends View {
           dismissWokeOnNewTurn(chromeRes?.suppressMarkSeen ? null : f?.tab || null);
           const nextRev = Number(shared("keep.stateRev")) || 0;
           const nextOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
-          const nextResuming = JSON.stringify((shared("keep.ui") as Record<string, any> | null)?.resumingByTab || {});
-          if (nextRev !== prevRev || nextOutbox !== prevOutbox || nextResuming !== prevResuming) {
+          const nextFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
+          if (nextRev !== prevRev || nextOutbox !== prevOutbox || nextFlight !== prevFlight) {
             c2?.notify?.();
           }
         });

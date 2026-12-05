@@ -1747,6 +1747,7 @@ export default class KeepSidebar extends View {
         .map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}`)
         .join(","),
       st.ui?.toast?.id || "",
+      st.ui?.checkingResult ? "checking-result" : "",
     ].join("||");
 
     const activeLocale = getActiveLocale();
@@ -1990,6 +1991,7 @@ export default class KeepSidebar extends View {
     const shortcut = buildShortcutMap();
     const secCollapsed = (k: string) => isSectionCollapsed(st, k);
     const toast = st.ui.toast as Record<string, any> | null | undefined;
+    const resultMessage = toast?.message ?? (st.ui.checkingResult ? t("toast.checkingResult") : null);
 
     const footerBadgeBtn = (
       id: string,
@@ -2438,7 +2440,7 @@ export default class KeepSidebar extends View {
     const topContentH = topCursorY;
     const sideOut = getSideAnim() !== "open";
     const effViewH = this.viewH > 0 ? this.viewH : 720;
-    const chromeH = 46 + (toast ? 38 : 0) + 38;
+    const chromeH = 46 + (resultMessage ? 38 : 0) + 38;
     const availH = Math.max(0, effViewH - chromeH);
     const botPadTop = bottomShelves.length > 0 ? 2 : 0;
     const headersTotalH = bottomShelves.reduce((acc, sh) => acc + sh.hdrH, 0);
@@ -2957,8 +2959,8 @@ export default class KeepSidebar extends View {
               .id("sb-toast-strip")
               .flex_none()
               .w_full()
-              .h(toast ? 38 : 0)
-              .opacity(toast ? 1 : 0)
+              .h(resultMessage ? 38 : 0)
+              .opacity(resultMessage ? 1 : 0)
               .overflow_hidden()
               .px(12)
               .bg(c.selected)
@@ -2967,33 +2969,35 @@ export default class KeepSidebar extends View {
               .gap(6)
               .transition("height", { duration: 160, easing: "ease-out" })
               .transition("opacity", { duration: 130, easing: "ease-out" })
-              .child(flexTruncateText(toast?.message || "", { size: UI.fsSub, color: c.fg }))
-              .child(
-                h_flex()
-                  .flex_none()
-                  .gap(6)
-                  .items_center()
-                  .when(Boolean(toast?.undoAction), (e2) =>
-                    e2.child(
-                      zedBtn(c, {
-                        id: "sb-toast-undo",
-                        label: t("common.undo"),
-                        size: "xs",
-                        variant: "primary",
-                        onClick: () => handleUndoToast(),
+              .child(flexTruncateText(resultMessage || "", { size: UI.fsSub, color: c.fg }))
+              .when(Boolean(toast), (el) =>
+                el.child(
+                  h_flex()
+                    .flex_none()
+                    .gap(6)
+                    .items_center()
+                    .when(Boolean(toast?.undoAction), (e2) =>
+                      e2.child(
+                        zedBtn(c, {
+                          id: "sb-toast-undo",
+                          label: t("common.undo"),
+                          size: "xs",
+                          variant: "primary",
+                          onClick: () => handleUndoToast(),
+                        })
+                      )
+                    )
+                    .child(
+                      zedIconBtn(c, {
+                        id: "sb-toast-x",
+                        icon: "x",
+                        tip: t("common.dismiss"),
+                        size: 26,
+                        iconSize: 13,
+                        onClick: () => clearToast(),
                       })
                     )
-                  )
-                  .child(
-                    zedIconBtn(c, {
-                      id: "sb-toast-x",
-                      icon: "x",
-                      tip: t("common.dismiss"),
-                      size: 26,
-                      iconSize: 13,
-                      onClick: () => clearToast(),
-                    })
-                  )
+                )
               )
           )
           // Variation C Footer (38px) with Inbox / By Project mode toggle chip

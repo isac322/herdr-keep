@@ -193,7 +193,11 @@ const mockModules = {
                     type: "res",
                     id: msg.id,
                     ok: false,
-                    error: { code: err?.code || "rpc_error", message: err?.message || String(err) },
+                    error: {
+                      code: err?.code || "rpc_error",
+                      message: err?.message || String(err),
+                      details: err?.details,
+                    },
                   })
                 );
             }
@@ -2762,6 +2766,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   host.runs.length = 0;
   core.stopDaemonSync({ disconnect: true });
   const resumeCalls = [];
+  let resumeReplyHistory = null;
   host.wsMockActive = true;
   host.rpcHandler = async (method, params) => {
     resumeCalls.push({ method, params });
@@ -2773,6 +2778,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       };
     }
     if (method === "thread.resume") {
+      if (resumeReplyHistory) {
+        return { resumed: true, seq: 2, history: resumeReplyHistory, thread: { id: "tb-r9", unloaded: false } };
+      }
       return {
         resumed: true,
         thread: {
@@ -2806,6 +2814,37 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     0,
     "online resumeThread leaves terminal materialization to daemon doc.set CAS"
   );
+  // A Resume reply that ran under a peer history the app has since replaced describes a store
+  // that is gone. The action stays unknown and the result check decides instead of the reply.
+  host.pushWsEvent({
+    type: "event",
+    event: "state.snapshot",
+    core_id: "dev-core",
+    data: {
+      snapshot: {
+        core_id: "dev-core",
+        machine: "devbox",
+        head_seq: 5,
+        history: "hub-boot:1",
+        projects: {},
+        threads: {},
+        settings: {},
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  resumeReplyHistory = "hub-boot:0";
+  const staleResOk = await core.resumeThread("devbox/tb-r9", {
+    cwd: "/srv/remote-app",
+    machine: "devbox",
+    agent: "claude",
+  });
+  assert.equal(staleResOk, false, "a Resume reply from a replaced history is not applied");
+  assert.equal(core.getState().ui.checkingResult, true, "the Resume outcome is checked instead");
+  resumeReplyHistory = null;
+  core.mutateUi((u) => {
+    delete u.resumingByTab;
+  });
   core.stopDaemonSync({ disconnect: true });
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
@@ -3800,12 +3839,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       );
 
       const remaining = host.shared.get("keep.rpcOutbox") || [];
-      assert.equal(remaining.length, 1, "Failed remote outbox entry stays queued while local entries flush");
-      assert.equal(remaining[0].params?.machine, "rem-down");
       assert.equal(
+        remaining.length,
+        0,
+        "peer_offline after handoff drops the remote entry; local entries still flushed"
+      );
+      assert.notEqual(
         core.getState().threads["rem-down/tb-rem1"]?.pinnedAt > 0,
         true,
-        "applyPendingOutboxOverlay keeps pending optimistic thread mutation across stale snapshot"
+        "dropped remote entry rolls the optimistic pin back"
       );
 
       // 3) F-37 Auto-start candidate probing + --managed-by-app + 10s cooldown + transient sendDaemonRpc retry
@@ -4049,6 +4091,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   const prevPanesK = host.panes;
   const prevHandlerK = host.rpcHandler;
   const { coreQjs: coreOutbox } = loadQuickJsSandboxModules();
+  let fixedOutboxTime = null;
+  coreOutbox.__sandbox.Date = class extends Date {
+    static now() {
+      return fixedOutboxTime ?? Date.now();
+    }
+  };
   try {
     host.shared.clear();
     let resolveSleepToast = null;
@@ -4114,7 +4162,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     coreOutbox.clearToast();
     unbind();
 
-    // 3. Outbox handling: permanent/JS error drops entry + toasts + resyncs; transient peer_offline/target_offline stays queued & flushes on peer.status/state.snapshot
+    // 3. Outbox handling: permanent/JS error drops entry + toasts + resyncs; peer_offline/target_offline after handoff is not retried
     host.spaces = [
       {
         id: "sp-k",
@@ -4127,9 +4175,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.wsMockActive = true;
     const seenMethods = [];
     let failMode = "permanent";
+    let settingsAckSeq = 0;
+    let settingsReplyHistory = null;
+    let releaseHeldSettle;
+    const releaseSaturated = [];
+    const targetedSnapshots = new Map();
+    let fullSnapshotOverride = null;
+    let syncSinceOverride = null;
     host.rpcHandler = async (method, params) => {
       seenMethods.push({ method, params });
+      if (method === "sync.since" && syncSinceOverride) return syncSinceOverride;
       if (method === "state.snapshot") {
+        if (targetedSnapshots.has(params.machine)) return targetedSnapshots.get(params.machine);
+        if (fullSnapshotOverride) return fullSnapshotOverride;
         return {
           seq: 1,
           local_core_id: "local-1",
@@ -4156,15 +4214,80 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         err.code = "peer_offline";
         throw err;
       }
-      if (method === "thread.pin" && params?.machine === "gpu-remote" && failMode === "target_offline") {
-        const err = new Error("target offline");
-        err.code = "target_offline";
-        throw err;
+      if (
+        method === "thread.pin" &&
+        (failMode === "target_offline" || failMode === "legacy_target_offline" || failMode === "write_outcome_unknown")
+      ) {
+        throw Object.assign(new Error("target offline"), {
+          code: failMode === "write_outcome_unknown" ? failMode : "target_offline",
+          details: failMode === "target_offline" ? { not_sent: true } : undefined,
+        });
+      }
+      if (method === "settings.update" && failMode === "settings_timeout") {
+        throw Object.assign(new Error("Lost settings reply"), { code: "timeout" });
+      }
+      if (method === "settings.update" && failMode === "settings_legacy") {
+        throw Object.assign(new Error("Old hub returned target_offline"), { code: "target_offline" });
+      }
+      if (method === "settings.update" && params.patch?.unloadSnoozedWhenIdle === false) {
+        if (failMode === "settings_unsent") {
+          throw Object.assign(new Error("Peer offline before send"), {
+            code: "target_offline",
+            details: { not_sent: true },
+          });
+        }
+        if (failMode === "settings_rejected") {
+          throw Object.assign(new Error("Rejected settings"), { code: "invalid_params" });
+        }
+      }
+      if (method === "settings.update" && failMode === "settings_admission") {
+        const settings = { unloadSnoozedWhenIdle: true, unloadGraceSeconds: 10, ...params.patch };
+        const history = settingsReplyHistory ? { history: settingsReplyHistory } : {};
+        return { seq: settingsAckSeq, settings, settings_overrides: settings, ...history };
+      }
+      if (method === "settings.update" && failMode === "project_override_admission") {
+        return { seq: settingsAckSeq + 2, settings: params.patch, settings_overrides: params.patch };
+      }
+      if (method === "thread.settle" && params.tab_id.startsWith("saturated-")) {
+        return new Promise((resolve) => {
+          releaseSaturated.push(() => resolve({ ok: true }));
+        });
+      }
+      if (
+        method === "thread.settle" &&
+        params?.machine === "gpu-remote" &&
+        params.tab_id === "lane-a" &&
+        params.settled
+      ) {
+        if (failMode === "hold")
+          return (
+            (await new Promise((resolve) => {
+              releaseHeldSettle = resolve;
+            })) ?? { ok: true }
+          );
+        if (failMode === "timeout") await new Promise(() => {});
       }
       return { ok: true };
     };
 
+    const rpcDeadlines = new Set();
+    const resultProbes = new Set();
     const unbindSync = coreOutbox.bindModTimerContext({
+      timer: {
+        after(ms, fn) {
+          if (ms === 20000) {
+            rpcDeadlines.add(fn);
+            return { cancel: () => rpcDeadlines.delete(fn) };
+          }
+          if (ms === 1500) {
+            resultProbes.add(fn);
+            return { cancel: () => resultProbes.delete(fn) };
+          }
+          const timer = setTimeout(fn, ms);
+          if (ms >= 500) timer.unref?.();
+          return { cancel: () => clearTimeout(timer) };
+        },
+      },
       spawn(fn) {
         fn({
           sleep: (ms) =>
@@ -4224,7 +4347,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "Bare JS Error surfaces toast"
     );
 
-    // Transient peer_offline keeps entry queued, then peer.status=connected flushes it
+    // Transient peer_offline after request() is known-unwritten: drop, do not retry on peer.status
     coreOutbox.clearToast();
     failMode = "peer_offline";
     host.shared.set("keep.rpcOutbox", [
@@ -4233,11 +4356,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         createdAt: Date.now(),
         method: "thread.settle",
         params: { machine: "gpu-remote", tab_id: "tb-rem", settled: true },
+        threadKey: "gpu-remote/tb-rem",
+        patch: { settled: true },
+        dedupeKey: null,
+        projectKey: null,
+        projectPatch: null,
+        projectRemove: false,
       },
     ]);
     await coreOutbox.flushDaemonRpcOutbox();
-    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 1, "peer_offline keeps outbox entry queued");
-    assert.equal(coreOutbox.getState().ui.toast, null, "Transient peer_offline emits no false error toast");
+    assert.equal(
+      (host.shared.get("keep.rpcOutbox") || []).length,
+      0,
+      "peer_offline after handoff drops the outbox entry"
+    );
+    assert.equal(
+      coreOutbox.getState().ui.toast?.message,
+      "Not sent",
+      "peer_offline toasts that the mutation was not sent"
+    );
 
     failMode = "ok";
     seenMethods.length = 0;
@@ -4247,14 +4384,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       data: { core_id: "rem-gpu", name: "gpu-remote", state: "connected" },
     });
     await new Promise((r) => setTimeout(r, 30));
+    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "dropped peer_offline entry is not retried");
     assert.equal(
-      (host.shared.get("keep.rpcOutbox") || []).length,
-      0,
-      "peer.status connected flushes queued outbox immediately"
+      seenMethods.some((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-rem"),
+      false,
+      "peer.status connected does not resend a handed-off failure"
     );
-    assert.ok(seenMethods.some((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-rem"));
 
-    // Transient target_offline stays queued, then state.snapshot flushes it once recovered
+    coreOutbox.clearToast();
     failMode = "target_offline";
     host.shared.set("keep.rpcOutbox", [
       {
@@ -4262,10 +4399,21 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         createdAt: Date.now(),
         method: "thread.pin",
         params: { machine: "gpu-remote", tab_id: "tb-rem2", pinned: true },
+        threadKey: "gpu-remote/tb-rem2",
+        patch: { pinnedAt: Date.now() },
+        dedupeKey: null,
+        projectKey: null,
+        projectPatch: null,
+        projectRemove: false,
       },
     ]);
     await coreOutbox.flushDaemonRpcOutbox();
-    assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 1, "target_offline keeps outbox entry queued");
+    assert.equal(
+      (host.shared.get("keep.rpcOutbox") || []).length,
+      0,
+      "target_offline after handoff drops the outbox entry"
+    );
+    assert.equal(coreOutbox.getState().ui.toast?.message, "Not sent");
 
     failMode = "ok";
     seenMethods.length = 0;
@@ -4279,9 +4427,799 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(
       (host.shared.get("keep.rpcOutbox") || []).length,
       0,
-      "state.snapshot flushes queued target_offline outbox"
+      "snapshot does not resend a dropped target_offline entry"
     );
-    assert.ok(seenMethods.some((c) => c.method === "thread.pin" && c.params?.tab_id === "tb-rem2"));
+    assert.equal(
+      seenMethods.some((c) => c.method === "thread.pin" && c.params?.tab_id === "tb-rem2"),
+      false
+    );
+
+    const laneA = "gpu-remote/lane-a";
+    const laneB = "gpu-remote/lane-b";
+    const remoteSnapshot = (settled) => ({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "rem-gpu",
+      data: {
+        snapshot: {
+          machine: "gpu-remote",
+          threads: { "lane-a": { id: "lane-a", settled }, "lane-b": { id: "lane-b", settled: false } },
+          projects: {},
+        },
+      },
+    });
+    const nextTurn = () => new Promise((resolve) => setTimeout(resolve, 10));
+    const settleCalls = () =>
+      seenMethods
+        .filter(({ method }) => method === "thread.settle")
+        .map(({ params }) => [params.machine || "local", params.tab_id, params.settled]);
+    host._activeWsPush?.(remoteSnapshot(false));
+    await nextTurn();
+    failMode = "hold";
+    seenMethods.length = 0;
+    coreOutbox.settleThread(laneA);
+    await nextTurn();
+    assert.equal(typeof releaseHeldSettle, "function");
+    coreOutbox.unsettleThread(laneA, { skipAutoResume: true });
+    coreOutbox.settleThread(laneB);
+    coreOutbox.settleThread("lane-local");
+    await nextTurn();
+    assert.deepEqual(
+      settleCalls(),
+      [
+        ["gpu-remote", "lane-a", true],
+        ["gpu-remote", "lane-b", true],
+        ["local", "lane-local", true],
+      ],
+      "late arrivals on other lanes reach the wire while remote A is held"
+    );
+    releaseHeldSettle();
+    await nextTurn();
+    assert.deepEqual(settleCalls().at(-1), ["gpu-remote", "lane-a", false], "same-tab Unsettle waits for Settle");
+    assert.equal(settleCalls().length, 4);
+
+    seenMethods.length = 0;
+    for (let i = 0; i < 4; i++) coreOutbox.settleThread(`gpu-remote/saturated-${i}`);
+    await nextTurn();
+    coreOutbox.settleThread("lane-local");
+    await nextTurn();
+    assert.ok(releaseSaturated.length < 4, "one peer does not occupy every WS slot");
+    assert.ok(settleCalls().some(([machine, tab]) => machine === "local" && tab === "lane-local"));
+    for (let i = 0; i < 4; i++) {
+      releaseSaturated.shift()();
+      await nextTurn();
+    }
+
+    const deliverResultProbes = async () => {
+      const probes = [...resultProbes];
+      assert.equal(probes.length, 1, "one coalesced snapshot probe");
+      resultProbes.clear();
+      probes[0]();
+      await nextTurn();
+    };
+    // An unmarked target_offline (older hub) and write_outcome_unknown (a reply from a replaced
+    // peer history) both leave delivery unknown: reconcile, never resend.
+    for (const [pass, mode] of ["legacy_target_offline", "write_outcome_unknown"].entries()) {
+      failMode = mode;
+      coreOutbox.clearToast();
+      for (const [machine, id, seq] of [
+        ["gpu-remote", "rem-gpu", 1000 + pass],
+        ["cpu-remote", "rem-cpu", 10 + pass],
+      ]) {
+        const wireTab = `${mode}-${id}`;
+        const tab = `${machine}/${wireTab}`;
+        targetedSnapshots.set(machine, {
+          local_core_id: id,
+          snapshot: { core_id: id, machine, head_seq: seq, threads: { [wireTab]: { id: wireTab, pinnedAt: 1 } } },
+        });
+        seenMethods.length = 0;
+        coreOutbox.pinThread(tab);
+        await nextTurn();
+        assert.equal(coreOutbox.getState().ui.checkingResult, true, `${mode} is not proof of non-delivery`);
+        assert.equal(coreOutbox.getState().ui.toast, null);
+        await deliverResultProbes();
+        assert.equal(
+          coreOutbox.getState().threads[tab]?.pinnedAt,
+          1,
+          `${machine}'s authoritative snapshot replaces the optimistic pin`
+        );
+        assert.equal(coreOutbox.getState().ui.checkingResult, false, "peer sequence numbers are independent");
+        assert.equal(coreOutbox.getState().ui.toast, null);
+        assert.equal(seenMethods.filter(({ method }) => method === "thread.pin").length, 1);
+      }
+    }
+
+    failMode = "settings_timeout";
+    const settingsSnapshot = targetedSnapshots.get("gpu-remote");
+    settingsSnapshot.snapshot.head_seq++;
+    settingsSnapshot.snapshot.settings = { unloadSnoozedWhenIdle: true };
+    settingsSnapshot.snapshot.threads["lane-a"] = { id: "lane-a", settled: false };
+    seenMethods.length = 0;
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false });
+    coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+    await nextTurn();
+    await deliverResultProbes();
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "thread.snooze").length,
+      0,
+      "an old settings snapshot does not release dependent Snooze"
+    );
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.patch",
+      core_id: "rem-gpu",
+      data: { machine: "gpu-remote", kind: "update_settings", payload: { unloadSnoozedWhenIdle: false } },
+    });
+    await nextTurn();
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "thread.snooze").length,
+      1,
+      "confirmed settings release dependent Snooze without resending settings"
+    );
+    assert.equal(seenMethods.filter(({ method }) => method === "settings.update").length, 1);
+
+    fixedOutboxTime = Date.now();
+    failMode = "settings_legacy";
+    seenMethods.length = 0;
+    coreOutbox.clearToast();
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false });
+    coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+    await nextTurn();
+    await deliverResultProbes();
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: true });
+    await nextTurn();
+    assert.equal(seenMethods.filter(({ method }) => method === "settings.update").length, 1);
+    assert.equal(seenMethods.filter(({ method }) => method === "thread.snooze").length, 0);
+    assert.ok(coreOutbox.getState().threads[laneA].snoozedUntil, "dependent Snooze stays visibly pending");
+    assert.equal(rpcDeadlines.size, 1, "uncertain settings has a bounded deadline");
+    const [expireSettings] = rpcDeadlines;
+    rpcDeadlines.delete(expireSettings);
+    fixedOutboxTime += 20_001;
+    failMode = "ok";
+    expireSettings();
+    await nextTurn();
+    assert.equal(coreOutbox.getState().ui.checkingResult, false);
+    assert.equal(coreOutbox.getState().threads[laneA].snoozedUntil ?? null, null, "cancelled Snooze clears its marker");
+    assert.equal(coreOutbox.getState().ui.toast?.message, "Snooze not sent: settings unconfirmed");
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "thread.snooze").length,
+      0,
+      "never send on the old settings"
+    );
+    assert.deepEqual(
+      seenMethods
+        .filter(({ method }) => method === "settings.update")
+        .map(({ params }) => params.patch.unloadSnoozedWhenIdle),
+      [false, true],
+      "later settings correction proceeds without replaying the abandoned write"
+    );
+    fixedOutboxTime = null;
+
+    const settingsWrites = () =>
+      seenMethods
+        .filter(({ method }) => method === "settings.update")
+        .map(({ params }) => params.patch.unloadSnoozedWhenIdle);
+    const assertSnoozeCancelled = () => {
+      assert.equal(
+        seenMethods.some(({ method }) => method === "thread.snooze"),
+        false
+      );
+      assert.equal(coreOutbox.getState().threads[laneA]?.snoozedUntil ?? null, null);
+      assert.equal(coreOutbox.getState().ui.toast?.message, "Snooze not sent: settings unconfirmed");
+    };
+    for (const failure of ["settings_unsent", "settings_rejected"]) {
+      failMode = failure;
+      seenMethods.length = 0;
+      coreOutbox.clearToast();
+      coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false });
+      coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+      coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: true });
+      await nextTurn();
+      assertSnoozeCancelled();
+      assert.deepEqual(settingsWrites(), [false, true], "terminal failure leaves later settings unblocked");
+    }
+
+    failMode = "settings_admission";
+    const confirmedPeerSettings = { unloadSnoozedWhenIdle: true, unloadGraceSeconds: 10 };
+    settingsAckSeq = settingsSnapshot.snapshot.head_seq + 2;
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "rem-gpu",
+      data: {
+        snapshot: {
+          ...settingsSnapshot.snapshot,
+          head_seq: settingsAckSeq - 1,
+          settings: confirmedPeerSettings,
+          settings_overrides: confirmedPeerSettings,
+        },
+      },
+    });
+    await nextTurn();
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadSnoozedWhenIdle, true);
+    const stallAdmission = [0, 1].map((i) =>
+      coreOutbox
+        .getDaemonClient()
+        .request("thread.settle", { machine: "gpu-remote", tab_id: `saturated-admission-${i}` }, { timeoutMs: 30000 })
+    );
+    await nextTurn();
+    assert.equal(releaseSaturated.length, 2);
+    seenMethods.length = 0;
+    coreOutbox.clearToast();
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadSnoozedWhenIdle: false, unloadGraceSeconds: 21 });
+    coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 45 });
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadSnoozedWhenIdle, false);
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds, 45);
+    await nextTurn();
+    assert.deepEqual(settingsWrites(), [], "settings has not acquired a WS slot");
+    assert.equal(rpcDeadlines.size, 1, "only the settings slot-admission timer is pending");
+    const [expireAdmission] = rpcDeadlines;
+    rpcDeadlines.delete(expireAdmission);
+    expireAdmission();
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadSnoozedWhenIdle,
+      true,
+      "failed setting reverts to confirmed On"
+    );
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds, 45, "newer edit remains optimistic");
+    assert.deepEqual(settingsWrites(), [], "newer settings are still behind the two held WS slots");
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(stallAdmission);
+    await nextTurn();
+    assertSnoozeCancelled();
+    assert.deepEqual(settingsWrites(), [undefined], "only the newer grace edit reaches the wire");
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds, 45, "ACK preserves the newer edit");
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.patch",
+      core_id: "rem-gpu",
+      seq: settingsAckSeq - 1,
+      data: { machine: "gpu-remote", kind: "update_settings", payload: confirmedPeerSettings },
+    });
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      45,
+      "an older event cannot undo the ACK"
+    );
+
+    failMode = "project_override_admission";
+    const customRule = { mode: "custom", worktreeSettledAfterDays: 3 };
+    const projectOverrides = { "gpu-remote::/tmp/project-c": customRule };
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "rem-gpu",
+      data: {
+        snapshot: {
+          ...settingsSnapshot.snapshot,
+          head_seq: settingsAckSeq + 1,
+          settings: { projectCleanupOverrides: projectOverrides },
+          settings_overrides: { projectCleanupOverrides: projectOverrides },
+        },
+      },
+    });
+    await nextTurn();
+    const heldOverrideSlots = [0, 1].map((i) =>
+      coreOutbox.getDaemonClient().request(
+        "thread.settle",
+        {
+          machine: "gpu-remote",
+          tab_id: `saturated-override-${i}`,
+        },
+        { timeoutMs: 30000 }
+      )
+    );
+    await nextTurn();
+    seenMethods.length = 0;
+    coreOutbox.updateMachineSettings("gpu-remote", {
+      projectCleanupOverrides: { "gpu-remote::/tmp/project-a": customRule },
+    });
+    coreOutbox.updateMachineSettings("gpu-remote", {
+      projectCleanupOverrides: { "gpu-remote::/tmp/project-b": customRule },
+    });
+    await nextTurn();
+    assert.deepEqual(Object.keys(coreOutbox.getMachineSettings("gpu-remote").projectCleanupOverrides).sort(), [
+      "gpu-remote::/tmp/project-a",
+      "gpu-remote::/tmp/project-b",
+      "gpu-remote::/tmp/project-c",
+    ]);
+    assert.equal(rpcDeadlines.size, 1, "only the first project edit is waiting for admission");
+    const [expireOverride] = rpcDeadlines;
+    rpcDeadlines.delete(expireOverride);
+    expireOverride();
+    await nextTurn();
+    assert.deepEqual(
+      Object.keys(coreOutbox.getMachineSettings("gpu-remote").projectCleanupOverrides).sort(),
+      ["gpu-remote::/tmp/project-b", "gpu-remote::/tmp/project-c"],
+      "dropping an edit removes it from the projected map"
+    );
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(heldOverrideSlots);
+    await nextTurn();
+    assert.deepEqual(
+      seenMethods
+        .filter(({ method }) => method === "settings.update")
+        .map(({ params }) => Object.keys(params.patch.projectCleanupOverrides).sort()),
+      [["local::/tmp/project-b", "local::/tmp/project-c"]],
+      "the second write replaces the map without resurrecting the first edit"
+    );
+    // Local project cleanup edits compose the same way: a dropped edit is not carried forward.
+    const projectNames = (map) =>
+      Object.keys(map || {})
+        .map((k) => k.split("/").pop())
+        .sort();
+    const heldLocalSlots = [0, 1].map((i) =>
+      coreOutbox
+        .getDaemonClient()
+        .request("thread.settle", { tab_id: `saturated-local-override-${i}` }, { timeoutMs: 30000 })
+    );
+    await nextTurn();
+    seenMethods.length = 0;
+    coreOutbox.updateSettings({ projectCleanupOverrides: { "/tmp/project-d": customRule } });
+    coreOutbox.updateSettings({ projectCleanupOverrides: { "/tmp/project-e": customRule } });
+    await nextTurn();
+    assert.deepEqual(projectNames(coreOutbox.getSettings().projectCleanupOverrides), ["project-d", "project-e"]);
+    assert.equal(rpcDeadlines.size, 1, "only the first local project edit is waiting for admission");
+    const [expireLocalOverride] = rpcDeadlines;
+    rpcDeadlines.delete(expireLocalOverride);
+    expireLocalOverride();
+    await nextTurn();
+    assert.deepEqual(
+      projectNames(coreOutbox.getSettings().projectCleanupOverrides),
+      ["project-e"],
+      "dropping a local edit removes it from the projected map"
+    );
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(heldLocalSlots);
+    await nextTurn();
+    assert.deepEqual(
+      seenMethods
+        .filter(({ method }) => method === "settings.update")
+        .map(({ params }) => projectNames(params.patch.projectCleanupOverrides)),
+      [["project-e"]],
+      "the second local write does not resurrect the dropped edit"
+    );
+    // Two toggles on one project rule carry only their own field: a Delete toggle that was not
+    // sent must not ride along with a later Merge toggle.
+    const projectE = Object.keys(coreOutbox.getSettings().projectCleanupOverrides).find((k) =>
+      k.endsWith("/project-e")
+    );
+    const heldFieldSlots = [0, 1].map((i) =>
+      coreOutbox
+        .getDaemonClient()
+        .request("thread.settle", { tab_id: `saturated-local-field-${i}` }, { timeoutMs: 30000 })
+    );
+    await nextTurn();
+    seenMethods.length = 0;
+    coreOutbox.updateSettings({
+      projectCleanupOverrides: {
+        [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnDelete: true }),
+      },
+    });
+    coreOutbox.updateSettings({
+      projectCleanupOverrides: {
+        [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnMerge: true }),
+      },
+    });
+    await nextTurn();
+    assert.equal(coreOutbox.getSettings().projectCleanupOverrides[projectE].worktreeOnDelete, true);
+    assert.equal(rpcDeadlines.size, 1, "only the Delete toggle is waiting for admission");
+    const [expireDeleteToggle] = rpcDeadlines;
+    rpcDeadlines.delete(expireDeleteToggle);
+    expireDeleteToggle();
+    await nextTurn();
+    assert.notEqual(
+      coreOutbox.getSettings().projectCleanupOverrides[projectE].worktreeOnDelete,
+      true,
+      "dropping the Delete toggle removes it from the projected rule"
+    );
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(heldFieldSlots);
+    await nextTurn();
+    const sentRules = seenMethods
+      .filter(({ method }) => method === "settings.update")
+      .map(({ params }) => params.patch.projectCleanupOverrides[projectE]);
+    assert.equal(sentRules.length, 1);
+    assert.equal(sentRules[0].worktreeOnMerge, true);
+    assert.notEqual(sentRules[0].worktreeOnDelete, true, "the Merge toggle does not send the unsent Delete toggle");
+    assert.equal(sentRules[0].worktreeSettledAfterDays, 3, "the Merge toggle keeps the rest of the rule");
+    assert.equal(sentRules[0].$fields, undefined, "field patches never reach the wire");
+    // A toggle made while the edit to Custom was still queued does nothing once that edit is
+    // dropped: it must not send the unsent Custom rule.
+    const heldModeSlots = [0, 1].map((i) =>
+      coreOutbox
+        .getDaemonClient()
+        .request("thread.settle", { tab_id: `saturated-local-mode-${i}` }, { timeoutMs: 30000 })
+    );
+    await nextTurn();
+    seenMethods.length = 0;
+    coreOutbox.updateSettings({ projectCleanupOverrides: { "/tmp/project-f": customRule } });
+    const projectF = Object.keys(coreOutbox.getSettings().projectCleanupOverrides).find((k) =>
+      k.endsWith("/project-f")
+    );
+    coreOutbox.updateSettings({
+      projectCleanupOverrides: { [projectF]: coreOutbox.projectCleanupFieldPatch({ worktreeOnMerge: true }) },
+    });
+    await nextTurn();
+    assert.equal(coreOutbox.getSettings().projectCleanupOverrides[projectF].worktreeOnMerge, true);
+    const [expireModeEdit] = rpcDeadlines;
+    rpcDeadlines.delete(expireModeEdit);
+    expireModeEdit();
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getSettings().projectCleanupOverrides[projectF],
+      undefined,
+      "dropping the Custom edit leaves no rule for the project"
+    );
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(heldModeSlots);
+    await nextTurn();
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "settings.update").length,
+      0,
+      "a toggle that changes nothing is dropped instead of sending the captured map"
+    );
+    // Setting a field to the value the confirmed rule already has is also a no-op: the merge
+    // keeps the key where it was, so nothing is sent.
+    seenMethods.length = 0;
+    coreOutbox.updateSettings({
+      projectCleanupOverrides: { [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnMerge: true }) },
+    });
+    await nextTurn();
+    await nextTurn();
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "settings.update").length,
+      0,
+      "a toggle to the value already confirmed sends nothing"
+    );
+    // A restarted peer (store restored) disconnects first, which clears its ACK; the resync
+    // snapshot then sets the new baseline below the old ACK.
+    host._activeWsPush?.({
+      type: "event",
+      event: "peer.status",
+      data: { name: "gpu-remote", core_id: "rem-gpu", state: "disconnected" },
+    });
+    host._activeWsPush?.({
+      type: "event",
+      event: "peer.status",
+      data: { name: "gpu-remote", core_id: "rem-gpu", state: "connected" },
+    });
+    await nextTurn();
+    const restoredSettings = { unloadGraceSeconds: 77 };
+    fullSnapshotOverride = {
+      seq: 1,
+      local_core_id: "local-1",
+      machines: {
+        "local-1": { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+        "rem-gpu": {
+          ...settingsSnapshot.snapshot,
+          core_id: "rem-gpu",
+          machine: "gpu-remote",
+          head_seq: 1,
+          settings: restoredSettings,
+          settings_overrides: restoredSettings,
+        },
+      },
+      peers: coreOutbox.getDaemonPeers(),
+    };
+    host._activeWsPush?.({ type: "event", event: "sync.reset_required", data: {} });
+    await nextTurn();
+    await nextTurn();
+    fullSnapshotOverride = null;
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      77,
+      "a snapshot requested after the ACK sets the new baseline"
+    );
+    failMode = "settings_admission";
+    settingsAckSeq = 2;
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 78 });
+    await nextTurn();
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.patch",
+      core_id: "rem-gpu",
+      seq: 1,
+      data: { machine: "gpu-remote", kind: "update_settings", payload: restoredSettings },
+    });
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "the new history's ACK applies and still guards against older events"
+    );
+    // reset_required can be plain event overflow with the peer still connected; the composite
+    // snapshot then carries the hub's cached peer state, which must not undo the peer ACK.
+    fullSnapshotOverride = {
+      seq: 1,
+      local_core_id: "local-1",
+      machines: {
+        "local-1": { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+        "rem-gpu": {
+          ...settingsSnapshot.snapshot,
+          core_id: "rem-gpu",
+          machine: "gpu-remote",
+          head_seq: 1,
+          settings: restoredSettings,
+          settings_overrides: restoredSettings,
+        },
+      },
+      peers: coreOutbox.getDaemonPeers(),
+    };
+    host._activeWsPush?.({ type: "event", event: "sync.reset_required", data: { reason: "ws_pace_overflow" } });
+    await nextTurn();
+    await nextTurn();
+    fullSnapshotOverride = null;
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "an overflow reset keeps the peer ACK against a cached peer snapshot"
+    );
+    // An ordinary reconnect resync is the same history: a stale snapshot must not undo the ACK.
+    fullSnapshotOverride = {
+      seq: 1,
+      local_core_id: "local-1",
+      machines: {
+        "local-1": { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+        "rem-gpu": {
+          ...settingsSnapshot.snapshot,
+          core_id: "rem-gpu",
+          machine: "gpu-remote",
+          head_seq: 1,
+          settings: restoredSettings,
+          settings_overrides: restoredSettings,
+        },
+      },
+      peers: coreOutbox.getDaemonPeers(),
+    };
+    await coreOutbox.reconnectDaemon();
+    await nextTurn();
+    await nextTurn();
+    fullSnapshotOverride = null;
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "an ordinary resync keeps the ACK watermark against an older snapshot"
+    );
+    // A local sync_since snapshot starts a new history only for the local core; a cached peer
+    // snapshot fetched in that same resync must not undo the remote ACK.
+    syncSinceOverride = {
+      mode: "snapshot",
+      core_id: "local-1",
+      snapshot: { core_id: "local-1", head_seq: 1, threads: {}, projects: {}, settings: {} },
+    };
+    targetedSnapshots.set("gpu-remote", {
+      local_core_id: "rem-gpu",
+      snapshot: {
+        ...settingsSnapshot.snapshot,
+        core_id: "rem-gpu",
+        machine: "gpu-remote",
+        head_seq: 1,
+        settings: restoredSettings,
+        settings_overrides: restoredSettings,
+      },
+    });
+    const peersBefore = host.shared.get("keep.daemonPeers");
+    host.shared.set("keep.daemonPeers", [{ name: "gpu-remote", core_id: "rem-gpu", state: "connected" }]);
+    seenMethods.length = 0;
+    await coreOutbox.reconnectDaemon();
+    await nextTurn();
+    await nextTurn();
+    syncSinceOverride = null;
+    if (peersBefore === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", peersBefore);
+    assert.ok(
+      seenMethods.some(({ method, params }) => method === "state.snapshot" && params?.machine === "gpu-remote"),
+      "the snapshot-mode resync fetched the peer snapshot"
+    );
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "a local sync_since snapshot keeps the remote ACK watermark"
+    );
+    // A snapshot of the same history that was read before the ACK can still arrive after it
+    // (the hub runs reads and writes concurrently). It must not undo the ACK.
+    const restoredSnapshot = (history) => ({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "rem-gpu",
+      data: {
+        snapshot: {
+          ...settingsSnapshot.snapshot,
+          core_id: "rem-gpu",
+          machine: "gpu-remote",
+          head_seq: 1,
+          settings: restoredSettings,
+          settings_overrides: restoredSettings,
+          ...(history ? { history } : {}),
+        },
+      },
+    });
+    host._activeWsPush?.(restoredSnapshot(null));
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "a late snapshot of the same history keeps the ACK watermark"
+    );
+    // A peer that restores its store while its session stays up: the hub sees the fresh read go
+    // below what it had observed and names a new history, which replaces the old watermark.
+    host._activeWsPush?.(restoredSnapshot("hub-boot:1"));
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      77,
+      "a snapshot of a new history replaces the ACK watermark"
+    );
+    // A reply forwarded straight from the peer (a targeted read) names no history. Once an ACK
+    // is held under a known history, such a reply is the same history as far as the app knows:
+    // the seq comparison keeps the ACK.
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 79 });
+    await nextTurn();
+    host._activeWsPush?.(restoredSnapshot(null));
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      79,
+      "a snapshot without a history keeps an ACK held under a known history"
+    );
+    host._activeWsPush?.(restoredSnapshot("hub-boot:1"));
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      79,
+      "the history is still the one the ACK was recorded under"
+    );
+    // The hub stamps a relayed reply with the history that ran it. A reply that left before a
+    // replacement snapshot can be queued behind it; it is from a store that is gone, so its
+    // outcome is unknown until a snapshot of the current history resolves it.
+    const currentSettings = { ...restoredSettings, unloadGraceSeconds: 79 };
+    targetedSnapshots.set("gpu-remote", {
+      local_core_id: "rem-gpu",
+      snapshot: {
+        ...settingsSnapshot.snapshot,
+        core_id: "rem-gpu",
+        machine: "gpu-remote",
+        head_seq: 1,
+        history: "hub-boot:1",
+        settings: currentSettings,
+        settings_overrides: currentSettings,
+      },
+    });
+    settingsReplyHistory = "hub-boot:0";
+    settingsAckSeq = 3;
+    seenMethods.length = 0;
+    const clockBefore = fixedOutboxTime;
+    fixedOutboxTime = Date.now();
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 80 });
+    await nextTurn();
+    await nextTurn();
+    assert.ok(
+      seenMethods.some(({ method, params }) => method === "state.snapshot" && params?.machine === "gpu-remote"),
+      "a reply from a replaced history fetches the current state"
+    );
+    const staleEntries = (host.shared.get("keep.rpcOutbox") || []).filter((e) => e.method === "settings.update");
+    assert.deepEqual(
+      staleEntries.map((e) => e.phase),
+      ["sent-unknown"],
+      "the stale reply leaves the write unknown instead of confirming it"
+    );
+    // The current history never shows that write, so it expires and the value returns to 79.
+    assert.equal(rpcDeadlines.size, 1, "the unknown write waits for its settings deadline");
+    const [expireStale] = rpcDeadlines;
+    rpcDeadlines.delete(expireStale);
+    fixedOutboxTime += 20_001;
+    expireStale();
+    fixedOutboxTime = clockBefore;
+    await nextTurn();
+    assert.equal(
+      (host.shared.get("keep.rpcOutbox") || []).filter((e) => e.method === "settings.update").length,
+      0,
+      "the expired write leaves the queue"
+    );
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds, 79);
+    settingsReplyHistory = "hub-boot:1";
+    settingsAckSeq = 4;
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 81 });
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      81,
+      "a reply from the installed history applies"
+    );
+    settingsReplyHistory = null;
+    coreOutbox.clearToast();
+    targetedSnapshots.clear();
+    // Restore the two thread fixtures used by the remaining timeout checks.
+    host._activeWsPush?.(remoteSnapshot(false));
+    await nextTurn();
+
+    for (const settled of [true, false]) {
+      coreOutbox.clearToast();
+      failMode = "timeout";
+      seenMethods.length = 0;
+      coreOutbox.settleThread(laneA);
+      await nextTurn();
+      assert.equal(rpcDeadlines.size, 1, "one 20s mutation deadline");
+      for (const expire of [...rpcDeadlines]) {
+        rpcDeadlines.delete(expire);
+        expire();
+      }
+      await nextTurn();
+      assert.equal(coreOutbox.getState().ui.checkingResult, true, "timeout shows the non-final checking state");
+      assert.equal(coreOutbox.getState().ui.toast, null);
+      assert.equal(coreOutbox.getState().threads[laneA].settled, true, "timeout preserves the optimistic projection");
+      assert.equal(coreOutbox.getState().threads[laneB].settled, false);
+      host._activeWsPush?.({
+        type: "event",
+        event: "state.patch",
+        core_id: "rem-gpu",
+        data: { machine: "gpu-remote", kind: "upsert_thread", entity_id: "lane-b", payload: { id: "lane-b" } },
+      });
+      await nextTurn();
+      assert.equal(coreOutbox.getState().ui.checkingResult, true, "an unrelated peer patch cannot settle A");
+      host._activeWsPush?.(remoteSnapshot(settled));
+      await nextTurn();
+      assert.equal(coreOutbox.getState().ui.checkingResult, false);
+      assert.equal(coreOutbox.getState().threads[laneA].settled, settled);
+      assert.equal(coreOutbox.getState().ui.toast?.message ?? null, settled ? null : "Result unknown — check");
+      assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]], "the mutation is never resent");
+    }
+
+    coreOutbox.clearToast();
+    failMode = "hold";
+    seenMethods.length = 0;
+    coreOutbox.settleThread(laneA);
+    await nextTurn();
+    assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]]);
+    coreOutbox.stopDaemonSync({ disconnect: true });
+    await nextTurn();
+    assert.equal(coreOutbox.getState().threads[laneA].settled, true, "owner close preserves projected Settle");
+    assert.equal(coreOutbox.getState().ui.checkingResult, true, "teardown delivery loss remains unknown");
+    assert.equal(coreOutbox.getState().ui.toast, null, "a handed-off action was not dropped before sending");
+    releaseHeldSettle();
+    failMode = "ok";
+    coreOutbox.startDaemonSync();
+    await nextTurn();
+    host._activeWsPush?.(remoteSnapshot(true));
+    await nextTurn();
+    assert.equal(coreOutbox.getState().ui.checkingResult, false);
+    assert.equal(coreOutbox.getState().ui.toast, null);
+    assert.deepEqual(settleCalls(), [["gpu-remote", "lane-a", true]], "replacement owner does not resend");
+
+    host._activeWsPush?.(remoteSnapshot(false));
+    await nextTurn();
+    failMode = "hold";
+    coreOutbox.settleThread(laneA);
+    await nextTurn();
+    coreOutbox.stopDaemonSync({ disconnect: false });
+    releaseHeldSettle({ thread: { id: "lane-a", settled: true } });
+    await nextTurn();
+    assert.equal(host.shared.get("keep.state").threads[laneA].settled, true, "late ack applies across owner tokens");
+    assert.equal(host.shared.get("keep.rpcOutbox").length, 0, "late ack releases the retained flight");
+    assert.equal(coreOutbox.getState().ui.toast, null);
+
+    seenMethods.length = 0;
+    const evictedSettings = { id: "settings-before-cap", method: "settings.update", params: { machine: "gpu-remote" } };
+    host.shared.set("keep.rpcOutbox", [
+      evictedSettings,
+      ...Array.from({ length: 199 }, (_, i) => ({
+        id: `capacity-${i}`,
+        method: "thread.mark_seen",
+        params: { tab_id: `local-${i}` },
+        phase: "handed-off",
+      })),
+    ]);
+    coreOutbox.snoozeThread(laneA, Date.now() + 60_000);
+    assert.equal(
+      host.shared.get("keep.rpcOutbox").length,
+      199,
+      "capacity eviction retires settings and its new dependent"
+    );
+    assertSnoozeCancelled();
 
     unbindSync();
   } finally {
@@ -5732,6 +6670,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   // Verify WS slot-admission timeout does not invalidate a healthy socket holding 4 slow RPCs
   {
     const slotWsQueue = [];
+    const heldPeerFrames = [];
+    const targetWireFrames = [];
     let slotWsWaiter = null;
     const slotWsPush = (obj) => {
       const raw = JSON.stringify(obj);
@@ -5760,6 +6700,14 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
               local_core_id: "c-slot",
             });
           } else if (parsed.type === "req") {
+            if (parsed.method === "thread.pin" || parsed.method === "settings.update") targetWireFrames.push(parsed);
+            const core = parsed.params.target_core === undefined ? parsed.params.targetCore : parsed.params.target_core;
+            const machine = parsed.params.machine === undefined ? parsed.params.on : parsed.params.machine;
+            const target = core ?? machine;
+            if (typeof target === "string" && ["slow-peer", "slow-core"].includes(target.trim())) {
+              heldPeerFrames.push(parsed);
+              return;
+            }
             const delay = parsed.method === "slow.op" ? 120 : 5;
             setTimeout(() => slotWsPush({ type: "res", id: parsed.id, ok: true, result: { ok: true } }), delay);
           }
@@ -5769,7 +6717,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       autoReconnect: false,
     });
     await slotClient.connect({ timeoutMs: 2000 });
-    const slowReqs = Array.from({ length: 4 }, (_, i) => slotClient.request("slow.op", { i }, { timeoutMs: 1000 }));
+    const slowReqs = Array.from({ length: 4 }, (_, i) =>
+      slotClient.request("slow.op", { i, machine: i < 2 ? "slot-a" : "slot-b" }, { timeoutMs: 1000 })
+    );
     const queuedShort = slotClient.request("queued.op", {}, { timeoutMs: 25 }).catch((e) => e);
     const shortErr = await queuedShort;
     assert.equal(shortErr?.code, "timeout");
@@ -5785,9 +6735,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         healthPingErr = err;
         throw err;
       });
-    const holdThree = Array.from({ length: 3 }, (_, i) => slotClient.request("slow.op", { i }, { timeoutMs: 1000 }));
-    const shortInflight = slotClient.request("slow.op", { short: true }, { timeoutMs: 25 }).catch((e) => e);
-    const queuedFifth = slotClient.request("slow.op", { fifth: true }, { timeoutMs: 1000 });
+    const holdThree = Array.from({ length: 3 }, (_, i) =>
+      slotClient.request("slow.op", { i, machine: i < 2 ? "slot-a" : "slot-b" }, { timeoutMs: 1000 })
+    );
+    const shortInflight = slotClient.request("slow.op", { machine: "slot-b" }, { timeoutMs: 25 }).catch((e) => e);
+    const queuedFifth = slotClient.request("slow.op", { machine: "slot-b" }, { timeoutMs: 1000 });
     const inflightTimeoutErr = await shortInflight;
     assert.equal(inflightTimeoutErr?.code, "timeout");
     assert.notEqual(inflightTimeoutErr?.isSlotAdmissionTimeout, true);
@@ -5796,6 +6748,57 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(healthPingErr?.isSlotAdmissionTimeout, true, "health ping carries isSlotAdmissionTimeout");
     assert.equal(slotClient.isConnected(), true, "health ping slot timeout never invalidates healthy socket");
     await Promise.all([...holdThree, queuedFifth]);
+
+    slotWsPush({
+      type: "event",
+      event: "peer.status",
+      core_id: "slow-core",
+      data: { name: "slow-peer", core_id: "slow-core" },
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    const stalled = [
+      slotClient.resumeThread("slow-a", null, "slow-peer"),
+      slotClient.unloadThread("slow-b", false, { targetCore: "slow-core" }),
+      slotClient.request("fs.stat", { on: " slow-peer ", path: "/" }),
+      slotClient.request("cleanup.run", { targetCore: " slow-core " }),
+    ];
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(
+      heldPeerFrames.map(({ method }) => method),
+      ["thread.resume", "thread.unload"]
+    );
+    await slotClient.request(
+      "thread.settle",
+      {
+        tab_id: "slow-peer/local",
+        settled: true,
+        target_core: null,
+        targetCore: "slow-core",
+      },
+      { timeoutMs: 100 }
+    );
+    await slotClient.request("fs.stat", { machine: "quick-peer", path: "/" }, { timeoutMs: 100 });
+    for (const frame of heldPeerFrames.slice()) slotWsPush({ type: "res", id: frame.id, ok: true, result: {} });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(
+      heldPeerFrames.slice(2).map(({ method }) => method),
+      ["fs.stat", "cleanup.run"]
+    );
+    for (const frame of heldPeerFrames.slice(2)) slotWsPush({ type: "res", id: frame.id, ok: true, result: {} });
+    await Promise.all(stalled);
+
+    const aliasFallback = { target_core: null, targetCore: "peer-core" };
+    await Promise.all([
+      slotClient.pinThread("pin-remote", true, aliasFallback),
+      slotClient.updateMachineSettings({ unloadSnoozedWhenIdle: false }, aliasFallback),
+    ]);
+    assert.deepEqual(
+      targetWireFrames.map(({ method, params }) => [method, params.target_core]),
+      [
+        ["thread.pin", "peer-core"],
+        ["settings.update", "peer-core"],
+      ]
+    );
     await slotClient.disconnect();
   }
 
