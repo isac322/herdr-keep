@@ -1431,7 +1431,7 @@ export class KeepClient {
   async request(
     method: string,
     params: Record<string, any> = {},
-    opts: { timeoutMs?: number; _retried?: boolean } = {}
+    opts: { timeoutMs?: number; _retried?: boolean; shouldSend?: () => boolean } = {}
   ): Promise<any> {
     const attempt = { written: false };
     try {
@@ -1447,31 +1447,45 @@ export class KeepClient {
   async _requestAttempt(
     method: string,
     params: Record<string, any>,
-    opts: { timeoutMs?: number; _retried?: boolean },
+    opts: { timeoutMs?: number; _retried?: boolean; shouldSend?: () => boolean },
     attempt: { written: boolean }
   ): Promise<any> {
     const _retried = Boolean(opts?._retried);
     const timeoutMs = opts?.timeoutMs ?? this._rpcTimeout(params, DEFAULT_RPC_TIMEOUT_MS);
+    const checkShouldSend = () => {
+      if (opts?.shouldSend && !opts.shouldSend()) {
+        throw new KeepClientError("aborted", `Request ${method} aborted`);
+      }
+    };
     if (this._closed) {
       throw new KeepClientError("disconnected", "Client disconnected");
     }
     this._activeRequestCount++;
     try {
+      checkShouldSend();
       if (!this.isConnected()) {
         const staleWs = this._ws;
         try {
           await this.connect({ timeoutMs: Math.min(timeoutMs, 10000) });
         } catch (err) {
+          checkShouldSend();
           // Nothing was sent yet; only a read is tried over one more connection. A mutation fails `notSent`.
           if (!_retried && !this._closed && IDEMPOTENT_RPC_METHODS.has(method) && isClosedSocketError(err)) {
             if (this._ws === staleWs && !this._connectingGen) {
               await this.disconnect({ keepReconnectFalse: false });
             }
-            return await this._requestAttempt(method, params, { timeoutMs, _retried: true }, attempt);
+            checkShouldSend();
+            return await this._requestAttempt(
+              method,
+              params,
+              { timeoutMs, _retried: true, shouldSend: opts?.shouldSend },
+              attempt
+            );
           }
           throw err;
         }
       }
+      checkShouldSend();
       const ws = this._ws;
       if (!ws || !this.isConnected()) {
         throw new KeepClientError(
@@ -1521,6 +1535,7 @@ export class KeepClient {
       const id = `r-${this._nextId++}`;
       const writeTimeoutMs = Math.min(Math.max(timeoutMs, 1000), 8000);
       try {
+        checkShouldSend();
         return await new Promise((resolve, reject) => {
           let timerGone = false;
           const cancelTimer = scheduleSafeTimer(
@@ -1560,7 +1575,10 @@ export class KeepClient {
           this._pending.set(id, { resolve, reject, cancelTimer });
           // A request that already settled (timed out or torn down while queued) is never written later.
           const beforeWrite = (): boolean => {
-            if (!this._pending.has(id)) return false;
+            if (timerGone || !this._pending.has(id)) return false;
+            if (opts?.shouldSend && !opts.shouldSend()) {
+              throw new KeepClientError("aborted", `Request ${method} aborted`);
+            }
             attempt.written = true;
             return true;
           };
@@ -1573,7 +1591,14 @@ export class KeepClient {
                 this._invalidateBrokenSocket(ws, err);
                 // Only a read is sent again; a mutation fails here and its caller reports it.
                 if (!_retried && !this._closed && IDEMPOTENT_RPC_METHODS.has(method)) {
-                  resolve(this._requestAttempt(method, params, { timeoutMs, _retried: true }, attempt));
+                  resolve(
+                    this._requestAttempt(
+                      method,
+                      params,
+                      { timeoutMs, _retried: true, shouldSend: opts?.shouldSend },
+                      attempt
+                    )
+                  );
                   return;
                 }
                 reject(new KeepClientError("disconnected", err?.message));
@@ -1916,11 +1941,16 @@ export class KeepClient {
     );
   }
 
-  fsClone(url: string, destFolder: string, target: KeepTarget = null): Promise<any> {
+  fsClone(
+    url: string,
+    destFolder: string,
+    target: KeepTarget = null,
+    reqOpts: { shouldSend?: () => boolean } = {}
+  ): Promise<any> {
     return this.request(
       "fs.clone",
       { ...toTargetParams(target), url, dest_folder: destFolder },
-      { timeoutMs: this._rpcTimeout(target, 120000) }
+      { timeoutMs: this._rpcTimeout(target, 120000), shouldSend: reqOpts?.shouldSend }
     );
   }
 
@@ -1948,11 +1978,15 @@ export class KeepClient {
     return this.request("env.probe_agents", toTargetParams(target), { timeoutMs: this._rpcTimeout(target, 45000) });
   }
 
-  prepareThread(params: Record<string, any>, target: KeepTarget = null): Promise<any> {
+  prepareThread(
+    params: Record<string, any>,
+    target: KeepTarget = null,
+    reqOpts: { shouldSend?: () => boolean } = {}
+  ): Promise<any> {
     return this.request(
       "workspace.prepare_thread",
       { ...toTargetParams(target), ...params },
-      { timeoutMs: this._rpcTimeout(target, 45000) }
+      { timeoutMs: this._rpcTimeout(target, 45000), shouldSend: reqOpts?.shouldSend }
     );
   }
 

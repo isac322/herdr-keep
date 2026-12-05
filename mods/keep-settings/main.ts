@@ -49,11 +49,11 @@ import {
   getSettings,
   getMachineSettings,
   hasMachineOverride,
-  updateSettings,
-  updateMachineSettings,
+  updateSettings as _updateSettings,
+  updateMachineSettings as _updateMachineSettings,
   projectCleanupFieldPatch,
-  resetSettingKey,
-  resetMachineSettings,
+  resetSettingKey as _resetSettingKey,
+  resetMachineSettings as _resetMachineSettings,
   getState,
   unarchiveThread,
   deleteThread,
@@ -95,7 +95,26 @@ import {
   getActiveLocale,
   getLanguageSetting,
   detectSystemLocale,
+  isKeepLayoutActive,
+  renderKeepLayoutRequiredDialog,
 } from "../../src/keep_core.ts";
+
+const updateSettings: typeof _updateSettings = (...args) => {
+  if (!isKeepLayoutActive()) return undefined as any;
+  return _updateSettings(...args);
+};
+const updateMachineSettings: typeof _updateMachineSettings = (...args) => {
+  if (!isKeepLayoutActive()) return undefined as any;
+  return _updateMachineSettings(...args);
+};
+const resetSettingKey: typeof _resetSettingKey = (...args) => {
+  if (!isKeepLayoutActive()) return undefined as any;
+  return _resetSettingKey(...args);
+};
+const resetMachineSettings: typeof _resetMachineSettings = (...args) => {
+  if (!isKeepLayoutActive()) return undefined as any;
+  return _resetMachineSettings(...args);
+};
 
 const LOCAL_NAV_ITEMS = [
   { id: "general", labelKey: "settings.navGeneral", icon: "sidebar" },
@@ -120,6 +139,7 @@ interface BrowsingLocMeta {
 
 export default class KeepSettings extends View {
   _closed!: boolean;
+  _keepLayoutRequired!: boolean;
   _locSyncPending!: boolean;
   _locLocale!: Locale;
   tab!: string;
@@ -149,6 +169,17 @@ export default class KeepSettings extends View {
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
+    this._pendingLocEdits = new Map();
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      this._scope = null;
+      this.navScroll = null;
+      this.tabScrolls = {};
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
+    this._keepLayoutRequired = false;
     this._locSyncPending = false;
     this._locLocale = getActiveLocale();
     const p = props() || {};
@@ -164,18 +195,29 @@ export default class KeepSettings extends View {
     this.copiedLogin = null;
     this.copiedKeepdPrompt = null;
     this._syncingLocInputs = false;
-    this._pendingLocEdits = new Map();
     const initMs = getMachineSettings(this.targetMachine);
     const mkLocInput = (key: string, placeholder: string, val: string = initMs[key] || ""): InputState => {
       const inp = trackInputFocus(InputState.new({ value: val, placeholder }));
       const flushLocInput = (notifyCx: KeepCx | Record<string, any> | null) => {
         if (this._syncingLocInputs || this._closed) return;
+        if (!isKeepLayoutActive()) {
+          this.cancelPendingLocEdit(key);
+          this._keepLayoutRequired = true;
+          notifyCx?.notify?.();
+          return;
+        }
         this.cancelPendingLocEdit(key);
         updateMachineSettings(this.targetMachine, { [key]: inp.value().trim() });
         notifyCx?.notify?.();
       };
       inp.on("change", (_e, c2) => {
         if (this._syncingLocInputs || this._closed) return;
+        if (!isKeepLayoutActive()) {
+          this.cancelPendingLocEdit(key);
+          this._keepLayoutRequired = true;
+          c2?.notify?.();
+          return;
+        }
         const targetMachine = this.targetMachine ?? null;
         const value = inp.value().trim();
         this.cancelPendingLocEdit(key);
@@ -191,6 +233,11 @@ export default class KeepSettings extends View {
             () => {
               if (this._pendingLocEdits.get(key) !== pendingEntry) return;
               this._pendingLocEdits.delete(key);
+              if (!isKeepLayoutActive()) {
+                this._keepLayoutRequired = true;
+                if (!this._closed) this._scope?.notify?.();
+                return;
+              }
               updateMachineSettings(targetMachine, { [key]: value });
               if (!this._closed) this._scope?.notify?.();
             },
@@ -227,7 +274,9 @@ export default class KeepSettings extends View {
       this._scope.spawn(async (c2, isClosed) => {
         await detectSystemLocale();
         await readHerdrAppearance();
+        if (isClosed() || !isKeepLayoutActive()) return;
         await refreshMachinesList();
+        if (isClosed() || !isKeepLayoutActive()) return;
         await this.refreshAgentsCheck();
         if (!isClosed()) c2.notify();
       });
@@ -283,6 +332,12 @@ export default class KeepSettings extends View {
 
   flushPendingLocEdits(notifyCx: KeepCx | Record<string, any> | null = null): void {
     if (!this._pendingLocEdits || this._pendingLocEdits.size === 0) return;
+    if (!isKeepLayoutActive()) {
+      this.cancelPendingLocEdit();
+      this._keepLayoutRequired = true;
+      notifyCx?.notify?.();
+      return;
+    }
     const entries = [...this._pendingLocEdits.entries()];
     this._pendingLocEdits.clear();
     for (const [key, entry] of entries) {
@@ -293,6 +348,12 @@ export default class KeepSettings extends View {
   }
 
   selectTargetMachine(machineName: string | null, cx: KeepCx | null = null): void {
+    if (!isKeepLayoutActive()) {
+      this.cancelPendingLocEdit();
+      this._keepLayoutRequired = true;
+      cx?.notify?.();
+      return;
+    }
     this.flushPendingLocEdits();
     this.targetMachine = machineName || null;
     this.browsingLoc = null;
@@ -308,13 +369,14 @@ export default class KeepSettings extends View {
   }
 
   async refreshAgentsCheck(): Promise<void> {
+    if (!isKeepLayoutActive()) return;
     const reqMachine = this.targetMachine ?? null;
     this.agentsLoaded = false;
     const [ka, probeRes] = await Promise.all([
       knownAgents({ on: reqMachine }).catch(() => []),
       probeMachineAgents(reqMachine).catch(() => null),
     ]);
-    if (this._closed || (this.targetMachine ?? null) !== reqMachine) return;
+    if (this._closed || !isKeepLayoutActive() || (this.targetMachine ?? null) !== reqMachine) return;
     this.agentsInfo = Array.isArray(ka) ? ka : [];
     const nextCli = new Set<string>();
     for (const k of probeRes?.agents || []) {
@@ -329,15 +391,19 @@ export default class KeepSettings extends View {
   }
 
   close(): void {
-    this.flushPendingLocEdits();
+    if (isKeepLayoutActive()) {
+      this.flushPendingLocEdits();
+    } else {
+      this.cancelPendingLocEdit();
+    }
     this._closed = true;
     this._scope?.close();
     this._scope = null;
-    this.projectsDirInput?.release();
-    this.worktreeDirInput?.release();
-    this.scratchDirInput?.release();
-    this.browser?.release();
-    this.handle?.release();
+    this.projectsDirInput?.release?.();
+    this.worktreeDirInput?.release?.();
+    this.scratchDirInput?.release?.();
+    this.browser?.release?.();
+    this.handle?.release?.();
     this.navScroll?.release?.();
     this.navScroll = null;
     for (const h of Object.values(this.tabScrolls || {})) {
@@ -1234,15 +1300,23 @@ export default class KeepSettings extends View {
               size: "sm",
               flush: true,
               onClick: (_e, c2) => {
-                if (!this.targetMachine) {
-                  (c2 || cx)?.spawn?.(async (c3) => {
+                if (!isKeepLayoutActive()) {
+                  this._keepLayoutRequired = true;
+                  c2?.notify?.();
+                  return;
+                }
+                const targetMachine = this.targetMachine ?? null;
+                if (!targetMachine) {
+                  this._scope?.spawn?.(async (c3) => {
                     const picked = await pickFolder({ prompt: t("settings.locPickPrompt") }).catch(() => null);
-                    if (!this._closed && picked) this.setLocationSetting(key, inputRef, picked, c3);
+                    if (this._closed || !picked || !isKeepLayoutActive()) return;
+                    if ((this.targetMachine ?? null) !== targetMachine) return;
+                    this.setLocationSetting(key, inputRef, picked, c3);
                   });
                 } else {
                   const targetCx = c2 || cx;
                   this.browsingLoc = { key, inputRef, title };
-                  this.browser.open(this.targetMachine, curVal || "~", targetCx);
+                  this.browser.open(targetMachine, curVal || "~", targetCx);
                   this.browser.filterInput.focus();
                   targetCx?.notify?.();
                 }
@@ -1776,11 +1850,17 @@ export default class KeepSettings extends View {
               variant: running ? "default" : "primary",
               disabled: running || !canCleanupNow,
               minW: 96,
-              onClick: () => {
+              onClick: (_e, c2) => {
+                if (!isKeepLayoutActive()) {
+                  this._keepLayoutRequired = true;
+                  c2?.notify?.();
+                  return;
+                }
                 if (running || !canCleanupNow) return;
-                this._scope?.spawn(async (c2, isClosed) => {
-                  await runStorageCleanup({ force: true, machine: this.targetMachine });
-                  if (!isClosed()) c2.notify();
+                const targetMachine = this.targetMachine;
+                this._scope?.spawn(async (c3, isClosed) => {
+                  await runStorageCleanup({ force: true, machine: targetMachine });
+                  if (!isClosed()) c3.notify();
                 });
               },
             })
@@ -2123,10 +2203,15 @@ export default class KeepSettings extends View {
                       label: t("daemon.reconnect"),
                       size: "xs",
                       minW: 78,
-                      onClick: () => {
-                        this._scope?.spawn(async (c2, isClosed) => {
+                      onClick: (_e, c2) => {
+                        if (!isKeepLayoutActive()) {
+                          this._keepLayoutRequired = true;
+                          c2?.notify?.();
+                          return;
+                        }
+                        this._scope?.spawn(async (c3, isClosed) => {
                           await reconnectDaemon();
-                          if (!isClosed()) c2.notify();
+                          if (!isClosed()) c3.notify();
                         });
                       },
                     })
@@ -2407,6 +2492,11 @@ export default class KeepSettings extends View {
                             variant: "dangerGhost",
                             size: "xs",
                             onClick: (_e, cx) => {
+                              if (!isKeepLayoutActive()) {
+                                this._keepLayoutRequired = true;
+                                cx.notify();
+                                return;
+                              }
                               this.machineBusy[m.name] = true;
                               this.confirmRmMachine = null;
                               cx.notify();
@@ -2541,6 +2631,14 @@ export default class KeepSettings extends View {
 
   render(cx: Context): Element {
     const c = C();
+    if (this._keepLayoutRequired || !isKeepLayoutActive()) {
+      return renderKeepLayoutRequiredDialog(c, {
+        id: "settings-keep-required",
+        title: t("palette.settings"),
+        focusHandle: this.handle,
+        onClose: () => closeOverlay(props()?.overlay),
+      });
+    }
     const s = getSettings();
     const shortcut = buildShortcutMap();
     const activeLocale = getActiveLocale();
@@ -2603,19 +2701,24 @@ export default class KeepSettings extends View {
         bg: on ? c.selected : "#00000000",
         hoverBg: on ? c.selected : c.hover,
         onClick: (_e, c2) => {
+          if (!isKeepLayoutActive()) {
+            this._keepLayoutRequired = true;
+            c2.notify();
+            return;
+          }
           this.tab = item.id;
           if (item.id === "machines") {
-            c2.spawn(async (c3) => {
+            this._scope?.spawn(async (c3, isClosed) => {
               await refreshMachinesList();
-              c3.notify();
+              if (!isClosed()) c3.notify();
             });
           } else if (
             item.id === "agents" &&
             (!this.agentsLoaded || this.agentMachine !== (this.targetMachine ?? null))
           ) {
-            c2.spawn(async (c3) => {
+            this._scope?.spawn(async (c3, isClosed) => {
               await this.refreshAgentsCheck();
-              c3.notify();
+              if (!isClosed()) c3.notify();
             });
           } else {
             c2.notify();

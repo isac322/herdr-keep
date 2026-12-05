@@ -2,7 +2,8 @@
 // Authoritative copy: src/keep_core.js (synced into each mods/keep-* folder by scripts/install.py).
 
 import { div, svg, image } from "gpui-kit";
-import type { Color, Element } from "gpui-kit";
+import type { Color, Element, FocusHandle } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
 import * as fs from "fs/promises";
 import { MESSAGES, SUPPORTED_LOCALES, normalizeLocale } from "./keep_i18n.ts";
 import {
@@ -1900,6 +1901,7 @@ export function resetMachineSettings(
 
 let _daemonClient: KeepClient | null = null;
 let _daemonSyncOwner = false;
+let _headerMountedLocal = false;
 let _syncUnsubStatus: (() => void) | null = null;
 let _syncUnsubEvent: (() => void) | null = null;
 let _daemonSnapshotPromise: Promise<void> | null = null;
@@ -3408,9 +3410,17 @@ registerTimerMountHook(() => {
 
 async function sendDaemonRpc<T = any>(
   fn: (client: KeepClient) => Promise<T>,
-  opts: { _autoStartRetried?: boolean } = {}
+  opts: { _autoStartRetried?: boolean; shouldSend?: () => boolean } = {}
 ): Promise<T | null> {
   if (typeof checking === "function" && checking()) return null;
+  const checkShouldSend = () => {
+    if (opts?.shouldSend && !opts.shouldSend()) {
+      const abortErr = new KeepClientError("aborted", "RPC aborted");
+      (abortErr as any).notSent = true;
+      throw abortErr;
+    }
+  };
+  checkShouldSend();
   const client = ensureRpcClient();
   if (!client) return null;
   if (!_daemonSyncOwner) touchTransientIdleTimer();
@@ -3418,6 +3428,7 @@ async function sendDaemonRpc<T = any>(
   try {
     if (client !== _daemonClient || client._closed) return null;
     try {
+      checkShouldSend();
       return await fn(client);
     } catch (err: any) {
       if (
@@ -3427,9 +3438,12 @@ async function sendDaemonRpc<T = any>(
         !client._closed &&
         !(typeof checking === "function" && checking())
       ) {
+        checkShouldSend();
         const started = await maybeAutoStartLocalDaemon({ session: client.session });
+        checkShouldSend();
         if (started && client === _daemonClient && !client._closed) {
           await client.reconnect().catch(() => {});
+          checkShouldSend();
           if (client === _daemonClient && !client._closed) {
             return await fn(client);
           }
@@ -4602,9 +4616,16 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
   _daemonClient.connect().catch(() => {});
 }
 
+export function markKeepHeaderMounted(): void {
+  if (typeof checking === "function" && checking()) return;
+  _headerMountedLocal = true;
+  setShared(HEADER_OWNER_SHARED_KEY, { at: Date.now() });
+}
+
 export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } = {}): void {
-  const ownerClosing = disconnect && _daemonSyncOwner;
+  const ownerClosing = disconnect && (_daemonSyncOwner || _headerMountedLocal);
   _daemonSyncOwner = false;
+  _headerMountedLocal = false;
   if (_liveCoalesceCancel) {
     _liveCoalesceCancel();
     _liveCoalesceCancel = null;
@@ -6610,24 +6631,32 @@ export async function cloneGitRepository({
   url,
   destFolder,
   machine = null,
+  shouldDispatch = null,
 }: {
   url: string;
   destFolder: string;
   machine?: string | null;
-}): Promise<{ ok: boolean; folder?: string; error?: string }> {
+  shouldDispatch?: (() => boolean) | null;
+}): Promise<{ ok: boolean; folder?: string; error?: string; aborted?: boolean }> {
   if (typeof checking === "function" && checking()) {
     return { ok: false, error: t("newProject.cloneFailed") };
   }
+  if (shouldDispatch && !shouldDispatch()) return { ok: false, aborted: true };
   const expanded = await expandMachinePath(destFolder, machine);
+  if (shouldDispatch && !shouldDispatch()) return { ok: false, aborted: true };
   if (!expanded) return { ok: false, error: t("newProject.cloneFailed") };
+  const sendGuard = shouldDispatch ? () => Boolean(shouldDispatch()) : undefined;
   try {
-    const res = (await sendDaemonRpc((c) => c.fsClone(url, expanded, resolveDaemonTarget(machine)))) as Record<
-      string,
-      any
-    > | null;
+    const res = (await sendDaemonRpc(
+      (c) => c.fsClone(url, expanded, resolveDaemonTarget(machine), sendGuard ? { shouldSend: sendGuard } : {}),
+      sendGuard ? { shouldSend: sendGuard } : {}
+    )) as Record<string, any> | null;
     if (res?.ok) return { ok: true, folder: res.folder || expanded };
     return { ok: false, error: res?.error || t("newProject.cloneFailed") };
   } catch (e: any) {
+    if (e?.code === "aborted" && rpcNotWritten(e)) {
+      return { ok: false, aborted: true };
+    }
     return { ok: false, error: formatDaemonError(e, machine) };
   }
 }
@@ -9945,6 +9974,335 @@ export function findLayoutNode(node: any, id: string): Record<string, any> | nul
   return null;
 }
 
+function resolveOptionVisibility(
+  root: any,
+  layoutObj: any = null
+): {
+  isNodeHidden: (node: any) => boolean;
+  optionControlledHidden: Set<string>;
+  optionCanHideNodes: Set<string>;
+} {
+  const hiddenOverrides = new Map<string, boolean>();
+  const optionControlledHidden = new Set<string>();
+  const optionCanHideNodes = new Set<string>();
+  const rawOptions =
+    layoutObj && typeof layoutObj === "object" && layoutObj.options && typeof layoutObj.options === "object"
+      ? layoutObj.options
+      : root && typeof root === "object" && root.options && typeof root.options === "object"
+        ? root.options
+        : null;
+  const optionsObj = rawOptions && !Array.isArray(rawOptions) ? (rawOptions as Record<string, any>) : null;
+  if (optionsObj) {
+    let optValues: Record<string, unknown> | null = null;
+    let unavailValues: Record<string, any> | null = null;
+    try {
+      const readOpts = (_herdrNs as any).layoutOptions;
+      const raw = typeof readOpts === "function" ? readOpts() : null;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        optValues = raw as Record<string, unknown>;
+      }
+      const readUnavail = (_herdrNs as any).unavailableLayoutOptions;
+      const rawUnavail = typeof readUnavail === "function" ? readUnavail() : null;
+      if (rawUnavail && typeof rawUnavail === "object" && !Array.isArray(rawUnavail)) {
+        unavailValues = rawUnavail as Record<string, any>;
+      }
+    } catch {}
+    for (const [optKey, optDef] of Object.entries(optionsObj)) {
+      if (!optDef || typeof optDef !== "object" || !optDef.set || typeof optDef.set !== "object") continue;
+      // Match herdr-app v0.1.20 (src/layout.rs:490-506): only "switch" and "choice" options apply visibility sets;
+      // unsupported option kinds remain preserved in layout() raw JSON without affecting node visibility.
+      const kind = optDef.kind;
+      if (kind !== "switch" && kind !== "choice") continue;
+      const unavailEntry =
+        unavailValues && Object.prototype.hasOwnProperty.call(unavailValues, optKey) ? unavailValues[optKey] : null;
+      const hasEffectiveOverride = Boolean(
+        unavailEntry && typeof unavailEntry === "object" && Object.prototype.hasOwnProperty.call(unavailEntry, "active")
+      );
+      if (!hasEffectiveOverride) {
+        for (const branchPatches of Object.values(optDef.set as Record<string, any>)) {
+          if (!branchPatches || typeof branchPatches !== "object") continue;
+          for (const [nodeId, patch] of Object.entries(branchPatches as Record<string, any>)) {
+            if (patch && typeof patch === "object" && patch.hidden === true) {
+              optionCanHideNodes.add(nodeId);
+            }
+          }
+        }
+      }
+      const rawOverride =
+        optValues && Object.prototype.hasOwnProperty.call(optValues, optKey) ? optValues[optKey] : undefined;
+      if (hasEffectiveOverride && unavailEntry.active === null) {
+        // Match herdr-app v0.1.20 (src/layout/option_sets.rs:513-578): an explicit null effective value means
+        // all variants were blocked, so Herdr applies no patches rather than falling back to the option default.
+        continue;
+      }
+      const rawVal = hasEffectiveOverride ? unavailEntry.active : rawOverride;
+      let selectedKey: string | null = null;
+      if (kind === "switch") {
+        const resolved = hasEffectiveOverride
+          ? rawVal === true || rawVal === "on"
+            ? true
+            : rawVal === false || rawVal === "off"
+              ? false
+              : Boolean(optDef.default)
+          : typeof rawVal === "boolean"
+            ? rawVal
+            : Boolean(optDef.default);
+        selectedKey = resolved ? "on" : "off";
+      } else if (kind === "choice") {
+        const validChoices = Array.isArray(optDef.choices)
+          ? new Set(optDef.choices.map((c: any) => String(c?.value ?? "")).filter(Boolean))
+          : null;
+        const candidate = typeof rawVal === "string" ? rawVal : null;
+        const resolved =
+          candidate && (!validChoices || validChoices.has(candidate))
+            ? candidate
+            : typeof optDef.default === "string"
+              ? optDef.default
+              : null;
+        selectedKey = resolved;
+      }
+      const patchMap = selectedKey ? optDef.set[selectedKey] : null;
+      if (!patchMap || typeof patchMap !== "object") continue;
+      for (const [nodeId, patch] of Object.entries(patchMap as Record<string, any>)) {
+        if (patch && typeof patch === "object" && typeof patch.hidden === "boolean") {
+          hiddenOverrides.set(nodeId, patch.hidden);
+          optionControlledHidden.add(nodeId);
+        }
+      }
+    }
+  }
+  return {
+    isNodeHidden: (node: any) => {
+      if (node?.id && hiddenOverrides.has(node.id)) return hiddenOverrides.get(node.id)!;
+      return node?.hidden === true;
+    },
+    optionControlledHidden,
+    optionCanHideNodes,
+  };
+}
+
+function stackActiveChild(
+  node: Record<string, any>,
+  isNodeHidden: (n: any) => boolean = (n) => n?.hidden === true
+): Record<string, any> | null {
+  const visible = (node.children || []).filter((c: any) => c && !isNodeHidden(c));
+  if (visible.length === 0) return null;
+  if (node.active) {
+    const matched = visible.find((c: any) => c.id === node.active);
+    if (matched) return matched;
+  }
+  return visible[0] || null;
+}
+
+function findVisibleLayoutMod(
+  node: any,
+  modName: string,
+  isNodeHidden: (n: any) => boolean = (n) => n?.hidden === true
+): Record<string, any> | null {
+  if (!node || typeof node !== "object" || isNodeHidden(node)) return null;
+  if (node.mod === modName || node.content?.mod === modName) return node;
+  const branch =
+    node.type === "stack"
+      ? [stackActiveChild(node, isNodeHidden)].filter(Boolean)
+      : Array.isArray(node.children)
+        ? node.children
+        : [];
+  for (const child of branch) {
+    const hit = findVisibleLayoutMod(child, modName, isNodeHidden);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findLayoutModPath(node: any, modName: string): Record<string, any>[] | null {
+  if (!node || typeof node !== "object") return null;
+  if (node.mod === modName || node.content?.mod === modName) return [node];
+  for (const child of node.children || []) {
+    const sub = findLayoutModPath(child, modName);
+    if (sub) return [node, ...sub];
+  }
+  return null;
+}
+
+export function isKeepLayoutActive(): boolean {
+  const l = layout() as Record<string, any> | null | undefined;
+  if (!l || typeof l !== "object") return false;
+  const root = (l.root && typeof l.root === "object" ? l.root : l) as Record<string, any>;
+  const { isNodeHidden } = resolveOptionVisibility(root, l);
+  if (!findVisibleLayoutMod(root, "keep-header", isNodeHidden)) return false;
+  return Boolean(_daemonSyncOwner || _headerMountedLocal || shared(HEADER_OWNER_SHARED_KEY));
+}
+
+export function renderKeepLayoutRequiredDialog(
+  c: ThemePalette,
+  {
+    id,
+    title,
+    focusHandle,
+    onClose,
+  }: {
+    id: string;
+    title: string;
+    focusHandle: FocusHandle;
+    onClose: () => void;
+  }
+): Element {
+  const l = layout() as Record<string, any> | null | undefined;
+  const root =
+    l && typeof l === "object" ? ((l.root && typeof l.root === "object" ? l.root : l) as Record<string, any>) : null;
+  const { isNodeHidden, optionControlledHidden, optionCanHideNodes } = resolveOptionVisibility(root, l);
+  const headerPath = findLayoutModPath(root, "keep-header");
+  const currentLayoutName = String(shared("layout") || l?.name || "").trim();
+  const optionHiddenBlocked = Boolean(
+    headerPath?.some((node) => isNodeHidden(node) && Boolean(node?.id && optionControlledHidden.has(node.id)))
+  );
+  const showSteps: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+  const selectSteps: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+  let unrecoverable = false;
+  if (headerPath && !optionHiddenBlocked) {
+    for (let i = 0; i < headerPath.length; i++) {
+      const node = headerPath[i];
+      if (isNodeHidden(node) || node?.hidden === true) {
+        if (node?.id) showSteps.push({ cmd: "layout.show", args: { id: node.id } });
+        else unrecoverable = true;
+      }
+      const next = i + 1 < headerPath.length ? headerPath[i + 1] : null;
+      if (node?.type === "stack" && next && stackActiveChild(node, isNodeHidden)?.id !== next.id) {
+        if (node.id && next.id) selectSteps.push({ cmd: "layout.select", args: { stack: node.id, child: next.id } });
+        else unrecoverable = true;
+      }
+    }
+  }
+  const recoverySteps = unrecoverable ? [] : [...showSteps, ...selectSteps];
+  const optionMayHideHeader = Boolean(headerPath?.some((node) => Boolean(node?.id && optionCanHideNodes.has(node.id))));
+  const headerNode = headerPath ? headerPath[headerPath.length - 1] : null;
+  const optionFallbackOnly = Boolean(
+    !unrecoverable &&
+      !optionHiddenBlocked &&
+      recoverySteps.length === 0 &&
+      optionMayHideHeader &&
+      currentLayoutName === "keep"
+  );
+  const canOpenLookSettings = Boolean((optionHiddenBlocked && currentLayoutName === "keep") || optionFallbackOnly);
+  const canShowInCurrentLayout = Boolean(
+    !unrecoverable &&
+      !canOpenLookSettings &&
+      headerPath &&
+      (recoverySteps.length > 0 || (currentLayoutName === "keep" && headerNode?.id))
+  );
+  const showSecondaryLook = Boolean(
+    canShowInCurrentLayout && !optionHiddenBlocked && recoverySteps.length > 0 && optionMayHideHeader
+  );
+  const bodyText = canOpenLookSettings
+    ? t("keepLayoutRequired.optionHiddenBody")
+    : showSecondaryLook
+      ? t("keepLayoutRequired.showOrLookBody")
+      : canShowInCurrentLayout
+        ? t("keepLayoutRequired.showHeaderBody")
+        : t("keepLayoutRequired.body");
+  const primaryLabel = canOpenLookSettings
+    ? t("keepLayoutRequired.openLookSettingsBtn")
+    : canShowInCurrentLayout
+      ? t("keepLayoutRequired.showHeaderBtn")
+      : t("keepLayoutRequired.switchBtn");
+  const openLookSettings = () => {
+    onClose();
+    run("app.settings", { section: "look" });
+  };
+  const recoverLayout = () => {
+    onClose();
+    if (canOpenLookSettings) {
+      run("app.settings", { section: "look" });
+      return;
+    }
+    if (canShowInCurrentLayout) {
+      if (recoverySteps.length > 0) {
+        for (const step of recoverySteps) {
+          run(step.cmd, step.args);
+        }
+      } else if (headerNode?.id) {
+        run("layout.show", { id: headerNode.id });
+      }
+      return;
+    }
+    run("layout.switch", { name: "keep" });
+  };
+  return zedDialogFrame(c, {
+    id,
+    width: showSecondaryLook ? 480 : 420,
+    height: 184,
+    onClose,
+    focusHandle,
+    onKeyDown: (ev) => {
+      const nk = normalizeKey(ev);
+      if (nk.key === "escape" && nk.unmodified) onClose();
+      else if (nk.key === "enter" && nk.unmodified) recoverLayout();
+    },
+    child: v_flex()
+      .size_full()
+      .bg(c.popover)
+      .overflow_hidden()
+      .child(
+        zedDlgHead(c, {
+          icon: "info",
+          iconColor: c.muted,
+          title,
+          onClose,
+          closeId: `${id}-close`,
+        })
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .px(14)
+          .py(12)
+          .gap(6)
+          .bg(c.popover)
+          .justify_center()
+          .child(div().text_size(UI.fsBody).text_color(c.muted).child(bodyText))
+      )
+      .child(
+        zedDlgFoot(c, {
+          rightEl: h_flex()
+            .h_full()
+            .p(0)
+            .gap(0)
+            .items_center()
+            .child(
+              zedBtn(c, {
+                id: `${id}-cancel`,
+                label: t("common.cancel"),
+                flush: true,
+                minW: 72,
+                onClick: onClose,
+              })
+            )
+            .when(showSecondaryLook, (el) =>
+              el.child(
+                zedBtn(c, {
+                  id: `${id}-look`,
+                  label: t("keepLayoutRequired.openLookSettingsBtn"),
+                  flush: true,
+                  minW: 132,
+                  onClick: openLookSettings,
+                })
+              )
+            )
+            .child(
+              zedBtn(c, {
+                id: `${id}-switch`,
+                label: primaryLabel,
+                variant: "primary",
+                flush: true,
+                minW: 136,
+                onClick: recoverLayout,
+              })
+            ),
+        })
+      ),
+  });
+}
+
 export function isSidebarHidden(): boolean {
   const l = layout() as Record<string, any> | null | undefined;
   const n = findLayoutNode(l?.root || l, "sidebar");
@@ -10198,6 +10556,7 @@ export async function createNewThread({
   agentKind,
   promptText,
   isScratch = false,
+  shouldDispatch = null,
 }: {
   projectSpaceId?: string | null;
   projectName?: string | null;
@@ -10211,14 +10570,18 @@ export async function createNewThread({
   agentKind?: string | null;
   promptText?: string | null;
   isScratch?: boolean;
-}): Promise<{ ok: boolean; error?: string }> {
+  shouldDispatch?: (() => boolean) | null;
+}): Promise<{ ok: boolean; error?: string; aborted?: boolean }> {
+  if (shouldDispatch && !shouldDispatch()) return { ok: false, aborted: true };
   const matchedById = projectSpaceId ? (spaces().find((sp) => sp.id === projectSpaceId) as any) : null;
   const targetMachine = machine !== undefined ? machine || null : (matchedById?.machine ?? null);
   let targetFolder = folder ? await expandMachinePath(folder, targetMachine) : targetMachine ? "" : home();
+  if (shouldDispatch && !shouldDispatch()) return { ok: false, aborted: true };
   let baseProjectFolder = targetFolder;
   let targetSpaceId = projectSpaceId || null;
   let isWorktree = false;
   let argv: string[] | null = null;
+  const sendGuard = shouldDispatch ? () => Boolean(shouldDispatch()) : undefined;
 
   // Fail closed when an explicit baseRef targets an older daemon that silently ignores base_ref.
   if (baseRef && !isScratch && worktreeMode === "worktree" && !(typeof checking === "function" && checking())) {
@@ -10251,20 +10614,23 @@ export async function createNewThread({
   let daemonPrepared = false;
   let daemonErr: unknown = null;
   try {
-    const prep = (await sendDaemonRpc((c) =>
-      c.prepareThread(
-        {
-          folder: targetFolder,
-          worktree_mode: isScratch ? null : worktreeMode,
-          branch_name: branchName,
-          ...(baseRef ? { base_ref: baseRef } : {}),
-          is_scratch: Boolean(isScratch),
-          agent: agentKind,
-          name,
-          prompt_text: promptText,
-        },
-        resolveDaemonTarget(targetMachine)
-      )
+    const prep = (await sendDaemonRpc(
+      (c) =>
+        c.prepareThread(
+          {
+            folder: targetFolder,
+            worktree_mode: isScratch ? null : worktreeMode,
+            branch_name: branchName,
+            ...(baseRef ? { base_ref: baseRef } : {}),
+            is_scratch: Boolean(isScratch),
+            agent: agentKind,
+            name,
+            prompt_text: promptText,
+          },
+          resolveDaemonTarget(targetMachine),
+          sendGuard ? { shouldSend: sendGuard } : {}
+        ),
+      sendGuard ? { shouldSend: sendGuard } : {}
     )) as Record<string, any> | null;
     if (prep && prep.ok === false) {
       return { ok: false, error: prep.error || formatDaemonError(null, targetMachine) };
@@ -10283,6 +10649,9 @@ export async function createNewThread({
   } catch (err) {
     daemonErr = err;
     const e = err as MutationRpcError | null;
+    if (e?.code === "aborted" && rpcNotWritten(e)) {
+      return { ok: false, aborted: true };
+    }
     // Launch without preparation only when the daemon or peer is confirmed unavailable. Connection
     // errors look the same for a stopped daemon and a reset socket, so an unsent request is followed
     // by a read-only probe. Only a probe with no client to send through (no daemon configured) or
@@ -10294,11 +10663,17 @@ export async function createNewThread({
       (e?.code === "target_offline" || e?.code === "peer_offline") && e?.details?.not_sent === true;
     if (!targetUnreachable) {
       if (rpcNotWritten(e)) {
-        const daemonDown = await sendDaemonRpc((c) => c.describe()).then(
-          (res) => res == null,
-          (probeErr: MutationRpcError | null) =>
-            rpcNotWritten(probeErr) && (probeErr?.code === "daemon_offline" || probeErr?.code === "connect_failed")
-        );
+        let daemonDown = false;
+        try {
+          const descRes = await sendDaemonRpc((c) => c.describe(), sendGuard ? { shouldSend: sendGuard } : {});
+          daemonDown = descRes == null;
+        } catch (probeErr: any) {
+          if (probeErr?.code === "aborted" && rpcNotWritten(probeErr)) {
+            return { ok: false, aborted: true };
+          }
+          daemonDown =
+            rpcNotWritten(probeErr) && (probeErr?.code === "daemon_offline" || probeErr?.code === "connect_failed");
+        }
         if (!daemonDown) return { ok: false, error: t("toast.notSent") };
       } else if (rpcDeliveryUnknown(e)) {
         return { ok: false, error: t("toast.resultUnknown") };
@@ -10308,6 +10683,17 @@ export async function createNewThread({
 
   if (!daemonPrepared && !isScratch && worktreeMode === "worktree" && !(typeof checking === "function" && checking())) {
     return { ok: false, error: formatDaemonError(daemonErr as any, targetMachine) };
+  }
+
+  if (shouldDispatch && !shouldDispatch()) {
+    if (daemonPrepared && (isWorktree || isScratch) && targetFolder && !isKeepLayoutActive()) {
+      notify({
+        title: t("palette.newThread"),
+        body: t("newThread.preparedPendingNotify", { folder: targetFolder }),
+        level: "info",
+      });
+    }
+    return { ok: false, aborted: true };
   }
 
   if (!daemonPrepared) {

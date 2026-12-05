@@ -1515,7 +1515,14 @@ pub fn prepare_thread_workspace(
                     }
                 }
 
+                let explicit_local = raw_input.starts_with("refs/heads/");
                 let explicit_remote = raw_input.starts_with("refs/remotes/");
+                if explicit_remote && !remote_refs.contains(&valid) {
+                    return json!({
+                        "ok": false,
+                        "error": format!("Remote tracking ref '{}' does not exist", valid),
+                    });
+                }
                 if !explicit_remote && local_refs.contains(&valid) {
                     if let Some(wt_dir) = checked_out.get(&format!("refs/heads/{}", valid)) {
                         return json!({
@@ -1527,7 +1534,7 @@ pub fn prepare_thread_workspace(
                         });
                     }
                     (valid, true, None)
-                } else if remote_refs.contains(&valid) {
+                } else if !explicit_local && remote_refs.contains(&valid) {
                     let short_br = valid
                         .split_once('/')
                         .map(|(_, b)| b.to_string())
@@ -2531,6 +2538,90 @@ mod tests {
         assert!(
             wt2_dir.join("linked.txt").is_file(),
             "HEAD from linked worktree must capture linked commit"
+        );
+    }
+
+    #[test]
+    fn prepare_thread_enforces_explicit_branch_namespaces() {
+        let tmp = TempDir::new().unwrap();
+        let origin_bare = tmp.path().join("origin.git");
+        let repo = tmp.path().join("app-main");
+        fs::create_dir_all(&origin_bare).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        git_sync(&origin_bare, &["init", "--bare"]);
+
+        git_sync(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "1\n").unwrap();
+        git_sync(&repo, &["add", "a.txt"]);
+        git_sync(&repo, &["commit", "-m", "init"]);
+        git_sync(&repo, &["branch", "topic"]);
+        git_sync(
+            &repo,
+            &["remote", "add", "origin", origin_bare.to_str().unwrap()],
+        );
+        git_sync(&repo, &["push", "origin", "topic"]);
+
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "worktreeBaseDir".to_string(),
+            json!(tmp.path().join("wt-ns")),
+        );
+
+        // 1. Missing explicit remote ref fails cleanly instead of creating a local `<remote>/<branch>`.
+        let missing_remote = prepare_thread_workspace(
+            &repo.to_string_lossy(),
+            Some("worktree"),
+            Some("refs/remotes/origin/missing"),
+            None,
+            false,
+            None,
+            None,
+            None,
+            &settings,
+            tmp.path(),
+        );
+        assert_eq!(missing_remote["ok"], json!(false));
+        assert!(missing_remote["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not exist"));
+        let local_refs_out = run_git_blocking(
+            Some(&repo),
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&local_refs_out.stdout)
+                .lines()
+                .any(|l| l.trim() == "origin/missing"),
+            "pruned/missing refs/remotes/... must not create local origin/missing"
+        );
+
+        // 2. Explicit `refs/heads/origin/topic` creates local `origin/topic` without falling back to `refs/remotes/origin/topic`.
+        let explicit_local = prepare_thread_workspace(
+            &repo.to_string_lossy(),
+            Some("worktree"),
+            Some("refs/heads/origin/topic"),
+            None,
+            false,
+            None,
+            None,
+            None,
+            &settings,
+            tmp.path(),
+        );
+        assert_eq!(explicit_local["ok"], json!(true));
+        let explicit_wt = PathBuf::from(explicit_local["folder"].as_str().unwrap());
+        let br_head = run_git_blocking(
+            Some(&explicit_wt),
+            &["branch", "--show-current"],
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&br_head.stdout).trim(),
+            "origin/topic"
         );
     }
 }

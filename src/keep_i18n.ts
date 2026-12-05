@@ -716,6 +716,24 @@ const EN = {
   "newProject.offlineHostFallback": "Remembered host is offline; fell back to This computer (preference kept).",
   "newProject.linksToProj": "Links to {name}",
   "newProject.addedLabel": "Added",
+
+  // Command palette & Keep layout guard (manifest.json keep-header palette: EN title, KO search words)
+  "palette.newThread": "Keep: New thread",
+  "palette.newProject": "Keep: New project",
+  "palette.settings": "Keep: Settings",
+  "palette.pullRequests": "Keep: Pull requests",
+  "keepLayoutRequired.body": "This dialog requires the Keep layout. Switch to the Keep layout to use it.",
+  "keepLayoutRequired.switchBtn": "Switch to Keep layout",
+  "keepLayoutRequired.showHeaderBody":
+    "This dialog requires the Keep header to be visible. Show the Keep header to continue.",
+  "keepLayoutRequired.showHeaderBtn": "Show Keep header",
+  "keepLayoutRequired.optionHiddenBody":
+    "The Keep header is hidden by a layout option in Settings → Look. Change that option to continue.",
+  "keepLayoutRequired.showOrLookBody":
+    "The Keep header is hidden in this layout. Show it now, or open Settings → Look if a layout option controls it.",
+  "keepLayoutRequired.openLookSettingsBtn": "Open Settings → Look",
+  "newProject.clonedPendingNotify": "Cloned to {path}. Switch back to the Keep layout to add it.",
+  "newThread.preparedPendingNotify": "Workspace prepared at {folder}. Switch back to the Keep layout to open it.",
 };
 
 const KO = {
@@ -1416,6 +1434,24 @@ const KO = {
   "newProject.offlineHostFallback": "기억된 호스트가 오프라인이라 '이 컴퓨터'로 안전 폴백했습니다 (기억값 유지).",
   "newProject.linksToProj": "{name}에 연결",
   "newProject.addedLabel": "추가됨",
+
+  // Command palette & Keep layout guard (manifest.json keep-header palette: EN title, KO search words)
+  "palette.newThread": "Keep: 새 스레드",
+  "palette.newProject": "Keep: 새 프로젝트",
+  "palette.settings": "Keep: 설정",
+  "palette.pullRequests": "Keep: Pull Request",
+  "keepLayoutRequired.body": "이 창은 Keep 레이아웃이 필요합니다. 사용하려면 Keep 레이아웃으로 전환하세요.",
+  "keepLayoutRequired.switchBtn": "Keep 레이아웃으로 전환",
+  "keepLayoutRequired.showHeaderBody":
+    "이 기능은 Keep 헤더가 표시되어 있어야 합니다. 계속하려면 Keep 헤더를 표시하세요.",
+  "keepLayoutRequired.showHeaderBtn": "Keep 헤더 표시",
+  "keepLayoutRequired.optionHiddenBody":
+    "Keep 헤더가 Settings → Look의 레이아웃 옵션으로 숨겨져 있습니다. 계속하려면 해당 옵션을 변경하세요.",
+  "keepLayoutRequired.showOrLookBody":
+    "이 레이아웃에서 Keep 헤더가 숨겨져 있습니다. 지금 표시하거나, 레이아웃 옵션으로 제어되는 경우 Look 설정을 여세요.",
+  "keepLayoutRequired.openLookSettingsBtn": "Look 설정 열기",
+  "newProject.clonedPendingNotify": "{path}에 클론되었습니다. Keep 레이아웃으로 돌아가 프로젝트를 추가하세요.",
+  "newThread.preparedPendingNotify": "{folder} 워크스페이스가 준비되었습니다. Keep 레이아웃으로 돌아가 열어보세요.",
 };
 
 export const MESSAGES: Record<Locale, Record<string, string>> = { en: EN, ko: KO };

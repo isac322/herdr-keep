@@ -16,7 +16,18 @@
   "mods": [
     { "name": "keep-side-head", "manifest": { "place": "none" } },
     { "name": "keep-sidebar", "manifest": { "place": "none" } },
-    { "name": "keep-header", "manifest": { "place": "none" } },
+    {
+      "name": "keep-header",
+      "manifest": {
+        "place": "none",
+        "palette": [
+          { "title": "Keep: New thread", "command": "mod.open", "args": { "name": "keep-new-thread" }, "group": "Keep", "words": "새 스레드 keep agent start create" },
+          { "title": "Keep: New project", "command": "mod.open", "args": { "name": "keep-new-project" }, "group": "Keep", "words": "새 프로젝트 keep add folder repo clone" },
+          { "title": "Keep: Settings", "command": "mod.open", "args": { "name": "keep-settings" }, "group": "Keep", "words": "설정 keep preferences options config" },
+          { "title": "Keep: Pull requests", "command": "mod.open", "args": { "name": "keep-prs" }, "group": "Keep", "words": "Pull Request keep pr github review" }
+        ]
+      }
+    },
     { "name": "keep-subtabs", "manifest": { "place": "none" } },
     { "name": "keep-banner", "manifest": { "place": "none" } },
     { "name": "keep-toast", "manifest": { "place": "none" } },

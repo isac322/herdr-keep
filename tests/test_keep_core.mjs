@@ -43,6 +43,8 @@ const host = {
   agents: [],
   focused: { space: null, tab: null, pane: null },
   machines: [{ name: null, status: "connected" }],
+  layoutOptions: {},
+  unavailableLayoutOptions: {},
   layout: {
     id: "root",
     traffic_lights: [12, 13],
@@ -225,6 +227,8 @@ const mockModules = {
     focused: () => host.focused,
     machines: () => host.machines,
     layout: () => host.layout,
+    layoutOptions: () => host.layoutOptions ?? {},
+    unavailableLayoutOptions: () => host.unavailableLayoutOptions ?? {},
     theme: () => themeMock,
     settings: () => host.settings,
     window: () => host.window,
@@ -8460,4 +8464,321 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.readTextFileImpl = origRead;
     host.spaces = savedSpaces;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Part S (palette): Command palette entries (mod.json "palette", herdr-app 0.1.18+) and isKeepLayoutActive().
+// ---------------------------------------------------------------------------
+{
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"), "utf8"));
+  const modsByName = new Map(manifest.mods.map((m) => [m.name, m]));
+  const en = i18nMod.MESSAGES.en;
+  const ko = i18nMod.MESSAGES.ko;
+  const paletteKeys = Object.keys(en).filter((k) => k.startsWith("palette."));
+  const seenIds = new Set();
+  const usedKeys = new Set();
+  const paletteCommands = new Set();
+  let entryCount = 0;
+  const expectedAction = {
+    "palette.newThread": "mod.open:keep-new-thread",
+    "palette.newProject": "mod.open:keep-new-project",
+    "palette.settings": "mod.open:keep-settings",
+    "palette.pullRequests": "mod.open:keep-prs",
+  };
+  assert.deepEqual(Object.keys(expectedAction).sort(), [...paletteKeys].sort(), "every palette.* key has an action");
+
+  for (const mod of manifest.mods) {
+    const list = mod.manifest.palette;
+    if (list === undefined) continue;
+    assert.ok(Array.isArray(list), `${mod.name}: palette must be an array`);
+    for (const p of list) {
+      entryCount++;
+      const label = `${mod.name} palette "${p.title}"`;
+      assert.equal(typeof p.title, "string", `${label}: title must be a string`);
+      assert.ok(p.title.trim(), `${label}: title must not be blank`);
+      assert.equal(p.command, "mod.open", `${label}: palette entries must be layout-independent mod.open actions`);
+      assert.equal(p.group, "Keep", `${label}: entries share the "Keep" group`);
+      assert.equal(typeof p.words, "string", `${label}: words must be a string`);
+      const args = p.args ?? {};
+      assert.ok(args && typeof args === "object" && !Array.isArray(args), `${label}: args must be an object`);
+      assert.deepEqual(Object.keys(args), ["name"], `${label}: mod.open takes only {name}`);
+      const target = modsByName.get(args.name);
+      assert.ok(target, `${label}: mod.open target ${args.name} is not a manifest mod`);
+      assert.ok(target.manifest.overlay, `${label}: ${args.name} needs an overlay spec for mod.open`);
+      assert.ok(
+        fs.existsSync(path.join(REPO_ROOT, "mods", args.name, "main.ts")),
+        `${label}: ${args.name} has no main.ts`
+      );
+      paletteCommands.add(`mod.open:${args.name}`);
+
+      const id = `${p.command}:${JSON.stringify(args)}`;
+      assert.ok(!seenIds.has(id), `${label}: duplicate command/args pair is dropped by herdr`);
+      seenIds.add(id);
+
+      const key = paletteKeys.find((k) => en[k] === p.title);
+      assert.ok(key, `${label}: title must equal an EN palette.* message`);
+      assert.ok(!usedKeys.has(key), `${label}: ${key} reused by two entries`);
+      usedKeys.add(key);
+      const action = `mod.open:${args.name}`;
+      assert.equal(action, expectedAction[key], `${label}: runs ${action}, expected ${expectedAction[key]}`);
+      const koWords = ko[key].replace(/^Keep:\s*/, "");
+      assert.notEqual(ko[key], en[key], `${key}: KO message is untranslated`);
+      assert.ok(p.words.includes(koWords), `${label}: words must include the KO title "${koWords}"`);
+    }
+  }
+  assert.equal(entryCount, 4, "manifest.json declares the 4 layout-independent palette entries");
+  assert.deepEqual([...usedKeys].sort(), [...paletteKeys].sort(), "every palette.* message backs exactly one entry");
+  assert.ok(!paletteCommands.has("keep-header.toggle_sidebar"), "keep-header commands stay out of global palette");
+
+  // isKeepLayoutActive checks
+  const savedLayout = host.layout;
+  const savedLayoutOptions = host.layoutOptions;
+  const savedUnavailLayoutOptions = host.unavailableLayoutOptions;
+  const savedHeaderOwner = host.shared.get("keep.headerOwnerAlive");
+  try {
+    host.layoutOptions = {};
+    host.unavailableLayoutOptions = {};
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    host.layout = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
+    assert.equal(
+      core.isKeepLayoutActive(),
+      true,
+      "layouts/keep.json with running keep-header owner counts as Keep layout"
+    );
+
+    host.shared.set("keep.headerOwnerAlive", null);
+    assert.equal(
+      core.isKeepLayoutActive(),
+      false,
+      "raw visible keep-header without running owner (e.g. option-hidden) is not active"
+    );
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+
+    host.layout = { name: "custom", id: "root", children: [{ id: "work", content: { mod: "keep-header" } }] };
+    assert.equal(core.isKeepLayoutActive(), true, "layout containing visible keep-header mod counts as Keep layout");
+
+    host.layout = {
+      name: "keep",
+      id: "root",
+      children: [{ id: "header", hidden: true, content: { mod: "keep-header" } }],
+    };
+    assert.equal(core.isKeepLayoutActive(), false, "hidden keep-header does not count as active Keep layout");
+
+    host.layout = {
+      id: "root",
+      children: [
+        {
+          id: "chrome",
+          hidden: true,
+          children: [{ id: "header", hidden: false, content: { mod: "keep-header" } }],
+        },
+      ],
+    };
+    assert.equal(core.isKeepLayoutActive(), false, "keep-header under hidden ancestor does not count as active");
+
+    host.layout = {
+      id: "root",
+      type: "stack",
+      active: "other",
+      children: [
+        { id: "keep-tab", children: [{ id: "header", content: { mod: "keep-header" } }] },
+        { id: "other", children: [{ id: "active-tab", children: [] }] },
+      ],
+    };
+    assert.equal(core.isKeepLayoutActive(), false, "keep-header inside inactive stack child does not count as active");
+
+    host.layout = {
+      id: "root",
+      type: "stack",
+      active: "keep-tab",
+      children: [
+        { id: "keep-tab", children: [{ id: "header", content: { mod: "keep-header" } }] },
+        { id: "other", children: [{ id: "active-tab", children: [] }] },
+      ],
+    };
+    assert.equal(core.isKeepLayoutActive(), true, "keep-header inside active stack child counts as Keep layout");
+
+    host.layout = {
+      id: "root",
+      type: "stack",
+      active: "other",
+      children: [
+        { id: "other", hidden: true, children: [{ id: "active-tab", children: [] }] },
+        { id: "keep-tab", children: [{ id: "header", content: { mod: "keep-header" } }] },
+      ],
+    };
+    assert.equal(
+      core.isKeepLayoutActive(),
+      true,
+      "keep-header in first visible stack child when active child is hidden counts as active"
+    );
+
+    host.layout = { name: "keep", id: "root", children: [{ id: "active-tab", children: [] }] };
+    assert.equal(core.isKeepLayoutActive(), false, "named keep layout without visible keep-header is not active");
+
+    host.layout = {
+      id: "root",
+      children: [{ id: "header" }, { id: "sidebar" }, { id: "banner" }, { id: "panel-body" }],
+    };
+    assert.equal(
+      core.isKeepLayoutActive(),
+      false,
+      "generic header/keep node IDs without keep-header mod are not active"
+    );
+
+    host.layout = { name: "main", id: "root", children: [{ id: "active-tab", children: [] }] };
+    assert.equal(core.isKeepLayoutActive(), false, "named stock main layout is not Keep layout");
+
+    host.layout = { id: "root", children: [{ id: "header", mod: "other-header" }, { id: "active-tab" }] };
+    assert.equal(core.isKeepLayoutActive(), false, "header with non-keep mod is not Keep layout");
+
+    host.layout = { id: "root", children: [{ id: "active-tab", children: [] }] };
+    assert.equal(core.isKeepLayoutActive(), false, "bare stock layout without keep blocks is not Keep layout");
+
+    host.layout = {
+      id: "root",
+      options: {
+        show_header: {
+          kind: "switch",
+          default: false,
+          set: { off: { header: { hidden: true } }, on: { header: { hidden: false } } },
+        },
+      },
+      children: [{ id: "header", hidden: false, content: { mod: "keep-header" } }, { id: "active-tab" }],
+    };
+    host.layoutOptions = {};
+    assert.equal(
+      core.isKeepLayoutActive(),
+      false,
+      "option default hiding keep-header blocks even with retained headerOwnerAlive"
+    );
+    host.layoutOptions = { show_header: true };
+    assert.equal(core.isKeepLayoutActive(), true, "option override showing keep-header enables Keep layout");
+
+    host.layout = {
+      id: "root",
+      options: {
+        chrome_vis: {
+          kind: "choice",
+          default: "hide",
+          choices: [{ value: "hide" }, { value: "show" }],
+          set: { hide: { chrome: { hidden: true } } },
+        },
+      },
+      children: [{ id: "chrome", children: [{ id: "header", hidden: false, content: { mod: "keep-header" } }] }],
+    };
+    host.layoutOptions = {};
+    assert.equal(core.isKeepLayoutActive(), false, "option hiding ancestor of keep-header blocks Keep layout");
+    host.layoutOptions = { chrome_vis: "show" };
+    assert.equal(core.isKeepLayoutActive(), true, "option showing ancestor enables Keep layout");
+
+    host.layout = {
+      id: "root",
+      options: {
+        show_bar: {
+          kind: "switch",
+          default: false,
+          set: { off: { header: { hidden: true } }, on: { header: { hidden: false } } },
+        },
+      },
+      children: [{ id: "header", hidden: false, content: { mod: "keep-header" } }, { id: "active-tab" }],
+    };
+    host.layoutOptions = { show_bar: true };
+    host.unavailableLayoutOptions = { show_bar: { blocked: { on: ["meter"] }, active: "off" } };
+    assert.equal(
+      core.isKeepLayoutActive(),
+      false,
+      "unavailableLayoutOptions active fallback hiding keep-header overrides requested layoutOptions"
+    );
+
+    host.unavailableLayoutOptions = {};
+    host.layout = {
+      id: "root",
+      options: {
+        show_header: {
+          kind: "switch",
+          default: true,
+          set: { off: { header: { hidden: true } }, on: { header: { hidden: false } } },
+        },
+        future_widget: {
+          kind: "future",
+          default: "show",
+          set: { show: { header: { hidden: false } } },
+        },
+      },
+      children: [{ id: "header", hidden: false, content: { mod: "keep-header" } }, { id: "active-tab" }],
+    };
+    host.layoutOptions = { show_header: false, future_widget: "show" };
+    assert.equal(
+      core.isKeepLayoutActive(),
+      false,
+      "unsupported option kinds (kind !== switch|choice) are ignored and cannot unhide keep-header"
+    );
+
+    host.layout = {
+      id: "root",
+      options: {
+        show_bar: {
+          kind: "switch",
+          default: false,
+          set: { off: { header: { hidden: true } }, on: { header: { hidden: false } } },
+        },
+      },
+      children: [{ id: "header", hidden: false, content: { mod: "keep-header" } }, { id: "active-tab" }],
+    };
+    host.layoutOptions = {};
+    host.unavailableLayoutOptions = { show_bar: { blocked: { on: ["mod_a"], off: ["mod_b"] }, active: null } };
+    assert.equal(
+      core.isKeepLayoutActive(),
+      true,
+      "unavailableLayoutOptions active:null applies no patches rather than falling back to switch default"
+    );
+
+    // Top-level { root, options } shape (`l.options` instead of `root.options`)
+    host.unavailableLayoutOptions = {};
+    host.layout = {
+      options: {
+        show_bar: {
+          kind: "switch",
+          default: false,
+          set: { off: { header: { hidden: true } }, on: { header: { hidden: false } } },
+        },
+      },
+      root: {
+        id: "root",
+        children: [{ id: "header", hidden: false, content: { mod: "keep-header" } }, { id: "active-tab" }],
+      },
+    };
+    host.layoutOptions = {};
+    assert.equal(core.isKeepLayoutActive(), false, "top-level layout.options default hiding header blocks Keep layout");
+    host.layoutOptions = { show_bar: true };
+    assert.equal(core.isKeepLayoutActive(), true, "top-level layout.options override showing header activates Keep");
+
+    // markKeepHeaderMounted sets headerOwnerAlive before sync starts, and stopDaemonSync clears it cleanly
+    host.shared.delete("keep.headerOwnerAlive");
+    core.markKeepHeaderMounted();
+    assert.equal(core.isKeepLayoutActive(), true, "markKeepHeaderMounted activates Keep check before daemon sync");
+    core.stopDaemonSync({ disconnect: true });
+    assert.equal(
+      host.shared.get("keep.headerOwnerAlive") ?? null,
+      null,
+      "stopDaemonSync clears headerOwnerAlive even if sync had not started"
+    );
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+
+    host.unavailableLayoutOptions = {};
+    host.layoutOptions = {};
+    host.layout = null;
+    assert.equal(core.isKeepLayoutActive(), false, "null layout is not Keep layout");
+  } finally {
+    host.layout = savedLayout;
+    host.layoutOptions = savedLayoutOptions;
+    host.unavailableLayoutOptions = savedUnavailLayoutOptions;
+    if (savedHeaderOwner === undefined) host.shared.delete("keep.headerOwnerAlive");
+    else host.shared.set("keep.headerOwnerAlive", savedHeaderOwner);
+  }
+
+  console.log(
+    `PASS Part S: ${entryCount} command palette entries & isKeepLayoutActive match herdr rules, handlers & EN/KO i18n`
+  );
 }

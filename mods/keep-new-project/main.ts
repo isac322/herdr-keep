@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
-import { props, closeOverlay, pickFolder, run, home, checking } from "herdr";
+import { props, closeOverlay, pickFolder, run, notify, home, checking } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
   C,
@@ -41,6 +41,8 @@ import {
   normalizeKey,
   trackInputFocus,
   flexTruncateText,
+  isKeepLayoutActive,
+  renderKeepLayoutRequiredDialog,
   t,
 } from "../../src/keep_core.ts";
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
@@ -80,6 +82,7 @@ type NewProjectItem =
 
 export default class KeepNewProject extends View {
   _closed!: boolean;
+  _keepLayoutRequired!: boolean;
   _scope!: ViewScope | null;
   _loader!: AsyncLoader;
   _submitting!: boolean;
@@ -97,7 +100,16 @@ export default class KeepNewProject extends View {
   queryInput!: InputState;
   handle!: FocusHandle;
 
-  init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
+  init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
+    this._closed = false;
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      this._scope = null;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
+    this._keepLayoutRequired = false;
     const p = props() || {};
     this._scope = createViewScope(this, cx);
     this._loader = new AsyncLoader({
@@ -183,6 +195,7 @@ export default class KeepNewProject extends View {
   }
 
   close(): void {
+    this._closed = true;
     this._loader?.cancel();
     this._scope?.close();
     this._scope = null;
@@ -192,6 +205,10 @@ export default class KeepNewProject extends View {
   }
 
   async loadHostData(cx: KeepCx): Promise<void> {
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      return;
+    }
     const targetMachine = this.machine;
     await this._loader.run(
       async (isStale) => {
@@ -207,7 +224,10 @@ export default class KeepNewProject extends View {
             return [];
           }),
         ]);
-        if (isStale() || this._closed || (this.machine ?? null) !== (targetMachine ?? null)) return null;
+        if (isStale() || this._closed || !isKeepLayoutActive() || (this.machine ?? null) !== (targetMachine ?? null)) {
+          if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
+          return null;
+        }
         this.cloneBase = cb || "";
         this.discoveredRepos = Array.isArray(repos) ? repos : [];
         if (this.selectedIdx >= this.getItems().length) this.selectedIdx = 0;
@@ -219,6 +239,11 @@ export default class KeepNewProject extends View {
   }
 
   selectMachine(name: string | null, cx: KeepCx): void {
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      cx.notify();
+      return;
+    }
     const next = name || null;
     if ((this.machine ?? null) === next) {
       this.queryInput.focus();
@@ -248,7 +273,7 @@ export default class KeepNewProject extends View {
     name?: string | null;
     machine?: string | null;
   }): void {
-    if (!folder) return;
+    if (!folder || !isKeepLayoutActive()) return;
     const saved = registerProject({ name: name ?? undefined, folder, machine: machine ?? null });
     if (this.openTabNow) {
       const bKey = bindingPrefKey(machine ?? null, folder);
@@ -281,11 +306,20 @@ export default class KeepNewProject extends View {
   }
 
   async browse(cx: KeepCx): Promise<void> {
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      cx?.notify?.();
+      return;
+    }
     if (!this.machine) {
       const picked = await pickFolder({ prompt: t("newProject.pickPrompt") }).catch(() => null);
-      if (!this._closed && picked) {
-        this.finishAdd({ folder: picked, machine: null });
+      if (this._closed || !picked) return;
+      if (!isKeepLayoutActive()) {
+        this._keepLayoutRequired = true;
+        this._scope?.notify?.();
+        return;
       }
+      this.finishAdd({ folder: picked, machine: null });
       return;
     }
     this.browsing = true;
@@ -352,7 +386,12 @@ export default class KeepNewProject extends View {
   }
 
   triggerSubmit(cx: KeepCx | null = null): void {
-    if (this._submitting) return;
+    if (this._submitting || this._closed) return;
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      cx?.notify?.();
+      return;
+    }
     if (this._scope?.spawn) {
       this._scope.spawn((c2) => this.submit(c2));
     } else {
@@ -361,40 +400,77 @@ export default class KeepNewProject extends View {
   }
 
   async submit(cx: KeepCx | null = null): Promise<void> {
-    if (this._submitting) return;
+    if (this._submitting || !isKeepLayoutActive()) {
+      if (!isKeepLayoutActive()) {
+        this._keepLayoutRequired = true;
+        cx?.notify?.();
+      }
+      return;
+    }
     const items = this.getItems();
     if (items.length === 0) return;
     const idx = Math.max(0, Math.min(this.selectedIdx, items.length - 1));
     const item = items[idx];
+    const targetMachine = this.machine;
     this._submitting = true;
     this.error = null;
     cx?.notify?.();
 
     try {
       if (item.kind === "repo") {
-        this.finishAdd({ folder: item.path, name: item.name });
+        this.finishAdd({ folder: item.path, name: item.name, machine: targetMachine });
         return;
       }
       if (item.kind === "path") {
-        const expanded = await expandMachinePath(item.path, this.machine);
-        const chk = await statMachinePath(expanded, this.machine).catch(() => null);
-        if (this._closed) return;
+        const expanded = await expandMachinePath(item.path, targetMachine);
+        if (this._closed || !isKeepLayoutActive()) {
+          if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
+          return;
+        }
+        const chk = await statMachinePath(expanded, targetMachine).catch(() => null);
+        if (this._closed || !isKeepLayoutActive()) {
+          if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
+          return;
+        }
         if (!chk?.isDir) {
           this.error = t("newProject.pathNotFound", { path: expanded || item.path });
           return;
         }
-        this.finishAdd({ folder: chk.canonical || chk.expanded || expanded });
+        this.finishAdd({ folder: chk.canonical || chk.expanded || expanded, machine: targetMachine });
         return;
       }
       if (item.kind === "clone") {
-        const destExpanded = await expandMachinePath(item.destPath, this.machine);
-        const res = await cloneGitRepository({ url: item.url, destFolder: destExpanded, machine: this.machine });
-        if (this._closed) return;
-        if (!res.ok) {
-          this.error = res.error || t("newProject.cloneFailed");
+        const destExpanded = await expandMachinePath(item.destPath, targetMachine);
+        if (this._closed || !isKeepLayoutActive()) {
+          if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
           return;
         }
-        this.finishAdd({ folder: res.folder, name: item.repoName });
+        const res = await cloneGitRepository({
+          url: item.url,
+          destFolder: destExpanded,
+          machine: targetMachine,
+          shouldDispatch: () => !this._closed && isKeepLayoutActive(),
+        });
+        if (res.aborted) {
+          if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
+          return;
+        }
+        if (!res.ok) {
+          if (!this._closed) this.error = res.error || t("newProject.cloneFailed");
+          return;
+        }
+        if (this._closed || !isKeepLayoutActive()) {
+          if (!isKeepLayoutActive()) {
+            this._keepLayoutRequired = true;
+            notify({
+              title: t("palette.newProject"),
+              body: t("newProject.clonedPendingNotify", { path: res.folder || item.destPath }),
+              level: "info",
+            });
+          }
+          return;
+        }
+        this.finishAdd({ folder: res.folder, name: item.repoName, machine: targetMachine });
       }
     } finally {
       this._submitting = false;
@@ -404,6 +480,14 @@ export default class KeepNewProject extends View {
 
   render(cx: Context): Element {
     const c = C();
+    if (this._keepLayoutRequired || !isKeepLayoutActive()) {
+      return renderKeepLayoutRequiredDialog(c, {
+        id: "np-keep-required",
+        title: t("palette.newProject"),
+        focusHandle: this.handle,
+        onClose: () => closeOverlay(props()?.overlay),
+      });
+    }
     const machineOpts = getMachineOptions();
 
     if (this.browsing) {
@@ -434,7 +518,12 @@ export default class KeepNewProject extends View {
               this.queryInput.focus();
               (c2 || cx).notify();
             },
-            onSelect: (chosen) => {
+            onSelect: (chosen, c2) => {
+              if (!isKeepLayoutActive()) {
+                this._keepLayoutRequired = true;
+                (c2 || cx).notify();
+                return;
+              }
               this.browsing = false;
               this.finishAdd({ folder: chosen, machine: this.machine });
             },
@@ -623,7 +712,11 @@ export default class KeepNewProject extends View {
                 icon: "folder",
                 flush: true,
                 minW: 88,
-                onClick: (_e, c2) => c2.spawn(async (c3) => this.browse(c3)),
+                onClick: (_e, c2) => {
+                  const runBrowse = (c3: AsyncContext) => this.browse(c3);
+                  if (this._scope?.spawn) this._scope.spawn(runBrowse);
+                  else c2.spawn(runBrowse);
+                },
               }),
             ],
           })
