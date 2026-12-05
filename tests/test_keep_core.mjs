@@ -4818,6 +4818,19 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       0,
       "a toggle that changes nothing is dropped instead of sending the captured map"
     );
+    // Setting a field to the value the confirmed rule already has is also a no-op: the merge
+    // keeps the key where it was, so nothing is sent.
+    seenMethods.length = 0;
+    coreOutbox.updateSettings({
+      projectCleanupOverrides: { [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnMerge: true }) },
+    });
+    await nextTurn();
+    await nextTurn();
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "settings.update").length,
+      0,
+      "a toggle to the value already confirmed sends nothing"
+    );
     // A restarted peer (store restored) disconnects first, which clears its ACK; the resync
     // snapshot then sets the new baseline below the old ACK.
     host._activeWsPush?.({
