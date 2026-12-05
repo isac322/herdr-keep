@@ -12,6 +12,7 @@ import {
   hostAlertStatus,
   renderAgentIcon,
   showSubAgent,
+  zedBtn,
 } from "../../src/keep_core.ts";
 import type { SessionToast, SessionToastStatus } from "../../src/keep_core.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
@@ -141,8 +142,6 @@ export default class KeepToast extends View {
       .gap(12)
       .items_center()
       .bg(c.popover)
-      .border_1()
-      .border_color(c.border)
       .cursor_pointer()
       .hover((s) => s.bg(c.hover))
       .on_click(() => {
@@ -242,8 +241,8 @@ export default class KeepToast extends View {
         p.icon
           ? image(p.icon).w(18).h(18).flex_none()
           : div()
-              .size(8)
-              .rounded(4)
+              .size(6)
+              .rounded_full()
               .flex_none()
               .bg(c[dotKey] ?? c.accent)
       )
@@ -286,24 +285,18 @@ export default class KeepToast extends View {
                     .child(command!)
                 )
                 .child(
-                  div()
-                    .id("toast-login-copy")
-                    .flex_none()
-                    .px(6)
-                    .py(3)
-                    .rounded(4)
-                    .bg(c.raised)
-                    .text_size(UI.fsSub)
-                    .text_color(c.fg)
-                    .cursor_pointer()
-                    .hover((s) => s.bg(c.hover))
-                    .on_click((_e, cx) => {
+                  zedBtn(c, {
+                    id: "toast-login-copy",
+                    label: this.copied ? "Copied" : "Copy",
+                    size: "xs",
+                    variant: "default",
+                    onClick: (_e, cx) => {
                       cx.stop_propagation();
                       cx.write_to_clipboard(command!);
                       this.copied = true;
                       cx.notify();
-                    })
-                    .child(this.copied ? "Copied" : "Copy")
+                    },
+                  })
                 )
             )
           )

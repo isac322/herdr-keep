@@ -16,11 +16,15 @@ const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"
 const layoutJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
 const programsJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
 
-assert.equal(manifest.mods.length, 19, "Expected exactly 19 mods");
+assert.equal(manifest.mods.length, 20, "Expected exactly 20 mods");
 assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
 assert.ok(
   manifest.mods.some((m) => m.name === "keep-subtabs"),
   "keep-subtabs must be in manifest"
+);
+assert.ok(
+  manifest.mods.some((m) => m.name === "keep-pane"),
+  "keep-pane must be in manifest"
 );
 assert.equal(layoutJson.toast, "keep-toast", "layouts/keep.json routes toasts through keep-toast");
 
@@ -47,6 +51,15 @@ assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block remo
 assert.equal(lNodes["sub-tabs"]?.content?.mod, "keep-subtabs", "sub-tabs block mounts keep-subtabs");
 assert.equal(lNodes["sub-tabs"]?.hidden, true, "sub-tabs block hidden by default");
 assert.equal(lNodes["active-tab"]?.content?.tab, "active", "active-tab renders directly inside work-body");
+assert.equal(lNodes["active-tab"]?.content?.pane?.radius, 0, "default pane uses square 0px corners");
+assert.equal(lNodes["active-tab"]?.content?.pane?.header?.content?.mod, "keep-pane", "pane header uses keep-pane mod");
+for (const gapKey of ["off", "8", "12"]) {
+  assert.equal(
+    layoutJson.options?.pane_gaps?.set?.[gapKey]?.["active-tab"]?.content?.pane?.radius,
+    0,
+    `pane_gaps=${gapKey} preserves 0px pane radius`
+  );
+}
 const ntManifest = manifest.mods.find((m) => m.name === "keep-new-thread")?.manifest?.overlay;
 assert.deepEqual(
   ntManifest,
@@ -81,11 +94,23 @@ assert.deepEqual(
 );
 
 const snzManifest = manifest.mods.find((m) => m.name === "keep-snooze")?.manifest?.overlay;
-assert.deepEqual(snzManifest, { kind: "popup", width: 264 }, "keep-snooze manifest uses compact native popup");
+assert.deepEqual(
+  snzManifest,
+  { kind: "popup", frame: "none", width: 264 },
+  "keep-snooze manifest uses frameless popup"
+);
 const pfManifest = manifest.mods.find((m) => m.name === "keep-project-filter")?.manifest?.overlay;
-assert.deepEqual(pfManifest, { kind: "popup", width: 244 }, "keep-project-filter manifest uses compact native popup");
+assert.deepEqual(
+  pfManifest,
+  { kind: "popup", frame: "none", width: 244 },
+  "keep-project-filter manifest uses frameless popup"
+);
 const cmManifest = manifest.mods.find((m) => m.name === "keep-context-menu")?.manifest?.overlay;
-assert.deepEqual(cmManifest, { kind: "popup", width: 244 }, "keep-context-menu manifest uses compact native popup");
+assert.deepEqual(
+  cmManifest,
+  { kind: "popup", frame: "none", width: 244 },
+  "keep-context-menu manifest uses frameless popup"
+);
 
 const darkThemeJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", "keep.json"), "utf8"));
 assert.equal(darkThemeJson.colors?.chrome, "#0e1016", "Dark theme Monotone Step Bleed chrome #0e1016");
@@ -125,7 +150,7 @@ assert.equal(programsJson.programs?.omo?.icon, "mods/keep-sidebar/icons/omo-nati
 assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
 
 console.log(
-  "PASS UI-Struct: manifest (19 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, no keep-home, sub-tabs), 5 harness assets"
+  "PASS UI-Struct: manifest (20 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, 0px pane radius, keep-pane, sub-tabs), 5 harness assets"
 );
 
 // ---------------------------------------------------------------------------
@@ -1814,7 +1839,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   );
   assert.equal(host.overlays.length, preCmOv + 1, "Right-click opens sidebar context menu");
   assert.equal(host.overlays.at(-1).spec.mod, "keep-context-menu");
-  assert.equal(host.overlays.at(-1).spec.frame, undefined, "Sidebar context menu uses compact native popup frame");
+  assert.equal(host.overlays.at(-1).spec.frame, "none", "Sidebar context menu uses frameless square popup frame");
   assert.equal(host.overlays.at(-1).spec.width, core.UI.popupMenuW, "Sidebar context menu uses compact width");
   core.markPopupClosed("ctx-tb1", host.overlays.at(-1).id, "action");
 
@@ -9970,7 +9995,7 @@ assert.equal(
 );
 
 console.log(
-  `PASS UI-All-19-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled}, scrolls=${stats.scrollReleased})`
+  `PASS UI-All-20-Mods: buttons, popups (both orders), dialogs vs alert modal, zero ph-active-bar, 0 leaks (inputs=${stats.inputReleased}, editors=${stats.editorReleased}, focus=${stats.focusReleased}, watches=${stats.watchCanceled}, scrolls=${stats.scrollReleased})`
 );
 
 // --- (18) keep-subtabs, 3-button Cascade Settle confirm, Distilled V2 sidebar & hdr-reattach ---
@@ -10832,10 +10857,13 @@ console.log(
     subView.scroll._mockViewportSize = { width: 240, height: 34 };
     subView.scroll._mockOffset = { x: 0, y: 0 };
     const treeTab2Ov = subView.render(subCx);
-    assert.deepEqual(
-      collectText(findById(treeTab2Ov, "subtabs-overflow-count")?.node),
-      ["+1"],
-      "new parent tab populates fresh per-child measurements cleanly"
+    const ovCountNode = findById(treeTab2Ov, "subtabs-overflow-count")?.node;
+    assert.deepEqual(collectText(ovCountNode), ["+1"], "new parent tab populates fresh per-child measurements cleanly");
+    assert.equal(ovCountNode?._meta?.props?.rounded, 2, "Option B: subtabs-overflow-count uses rounded(2)");
+    assert.equal(
+      "border_1" in (ovCountNode?._meta?.props || {}),
+      false,
+      "Option B: subtabs-overflow-count omits border_1"
     );
     subView.scroll.scrollToCalls.length = 0;
     clickElement(treeTab2Ov, "subtabs-scroll-right");
@@ -10990,6 +11018,171 @@ console.log(
     });
   }
 }
+
+// --- (21) Option B Carbon-Style UI consistency & keep-pane mod ---
+{
+  const savedSpaces = host.spaces;
+  const savedPanes = host.panes;
+  const savedFocused = { ...host.focused };
+  try {
+    const c = core.C();
+
+    // 1. zedPill uses 2px micro-rounding; zedSwitch preserves full pill track
+    const pillEl = core.zedPill(c, { id: "optb-pill", label: "PR #1", tone: "done" });
+    assert.equal(pillEl._meta.props.rounded, 2, "Option B: zedPill uses rounded(2)");
+    const swEl = core.zedSwitch(c, "optb-sw", true, () => {});
+    assert.ok("rounded_full" in swEl._meta.props, "Option B: zedSwitch preserves rounded_full");
+
+    // 2. zedPopupFrame uses 0px corners, border_1, and top rim highlight (in all 3 popup mods)
+    for (const [modName, frameId, viewProps] of [
+      ["keep-project-filter", "keep-project-filter-popup", {}],
+      ["keep-snooze", "keep-snooze-popup", { tabId: "t1" }],
+      ["keep-context-menu", "keep-context-menu-popup", { tabId: "t1" }],
+    ]) {
+      const { view, cx } = mountView(modName, viewProps);
+      const tree = view.render(cx);
+      const frame = findById(tree, frameId)?.node;
+      assert.ok(frame, `Option B: ${modName} renders ${frameId}`);
+      assert.equal(frame._meta.props.rounded, 0, `Option B: ${frameId} uses 0px corners`);
+      assert.ok("border_1" in frame._meta.props, `Option B: ${frameId} draws crisp 1px outer float border`);
+      view.close?.();
+    }
+
+    // 3. keep-new-project checkbox uses 0px corners
+    const { view: npOptBView, cx: npOptBCx } = mountView("keep-new-project", {});
+    const npOptBTree = npOptBView.render(npOptBCx);
+    const chkRow = findById(npOptBTree, "np-open-tab")?.node;
+    const chkBox = chkRow?._meta?.children?.[0];
+    assert.equal(chkBox?._meta?.props?.rounded, 0, "Option B: np-open-tab checkbox uses rounded(0)");
+    npOptBView.close?.();
+
+    // 4. keep-header state track & winControls use 0px without border_1
+    const savedWin = host.window;
+    host.window = { ...host.window, platform: "linux", buttons: true, maximized: false };
+    const { view: hdrOptBView, cx: hdrOptBCx } = mountView("keep-header", {});
+    const hdrOptBTree = hdrOptBView.render(hdrOptBCx);
+    const stateTrack = findById(hdrOptBTree, "hdr-state-track")?.node;
+    assert.equal(stateTrack?._meta?.props?.rounded, 0, "Option B: hdr-state-track uses rounded(0)");
+    assert.equal("border_1" in (stateTrack?._meta?.props || {}), false, "Option B: hdr-state-track omits border_1");
+    assert.equal(
+      findById(hdrOptBTree, "hdr-win-min")?.node?._meta?.props?.rounded,
+      0,
+      "Option B: hdr-win-min rounded(0)"
+    );
+    assert.equal(
+      findById(hdrOptBTree, "hdr-win-max")?.node?._meta?.props?.rounded,
+      0,
+      "Option B: hdr-win-max rounded(0)"
+    );
+    hdrOptBView.close?.();
+    host.window = savedWin;
+
+    // 5. keep-toast omits redundant inner border_1 & uses rounded(0) Copy button
+    const { view: ktOptBView, cx: ktOptBCx } = mountView("keep-toast", {
+      overlay: "ov-toast-optb",
+      title: "Login",
+      body: "gpu-box needs login; run hc machine login gpu-box",
+    });
+    const ktOptBTree = ktOptBView.render(ktOptBCx);
+    const ktRoot = findById(ktOptBTree, "keep-toast")?.node;
+    assert.equal("border_1" in (ktRoot?._meta?.props || {}), false, "Option B: keep-toast removes inner border_1");
+    const copyBtn = findById(ktOptBTree, "toast-login-copy")?.node;
+    assert.equal(copyBtn?._meta?.props?.rounded, 0, "Option B: toast-login-copy uses zedBtn rounded(0)");
+    ktOptBView.close?.();
+
+    // 6. keep-context-menu cleanup policy segments omit border_1 and thread rename uses border_b(2)
+    const { view: cmProjView, cx: cmProjCx } = mountView("keep-context-menu", {
+      mode: "project",
+      projectKey: "/tmp/proj-a",
+      projectName: "proj-a",
+      folder: "/tmp/proj-a",
+    });
+    const cmProjTree = cmProjView.render(cmProjCx);
+    for (const optId of ["inherit", "off", "custom"]) {
+      const segNode = findById(cmProjTree, `cm-proj-cl-${optId}`)?.node;
+      assert.ok(segNode, `cm-proj-cl-${optId} renders`);
+      assert.equal("border_1" in segNode._meta.props, false, `Option B: cm-proj-cl-${optId} omits border_1`);
+    }
+    cmProjView.close?.();
+
+    const { view: cmThView, cx: cmThCx } = mountView("keep-context-menu", { tabId: "t1" });
+    cmThView.startThreadRename(cmThCx);
+    const renameBar = findById(cmThView.render(cmThCx), "cm-thread-rename-bar")?.node;
+    assert.equal(renameBar?._meta?.props?.border_b, 2, "Option B: cm-thread-rename-bar uses 2px bottom focus border");
+    assert.equal("border_1" in (renameBar?._meta?.props || {}), false, "Option B: cm-thread-rename-bar omits border_1");
+    cmThView.close?.();
+
+    // 7. keep-pane renders 0px pane header buttons, 2px Needs you pill, & routes pane actions
+    host.panes = [
+      {
+        pane: "pane-optb",
+        terminal: "term1",
+        tab: "t1",
+        title: "shell",
+        name: "Claude",
+        cwd: "/tmp/proj-a",
+        branch: "main",
+        status: "blocked",
+        app: "claude",
+        program: { name: "Claude", icon: "mods/keep-sidebar/icons/harness-claude.svg", tint: true },
+        focused: true,
+        zoomed: false,
+      },
+    ];
+    host.runs.length = 0;
+    const { view: paneView, cx: paneCx } = mountView("keep-pane", { pane: "pane-optb", terminal: "term1" });
+    const paneHeadInitial = paneView.render(paneCx);
+    assert.ok(findById(paneHeadInitial, "pane-head-pane-optb"), "keep-pane renders pane header");
+    const blockedBadge = findById(paneHeadInitial, "pane-blocked-pane-optb")?.node;
+    assert.equal(blockedBadge?._meta?.props?.rounded, 2, "Option B: keep-pane blocked badge uses rounded(2)");
+    paneHeadInitial._meta.handlers.hover?.(true, paneCx);
+    const paneHeadHovered = paneView.render(paneCx);
+    for (const btnId of ["ph-r-pane-optb", "ph-d-pane-optb", "ph-z-pane-optb", "ph-x-pane-optb"]) {
+      const btn = findById(paneHeadHovered, btnId)?.node;
+      assert.ok(btn, `keep-pane hovered shows ${btnId}`);
+      assert.equal(btn._meta.props.rounded, 0, `Option B: ${btnId} uses rounded(0)`);
+    }
+    clickElement(paneHeadHovered, "ph-r-pane-optb");
+    clickElement(paneHeadHovered, "ph-z-pane-optb");
+    clickElement(paneHeadHovered, "ph-x-pane-optb");
+    assert.ok(host.runs.some((r) => r.cmd === "pane.split" && r.args?.pane === "pane-optb"));
+    assert.ok(host.runs.some((r) => r.cmd === "pane.zoom" && r.args?.pane === "pane-optb"));
+    assert.ok(host.runs.some((r) => r.cmd === "pane.close" && r.args?.pane === "pane-optb"));
+    paneView.close?.();
+
+    console.log("PASS (21): Option B 0px structure, 2px zedPill, toast/menu cleanup, and keep-pane");
+  } finally {
+    host.spaces = savedSpaces;
+    host.panes = savedPanes;
+    host.focused = savedFocused;
+  }
+}
+
+assert.equal(
+  stats.inputReleased,
+  stats.inputCreated,
+  `Leaked InputState after (21): created=${stats.inputCreated} released=${stats.inputReleased}`
+);
+assert.equal(
+  stats.editorReleased,
+  stats.editorCreated,
+  `Leaked EditorState after (21): created=${stats.editorCreated} released=${stats.editorReleased}`
+);
+assert.equal(
+  stats.focusReleased,
+  stats.focusCreated,
+  `Leaked FocusHandle after (21): created=${stats.focusCreated} released=${stats.focusReleased}`
+);
+assert.equal(
+  stats.watchCanceled,
+  stats.watchCreated,
+  `Leaked watchFolder after (21): created=${stats.watchCreated} canceled=${stats.watchCanceled}`
+);
+assert.equal(
+  stats.scrollReleased,
+  stats.scrollCreated,
+  `Leaked ScrollHandle after (21): created=${stats.scrollCreated} released=${stats.scrollReleased}`
+);
 
 assert.equal(
   stats.inputReleased,

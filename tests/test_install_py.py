@@ -483,7 +483,7 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         self.assertEqual(proc_missing.returncode, 0, proc_missing.stderr)
         self.assertFalse(state_file.is_file())
         self.assertIn("missing required nodes", proc_missing.stdout)
-        self.assertEqual(len(EXPECTED_MODS), 19)
+        self.assertEqual(len(EXPECTED_MODS), 20)
         self.assertIn("keep-subtabs", EXPECTED_MODS)
 
     def test_legacy_existing_preview_is_backed_up_and_restored_on_uninstall(self):

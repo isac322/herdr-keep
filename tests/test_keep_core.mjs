@@ -1651,7 +1651,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       true
     );
     assert.equal(host.overlays.length, 1);
-    assert.equal(host.overlays[0].spec.frame, undefined, "toggleAnchoredPopup uses compact native popup frame");
+    assert.equal(host.overlays[0].spec.frame, "none", "toggleAnchoredPopup uses frameless square popup frame");
     assert.equal(
       host.overlays[0].spec.width,
       280,
@@ -1732,7 +1732,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       true
     );
     assert.ok(host.closedOverlays.includes(ov5));
-    assert.equal(host.overlays.at(-1).spec.frame, undefined);
+    assert.equal(host.overlays.at(-1).spec.frame, "none");
     assert.equal(host.overlays.at(-1).spec.width, core.UI.popupSnoozeW);
     assert.equal(host.shared.get("keep.activePopup")?.triggerId, "hdr-snooze");
     assert.equal(host.shared.get("keep.activePopup")?.open, true);
@@ -5757,6 +5757,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   for (const themeName of ["keep.json", "keep-light.json"]) {
     const themeObj = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "themes", themeName), "utf8"));
     const cols = themeObj.colors;
+    assert.ok(typeof cols.ring === "string" && cols.ring.startsWith("#"), `${themeName}: defines ring token`);
     for (const bgKey of ["surface", "chrome", "popover", "raised"]) {
       for (const fgKey of ["foreground", "muted", "dim"]) {
         const cr = contrastRatio(cols[fgKey], cols[bgKey]);
@@ -5809,6 +5810,115 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             `C(${modeLabel}): ${fgKey} (${pal[fgKey]}) on ${bgKey} (${pal[bgKey]}) contrast=${cr.toFixed(2)} < 4.5`
           );
         }
+      }
+    }
+  }
+
+  // Also test C() dynamic derivation on herdr-app built-in moss (dark) and paper (light) themes
+  const builtInThemes = [
+    [
+      "moss",
+      true,
+      {
+        canvas: "#121815",
+        chrome: "#0e1311",
+        surface: "#151c19",
+        background: "#151c19",
+        popover: "#222926",
+        raised: "#29302d",
+        hover: "#ffffff0f",
+        selected: "#ffffff1c",
+        border: "#ffffff1a",
+        input: "#29302d",
+        foreground: "#eeeeef",
+        muted: "#9aa69d",
+        dim: "#6f7c73",
+        accent: "#99b9cd",
+        accent_text: "#99b9cd",
+        accent_foreground: "#151c19",
+        solid: "#eeeeef",
+        solid_foreground: "#101513",
+        working: "#e5c07b",
+        blocked: "#f0705f",
+        done: "#76a8ff",
+      },
+      ["#1a202d", "#2563eb", "#132035", "#3b82f6", "#0c2231", "#291e08", "#0b261d"],
+    ],
+    [
+      "paper",
+      false,
+      {
+        canvas: "#f8f8f5",
+        chrome: "#f1f1ec",
+        surface: "#ffffff",
+        background: "#ffffff",
+        popover: "#ffffff",
+        raised: "#f2f2f2",
+        hover: "#0000000d",
+        selected: "#00000014",
+        border: "#00000017",
+        input: "#ededec",
+        foreground: "#1b1b1e",
+        muted: "#65666c",
+        dim: "#686a70",
+        accent: "#1f62d0",
+        accent_text: "#1f62d0",
+        accent_foreground: "#ffffff",
+        solid: "#1b1b1e",
+        solid_foreground: "#ffffff",
+        working: "#9a6700",
+        blocked: "#c93c2c",
+        done: "#2f6fe4",
+      },
+      ["#e6eaf1", "#1d4ed8", "#dbeafe", "#d5e2f7", "#e0f2fe", "#fef3c7", "#dcfce7"],
+    ],
+  ];
+  for (const [themeLabel, isDark, tMock, forbiddenKeepHexes] of builtInThemes) {
+    const dynUi = loadEsmInVm(UI_PATH, {
+      "./keep_i18n.js": i18nMod,
+      "./keep_client.js": clientMod,
+      herdr: {
+        ...mockModules.herdr,
+        settings: () => ({ ...host.settings, dark: isDark }),
+        theme: () => tMock,
+      },
+    });
+    const pal = dynUi.C();
+    assert.equal(pal.isDark, isDark, `${themeLabel}: C().isDark matches`);
+    for (const key of [
+      "btnBg",
+      "inputBg",
+      "borderSubtle",
+      "borderStrong",
+      "focusBorder",
+      "selRail",
+      "accentSurface",
+      "workingSurface",
+      "blockedSurface",
+      "doneSurface",
+    ]) {
+      assert.ok(
+        !forbiddenKeepHexes.includes(String(pal[key]).toLowerCase()),
+        `C(${themeLabel}).${key} (${pal[key]}) must not leak hardcoded Keep palette hex`
+      );
+    }
+    for (const [fgKey, bgKeys] of [
+      ["fg", ["surface", "chrome", "popover", "raised", "selected"]],
+      ["muted", ["surface", "chrome", "popover", "raised", "selected"]],
+      ["accentText", ["surface", "chrome", "popover", "raised", "accentSurface"]],
+      ["working", ["workingSurface", "popover", "chrome"]],
+      ["blocked", ["blockedSurface", "popover", "chrome"]],
+      ["done", ["doneSurface", "popover", "chrome"]],
+      ["error", ["errorSurface", "popover", "chrome"]],
+      ["indigo", ["indigoSurface", "popover", "chrome"]],
+      ["violet", ["violetSurface", "popover", "chrome"]],
+    ]) {
+      for (const bgKey of bgKeys) {
+        const cr = contrastRatio(pal[fgKey], pal[bgKey]);
+        assert.ok(
+          cr >= 4.5,
+          `C(${themeLabel}): ${fgKey} (${pal[fgKey]}) on ${bgKey} (${pal[bgKey]}) contrast=${cr.toFixed(2)} < 4.5`
+        );
       }
     }
   }

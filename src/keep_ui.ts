@@ -669,6 +669,93 @@ function isHexDark(hex: unknown): boolean {
   return 0.299 * r + 0.587 * g + 0.114 * b < 128;
 }
 
+function parseHexRgba(hex: unknown): { r: number; g: number; b: number; a: number } | null {
+  if (typeof hex !== "string") return null;
+  let h = hex.trim().replace(/^#/, "");
+  if (h.length === 3 || h.length === 4) {
+    h = h
+      .split("")
+      .map((ch) => ch + ch)
+      .join("");
+  }
+  if (h.length !== 6 && h.length !== 8) return null;
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) return null;
+  return { r, g, b, a: Math.max(0, Math.min(1, a)) };
+}
+
+function toHexByte(n: number): string {
+  return Math.max(0, Math.min(255, Math.round(n)))
+    .toString(16)
+    .padStart(2, "0");
+}
+
+function toHex6(r: number, g: number, b: number): Color {
+  return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
+}
+
+function withAlpha(hex: string, alpha: number, fallback: Color = "#ffffff"): Color {
+  const p = parseHexRgba(hex) || parseHexRgba(fallback) || { r: 255, g: 255, b: 255, a: 1 };
+  const a = Math.max(0, Math.min(1, alpha));
+  return `${toHex6(p.r, p.g, p.b)}${toHexByte(a * 255)}`;
+}
+
+function compositeHex(fgHex: unknown, bgHex: unknown, fallback: Color = "#08090b"): Color {
+  const bg = parseHexRgba(bgHex) || parseHexRgba(fallback) || { r: 8, g: 9, b: 11, a: 1 };
+  const fg = parseHexRgba(fgHex);
+  if (!fg) return toHex6(bg.r, bg.g, bg.b);
+  if (fg.a >= 0.999) return toHex6(fg.r, fg.g, fg.b);
+  return toHex6(bg.r + (fg.r - bg.r) * fg.a, bg.g + (fg.g - bg.g) * fg.a, bg.b + (fg.b - bg.b) * fg.a);
+}
+
+function resolveColor(raw: unknown, bgHex: Color, fallback: Color): Color {
+  if (typeof raw !== "string" || !parseHexRgba(raw)) return fallback;
+  return compositeHex(raw, bgHex, fallback);
+}
+
+function mixHex(baseHex: Color, tintHex: Color, weight: number): Color {
+  const base = parseHexRgba(compositeHex(baseHex, "#08090b")) || { r: 8, g: 9, b: 11, a: 1 };
+  const tint = parseHexRgba(compositeHex(tintHex, baseHex)) || base;
+  const w = Math.max(0, Math.min(1, weight));
+  return toHex6(base.r + (tint.r - base.r) * w, base.g + (tint.g - base.g) * w, base.b + (tint.b - base.b) * w);
+}
+
+function hexLuminance(hex: string): number {
+  const p = parseHexRgba(hex);
+  if (!p) return 0;
+  const ch = [p.r, p.g, p.b].map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+}
+
+function hexContrast(aHex: string, bHex: string): number {
+  const l1 = hexLuminance(aHex);
+  const l2 = hexLuminance(bHex);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function deriveTintedSurface(surfaceHex: Color, tintHex: Color, fgTextHex: Color, initialWeight: number): Color {
+  for (const factor of [1, 0.78, 0.56, 0.35, 0]) {
+    const cand = factor === 0 ? surfaceHex : mixHex(surfaceHex, tintHex, initialWeight * factor);
+    if (hexContrast(fgTextHex, cand) >= 4.55) return cand;
+  }
+  return surfaceHex;
+}
+
+function pickContrastColor(candidates: Array<unknown>, bgList: Color[], fallback: Color): Color {
+  for (const raw of candidates) {
+    if (typeof raw !== "string") continue;
+    const c6 = compositeHex(raw, bgList[0] || "#08090b");
+    if (bgList.every((bg) => hexContrast(c6, bg) >= 4.55)) return c6;
+  }
+  return fallback;
+}
+
 let _paletteCacheKey = "";
 let _paletteCacheObj: ThemePalette | null = null;
 
@@ -694,144 +781,126 @@ export function C(): ThemePalette {
     tTok.accent || "",
     tTok.accent_text || "",
     tTok.accent_foreground || "",
+    tTok.ring || "",
     tTok.solid || "",
     tTok.solid_foreground || "",
     tTok.working || "",
     tTok.blocked || "",
     tTok.done || "",
+    tTok.error || "",
+    tTok.violet || "",
+    tTok.indigo || "",
   ].join("|");
   if (_paletteCacheKey === key && _paletteCacheObj) {
     return _paletteCacheObj;
   }
 
-  let out: ThemePalette;
-  if (isDark) {
-    const accent: Color = tTok.accent || "#2563eb";
-    out = {
-      isDark: true,
-      canvas: tTok.canvas || "#08090b",
-      chrome: tTok.chrome || "#0e1016",
-      surface: tTok.surface || "#08090b",
-      background: tTok.background || "#08090b",
-      popover: tTok.popover || "#141821",
-      raised: tTok.raised || "#1a202d",
-      hover: tTok.hover || "#212838",
-      selected: tTok.selected || "#24314a",
-      active: "#26334d",
-      btnBg: "#1a202d",
-      inputBg: "#1a202d",
-      codeBg: "#08090b",
-      scrim: "#020308a8",
-      rimTop: "#ffffff20",
-      floatEdge: "#ffffff18",
-      shadowBacking: "#00000048",
-      rowAlt: "#ffffff06",
-      border: tTok.border || "#1c212c",
-      borderSubtle: "#161a24",
-      borderStrong: "#2d3548",
-      focusBorder: "#3b82f6",
-      input: tTok.input || "#1a202d",
-      fg: tTok.foreground || "#f3f4f6",
-      muted: tTok.muted || "#9ca3af",
-      dim: tTok.dim || "#9aa3b2",
-      accent,
-      accentText: tTok.accent_text || "#60a5fa",
-      accentFg: tTok.accent_foreground || "#ffffff",
-      accentSurface: "#132035",
-      accentBorder: "#27477a",
-      solid: tTok.solid || "#f3f4f6",
-      solidFg: tTok.solid_foreground || "#08090b",
-      selRail: "#3b82f6",
-      working: tTok.working || "#38bdf8",
-      workingSurface: "#0c2231",
-      workingBorder: "#1b4d6d",
-      blocked: tTok.blocked || "#f59e0b",
-      blockedSurface: "#291e08",
-      blockedBorder: "#5e4312",
-      done: tTok.done || "#34d399",
-      doneSurface: "#0b261d",
-      doneBorder: "#1b5943",
-      diffAdd: "#4ade80",
-      diffDel: "#f87171",
-      error: "#f87171",
-      errorFg: "#08090b",
-      errorSurface: "#2e1215",
-      errorBorder: "#6b2329",
-      violet: "#c084fc",
-      violetSurface: "#201638",
-      indigo: "#939dfc",
-      indigoSurface: "#191c3a",
-      indigoSoft: "#111325",
-      indigoBorder: "#363d7a",
-      sleeping: "#9aa3b2",
-      sleepingSurface: "#151923",
-      switchKnob: "#f3f4f6",
-      switchKnobOff: "#9ca3af",
-    };
-  } else {
-    const accent: Color = tTok.accent || "#1d4ed8";
-    out = {
-      isDark: false,
-      canvas: tTok.canvas || "#ffffff",
-      chrome: tTok.chrome || "#f2f4f8",
-      surface: tTok.surface || "#ffffff",
-      background: tTok.background || "#ffffff",
-      popover: tTok.popover || "#ffffff",
-      raised: tTok.raised || "#e6eaf1",
-      hover: tTok.hover || "#dde3ed",
-      selected: tTok.selected || "#d5e2f7",
-      active: "#ccdcf6",
-      btnBg: "#e6eaf1",
-      inputBg: "#e6eaf1",
-      codeBg: "#f6f8fb",
-      scrim: "#0f172a4a",
-      rimTop: "#ffffffeb",
-      floatEdge: "#0f172a1c",
-      shadowBacking: "#0f172a14",
-      rowAlt: "#0f172a06",
-      border: tTok.border || "#dde2ec",
-      borderSubtle: "#e6e9ef",
-      borderStrong: "#c5cddc",
-      focusBorder: "#1d4ed8",
-      input: tTok.input || "#e6eaf1",
-      fg: tTok.foreground || "#111827",
-      muted: tTok.muted || "#4b5563",
-      dim: tTok.dim || "#525965",
-      accent,
-      accentText: tTok.accent_text || accent,
-      accentFg: tTok.accent_foreground || "#ffffff",
-      accentSurface: "#dbeafe",
-      accentBorder: "#93c5fd",
-      solid: tTok.solid || "#111827",
-      solidFg: tTok.solid_foreground || "#ffffff",
-      selRail: "#1d4ed8",
-      working: tTok.working || "#0369a1",
-      workingSurface: "#e0f2fe",
-      workingBorder: "#7dd3fc",
-      blocked: tTok.blocked || "#92400e",
-      blockedSurface: "#fef3c7",
-      blockedBorder: "#fcd34d",
-      done: tTok.done || "#065f46",
-      doneSurface: "#dcfce7",
-      doneBorder: "#86efac",
-      diffAdd: "#166534",
-      diffDel: "#b91c1c",
-      error: "#b91c1c",
-      errorFg: "#ffffff",
-      errorSurface: "#fee2e2",
-      errorBorder: "#fca5a5",
-      violet: "#7e22ce",
-      violetSurface: "#ede9fe",
-      indigo: "#4338ca",
-      indigoSurface: "#e0e7ff",
-      indigoSoft: "#eef2ff",
-      indigoBorder: "#a5b4fc",
-      sleeping: "#525965",
-      sleepingSurface: "#eaecf0",
-      switchKnob: "#ffffff",
-      switchKnobOff: "#525965",
-    };
-  }
+  const defaultBg: Color = isDark ? "#08090b" : "#ffffff";
+  const baseBg = resolveColor(tTok.background, defaultBg, defaultBg);
+  const surface = resolveColor(tTok.surface, baseBg, baseBg);
+  const canvas = resolveColor(tTok.canvas, baseBg, baseBg);
+  const chrome = resolveColor(tTok.chrome, surface, isDark ? "#0e1016" : "#f2f4f8");
+  const popover = resolveColor(tTok.popover, surface, isDark ? "#141821" : "#ffffff");
+  const raised = resolveColor(tTok.raised, surface, isDark ? "#1a202d" : "#e6eaf1");
+  const hover = resolveColor(tTok.hover, surface, isDark ? "#212838" : "#dde3ed");
+  const selected = resolveColor(tTok.selected, surface, isDark ? "#24314a" : "#d5e2f7");
+  const rawBorder: Color =
+    typeof tTok.border === "string" && tTok.border.startsWith("#")
+      ? (tTok.border as Color)
+      : isDark
+        ? "#1c212c"
+        : "#dde2ec";
+  const borderOpaque = compositeHex(rawBorder, surface, isDark ? "#1c212c" : "#dde2ec");
+  const fg = resolveColor(tTok.foreground, surface, isDark ? "#f3f4f6" : "#111827");
+  const muted = resolveColor(tTok.muted, surface, isDark ? "#9ca3af" : "#4b5563");
+  const dim = resolveColor(tTok.dim, surface, isDark ? "#9aa3b2" : "#525965");
+
+  const accent = resolveColor(tTok.accent, surface, isDark ? "#2563eb" : "#1d4ed8");
+  const accentTextFallback = isDark ? (tTok.accent ? accent : "#60a5fa") : accent;
+  const accentText = pickContrastColor(
+    [tTok.accent_text, accentTextFallback, isDark ? mixHex(accent, "#ffffff", 0.45) : mixHex(accent, "#000000", 0.25)],
+    [surface, chrome, popover, raised, selected],
+    isDark ? "#60a5fa" : "#1d4ed8"
+  );
+  const accentFg = resolveColor(tTok.accent_foreground, accent, "#ffffff");
+  const ring = tTok.ring ? resolveColor(tTok.ring, surface, accent) : isDark ? mixHex(accent, fg, 0.16) : accent;
+  const inputBg = resolveColor(tTok.input, surface, raised);
+  const solid = resolveColor(tTok.solid, surface, isDark ? "#f3f4f6" : "#111827");
+  const solidFg = resolveColor(tTok.solid_foreground, solid, isDark ? "#08090b" : "#ffffff");
+
+  const working = pickContrastColor([tTok.working], [surface, popover, chrome], isDark ? "#38bdf8" : "#0369a1");
+  const blocked = pickContrastColor([tTok.blocked], [surface, popover, chrome], isDark ? "#f59e0b" : "#92400e");
+  const done = pickContrastColor([tTok.done], [surface, popover, chrome], isDark ? "#34d399" : "#065f46");
+  const error = pickContrastColor([tTok.error], [surface, popover, chrome], isDark ? "#f87171" : "#b91c1c");
+  const errorFg: Color = isHexDark(error) ? "#ffffff" : baseBg;
+  const violet = pickContrastColor([tTok.violet], [surface, popover, chrome], isDark ? "#c084fc" : "#7e22ce");
+  const indigo = pickContrastColor(
+    [tTok.indigo, mixHex(accentText, violet, 0.45)],
+    [surface, popover, chrome],
+    isDark ? "#939dfc" : "#4338ca"
+  );
+
+  const out: ThemePalette = {
+    isDark,
+    canvas,
+    chrome,
+    surface,
+    background: baseBg,
+    popover,
+    raised,
+    hover,
+    selected,
+    active: mixHex(selected, accent, isDark ? 0.12 : 0.1),
+    btnBg: raised,
+    inputBg,
+    codeBg: isDark ? baseBg : mixHex(surface, chrome, 0.45),
+    scrim: isDark ? "#020308a8" : withAlpha(fg, 0.29),
+    rimTop: isDark ? "#ffffff20" : "#ffffffeb",
+    floatEdge: isDark ? "#ffffff1a" : withAlpha(fg, 0.12),
+    shadowBacking: isDark ? "#00000048" : withAlpha(fg, 0.08),
+    rowAlt: withAlpha(fg, 0.025),
+    border: rawBorder,
+    borderSubtle: mixHex(surface, borderOpaque, 0.55),
+    borderStrong: mixHex(borderOpaque, fg, isDark ? 0.18 : 0.16),
+    focusBorder: ring,
+    input: inputBg,
+    fg,
+    muted,
+    dim,
+    accent,
+    accentText,
+    accentFg,
+    accentSurface: deriveTintedSurface(surface, accent, accentText, isDark ? 0.18 : 0.14),
+    accentBorder: mixHex(surface, accent, isDark ? 0.42 : 0.48),
+    solid,
+    solidFg,
+    selRail: ring,
+    working,
+    workingSurface: deriveTintedSurface(surface, working, working, isDark ? 0.16 : 0.14),
+    workingBorder: mixHex(surface, working, isDark ? 0.4 : 0.46),
+    blocked,
+    blockedSurface: deriveTintedSurface(surface, blocked, blocked, isDark ? 0.16 : 0.16),
+    blockedBorder: mixHex(surface, blocked, isDark ? 0.4 : 0.48),
+    done,
+    doneSurface: deriveTintedSurface(surface, done, done, isDark ? 0.16 : 0.14),
+    doneBorder: mixHex(surface, done, isDark ? 0.4 : 0.46),
+    diffAdd: done,
+    diffDel: error,
+    error,
+    errorFg,
+    errorSurface: deriveTintedSurface(surface, error, error, isDark ? 0.18 : 0.13),
+    errorBorder: mixHex(surface, error, isDark ? 0.42 : 0.45),
+    violet,
+    violetSurface: deriveTintedSurface(surface, violet, violet, isDark ? 0.18 : 0.13),
+    indigo,
+    indigoSurface: deriveTintedSurface(surface, indigo, indigo, isDark ? 0.18 : 0.13),
+    indigoSoft: deriveTintedSurface(surface, indigo, indigo, isDark ? 0.1 : 0.08),
+    indigoBorder: mixHex(surface, indigo, isDark ? 0.4 : 0.45),
+    sleeping: dim,
+    sleepingSurface: mixHex(surface, chrome, 0.65),
+    switchKnob: isDark ? fg : "#ffffff",
+    switchKnobOff: muted,
+  };
 
   _paletteCacheKey = key;
   _paletteCacheObj = out;
@@ -1197,7 +1266,7 @@ export function zedPill(
     violet: { bg: c.violetSurface, fg: c.violet },
   };
   const toneStyle = tones[tone] || tones.neutral;
-  let el = h_flex().flex_none().h(22).px(7).rounded(3).bg(toneStyle.bg).items_center().gap(4);
+  let el = h_flex().flex_none().h(22).px(7).rounded(2).bg(toneStyle.bg).items_center().gap(4);
   if (id) el = el.id(id);
   if (tooltip && id) el = el.tooltip(tooltip);
   if (onClick && id) {
@@ -1484,7 +1553,7 @@ export function zedPopupFrame(
     child: Element;
   }
 ): Element {
-  let el = div().id(id).bg(c.popover);
+  let el = v_flex().id(id).relative().rounded(0).bg(c.popover).border_1().border_color(c.floatEdge).overflow_hidden();
   el = width != null ? el.w(width) : el.w_full();
   return el
     .when(Boolean(onEscape), (x) =>
@@ -1492,7 +1561,8 @@ export function zedPopupFrame(
     )
     .when(Boolean(focusHandle), (x) => x.track_focus(focusHandle!))
     .when(Boolean(onKeyDown), (x) => x.on_key_down(onKeyDown!))
-    .child(child);
+    .child(child)
+    .child(div().absolute().top(0).left(0).right(0).h(1).bg(c.rimTop));
 }
 
 export function zedSwitch(

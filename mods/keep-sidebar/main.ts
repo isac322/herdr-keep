@@ -221,7 +221,10 @@ export default class KeepSidebar extends View {
 
   createSearchInput() {
     this._searchLocale = getActiveLocale();
-    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }));
+    this.search = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder") }), {
+      onFocus: (_e, c2) => c2?.notify?.(),
+      onBlur: (_e, c2) => c2?.notify?.(),
+    });
     this.search.on("change", (_e, c2) => {
       this.searchQuery = this.search.value();
       setUi({ searchQuery: this.searchQuery });
@@ -245,6 +248,8 @@ export default class KeepSidebar extends View {
     try {
       next = trackInputFocus(InputState.new({ placeholder: t("sidebar.searchPlaceholder"), value: prevVal }), {
         initialFocused: wasFocused,
+        onFocus: (_e, c2) => c2?.notify?.(),
+        onBlur: (_e, c2) => c2?.notify?.(),
       });
       next.on("change", (_e, c2) => {
         this.searchQuery = next!.value();
@@ -968,7 +973,16 @@ export default class KeepSidebar extends View {
       : item.projectName || item.space?.name || t("common.project");
 
     const hostBadge = item.machine
-      ? div().px(5).h(17).bg(c.raised).flex().items_center().text_size(10.5).text_color(c.muted).child(item.machine)
+      ? div()
+          .px(5)
+          .h(17)
+          .rounded(2)
+          .bg(c.raised)
+          .flex()
+          .items_center()
+          .text_size(UI.fsMeta)
+          .text_color(c.muted)
+          .child(item.machine)
       : svg(I("device-pill")).w(13).h(13).flex_none().text_color(c.dim);
 
     const snoozeTriggerId = `ra-snz-${item.tabId}`;
@@ -1649,11 +1663,12 @@ export default class KeepSidebar extends View {
                       div()
                         .px(4)
                         .h(16)
+                        .rounded(2)
                         .bg(c.raised)
                         .flex_none()
                         .flex()
                         .items_center()
-                        .text_size(10)
+                        .text_size(UI.fsMeta)
                         .text_color(c.muted)
                         .child(item.machine)
                     )
@@ -2752,7 +2767,8 @@ export default class KeepSidebar extends View {
                   .h(34)
                   .px(10)
                   .gap(7)
-                  .bg("#00000000")
+                  .bg(isInputFocused(this.search, cx) ? c.inputBg : "#00000000")
+                  .when(isInputFocused(this.search, cx), (el) => el.border_b(2).border_color(c.focusBorder))
                   .hover((sh) => sh.bg(c.hover))
                   .items_center()
                   .on_key_down((ev, c2) => {

@@ -391,8 +391,6 @@ export default class KeepSubtabs extends View {
       .gap(0)
       .items_center()
       .bg(c.chrome)
-      .border_b(1)
-      .border_color(c.border)
       .child(mainAnchor)
       .child(div().id("subtabs-anchor-divider").flex_none().w(1).h(16).mx(6).bg(c.borderStrong))
       .child(
@@ -520,7 +518,7 @@ export default class KeepSubtabs extends View {
                                   )
                                   .child(
                                     flexTruncateText(contextText!, {
-                                      size: 11,
+                                      size: UI.fsMeta,
                                       weight: "normal",
                                       color: active ? c.muted : c.dim,
                                       flex: false,
@@ -601,13 +599,11 @@ export default class KeepSubtabs extends View {
                       .flex_none()
                       .h(18)
                       .px(6)
-                      .rounded_full()
+                      .rounded(2)
                       .bg(c.raised)
-                      .border_1()
-                      .border_color(c.border)
                       .flex()
                       .items_center()
-                      .text_size(11)
+                      .text_size(UI.fsMeta)
                       .font_semibold()
                       .text_color(c.muted)
                       .child(`+${ov.estHidden}`)

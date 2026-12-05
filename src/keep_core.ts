@@ -594,6 +594,7 @@ export function toggleAnchoredPopup({
   const overlayId = openOverlay({
     mod,
     kind: "popup",
+    frame: "none",
     width,
     ...(at ? { at } : {}),
     props: { ...props, triggerId },

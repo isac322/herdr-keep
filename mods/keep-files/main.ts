@@ -765,7 +765,6 @@ export default class KeepFiles extends View {
     }
 
     const c = C();
-    const hs = (typeof hostSettings === "function" ? hostSettings() : null) as { font_family?: string } | null;
     const cf = hostCodeFont();
     const headerTitle = this.cwd
       ? this.machine
@@ -1031,7 +1030,7 @@ export default class KeepFiles extends View {
                   .child(
                     flexTruncateText(previewTitle, {
                       childEl: div()
-                        .when(Boolean(hs?.font_family), (el) => (hs?.font_family ? el.font_family(hs.font_family) : el))
+                        .when(Boolean(cf.family), (el) => el.font_family(cf.family!))
                         .text_size(UI.fsSub)
                         .font_semibold()
                         .text_color(this.fileTruncated ? c.blocked : c.fg)
