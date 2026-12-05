@@ -215,6 +215,9 @@ struct PeerStateEntry {
     status: Option<PeerStatusInfo>,
     snapshot: Option<Arc<MachineStateSnapshot>>,
     generation: u64,
+    /// Highest seq of a write this hub relayed an ACK for. It can run ahead of the worker's event
+    /// cursor and outlives worker replacement, so a store restored below it is a new history.
+    acked_seq: i64,
 }
 
 struct PeerConnection {
@@ -616,6 +619,11 @@ impl Hub {
             let mut res = exchange_peer_request(&req_tx, req_id, fwd, wait_timeout).await?;
 
             stamp_forwarded_response(&mut res, &alias);
+            if let Some(seq) = res.get("seq").and_then(|x| x.as_i64()) {
+                if let Some(entry) = self.peers_state.write().await.get_mut(remote_cid) {
+                    entry.acked_seq = entry.acked_seq.max(seq);
+                }
+            }
             Ok(res)
         }
         .instrument(span)
@@ -4091,6 +4099,8 @@ async fn run_ssh_peer_loop(
         // Hydrate via state.snapshot or sync.since
         let mut sync_req_seq: u64 = 1;
         let mut active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+        // Read before each sync request, so every ACK it holds was committed before that read.
+        let mut sync_acked = peer_acked_seq(&hub, &core_id).await;
         let init_req = if last_seq > 0 {
             json!({ "type": "req", "id": active_sync_req_id, "method": "sync.since", "params": { "after_seq": last_seq } })
         } else {
@@ -4188,7 +4198,7 @@ async fn run_ssh_peer_loop(
                                 if let Some(snap_val) = snap_opt {
                                     match serde_json::from_value::<MachineStateSnapshot>(snap_val.clone()) {
                                         Ok(mut ms) => {
-                                            ms.history = Some(history.fresh_read(last_seq, ms.head_seq));
+                                            let read_from = last_seq;
                                             last_seq = ms.head_seq;
                                             if ms.live_views.is_empty() && !ms.threads.is_empty() {
                                                 for (tid, tr) in &ms.threads {
@@ -4202,17 +4212,23 @@ async fn run_ssh_peer_loop(
                                                 }
                                             }
                                             stamp_machine_alias(&mut ms, &local_alias);
-                                            {
-                                                let mut pstate = hub.peers_state.write().await;
-                                                let entry = pstate.entry(core_id.clone()).or_default();
-                                                if entry.generation <= generation {
-                                                    entry.snapshot = Some(Arc::new(ms.clone()));
-                                                    if let Some(ref mut st) = entry.status {
-                                                        st.head_seq = last_seq;
-                                                    }
+                                            // Tag, cache and publish under one generation check: a
+                                            // retired worker must not broadcast over its replacement.
+                                            let mut pstate = hub.peers_state.write().await;
+                                            let entry = pstate.entry(core_id.clone()).or_default();
+                                            if entry.generation <= generation {
+                                                let epoch = history.epoch;
+                                                ms.history = Some(history.fresh_read(read_from, ms.head_seq, sync_acked));
+                                                if history.epoch != epoch {
+                                                    // ACKs of the old history do not bound the new one.
+                                                    entry.acked_seq = entry.acked_seq.min(ms.head_seq);
                                                 }
+                                                entry.snapshot = Some(Arc::new(ms.clone()));
+                                                if let Some(ref mut st) = entry.status {
+                                                    st.head_seq = last_seq;
+                                                }
+                                                let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: ms });
                                             }
-                                            let _ = hub.events.send(DomainEvent::StateSnapshot { core_id: core_id.clone(), snapshot: ms });
                                         }
                                         Err(e) => {
                                             tracing::warn!(peer = %core_id, error = %e, "failed to parse remote snapshot; resetting sync");
@@ -4222,9 +4238,14 @@ async fn run_ssh_peer_loop(
                                         }
                                     }
                                 } else if res.get("mode").and_then(|x| x.as_str()) == Some("delta") {
-                                    if let Some(hseq) = res.get("head_seq").and_then(|x| x.as_i64()) {
-                                        last_seq = last_seq.max(hseq);
+                                    let hseq = res.get("head_seq").and_then(|x| x.as_i64()).unwrap_or(last_seq);
+                                    if history.delta_rewinds(last_seq, hseq, sync_acked) {
+                                        tracing::warn!(peer = %core_id, head_seq = hseq, "peer store is behind a write it acknowledged; forcing a full read");
+                                        history.note_cursor(last_seq.max(sync_acked));
+                                        last_seq = 0;
+                                        break;
                                     }
+                                    last_seq = last_seq.max(hseq);
                                     if let Some(arr) = res.get("events").and_then(|x| x.as_array()) {
                                         for ev_val in arr {
                                             if let Some(seq) = ev_val.get("seq").and_then(|x| x.as_i64()) {
@@ -4352,6 +4373,7 @@ async fn run_ssh_peer_loop(
                                     synced_initial = false;
                                     sync_req_seq = sync_req_seq.wrapping_add(1);
                                     active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+                                    sync_acked = peer_acked_seq(&hub, &core_id).await;
                                     sync_started_at = Some(tokio::time::Instant::now());
                                     sync_timeout_sleep.as_mut().reset(tokio::time::Instant::now() + PEER_SYNC_TIMEOUT);
                                     let catchup_req = json!({
@@ -4426,6 +4448,7 @@ async fn run_ssh_peer_loop(
                             live_flush_armed = false;
                             sync_req_seq = sync_req_seq.wrapping_add(1);
                             active_sync_req_id = format!("sync-init-{}", sync_req_seq);
+                            sync_acked = peer_acked_seq(&hub, &core_id).await;
                             sync_started_at = Some(tokio::time::Instant::now());
                             sync_timeout_sleep.as_mut().reset(tokio::time::Instant::now() + PEER_SYNC_TIMEOUT);
                             let reset_req = json!({
@@ -4538,16 +4561,36 @@ impl PeerHistory {
         self.observed = self.observed.max(last_seq);
     }
 
+    /// Lowest head this history can have: everything seen, or acknowledged to clients.
+    fn floor(&self, last_seq: i64, acked: i64) -> i64 {
+        self.observed.max(last_seq).max(acked)
+    }
+
     /// A sync read of the peer's whole store. Events that arrive during the sync are buffered
-    /// and do not move `last_seq`, so everything already seen was committed before this read: a
-    /// lower head means the store started over (restored), which starts a new history.
-    fn fresh_read(&mut self, last_seq: i64, head_seq: i64) -> String {
-        if head_seq < self.observed.max(last_seq) {
+    /// and do not move `last_seq`, and `acked` was read before the request, so everything below
+    /// the floor was committed before this read: a lower head means the store started over
+    /// (restored), which starts a new history.
+    fn fresh_read(&mut self, last_seq: i64, head_seq: i64, acked: i64) -> String {
+        if head_seq < self.floor(last_seq, acked) {
             self.epoch = next_peer_history();
         }
         self.observed = head_seq;
         peer_history_token(self.epoch)
     }
+
+    /// A delta read whose head is below the floor came from a restored store; it cannot
+    /// continue this history and needs a full read.
+    fn delta_rewinds(&self, last_seq: i64, head_seq: i64, acked: i64) -> bool {
+        head_seq < self.floor(last_seq, acked)
+    }
+}
+
+async fn peer_acked_seq(hub: &Hub, core_id: &str) -> i64 {
+    hub.peers_state
+        .read()
+        .await
+        .get(core_id)
+        .map_or(0, |e| e.acked_seq)
 }
 
 /// The boot part changes when the hub restarts; its first read follows every write it had
@@ -4636,30 +4679,30 @@ mod tests {
     #[test]
     fn peer_history_names_a_new_history_only_when_the_store_starts_over() {
         let mut h = PeerHistory::default();
-        let first = h.fresh_read(0, 1000);
+        let first = h.fresh_read(0, 1000, 0);
         // Same history: a later read and a reconnect read at or above what was seen.
-        assert_eq!(h.fresh_read(1000, 1000), first);
-        assert_eq!(h.fresh_read(1000, 1200), first);
+        assert_eq!(h.fresh_read(1000, 1000, 0), first);
+        assert_eq!(h.fresh_read(1000, 1200, 0), first);
         // A store restored below what the hub had seen starts a new history.
-        let restored = h.fresh_read(1200, 1);
+        let restored = h.fresh_read(1200, 1, 0);
         assert_ne!(restored, first);
-        assert_eq!(h.fresh_read(1, 5), restored);
+        assert_eq!(h.fresh_read(1, 5, 0), restored);
     }
 
     #[test]
     fn peer_history_survives_cursor_resets() {
         let mut h = PeerHistory::default();
-        let first = h.fresh_read(0, 10);
+        let first = h.fresh_read(0, 10, 0);
         // Events moved the cursor to 900, then a sync timeout reset it to 0 to force a full read.
         h.note_cursor(900);
         assert_eq!(
-            h.fresh_read(0, 950),
+            h.fresh_read(0, 950, 0),
             first,
             "a full read above the old cursor is the same history"
         );
         h.note_cursor(990);
         assert_ne!(
-            h.fresh_read(0, 3),
+            h.fresh_read(0, 3, 0),
             first,
             "a full read below the old cursor is a new history"
         );
@@ -4670,13 +4713,37 @@ mod tests {
         // The old worker named a history and the client keeps an ACK under it. A replacement
         // worker reading a restored store must not hand out that same token again.
         let mut old = PeerHistory::default();
-        let old_token = old.fresh_read(0, 1000);
+        let old_token = old.fresh_read(0, 1000, 0);
         let mut replacement = PeerHistory::default();
-        assert_ne!(replacement.fresh_read(0, 1), old_token);
+        assert_ne!(replacement.fresh_read(0, 1, 0), old_token);
         // A restart inside the old worker also gets a token neither worker used before.
-        let restored = old.fresh_read(1000, 1);
+        let restored = old.fresh_read(1000, 1, 0);
         assert_ne!(restored, old_token);
-        assert_ne!(restored, replacement.fresh_read(1, 1));
+        assert_ne!(restored, replacement.fresh_read(1, 1, 0));
+    }
+
+    #[test]
+    fn peer_restored_below_an_acked_write_is_a_new_history() {
+        // The client holds ACK 1000 while the event cursor is still 900; the peer restores to 950.
+        let mut h = PeerHistory::default();
+        let first = h.fresh_read(0, 900, 0);
+        assert!(
+            h.delta_rewinds(900, 950, 1000),
+            "a delta below the ACK needs a full read"
+        );
+        assert!(
+            !h.delta_rewinds(900, 1000, 1000),
+            "a delta that reaches the ACK continues the history"
+        );
+        assert_ne!(
+            h.fresh_read(0, 950, 1000),
+            first,
+            "a full read below the ACK is a new history"
+        );
+        // An ACK that ran ahead of the cursor in the same history keeps the token.
+        let mut same = PeerHistory::default();
+        let token = same.fresh_read(0, 900, 0);
+        assert_eq!(same.fresh_read(900, 1000, 1000), token);
     }
 
     #[cfg(unix)]
@@ -6748,6 +6815,7 @@ mod tests {
                         ..Default::default()
                     })),
                     generation: 1,
+                    acked_seq: 0,
                 },
             );
         }
@@ -6902,6 +6970,7 @@ mod tests {
                         ..Default::default()
                     })),
                     generation: 1,
+                    acked_seq: 0,
                 },
             );
             pstate.insert(
@@ -6927,6 +6996,7 @@ mod tests {
                         ..Default::default()
                     })),
                     generation: 1,
+                    acked_seq: 0,
                 },
             );
         }
