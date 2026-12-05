@@ -38,9 +38,8 @@ const SLOW_RETRY_INCOMPATIBLE_MS = 15000;
 const MIN_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 10000;
 const DEFAULT_RPC_TIMEOUT_MS = 15000;
-// Reads the daemon can run twice with no effect. Only these are sent again after a write() that may have
-// delivered the frame; anything else (thread, project, settings, fs.clone, cleanup, prepare_thread, ...)
-// is left delivery-unknown for the caller to reconcile.
+// Reads the daemon can run twice with no effect. Only these are sent again after a closed socket; any
+// other request fails, with `notSent` when its frame never reached write(), and the caller decides.
 const IDEMPOTENT_RPC_METHODS = new Set([
   "protocol.describe",
   "state.snapshot",
@@ -1571,9 +1570,8 @@ export class KeepClient {
               this._notifyPendingWaiters();
               if (isClosedSocketError(err)) {
                 this._invalidateBrokenSocket(ws, err);
-                // A frame that never reached write() is resent for any method; one that may have reached the
-                // daemon only for a read. Callers that reconcile on their own pass `_retried: true`.
-                if (!_retried && !this._closed && (!attempt.written || IDEMPOTENT_RPC_METHODS.has(method))) {
+                // Only a read is sent again; a mutation fails here and its caller reports it.
+                if (!_retried && !this._closed && IDEMPOTENT_RPC_METHODS.has(method)) {
                   resolve(this._requestAttempt(method, params, { timeoutMs, _retried: true }, attempt));
                   return;
                 }

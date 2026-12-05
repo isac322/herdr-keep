@@ -1609,9 +1609,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await client.disconnect();
     }
 
-    // Delivery boundary: the client marks a request that never reached write() as notSent; a mutation
-    // (`_retried: true`) is never resent by the client (the caller resends with fresh state); a request
-    // that settles while still queued is never written later.
+    // Delivery boundary: the client marks a request that never reached write() as notSent and never resends
+    // a mutation on its own (the caller reports it); a request that settles while still queued is never
+    // written later.
     {
       const frames = [];
       const releaseHang = [];
@@ -1671,10 +1671,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await client.connect();
 
       // 1. The socket drops while a Settle waits behind an in-flight write.
-      const hung = client.request("hang", {}, { timeoutMs: 60000, _retried: true }).catch((err) => err);
-      const queued = client
-        .request("thread.settle", { tab_id: "queued" }, { timeoutMs: 60000, _retried: true })
-        .catch((err) => err);
+      const hung = client.request("hang", {}, { timeoutMs: 60000 }).catch((err) => err);
+      const queued = client.request("thread.settle", { tab_id: "queued" }, { timeoutMs: 60000 }).catch((err) => err);
       await new Promise((r) => setTimeout(r, 5));
       client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
       const queuedErr = await queued;
@@ -1684,8 +1682,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.equal(hungErr?.notSent, false, "a request already handed to write() is delivery-unknown");
       assert.equal(frames.filter((f) => f.method === "hang").length, 1, "a written request is never resent");
 
-      // 2. write() itself rejects: the bytes may have reached the daemon, so a mutation is not resent even
-      // without `_retried`, while a read is sent once more.
+      // 2. write() itself rejects: the bytes may have reached the daemon. A mutation is not resent; a read
+      // is sent once more.
       await client.connect();
       const writeErr = await client.request("thread.settle", { tab_id: "write-fails" }).catch((err) => err);
       assert.equal(writeErr?.code, "disconnected");
@@ -1701,10 +1699,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
       // 3. A Settle times out while still queued behind a stalled write: unsent, and never written later.
       await client.connect();
-      const stalled = client.request("hang", {}, { timeoutMs: 60000, _retried: true });
-      const late = await client
-        .request("thread.settle", { tab_id: "late" }, { timeoutMs: 30, _retried: true })
-        .catch((err) => err);
+      const stalled = client.request("hang", {}, { timeoutMs: 60000 });
+      const late = await client.request("thread.settle", { tab_id: "late" }, { timeoutMs: 30 }).catch((err) => err);
       assert.equal(late?.code, "timeout");
       assert.equal(late?.notSent, true, "a request that timed out before write() is unsent");
       while (releaseHang.length > 0) releaseHang.shift()();
@@ -4536,91 +4532,51 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "peer.status connected does not resend a handed-off failure"
     );
 
-    // A Settle that never left the client (socket closed before write) is queued again and commits on the
-    // next flush; a second local failure drops it with "Not sent".
-    for (const failures of [1, 2]) {
-      coreOutbox.clearToast();
-      failMode = "ok";
-      seenMethods.length = 0;
-      const daemon = coreOutbox.getDaemonClient();
-      const realRequest = daemon.request;
-      let left = failures;
-      daemon.request = function (method, params, opts) {
-        if (method === "thread.settle" && left > 0) {
-          left--;
-          const err = new Error("Socket replaced");
-          err.code = "disconnected";
-          err.notSent = true;
-          return Promise.reject(err);
-        }
-        return realRequest.call(this, method, params, opts);
-      };
-      try {
-        host.shared.set("keep.rpcOutbox", [
-          {
-            id: `ob-unsent-${failures}`,
-            createdAt: Date.now(),
-            method: "thread.settle",
-            params: { tab_id: "tb-k", settled: true },
-            threadKey: "tb-k",
-            patch: { settled: true },
-            dedupeKey: null,
-            projectKey: null,
-            projectPatch: null,
-            projectRemove: false,
-          },
-        ]);
-        await coreOutbox.flushDaemonRpcOutbox();
-        await new Promise((r) => setTimeout(r, 30));
-      } finally {
-        daemon.request = realRequest;
-      }
-      const sent = seenMethods.filter((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-k").length;
-      assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "the unsent entry leaves the outbox");
-      if (failures === 1) {
-        assert.equal(sent, 1, "one local unsent failure is resent once and commits");
-        assert.equal(coreOutbox.getState().ui.toast, null, "a resent Settle shows no toast");
-      } else {
-        assert.equal(sent, 0, "a second local unsent failure is not resent again");
-        assert.equal(coreOutbox.getState().ui.toast?.message, "Not sent", "the second failure shows Not sent");
-      }
-    }
-
-    // A settings write is never resent on its own: its values were captured when it was queued, and the
-    // daemon can hold newer settings after a reconnect. Covers a composed override map and a whole rule.
+    // A mutation whose frame never left the client is reported "Not sent" and never sent again on its own:
+    // a replay would carry intent captured at the click (the children a Stop & settle confirmed, a Snooze
+    // deadline, settings values, a composed override map) into a state that may have moved on.
     const overrideDelta = { "proj-k": { mode: "off" } };
-    for (const [label, patch, projectOverrideDelta] of [
-      ["override map", { projectCleanupOverrides: overrideDelta }, overrideDelta],
-      ["worktreeCleanup rule", { worktreeCleanup: { mode: "custom", days: 14 } }, null],
+    for (const [label, method, params, threadKey, projectOverrideDelta] of [
+      ["Settle", "thread.settle", { tab_id: "tb-k", settled: true }, "tb-k", null],
+      ["Stop & settle", "thread.settle", { tab_id: "tb-k", settled: true, cascade: "kill_children" }, "tb-k", null],
+      ["Snooze", "thread.snooze", { tab_id: "tb-k", until_ms: Date.now() + 60_000 }, "tb-k", null],
+      [
+        "worktreeCleanup rule",
+        "settings.update",
+        { patch: { worktreeCleanup: { mode: "custom", days: 14 } } },
+        null,
+        null,
+      ],
+      ["override map", "settings.update", { patch: { projectCleanupOverrides: overrideDelta } }, null, overrideDelta],
     ]) {
       coreOutbox.clearToast();
       const daemon = coreOutbox.getDaemonClient();
       const realRequest = daemon.request;
-      let settingsSends = 0;
-      daemon.request = function (method, params, opts) {
-        if (method === "settings.update") {
-          settingsSends++;
+      let sends = 0;
+      daemon.request = function (m, p, opts) {
+        if (m === method) {
+          sends++;
           const err = new Error("Socket replaced");
           err.code = "disconnected";
           err.notSent = true;
           return Promise.reject(err);
         }
-        return realRequest.call(this, method, params, opts);
+        return realRequest.call(this, m, p, opts);
       };
       try {
         host.shared.set("keep.rpcOutbox", [
           {
-            id: "ob-settings",
+            id: "ob-unsent",
             createdAt: Date.now(),
-            method: "settings.update",
-            params: { patch },
-            threadKey: null,
+            method,
+            params,
+            threadKey,
             patch: null,
             dedupeKey: null,
             projectKey: null,
             projectPatch: null,
             projectRemove: false,
-            projectOverrideDelta,
+            ...(projectOverrideDelta ? { projectOverrideDelta } : {}),
           },
         ]);
         await coreOutbox.flushDaemonRpcOutbox();
@@ -4628,7 +4584,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       } finally {
         daemon.request = realRequest;
       }
-      assert.equal(settingsSends, 1, `an unsent ${label} is not resent automatically`);
+      assert.equal(sends, 1, `an unsent ${label} is not resent automatically`);
       assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, `the unsent ${label} leaves the outbox`);
       assert.equal(coreOutbox.getState().ui.toast?.message, "Not sent", `the unsent ${label} shows Not sent`);
     }
