@@ -13,6 +13,8 @@ import {
   zedDlgFoot,
   AsyncLoader,
   normalizeKey,
+  trackInputFocus,
+  isInputFocused,
   flexTruncateText,
   scheduleSafeTimer,
 } from "./keep_core.ts";
@@ -76,8 +78,14 @@ export class FolderBrowserController {
     this.error = null;
     this.showHidden = false;
     this._loader = new AsyncLoader({ view: this as unknown as { notify?: () => void } & Record<string, any> });
-    this.pathInput = InputState.new({ placeholder: t("browser.pathPlaceholder") });
-    this.filterInput = InputState.new({ placeholder: t("browser.filterPlaceholder") });
+    this.pathInput = trackInputFocus(InputState.new({ placeholder: t("browser.pathPlaceholder") }), {
+      onFocus: (_e, c2) => c2?.notify?.(),
+      onBlur: (_e, c2) => c2?.notify?.(),
+    });
+    this.filterInput = trackInputFocus(InputState.new({ placeholder: t("browser.filterPlaceholder") }), {
+      onFocus: (_e, c2) => c2?.notify?.(),
+      onBlur: (_e, c2) => c2?.notify?.(),
+    });
     this.filterInput.on("change", (_e, c2) => {
       if (this._settingFilter || this._closed) return;
       this.filterQuery = this.filterInput.value();
@@ -259,7 +267,7 @@ export class FolderBrowserController {
       onCancel?: (cx: KeepCx) => void;
       onSelect?: (cwd: string, cx: KeepCx) => void;
     },
-    _cx: KeepCx
+    cx: KeepCx
   ): Element {
     const loadingHostLabel = this.machine || t("browser.localShort");
     const totalTxt = this.partial ? `${this.total}+` : String(this.total);
@@ -321,7 +329,16 @@ export class FolderBrowserController {
                 },
               })
             )
-            .child(Input.new(this.pathInput).flex_1().min_w(0).px(8).text_size(UI.fsControl).text_color(c.fg))
+            .child(
+              Input.new(this.pathInput)
+                .flex_1()
+                .min_w(0)
+                .px(8)
+                .bg(isInputFocused(this.pathInput, cx) ? c.inputBg : "#00000000")
+                .when(isInputFocused(this.pathInput, cx), (el) => el.border_b(2).border_color(c.focusBorder))
+                .text_size(UI.fsControl)
+                .text_color(c.fg)
+            )
             .child(
               zedBtn(c, {
                 id: "fb-go",
@@ -382,7 +399,8 @@ export class FolderBrowserController {
             .h(32)
             .px(10)
             .gap(6)
-            .bg(c.raised)
+            .bg(c.inputBg)
+            .when(isInputFocused(this.filterInput, cx), (el) => el.border_b(2).border_color(c.focusBorder))
             .items_center()
             .on_key_down((ev, c2) => {
               const nk = normalizeKey(ev);

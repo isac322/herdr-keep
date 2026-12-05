@@ -24,6 +24,8 @@ import {
   bindPopupEscapeKey,
   createViewScope,
   normalizeKey,
+  trackInputFocus,
+  isInputFocused,
   flexTruncateText,
 } from "../../src/keep_core.ts";
 
@@ -40,7 +42,11 @@ export default class KeepSnooze extends View {
     bindPopupEscapeKey(cx);
     this.customText = "45m";
     this.invalid = false;
-    this.input = InputState.new({ placeholder: t("snooze.placeholder"), value: "45m" });
+    this.input = trackInputFocus(InputState.new({ placeholder: t("snooze.placeholder"), value: "45m" }), {
+      initialFocused: true,
+      onFocus: (_e, c2) => c2?.notify?.(),
+      onBlur: (_e, c2) => c2?.notify?.(),
+    });
     this.input.on("change", (_e, c2) => {
       this.customText = this.input.value();
       this.invalid = false;
@@ -105,7 +111,7 @@ export default class KeepSnooze extends View {
     }
   }
 
-  render(_cx: Context): Element {
+  render(cx: Context): Element {
     const c = C();
     const s = getSettings();
     const st = getState();
@@ -134,7 +140,10 @@ export default class KeepSnooze extends View {
             .h(34)
             .p(0)
             .gap(0)
-            .bg(this.invalid ? c.errorSurface : c.chrome)
+            .bg(this.invalid ? c.errorSurface : c.inputBg)
+            .when(this.invalid || isInputFocused(this.input, cx), (el) =>
+              el.border_b(2).border_color(this.invalid ? c.error : c.focusBorder)
+            )
             .items_center()
             .child(
               h_flex()

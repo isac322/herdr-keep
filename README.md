@@ -1,6 +1,6 @@
 # herdr-keep
 
-Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-WebSocket SDK (`KeepClient`), light/dark themes, session hooks, and 19 workspace mods (`keep-*`) for [Herdr](https://herdr.dev) (`0.1.17+`) across **macOS and Linux** (plus best-effort **Windows `x86_64`** support with lower maintenance priority).
+Persistent workspace state daemon (`herdr-keepd`), schema-versioned single-WebSocket SDK (`KeepClient`), light/dark themes, session hooks, and 20 workspace mods (`keep-*`) for [Herdr](https://herdr.dev) (`0.1.17+`) across **macOS and Linux** (plus best-effort **Windows `x86_64`** support with lower maintenance priority).
 
 ## Install with an Agent (Recommended)
 

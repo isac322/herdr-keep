@@ -30,6 +30,8 @@ import {
   createViewScope,
   AsyncLoader,
   normalizeKey,
+  trackInputFocus,
+  isInputFocused,
   flexTruncateText,
   t,
 } from "../../src/keep_core.ts";
@@ -114,7 +116,11 @@ export default class KeepNewProject extends View {
       else c2.spawn(runNav);
     });
 
-    this.queryInput = InputState.new({ placeholder: t("newProject.searchPlaceholder") });
+    this.queryInput = trackInputFocus(InputState.new({ placeholder: t("newProject.searchPlaceholder") }), {
+      initialFocused: !this.browsing,
+      onFocus: (_e, c2) => c2?.notify?.(),
+      onBlur: (_e, c2) => c2?.notify?.(),
+    });
     this.queryInput.on("change", (_e, c2) => {
       this.query = this.queryInput.value();
       this.selectedIdx = 0;
@@ -556,7 +562,8 @@ export default class KeepNewProject extends View {
             .h(36)
             .p(0)
             .gap(0)
-            .bg(c.raised)
+            .bg(c.inputBg)
+            .when(isInputFocused(this.queryInput, cx), (el) => el.border_b(2).border_color(c.focusBorder))
             .items_center()
             .child(
               h_flex()
@@ -757,21 +764,14 @@ export default class KeepNewProject extends View {
                   div()
                     .w(14)
                     .h(14)
-                    .rounded(3)
+                    .rounded(0)
                     .border_1()
-                    .border_color(this.openTabNow ? c.accent : c.border)
+                    .border_color(this.openTabNow ? c.accent : c.borderStrong)
                     .bg(this.openTabNow ? c.accent : "#00000000")
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(this.openTabNow, (e2) =>
-                      e2.child(
-                        svg(I("check"))
-                          .w(10)
-                          .h(10)
-                          .text_color(c.solidFg || c.fg)
-                      )
-                    )
+                    .when(this.openTabNow, (e2) => e2.child(svg(I("check")).w(10).h(10).text_color(c.accentFg)))
                 )
                 .child(
                   div()

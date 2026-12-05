@@ -52,6 +52,7 @@ import {
   normalizeKey,
   trackInputFocus,
   setInputFocusTracked,
+  isInputFocused,
   anyInputFocused,
   flexTruncateText,
 } from "../../src/keep_core.ts";
@@ -99,7 +100,10 @@ export default class KeepContextMenu extends View {
     this.handle = cx.focus_handle();
     const p = props();
     if (p?.mode === "project") {
-      this.renameInput = trackInputFocus(InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") }));
+      this.renameInput = trackInputFocus(InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") }), {
+        onFocus: (_e, c2) => c2?.notify?.(),
+        onBlur: (_e, c2) => c2?.notify?.(),
+      });
       this._settingRename = true;
       this.renameInput.set_value(p.projectName || "");
       this._settingRename = false;
@@ -418,7 +422,7 @@ export default class KeepContextMenu extends View {
     });
   }
 
-  renderProjectMenu(c: ThemePalette, p: Record<string, any>, _cx: Context): Element {
+  renderProjectMenu(c: ThemePalette, p: Record<string, any>, cx: Context): Element {
     const st = getState();
     const persisted = (p.projectKey && st.projects?.[p.projectKey]) || null;
     const curName = persisted?.name || p.projectName || t("common.project");
@@ -615,13 +619,12 @@ export default class KeepContextMenu extends View {
               .py(6)
               .gap(5)
               .bg(c.raised)
-              .border_t(1)
-              .border_color(c.borderSubtle)
               .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("settings.pcSection")))
               .child(
                 h_flex()
                   .w_full()
-                  .gap(4)
+                  .gap(0)
+                  .bg(c.chrome)
                   .children(
                     [
                       { id: "inherit", label: t("settings.pcInherit") },
@@ -629,29 +632,29 @@ export default class KeepContextMenu extends View {
                       { id: "custom", label: t("settings.pcCustom") },
                     ].map((opt) => {
                       const active = curOvMode === opt.id;
-                      return div()
+                      const cell = div()
                         .id(`cm-proj-cl-${opt.id}`)
                         .flex_1()
-                        .h(22)
+                        .h(24)
                         .px(6)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(active ? c.selected : c.chrome)
-                        .border_1()
-                        .border_color(active ? c.accent : c.borderSubtle)
+                        .bg(active ? c.selected : "#00000000")
                         .cursor_pointer()
                         .hover((sh) => {
-                          if (!active) sh.bg(c.hover);
+                          if (!active) sh.bg(c.hover).text_color(c.fg);
                         })
                         .on_click((_e, c2) => setProjCleanupMode(opt.id, c2))
                         .child(
                           div()
                             .text_size(UI.fsMeta)
-                            .font_medium()
                             .text_color(active ? c.fg : c.muted)
+                            .when(active, (l) => l.font_semibold())
+                            .when(!active, (l) => l.font_medium())
                             .child(opt.label)
                         );
+                      return cell;
                     })
                   )
               )
@@ -671,7 +674,8 @@ export default class KeepContextMenu extends View {
                   .h(28)
                   .p(0)
                   .gap(0)
-                  .bg(c.chrome)
+                  .bg(c.inputBg)
+                  .when(isInputFocused(this.renameInput, cx), (b) => b.border_b(2).border_color(c.focusBorder))
                   .items_center()
                   .child(
                     div()
@@ -783,9 +787,9 @@ export default class KeepContextMenu extends View {
                   .h(28)
                   .p(0)
                   .gap(0)
-                  .bg(c.chrome)
-                  .border_1()
-                  .border_color(c.accent)
+                  .bg(c.inputBg)
+                  .border_b(2)
+                  .border_color(c.focusBorder)
                   .items_center()
                   .child(
                     div()

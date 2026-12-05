@@ -115,8 +115,8 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 ## Built from
 
 - **Layout & Themes**: `layouts/keep.json`, `themes/keep.json`, `themes/keep-light.json`, `manifest.json`.
-- **Mods (19 total)**:
-  - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-subtabs`, `keep-banner`, `keep-toast`, `keep-dormant` (`focusable: true`), `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`, plus shipped `pane` mod inside `active-tab`.
+- **Mods (20 total)**:
+  - Embedded layout blocks: `keep-side-head`, `keep-sidebar`, `keep-header`, `keep-subtabs`, `keep-banner`, `keep-toast`, `keep-dormant` (`focusable: true`), `keep-pane`, `keep-panel-head`, `keep-diff`, `keep-files`, `keep-details`.
   - Popups/dialogs: `keep-snooze`, `keep-project-filter`, `keep-context-menu`, `keep-new-thread`, `keep-new-project`, `keep-settings`, `keep-prs`, `keep-confirm`.
 - **Shared TypeScript SDK & Localization**: `src/keep_client.ts` (`KeepClient` WS client, strict Frame-1 `hello`/`welcome` schema negotiation pinned to `CLIENT_SCHEMA_VERSION = 2`), `src/keep_core.ts`, `src/keep_i18n.ts` (EN/KO), `src/keep_folder_browser.ts`, `src/icons/`.
 - **Sidecar Daemon & Hooks**: `server/` (`herdr-keepd` Rust binary, SQLite WAL `state.db`, `git_pr`/`fs_api`/`reconciler`/`scheduler`/`sessions` workers, `hub.rs` SSH peer manager), `agent-hooks/claude-plugin/`, `config/programs.keep.json`, `config/keys.{macos,linux}.json`, `bin/herdr-hook-json.sh`.
@@ -131,7 +131,7 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 
 ## Done when
 
-1. `herdr-app check` passes cleanly across all 19 `keep-*` mods.
+1. `herdr-app check` passes cleanly across all 20 `keep-*` mods.
 2. `herdr-keepd status --json` prints `"running": true` with `"schema_range": {"min": 1, "max": 2}`.
 3. Switching layout with `herdr-app do layout.switch --name keep` (or `Ctrl+Shift+L` → `keep`) renders sidebar, header, and terminal panes without errors; `Ctrl+Shift+L` returns cleanly to any prior layout.
 4. Any connected remote hosts appear in **Settings → Machines** with `connected` status (or `keepd not installed` if `--daemon-only` has not been run on that remote yet).

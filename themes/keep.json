@@ -37,6 +37,7 @@
     "accent": "#2563eb",
     "accent_text": "#60a5fa",
     "accent_foreground": "#ffffff",
+    "ring": "#3b82f6",
     "solid": "#f3f4f6",
     "solid_foreground": "#08090b",
     "working": "#38bdf8",

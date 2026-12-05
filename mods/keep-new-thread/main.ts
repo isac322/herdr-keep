@@ -110,7 +110,10 @@ export default class KeepNewThread extends View {
       curSpace,
     });
 
-    this.searchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.searchPlaceholder") }));
+    this.searchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.searchPlaceholder") }), {
+      onFocus: (_e, c2) => c2?.notify?.(),
+      onBlur: (_e, c2) => c2?.notify?.(),
+    });
     this.searchInput.on("change", (_e, c2) => {
       this.query = this.searchInput.value();
       this.error = null;
@@ -119,7 +122,10 @@ export default class KeepNewThread extends View {
     });
     this.searchInput.on("submit", (_e, c2) => this.triggerSubmit(c2));
 
-    this.branchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.branchPlaceholder") }));
+    this.branchInput = trackInputFocus(InputState.new({ placeholder: t("newThread.branchPlaceholder") }), {
+      onFocus: (_e, c2) => c2?.notify?.(),
+      onBlur: (_e, c2) => c2?.notify?.(),
+    });
     this.branchInput.on("change", (_e, c2) => {
       this.error = null;
       c2?.notify?.();
@@ -387,7 +393,7 @@ export default class KeepNewThread extends View {
     }
   }
 
-  render(_cx: Context): Element {
+  render(cx: Context): Element {
     const c = C();
     const st = getState();
     const filtered = this.getTargetItems();
@@ -488,7 +494,8 @@ export default class KeepNewThread extends View {
                 .w_full()
                 .p(0)
                 .gap(0)
-                .bg(c.chrome)
+                .bg(c.inputBg)
+                .when(isInputFocused(this.searchInput, cx), (el) => el.border_b(2).border_color(c.focusBorder))
                 .items_center()
                 .child(
                   h_flex()
@@ -780,7 +787,10 @@ export default class KeepNewThread extends View {
                             .min_w(0)
                             .h(22)
                             .px(6)
-                            .bg(c.chrome)
+                            .bg(c.inputBg)
+                            .when(isInputFocused(this.branchInput, cx), (el) =>
+                              el.border_b(2).border_color(c.focusBorder)
+                            )
                             .text_size(UI.fsSub)
                             .text_color(c.fg)
                         )
