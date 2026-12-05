@@ -38,6 +38,8 @@ import {
   isInputFocused,
   anyInputFocused,
   flexTruncateText,
+  isKeepLayoutActive,
+  renderKeepLayoutRequiredDialog,
   t,
 } from "../../src/keep_core.ts";
 
@@ -53,6 +55,7 @@ type NewThreadTargetItem = ProjectMeta & {
 
 export default class KeepNewThread extends View {
   _closed!: boolean;
+  _keepLayoutRequired!: boolean;
   _scope!: ViewScope | null;
   _submitting!: boolean;
   _seedGen!: number;
@@ -76,6 +79,15 @@ export default class KeepNewThread extends View {
   handle!: FocusHandle;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
+    this._closed = false;
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      this._scope = null;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
+    this._keepLayoutRequired = false;
     this._scope = createViewScope(this, cx);
     this._submitting = false;
     this._seedGen = 0;
@@ -145,6 +157,7 @@ export default class KeepNewThread extends View {
   }
 
   close(): void {
+    this._closed = true;
     this._scope?.close();
     this._scope = null;
     this.searchInput?.release();
@@ -168,6 +181,7 @@ export default class KeepNewThread extends View {
       curSpace?: SpaceInfo | null;
     } = {}
   ): void {
+    this._branchGen++;
     const isScr = Boolean(forceScratch || !proj || proj.isScratch || proj.key === SCRATCH_PROJECT_KEY);
     this.isScratch = isScr;
     this.selectedProjKey = isScr || !proj ? SCRATCH_PROJECT_KEY : proj.key;
@@ -191,13 +205,20 @@ export default class KeepNewThread extends View {
   }
 
   refreshAsync(_cx: KeepCx | null): void {
-    if (checking()) return;
+    if (checking() || !isKeepLayoutActive()) return;
     const gen = ++this._seedGen;
     this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
       if (!this.isScratch) {
         await this.checkFolderGit();
-        if (isClosed() || gen !== this._seedGen) return;
+        if (isClosed() || gen !== this._seedGen || !isKeepLayoutActive()) {
+          if (!isClosed() && !isKeepLayoutActive()) this._keepLayoutRequired = true;
+          return;
+        }
         c2.notify();
+      }
+      if (!isKeepLayoutActive()) {
+        if (!isClosed()) this._keepLayoutRequired = true;
+        return;
       }
       const st = getState();
       const uncachedRepos = getAllProjects(st).filter(
@@ -213,7 +234,10 @@ export default class KeepNewThread extends View {
         this.refreshAgents(),
         ...uncachedRepos.slice(0, 8).map((pr) => refreshGitInfo(pr.folder, pr.machine ?? null).catch(() => null)),
       ]);
-      if (isClosed() || gen !== this._seedGen) return;
+      if (isClosed() || gen !== this._seedGen || !isKeepLayoutActive()) {
+        if (!isClosed() && !isKeepLayoutActive()) this._keepLayoutRequired = true;
+        return;
+      }
       c2.notify();
     });
   }
@@ -244,6 +268,7 @@ export default class KeepNewThread extends View {
 
   async checkFolderGit(): Promise<void> {
     if (this.isScratch) {
+      this._branchGen++;
       this.isGit = false;
       this.branches = [];
       this.branchesLoading = false;
@@ -251,13 +276,25 @@ export default class KeepNewThread extends View {
     }
     const raw = (this.folder || "").trim();
     if (!raw) {
+      this._branchGen++;
       this.isGit = false;
       this.branches = [];
       this.branchesLoading = false;
       return;
     }
-    const expanded = await expandMachinePath(raw, this.machine).catch(() => raw);
-    const gi = await refreshGitInfo(expanded, this.machine).catch(() => null);
+    const bGen = ++this._branchGen;
+    const targetMachine = this.machine ?? null;
+    const isStale = () =>
+      this._closed ||
+      bGen !== this._branchGen ||
+      (this.machine ?? null) !== targetMachine ||
+      (this.folder || "").trim() !== raw ||
+      !isKeepLayoutActive();
+    if (isStale()) return;
+    const expanded = await expandMachinePath(raw, targetMachine).catch(() => raw);
+    if (isStale()) return;
+    const gi = await refreshGitInfo(expanded, targetMachine).catch(() => null);
+    if (isStale()) return;
     this.isGit = Boolean(gi?.isGit);
     if (!this.isGit) {
       this.worktreeMode = "local";
@@ -265,10 +302,9 @@ export default class KeepNewThread extends View {
       this.branchesLoading = false;
       return;
     }
-    const bGen = ++this._branchGen;
     this.branchesLoading = true;
-    const brRes = await listMachineBranches(expanded, this.machine).catch(() => null);
-    if (this._closed || bGen !== this._branchGen) return;
+    const brRes = await listMachineBranches(expanded, targetMachine).catch(() => null);
+    if (isStale()) return;
     this.branchesLoading = false;
     this.branches = Array.isArray(brRes?.branches) ? brRes.branches : [];
   }
@@ -309,6 +345,7 @@ export default class KeepNewThread extends View {
   ): void {
     if (!item || item.key === this.selectedProjKey) return;
     if (item.isScratch) {
+      this._branchGen++;
       this.isScratch = true;
       this.selectedProjKey = SCRATCH_PROJECT_KEY;
       this.spaceId = null;
@@ -325,6 +362,7 @@ export default class KeepNewThread extends View {
   }
 
   selectMachine(name: string | null, cx: KeepCx): void {
+    this._branchGen++;
     this.machine = name || null;
     this.isScratch = true;
     this.selectedProjKey = SCRATCH_PROJECT_KEY;
@@ -347,6 +385,11 @@ export default class KeepNewThread extends View {
 
   triggerSubmit(cx: KeepCx | null = null): void {
     if (this._submitting || this._closed) return;
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      cx?.notify?.();
+      return;
+    }
     if (this._scope) {
       this._scope.spawn((c2) => this.submit(c2));
     } else {
@@ -355,7 +398,13 @@ export default class KeepNewThread extends View {
   }
 
   async submit(cx: KeepCx | null = null): Promise<void> {
-    if (this._submitting) return;
+    if (this._submitting || !isKeepLayoutActive()) {
+      if (!isKeepLayoutActive()) {
+        this._keepLayoutRequired = true;
+        cx?.notify?.();
+      }
+      return;
+    }
     const filtered = this.getTargetItems();
     if (filtered.length === 0) return;
     const matched = filtered.find((it) => it.key === this.selectedProjKey) || filtered[0];
@@ -376,7 +425,12 @@ export default class KeepNewThread extends View {
         branchName: this.branchInput.value().trim(),
         agentKind: this.agent,
         isScratch: isScr,
+        shouldDispatch: () => !this._closed && isKeepLayoutActive(),
       });
+      if (res && res.aborted) {
+        if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
+        return;
+      }
       if (res && res.ok === false) {
         this.error = res.error || t("daemon.offline");
         return;
@@ -392,6 +446,14 @@ export default class KeepNewThread extends View {
 
   render(cx: Context): Element {
     const c = C();
+    if (this._keepLayoutRequired || !isKeepLayoutActive()) {
+      return renderKeepLayoutRequiredDialog(c, {
+        id: "nt-keep-required",
+        title: t("palette.newThread"),
+        focusHandle: this.handle,
+        onClose: () => closeOverlay(props()?.overlay),
+      });
+    }
     const st = getState();
     const filtered = this.getTargetItems();
     const noMatches = filtered.length === 0;
