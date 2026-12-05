@@ -4355,12 +4355,18 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
       if (
         method === "thread.pin" &&
-        (failMode === "target_offline" || failMode === "legacy_target_offline" || failMode === "write_outcome_unknown")
+        (failMode === "target_offline" ||
+          failMode === "legacy_target_offline" ||
+          failMode === "write_outcome_unknown" ||
+          failMode === "cancelled")
       ) {
         throw Object.assign(new Error("target offline"), {
-          code: failMode === "write_outcome_unknown" ? failMode : "target_offline",
+          code: failMode === "write_outcome_unknown" || failMode === "cancelled" ? failMode : "target_offline",
           details: failMode === "target_offline" ? { not_sent: true } : undefined,
         });
+      }
+      if (method === "thread.delete" && failMode === "delete_lost") {
+        throw Object.assign(new Error("socket closed"), { code: "disconnected" });
       }
       if (method === "settings.update" && failMode === "settings_timeout") {
         throw Object.assign(new Error("Lost settings reply"), { code: "timeout" });
@@ -4580,6 +4586,66 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
     }
 
+    // A replacement override map is never resent on its own: cached settings can be stale after a reconnect.
+    {
+      coreOutbox.clearToast();
+      const daemon = coreOutbox.getDaemonClient();
+      const realRequest = daemon.request;
+      let overrideSends = 0;
+      daemon.request = function (method, params, opts) {
+        if (method === "settings.update") {
+          overrideSends++;
+          const err = new Error("Socket replaced");
+          err.code = "disconnected";
+          err.notSent = true;
+          return Promise.reject(err);
+        }
+        return realRequest.call(this, method, params, opts);
+      };
+      try {
+        const delta = { "proj-k": { mode: "off" } };
+        host.shared.set("keep.rpcOutbox", [
+          {
+            id: "ob-override",
+            createdAt: Date.now(),
+            method: "settings.update",
+            params: { patch: { projectCleanupOverrides: delta } },
+            threadKey: null,
+            patch: null,
+            dedupeKey: null,
+            projectKey: null,
+            projectPatch: null,
+            projectRemove: false,
+            projectOverrideDelta: delta,
+          },
+        ]);
+        await coreOutbox.flushDaemonRpcOutbox();
+        await new Promise((r) => setTimeout(r, 30));
+      } finally {
+        daemon.request = realRequest;
+      }
+      assert.equal(overrideSends, 1, "an unsent override map is not resent automatically");
+      assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "the unsent override map leaves the outbox");
+      assert.equal(coreOutbox.getState().ui.toast?.message, "Not sent", "the unsent override map shows Not sent");
+    }
+
+    // A Delete whose write may have reached the daemon is not repeated locally: no space or tab is closed.
+    {
+      coreOutbox.clearToast();
+      failMode = "delete_lost";
+      host.runs.length = 0;
+      const ok = await coreOutbox.deleteThread("tb-k", true);
+      failMode = "permanent";
+      assert.equal(ok, false, "a possibly delivered Delete is not reported done");
+      assert.equal(
+        host.runs.filter((r) => r.cmd === "space.close" || r.cmd === "tab.close").length,
+        0,
+        "a possibly delivered Delete closes nothing locally"
+      );
+      assert.equal(coreOutbox.getState().ui.toast?.message, coreOutbox.t("toast.resultUnknown"));
+      coreOutbox.clearToast();
+    }
+
     coreOutbox.clearToast();
     failMode = "target_offline";
     host.shared.set("keep.rpcOutbox", [
@@ -4688,7 +4754,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     };
     // An unmarked target_offline (older hub) and write_outcome_unknown (a reply from a replaced
     // peer history) both leave delivery unknown: reconcile, never resend.
-    for (const [pass, mode] of ["legacy_target_offline", "write_outcome_unknown"].entries()) {
+    for (const [pass, mode] of ["legacy_target_offline", "write_outcome_unknown", "cancelled"].entries()) {
       failMode = mode;
       coreOutbox.clearToast();
       for (const [machine, id, seq] of [

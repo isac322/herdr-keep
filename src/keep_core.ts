@@ -2856,6 +2856,8 @@ function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
     err?.code === "timeout" ||
     err?.code === "disconnected" ||
     err?.code === "target_offline" ||
+    // A timer torn down after the frame reached write(): the daemon may have run it.
+    err?.code === "cancelled" ||
     // A peer write whose reply came from a replaced history: it may have run.
     err?.code === "write_outcome_unknown"
   );
@@ -2924,9 +2926,11 @@ async function dispatchOutboxEntry(
   } catch (error) {
     if (!readRpcOutbox().some((item) => item.id === entry.id)) return false;
     const err = error as MutationRpcError | null;
-    if (rpcSocketLostBeforeSend(err) && !queued.resent) {
-      // The daemon never saw it: queue it again, composed from current settings when it is sent. The
-      // next flush sends it now if the socket is back, or after the reconnect.
+    // A replacement override map is composed from cached settings, which can be stale right after a
+    // reconnect, so it is never sent again on its own: it ends as "Not sent".
+    if (rpcSocketLostBeforeSend(err) && !queued.resent && !queued.projectOverrideDelta) {
+      // The daemon never saw it: queue it again. The next flush sends it now if the socket is back, or
+      // after the reconnect.
       setShared(
         OUTBOX_SHARED_KEY,
         readRpcOutbox().map((item) => {
@@ -9031,11 +9035,14 @@ export async function deleteThread(
     }
   } catch (err: any) {
     const code = err?.code || "";
-    const isOffline = !code || code === "daemon_offline" || code === "connect_failed" || code === "disconnected";
-    if (!isOffline) {
+    const offline = code === "daemon_offline" || code === "connect_failed" || code === "disconnected";
+    if (!offline || err?.notSent !== true) {
+      // A delete that may have reached the daemon is not repeated locally: closing the space now could
+      // take a tab opened meanwhile. The snapshot shows whether it ran.
       if (!(typeof checking === "function" && checking())) {
-        showToast(formatDaemonError(err, machine));
+        showToast(offline ? t("toast.resultUnknown") : formatDaemonError(err, machine));
       }
+      if (offline && _daemonSyncOwner) syncSnapshotFromDaemon().catch(() => {});
       return false;
     }
   }
