@@ -1616,10 +1616,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       const frames = [];
       const releaseHang = [];
       let sockCount = 0;
+      let failConnects = 0;
       const client = new clientMod.KeepClient({
         autoReconnect: false,
         readWsConfig: async () => ({ url: "ws://127.0.0.1:4444/ws", token: "tok" }),
         connectSocket: async () => {
+          if (failConnects > 0) {
+            failConnects--;
+            throw new Error("connection reset");
+          }
           const sock = ++sockCount;
           const q = [];
           const w = [];
@@ -1707,6 +1712,23 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       assert.deepEqual(await stalled, { ok: true });
       await new Promise((r) => setTimeout(r, 5));
       assert.equal(settles("late").length, 0, "a settled request is never written after its timeout");
+
+      // 4. The socket is gone and the first reconnect fails: a Settle is unsent and not tried again, a read
+      // gets one more connection.
+      client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
+      failConnects = 1;
+      const reconnectErr = await client.request("thread.settle", { tab_id: "reconnect" }).catch((err) => err);
+      assert.equal(reconnectErr?.notSent, true, "a Settle whose reconnect failed is unsent");
+      assert.equal(settles("reconnect").length, 0, "a Settle is not sent over a second connection attempt");
+      client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
+      failConnects = 1;
+      const statsBefore = frames.filter((f) => f.method === "fs.stat").length;
+      await client.request("fs.stat", { tab_id: "reconnect" });
+      assert.equal(
+        frames.filter((f) => f.method === "fs.stat").length,
+        statsBefore + 1,
+        "a read is sent once over a second connection attempt"
+      );
       await client.disconnect();
     }
 

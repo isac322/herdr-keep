@@ -1462,7 +1462,8 @@ export class KeepClient {
         try {
           await this.connect({ timeoutMs: Math.min(timeoutMs, 10000) });
         } catch (err) {
-          if (!_retried && !this._closed && isClosedSocketError(err)) {
+          // Nothing was sent yet; only a read is tried over one more connection. A mutation fails `notSent`.
+          if (!_retried && !this._closed && IDEMPOTENT_RPC_METHODS.has(method) && isClosedSocketError(err)) {
             if (this._ws === staleWs && !this._connectingGen) {
               await this.disconnect({ keepReconnectFalse: false });
             }
