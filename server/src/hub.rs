@@ -220,6 +220,23 @@ struct PeerStateEntry {
     acked_seq: i64,
 }
 
+impl PeerStateEntry {
+    /// The sequence history of the cached snapshot. A replacement worker's first read always
+    /// installs a new token, so this also tells worker generations apart.
+    fn history(&self) -> Option<&str> {
+        self.snapshot.as_ref().and_then(|s| s.history.as_deref())
+    }
+
+    /// Raises the ACK floor only while the snapshot is still from the history the request was
+    /// sent under. A reply that resumes after a newer read installed another history belongs to
+    /// the old store, so it must not raise the new history's floor.
+    fn record_ack(&mut self, sent_under: Option<&str>, seq: i64) {
+        if self.history() == sent_under {
+            self.acked_seq = self.acked_seq.max(seq);
+        }
+    }
+}
+
 struct PeerConnection {
     #[allow(dead_code)]
     core_id: String,
@@ -616,12 +633,20 @@ impl Hub {
             } else {
                 Duration::from_secs(15)
             };
+            // The history the write is sent under; a reply that comes back after a newer read
+            // replaced it is not recorded.
+            let sent_under = self
+                .peers_state
+                .read()
+                .await
+                .get(remote_cid)
+                .and_then(|e| e.history().map(str::to_owned));
             let mut res = exchange_peer_request(&req_tx, req_id, fwd, wait_timeout).await?;
 
             stamp_forwarded_response(&mut res, &alias);
             if let Some(seq) = res.get("seq").and_then(|x| x.as_i64()) {
                 if let Some(entry) = self.peers_state.write().await.get_mut(remote_cid) {
-                    entry.acked_seq = entry.acked_seq.max(seq);
+                    entry.record_ack(sent_under.as_deref(), seq);
                 }
             }
             Ok(res)
@@ -4720,6 +4745,32 @@ mod tests {
         let restored = old.fresh_read(1000, 1, 0);
         assert_ne!(restored, old_token);
         assert_ne!(restored, replacement.fresh_read(1, 1, 0));
+    }
+
+    #[test]
+    fn ack_from_a_replaced_history_does_not_raise_the_floor() {
+        let snap = |history: &str| {
+            Some(Arc::new(MachineStateSnapshot {
+                history: Some(history.into()),
+                ..Default::default()
+            }))
+        };
+        let mut entry = PeerStateEntry {
+            snapshot: snap("old"),
+            ..Default::default()
+        };
+        entry.record_ack(Some("old"), 500);
+        assert_eq!(
+            entry.acked_seq, 500,
+            "a reply under the current history is recorded"
+        );
+        // A replacement worker installs its restored snapshot while a write sent to the old
+        // worker is still in flight; that reply must not move the new history's floor.
+        entry.snapshot = snap("replacement");
+        entry.record_ack(Some("old"), 1000);
+        assert_eq!(entry.acked_seq, 500);
+        entry.record_ack(Some("replacement"), 11);
+        assert_eq!(entry.acked_seq, 500, "the floor only rises");
     }
 
     #[test]
