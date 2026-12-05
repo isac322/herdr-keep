@@ -207,7 +207,7 @@ jobs:
           for m in dist/mods/*; do
             name=$(basename "$m")
             mkdir -p "dist/herdr-keep/mods/$name"
-            cp "$m/main.js" "dist/herdr-keep/mods/$name/main.js"
+            cp "$m"/*.js "dist/herdr-keep/mods/$name/"
           done
           rm -f dist/herdr-keep/scripts/build.ts
           tar -C dist -czf dist/herdr-keep-client.tar.gz herdr-keep

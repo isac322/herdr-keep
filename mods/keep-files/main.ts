@@ -15,6 +15,8 @@ import {
   machines,
   terminals,
   settings as hostSettings,
+  shared,
+  setShared,
 } from "herdr";
 import type { FolderWatch } from "herdr";
 import {
@@ -40,7 +42,19 @@ import {
   normalizeKey,
   zedColHead,
   t,
+  setUi,
+  logicalWindowWidth,
+  isSidebarHidden,
+  closeLeftSidebar,
 } from "../../src/keep_core.ts";
+import {
+  FILE_LINK_REQUEST_KEY,
+  readFileLinkRequest,
+  formatLinkPlace,
+  lineRevealRanges,
+  splitLinkParentAndName,
+} from "../../src/keep_links.ts";
+import type { FileLinkRequest } from "../../src/keep_links.ts";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 
 const LANG: Record<string, string> = {
@@ -195,6 +209,7 @@ export default class KeepFiles extends View {
   _loader!: AsyncLoader;
   _closed!: boolean;
   _queuedDirOverride?: string | null;
+  _queuedMachineOverride?: string | null;
   rootKey!: string;
   cwd!: string | null;
   machine!: string | null;
@@ -220,7 +235,11 @@ export default class KeepFiles extends View {
   watchGen!: number;
   pendingReload!: boolean;
   reloadTimer!: object | null;
+  _navGen!: number;
   previewGen!: number;
+  previewPlace!: { line: number; column: number | null } | null;
+  _lastLinkId!: string | null;
+  _revealCancels!: Array<() => void>;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
@@ -247,6 +266,7 @@ export default class KeepFiles extends View {
     this.loadingMore = false;
     this.loadQueued = false;
     this._queuedDirOverride = null;
+    this._queuedMachineOverride = undefined;
     this._pendingRootKey = null;
     this.wasVisible = false;
     this.watchedDir = null;
@@ -254,7 +274,11 @@ export default class KeepFiles extends View {
     this.watchGen = 0;
     this.pendingReload = false;
     this.reloadTimer = null;
+    this._navGen = 0;
     this.previewGen = 0;
+    this.previewPlace = null;
+    this._lastLinkId = null;
+    this._revealCancels = [];
   }
 
   close(): void {
@@ -267,12 +291,15 @@ export default class KeepFiles extends View {
 
   releasePreview(): void {
     this.previewGen++;
+    for (const cancel of this._revealCancels) cancel();
+    this._revealCancels = [];
     this.releaseEditor();
     this.editorSpec = null;
     this.previewMarkdown = false;
     this.markdownRendered = false;
     this.fileError = null;
     this.fileTruncated = false;
+    this.previewPlace = null;
   }
 
   releaseEditor(): void {
@@ -433,12 +460,18 @@ export default class KeepFiles extends View {
     return { cwd, on };
   }
 
-  async loadFiles(dirOverride: string | null = null, cx: KeepCx | null = null): Promise<void> {
+  async loadFiles(
+    dirOverride: string | null = null,
+    cx: KeepCx | null = null,
+    machineOverride?: string | null
+  ): Promise<number | null> {
     if (this._loader.loading) {
       this.loadQueued = true;
       this._queuedDirOverride = dirOverride;
-      return;
+      this._queuedMachineOverride = machineOverride;
+      return null;
     }
+    const myGen = ++this._navGen;
     const loc = this.activeLoc();
     const newRootKey = rootKeyFor(loc.on, loc.cwd);
     if (!dirOverride && this.rootKey !== newRootKey) {
@@ -447,7 +480,8 @@ export default class KeepFiles extends View {
     }
     this.rootKey = newRootKey;
     const dir = dirOverride || loc.cwd;
-    const on = loc.on;
+    // Browsing within a listing stays on its machine, which a remote terminal link can set.
+    const on = machineOverride !== undefined ? machineOverride : dirOverride ? this.machine : loc.on;
     if (!dir) {
       this._loader.cancel();
       this.cwd = null;
@@ -457,18 +491,26 @@ export default class KeepFiles extends View {
       this.hasMore = false;
       this.partial = false;
       this.loadError = null;
+      this.selectedFile = null;
+      this.releasePreview();
       this.stopWatch();
       this.leaveFolder();
-      return;
+      return myGen;
     }
     if ((on ?? null) !== (this.machine ?? null)) this.leaveFolder();
+    let committed = false;
     await this._loader.run(
       async (isStale) => {
-        const res = await listMachineFiles(dir, on, { offset: 0, limit: FILES_PAGE_LIMIT });
+        const res = await listMachineFiles(dir, on, { offset: 0, limit: FILES_PAGE_LIMIT, exactPath: true });
         if (isStale() || this._closed) return null;
+        committed = true;
         // Publish machine, directory and entries together so rows never pair one machine's paths with another's name.
         const nextCwd = res.cwd || dir;
-        if (nextCwd !== this.cwd || (on ?? null) !== (this.machine ?? null)) this.leaveFolder();
+        if (nextCwd !== this.cwd || (on ?? null) !== (this.machine ?? null)) {
+          this.leaveFolder();
+          this.selectedFile = null;
+          this.releasePreview();
+        }
         this.machine = on;
         this.cwd = nextCwd;
         this.entries = res.entries || [];
@@ -479,17 +521,20 @@ export default class KeepFiles extends View {
       },
       { cx, showLoadingDelayMs: 0 }
     );
-    if (this._closed) return;
-    if (cx && this.cwd && this.wasVisible && !this.loadError) {
+    if (this._closed) return null;
+    if (cx && this.cwd && this.wasVisible && !this.loadError && this._navGen === myGen) {
       this.ensureWatch(this.cwd, this.machine, cx);
     }
     if (this.loadQueued) {
       this.loadQueued = false;
       const queuedDir = this._queuedDirOverride ?? null;
+      const queuedMachine = this._queuedMachineOverride;
       this._queuedDirOverride = null;
-      await this.loadFiles(queuedDir, cx);
+      this._queuedMachineOverride = undefined;
+      await this.loadFiles(queuedDir, cx, queuedMachine);
     }
     this.resumePendingReload();
+    return committed && !this._closed && this._navGen === myGen ? myGen : null;
   }
 
   async loadMore(cx: KeepCx | null = null): Promise<void> {
@@ -499,6 +544,7 @@ export default class KeepFiles extends View {
         const res = await listMachineFiles(this.cwd, this.machine, {
           offset: this.entries.length,
           limit: FILES_PAGE_LIMIT,
+          exactPath: true,
         });
         if (isStale() || this._closed) return null;
         if (!res.error && Array.isArray(res.entries) && res.entries.length > 0) {
@@ -523,13 +569,20 @@ export default class KeepFiles extends View {
     );
   }
 
-  async openPreview(name: string, cx: KeepCx): Promise<void> {
+  /** Returns "dir" when the name turned out to be a directory (only a terminal link can name one). */
+  async openPreview(
+    name: string,
+    cx: KeepCx,
+    place: { line: number; column: number | null } | null = null,
+    exactPath: string | null = null
+  ): Promise<"dir" | undefined> {
     if (!this.cwd || !name || name.endsWith("/")) return;
     const reqCwd = this.cwd;
     const reqMachine = this.machine;
-    const full = childPath(reqCwd, name);
+    const full = exactPath || childPath(reqCwd, name);
     this.selectedFile = name;
     this.releasePreview();
+    this.previewPlace = place;
     const reqGen = this.previewGen;
     const isStalePreview = (): boolean =>
       this._closed ||
@@ -542,7 +595,8 @@ export default class KeepFiles extends View {
     let raw: string | null = null;
     let isBinary = false;
     let daemonErr: string | null = null;
-    const daemonRes = await readMachineFile(full, reqMachine).catch(() => null);
+    const preserveWhitespace = full !== full.trim();
+    const daemonRes = preserveWhitespace ? null : await readMachineFile(full, reqMachine).catch(() => null);
     if (isStalePreview()) return;
     if (daemonRes && daemonRes.ok) {
       isBinary = Boolean(daemonRes.binary);
@@ -551,8 +605,24 @@ export default class KeepFiles extends View {
     } else {
       this.fileTruncated = false;
       daemonErr = daemonRes?.error || null;
-      raw = await readTextFile(full, reqMachine ? { on: reqMachine } : undefined).catch(() => null);
+      if (daemonErr === "Path is a directory") {
+        this.selectedFile = null;
+        this.releasePreview();
+        cx.notify();
+        return "dir";
+      }
+      let readErrMsg: string | null = null;
+      raw = await readTextFile(full, reqMachine ? { on: reqMachine } : undefined).catch((e: any) => {
+        readErrMsg = String(e?.message || e || "");
+        return null;
+      });
       if (isStalePreview()) return;
+      if (raw === null && readErrMsg && /is a directory|eisdir/i.test(readErrMsg)) {
+        this.selectedFile = null;
+        this.releasePreview();
+        cx.notify();
+        return "dir";
+      }
       if (raw !== null && raw.includes("\0")) isBinary = true;
     }
 
@@ -584,7 +654,70 @@ export default class KeepFiles extends View {
       !this.fileTruncated &&
       utf8Size(value, MARKDOWN_RENDER_LIMIT) <= MARKDOWN_RENDER_LIMIT;
     this.buildEditor(spec);
+    if (place && this.editorState) this.revealLine(this.editorState, value, place.line);
     cx.notify();
+  }
+
+  /** Scrolls the preview to a 1-based line and selects it. The editor scrolls on
+   * its next paint and only once laid out, so the caret past the line and the
+   * line selection go in separate ticks, and the pair repeats after the drawer
+   * has grown in. */
+  revealLine(state: EditorState, text: string, line: number): void {
+    const ranges = lineRevealRanges(text, line);
+    const steps: Array<[number, { start: number; end: number }]> = [
+      [48, ranges.lead],
+      [140, ranges.line],
+      [380, ranges.lead],
+      [470, ranges.line],
+    ];
+    for (const [ms, range] of steps) {
+      const cancel = this._scope?.after(ms, () => {
+        // Older hosts without set_selected_range still open the file, just at the top.
+        if (this.editorState !== state || typeof state.set_selected_range !== "function") return;
+        try {
+          state.set_selected_range(range);
+        } catch {}
+      });
+      if (cancel) this._revealCancels.push(cancel);
+    }
+  }
+
+  /** Opens what a terminal link pointed at: its folder, then the file at the line. */
+  async openLinkTarget(req: FileLinkRequest, cx: KeepCx): Promise<void> {
+    if ((shared(FILE_LINK_REQUEST_KEY) as { id?: string } | null)?.id === req.id) {
+      setShared(FILE_LINK_REQUEST_KEY, null);
+    }
+    setUi({ rightPanelTab: "files" });
+    if (req.openedPanel) {
+      const winW = logicalWindowWidth();
+      if (winW > 0 && winW < 960 && !isSidebarHidden()) closeLeftSidebar(cx);
+    }
+    // A later click replaces this one; every await below re-checks.
+    const isCurrent = (): boolean => !this._closed && this._lastLinkId === req.id;
+    this._loader.cancel();
+    this.loadQueued = false;
+    this._queuedDirOverride = null;
+    this._queuedMachineOverride = undefined;
+    this.stopWatch();
+    this.selectedFile = null;
+    this.releasePreview();
+    if (req.dir) {
+      await this.loadFiles(req.path, cx, req.machine);
+      return;
+    }
+    const { parent, name } = splitLinkParentAndName(req.path);
+    const linkGen = await this.loadFiles(parent, cx, req.machine);
+    // A failed listing still sets cwd, so the preview can fall back to reading the file itself;
+    // bail if a tab switch or newer navigation drained a different listing during the wait.
+    if (linkGen === null || !isCurrent() || this._navGen !== linkGen || !this.cwd || !name) return;
+    if (this.entries.includes(`${name}/`)) {
+      await this.loadFiles(req.path, cx, req.machine);
+      return;
+    }
+    const opened = await this.openPreview(name, cx, req.line ? { line: req.line, column: req.column } : null, req.path);
+    if (opened === "dir" && isCurrent() && this._navGen === linkGen) {
+      await this.loadFiles(req.path, cx, req.machine);
+    }
   }
 
   render(cx: Context): Element {
@@ -604,6 +737,17 @@ export default class KeepFiles extends View {
     const { cwd, on } = this.activeLoc();
     const k = rootKeyFor(on, cwd);
     const dragSafe = fileDragSafe();
+    const linkReq = checking() ? null : readFileLinkRequest(shared(FILE_LINK_REQUEST_KEY), Date.now());
+    if (linkReq && linkReq.id !== this._lastLinkId) {
+      // A terminal link wins over following the focused terminal's folder.
+      this._lastLinkId = linkReq.id;
+      this.wasVisible = true;
+      this.rootKey = k;
+      this._scope?.spawn(async (c2, isClosed) => {
+        await this.openLinkTarget(linkReq, c2);
+        if (!isClosed()) c2.notify();
+      });
+    }
     if ((!this.wasVisible || (k !== this.rootKey && k !== this._pendingRootKey)) && !checking()) {
       this.wasVisible = true;
       this.pendingReload = false;
@@ -630,6 +774,10 @@ export default class KeepFiles extends View {
       : t("files.noWorkspace");
     const panelOut = getPanelAnim() !== "open";
     const hasPreview = Boolean(this.selectedFile);
+    const previewName = this.selectedFile
+      ? `${this.selectedFile}${formatLinkPlace(this.previewPlace?.line, this.previewPlace?.column)}`
+      : t("common.preview");
+    const previewTitle = this.fileTruncated ? `${previewName} (${t("files.truncatedSuffix")})` : previewName;
     const displayEntries = this.hasMore ? [...this.entries, "__LOAD_MORE__"] : this.entries;
 
     return div()
@@ -714,9 +862,11 @@ export default class KeepFiles extends View {
                     label: t("common.refresh"),
                     size: "xs",
                     onClick: (_e, c2) =>
-                      this._scope?.spawn((c3) =>
-                        this.entries.length > 0 && this.hasMore ? this.loadMore(c3) : this.loadFiles(this.cwd, c3)
-                      ),
+                      this._scope?.spawn(async (c3) => {
+                        await (this.entries.length > 0 && this.hasMore
+                          ? this.loadMore(c3)
+                          : this.loadFiles(this.cwd, c3));
+                      }),
                   })
                 )
             )
@@ -879,26 +1029,15 @@ export default class KeepFiles extends View {
                   .justify_between()
                   .gap(8)
                   .child(
-                    flexTruncateText(
-                      this.fileTruncated
-                        ? `${this.selectedFile || t("common.preview")} (${t("files.truncatedSuffix")})`
-                        : this.selectedFile || t("common.preview"),
-                      {
-                        childEl: div()
-                          .when(Boolean(hs?.font_family), (el) =>
-                            hs?.font_family ? el.font_family(hs.font_family) : el
-                          )
-                          .text_size(UI.fsSub)
-                          .font_semibold()
-                          .text_color(this.fileTruncated ? c.blocked : c.fg)
-                          .truncate()
-                          .child(
-                            this.fileTruncated
-                              ? `${this.selectedFile || t("common.preview")} (${t("files.truncatedSuffix")})`
-                              : this.selectedFile || t("common.preview")
-                          ),
-                      }
-                    )
+                    flexTruncateText(previewTitle, {
+                      childEl: div()
+                        .when(Boolean(hs?.font_family), (el) => (hs?.font_family ? el.font_family(hs.font_family) : el))
+                        .text_size(UI.fsSub)
+                        .font_semibold()
+                        .text_color(this.fileTruncated ? c.blocked : c.fg)
+                        .truncate()
+                        .child(previewTitle),
+                    })
                   )
                   .child(
                     h_flex()

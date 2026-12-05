@@ -1,0 +1,85 @@
+// Ctrl/Cmd-clicks on terminal file links: open them in the Files panel.
+// Runs without a view, so it imports only "herdr" and the dependency-free link helpers.
+import { layout, run, setShared, shared } from "herdr";
+import type { LinkClick } from "herdr";
+import { FILE_LINK_REQUEST_KEY, resolveFileLink } from "../../src/keep_links.ts";
+
+interface LayoutNode {
+  id?: string;
+  type?: string;
+  active?: string;
+  hidden?: boolean;
+  content?: { mod?: string };
+  children?: LayoutNode[];
+}
+
+function stackActiveChild(node: LayoutNode, allowTargetId?: string): LayoutNode | null {
+  const visible = (node.children || []).filter(
+    (c) => c && (c.hidden !== true || (allowTargetId && c.id === allowTargetId))
+  );
+  if (visible.length === 0) return null;
+  if (node.active) {
+    const matched = visible.find((c) => c.id === node.active);
+    if (matched) return matched;
+  }
+  return visible[0] || null;
+}
+
+function findVisibleNode(
+  node: LayoutNode | null | undefined,
+  id: string,
+  allowTargetHidden = false
+): LayoutNode | null {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return allowTargetHidden || node.hidden !== true ? node : null;
+  if (node.hidden === true) return null;
+  const branch =
+    node.type === "stack"
+      ? [stackActiveChild(node, allowTargetHidden ? id : undefined)].filter((c): c is LayoutNode => Boolean(c))
+      : node.children || [];
+  for (const child of branch) {
+    const hit = findVisibleNode(child, id, allowTargetHidden);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export async function handleLink(click: LinkClick): Promise<"handled" | "pass"> {
+  // Herdr adds link mods to every personal layout; only one whose panel stack mounts keep-files can show the file.
+  const tree = layout() as (LayoutNode & { root?: LayoutNode }) | null;
+  const panel = findVisibleNode(tree?.root || tree, "panel", true);
+  let panelBody: LayoutNode | null = null;
+  if (panel?.id === "panel-body") panelBody = panel.hidden !== true ? panel : null;
+  else if (panel) {
+    const panelChildren =
+      panel.type === "stack"
+        ? [stackActiveChild(panel)].filter((c): c is LayoutNode => Boolean(c))
+        : panel.children || [];
+    for (const child of panelChildren) {
+      panelBody = findVisibleNode(child, "panel-body", false);
+      if (panelBody) break;
+    }
+  }
+  const files = panelBody?.type === "stack" ? (panelBody.children || []).find((c) => c?.id === "files") : null;
+  if (!panel || !files || files.hidden === true || files.content?.mod !== "keep-files") return "pass";
+  if ((shared("keep.settings") as Record<string, unknown> | null)?.openFileLinksInPanel === false) return "pass";
+
+  const target = resolveFileLink(click);
+  if (!target) return "pass";
+
+  const openedPanel = Boolean(panel.hidden);
+  setShared(FILE_LINK_REQUEST_KEY, {
+    ...target,
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    at: Date.now(),
+    openedPanel,
+  });
+  run("layout.select", { stack: "panel-body", child: "files" });
+  if (openedPanel) {
+    run("layout.show", { id: "panel" });
+  } else if (shared("keep.panelAnim") === "closing") {
+    // A close animation is about to hide the panel; its timer re-checks this flag.
+    setShared("keep.panelAnim", "open");
+  }
+  return "handled";
+}

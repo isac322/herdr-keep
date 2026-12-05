@@ -1518,6 +1518,15 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.equal(keepFiles.entries.length, 10);
     assert.ok(keepFiles.entries.includes("sub-000/"));
 
+    const spacedFiles = await core.listMachineFiles("/srv/dir ", "devbox", { offset: 0, limit: 10, exactPath: true });
+    assert.equal(spacedFiles.error, null);
+    assert.equal(
+      rpcLog.at(-1)?.params?.path,
+      "/srv/dir /.",
+      "exactPath preserves trailing whitespace via '/.' wire suffix"
+    );
+    assert.equal(spacedFiles.cwd, "/srv/dir ", "un-strips '/.' wire suffix from cwd");
+
     const keepMiss = await core.listMachineDirectories("/srv/bench/nope", "devbox", false);
     assert.ok(keepMiss.error);
 

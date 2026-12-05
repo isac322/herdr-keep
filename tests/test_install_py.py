@@ -109,6 +109,152 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))
         self.assertEqual(ledger.get("layoutPreview"), "layouts/keep.svg")
 
+        # The terminal link handler ships with keep-files only, and its rules reach mod.json.
+        files_dir = self.app_home / "mods" / "keep-files"
+        for req in ("link.js", "keep_links.js"):
+            self.assertTrue((files_dir / req).is_file(), f"Missing {req} in keep-files")
+        files_manifest = json.loads((files_dir / "mod.json").read_text(encoding="utf-8"))
+        self.assertEqual(files_manifest["link_handlers"], [{"kind": "file", "pattern": "."}])
+        self.assertFalse((self.app_home / "mods" / "keep-diff" / "link.js").exists())
+        layout = json.loads((self.app_home / "layouts" / "keep.json").read_text(encoding="utf-8"))
+        self.assertEqual(layout["link_handlers"], ["keep-files"])
+
+        # For linkHandler mods, link.js, keep_links.js, and main.js are staged BEFORE mod.json publishes rules.
+        inst_order: list[str] = []
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("install_order_probe", INSTALL_PY)
+        probe_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe_mod)
+        orig_copy = probe_mod.copy_file_tracked
+        orig_write_json = probe_mod.write_json_tracked
+        probe_home = self.root / "probe-order-app"
+        keep_files_dir = str((probe_home / "mods" / "keep-files").resolve())
+
+        def rec_copy(src, dst, rollback=None):
+            if str(dst.parent.resolve()) == keep_files_dir:
+                inst_order.append(dst.name)
+            return orig_copy(src, dst, rollback)
+
+        def rec_json(path, data, rollback=None):
+            if str(path.parent.resolve()) == keep_files_dir:
+                inst_order.append(path.name)
+            return orig_write_json(path, data, rollback)
+
+        probe_mod.copy_file_tracked = rec_copy
+        probe_mod.write_json_tracked = rec_json
+        saved_argv = sys.argv
+        saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.fake_home)
+        try:
+            sys.argv = [
+                "install.py",
+                "--app-home",
+                str(probe_home),
+                "--no-native",
+                "--no-check",
+                "--gemini-hooks=off",
+                "--git-hooks=off",
+            ]
+            probe_mod.main()
+        finally:
+            sys.argv = saved_argv
+            if saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = saved_home
+        self.assertIn("mod.json", inst_order)
+        mod_json_idx = inst_order.index("mod.json")
+        for before_name in ("keep_links.js", "link.js", "main.js"):
+            self.assertIn(before_name, inst_order)
+            self.assertLess(inst_order.index(before_name), mod_json_idx, f"{before_name} must precede mod.json: {inst_order}")
+
+        # Rollback on an upgrade restores mod.json BEFORE deleting newly added link.js/keep_links.js.
+        rb_home = self.root / "rollback-link-app"
+        rb_files_dir = rb_home / "mods" / "keep-files"
+        rb_files_dir.mkdir(parents=True, exist_ok=True)
+        (rb_files_dir / "mod.json").write_text('{"place":"none"}', encoding="utf-8")
+        rb = probe_mod.RollbackManager()
+        try:
+            rb.snapshot_tree(rb_files_dir)
+            (rb_files_dir / "keep_links.js").write_text("export {};\n", encoding="utf-8")
+            rb.snapshot_file(rb_files_dir / "keep_links.js")
+            rb.snapshot_file(rb_files_dir / "link.js")
+            rb.snapshot_file(rb_files_dir / "mod.json")
+            # Simulate upgraded tree where mod.json already wrote link_handlers before a later copy failed:
+            (rb_files_dir / "link.js").write_text("export function handleLink() {}\n", encoding="utf-8")
+            (rb_files_dir / "mod.json").write_text('{"place":"none","link_handlers":[{"kind":"file","pattern":"."}]}', encoding="utf-8")
+            rb_events: list[str] = []
+            orig_copy_atomic = probe_mod.copy_file_atomic
+            orig_unlink = Path.unlink
+
+            def spy_copy_atomic(src, dst):
+                if dst.parent == rb_files_dir:
+                    rb_events.append(f"restore:{dst.name}")
+                return orig_copy_atomic(src, dst)
+
+            def spy_unlink(p_self, missing_ok=False):
+                if p_self.parent == rb_files_dir and p_self.name in ("link.js", "keep_links.js"):
+                    rb_events.append(f"unlink:{p_self.name}")
+                return orig_unlink(p_self, missing_ok=missing_ok)
+
+            probe_mod.copy_file_atomic = spy_copy_atomic
+            Path.unlink = spy_unlink
+            try:
+                rb.rollback()
+            finally:
+                probe_mod.copy_file_atomic = orig_copy_atomic
+                Path.unlink = orig_unlink
+            self.assertIn("restore:mod.json", rb_events)
+            self.assertIn("unlink:link.js", rb_events)
+            self.assertLess(
+                rb_events.index("restore:mod.json"),
+                rb_events.index("unlink:link.js"),
+                f"mod.json rollback must happen before deleting link.js: {rb_events}",
+            )
+            self.assertEqual((rb_files_dir / "mod.json").read_text(encoding="utf-8"), '{"place":"none"}')
+            self.assertFalse((rb_files_dir / "link.js").exists())
+        finally:
+            rb.close()
+
+        # If mod.json rollback fails with OSError, keep link.js, keep_links.js, AND updated main.js consistent with mod.json.
+        rb_fail_home = self.root / "rollback-fail-app"
+        rb_fail_files = rb_fail_home / "mods" / "keep-files"
+        rb_fail_files.mkdir(parents=True, exist_ok=True)
+        (rb_fail_files / "mod.json").write_text('{"place":"none"}', encoding="utf-8")
+        (rb_fail_files / "main.js").write_text("/* old keep-files */\n", encoding="utf-8")
+        rb2 = probe_mod.RollbackManager()
+        try:
+            rb2.snapshot_tree(rb_fail_files)
+            (rb_fail_files / "keep_links.js").write_text("export {};\n", encoding="utf-8")
+            rb2.snapshot_file(rb_fail_files / "keep_links.js")
+            rb2.snapshot_file(rb_fail_files / "link.js")
+            rb2.snapshot_file(rb_fail_files / "mod.json")
+            (rb_fail_files / "main.js").write_text("/* new keep-files */\n", encoding="utf-8")
+            (rb_fail_files / "link.js").write_text("export function handleLink() {}\n", encoding="utf-8")
+            (rb_fail_files / "mod.json").write_text('{"place":"none","link_handlers":[{"kind":"file"}]}', encoding="utf-8")
+            orig_copy_atomic = probe_mod.copy_file_atomic
+
+            def fail_mod_json(src, dst):
+                if dst == rb_fail_files / "mod.json":
+                    raise OSError("simulated mod.json restore failure")
+                return orig_copy_atomic(src, dst)
+
+            probe_mod.copy_file_atomic = fail_mod_json
+            try:
+                rb2.rollback()
+            finally:
+                probe_mod.copy_file_atomic = orig_copy_atomic
+            self.assertTrue((rb_fail_files / "link.js").is_file(), "link.js must remain when mod.json restore fails")
+            self.assertTrue((rb_fail_files / "keep_links.js").is_file(), "keep_links.js must remain when mod.json restore fails")
+            self.assertEqual(
+                (rb_fail_files / "main.js").read_text(encoding="utf-8"),
+                "/* new keep-files */\n",
+                "main.js must stay on new version when mod.json restore fails",
+            )
+        finally:
+            rb2.close()
+
         # Set-diff pruning removed stale JS and SVG files
         self.assertFalse(stale_js.exists())
         self.assertFalse(stale_svg.exists())

@@ -837,7 +837,19 @@ class RollbackManager:
                 self.snapshot_file(p)
 
     def rollback(self) -> None:
-        for key, kind, payload in reversed(self._records):
+        rev = list(reversed(self._records))
+        # Restore/remove manifests and layouts before deleting companion handler scripts they reference.
+        first_pass = [r for r in rev if r[0].name == "mod.json" or r[0].parent.name == "layouts"]
+        second_pass = [r for r in rev if not (r[0].name == "mod.json" or r[0].parent.name == "layouts")]
+        failed_mod_dirs: set[Path] = set()
+        failed_layout_rollback = False
+        for key, kind, payload in [*first_pass, *second_pass]:
+            is_manifest = key.name == "mod.json" or key.parent.name == "layouts"
+            if not is_manifest and (
+                key.parent in failed_mod_dirs
+                or (failed_layout_rollback and key.parent.name == "keep-files")
+            ):
+                continue
             try:
                 if kind == "absent":
                     if key.is_symlink() or key.exists():
@@ -855,7 +867,10 @@ class RollbackManager:
                 elif kind == "file" and isinstance(payload, Path):
                     copy_file_atomic(payload, key)
             except OSError:
-                pass
+                if key.name == "mod.json":
+                    failed_mod_dirs.add(key.parent)
+                elif key.parent.name == "layouts":
+                    failed_layout_rollback = True
         for d in reversed(self._created_dirs):
             try:
                 if d.is_dir() and not any(d.iterdir()):
@@ -936,6 +951,10 @@ def preflight_install(
                 main_js = js_root / "mods" / entry["name"] / "main.js"
                 if not main_js.is_file():
                     errors.append(f"missing mod entrypoint: {main_js}")
+                if entry.get("linkHandler"):
+                    for link_req in (js_root / "mods" / entry["name"] / "link.js", js_root / "src" / "keep_links.js"):
+                        if not link_req.is_file():
+                            errors.append(f"missing link handler file: {link_req}")
 
         for theme_name in manifest.get("themes", []):
             tf = root / "themes" / f"{theme_name}.json"
@@ -1436,7 +1455,7 @@ def main() -> int:
                         rollback.snapshot_file(existing_icon)
                         existing_icon.unlink(missing_ok=True)
 
-            # 2. All mods: mod.json FIRST atomically, then SDK/helpers (incl keep_ui.js), main.js LAST, plus set-diff prune stale *.js
+            # 2. All mods: link handler files (link.js, keep_links.js) before mod.json publishes their rules, then mod.json, then SDK/helpers (incl keep_ui.js), main.js LAST, plus set-diff prune stale *.js
             js_root = resolve_js_root(root)
             schema_src = js_root / "src" / "keep_schema_version.js"
             client_src = js_root / "src" / "keep_client.js"
@@ -1444,6 +1463,7 @@ def main() -> int:
             core_src = js_root / "src" / "keep_core.js"
             i18n_src = js_root / "src" / "keep_i18n.js"
             browser_src = js_root / "src" / "keep_folder_browser.js"
+            links_src = js_root / "src" / "keep_links.js"
             rollback.track_dir(mods_dir)
             mods_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1457,11 +1477,17 @@ def main() -> int:
                 expected_js = {"main.js", "keep_schema_version.js", "keep_client.js", "keep_ui.js", "keep_core.js", "keep_i18n.js"}
                 if entry.get("folderBrowser"):
                     expected_js.add("keep_folder_browser.js")
+                if entry.get("linkHandler"):
+                    expected_js.update({"keep_links.js", "link.js"})
                 for existing_js in mod_dest.glob("*.js"):
                     if existing_js.name not in expected_js:
                         existing_js.unlink(missing_ok=True)
 
-                write_json_tracked(mod_dest / "mod.json", entry["manifest"], rollback)
+                if entry.get("linkHandler"):
+                    copy_file_tracked(links_src, mod_dest / "keep_links.js", rollback)
+                    copy_file_tracked(js_root / "mods" / mod_name / "link.js", mod_dest / "link.js", rollback)
+                else:
+                    write_json_tracked(mod_dest / "mod.json", entry["manifest"], rollback)
                 if schema_src.is_file():
                     copy_file_tracked(schema_src, mod_dest / "keep_schema_version.js", rollback)
                 if client_src.is_file():
@@ -1474,6 +1500,9 @@ def main() -> int:
                 if entry.get("folderBrowser") and browser_src.is_file():
                     copy_file_tracked(browser_src, mod_dest / "keep_folder_browser.js", rollback)
                 copy_file_tracked(js_root / "mods" / mod_name / "main.js", mod_dest / "main.js", rollback)
+                if entry.get("linkHandler"):
+                    # Publish link_handlers only after link.js, helpers, and consuming main.js are all in place.
+                    write_json_tracked(mod_dest / "mod.json", entry["manifest"], rollback)
 
             # 3. Themes, layout, and cached layout state validation AFTER all mods are installed
             rollback.track_dir(themes_dir)

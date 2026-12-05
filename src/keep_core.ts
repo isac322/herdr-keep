@@ -1176,6 +1176,7 @@ const LOCAL_ONLY_PREF_KEYS = new Set([
   "uxCompactRows",
   "uxQuietChrome",
   "showRepoFavicons",
+  "openFileLinksInPanel",
   "confirmThreadUnpin",
   "confirmThreadArchive",
   "confirmThreadDelete",
@@ -1246,6 +1247,7 @@ export const DEFAULT_SETTINGS: KeepSettings = {
   uxCompactRows: false,
   uxQuietChrome: false,
   showRepoFavicons: true,
+  openFileLinksInPanel: true,
   confirmThreadUnpin: false,
   confirmThreadArchive: false,
   confirmThreadDelete: true,
@@ -6561,9 +6563,12 @@ export interface MachineFilesResult {
 export async function listMachineFiles(
   dirPath: string | null | undefined,
   on: string | null = null,
-  opts: { offset?: number; limit?: number; query?: string } = {}
+  opts: { offset?: number; limit?: number; query?: string; exactPath?: boolean } = {}
 ): Promise<MachineFilesResult> {
-  const target = dirPath && String(dirPath).trim() ? String(dirPath).trim() : "~";
+  const raw = dirPath == null ? "" : String(dirPath);
+  const trimmed = raw.trim();
+  const target = trimmed ? (opts?.exactPath ? raw : trimmed) : "~";
+  const wireTarget = target !== target.trimEnd() ? `${target}${target.endsWith("/") ? "" : "/"}.` : target;
   const offset = Math.max(0, Number(opts?.offset) || 0);
   const limit = Math.max(1, Math.min(2000, Number(opts?.limit) || 120));
   const query = String(opts?.query || "").trim();
@@ -6572,11 +6577,13 @@ export async function listMachineFiles(
   }
   try {
     const res = (await sendDaemonRpc((c) =>
-      c.fsFiles({ path: target, offset, limit, query, target: resolveDaemonTarget(on) })
+      c.fsFiles({ path: wireTarget, offset, limit, query, target: resolveDaemonTarget(on) })
     )) as Record<string, any> | null;
     if (res && typeof res === "object") {
+      const rawCwd = typeof res.cwd === "string" && res.cwd ? res.cwd : target;
+      const cwd = rawCwd === "/." ? "/" : rawCwd.length > 2 && rawCwd.endsWith("/.") ? rawCwd.slice(0, -2) : rawCwd;
       return {
-        cwd: res.cwd || target,
+        cwd,
         entries: Array.isArray(res.entries) ? res.entries : [],
         total: Number(res.total) || 0,
         hasMore: Boolean(res.hasMore),

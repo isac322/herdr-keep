@@ -23,7 +23,7 @@
     { "name": "keep-dormant", "manifest": { "place": "none", "focusable": true } },
     { "name": "keep-panel-head", "manifest": { "place": "none" } },
     { "name": "keep-diff", "manifest": { "place": "none" } },
-    { "name": "keep-files", "manifest": { "place": "none" } },
+    { "name": "keep-files", "manifest": { "place": "none", "link_handlers": [{ "kind": "file", "pattern": "." }] }, "linkHandler": true },
     { "name": "keep-details", "manifest": { "place": "none" } },
     { "name": "keep-snooze", "manifest": { "place": "none", "overlay": { "kind": "popup", "width": 264 } } },
     { "name": "keep-project-filter", "manifest": { "place": "none", "overlay": { "kind": "popup", "width": 244 } } },
