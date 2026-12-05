@@ -1609,9 +1609,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await client.disconnect();
     }
 
-    // Delivery boundary: a request that never reached write() is retried on a fresh socket (it cannot have
-    // run); once write() was entered it is never resent, and a request that settles while still queued is
-    // never written later.
+    // Delivery boundary: the client marks a request that never reached write() as notSent; a mutation
+    // (`_retried: true`) is never resent by the client (the caller resends with fresh state); a request
+    // that settles while still queued is never written later.
     {
       const frames = [];
       const releaseHang = [];
@@ -1671,33 +1671,33 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       await client.connect();
 
       // 1. The socket drops while a Settle waits behind an in-flight write.
-      const hung = client.request("hang", {}, { timeoutMs: 60000, mutation: true }).catch((err) => err);
-      const queued = client.request("thread.settle", { tab_id: "queued" }, { timeoutMs: 60000, mutation: true });
+      const hung = client.request("hang", {}, { timeoutMs: 60000, _retried: true }).catch((err) => err);
+      const queued = client
+        .request("thread.settle", { tab_id: "queued" }, { timeoutMs: 60000, _retried: true })
+        .catch((err) => err);
       await new Promise((r) => setTimeout(r, 5));
       client._invalidateBrokenSocket(client._ws, new Error("connection reset"));
-      assert.deepEqual(await queued, { ok: true }, "an unwritten Settle commits over the new socket");
-      assert.deepEqual(
-        settles("queued").map((f) => f.sock),
-        [2],
-        "the unwritten Settle is written exactly once, on the new socket"
-      );
+      const queuedErr = await queued;
+      assert.equal(queuedErr?.notSent, true, "a Settle still queued behind a write is unsent");
+      assert.equal(settles("queued").length, 0, "the client does not resend an unsent Settle on its own");
       const hungErr = await hung;
       assert.equal(hungErr?.notSent, false, "a request already handed to write() is delivery-unknown");
       assert.equal(frames.filter((f) => f.method === "hang").length, 1, "a written request is never resent");
 
-      // 2. write() itself rejects: the bytes may have reached the daemon, so it is not resent.
+      // 2. write() itself rejects: the bytes may have reached the daemon, so a mutation is not resent.
+      await client.connect();
       const writeErr = await client
-        .request("thread.settle", { tab_id: "write-fails" }, { mutation: true })
+        .request("thread.settle", { tab_id: "write-fails" }, { _retried: true })
         .catch((err) => err);
       assert.equal(writeErr?.code, "disconnected");
       assert.equal(writeErr?.notSent, false, "a rejected write() is delivery-unknown, not unsent");
-      assert.equal(settles("write-fails").length, 1, "a rejected write() is not retried");
+      assert.equal(settles("write-fails").length, 1, "a mutation whose write() rejected is not resent");
 
       // 3. A Settle times out while still queued behind a stalled write: unsent, and never written later.
       await client.connect();
-      const stalled = client.request("hang", {}, { timeoutMs: 60000, mutation: true });
+      const stalled = client.request("hang", {}, { timeoutMs: 60000, _retried: true });
       const late = await client
-        .request("thread.settle", { tab_id: "late" }, { timeoutMs: 30, mutation: true })
+        .request("thread.settle", { tab_id: "late" }, { timeoutMs: 30, _retried: true })
         .catch((err) => err);
       assert.equal(late?.code, "timeout");
       assert.equal(late?.notSent, true, "a request that timed out before write() is unsent");
@@ -4500,6 +4500,56 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       false,
       "peer.status connected does not resend a handed-off failure"
     );
+
+    // A Settle that never left the client (socket closed before write) is queued again and commits on the
+    // next flush; a second local failure drops it with "Not sent".
+    for (const failures of [1, 2]) {
+      coreOutbox.clearToast();
+      failMode = "ok";
+      seenMethods.length = 0;
+      const daemon = coreOutbox.getDaemonClient();
+      const realRequest = daemon.request;
+      let left = failures;
+      daemon.request = function (method, params, opts) {
+        if (method === "thread.settle" && left > 0) {
+          left--;
+          const err = new Error("Socket replaced");
+          err.code = "disconnected";
+          err.notSent = true;
+          return Promise.reject(err);
+        }
+        return realRequest.call(this, method, params, opts);
+      };
+      try {
+        host.shared.set("keep.rpcOutbox", [
+          {
+            id: `ob-unsent-${failures}`,
+            createdAt: Date.now(),
+            method: "thread.settle",
+            params: { tab_id: "tb-k", settled: true },
+            threadKey: "tb-k",
+            patch: { settled: true },
+            dedupeKey: null,
+            projectKey: null,
+            projectPatch: null,
+            projectRemove: false,
+          },
+        ]);
+        await coreOutbox.flushDaemonRpcOutbox();
+        await new Promise((r) => setTimeout(r, 30));
+      } finally {
+        daemon.request = realRequest;
+      }
+      const sent = seenMethods.filter((c) => c.method === "thread.settle" && c.params?.tab_id === "tb-k").length;
+      assert.equal((host.shared.get("keep.rpcOutbox") || []).length, 0, "the unsent entry leaves the outbox");
+      if (failures === 1) {
+        assert.equal(sent, 1, "one local unsent failure is resent once and commits");
+        assert.equal(coreOutbox.getState().ui.toast, null, "a resent Settle shows no toast");
+      } else {
+        assert.equal(sent, 0, "a second local unsent failure is not resent again");
+        assert.equal(coreOutbox.getState().ui.toast?.message, "Not sent", "the second failure shows Not sent");
+      }
+    }
 
     coreOutbox.clearToast();
     failMode = "target_offline";

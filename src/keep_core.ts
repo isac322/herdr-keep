@@ -2318,7 +2318,7 @@ const OUTBOX_MAX_ENTRIES = 200;
 const LOCAL_DAEMON_START_COOLDOWN_MS = 10000;
 const SILENT_DROP_OUTBOX_ERR_CODES = new Set(["deleted", "thread_deleted"]);
 const SILENT_OUTBOX_METHODS = new Set(["thread.mark_seen", "thread.ack_dormant_pane"]);
-const MUTATION_RPC_OPTIONS = { timeoutMs: 20000, mutation: true };
+const MUTATION_RPC_OPTIONS = { _retried: true, timeoutMs: 20000 };
 let _outboxSeq = 0;
 let _outboxFlushRunning = false;
 let _outboxFlushToken = 0;
@@ -2469,6 +2469,8 @@ interface OutboxEntry {
   settingsCheckUntil?: number;
   /** settings.update project edits: only the edited projects, composed onto confirmed settings at send time. */
   projectOverrideDelta?: Record<string, any>;
+  /** A local send already failed before the frame left this client; the next one is the last. */
+  resent?: boolean;
 }
 
 function readRpcOutbox(): OutboxEntry[] {
@@ -2839,6 +2841,13 @@ function rpcNotWritten(err: MutationRpcError | null): boolean {
   return err?.notSent === true;
 }
 
+/** The socket was lost before the frame left this client, so the daemon has not seen it and sending it
+ * again over a fresh socket cannot run it twice. A hub that could not reach the peer (`not_sent`) and a
+ * deadline that passed while the frame waited (a busy slot or write queue) stay "Not sent". */
+function rpcSocketLostBeforeSend(err: MutationRpcError | null): boolean {
+  return err?.notSent === true && err?.details?.not_sent !== true && err?.code !== "timeout";
+}
+
 function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
   return (
     err?.code === "timeout" ||
@@ -2912,6 +2921,19 @@ async function dispatchOutboxEntry(
   } catch (error) {
     if (!readRpcOutbox().some((item) => item.id === entry.id)) return false;
     const err = error as MutationRpcError | null;
+    if (rpcSocketLostBeforeSend(err) && !queued.resent) {
+      // The daemon never saw it: queue it again, composed from current settings when it is sent. The
+      // next flush sends it now if the socket is back, or after the reconnect.
+      setShared(
+        OUTBOX_SHARED_KEY,
+        readRpcOutbox().map((item) => {
+          if (item.id !== entry.id) return item;
+          const { phase: _phase, owner: _owner, ...rest } = item;
+          return { ...rest, resent: true };
+        })
+      );
+      return false;
+    }
     const silent = SILENT_OUTBOX_METHODS.has(entry.method) || SILENT_DROP_OUTBOX_ERR_CODES.has(err?.code || "");
     const notWritten = rpcNotWritten(err);
     if (!notWritten && rpcDeliveryUnknown(err)) {
@@ -8215,7 +8237,14 @@ async function callLifecycleMutation(
     const res = await sendDaemonRpc(
       (client) => {
         dispatched = true;
-        return client.request(method, params, MUTATION_RPC_OPTIONS);
+        // A frame that never left this client cannot have run: send it once more over a fresh socket.
+        return client
+          .request(method, params, MUTATION_RPC_OPTIONS)
+          .catch((err) =>
+            rpcSocketLostBeforeSend(err) && !client._closed
+              ? client.request(method, params, MUTATION_RPC_OPTIONS)
+              : Promise.reject(err)
+          );
       },
       { _autoStartRetried: true }
     );

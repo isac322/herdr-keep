@@ -1415,33 +1415,14 @@ export class KeepClient {
   async request(
     method: string,
     params: Record<string, any> = {},
-    opts: { timeoutMs?: number; _retried?: boolean; mutation?: boolean } = {}
+    opts: { timeoutMs?: number; _retried?: boolean } = {}
   ): Promise<any> {
-    const timeoutMs = opts?.timeoutMs ?? this._rpcTimeout(params, DEFAULT_RPC_TIMEOUT_MS);
     const attempt = { written: false };
     try {
-      return await this._requestOnce(method, params, timeoutMs, attempt);
+      return await this._requestAttempt(method, params, opts, attempt);
     } catch (err: any) {
-      // A frame that never reached write() cannot have run, so one more try over a fresh connection is
-      // safe for any request. Once write() was entered the outcome is unknown: a read may be resent, a
-      // mutation never is (the caller reconciles from a snapshot instead).
-      const resendUnsafe = attempt.written && opts?.mutation === true;
-      if (resendUnsafe || opts?._retried || this._closed || err?.code === "timeout" || !isClosedSocketError(err)) {
-        throw err;
-      }
-      return await this._requestOnce(method, params, timeoutMs, { written: false });
-    }
-  }
-
-  async _requestOnce(
-    method: string,
-    params: Record<string, any>,
-    timeoutMs: number,
-    attempt: { written: boolean }
-  ): Promise<any> {
-    try {
-      return await this._requestAttempt(method, params, timeoutMs, attempt);
-    } catch (err: any) {
+      // The transport is the only layer that knows whether the frame reached write(). The client never
+      // resends after a failed write; the caller decides, with fresh state, whether to send again.
       if (!attempt.written && err && typeof err === "object") err.notSent = true;
       throw err;
     }
@@ -1450,9 +1431,11 @@ export class KeepClient {
   async _requestAttempt(
     method: string,
     params: Record<string, any>,
-    timeoutMs: number,
+    opts: { timeoutMs?: number; _retried?: boolean },
     attempt: { written: boolean }
   ): Promise<any> {
+    const _retried = Boolean(opts?._retried);
+    const timeoutMs = opts?.timeoutMs ?? this._rpcTimeout(params, DEFAULT_RPC_TIMEOUT_MS);
     if (this._closed) {
       throw new KeepClientError("disconnected", "Client disconnected");
     }
@@ -1463,8 +1446,11 @@ export class KeepClient {
         try {
           await this.connect({ timeoutMs: Math.min(timeoutMs, 10000) });
         } catch (err) {
-          if (!this._closed && isClosedSocketError(err) && this._ws === staleWs && !this._connectingGen) {
-            await this.disconnect({ keepReconnectFalse: false });
+          if (!_retried && !this._closed && isClosedSocketError(err)) {
+            if (this._ws === staleWs && !this._connectingGen) {
+              await this.disconnect({ keepReconnectFalse: false });
+            }
+            return await this._requestAttempt(method, params, { timeoutMs, _retried: true }, attempt);
           }
           throw err;
         }
@@ -1565,6 +1551,11 @@ export class KeepClient {
               this._notifyPendingWaiters();
               if (isClosedSocketError(err)) {
                 this._invalidateBrokenSocket(ws, err);
+                // Callers that must not run twice pass `_retried: true`; anything else is resent once.
+                if (!_retried && !this._closed) {
+                  resolve(this._requestAttempt(method, params, { timeoutMs, _retried: true }, attempt));
+                  return;
+                }
                 reject(new KeepClientError("disconnected", err?.message));
                 return;
               }
