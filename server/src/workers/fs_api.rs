@@ -2505,8 +2505,8 @@ mod tests {
         assert_eq!(wt_res["ok"], json!(true), "{}", wt_res);
         let wt_dir = PathBuf::from(wt_res["folder"].as_str().unwrap());
         assert_eq!(
-            fs::read_to_string(wt_dir.join("f.txt")).unwrap(),
-            "upstream-v2\n"
+            fs::read_to_string(wt_dir.join("f.txt")).unwrap().trim(),
+            "upstream-v2"
         );
 
         // Advance linked worktree and branch from HEAD inside that linked worktree -> must use linked HEAD, not main repo HEAD
