@@ -3765,15 +3765,22 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
   // Peer entries in this composite can be cached, even when the peer is offline.
 }
 
+/**
+ * `freshPeerRead`: a `state.snapshot` event, which the hub emits only after reading the peer's
+ * store directly (initial sync or the peer's own reset). That read follows any ACKed write, so a
+ * lower head_seq means the peer's history started over and its ACK watermark no longer applies.
+ */
 function applySingleMachineSnapshot(
   coreId: string,
   mSnap: Record<string, any> | null | undefined,
-  awaiting?: ReadonlySet<string>
+  awaiting?: ReadonlySet<string>,
+  freshPeerRead = false
 ): void {
   if (!mSnap || typeof mSnap !== "object") return;
   const localCoreId = _daemonClient?.statusInfo?.localCoreId || null;
   const isLocal = coreId === localCoreId || mSnap.machine == null;
   const mAlias: string | null = isLocal ? null : mSnap.machine || null;
+  if (freshPeerRead && mAlias) _settingsAckSeqByMachine.delete(mAlias);
   if (Number.isFinite(mSnap.head_seq)) _lastSeqByCore.set(coreId, mSnap.head_seq);
   _syncedMachines.add(isLocal ? "local" : mAlias || "local");
 
@@ -4060,7 +4067,7 @@ async function syncSnapshotFromDaemon(
             continue;
           }
           if (ev.event === "state.snapshot") {
-            applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+            applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot, undefined, true);
             continue;
           }
           if (ev.event === "live.updated") {
@@ -4371,7 +4378,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       } else {
         _livePendingCx = null;
       }
-      applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+      applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot, undefined, true);
       flushDaemonRpcOutbox(cx).catch(() => {});
     } else if (ev.event === "state.patch" || ev.event === "live.updated") {
       if (

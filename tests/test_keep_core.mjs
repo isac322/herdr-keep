@@ -4884,6 +4884,30 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       78,
       "a local sync_since snapshot keeps the remote ACK watermark"
     );
+    // A peer that restores its store while its session stays up sends its own reset: the hub
+    // re-reads the peer and pushes a state.snapshot event with a lower head_seq. The peer never
+    // leaves `connected`, so that fresh read must replace the old ACK watermark.
+    host._activeWsPush?.({
+      type: "event",
+      event: "state.snapshot",
+      core_id: "rem-gpu",
+      data: {
+        snapshot: {
+          ...settingsSnapshot.snapshot,
+          core_id: "rem-gpu",
+          machine: "gpu-remote",
+          head_seq: 1,
+          settings: restoredSettings,
+          settings_overrides: restoredSettings,
+        },
+      },
+    });
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      77,
+      "a fresh peer snapshot after the peer's own reset replaces the ACK watermark"
+    );
     coreOutbox.clearToast();
     targetedSnapshots.clear();
     // Restore the two thread fixtures used by the remaining timeout checks.
