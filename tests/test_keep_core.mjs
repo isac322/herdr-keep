@@ -2766,6 +2766,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
   host.runs.length = 0;
   core.stopDaemonSync({ disconnect: true });
   const resumeCalls = [];
+  let resumeReplyHistory = null;
   host.wsMockActive = true;
   host.rpcHandler = async (method, params) => {
     resumeCalls.push({ method, params });
@@ -2777,6 +2778,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       };
     }
     if (method === "thread.resume") {
+      if (resumeReplyHistory) {
+        return { resumed: true, seq: 2, history: resumeReplyHistory, thread: { id: "tb-r9", unloaded: false } };
+      }
       return {
         resumed: true,
         thread: {
@@ -2810,6 +2814,37 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     0,
     "online resumeThread leaves terminal materialization to daemon doc.set CAS"
   );
+  // A Resume reply that ran under a peer history the app has since replaced describes a store
+  // that is gone. The action stays unknown and the result check decides instead of the reply.
+  host.pushWsEvent({
+    type: "event",
+    event: "state.snapshot",
+    core_id: "dev-core",
+    data: {
+      snapshot: {
+        core_id: "dev-core",
+        machine: "devbox",
+        head_seq: 5,
+        history: "hub-boot:1",
+        projects: {},
+        threads: {},
+        settings: {},
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  resumeReplyHistory = "hub-boot:0";
+  const staleResOk = await core.resumeThread("devbox/tb-r9", {
+    cwd: "/srv/remote-app",
+    machine: "devbox",
+    agent: "claude",
+  });
+  assert.equal(staleResOk, false, "a Resume reply from a replaced history is not applied");
+  assert.equal(core.getState().ui.checkingResult, true, "the Resume outcome is checked instead");
+  resumeReplyHistory = null;
+  core.mutateUi((u) => {
+    delete u.resumingByTab;
+  });
   core.stopDaemonSync({ disconnect: true });
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});

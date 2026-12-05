@@ -2621,18 +2621,25 @@ async function requestResultSnapshot(machine: string | null, reconnect = false):
   }
 }
 
+/**
+ * The hub stamps a relayed peer reply with the history that ran it. A reply that left before a
+ * replacement snapshot can arrive after it; it describes a store that is gone, so its outcome is
+ * unknown until a snapshot of the current history shows it.
+ */
+function replyFromReplacedHistory(machine: string | null | undefined, rpcRes: unknown): boolean {
+  if (machine == null || !rpcRes || typeof rpcRes !== "object") return false;
+  const replyHistory = (rpcRes as Record<string, unknown>).history;
+  if (typeof replyHistory !== "string") return false;
+  const installed = _settingsHistoryByMachine.get(machine);
+  return installed != null && installed !== replyHistory;
+}
+
 /** Applies a mutation reply; returns false when the reply belongs to a replaced history. */
 function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | null): boolean {
   if (!rpcRes || typeof rpcRes !== "object") return true;
   const machine = outboxMachine(entry);
-  // The hub stamps a relayed peer reply with the history that ran it. A reply that left before
-  // a replacement snapshot can arrive after it; it describes a store that is gone, so its
-  // outcome is unknown until a snapshot of the current history shows it.
+  if (replyFromReplacedHistory(machine, rpcRes)) return false;
   const replyHistory = typeof rpcRes.history === "string" ? rpcRes.history : null;
-  if (machine != null && replyHistory) {
-    const installed = _settingsHistoryByMachine.get(machine);
-    if (installed != null && installed !== replyHistory) return false;
-  }
   if (entry.method.startsWith("settings.")) {
     const lastSeq = _lastSeqByCore.get(outboxScopeCore(entry));
     if (
@@ -8199,21 +8206,19 @@ async function callLifecycleMutation(
     const res = await sendDaemonRpc((client) => client.request(method, params, MUTATION_RPC_OPTIONS), {
       _autoStartRetried: true,
     });
-    return readActionFlight().some((item) => item.id === id) ? res : null;
+    if (!readActionFlight().some((item) => item.id === id)) return null;
+    if (!replyFromReplacedHistory(entry.machine, res)) return res;
+    checkingResult = true;
+    markLifecycleResultUnknown(entry, id);
+    return null;
   } catch (error) {
-    const flight = readActionFlight();
-    if (!flight.some((item) => item.id === id)) return null;
+    if (!readActionFlight().some((item) => item.id === id)) return null;
     const err = error as MutationRpcError | null;
     if (rpcNotWritten(err)) {
       showToast(t("toast.notSent"));
     } else if (rpcDeliveryUnknown(err)) {
       checkingResult = true;
-      writeActionFlight(flight.map((item) => (item.id === id ? { ...item, phase: "sent-unknown" } : item)));
-      if (_daemonSyncOwner) {
-        scheduleOutboxReconcile();
-      } else {
-        void requestResultSnapshot(entry.machine, true);
-      }
+      markLifecycleResultUnknown(entry, id);
     } else {
       showToast(formatDaemonError(err, entry.machine));
       if (_daemonSyncOwner) syncSnapshotFromDaemon().catch(() => {});
@@ -8221,6 +8226,16 @@ async function callLifecycleMutation(
     return null;
   } finally {
     if (!checkingResult) endActionFlightMatching((item) => item.id === id);
+  }
+}
+
+/** Keeps a lifecycle action whose outcome is unknown until a snapshot shows it. */
+function markLifecycleResultUnknown(entry: ActionEntry, id: string): void {
+  writeActionFlight(readActionFlight().map((item) => (item.id === id ? { ...item, phase: "sent-unknown" } : item)));
+  if (_daemonSyncOwner) {
+    scheduleOutboxReconcile();
+  } else {
+    void requestResultSnapshot(entry.machine, true);
   }
 }
 
