@@ -97,7 +97,7 @@ struct LocalSnapshotBorrowed<'a> {
 #[serde(untagged)]
 enum MachineEntry<'a> {
     Local(LocalSnapshotBorrowed<'a>),
-    Remote(Cow<'a, MachineStateSnapshot>),
+    Remote(Box<Cow<'a, MachineStateSnapshot>>),
 }
 
 #[derive(Serialize)]
@@ -739,7 +739,8 @@ impl Hub {
                                 } else {
                                     Cow::Borrowed(rsnap.as_ref())
                                 };
-                                machines_map.insert(rcid.as_str(), MachineEntry::Remote(entry));
+                                machines_map
+                                    .insert(rcid.as_str(), MachineEntry::Remote(Box::new(entry)));
                             }
                             tracing::Span::current().record("threads", total_threads);
                             tracing::Span::current().record("projects", total_projects);
@@ -3424,6 +3425,7 @@ async fn run_ssh_peer_loop(
     let mut hub_shutdown = hub.subscribe_shutdown();
     let mut backoff_ms = 1000u64;
     let mut last_seq: i64 = 0;
+    let mut history = PeerHistory::default();
 
     loop {
         if *stop_rx.borrow() || *hub_shutdown.borrow() {
@@ -4128,6 +4130,7 @@ async fn run_ssh_peer_loop(
                 }
                 _ = &mut sync_timeout_sleep, if sync_started_at.is_some() => {
                     tracing::warn!(peer = %core_id, req_id = %active_sync_req_id, "peer sync response timed out; reconnecting");
+                    history.note_cursor(last_seq);
                     last_seq = 0;
                     break;
                 }
@@ -4185,6 +4188,7 @@ async fn run_ssh_peer_loop(
                                 if let Some(snap_val) = snap_opt {
                                     match serde_json::from_value::<MachineStateSnapshot>(snap_val.clone()) {
                                         Ok(mut ms) => {
+                                            ms.history = Some(history.fresh_read(last_seq, ms.head_seq));
                                             last_seq = ms.head_seq;
                                             if ms.live_views.is_empty() && !ms.threads.is_empty() {
                                                 for (tid, tr) in &ms.threads {
@@ -4212,6 +4216,7 @@ async fn run_ssh_peer_loop(
                                         }
                                         Err(e) => {
                                             tracing::warn!(peer = %core_id, error = %e, "failed to parse remote snapshot; resetting sync");
+                                            history.note_cursor(last_seq);
                                             last_seq = 0;
                                             break;
                                         }
@@ -4259,6 +4264,7 @@ async fn run_ssh_peer_loop(
                                     }
                                 } else if snap_opt.is_none() {
                                     tracing::warn!(peer = %core_id, "peer sync returned neither snapshot nor delta; reconnecting");
+                                    history.note_cursor(last_seq);
                                     last_seq = 0;
                                     break;
                                 }
@@ -4299,6 +4305,7 @@ async fn run_ssh_peer_loop(
                                 ).await;
                             } else {
                                 // sync-init rejected/errored: reset cursor and reconnect cleanly
+                                history.note_cursor(last_seq);
                                 last_seq = 0;
                                 break;
                             }
@@ -4332,6 +4339,7 @@ async fn run_ssh_peer_loop(
                                 if !synced_initial {
                                     if buffered_patches.len() >= MAX_BUFFERED_PATCHES {
                                         tracing::warn!(peer = %core_id, "buffered_patches limit reached during sync; resetting");
+                                        history.note_cursor(last_seq);
                                         last_seq = 0;
                                         break;
                                     }
@@ -4500,6 +4508,46 @@ async fn run_ssh_peer_loop(
     }
 }
 
+/// One peer's sequence history as seen by this hub process. Seqs compare only within one
+/// history, so clients scope their settings ACK watermarks to the token from `fresh_read`.
+#[derive(Default)]
+struct PeerHistory {
+    /// Highest seq seen in the current history, kept across the `last_seq = 0` resets that only
+    /// force a full resync.
+    observed: i64,
+    epoch: u64,
+}
+
+impl PeerHistory {
+    fn note_cursor(&mut self, last_seq: i64) {
+        self.observed = self.observed.max(last_seq);
+    }
+
+    /// A sync read of the peer's whole store. Events that arrive during the sync are buffered
+    /// and do not move `last_seq`, so everything already seen was committed before this read: a
+    /// lower head means the store started over (restored), which starts a new history.
+    fn fresh_read(&mut self, last_seq: i64, head_seq: i64) -> String {
+        if head_seq < self.observed.max(last_seq) {
+            self.epoch += 1;
+        }
+        self.observed = head_seq;
+        peer_history_token(self.epoch)
+    }
+}
+
+/// The boot part changes when the hub restarts; its first read follows every write it had
+/// acknowledged, so a new hub may start a new history.
+fn peer_history_token(epoch: u64) -> String {
+    static BOOT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:x}-{:x}", std::process::id(), nanos)
+    });
+    format!("{}:{epoch}", *BOOT)
+}
+
 async fn update_peer_status_guarded(
     hub: &Hub,
     generation: u64,
@@ -4569,6 +4617,38 @@ fn is_safe_ssh_target(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_history_names_a_new_history_only_when_the_store_starts_over() {
+        let mut h = PeerHistory::default();
+        let first = h.fresh_read(0, 1000);
+        // Same history: a later read and a reconnect read at or above what was seen.
+        assert_eq!(h.fresh_read(1000, 1000), first);
+        assert_eq!(h.fresh_read(1000, 1200), first);
+        // A store restored below what the hub had seen starts a new history.
+        let restored = h.fresh_read(1200, 1);
+        assert_ne!(restored, first);
+        assert_eq!(h.fresh_read(1, 5), restored);
+    }
+
+    #[test]
+    fn peer_history_survives_cursor_resets() {
+        let mut h = PeerHistory::default();
+        let first = h.fresh_read(0, 10);
+        // Events moved the cursor to 900, then a sync timeout reset it to 0 to force a full read.
+        h.note_cursor(900);
+        assert_eq!(
+            h.fresh_read(0, 950),
+            first,
+            "a full read above the old cursor is the same history"
+        );
+        h.note_cursor(990);
+        assert_ne!(
+            h.fresh_read(0, 3),
+            first,
+            "a full read below the old cursor is a new history"
+        );
+    }
 
     #[cfg(unix)]
     #[test]
@@ -4668,6 +4748,7 @@ mod tests {
             deleted_tabs: Vec::new(),
             deleted_projects: Vec::new(),
             live_views: BTreeMap::new(),
+            history: None,
         };
 
         let proj_payload = json!({

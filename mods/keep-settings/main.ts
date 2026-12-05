@@ -1533,7 +1533,7 @@ export default class KeepSettings extends View {
                     ? resolveCleanupRule({ ...ms, projectCleanupOverrides: { [proj.ovKey]: rawRule } }, proj.ovKey)
                     : { ...OFF_WORKTREE_CLEANUP_DEFAULTS, ...wc, mode: "custom" };
                 const patchPc = (patch: Record<string, any>): KeepSettingsData =>
-                  setPcRule(proj.ovKey, projectCleanupFieldPatch(patch, effRule));
+                  setPcRule(proj.ovKey, projectCleanupFieldPatch(patch));
                 return v_flex()
                   .w_full()
                   .gap(0)

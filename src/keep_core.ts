@@ -1643,12 +1643,13 @@ export async function loadSettingsFromDisk(): Promise<KeepSettings> {
 }
 
 /**
- * A project cleanup edit that changes only some fields of a custom rule. The merge applies
- * `$fields` to the rule it lands on, so an edit sent after a sibling edit failed does not carry
- * that failed field. `$base` is the rule the user saw, used when no custom rule exists yet.
+ * A project cleanup edit that changes only some fields of a custom rule (the toggles shown in
+ * Custom mode). The merge applies `$fields` to the custom rule it lands on. When the rule is not
+ * Custom there (the edit that made it Custom was not sent), the field edit does nothing, so it
+ * never carries an unsent mode change or a failed sibling field.
  */
-export function projectCleanupFieldPatch(fields: Record<string, any>, base: Record<string, any>): Record<string, any> {
-  return { $fields: { ...fields }, $base: { ...base, mode: "custom" } };
+export function projectCleanupFieldPatch(fields: Record<string, any>): Record<string, any> {
+  return { $fields: { ...fields } };
 }
 
 function mergeProjectCleanupOverridesMap(
@@ -1671,7 +1672,7 @@ function mergeProjectCleanupOverridesMap(
       delete out[ck];
     } else if (v.$fields && typeof v.$fields === "object") {
       const prev = out[ck];
-      out[ck] = { ...(prev?.mode === "custom" ? prev : v.$base), ...v.$fields, mode: "custom" };
+      if (prev?.mode === "custom") out[ck] = { ...prev, ...v.$fields, mode: "custom" };
     } else {
       out[ck] = { ...v };
     }
@@ -1834,14 +1835,21 @@ const LIVE_COALESCE_WINDOW_MS = 50;
 const _daemonHomeCache = new Map<string, string>();
 const _daemonHomePending = new Map<string, Promise<string>>();
 const _lastSeqByCore = new Map<string, number>();
-const _settingsAckSeqByMachine = new Map<string | null, number>();
+/** A settings ACK and the peer sequence history its seq belongs to. */
+interface SettingsAck {
+  seq: number;
+  history: string | null;
+}
+const _settingsAckSeqByMachine = new Map<string | null, SettingsAck>();
+/** The sequence history (`MachineStateSnapshot.history`) of the latest snapshot per machine. */
+const _settingsHistoryByMachine = new Map<string | null, string | null>();
 
 /** Drops ACK watermarks that a snapshot requested after them supersedes; such a snapshot may
  *  come from a new sequence history (restored store), so its lower head_seq is not stale. */
-function releaseSettingsAcks(before: Map<string | null, number>, only?: string | null): void {
-  for (const [machine, seq] of before) {
+function releaseSettingsAcks(before: Map<string | null, SettingsAck>, only?: string | null): void {
+  for (const [machine, ack] of before) {
     if (only !== undefined && machine !== only) continue;
-    if (_settingsAckSeqByMachine.get(machine) === seq) _settingsAckSeqByMachine.delete(machine);
+    if (_settingsAckSeqByMachine.get(machine) === ack) _settingsAckSeqByMachine.delete(machine);
   }
 }
 const TRANSIENT_RPC_IDLE_MS = 30000;
@@ -2625,7 +2633,12 @@ function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | 
       !(lastSeq != null && rpcRes.seq < lastSeq) &&
       !settingsPacketPredatesAck(machine, rpcRes.seq)
     ) {
-      if (Number.isFinite(rpcRes.seq)) _settingsAckSeqByMachine.set(machine, rpcRes.seq);
+      if (Number.isFinite(rpcRes.seq)) {
+        _settingsAckSeqByMachine.set(machine, {
+          seq: rpcRes.seq,
+          history: _settingsHistoryByMachine.get(machine) ?? null,
+        });
+      }
       applySyncedMachineSettings(machine, rpcRes.settings, rpcRes.settings_overrides);
     }
     return;
@@ -3365,10 +3378,20 @@ function mergeSyncedSettingsIntoShared(
   setShared("keep.settings", merged);
 }
 
-function settingsPacketPredatesAck(machine: string | null, seq: number): boolean {
+/**
+ * Seqs compare only within one sequence history. A snapshot passes its `history`: a different
+ * one (the hub saw the peer's store start over, or the hub restarted) drops the watermark.
+ * Patches pass none; the hub replays them only after the snapshot of their history.
+ */
+function settingsPacketPredatesAck(machine: string | null, seq: number, history?: string | null): boolean {
   // An RPC ACK can arrive before an older settings event; don't move the general state cursor.
   const acknowledged = _settingsAckSeqByMachine.get(machine);
-  return acknowledged != null && Number.isFinite(seq) && seq < acknowledged;
+  if (!acknowledged) return false;
+  if (history !== undefined && history !== acknowledged.history) {
+    _settingsAckSeqByMachine.delete(machine);
+    return false;
+  }
+  return Number.isFinite(seq) && seq < acknowledged.seq;
 }
 
 function applySyncedMachineSettings(
@@ -3683,14 +3706,15 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
     }
 
     if (isLocal) {
-      if (!settingsPacketPredatesAck(null, mSnap.head_seq)) syncedLocal = mSnap.settings || {};
+      if (!settingsPacketPredatesAck(null, mSnap.head_seq, mSnap.history ?? null)) syncedLocal = mSnap.settings || {};
+      _settingsHistoryByMachine.set(null, mSnap.history ?? null);
       if (Array.isArray(mSnap.machines)) mergedMachines = mSnap.machines;
       if (mSnap.cleanup && typeof mSnap.cleanup === "object") mergedCleanup = mSnap.cleanup;
     } else if (
       mAlias &&
       mSnap.settings &&
       typeof mSnap.settings === "object" &&
-      !settingsPacketPredatesAck(mAlias, mSnap.head_seq)
+      !settingsPacketPredatesAck(mAlias, mSnap.head_seq, mSnap.history ?? null)
     ) {
       const mk = normalizeMachineKey(mAlias);
       const effAliased = aliasProjectKeysInSettingsObj(mSnap.settings, mk);
@@ -3701,6 +3725,7 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
           : effAliased;
       remoteMachineSettings[mk] = pickKeys(ovSrc, MACHINE_SCOPED_KEYS);
     }
+    if (mAlias) _settingsHistoryByMachine.set(mAlias, mSnap.history ?? null);
   }
 
   const pendingRemoteAliases = new Set<string>();
@@ -3777,22 +3802,16 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
   // Peer entries in this composite can be cached, even when the peer is offline.
 }
 
-/**
- * `freshPeerRead`: a `state.snapshot` event, which the hub emits only after reading the peer's
- * store directly (initial sync or the peer's own reset). That read follows any ACKed write, so a
- * lower head_seq means the peer's history started over and its ACK watermark no longer applies.
- */
 function applySingleMachineSnapshot(
   coreId: string,
   mSnap: Record<string, any> | null | undefined,
-  awaiting?: ReadonlySet<string>,
-  freshPeerRead = false
+  awaiting?: ReadonlySet<string>
 ): void {
   if (!mSnap || typeof mSnap !== "object") return;
   const localCoreId = _daemonClient?.statusInfo?.localCoreId || null;
   const isLocal = coreId === localCoreId || mSnap.machine == null;
   const mAlias: string | null = isLocal ? null : mSnap.machine || null;
-  if (freshPeerRead && mAlias) _settingsAckSeqByMachine.delete(mAlias);
+  const history: string | null = mSnap.history ?? null;
   if (Number.isFinite(mSnap.head_seq)) _lastSeqByCore.set(coreId, mSnap.head_seq);
   _syncedMachines.add(isLocal ? "local" : mAlias || "local");
 
@@ -3864,9 +3883,10 @@ function applySingleMachineSnapshot(
   });
   retainFocusForUnloadedTransitions(prevUnloadedMap, updatedHostThreads);
 
-  if (mSnap.settings && !settingsPacketPredatesAck(mAlias, mSnap.head_seq)) {
+  if (mSnap.settings && !settingsPacketPredatesAck(mAlias, mSnap.head_seq, history)) {
     applySyncedMachineSettings(mAlias, mSnap.settings, mSnap.settings_overrides);
   }
+  _settingsHistoryByMachine.set(mAlias, history);
   reconcileSentUnknown(mAlias, undefined, awaiting);
 }
 
@@ -4079,7 +4099,7 @@ async function syncSnapshotFromDaemon(
             continue;
           }
           if (ev.event === "state.snapshot") {
-            applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot, undefined, true);
+            applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
             continue;
           }
           if (ev.event === "live.updated") {
@@ -4390,7 +4410,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       } else {
         _livePendingCx = null;
       }
-      applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot, undefined, true);
+      applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
       flushDaemonRpcOutbox(cx).catch(() => {});
     } else if (ev.event === "state.patch" || ev.event === "live.updated") {
       if (
@@ -4468,6 +4488,7 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _lastWrittenStateJson = null;
   _lastWrittenStateRev = 0;
   _settingsAckSeqByMachine.clear();
+  _settingsHistoryByMachine.clear();
   setShared(HEADER_OWNER_SHARED_KEY, null);
   const flight = readActionFlight();
   const unsent = [...readRpcActions(), ...flight.filter((entry) => !entry.phase)];

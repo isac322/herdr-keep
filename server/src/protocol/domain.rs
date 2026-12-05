@@ -491,6 +491,10 @@ pub struct MachineStateSnapshot {
         rename = "liveViews"
     )]
     pub live_views: BTreeMap<String, EffectiveThreadView>,
+    /// A peer snapshot's sequence history as named by the hub (`peer_history_token`). Seqs
+    /// compare only within one history. Absent for the hub's own store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

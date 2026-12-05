@@ -4752,12 +4752,12 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     seenMethods.length = 0;
     coreOutbox.updateSettings({
       projectCleanupOverrides: {
-        [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnDelete: true }, customRule),
+        [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnDelete: true }),
       },
     });
     coreOutbox.updateSettings({
       projectCleanupOverrides: {
-        [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnMerge: true }, customRule),
+        [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnMerge: true }),
       },
     });
     await nextTurn();
@@ -4783,6 +4783,41 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     assert.notEqual(sentRules[0].worktreeOnDelete, true, "the Merge toggle does not send the unsent Delete toggle");
     assert.equal(sentRules[0].worktreeSettledAfterDays, 3, "the Merge toggle keeps the rest of the rule");
     assert.equal(sentRules[0].$fields, undefined, "field patches never reach the wire");
+    // A toggle made while the edit to Custom was still queued does nothing once that edit is
+    // dropped: it must not send the unsent Custom rule.
+    const heldModeSlots = [0, 1].map((i) =>
+      coreOutbox
+        .getDaemonClient()
+        .request("thread.settle", { tab_id: `saturated-local-mode-${i}` }, { timeoutMs: 30000 })
+    );
+    await nextTurn();
+    seenMethods.length = 0;
+    coreOutbox.updateSettings({ projectCleanupOverrides: { "/tmp/project-f": customRule } });
+    const projectF = Object.keys(coreOutbox.getSettings().projectCleanupOverrides).find((k) =>
+      k.endsWith("/project-f")
+    );
+    coreOutbox.updateSettings({
+      projectCleanupOverrides: { [projectF]: coreOutbox.projectCleanupFieldPatch({ worktreeOnMerge: true }) },
+    });
+    await nextTurn();
+    assert.equal(coreOutbox.getSettings().projectCleanupOverrides[projectF].worktreeOnMerge, true);
+    const [expireModeEdit] = rpcDeadlines;
+    rpcDeadlines.delete(expireModeEdit);
+    expireModeEdit();
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getSettings().projectCleanupOverrides[projectF],
+      undefined,
+      "dropping the Custom edit leaves no rule for the project"
+    );
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(heldModeSlots);
+    await nextTurn();
+    const sentModeMaps = seenMethods
+      .filter(({ method }) => method === "settings.update")
+      .map(({ params }) => params.patch.projectCleanupOverrides);
+    assert.equal(sentModeMaps.length, 1);
+    assert.equal(sentModeMaps[0][projectF], undefined, "the toggle does not send the unsent Custom rule");
 
     // A restarted peer (store restored) disconnects first, which clears its ACK; the resync
     // snapshot then sets the new baseline below the old ACK.
@@ -4929,10 +4964,9 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       78,
       "a local sync_since snapshot keeps the remote ACK watermark"
     );
-    // A peer that restores its store while its session stays up sends its own reset: the hub
-    // re-reads the peer and pushes a state.snapshot event with a lower head_seq. The peer never
-    // leaves `connected`, so that fresh read must replace the old ACK watermark.
-    host._activeWsPush?.({
+    // A snapshot of the same history that was read before the ACK can still arrive after it
+    // (the hub runs reads and writes concurrently). It must not undo the ACK.
+    const restoredSnapshot = (history) => ({
       type: "event",
       event: "state.snapshot",
       core_id: "rem-gpu",
@@ -4944,14 +4978,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
           head_seq: 1,
           settings: restoredSettings,
           settings_overrides: restoredSettings,
+          ...(history ? { history } : {}),
         },
       },
     });
+    host._activeWsPush?.(restoredSnapshot(null));
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      78,
+      "a late snapshot of the same history keeps the ACK watermark"
+    );
+    // A peer that restores its store while its session stays up: the hub sees the fresh read go
+    // below what it had observed and names a new history, which replaces the old watermark.
+    host._activeWsPush?.(restoredSnapshot("hub-boot:1"));
     await nextTurn();
     assert.equal(
       coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
       77,
-      "a fresh peer snapshot after the peer's own reset replaces the ACK watermark"
+      "a snapshot of a new history replaces the ACK watermark"
     );
     coreOutbox.clearToast();
     targetedSnapshots.clear();
