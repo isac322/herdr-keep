@@ -9665,6 +9665,10 @@ export async function createNewThread({
 
   let daemonPrepared = false;
   let daemonErr: unknown = null;
+  // Whether the launch may skip preparation is decided by what was known before sending, not
+  // guessed from an error code afterwards: connection errors look the same for a stopped daemon and
+  // a reset socket.
+  const reachableAtClick = isDaemonConnected();
   try {
     const prep = (await sendDaemonRpc((c) =>
       c.prepareThread(
@@ -9696,12 +9700,15 @@ export async function createNewThread({
     }
   } catch (err) {
     daemonErr = err;
-    // Only an unreachable daemon falls back to launching without preparation. A request that the
-    // client could not send over a reachable connection is reported, so the user retries from the launcher.
-    const code = (err as MutationRpcError | null)?.code ?? "";
-    const offline = ["daemon_offline", "connect_failed", "peer_offline", "target_offline"].includes(code);
-    if ((err as MutationRpcError | null)?.notSent === true && !offline) {
-      return { ok: false, error: t("toast.notSent") };
+    const e = err as MutationRpcError | null;
+    // The hub reporting that it could not reach the target machine is a fact, like a daemon that
+    // was already offline when the user clicked: both launch without preparation. Any other failure
+    // over a connection that was up leaves the launcher open, because preparation may have run
+    // (unknown) or can simply be retried (not sent).
+    const targetUnreachable =
+      (e?.code === "target_offline" || e?.code === "peer_offline") && e?.details?.not_sent === true;
+    if (reachableAtClick && !targetUnreachable) {
+      return { ok: false, error: t(e?.notSent === true ? "toast.notSent" : "toast.resultUnknown") };
     }
   }
 
