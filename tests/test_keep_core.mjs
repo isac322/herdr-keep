@@ -4141,6 +4141,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const seenMethods = [];
     let failMode = "permanent";
     let settingsAckSeq = 0;
+    let settingsReplyHistory = null;
     let releaseHeldSettle;
     const releaseSaturated = [];
     const targetedSnapshots = new Map();
@@ -4206,7 +4207,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       }
       if (method === "settings.update" && failMode === "settings_admission") {
         const settings = { unloadSnoozedWhenIdle: true, unloadGraceSeconds: 10, ...params.patch };
-        return { seq: settingsAckSeq, settings, settings_overrides: settings };
+        const history = settingsReplyHistory ? { history: settingsReplyHistory } : {};
+        return { seq: settingsAckSeq, settings, settings_overrides: settings, ...history };
       }
       if (method === "settings.update" && failMode === "project_override_admission") {
         return { seq: settingsAckSeq + 2, settings: params.patch, settings_overrides: params.patch };
@@ -5036,6 +5038,64 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       79,
       "the history is still the one the ACK was recorded under"
     );
+    // The hub stamps a relayed reply with the history that ran it. A reply that left before a
+    // replacement snapshot can be queued behind it; it is from a store that is gone, so its
+    // outcome is unknown until a snapshot of the current history resolves it.
+    const currentSettings = { ...restoredSettings, unloadGraceSeconds: 79 };
+    targetedSnapshots.set("gpu-remote", {
+      local_core_id: "rem-gpu",
+      snapshot: {
+        ...settingsSnapshot.snapshot,
+        core_id: "rem-gpu",
+        machine: "gpu-remote",
+        head_seq: 1,
+        history: "hub-boot:1",
+        settings: currentSettings,
+        settings_overrides: currentSettings,
+      },
+    });
+    settingsReplyHistory = "hub-boot:0";
+    settingsAckSeq = 3;
+    seenMethods.length = 0;
+    const clockBefore = fixedOutboxTime;
+    fixedOutboxTime = Date.now();
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 80 });
+    await nextTurn();
+    await nextTurn();
+    assert.ok(
+      seenMethods.some(({ method, params }) => method === "state.snapshot" && params?.machine === "gpu-remote"),
+      "a reply from a replaced history fetches the current state"
+    );
+    const staleEntries = (host.shared.get("keep.rpcOutbox") || []).filter((e) => e.method === "settings.update");
+    assert.deepEqual(
+      staleEntries.map((e) => e.phase),
+      ["sent-unknown"],
+      "the stale reply leaves the write unknown instead of confirming it"
+    );
+    // The current history never shows that write, so it expires and the value returns to 79.
+    assert.equal(rpcDeadlines.size, 1, "the unknown write waits for its settings deadline");
+    const [expireStale] = rpcDeadlines;
+    rpcDeadlines.delete(expireStale);
+    fixedOutboxTime += 20_001;
+    expireStale();
+    fixedOutboxTime = clockBefore;
+    await nextTurn();
+    assert.equal(
+      (host.shared.get("keep.rpcOutbox") || []).filter((e) => e.method === "settings.update").length,
+      0,
+      "the expired write leaves the queue"
+    );
+    assert.equal(coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds, 79);
+    settingsReplyHistory = "hub-boot:1";
+    settingsAckSeq = 4;
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 81 });
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      81,
+      "a reply from the installed history applies"
+    );
+    settingsReplyHistory = null;
     coreOutbox.clearToast();
     targetedSnapshots.clear();
     // Restore the two thread fixtures used by the remaining timeout checks.

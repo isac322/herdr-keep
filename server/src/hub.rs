@@ -666,11 +666,14 @@ impl Hub {
 
             stamp_forwarded_response(&mut res, &alias);
             if let Some(seq) = res.get("seq").and_then(|x| x.as_i64()) {
+                // `Some(history)` when recorded: the history the write ran under, if known yet.
                 let recorded = match (&sent, self.peers_state.write().await.get_mut(remote_cid)) {
-                    (Some(sent), Some(entry)) => entry.record_ack(sent, seq),
-                    _ => false,
+                    (Some(sent), Some(entry)) => entry
+                        .record_ack(sent, seq)
+                        .then(|| entry.history().map(str::to_owned)),
+                    _ => None,
                 };
-                if !recorded {
+                let Some(history) = recorded else {
                     // The write ran on a store the current history replaced, so its outcome is
                     // unknown. Clients reconcile on this code; older clients drop the entry
                     // instead of resending a write that may have run.
@@ -678,6 +681,11 @@ impl Hub {
                         "write_outcome_unknown",
                         format!("Remote peer '{remote_cid}' changed while the write was in flight"),
                     ));
+                };
+                // The reply can still queue behind a newer snapshot on the client's socket; the
+                // history lets the client tell it apart.
+                if let (Some(history), Some(obj)) = (history, res.as_object_mut()) {
+                    obj.insert("history".into(), Value::String(history));
                 }
             }
             Ok(res)

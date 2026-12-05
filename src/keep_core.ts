@@ -2621,10 +2621,19 @@ async function requestResultSnapshot(machine: string | null, reconnect = false):
   }
 }
 
-function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | null): void {
-  if (!rpcRes || typeof rpcRes !== "object") return;
+/** Applies a mutation reply; returns false when the reply belongs to a replaced history. */
+function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | null): boolean {
+  if (!rpcRes || typeof rpcRes !== "object") return true;
+  const machine = outboxMachine(entry);
+  // The hub stamps a relayed peer reply with the history that ran it. A reply that left before
+  // a replacement snapshot can arrive after it; it describes a store that is gone, so its
+  // outcome is unknown until a snapshot of the current history shows it.
+  const replyHistory = typeof rpcRes.history === "string" ? rpcRes.history : null;
+  if (machine != null && replyHistory) {
+    const installed = _settingsHistoryByMachine.get(machine);
+    if (installed != null && installed !== replyHistory) return false;
+  }
   if (entry.method.startsWith("settings.")) {
-    const machine = outboxMachine(entry);
     const lastSeq = _lastSeqByCore.get(outboxScopeCore(entry));
     if (
       machine !== undefined &&
@@ -2636,12 +2645,12 @@ function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | 
       if (Number.isFinite(rpcRes.seq)) {
         _settingsAckSeqByMachine.set(machine, {
           seq: rpcRes.seq,
-          history: _settingsHistoryByMachine.get(machine) ?? null,
+          history: replyHistory ?? _settingsHistoryByMachine.get(machine) ?? null,
         });
       }
       applySyncedMachineSettings(machine, rpcRes.settings, rpcRes.settings_overrides);
     }
-    return;
+    return true;
   }
   const mAlias = outboxMachine(entry) ?? rpcRes.thread?.snapshot?.machine ?? rpcRes.project?.machine ?? null;
   mutateState((d) => {
@@ -2664,6 +2673,7 @@ function applyOutboxRpcResult(entry: OutboxEntry, rpcRes: Record<string, any> | 
       delete d.threads[entry.threadKey];
     }
   });
+  return true;
 }
 
 function sameSettingValue(expected: unknown, actual: unknown): boolean {
@@ -2882,7 +2892,11 @@ async function dispatchOutboxEntry(
   try {
     const res = await client.request(entry.method, entry.params, MUTATION_RPC_OPTIONS);
     if (!readRpcOutbox().some((item) => item.id === entry.id)) return false;
-    applyOutboxRpcResult(entry, res);
+    if (!applyOutboxRpcResult(entry, res)) {
+      markOutboxPhase(entry.id, "sent-unknown");
+      requestResultSnapshot(outboxMachine(entry) ?? null).catch(() => {});
+      return true;
+    }
     removeOutboxEntryById(entry.id);
     return true;
   } catch (error) {
