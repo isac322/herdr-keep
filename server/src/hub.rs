@@ -4510,12 +4510,27 @@ async fn run_ssh_peer_loop(
 
 /// One peer's sequence history as seen by this hub process. Seqs compare only within one
 /// history, so clients scope their settings ACK watermarks to the token from `fresh_read`.
-#[derive(Default)]
+/// History numbers come from one process-wide counter, so a replacement worker for the same
+/// peer never reuses a token its predecessor handed out.
 struct PeerHistory {
     /// Highest seq seen in the current history, kept across the `last_seq = 0` resets that only
     /// force a full resync.
     observed: i64,
     epoch: u64,
+}
+
+fn next_peer_history() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Default for PeerHistory {
+    fn default() -> Self {
+        Self {
+            observed: 0,
+            epoch: next_peer_history(),
+        }
+    }
 }
 
 impl PeerHistory {
@@ -4528,7 +4543,7 @@ impl PeerHistory {
     /// lower head means the store started over (restored), which starts a new history.
     fn fresh_read(&mut self, last_seq: i64, head_seq: i64) -> String {
         if head_seq < self.observed.max(last_seq) {
-            self.epoch += 1;
+            self.epoch = next_peer_history();
         }
         self.observed = head_seq;
         peer_history_token(self.epoch)
@@ -4648,6 +4663,20 @@ mod tests {
             first,
             "a full read below the old cursor is a new history"
         );
+    }
+
+    #[test]
+    fn replacement_peer_worker_starts_a_distinct_history() {
+        // The old worker named a history and the client keeps an ACK under it. A replacement
+        // worker reading a restored store must not hand out that same token again.
+        let mut old = PeerHistory::default();
+        let old_token = old.fresh_read(0, 1000);
+        let mut replacement = PeerHistory::default();
+        assert_ne!(replacement.fresh_read(0, 1), old_token);
+        // A restart inside the old worker also gets a token neither worker used before.
+        let restored = old.fresh_read(1000, 1);
+        assert_ne!(restored, old_token);
+        assert_ne!(restored, replacement.fresh_read(1, 1));
     }
 
     #[cfg(unix)]
