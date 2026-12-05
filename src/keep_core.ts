@@ -1642,6 +1642,15 @@ export async function loadSettingsFromDisk(): Promise<KeepSettings> {
   return merged;
 }
 
+/**
+ * A project cleanup edit that changes only some fields of a custom rule. The merge applies
+ * `$fields` to the rule it lands on, so an edit sent after a sibling edit failed does not carry
+ * that failed field. `$base` is the rule the user saw, used when no custom rule exists yet.
+ */
+export function projectCleanupFieldPatch(fields: Record<string, any>, base: Record<string, any>): Record<string, any> {
+  return { $fields: { ...fields }, $base: { ...base, mode: "custom" } };
+}
+
 function mergeProjectCleanupOverridesMap(
   curMap: Record<string, any> | null | undefined,
   patchMap: Record<string, any> | null | undefined,
@@ -1660,6 +1669,9 @@ function mergeProjectCleanupOverridesMap(
     if (!ck) continue;
     if (!v || typeof v !== "object" || (v.mode === "inherit" && Object.keys(v).length <= 1)) {
       delete out[ck];
+    } else if (v.$fields && typeof v.$fields === "object") {
+      const prev = out[ck];
+      out[ck] = { ...(prev?.mode === "custom" ? prev : v.$base), ...v.$fields, mode: "custom" };
     } else {
       out[ck] = { ...v };
     }

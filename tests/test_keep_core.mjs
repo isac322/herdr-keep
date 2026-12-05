@@ -4738,6 +4738,51 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       [["project-e"]],
       "the second local write does not resurrect the dropped edit"
     );
+    // Two toggles on one project rule carry only their own field: a Delete toggle that was not
+    // sent must not ride along with a later Merge toggle.
+    const projectE = Object.keys(coreOutbox.getSettings().projectCleanupOverrides).find((k) =>
+      k.endsWith("/project-e")
+    );
+    const heldFieldSlots = [0, 1].map((i) =>
+      coreOutbox
+        .getDaemonClient()
+        .request("thread.settle", { tab_id: `saturated-local-field-${i}` }, { timeoutMs: 30000 })
+    );
+    await nextTurn();
+    seenMethods.length = 0;
+    coreOutbox.updateSettings({
+      projectCleanupOverrides: {
+        [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnDelete: true }, customRule),
+      },
+    });
+    coreOutbox.updateSettings({
+      projectCleanupOverrides: {
+        [projectE]: coreOutbox.projectCleanupFieldPatch({ worktreeOnMerge: true }, customRule),
+      },
+    });
+    await nextTurn();
+    assert.equal(coreOutbox.getSettings().projectCleanupOverrides[projectE].worktreeOnDelete, true);
+    assert.equal(rpcDeadlines.size, 1, "only the Delete toggle is waiting for admission");
+    const [expireDeleteToggle] = rpcDeadlines;
+    rpcDeadlines.delete(expireDeleteToggle);
+    expireDeleteToggle();
+    await nextTurn();
+    assert.notEqual(
+      coreOutbox.getSettings().projectCleanupOverrides[projectE].worktreeOnDelete,
+      true,
+      "dropping the Delete toggle removes it from the projected rule"
+    );
+    for (const release of releaseSaturated.splice(0)) release();
+    await Promise.all(heldFieldSlots);
+    await nextTurn();
+    const sentRules = seenMethods
+      .filter(({ method }) => method === "settings.update")
+      .map(({ params }) => params.patch.projectCleanupOverrides[projectE]);
+    assert.equal(sentRules.length, 1);
+    assert.equal(sentRules[0].worktreeOnMerge, true);
+    assert.notEqual(sentRules[0].worktreeOnDelete, true, "the Merge toggle does not send the unsent Delete toggle");
+    assert.equal(sentRules[0].worktreeSettledAfterDays, 3, "the Merge toggle keeps the rest of the rule");
+    assert.equal(sentRules[0].$fields, undefined, "field patches never reach the wire");
 
     // A restarted peer (store restored) disconnects first, which clears its ACK; the resync
     // snapshot then sets the new baseline below the old ACK.
