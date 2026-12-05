@@ -2419,6 +2419,26 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "createNewThread places scratch folder under scratchBaseDir"
     );
 
+    // A preparation request that could not be sent over a reachable connection is reported to the
+    // launcher instead of launching in home; an unreachable daemon keeps the offline fallback.
+    for (const [code, expectLaunch] of [
+      ["disconnected", false],
+      ["target_offline", true],
+    ]) {
+      host.runs.length = 0;
+      host.rpcHandler = async (method) => {
+        if (method === "workspace.prepare_thread") {
+          throw Object.assign(new Error("prepare not sent"), { code, details: { not_sent: true } });
+        }
+        return {};
+      };
+      const res = await core.createNewThread({ isScratch: true, agentKind: "shell", name: "note" });
+      const launched = host.runs.some((c) => c.cmd === "space.new");
+      assert.equal(launched, expectLaunch, `an unsent ${code} preparation launches: ${expectLaunch}`);
+      assert.equal(res.ok, expectLaunch, `an unsent ${code} preparation returns ok: ${expectLaunch}`);
+      if (!expectLaunch) assert.equal(res.error, "Not sent", "the launcher shows Not sent");
+    }
+
     // discoverMachineRepos sends search roots to fs.repos RPC and excludes already-registered repos
     const tmpScan = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-discover-"));
     try {

@@ -9696,6 +9696,13 @@ export async function createNewThread({
     }
   } catch (err) {
     daemonErr = err;
+    // Only an unreachable daemon falls back to launching without preparation. A request that the
+    // client could not send over a reachable connection is reported, so the user retries from the launcher.
+    const code = (err as MutationRpcError | null)?.code ?? "";
+    const offline = ["daemon_offline", "connect_failed", "peer_offline", "target_offline"].includes(code);
+    if ((err as MutationRpcError | null)?.notSent === true && !offline) {
+      return { ok: false, error: t("toast.notSent") };
+    }
   }
 
   if (!daemonPrepared && !isScratch && worktreeMode === "worktree" && !(typeof checking === "function" && checking())) {
