@@ -8361,6 +8361,45 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "local::/Users/tester/acme",
       "getDefaultOnlineBinding skips offline remembered binding and chooses online local binding"
     );
+
+    // Concurrent local-pref saves serialize cleanly (latest update always wins)
+    core.updateSettings({ lastAgent: "claude" });
+    core.updateSettings({ lastAgent: "codex", lastScratchMachine: "prod-box" });
+    await new Promise((r) => setTimeout(r, 50));
+    const latestLocalEntry = Array.from(files.entries()).find(([p]) => p.endsWith("keep-local-prefs.json"));
+    const latestLocal = JSON.parse(latestLocalEntry[1]);
+    assert.equal(latestLocal.lastAgent, "codex");
+    assert.equal(latestLocal.lastScratchMachine, "prod-box");
+
+    // openExternalUrl validates http(s) and prefers cx.open_url
+    const openedUrls = [];
+    core.openExternalUrl("javascript:alert(1)", { open_url: (u) => openedUrls.push(u) });
+    core.openExternalUrl("https://github.com/acme/api", { open_url: (u) => openedUrls.push(u) });
+    assert.deepEqual(openedUrls, ["https://github.com/acme/api"]);
+
+    // Old daemon (v0.3.0 missing git.fetch in protocol.describe) rejects explicit baseRef fail-closed
+    core.stopDaemonSync({ disconnect: true });
+    let prepCalledOnOldDaemon = false;
+    host.rpcHandler = async (method) => {
+      if (method === "protocol.describe") {
+        return { schema_version: 2, methods: ["state.snapshot", "fs.branches", "workspace.prepare_thread"] };
+      }
+      if (method === "workspace.prepare_thread") {
+        prepCalledOnOldDaemon = true;
+        return { ok: true };
+      }
+      return { ok: true };
+    };
+    const oldDaemonRes = await core.createNewThread({
+      folder: "/Users/tester/acme",
+      machine: null,
+      worktreeMode: "worktree",
+      baseRef: "refs/remotes/origin/main",
+      agentKind: "codex",
+    });
+    assert.equal(oldDaemonRes.ok, false, "Explicit baseRef on v0.3.0 daemon fails closed");
+    assert.equal(prepCalledOnOldDaemon, false, "Does not call workspace.prepare_thread on unsupported daemon");
+
     void savedState;
 
     console.log(

@@ -61,6 +61,24 @@ mod imp {
         cmd.process_group(0);
     }
 
+    pub fn configure_isolated_subprocess(cmd: &mut Command) {
+        cmd.process_group(0);
+    }
+
+    pub fn kill_subprocess_tree(child: &mut std::process::Child) {
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            unsafe {
+                let _ = kill(-(pid as i32), SIGKILL);
+            }
+        }
+        let _ = child.kill();
+    }
+
     #[inline]
     pub fn hide_window(_cmd: &mut Command) {}
 
@@ -260,6 +278,15 @@ mod imp {
     #[inline]
     pub fn hide_window_async(cmd: &mut tokio::process::Command) {
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    #[inline]
+    pub fn configure_isolated_subprocess(cmd: &mut Command) {
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+
+    pub fn kill_subprocess_tree(child: &mut std::process::Child) {
+        let _ = child.kill();
     }
 
     pub fn is_process_alive(pid: u32) -> bool {

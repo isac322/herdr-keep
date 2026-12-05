@@ -270,7 +270,11 @@ export function popupAnchor(
 
 export function openExternalUrl(url: string, cx: KeepCx | Record<string, any> | null = null): void {
   const u = String(url || "").trim();
-  if (!u) return;
+  const hasControlChar = Array.from(u).some((ch) => {
+    const cc = ch.charCodeAt(0);
+    return cc < 0x20 || cc === 0x7f;
+  });
+  if (!u || !/^https?:\/\/\S+$/i.test(u) || hasControlChar) return;
   const cxAny = cx as Record<string, any> | null;
   if (typeof cxAny?.open_url === "function") {
     cxAny.open_url(u);
@@ -278,8 +282,10 @@ export function openExternalUrl(url: string, cx: KeepCx | Record<string, any> | 
   }
   const plat = hostWindow()?.platform || "macos";
   if (plat === "macos") exec("open", [u]).catch(() => {});
-  else if (plat === "windows") exec("cmd", ["/c", "start", "", u]).catch(() => {});
-  else exec("xdg-open", [u]).catch(() => {});
+  else if (plat === "windows") {
+    if (/[&|<>^%"!\r\n]/.test(u)) return;
+    exec("cmd", ["/c", "start", "", u]).catch(() => {});
+  } else exec("xdg-open", [u]).catch(() => {});
 }
 
 function encodeUtf8BytesFallback(str: string): Uint8Array {
@@ -1651,18 +1657,30 @@ export async function setHerdrAppearance(mode: string): Promise<"dark" | "light"
   return normalized;
 }
 
-async function saveLocalPrefsToDisk(next: KeepSettings): Promise<void> {
-  const path = localPrefsFilePath();
-  const localOnly = pickKeys(next, LOCAL_ONLY_PREF_KEYS);
-  const payload = `${JSON.stringify(localOnly, null, 2)}\n`;
-  try {
-    const cur = await readTextFile(path).catch(() => null);
-    await writeTextFile(path, payload, cur ?? null);
-  } catch {
-    try {
-      await fs.writeFile(path, payload);
-    } catch {}
-  }
+let _localPrefsSaveChain: Promise<void> = Promise.resolve();
+
+function saveLocalPrefsToDisk(_next?: KeepSettings): Promise<void> {
+  _localPrefsSaveChain = _localPrefsSaveChain
+    .catch(() => {})
+    .then(async () => {
+      const path = localPrefsFilePath();
+      const localOnly = pickKeys(getSettings(), LOCAL_ONLY_PREF_KEYS);
+      const payload = `${JSON.stringify(localOnly, null, 2)}\n`;
+      try {
+        const cur = await readTextFile(path).catch(() => null);
+        await writeTextFile(path, payload, cur ?? null);
+      } catch {
+        try {
+          const curRetry = await readTextFile(path).catch(() => null);
+          const freshLocal = pickKeys(getSettings(), LOCAL_ONLY_PREF_KEYS);
+          const freshPayload = `${JSON.stringify(freshLocal, null, 2)}\n`;
+          await writeTextFile(path, freshPayload, curRetry ?? null).catch(async () => {
+            await fs.writeFile(path, freshPayload);
+          });
+        } catch {}
+      }
+    });
+  return _localPrefsSaveChain;
 }
 
 export async function loadSettingsFromDisk(): Promise<KeepSettings> {
@@ -6904,6 +6922,8 @@ export async function fetchGitDiff(
   };
 }
 
+const _baseRefCapCache = new Map<string, boolean>();
+
 export async function listMachineBranches(
   folder: string | null | undefined,
   machine: string | null = null
@@ -6914,6 +6934,8 @@ export async function listMachineBranches(
   current: string | null;
   defaultBranch: string | null;
   upstreamDefault: string | null;
+  upstreamDefaultRef: string | null;
+  supportsBaseRef: boolean;
   repoIdentity: string | null;
   remote: { forge: string; slug: string; url: string } | null;
   worktrees: Array<{ path: string; branch: string }>;
@@ -6928,6 +6950,8 @@ export async function listMachineBranches(
     current: null,
     defaultBranch: null,
     upstreamDefault: null,
+    upstreamDefaultRef: null,
+    supportsBaseRef: false,
     repoIdentity: null,
     remote: null,
     worktrees: [],
@@ -6944,6 +6968,13 @@ export async function listMachineBranches(
     > | null;
     if (res && typeof res === "object") {
       const defBr = res.upstreamDefault || res.defaultBranch || null;
+      const supportsBaseRef =
+        res.supportsBaseRef === true ||
+        Object.prototype.hasOwnProperty.call(res, "upstreamDefault") ||
+        Object.prototype.hasOwnProperty.call(res, "repoIdentity");
+      if (res.isGit) {
+        _baseRefCapCache.set(normalizeMachineKey(machine), supportsBaseRef);
+      }
       return {
         ok: Boolean(res.ok),
         isGit: Boolean(res.isGit),
@@ -6951,6 +6982,8 @@ export async function listMachineBranches(
         current: res.current || null,
         defaultBranch: defBr,
         upstreamDefault: defBr,
+        upstreamDefaultRef: res.upstreamDefaultRef || null,
+        supportsBaseRef,
         repoIdentity: res.repoIdentity || null,
         remote: res.remote && typeof res.remote === "object" ? res.remote : null,
         worktrees: Array.isArray(res.worktrees) ? res.worktrees : [],
@@ -10095,16 +10128,12 @@ export function closeRightPanel(cx: KeepCx | Record<string, any> | null = null):
 
 export function toggleRightPanel(tabName?: string | null, cx: KeepCx | Record<string, any> | null = null): void {
   const lTree = layout() as Record<string, any> | null | undefined;
-  const activeTab =
-    findLayoutNode(lTree?.root || lTree, "panel-body")?.active ||
-    getRememberedRightPanelTab() ||
-    getState().ui.rightPanelTab;
-  const targetTab = tabName || activeTab || "diff";
+  const liveActive = findLayoutNode(lTree?.root || lTree, "panel-body")?.active || null;
   const open = isPanelOpen("panel");
-  if (open && activeTab === targetTab && getPanelAnim() !== "closing") {
+  if (open && getPanelAnim() !== "closing" && (!tabName || liveActive === tabName)) {
     closeRightPanel(cx);
   } else {
-    openRightPanel(targetTab, cx);
+    openRightPanel(tabName || getRememberedRightPanelTab() || liveActive || "diff", cx);
   }
 }
 
@@ -10161,6 +10190,7 @@ export async function createNewThread({
   worktreeMode,
   branchName,
   baseRef = null,
+  skipWorktreeModeMemory = false,
   agentKind,
   promptText,
   isScratch = false,
@@ -10173,6 +10203,7 @@ export async function createNewThread({
   worktreeMode?: string | null;
   branchName?: string | null;
   baseRef?: string | null;
+  skipWorktreeModeMemory?: boolean;
   agentKind?: string | null;
   promptText?: string | null;
   isScratch?: boolean;
@@ -10184,6 +10215,34 @@ export async function createNewThread({
   let targetSpaceId = projectSpaceId || null;
   let isWorktree = false;
   let argv: string[] | null = null;
+
+  // Fail closed when an explicit baseRef targets an older daemon that silently ignores base_ref.
+  if (baseRef && !isScratch && worktreeMode === "worktree" && !(typeof checking === "function" && checking())) {
+    const mk = normalizeMachineKey(targetMachine);
+    let capKnown = _baseRefCapCache.get(mk);
+    if (capKnown === undefined && !targetMachine) {
+      const desc = (await sendDaemonRpc((c) => c.describe()).catch(() => null)) as Record<string, any> | null;
+      if (Array.isArray(desc?.methods)) {
+        capKnown = desc.methods.includes("git.fetch");
+        _baseRefCapCache.set(mk, capKnown);
+      }
+    }
+    if (capKnown === undefined && targetMachine && targetFolder) {
+      const probeBr = (await sendDaemonRpc((c) => c.fsBranches(targetFolder, resolveDaemonTarget(targetMachine))).catch(
+        () => null
+      )) as Record<string, any> | null;
+      if (probeBr && typeof probeBr === "object" && probeBr.isGit) {
+        capKnown =
+          probeBr.supportsBaseRef === true ||
+          Object.prototype.hasOwnProperty.call(probeBr, "upstreamDefault") ||
+          Object.prototype.hasOwnProperty.call(probeBr, "repoIdentity");
+        _baseRefCapCache.set(mk, capKnown);
+      }
+    }
+    if (capKnown === false) {
+      return { ok: false, error: t("newThread.baseRefUnsupportedDaemon") };
+    }
+  }
 
   let daemonPrepared = false;
   let daemonErr: unknown = null;
@@ -10277,7 +10336,7 @@ export async function createNewThread({
   }
   if (isScratch) {
     setRememberedScratchMachine(targetMachine);
-  } else if (baseProjectFolder) {
+  } else if (baseProjectFolder && !skipWorktreeModeMemory) {
     if (worktreeMode === "local" || worktreeMode === "worktree") {
       setRememberedWorktreeMode(targetMachine, baseProjectFolder, worktreeMode);
     }

@@ -42,6 +42,8 @@ import {
   getSettings,
   lookupThreadMeta,
   normalizeTabId,
+  normalizeFolderPath,
+  locKey,
   type UnifiedBinding,
   type UnifiedProject,
 } from "../../src/keep_core.ts";
@@ -53,7 +55,7 @@ type PopoverKind = "machine" | "agent" | "base" | "worktrees" | "threads" | null
 export default class KeepProjectHome extends View {
   _closed!: boolean;
   _scope!: ViewScope | null;
-  _branchGen!: number;
+  _branchGenByKey!: Record<string, number>;
   _lastKey!: string | null;
   _submitting!: boolean;
   _fetching!: boolean;
@@ -74,6 +76,7 @@ export default class KeepProjectHome extends View {
       isGit: boolean;
       current: string | null;
       upstreamDefault: string | null;
+      upstreamDefaultRef: string | null;
       branches: Array<Record<string, any>>;
       worktrees: Array<{ path: string; branch: string }>;
       lastFetchedAt: number | null;
@@ -83,7 +86,7 @@ export default class KeepProjectHome extends View {
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._closed = false;
     this._scope = createViewScope(this, cx);
-    this._branchGen = 0;
+    this._branchGenByKey = {};
     this._lastKey = null;
     this._submitting = false;
     this._fetching = false;
@@ -115,7 +118,9 @@ export default class KeepProjectHome extends View {
 
   close(): void {
     this._closed = true;
-    this._branchGen++;
+    for (const k of Object.keys(this._branchGenByKey)) {
+      this._branchGenByKey[k] = (this._branchGenByKey[k] || 0) + 1;
+    }
     this._scope?.close();
     this._scope = null;
     this.handle?.release();
@@ -136,36 +141,65 @@ export default class KeepProjectHome extends View {
     if (!binding?.folder || !binding.online || (typeof checking === "function" && checking())) {
       return;
     }
-    const existing = this.branchCache[binding.bindingKey];
+    const key = binding.bindingKey;
+    const existing = this.branchCache[key];
     if (!force && existing && (existing.loading || existing.branches.length > 0 || existing.isGit === false)) {
       return;
     }
-    this.branchCache[binding.bindingKey] = {
+    this.branchCache[key] = {
       loading: true,
-      isGit: binding.isGit,
-      current: binding.currentBranch,
-      upstreamDefault: binding.defaultBranch,
+      isGit: Boolean(binding.isGit || existing?.isGit),
+      current: binding.currentBranch || existing?.current || null,
+      upstreamDefault: binding.defaultBranch || existing?.upstreamDefault || null,
+      upstreamDefaultRef: existing?.upstreamDefaultRef || null,
       branches: existing?.branches || [],
       worktrees: existing?.worktrees || [],
       lastFetchedAt: existing?.lastFetchedAt || null,
     };
-    const gen = ++this._branchGen;
-    const key = binding.bindingKey;
+    const gen = (this._branchGenByKey[key] || 0) + 1;
+    this._branchGenByKey[key] = gen;
     const folder = binding.folder;
     const machine = binding.machine;
     this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
-      const res = await listMachineBranches(folder, machine);
-      if (isClosed() || gen !== this._branchGen) return;
-      this.branchCache[key] = {
-        loading: false,
-        isGit: res.isGit,
-        current: res.current || binding.currentBranch || null,
-        upstreamDefault: res.upstreamDefault || res.defaultBranch || binding.defaultBranch || null,
-        branches: Array.isArray(res.branches) ? res.branches : [],
-        worktrees: Array.isArray(res.worktrees) ? res.worktrees : [],
-        lastFetchedAt: this.branchCache[key]?.lastFetchedAt || null,
-      };
-      c2.notify();
+      try {
+        const res = await listMachineBranches(folder, machine);
+        if (isClosed() || gen !== this._branchGenByKey[key]) {
+          if (this.branchCache[key] && gen === this._branchGenByKey[key]) {
+            this.branchCache[key].loading = false;
+          }
+          return;
+        }
+        if (!res.ok && res.error) {
+          this.branchCache[key] = {
+            ...(this.branchCache[key] || existing),
+            loading: false,
+            isGit: Boolean(binding.isGit || existing?.isGit),
+            current: binding.currentBranch || existing?.current || null,
+            upstreamDefault: binding.defaultBranch || existing?.upstreamDefault || null,
+            upstreamDefaultRef: existing?.upstreamDefaultRef || null,
+            branches: existing?.branches || [],
+            worktrees: existing?.worktrees || [],
+            lastFetchedAt: existing?.lastFetchedAt || null,
+          };
+        } else {
+          this.branchCache[key] = {
+            loading: false,
+            isGit: res.isGit,
+            current: res.current || binding.currentBranch || null,
+            upstreamDefault: res.upstreamDefault || res.defaultBranch || binding.defaultBranch || null,
+            upstreamDefaultRef: res.upstreamDefaultRef || null,
+            branches: Array.isArray(res.branches) ? res.branches : [],
+            worktrees: Array.isArray(res.worktrees) ? res.worktrees : [],
+            lastFetchedAt: this.branchCache[key]?.lastFetchedAt || null,
+          };
+        }
+        c2.notify();
+      } catch {
+        if (this.branchCache[key] && gen === this._branchGenByKey[key]) {
+          this.branchCache[key].loading = false;
+        }
+        if (!isClosed()) c2.notify();
+      }
     });
     void cx;
   }
@@ -211,35 +245,58 @@ export default class KeepProjectHome extends View {
   resolvedBase(binding: UnifiedBinding | null): string {
     if (!binding) return "HEAD";
     const picked = this.baseByBinding[binding.bindingKey];
-    if (picked) return picked;
+    if (picked) return picked.replace(/^refs\/(?:remotes|heads)\//, "");
     const cached = this.branchCache[binding.bindingKey];
     return cached?.upstreamDefault || binding.defaultBranch || "HEAD";
+  }
+
+  resolvedBaseValue(binding: UnifiedBinding | null): string | null {
+    if (!binding) return null;
+    const picked = this.baseByBinding[binding.bindingKey];
+    return picked || null;
+  }
+
+  effectiveIsGit(binding: UnifiedBinding | null): boolean {
+    if (!binding) return false;
+    return Boolean(binding.isGit || this.branchCache[binding.bindingKey]?.isGit);
   }
 
   matchInputBranchState(
     binding: UnifiedBinding | null,
     isWt: boolean
-  ): { existingWt: boolean; existingLocalRef: boolean; typed: string } {
-    if (!binding || !isWt) return { existingWt: false, existingLocalRef: false, typed: "" };
+  ): { existingWt: boolean; existingWtPath: string | null; existingLocalRef: boolean; typed: string } {
+    if (!binding || !isWt) return { existingWt: false, existingWtPath: null, existingLocalRef: false, typed: "" };
     const typed = this.branchInput.value().trim();
-    if (!typed) return { existingWt: false, existingLocalRef: false, typed: "" };
+    if (!typed) return { existingWt: false, existingWtPath: null, existingLocalRef: false, typed: "" };
     const cached = this.branchCache[binding.bindingKey];
     const worktrees = cached?.worktrees || [];
     const branches = cached?.branches || [];
-    const existingWt =
-      worktrees.some((w) => w.branch === typed) ||
-      branches.some((b) => b.kind === "local" && b.shortName === typed && Boolean(b.checkedOutIn));
+    const matchedWt = worktrees.find((w) => w.branch === typed) || null;
+    const matchedLocalBr = branches.find((b) => b.kind === "local" && b.shortName === typed) || null;
+    const existingWtPath = matchedWt?.path || matchedLocalBr?.checkedOutIn || null;
+    const existingWt = Boolean(matchedWt || matchedLocalBr?.checkedOutIn);
     const existingLocalRef =
       !existingWt && branches.some((b) => b.kind === "local" && (b.name === typed || b.shortName === typed));
-    return { existingWt, existingLocalRef, typed };
+    return { existingWt, existingWtPath, existingLocalRef, typed };
   }
 
   launch(cx: KeepCx): void {
     const { proj, binding } = this.resolveContext();
     if (!proj || !binding?.online || this._submitting) return;
-    const isWt = binding.isGit && getRememberedWorktreeMode(binding.machine, binding.folder) === "worktree";
+    const effIsGit = this.effectiveIsGit(binding);
+    const isWt = effIsGit && getRememberedWorktreeMode(binding.machine, binding.folder) === "worktree";
     const rawVal = (isWt ? this.branchInput.value() : this.titleInput.value()).trim();
-    const baseRef = isWt ? this.resolvedBase(binding) : null;
+    const { existingWt, existingWtPath } = this.matchInputBranchState(binding, isWt);
+    const explicitBase = isWt ? this.resolvedBaseValue(binding) : null;
+
+    const attachPath = existingWt && existingWtPath ? existingWtPath : null;
+    const targetSpaceId = attachPath
+      ? spaces().find(
+          (sp) =>
+            (sp.machine ?? null) === binding.machine &&
+            normalizeFolderPath(sp.folder) === normalizeFolderPath(attachPath)
+        )?.id || null
+      : binding.spaceIds?.[0] || null;
 
     this._submitting = true;
     this.popover = null;
@@ -247,14 +304,15 @@ export default class KeepProjectHome extends View {
 
     this._scope?.spawn(async (c2: AsyncContext, isClosed: () => boolean) => {
       const res = await createNewThread({
-        projectSpaceId: binding.spaceIds?.[0] || null,
+        projectSpaceId: targetSpaceId,
         projectName: proj.name,
         machine: binding.machine,
-        folder: binding.folder,
-        name: isWt ? rawVal || null : rawVal || null,
-        worktreeMode: isWt ? "worktree" : "local",
-        branchName: isWt ? rawVal || null : null,
-        baseRef: isWt ? baseRef : null,
+        folder: attachPath || binding.folder,
+        name: attachPath ? null : rawVal || null,
+        worktreeMode: attachPath ? "local" : isWt ? "worktree" : "local",
+        branchName: attachPath ? null : isWt ? rawVal || null : null,
+        baseRef: attachPath ? null : isWt ? explicitBase : null,
+        skipWorktreeModeMemory: Boolean(attachPath),
         agentKind: this.agent,
         isScratch: false,
       });
@@ -313,7 +371,7 @@ export default class KeepProjectHome extends View {
     const allPanes = panes();
     const termMap = new Map<string, any>();
     for (const tm of terminals()) {
-      if (tm?.id) termMap.set(tm.id, tm);
+      if (tm?.address) termMap.set(tm.address, tm);
     }
     const agentMap = new Map<string, any>();
     for (const ag of agents()) {
@@ -329,6 +387,21 @@ export default class KeepProjectHome extends View {
       }
       list.push(p);
     }
+    const resolveOwningBindingKey = (sp: any, gi: any): string => {
+      const spMachine = (sp as any).machine ?? null;
+      const spFolderNorm = normalizeFolderPath(sp.folder);
+      const giRootNorm = normalizeFolderPath(gi?.root || gi?.repoRoot || sp.folder);
+      const matched =
+        proj.bindings.find((bd) => bd.spaceIds.includes(sp.id)) ||
+        proj.bindings.find(
+          (bd) =>
+            (bd.machine ?? null) === spMachine &&
+            (normalizeFolderPath(bd.folder) === spFolderNorm || normalizeFolderPath(bd.folder) === giRootNorm)
+        ) ||
+        proj.bindings.find((bd) => (bd.machine ?? null) === spMachine) ||
+        null;
+      return matched?.bindingKey || locKey(spMachine, giRootNorm || sp.folder || "");
+    };
     const hostSet = new Set<string>();
     const now = Date.now();
     const pal = C();
@@ -343,6 +416,7 @@ export default class KeepProjectHome extends View {
         (proj.repoIdentity && gi?.repoIdentity === proj.repoIdentity);
       if (!belongs) continue;
 
+      const owningBKey = resolveOwningBindingKey(sp, gi);
       for (const tab of sp.tabs || []) {
         if (!tab?.id || seenIds.has(tab.id)) continue;
         seenIds.add(tab.id);
@@ -350,8 +424,7 @@ export default class KeepProjectHome extends View {
         const tabPanes = panesByTab.get(tab.id) || [];
         const cls = classifyThread(tab, sp, meta, s, st, tabPanes, termMap, now, agentMap, pal);
         if (cls.archived) continue;
-        const bKey = `${spMachine || "local"}::${sp.folder || ""}`;
-        hostSet.add(bKey);
+        hostSet.add(owningBKey);
         const urgent = Boolean(
           cls.isBlocked ||
             cls.liveStatus === "pending_approval" ||
@@ -365,7 +438,7 @@ export default class KeepProjectHome extends View {
           title: cls.title || meta?.title || tab.name || "Thread",
           agent: cls.agent || meta?.snapshot?.agent || meta?.lastKnownAgent || "shell",
           machine: spMachine,
-          bindingKey: bKey,
+          bindingKey: owningBKey,
           branch: cls.branch || meta?.snapshot?.branch || gi?.branch || null,
           settled: Boolean(cls.settled),
           snoozed: Boolean(cls.snoozedActive),
@@ -406,6 +479,7 @@ export default class KeepProjectHome extends View {
       radius: 0,
       bg: c.popover,
       elevation: "popup",
+      stopProp: true,
       child: v_flex()
         .w_full()
         .pt(4)
@@ -535,6 +609,7 @@ export default class KeepProjectHome extends View {
       radius: 0,
       bg: c.popover,
       elevation: "popup",
+      stopProp: true,
       child: v_flex()
         .w_full()
         .pt(4)
@@ -606,15 +681,40 @@ export default class KeepProjectHome extends View {
     });
   }
 
-  renderBasePopover(binding: UnifiedBinding, currentBase: string): Element {
+  renderBasePopover(binding: UnifiedBinding, currentBaseDisplay: string): Element {
     const c = C();
     const cached = this.branchCache[binding.bindingKey];
     const branches = cached?.branches || [];
     const upstreamDef = cached?.upstreamDefault || binding.defaultBranch || null;
+    const upstreamDefRef = cached?.upstreamDefaultRef || null;
+    const activeVal = this.resolvedBaseValue(binding) || upstreamDefRef || upstreamDef || "HEAD";
 
-    const upstreamRows: Array<{ ref: string; age: string }> = [];
+    type BaseRow = { id: string; value: string; label: string; age: string };
+    const nameCounts = new Map<string, number>();
+    for (const br of branches) {
+      const n = String(br.name || "");
+      if (n) nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
+    }
+    const formatRow = (br: Record<string, any>, fallbackName: string, age: string): BaseRow => {
+      const name = String(br.name || fallbackName);
+      const refVal = String(br.ref || name);
+      const collides = (nameCounts.get(name) || 0) > 1;
+      const label = collides ? `${name} (${br.kind === "local" ? "local" : "remote"})` : name;
+      const id = collides ? `${br.kind === "local" ? "local:" : "remote:"}${name}` : name;
+      return { id, value: refVal, label, age };
+    };
+
+    const upstreamRows: BaseRow[] = [];
     if (upstreamDef) {
-      upstreamRows.push({ ref: upstreamDef, age: "" });
+      const matchedDef = branches.find(
+        (b) => (upstreamDefRef && b.ref === upstreamDefRef) || (b.kind === "remote" && b.name === upstreamDef)
+      );
+      upstreamRows.push({
+        id: upstreamDef,
+        value: upstreamDefRef || matchedDef?.ref || `refs/remotes/${upstreamDef}`,
+        label: upstreamDef,
+        age: "",
+      });
     }
     for (const br of branches) {
       if (
@@ -622,26 +722,26 @@ export default class KeepProjectHome extends View {
         (br.remote === "upstream" || br.remote === "origin") &&
         (br.shortName === "main" || br.shortName === "master") &&
         br.name !== upstreamDef &&
-        !upstreamRows.some((r) => r.ref === br.name)
+        !upstreamRows.some((r) => r.label === br.name)
       ) {
         const ts = Number(br.committerDate) ? Number(br.committerDate) * 1000 : 0;
-        upstreamRows.push({ ref: br.name, age: ts ? formatRelativeAge(ts) : "" });
+        upstreamRows.push(formatRow(br, String(br.name || ""), ts ? formatRelativeAge(ts) : ""));
       }
     }
 
-    const headRows = [{ ref: "HEAD", age: t("time.now") }];
-    const otherRows: Array<{ ref: string; age: string }> = [];
+    const headRows: BaseRow[] = [{ id: "HEAD", value: "HEAD", label: "HEAD", age: t("time.now") }];
+    const otherRows: BaseRow[] = [];
     for (const br of branches) {
       const name = String(br.name || "");
       if (!name) continue;
-      if (upstreamRows.some((u) => u.ref === name)) continue;
+      if (upstreamRows.some((u) => u.value === br.ref || (u.label === name && br.kind === "remote"))) continue;
       if (br.kind === "local" || br.kind === "remote") {
         const ts = Number(br.committerDate) ? Number(br.committerDate) * 1000 : 0;
-        otherRows.push({ ref: name, age: ts ? formatRelativeAge(ts) : "" });
+        otherRows.push(formatRow(br, name, ts ? formatRelativeAge(ts) : ""));
       }
     }
-    if (upstreamRows.length === 0 && !branches.length && currentBase && currentBase !== "HEAD") {
-      upstreamRows.push({ ref: currentBase, age: "" });
+    if (upstreamRows.length === 0 && !branches.length && currentBaseDisplay && currentBaseDisplay !== "HEAD") {
+      upstreamRows.push({ id: currentBaseDisplay, value: currentBaseDisplay, label: currentBaseDisplay, age: "" });
     }
 
     const groups = [
@@ -656,6 +756,7 @@ export default class KeepProjectHome extends View {
       radius: 0,
       bg: c.popover,
       elevation: "popup",
+      stopProp: true,
       child: v_flex()
         .w_full()
         .pt(4)
@@ -674,10 +775,10 @@ export default class KeepProjectHome extends View {
                 }
                 items.push(div().px(12).pt(6).pb(4).text_size(10.5).font_semibold().text_color(c.muted).child(g.label));
                 for (const row of g.rows) {
-                  const on = currentBase === row.ref;
+                  const on = activeVal === row.value || activeVal === row.label;
                   items.push(
                     h_flex()
-                      .id(`ph-base-${row.ref}`)
+                      .id(`ph-base-${row.id}`)
                       .w_full()
                       .h(30)
                       .pr(11)
@@ -692,7 +793,7 @@ export default class KeepProjectHome extends View {
                         if (!on) sh.bg(c.hover);
                       })
                       .on_click((_e, c2) => {
-                        this.baseByBinding[binding.bindingKey] = row.ref;
+                        this.baseByBinding[binding.bindingKey] = row.value;
                         this.popover = null;
                         c2.notify();
                       })
@@ -710,7 +811,7 @@ export default class KeepProjectHome extends View {
                               .child(on ? svg(I("check")).w(12).h(12).text_color(c.accentText) : div())
                           )
                           .child(
-                            flexTruncateText(row.ref, {
+                            flexTruncateText(row.label, {
                               size: UI.fsSub,
                               weight: on ? "semibold" : "normal",
                               color: c.fg,
@@ -760,6 +861,7 @@ export default class KeepProjectHome extends View {
       radius: 0,
       bg: c.popover,
       elevation: "popup",
+      stopProp: true,
       child: v_flex()
         .w_full()
         .pt(4)
@@ -790,7 +892,7 @@ export default class KeepProjectHome extends View {
                   .cursor_pointer()
                   .hover((sh) => sh.bg(c.hover))
                   .on_click((_e, c2) => {
-                    if (binding.isGit) {
+                    if (this.effectiveIsGit(binding)) {
                       setRememberedWorktreeMode(binding.machine, binding.folder, "worktree");
                     }
                     this.branchInput.set_value(wt.branch);
@@ -824,6 +926,7 @@ export default class KeepProjectHome extends View {
       radius: 0,
       bg: c.popover,
       elevation: "popup",
+      stopProp: true,
       child: v_flex()
         .w_full()
         .pt(4)
@@ -964,10 +1067,11 @@ export default class KeepProjectHome extends View {
     }
 
     const isOnline = Boolean(binding.online);
+    const effIsGit = this.effectiveIsGit(binding);
     const isMultiMachine = proj.bindings.length > 1;
     const isSingleRemote = !isMultiMachine && Boolean(binding.machine);
-    const mode = binding.isGit ? getRememberedWorktreeMode(binding.machine, binding.folder) : "local";
-    const isWt = Boolean(binding.isGit && mode === "worktree");
+    const mode = effIsGit ? getRememberedWorktreeMode(binding.machine, binding.folder) : "local";
+    const isWt = Boolean(effIsGit && mode === "worktree");
     const resolvedBase = this.resolvedBase(binding);
     const curAgent = AGENT_DEFS[this.agent] || {
       id: this.agent,
@@ -983,9 +1087,14 @@ export default class KeepProjectHome extends View {
     const buckets = this.projectThreadBuckets(proj);
     const cachedInfo = this.branchCache[binding.bindingKey];
     const worktreeList = cachedInfo?.worktrees || [];
+    const narrowHome = Number(shared("keep.hdrW")) > 0 && Number(shared("keep.hdrW")) < 700;
+    const baseSelectable = effIsGit && isWt && !existingWt && !existingLocalRef;
+    const machinePopOpen = isMultiMachine && this.popover === "machine";
+    const agentPopOpen = isOnline && this.popover === "agent";
+    const basePopOpen = isOnline && baseSelectable && this.popover === "base";
 
     const slotBaseEl = (): Element => {
-      if (!binding.isGit) {
+      if (!effIsGit) {
         return h_flex()
           .flex_1()
           .h(36)
@@ -1095,9 +1204,6 @@ export default class KeepProjectHome extends View {
                 .flex_none()
                 .text_color(c.dim)
             )
-        )
-        .when(baseOpen, (el) =>
-          el.child(div().absolute().top(40).left(0).child(this.renderBasePopover(binding, resolvedBase)))
         );
     };
 
@@ -1111,7 +1217,7 @@ export default class KeepProjectHome extends View {
         const nk = normalizeKey(e);
         const typing = anyInputFocused([this.branchInput, this.titleInput], c2);
 
-        if (nk.alt && nk.key === "w" && binding.isGit && isOnline) {
+        if (nk.alt && nk.key === "w" && effIsGit && isOnline) {
           const nextMode = mode === "worktree" ? "local" : "worktree";
           setRememberedWorktreeMode(binding.machine, binding.folder, nextMode);
           this.popover = null;
@@ -1181,6 +1287,8 @@ export default class KeepProjectHome extends View {
               .items_center()
               .child(
                 v_flex()
+                  .id("ph-hero-box")
+                  .relative()
                   .w_full()
                   .gap(12)
                   // Masthead Row (32px fixed height)
@@ -1295,11 +1403,6 @@ export default class KeepProjectHome extends View {
                                     .text_color(c.dim)
                                 )
                             )
-                            .when(mOpen, (e2) =>
-                              e2.child(
-                                div().absolute().top(34).right(0).child(this.renderMachinePopover(proj, binding))
-                              )
-                            )
                         );
                       })
                   )
@@ -1362,14 +1465,11 @@ export default class KeepProjectHome extends View {
                                     .flex_none()
                                     .text_color(c.dim)
                                 )
-                            )
-                            .when(agOpen, (el) =>
-                              el.child(div().absolute().top(40).left(0).child(this.renderAgentPopover()))
                             );
                         })()
                       )
                       // Slot 2: Fixed 156px Local | Worktree Segment
-                      .when(binding.isGit, (el) =>
+                      .when(effIsGit, (el) =>
                         el.child(
                           h_flex()
                             .id("ph-slot-mode")
@@ -1553,6 +1653,23 @@ export default class KeepProjectHome extends View {
                         )
                       )
                   )
+                  // Overlay hero popovers rendered after Row 0..3 so GPUI paints them above inputs and controls
+                  .when(machinePopOpen, (el) =>
+                    el.child(div().absolute().top(36).right(0).child(this.renderMachinePopover(proj, binding)))
+                  )
+                  .when(agentPopOpen, (el) =>
+                    el.child(div().absolute().top(84).left(0).child(this.renderAgentPopover()))
+                  )
+                  .when(basePopOpen, (el) =>
+                    el.child(
+                      div()
+                        .absolute()
+                        .top(84)
+                        .when(narrowHome, (p) => p.right(0))
+                        .when(!narrowHome, (p) => p.left(316))
+                        .child(this.renderBasePopover(binding, resolvedBase))
+                    )
+                  )
               )
           )
           // Bottom Corners (28px single-line height)
@@ -1592,7 +1709,7 @@ export default class KeepProjectHome extends View {
                         )
                       )
                   )
-                  .when(binding.isGit, (el) =>
+                  .when(effIsGit, (el) =>
                     el.child(div().text_size(11.5).text_color(c.borderStrong).child("·")).child(
                       h_flex()
                         .h(26)
@@ -1612,7 +1729,7 @@ export default class KeepProjectHome extends View {
                         )
                     )
                   )
-                  .when(binding.isGit && worktreeList.length > 0, (el) => {
+                  .when(effIsGit && worktreeList.length > 0, (el) => {
                     const wtOpen = this.popover === "worktrees";
                     return el.child(div().text_size(11.5).text_color(c.borderStrong).child("·")).child(
                       div()
@@ -1651,7 +1768,6 @@ export default class KeepProjectHome extends View {
                   .items_center()
                   .when(buckets.all.length > 0, (el) => {
                     const thOpen = this.popover === "threads";
-                    const narrowHome = Number(shared("keep.hdrW")) > 0 && Number(shared("keep.hdrW")) < 700;
                     const tokens: Element[] = [];
                     if (narrowHome) {
                       tokens.push(
@@ -1734,7 +1850,7 @@ export default class KeepProjectHome extends View {
                       h_flex()
                         .gap(4)
                         .items_center()
-                        .child(zedKbd(c, binding.isGit ? "Enter · Alt+W" : "Enter"))
+                        .child(zedKbd(c, effIsGit ? "Enter · Alt+W" : "Enter"))
                     )
                   )
               )

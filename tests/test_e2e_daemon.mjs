@@ -705,8 +705,8 @@ try {
     assert.equal(prepUp.isWorktree, true, "E2E-21: prepareThread creates git worktree");
     assert.ok(fs.existsSync(path.join(prepUp.folder, "up.txt")));
     assert.equal(
-      fs.readFileSync(path.join(prepUp.folder, "up.txt"), "utf8"),
-      "v2-upstream\n",
+      fs.readFileSync(path.join(prepUp.folder, "up.txt"), "utf8").trim(),
+      "v2-upstream",
       "E2E-21: default worktree branches from fetched upstream/main"
     );
     const trackingOut = gitRun(prepUp.folder, [
@@ -727,8 +727,8 @@ try {
     });
     assert.equal(prepCustom.ok, true, `E2E-21: prepareThread custom base_ref failed: ${prepCustom.error}`);
     assert.equal(
-      fs.readFileSync(path.join(prepCustom.folder, "up.txt"), "utf8"),
-      "v1\n",
+      fs.readFileSync(path.join(prepCustom.folder, "up.txt"), "utf8").trim(),
+      "v1",
       "E2E-21: explicit base_ref branches from local-v1 instead of upstream/main"
     );
     console.log("PASS E2E-21: git.fetch + upstream/main default --no-track worktree & explicit base_ref");

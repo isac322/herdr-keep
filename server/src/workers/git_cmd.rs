@@ -73,7 +73,7 @@ pub fn run_git_blocking(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
-    crate::platform::hide_window(&mut cmd);
+    crate::platform::configure_isolated_subprocess(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| GitError::SpawnFailed {
         cmd: cmd_desc.clone(),
@@ -103,10 +103,10 @@ pub fn run_git_blocking(
             Ok(None) => {
                 let now_inst = Instant::now();
                 if now_inst >= deadline {
-                    let _ = child.kill();
+                    crate::platform::kill_subprocess_tree(&mut child);
                     let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    drop(out_handle);
+                    drop(err_handle);
                     return Err(GitError::TimedOut {
                         cmd: cmd_desc,
                         secs: timeout.as_secs(),
@@ -122,10 +122,10 @@ pub fn run_git_blocking(
                 };
             }
             Err(e) => {
-                let _ = child.kill();
+                crate::platform::kill_subprocess_tree(&mut child);
                 let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                drop(out_handle);
+                drop(err_handle);
                 return Err(GitError::SpawnFailed {
                     cmd: cmd_desc,
                     msg: e.to_string(),
@@ -362,6 +362,34 @@ mod tests {
         assert_eq!(
             generate_safe_worktree_leaf("COM1", 100, "a1b2c3"),
             "wt-COM1-a1b2c3"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_process_group_without_waiting_on_grandchild_pipes() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 30) & wait"]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::platform::configure_isolated_subprocess(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn sh");
+        let stderr_pipe = child.stderr.take();
+        let err_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let t0 = Instant::now();
+        crate::platform::kill_subprocess_tree(&mut child);
+        let _ = child.wait();
+        let _ = err_handle.join();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "process group kill must unblock grandchild stderr pipe promptly"
         );
     }
 }

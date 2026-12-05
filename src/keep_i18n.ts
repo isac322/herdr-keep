@@ -710,6 +710,8 @@ const EN = {
   "projectHome.openPrsCount": "{n} PRs",
   "newThread.hostsCount": "{n} hosts",
   "newThread.baseFrom": "from",
+  "newThread.baseRefUnsupportedDaemon":
+    "Target herdr-keepd does not support selecting a base branch; upgrade herdr-keepd or reset base branch to default.",
   "newProject.openHomeAfterAdd": "Open project home after add",
   "newProject.offlineHostFallback": "Remembered host is offline; fell back to This computer (preference kept).",
   "newProject.linksToProj": "Links to {name}",
@@ -1408,6 +1410,8 @@ const KO = {
   "projectHome.openPrsCount": "{n} PRs",
   "newThread.hostsCount": "{n} hosts",
   "newThread.baseFrom": "기준",
+  "newThread.baseRefUnsupportedDaemon":
+    "대상 herdr-keepd가 기준 브랜치 선택을 지원하지 않습니다. 데몬을 업데이트하거나 기본값으로 전환하세요.",
   "newProject.openHomeAfterAdd": "추가 후 프로젝트 홈 열기",
   "newProject.offlineHostFallback": "기억된 호스트가 오프라인이라 '이 컴퓨터'로 안전 폴백했습니다 (기억값 유지).",
   "newProject.linksToProj": "{name}에 연결",

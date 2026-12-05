@@ -340,7 +340,7 @@ export default class KeepSidebar extends View {
             if (meta?.pinnedAt != null) unpinThread(tabId);
             else pinThread(tabId);
           } else if (cmd === "toggle_panel") {
-            toggleRightPanel(getState().ui.rightPanelTab || "diff", cCmd);
+            toggleRightPanel(null, cCmd);
           } else if (cmd === "snooze_5s" && tabId) {
             snoozeThread(tabId, Date.now() + 5000);
           } else if (cmd === "archive_cur" && tabId) {
@@ -1932,7 +1932,14 @@ export default class KeepSidebar extends View {
       const archivedCount = archivedIds.size;
       const openPrCount = Object.values(st.prCache || {}).filter((p) => p && !p.none && p.state === "OPEN").length;
 
-      const visible = items.filter((i) => !i.archived && (!projFilter || i.projectKey === projFilter));
+      const resolvedFilterKey =
+        projFilter && projFilter !== SCRATCH_PROJECT_KEY
+          ? memberToUnified.get(projFilter) ||
+            findUnifiedProjectByKey(projFilter, st, allSpaces, s)?.projectId ||
+            projFilter
+          : projFilter;
+
+      const visible = items.filter((i) => !i.archived && (!resolvedFilterKey || i.projectKey === resolvedFilterKey));
       const sortBy = s.sidebarThreadSortOrder === "created_at" ? "createdAt" : "lastActivityAt";
 
       const attnSet = new Set<string>();
@@ -1988,7 +1995,9 @@ export default class KeepSidebar extends View {
       const shownSettled = expandedSettled ? settledRows : settledRows.slice(0, settledLimit);
       const hasMoreSettled = !expandedSettled && settledRows.length > settledLimit;
 
-      const filteredProjects = Array.from(projectsMap.values()).filter((p) => !projFilter || p.key === projFilter);
+      const filteredProjects = Array.from(projectsMap.values()).filter(
+        (p) => !resolvedFilterKey || p.key === resolvedFilterKey
+      );
       const projectGroups: SidebarProjectGroup[] = filteredProjects.map(
         (p): SidebarProjectGroup => ({
           ...p,
@@ -2003,9 +2012,9 @@ export default class KeepSidebar extends View {
       );
 
       const hasBottomShelves = workingRows.length > 0 || snoozedRows.length > 0 || settledRows.length > 0;
-      const filterProject = projFilter ? projectsMap.get(projFilter) || null : null;
+      const filterProject = resolvedFilterKey ? projectsMap.get(resolvedFilterKey) || null : null;
       const filterName =
-        projFilter === SCRATCH_PROJECT_KEY ? t("common.noProject") : filterProject?.name || t("common.project");
+        resolvedFilterKey === SCRATCH_PROJECT_KEY ? t("common.noProject") : filterProject?.name || t("common.project");
 
       model = {
         sig: cacheSig,

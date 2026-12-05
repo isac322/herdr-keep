@@ -54,6 +54,7 @@ const AGENT_CHOICES = ["claude", "codex", "omp", "omo", "agy", "shell"];
 
 type NewThreadTargetItem = ProjectMeta & {
   key: string;
+  projectId?: string;
   name: string;
   isScratch: boolean;
   machine?: string | null;
@@ -196,11 +197,15 @@ export default class KeepNewThread extends View {
     } = {}
   ): void {
     const uProj: UnifiedProject | null =
-      target && "bindings" in target && Array.isArray(target.bindings)
-        ? (target as UnifiedProject)
-        : target && !forceScratch
-          ? findUnifiedProjectByKey((target as any).projectId || (target as any).key)
-          : null;
+      target && !forceScratch
+        ? findUnifiedProjectByKey((target as any).projectId || (target as any).key) ||
+          ("bindings" in target && Array.isArray(target.bindings)
+            ? ({
+                ...(target as any),
+                projectId: (target as any).projectId || (target as any).key,
+              } as UnifiedProject)
+            : null)
+        : null;
     const isScr = Boolean(
       forceScratch ||
         !target ||
@@ -260,7 +265,7 @@ export default class KeepNewThread extends View {
       : null;
     this.isGit = Boolean(activeBinding?.isGit || cachedGit?.isGit || (target as any).commonDir);
     this.defaultBranch = cachedGit?.defaultBranch || activeBinding?.defaultBranch || null;
-    this.baseRef = this.defaultBranch;
+    this.baseRef = null;
     this.worktreeMode = this.isGit ? getRememberedWorktreeMode(this.machine, this.folder) : "local";
   }
 
@@ -271,7 +276,7 @@ export default class KeepNewThread extends View {
     this.spaceId = binding.spaceIds?.[0] || null;
     this.isGit = Boolean(binding.isGit);
     this.defaultBranch = binding.defaultBranch || null;
-    this.baseRef = this.defaultBranch;
+    this.baseRef = null;
     this.worktreeMode = this.isGit ? getRememberedWorktreeMode(this.machine, this.folder) : "local";
     this.branches = [];
     this.branchesLoading = false;
@@ -337,21 +342,33 @@ export default class KeepNewThread extends View {
   }
 
   async checkFolderGit(): Promise<void> {
+    const bGen = ++this._branchGen;
+    const startFolder = (this.folder || "").trim();
+    const startMachine = this.machine ?? null;
+    const startBindingKey = this.selectedBindingKey;
+    const stale = () =>
+      this._closed ||
+      bGen !== this._branchGen ||
+      (this.folder || "").trim() !== startFolder ||
+      (this.machine ?? null) !== startMachine ||
+      this.selectedBindingKey !== startBindingKey;
+
     if (this.isScratch) {
       this.isGit = false;
       this.branches = [];
       this.branchesLoading = false;
       return;
     }
-    const raw = (this.folder || "").trim();
-    if (!raw) {
+    if (!startFolder) {
       this.isGit = false;
       this.branches = [];
       this.branchesLoading = false;
       return;
     }
-    const expanded = await expandMachinePath(raw, this.machine).catch(() => raw);
-    const gi = await refreshGitInfo(expanded, this.machine).catch(() => null);
+    const expanded = await expandMachinePath(startFolder, startMachine).catch(() => startFolder);
+    if (stale()) return;
+    const gi = await refreshGitInfo(expanded, startMachine).catch(() => null);
+    if (stale()) return;
     this.isGit = Boolean(gi?.isGit);
     if (!this.isGit) {
       this.worktreeMode = "local";
@@ -359,16 +376,14 @@ export default class KeepNewThread extends View {
       this.branchesLoading = false;
       return;
     }
-    const bGen = ++this._branchGen;
     this.branchesLoading = true;
-    const brRes = await listMachineBranches(expanded, this.machine).catch(() => null);
-    if (this._closed || bGen !== this._branchGen) return;
+    const brRes = await listMachineBranches(expanded, startMachine).catch(() => null);
+    if (stale()) return;
     this.branchesLoading = false;
     this.branches = Array.isArray(brRes?.branches) ? brRes.branches : [];
     const upDef = brRes?.upstreamDefault || brRes?.defaultBranch || null;
     if (upDef) {
       this.defaultBranch = upDef;
-      if (!this.baseRef) this.baseRef = upDef;
     }
   }
 
@@ -379,6 +394,7 @@ export default class KeepNewThread extends View {
         const defB = getDefaultOnlineBinding(up) || up.bindings[0];
         return {
           key: up.projectId,
+          projectId: up.projectId,
           persistedKey: defB?.persistedKey || null,
           persisted: up.bindings.some((b) => b.persisted),
           name: up.name,
@@ -1056,23 +1072,55 @@ export default class KeepNewThread extends View {
                                 })
                                 .child(div().text_size(UI.fsMeta).text_color(c.dim).child(t("newThread.baseFrom")))
                                 .child(
-                                  flexTruncateText(this.baseRef || this.defaultBranch || "HEAD", {
-                                    size: UI.fsMeta,
-                                    color: c.fg,
-                                    maxW: 110,
-                                  })
+                                  flexTruncateText(
+                                    this.baseRef
+                                      ? this.baseRef.replace(/^refs\/(?:remotes|heads)\//, "")
+                                      : this.defaultBranch || "HEAD",
+                                    {
+                                      size: UI.fsMeta,
+                                      color: c.fg,
+                                      maxW: 110,
+                                    }
+                                  )
                                 )
                                 .child(svg(I("chevron-down")).w(10).h(10).flex_none().text_color(c.dim))
                             )
                             .when(this.showBasePicker, (e2) => {
-                              const opts = [
-                                ...(this.defaultBranch ? [this.defaultBranch] : []),
-                                "HEAD",
+                              const nameCounts = new Map<string, number>();
+                              for (const b of this.branches) {
+                                const n = String(b?.name || "");
+                                if (n) nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
+                              }
+                              const defRef = this.defaultBranch
+                                ? this.branches.find((b) => b.kind === "remote" && b.name === this.defaultBranch)
+                                    ?.ref || `refs/remotes/${this.defaultBranch}`
+                                : null;
+                              const opts: Array<{ id: string; value: string; label: string }> = [
+                                ...(this.defaultBranch && defRef
+                                  ? [{ id: this.defaultBranch, value: defRef, label: this.defaultBranch }]
+                                  : []),
+                                { id: "HEAD", value: "HEAD", label: "HEAD" },
                                 ...this.branches
-                                  .map((b) => String(b?.name || ""))
-                                  .filter((n) => n && n !== this.defaultBranch && n !== "HEAD")
-                                  .slice(0, 8),
+                                  .filter((b) => {
+                                    const n = String(b?.name || "");
+                                    if (!n || n === "HEAD") return false;
+                                    if (this.defaultBranch && n === this.defaultBranch && b.kind === "remote")
+                                      return false;
+                                    return true;
+                                  })
+                                  .slice(0, 8)
+                                  .map((b) => {
+                                    const n = String(b?.name || "");
+                                    const val = String(b?.ref || n);
+                                    const collides = (nameCounts.get(n) || 0) > 1;
+                                    return {
+                                      id: collides ? `${b.kind === "local" ? "local:" : "remote:"}${n}` : n,
+                                      value: val,
+                                      label: collides ? `${n} (${b.kind === "local" ? "local" : "remote"})` : n,
+                                    };
+                                  }),
                               ];
+                              const activeVal = this.baseRef || defRef || this.defaultBranch || "HEAD";
                               return e2.child(
                                 div()
                                   .absolute()
@@ -1089,10 +1137,10 @@ export default class KeepNewThread extends View {
                                         .w_full()
                                         .py(3)
                                         .children(
-                                          opts.map((refName) => {
-                                            const onR = (this.baseRef || this.defaultBranch || "HEAD") === refName;
+                                          opts.map((optR) => {
+                                            const onR = activeVal === optR.value || activeVal === optR.label;
                                             return h_flex()
-                                              .id(`nt-br-${refName}`)
+                                              .id(`nt-br-${optR.id}`)
                                               .w_full()
                                               .h(26)
                                               .px(9)
@@ -1104,11 +1152,11 @@ export default class KeepNewThread extends View {
                                                 if (!onR) sh.bg(c.hover);
                                               })
                                               .on_click((_ev, c2) => {
-                                                this.baseRef = refName;
+                                                this.baseRef = optR.value;
                                                 this.showBasePicker = false;
                                                 c2.notify();
                                               })
-                                              .child(flexTruncateText(refName, { size: UI.fsMeta, color: c.fg }));
+                                              .child(flexTruncateText(optR.label, { size: UI.fsMeta, color: c.fg }));
                                           })
                                         ),
                                     })

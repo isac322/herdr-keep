@@ -151,7 +151,7 @@ export default class KeepHeader extends View {
             toggleLeftSidebar(cCmd);
             cCmd.notify();
           } else if (cmd === "toggle_panel") {
-            toggleRightPanel(getRememberedRightPanelTab(), cCmd);
+            toggleRightPanel(null, cCmd);
           } else if (cmd === "flush_outbox") {
             flushDaemonRpcOutbox(cCmd).catch(() => {});
           } else if (cmd === "flush_actions") {
@@ -530,8 +530,8 @@ export default class KeepHeader extends View {
                   .items_center()
                   .cursor_pointer()
                   .hover((sh) => sh.bg(c.hover))
-                  .on_click(() => {
-                    if (homeProj?.remote?.url) openExternalUrl(homeProj.remote.url);
+                  .on_click((_e, c2) => {
+                    if (homeProj?.remote?.url) openExternalUrl(homeProj.remote.url, c2);
                   })
                   .child(
                     flexTruncateText(homeProj!.remote!.slug, {

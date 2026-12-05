@@ -11223,22 +11223,47 @@ console.log(
       phRpcCalls.push({ method, params });
       if (method === "fs.branches") {
         return {
+          ok: true,
           isGit: true,
           current: "main",
           upstreamDefault: "upstream/main",
+          upstreamDefaultRef: "refs/remotes/upstream/main",
+          supportsBaseRef: true,
           repoIdentity: "github.com/acme/api",
           branches: [
             {
               name: "upstream/main",
-              shortName: "upstream/main",
+              shortName: "main",
+              ref: "refs/remotes/upstream/main",
+              remote: "upstream",
               kind: "remote",
               isDefault: true,
               committerDate: 1700000000,
             },
-            { name: "origin/main", shortName: "origin/main", kind: "remote", committerDate: 1699999000 },
-            { name: "feat/existing", shortName: "feat/existing", kind: "local", committerDate: 1699998000 },
+            {
+              name: "origin/main",
+              shortName: "main",
+              ref: "refs/remotes/origin/main",
+              remote: "origin",
+              kind: "remote",
+              committerDate: 1699999000,
+            },
+            {
+              name: "feat/existing",
+              shortName: "feat/existing",
+              ref: "refs/heads/feat/existing",
+              kind: "local",
+              checkedOutIn: "/Users/tester/acme/.worktrees/wt-1",
+              committerDate: 1699998000,
+            },
           ],
           worktrees: [{ path: "/Users/tester/acme/.worktrees/wt-1", branch: "feat/existing" }],
+        };
+      }
+      if (method === "protocol.describe") {
+        return {
+          schema_version: 2,
+          methods: ["state.snapshot", "fs.branches", "git.fetch", "workspace.prepare_thread"],
         };
       }
       if (method === "git.fetch") {
@@ -11290,6 +11315,13 @@ console.log(
         folder: "/Users/tester/acme",
         machine: null,
         tabs: [{ id: "tb-acme-1", name: "API fix" }],
+      },
+      {
+        id: "sp-acme-wt",
+        name: "acme-api",
+        folder: "/Users/tester/acme/.worktrees/wt-1",
+        machine: null,
+        tabs: [{ id: "tb-acme-wt", name: "WT thread" }],
       },
       { id: "gpu/sp-acme-rem", name: "acme-api", folder: "/srv/acme", machine: "gpu-box", tabs: [] },
     ];
@@ -11351,9 +11383,57 @@ console.log(
     await flushAsync();
     const prepCall = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
     assert.ok(prepCall, "(22): ph-cta-start invokes workspace.prepare_thread");
-    assert.equal(prepCall.params?.base_ref, "origin/main", "(22): Project Home passes selected base_ref");
+    assert.equal(
+      prepCall.params?.base_ref,
+      "refs/remotes/origin/main",
+      "(22): Project Home passes full ref for explicit pick"
+    );
+
+    // Existing checked-out worktree attaches in worktree folder instead of rejecting
+    core.openProjectHome(acmeProj.projectId, { bindingKey: "local::/Users/tester/acme" });
+    phRpcCalls.length = 0;
+    phView.branchInput.set_value("feat/existing");
+    clickElement(phView.render(phCx), "ph-cta-start");
+    await flushAsync();
+    const attachCall = phRpcCalls.find((c) => c.method === "workspace.prepare_thread");
+    assert.equal(attachCall?.params?.folder, "/Users/tester/acme/.worktrees/wt-1");
+    assert.equal(attachCall?.params?.worktree_mode, "local");
+
+    // Linked worktree threads belong to local::/Users/tester/acme binding (no phantom extra host)
+    const buckets = phView.projectThreadBuckets(acmeProj);
+    assert.equal(
+      buckets.hasMultiHostThreads,
+      false,
+      "(22): worktrees on local machine count as 1 host, not multi-host"
+    );
+
+    // Fixed geometry invariants across online/offline/mode switches
+    const rowH = findById(phTree, "ph-input-row")?.node?._meta?.props?.h;
+    assert.equal(rowH, 34, "(22): ph-input-row maintains fixed h=34px");
+
     phView.close?.();
     core.closeProjectHome();
+
+    // Legacy binding projectFilter normalizes cleanly to unified remote project in sidebar
+    const legacyBindingFilter =
+      acmeProj.memberKeys?.find((k) => k !== acmeProj.projectId) || acmeProj.bindings?.[0]?.projectKey;
+    assert.ok(legacyBindingFilter, "(22): acmeProj has a legacy member key for alias filter test");
+    core.setUi({ projectFilter: legacyBindingFilter });
+    const { view: sbFiltView, cx: sbFiltCx } = mountView("keep-sidebar", {});
+    const sbFiltText = collectText(sbFiltView.render(sbFiltCx)).join(" ");
+    assert.ok(sbFiltText.includes("API fix"), "(22): legacy binding filter key still matches unified project rows");
+    sbFiltView.close?.();
+    core.setUi({ projectFilter: null });
+
+    // toggleRightPanel(null) closes an open Files tab instead of switching to Diff
+    host.runs.length = 0;
+    host.layout.children.find((c) => c.id === "panel").hidden = false;
+    host.layout.children.find((c) => c.id === "panel").children[0].active = "files";
+    core.updateSettings({ rightPanelTab: "diff" });
+    core.toggleRightPanel(null);
+    assert.ok(host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "panel"));
+    host.layout.children.find((c) => c.id === "panel").hidden = true;
+    host.layout.children.find((c) => c.id === "panel").children[0].active = "diff";
 
     // keep-new-thread renders branch BEFORE host count pill in right-hand row tags
     const { view: ntView, cx: ntCx } = mountView("keep-new-thread", {});

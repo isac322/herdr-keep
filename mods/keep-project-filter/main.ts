@@ -13,6 +13,8 @@ import {
   getSettings,
   setUi,
   getAllProjects,
+  getUnifiedProjects,
+  findUnifiedProjectByKey,
   openProjectHome,
   markPopupOpened,
   markPopupClosed,
@@ -59,11 +61,36 @@ export default class KeepProjectFilter extends View {
     const c = C();
     const s = getSettings();
     const st = getState();
-    const active: string | null = st.ui.projectFilter || null;
+    const rawActive: string | null = st.ui.projectFilter || null;
     const list = props()?.projects as ProjectMeta[] | undefined;
 
     const projMap = new Map<string, ProjectMeta>();
-    const sourceList = Array.isArray(list) ? list : getAllProjects(st, spaces(), s);
+    const sourceList: ProjectMeta[] = Array.isArray(list)
+      ? list
+      : getUnifiedProjects(st, spaces(), s).map((up) => {
+          const defB = up.bindings[0] || null;
+          return {
+            key: up.projectId,
+            persistedKey: defB?.persistedKey || null,
+            persisted: up.bindings.some((b) => b.persisted),
+            machine: up.bindings.length === 1 ? (defB?.machine ?? null) : null,
+            name: up.name,
+            folder: defB?.folder || "",
+            root: defB?.root || "",
+            commonDir: defB?.commonDir || null,
+            color: up.color,
+            customColor: up.customColor,
+            faviconPath: up.faviconPath,
+            isScratch: up.isScratch,
+            spaceIds: up.spaceIds,
+            updatedAt: up.updatedAt,
+            createdAt: up.createdAt,
+          } as ProjectMeta;
+        });
+    const unifiedHit =
+      rawActive && rawActive !== SCRATCH_PROJECT_KEY ? findUnifiedProjectByKey(rawActive, st, spaces(), s) : null;
+    const active: string | null =
+      rawActive && rawActive !== SCRATCH_PROJECT_KEY ? unifiedHit?.projectId || rawActive : rawActive;
     for (const p of sourceList) {
       if (!projMap.has(p.key)) projMap.set(p.key, p);
     }
