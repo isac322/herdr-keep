@@ -4813,12 +4813,11 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     for (const release of releaseSaturated.splice(0)) release();
     await Promise.all(heldModeSlots);
     await nextTurn();
-    const sentModeMaps = seenMethods
-      .filter(({ method }) => method === "settings.update")
-      .map(({ params }) => params.patch.projectCleanupOverrides);
-    assert.equal(sentModeMaps.length, 1);
-    assert.equal(sentModeMaps[0][projectF], undefined, "the toggle does not send the unsent Custom rule");
-
+    assert.equal(
+      seenMethods.filter(({ method }) => method === "settings.update").length,
+      0,
+      "a toggle that changes nothing is dropped instead of sending the captured map"
+    );
     // A restarted peer (store restored) disconnects first, which clears its ACK; the resync
     // snapshot then sets the new baseline below the old ACK.
     host._activeWsPush?.({
@@ -4997,6 +4996,25 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
       77,
       "a snapshot of a new history replaces the ACK watermark"
+    );
+    // A reply forwarded straight from the peer (a targeted read) names no history. Once an ACK
+    // is held under a known history, such a reply is the same history as far as the app knows:
+    // the seq comparison keeps the ACK.
+    coreOutbox.updateMachineSettings("gpu-remote", { unloadGraceSeconds: 79 });
+    await nextTurn();
+    host._activeWsPush?.(restoredSnapshot(null));
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      79,
+      "a snapshot without a history keeps an ACK held under a known history"
+    );
+    host._activeWsPush?.(restoredSnapshot("hub-boot:1"));
+    await nextTurn();
+    assert.equal(
+      coreOutbox.getMachineSettings("gpu-remote").unloadGraceSeconds,
+      79,
+      "the history is still the one the ACK was recorded under"
     );
     coreOutbox.clearToast();
     targetedSnapshots.clear();

@@ -2823,35 +2823,39 @@ function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
   return err?.code === "timeout" || err?.code === "disconnected" || err?.code === "target_offline";
 }
 
-/** The daemon replaces the whole override map, so build it from confirmed settings when sending. */
-function composeProjectOverrideEntry(entry: OutboxEntry): OutboxEntry {
+/**
+ * The daemon replaces the whole override map, so build it from confirmed settings when sending.
+ * A delta that changes nothing (a toggle whose Custom rule never took effect) sends no map, so it
+ * cannot overwrite an override another client wrote meanwhile. With nothing else left in the
+ * patch the entry is dropped and this returns null.
+ */
+function composeProjectOverrideEntry(entry: OutboxEntry): OutboxEntry | null {
   const machine = outboxMachine(entry);
   if (machine === undefined || !entry.projectOverrideDelta) return entry;
-  if (machine === null) {
-    const confirmed = mergeSettings(shared("keep.settings")).projectCleanupOverrides;
-    const merged = mergeProjectCleanupOverridesMap(confirmed, entry.projectOverrideDelta, "local");
-    const composed: OutboxEntry = {
-      ...entry,
-      params: { ...entry.params, patch: { ...entry.params.patch, projectCleanupOverrides: merged } },
-    };
-    setShared(
-      OUTBOX_SHARED_KEY,
-      readRpcOutbox().map((item) => (item.id === entry.id ? composed : item))
-    );
-    return composed;
+  const mk = machine === null ? "local" : normalizeMachineKey(machine);
+  const confirmedSettings = mergeSettings(shared("keep.settings"));
+  const base =
+    machine === null
+      ? confirmedSettings.projectCleanupOverrides
+      : (confirmedSettings.machineSettings?.[mk]?.projectCleanupOverrides ??
+        (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk]?.projectCleanupOverrides);
+  const merged = mergeProjectCleanupOverridesMap(base, entry.projectOverrideDelta, mk);
+  const { projectCleanupOverrides: _captured, ...rest } = entry.params.patch || {};
+  let patch: Record<string, any>;
+  if (JSON.stringify(merged) === JSON.stringify(mergeProjectCleanupOverridesMap(base, null, mk))) {
+    if (Object.keys(rest).length === 0) {
+      removeOutboxEntryById(entry.id);
+      return null;
+    }
+    patch = rest;
+  } else {
+    const overrides =
+      machine === null
+        ? merged
+        : wireProjectKeysInSettingsObj({ projectCleanupOverrides: merged }, mk)?.projectCleanupOverrides;
+    patch = { ...rest, projectCleanupOverrides: overrides };
   }
-  const mk = normalizeMachineKey(machine);
-  const confirmed = mergeSettings(shared("keep.settings")).machineSettings?.[mk]?.projectCleanupOverrides;
-  const peerMap = (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk]?.projectCleanupOverrides;
-  const merged = mergeProjectCleanupOverridesMap(confirmed ?? peerMap, entry.projectOverrideDelta, mk);
-  const wire = wireProjectKeysInSettingsObj({ projectCleanupOverrides: merged }, mk);
-  const composed: OutboxEntry = {
-    ...entry,
-    params: {
-      ...entry.params,
-      patch: { ...entry.params.patch, projectCleanupOverrides: wire?.projectCleanupOverrides },
-    },
-  };
+  const composed: OutboxEntry = { ...entry, params: { ...entry.params, patch } };
   setShared(
     OUTBOX_SHARED_KEY,
     readRpcOutbox().map((item) => (item.id === entry.id ? composed : item))
@@ -2866,6 +2870,7 @@ async function dispatchOutboxEntry(
   cx: KeepCx | Record<string, unknown> | null
 ): Promise<boolean> {
   const entry = composeProjectOverrideEntry(queued);
+  if (!entry) return true;
   markOutboxDocWrite(entry);
   markOutboxPhase(entry.id, "handed-off");
   try {
@@ -3379,10 +3384,16 @@ function mergeSyncedSettingsIntoShared(
 }
 
 /**
- * Seqs compare only within one sequence history. A snapshot passes its `history`: a different
- * one (the hub saw the peer's store start over, or the hub restarted) drops the watermark.
- * Patches pass none; the hub replays them only after the snapshot of their history.
+ * Seqs compare only within one sequence history. A snapshot that names a different `history`
+ * (the hub saw the peer's store start over, or the hub restarted) drops the watermark. Without a
+ * name (patches, and replies forwarded straight from the peer) the history is unknown and the
+ * seq comparison stands; the hub replays patches only after the snapshot of their history.
  */
+function snapshotHistory(mSnap: Record<string, any>): string | undefined {
+  return typeof mSnap.history === "string" ? mSnap.history : undefined;
+}
+
+/** See `snapshotHistory`: `history` undefined means unknown. */
 function settingsPacketPredatesAck(machine: string | null, seq: number, history?: string | null): boolean {
   // An RPC ACK can arrive before an older settings event; don't move the general state cursor.
   const acknowledged = _settingsAckSeqByMachine.get(machine);
@@ -3704,17 +3715,17 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
       const prm = isLocal ? null : (prRec.machine ?? mAlias);
       mergedPr[prCacheKey(prm, prRec.root, prRec.branch)] = { ...prRec, machine: prm };
     }
-
+    const history = snapshotHistory(mSnap);
     if (isLocal) {
-      if (!settingsPacketPredatesAck(null, mSnap.head_seq, mSnap.history ?? null)) syncedLocal = mSnap.settings || {};
-      _settingsHistoryByMachine.set(null, mSnap.history ?? null);
+      if (!settingsPacketPredatesAck(null, mSnap.head_seq, history)) syncedLocal = mSnap.settings || {};
+      if (history !== undefined) _settingsHistoryByMachine.set(null, history);
       if (Array.isArray(mSnap.machines)) mergedMachines = mSnap.machines;
       if (mSnap.cleanup && typeof mSnap.cleanup === "object") mergedCleanup = mSnap.cleanup;
     } else if (
       mAlias &&
       mSnap.settings &&
       typeof mSnap.settings === "object" &&
-      !settingsPacketPredatesAck(mAlias, mSnap.head_seq, mSnap.history ?? null)
+      !settingsPacketPredatesAck(mAlias, mSnap.head_seq, history)
     ) {
       const mk = normalizeMachineKey(mAlias);
       const effAliased = aliasProjectKeysInSettingsObj(mSnap.settings, mk);
@@ -3725,7 +3736,7 @@ function applyServerFullSnapshot(snapRes: Record<string, any> | null | undefined
           : effAliased;
       remoteMachineSettings[mk] = pickKeys(ovSrc, MACHINE_SCOPED_KEYS);
     }
-    if (mAlias) _settingsHistoryByMachine.set(mAlias, mSnap.history ?? null);
+    if (mAlias && history !== undefined) _settingsHistoryByMachine.set(mAlias, history);
   }
 
   const pendingRemoteAliases = new Set<string>();
@@ -3811,7 +3822,7 @@ function applySingleMachineSnapshot(
   const localCoreId = _daemonClient?.statusInfo?.localCoreId || null;
   const isLocal = coreId === localCoreId || mSnap.machine == null;
   const mAlias: string | null = isLocal ? null : mSnap.machine || null;
-  const history: string | null = mSnap.history ?? null;
+  const history = snapshotHistory(mSnap);
   if (Number.isFinite(mSnap.head_seq)) _lastSeqByCore.set(coreId, mSnap.head_seq);
   _syncedMachines.add(isLocal ? "local" : mAlias || "local");
 
@@ -3886,7 +3897,7 @@ function applySingleMachineSnapshot(
   if (mSnap.settings && !settingsPacketPredatesAck(mAlias, mSnap.head_seq, history)) {
     applySyncedMachineSettings(mAlias, mSnap.settings, mSnap.settings_overrides);
   }
-  _settingsHistoryByMachine.set(mAlias, history);
+  if (history !== undefined) _settingsHistoryByMachine.set(mAlias, history);
   reconcileSentUnknown(mAlias, undefined, awaiting);
 }
 
