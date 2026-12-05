@@ -9665,10 +9665,6 @@ export async function createNewThread({
 
   let daemonPrepared = false;
   let daemonErr: unknown = null;
-  // Whether the launch may skip preparation is decided by what was known before sending, not
-  // guessed from an error code afterwards: connection errors look the same for a stopped daemon and
-  // a reset socket.
-  const reachableAtClick = isDaemonConnected();
   try {
     const prep = (await sendDaemonRpc((c) =>
       c.prepareThread(
@@ -9701,14 +9697,23 @@ export async function createNewThread({
   } catch (err) {
     daemonErr = err;
     const e = err as MutationRpcError | null;
-    // The hub reporting that it could not reach the target machine is a fact, like a daemon that
-    // was already offline when the user clicked: both launch without preparation. Any other failure
-    // over a connection that was up leaves the launcher open, because preparation may have run
-    // (unknown) or can simply be retried (not sent).
+    // Launch without preparation only when the daemon or peer is confirmed unavailable. Connection
+    // errors look the same for a stopped daemon and a reset socket, so an unsent request is followed
+    // by a read-only probe: a daemon that answers gets the failure reported ("Not sent", retry from
+    // the launcher). A request that may have been written is never launched around: preparation may
+    // have run ("Result unknown"). A daemon error reply keeps the existing fallback.
     const targetUnreachable =
       (e?.code === "target_offline" || e?.code === "peer_offline") && e?.details?.not_sent === true;
-    if (reachableAtClick && !targetUnreachable) {
-      return { ok: false, error: t(e?.notSent === true ? "toast.notSent" : "toast.resultUnknown") };
+    if (!targetUnreachable) {
+      if (rpcNotWritten(e)) {
+        const daemonAnswers = await sendDaemonRpc((c) => c.describe()).then(
+          (res) => res != null,
+          () => false
+        );
+        if (daemonAnswers) return { ok: false, error: t("toast.notSent") };
+      } else if (rpcDeliveryUnknown(e)) {
+        return { ok: false, error: t("toast.resultUnknown") };
+      }
     }
   }
 

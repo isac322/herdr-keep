@@ -2419,56 +2419,33 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "createNewThread places scratch folder under scratchBaseDir"
     );
 
-    // A failed preparation over a connection that was up when the user clicked keeps the launcher
-    // open, whatever the error code: "Not sent" if the frame never left, "Result unknown" if it may
-    // have run. Only a hub-reported unreachable target, or a daemon already offline at the click,
-    // launches without preparation.
-    const prepareFails = (err) => {
+    // A failed preparation launches without it only when the daemon or peer is confirmed unavailable,
+    // whatever connection status the launcher had: an unsent request is followed by a read-only
+    // probe, and a daemon that answers gets "Not sent"; a request that may have been written gets
+    // "Result unknown". A daemon error reply keeps the existing fallback.
+    const rpcErr = (code, notSent) =>
+      Object.assign(new Error(code), { code, ...(notSent ? { details: { not_sent: true } } : {}) });
+    for (const [label, prepareErr, describeErr, expectError] of [
+      ["an unsent connector reset", rpcErr("connect_failed", true), null, "Not sent"],
+      ["an EOF before welcome", rpcErr("disconnected", true), null, "Not sent"],
+      ["a written preparation lost with the socket", rpcErr("disconnected", false), null, "Result unknown — check"],
+      ["an unreachable target", rpcErr("target_offline", true), null, null],
+      ["an unreachable daemon", rpcErr("connect_failed", true), rpcErr("connect_failed", true), null],
+      ["a daemon error reply", rpcErr("rpc_error", false), null, null],
+    ]) {
+      host.shared.delete?.("keep.daemonStatus");
       host.runs.length = 0;
       host.rpcHandler = async (method) => {
-        if (method === "workspace.prepare_thread") throw err;
+        if (method === "workspace.prepare_thread") throw prepareErr;
+        if (method === "protocol.describe" && describeErr) throw describeErr;
         return {};
       };
-    };
-    for (const [label, err, expectError] of [
-      [
-        "an unsent connector reset",
-        Object.assign(new Error("reset"), { code: "connect_failed", details: { not_sent: true } }),
-        "Not sent",
-      ],
-      [
-        "a written preparation lost with the socket",
-        Object.assign(new Error("closed"), { code: "disconnected" }),
-        "Result unknown — check",
-      ],
-      [
-        "an unreachable target",
-        Object.assign(new Error("peer down"), { code: "target_offline", details: { not_sent: true } }),
-        null,
-      ],
-    ]) {
-      host.shared.set("keep.daemonStatus", { status: "connected" });
-      assert.equal(core.isDaemonConnected(), true, `${label}: the daemon is connected at the click`);
-      prepareFails(err);
       const res = await core.createNewThread({ isScratch: true, agentKind: "shell", name: "note" });
       const launched = host.runs.some((c) => c.cmd === "space.new");
-      assert.equal(launched, expectError === null, `${label} launches only when the target is unreachable`);
+      assert.equal(launched, expectError === null, `${label} launches only when nothing reachable failed`);
       assert.equal(res.ok, expectError === null, `${label} returns ok only when it launches`);
       if (expectError) assert.equal(res.error, expectError, `${label} shows ${expectError}`);
     }
-    core.stopDaemonSync({ disconnect: true });
-    host.wsMockActive = false;
-    host.shared.set("keep.daemonStatus", { status: "disconnected", errorCode: "daemon_offline" });
-    assert.equal(core.isDaemonConnected(), false, "the daemon is offline at the click");
-    prepareFails(Object.assign(new Error("offline"), { code: "connect_failed" }));
-    const offlineRes = await core.createNewThread({ isScratch: true, agentKind: "shell", name: "note" });
-    assert.equal(offlineRes.ok, true, "a daemon offline at the click launches without preparation");
-    assert.ok(
-      host.runs.some((c) => c.cmd === "space.new"),
-      "the offline launch opens a space"
-    );
-    host.wsMockActive = true;
-    host.shared.delete?.("keep.daemonStatus");
 
     // discoverMachineRepos sends search roots to fs.repos RPC and excludes already-registered repos
     const tmpScan = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-discover-"));
