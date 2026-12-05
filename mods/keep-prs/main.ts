@@ -26,6 +26,8 @@ import {
   zedDlgHead,
   zedDlgFoot,
   zedDialogFrame,
+  isKeepLayoutActive,
+  renderKeepLayoutRequiredDialog,
   getSettings,
   t,
 } from "../../src/keep_core.ts";
@@ -60,6 +62,7 @@ export default class KeepPullRequests extends View {
   _scope!: ViewScope | null;
   _loader!: AsyncLoader;
   _closed!: boolean;
+  _keepLayoutRequired!: boolean;
   filter!: PrFilter;
   loading!: boolean;
   prs!: PullRequestItem[];
@@ -67,18 +70,26 @@ export default class KeepPullRequests extends View {
   handle!: FocusHandle;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
+    this._closed = false;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      this._scope = null;
+      return;
+    }
+    this._keepLayoutRequired = false;
     this._scope = createViewScope(this, cx);
     this._loader = new AsyncLoader({ view: this });
     this.filter = "OPEN";
     this.loading = true;
     this.prs = [];
     this.prErrors = [];
-    this.handle = cx.focus_handle();
-    this.handle.focus();
     this._scope.spawn((c2) => this.loadPrs(c2));
   }
 
   close(): void {
+    this._closed = true;
     this._loader?.cancel();
     this._scope?.close();
     this._scope = null;
@@ -86,8 +97,17 @@ export default class KeepPullRequests extends View {
   }
 
   async loadPrs(cx: KeepCx | null = null): Promise<void> {
+    if (!isKeepLayoutActive()) {
+      this._keepLayoutRequired = true;
+      this._scope?.notify?.();
+      return;
+    }
     await this._loader.run(
       async (isStale) => {
+        if (!isKeepLayoutActive()) {
+          this._keepLayoutRequired = true;
+          return null;
+        }
         const st = getState();
         const seenLocs = new Map<string, { dir: string; machine: string | null }>();
         for (const sp of spaces()) {
@@ -105,11 +125,18 @@ export default class KeepPullRequests extends View {
           if (!seenLocs.has(k)) seenLocs.set(k, { dir: gi?.root || sp.folder, machine: m });
         }
         const locs = Array.from(seenLocs.values());
+        if (!isKeepLayoutActive()) {
+          this._keepLayoutRequired = true;
+          return null;
+        }
         const res: MachinePrListResult =
           locs.length > 0
             ? await listMachinePrs(locs)
             : Object.assign([] as PullRequestItem[], { errors: [] as PrErrorItem[] });
-        if (isStale() || this._closed) return null;
+        if (isStale() || this._closed || !isKeepLayoutActive()) {
+          if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
+          return null;
+        }
         this.prs = Array.isArray(res) ? res : [];
         this.prErrors = Array.isArray(res?.errors) ? res.errors : [];
         return null;
@@ -120,6 +147,14 @@ export default class KeepPullRequests extends View {
 
   render(_cx: Context): Element {
     const c = C();
+    if (this._keepLayoutRequired || !isKeepLayoutActive()) {
+      return renderKeepLayoutRequiredDialog(c, {
+        id: "prs-keep-required",
+        title: t("palette.pullRequests"),
+        focusHandle: this.handle,
+        onClose: () => closeOverlay(props()?.overlay),
+      });
+    }
     const st = getState();
     const shown = this.prs.filter((p) => this.filter === "ALL" || p.state === this.filter);
 
@@ -162,6 +197,11 @@ export default class KeepPullRequests extends View {
                   size: UI.dlgHeadH,
                   iconSize: UI.icon,
                   onClick: (_e, c2) => {
+                    if (!isKeepLayoutActive()) {
+                      this._keepLayoutRequired = true;
+                      c2?.notify?.();
+                      return;
+                    }
                     this._scope?.spawn((c3) => this.loadPrs(c3));
                   },
                 })
@@ -315,7 +355,12 @@ export default class KeepPullRequests extends View {
                                 variant: "primary",
                                 size: "sm",
                                 minW: 64,
-                                onClick: () => {
+                                onClick: (_e, c2) => {
+                                  if (!isKeepLayoutActive()) {
+                                    this._keepLayoutRequired = true;
+                                    c2?.notify?.();
+                                    return;
+                                  }
                                   if (matchTabId) requestSettleThread(matchTabId, true, "pr_dialog");
                                 },
                               })

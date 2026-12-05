@@ -109,6 +109,13 @@ class TestInstallerAndUninstaller(unittest.TestCase):
         ledger = json.loads((self.app_home / ".herdr-keep-install.json").read_text(encoding="utf-8"))
         self.assertEqual(ledger.get("layoutPreview"), "layouts/keep.svg")
 
+        # mod.json is the manifest entry verbatim, so the command palette entries reach herdr-app
+        for entry in MANIFEST["mods"]:
+            installed = json.loads((self.app_home / "mods" / entry["name"] / "mod.json").read_text(encoding="utf-8"))
+            self.assertEqual(installed, entry["manifest"], f"mod.json drifted from manifest.json for {entry['name']}")
+        header = json.loads((self.app_home / "mods" / "keep-header" / "mod.json").read_text(encoding="utf-8"))
+        self.assertTrue(header.get("palette"), "keep-header mod.json lost its palette entries")
+
         # The terminal link handler ships with keep-files only, and its rules reach mod.json.
         files_dir = self.app_home / "mods" / "keep-files"
         for req in ("link.js", "keep_links.js"):

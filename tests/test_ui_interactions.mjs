@@ -431,6 +431,8 @@ const host = {
     { name: "gpu-box", status: "connected", layout: "ready" },
   ],
   layout: null,
+  layoutOptions: {},
+  unavailableLayoutOptions: {},
   shared: new Map(),
   runs: [],
   overlays: [],
@@ -470,6 +472,7 @@ const resetLayout = ({ sideHidden = false, panelHidden = false, panelTab = "diff
         anim: panelHidden ? "closed" : "open",
         children: [{ id: "panel-body", type: "stack", active: panelTab, children: [] }],
       },
+      { id: "header", hidden: false, content: { mod: "keep-header" } },
     ],
   };
 };
@@ -576,6 +579,8 @@ const herdrMock = {
   focused: () => host.focused,
   machines: () => host.machines,
   layout: () => host.layout,
+  layoutOptions: () => host.layoutOptions,
+  unavailableLayoutOptions: () => host.unavailableLayoutOptions,
   theme: () => themeMock,
   settings: () => host.settings,
   window: () => host.window,
@@ -1021,6 +1026,7 @@ function seedWorkspace() {
   host.overlays.length = 0;
   host.closedOverlays.length = 0;
   host.props = {};
+  host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
   resetLayout({ sideHidden: false, panelHidden: false, panelTab: "diff", bannerHidden: false });
 
   host.spaces = [
@@ -4365,6 +4371,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
     // KeepNewProject A2: FolderBrowserController pagination, filter, Escape, & immediate selection registration
     core.stopDaemonSync({ disconnect: true });
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
     core.clearToast();
     await flushAsync();
     host.wsMockActive = true;
@@ -4532,6 +4539,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.ok(collectIds(cloneTree).includes("np-item-clone"), "Git URL morphs list to clone action row");
     const cloneCmds = [];
     core.stopDaemonSync({ disconnect: true });
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
     core.clearToast();
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
@@ -4715,6 +4723,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     };
   });
   core.stopDaemonSync({ disconnect: true });
+  host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
   core.clearToast();
   await flushAsync();
   host.wsMockActive = true;
@@ -4787,6 +4796,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   await flushAsync();
   assert.equal(prClosedView.prs.length, 0, "Closed keep-prs skips late pr.list RPC results");
   core.stopDaemonSync({ disconnect: true });
+  host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
   core.clearToast();
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
@@ -4876,6 +4886,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
   // keep-settings (all 7 tabs + controls + shortcut badge + daemon RPC agent probe & remote folder browser)
   core.stopDaemonSync({ disconnect: true });
+  host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
   core.clearToast();
   await flushAsync();
   host.wsMockActive = true;
@@ -4979,6 +4990,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "Remote fb-select saves chosen path to machine settings"
   );
   core.stopDaemonSync({ disconnect: true });
+  host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
   core.clearToast();
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
@@ -5660,6 +5672,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   const dmM = mountView("keep-dormant", { tabId: "tb3" });
   await flushAsync();
   core.stopDaemonSync({ disconnect: true });
+  host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
   core.clearToast();
 
   const textStr = (m) => {
@@ -5710,6 +5723,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     assert.ok(textStr(dfM).includes("작업 트리가 깨끗합니다"), "keep-diff renders Korean");
   } finally {
     core.stopDaemonSync({ disconnect: true });
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
     host.wsMockActive = prevWsKoDiff;
     host.rpcHandler = prevRpcKoDiff;
   }
@@ -6254,6 +6268,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(core.getDaemonStatus().status, "connected", "keep-header owns sole startDaemonSync lifecycle");
   hdrOwnerView.close?.();
   assert.equal(core.getDaemonStatus().status, "disconnected", "closing keep-header stops daemon sync cleanly");
+  host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
 
   // 2) createViewScope disposes pending timers on close() and shrinks cleanup set after firing
   const scopeTimers = [];
@@ -6679,6 +6694,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     "Closed keep-context-menu never closes newer overlay"
   );
   core.stopDaemonSync({ disconnect: true });
+  host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
 
   host.wsMockActive = false;
   host.rpcHandler = async () => ({});
@@ -9323,7 +9339,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       host.shared.set("keep.focusRetain", null);
       host.shared.set("keep.focusTrack", null);
       host.shared.set("keep.lastUserSelect", null);
-      host.shared.set("keep.headerOwnerAlive", null);
+      host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
       host.shared.set("keep.rpcActions", []);
       host.shared.set("keep.rpcOutbox", savedOutbox ?? []);
       core.mutateState((d) => {
@@ -9385,6 +9401,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   );
   hdrRootNode._meta.handlers.size_change({ width: 800, height: 42 }, hdrWCx);
   hdrWView.close?.();
+  host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
 
   // Settings: stable ScrollHandle & IDs across mutations + animatedReveal transitions + per-row reset slot opacity
   const { view: stAView, cx: stACx } = mountView("keep-settings", { tab: "general" });
@@ -9687,7 +9704,7 @@ for (const { view, props: p } of activeViews) {
     host.shared.set("keep.focusRetain", null);
     host.shared.set("keep.focusTrack", null);
     host.shared.set("keep.lastUserSelect", null);
-    host.shared.set("keep.headerOwnerAlive", null);
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
     host.shared.set("keep.rpcActions", []);
     core.mutateState((d) => {
       delete d.threads["tb-1e-dorm"];
@@ -9959,6 +9976,7 @@ for (const { view, props: p } of activeViews) {
 }
 
 core.stopDaemonSync({ disconnect: true });
+host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
 core.clearToast();
 host.wsMockActive = false;
 
@@ -10269,6 +10287,7 @@ console.log(
     hdrView.close?.();
     console.log("PASS (18): keep-subtabs, 3-button Cascade Settle confirm, Distilled V2 sidebar & hdr-reattach");
   } finally {
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
     host.terminals = savedTerminals;
     host.panes = savedPanes;
     host.agents = savedAgents;
@@ -11002,6 +11021,7 @@ console.log(
     hdrView.close?.();
     console.log("PASS (20): remote 6-child subtabs, wheel scroll, scroll_to_item & keep-header syncSig");
   } finally {
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
     host.spaces = savedSpaces;
     host.panes = savedPanes;
     host.terminals = savedTerminals;
@@ -11384,4 +11404,398 @@ assert.equal(
   stats.scrollReleased,
   stats.scrollCreated,
   `Leaked ScrollHandle after (18): created=${stats.scrollCreated} released=${stats.scrollReleased}`
+);
+
+// ---------------------------------------------------------------------------
+// 22. Command palette entries, Keep-layout guard & recovery, pre-write abort, and race fixes
+// ---------------------------------------------------------------------------
+{
+  const savedLayout = host.layout;
+  const savedLayoutOptions = host.layoutOptions;
+  const savedUnavailOptions = host.unavailableLayoutOptions;
+  const savedWsActive = host.wsMockActive;
+  const savedRpcHandler = host.rpcHandler;
+  const savedSpaces = host.spaces;
+  const savedHeaderOwner = host.shared.get("keep.headerOwnerAlive");
+  const savedDaemonSt = host.shared.get("keep.daemonStatus");
+  const savedSettings22 = JSON.parse(JSON.stringify(core.getSettings()));
+  const savedNotifications = [...host.notifications];
+
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    await core.releaseTransientRpcClient().catch(() => {});
+    host.layoutOptions = {};
+    host.unavailableLayoutOptions = {};
+    host.shared.set("keep.daemonStatus", { status: "connected" });
+
+    // (a) Opening all 4 dialogs outside Keep layout performs ZERO RPCs/timers and renders Keep-layout switch prompt
+    host.layout = { name: "main", id: "root", children: [{ id: "active-tab", children: [] }] };
+    host.shared.delete("keep.headerOwnerAlive");
+    host.wsMockActive = true;
+    const stockRpcs = [];
+    host.rpcHandler = async (method, params) => {
+      stockRpcs.push({ method, params });
+      return {};
+    };
+    await flushAsync();
+    const runsBeforeStock = host.runs.length;
+    const tasksBeforeStock = host.asyncTasks.length;
+
+    const guardSpecs = [
+      { mod: "keep-new-thread", treeId: "nt-keep-required", btnId: "nt-keep-required-switch" },
+      { mod: "keep-new-project", treeId: "np-keep-required", btnId: "np-keep-required-switch" },
+      { mod: "keep-settings", treeId: "settings-keep-required", btnId: "settings-keep-required-switch" },
+      { mod: "keep-prs", treeId: "prs-keep-required", btnId: "prs-keep-required-switch" },
+    ];
+    for (const spec of guardSpecs) {
+      const ovId = `ov-stock-${spec.mod}`;
+      const { view, cx } = mountView(spec.mod, { overlay: ovId });
+      const tree = view.render(cx);
+      assert.ok(findById(tree, spec.treeId).node, `${spec.mod} renders ${spec.treeId} on stock layout frame 1`);
+      clickElement(tree, spec.btnId);
+      assert.ok(
+        host.runs.slice(runsBeforeStock).some((c) => c.cmd === "layout.switch" && c.args?.name === "keep"),
+        `${spec.mod} primary button switches to Keep layout`
+      );
+      assert.ok(host.closedOverlays.includes(ovId), `${spec.mod} switch closes overlay`);
+      view.close?.();
+    }
+    assert.equal(host.asyncTasks.length, tasksBeforeStock, "opening all 4 dialogs outside Keep schedules zero timers");
+    await flushAsync();
+    assert.equal(stockRpcs.length, 0, "opening all 4 dialogs outside Keep issues zero daemon RPCs");
+
+    // (b) Normal opens inside Keep layout render actual dialogs on frame 1 (no verifying flash)
+    resetLayout();
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    for (const [mod, id] of [
+      ["keep-new-thread", "keep-new-thread-card"],
+      ["keep-new-project", "keep-new-project-card"],
+      ["keep-settings", "keep-settings-card"],
+      ["keep-prs", "keep-prs-card"],
+    ]) {
+      const { view, cx } = mountView(mod, { overlay: `ov-open-${mod}` });
+      const tree = view.render(cx);
+      assert.ok(findById(tree, id).node, `${mod} renders ${id} immediately when Keep header is active`);
+      view.close?.();
+    }
+    await flushAsync();
+
+    // (c) Recovery emits layout.show BEFORE layout.select for hidden inactive stack child (Fix 6c)
+    host.layout = {
+      name: "custom-stacked",
+      id: "root",
+      type: "stack",
+      active: "other",
+      children: [
+        { id: "other", children: [{ id: "active-tab", children: [] }] },
+        {
+          id: "keep-tab",
+          hidden: true,
+          children: [{ id: "hdr-stacked", hidden: true, content: { mod: "keep-header" } }],
+        },
+      ],
+    };
+    const { view: stStack, cx: stStackCx } = mountView("keep-prs", { overlay: "ov-stack-rec" });
+    const stackTree = stStack.render(stStackCx);
+    const runsBeforeStack = host.runs.length;
+    clickElement(stackTree, "prs-keep-required-switch");
+    const stackCmds = host.runs.slice(runsBeforeStack).map((r) => ({ cmd: r.cmd, args: r.args }));
+    const showIdx = stackCmds.findIndex((c) => c.cmd === "layout.show" && c.args?.id === "keep-tab");
+    const hdrShowIdx = stackCmds.findIndex((c) => c.cmd === "layout.show" && c.args?.id === "hdr-stacked");
+    const selIdx = stackCmds.findIndex((c) => c.cmd === "layout.select" && c.args?.stack === "root");
+    assert.ok(showIdx >= 0 && hdrShowIdx >= 0 && selIdx >= 0, "emits layout.show for hidden nodes and layout.select");
+    assert.ok(showIdx < selIdx && hdrShowIdx < selIdx, "all layout.show commands precede layout.select");
+    stStack.close?.();
+
+    // (d) Manually hidden header with active hidden:false option keeps "Show Keep header" button (Fix 6b)
+    host.shared.delete("keep.headerOwnerAlive");
+    host.layout = {
+      name: "keep",
+      id: "root",
+      options: {
+        show_header: {
+          kind: "switch",
+          default: true,
+          set: { off: { header: { hidden: true } }, on: { header: { hidden: false } } },
+        },
+      },
+      children: [{ id: "header", hidden: true, content: { mod: "keep-header" } }, { id: "active-tab" }],
+    };
+    host.layoutOptions = { show_header: true };
+    const { view: optManualView, cx: optManualCx } = mountView("keep-settings", { overlay: "ov-opt-manual" });
+    const optManualTree = optManualView.render(optManualCx);
+    assert.ok(findById(optManualTree, "settings-keep-required-switch").node);
+    const runsBeforeManual = host.runs.length;
+    clickElement(optManualTree, "settings-keep-required-switch");
+    assert.ok(
+      host.runs.slice(runsBeforeManual).some((c) => c.cmd === "layout.show" && c.args?.id === "header"),
+      "manually hidden header under active hidden:false option triggers layout.show"
+    );
+    assert.ok(findById(optManualTree, "settings-keep-required-look").node, "still offers secondary Look settings btn");
+    optManualView.close?.();
+
+    // (e) Option-hiding header offers Open Settings -> Look; unrecoverable anonymous hidden node falls back to layout.switch
+    host.layoutOptions = { show_header: false };
+    const { view: optHiddenView, cx: optHiddenCx } = mountView("keep-prs", { overlay: "ov-opt-hidden" });
+    const runsBeforeOptHide = host.runs.length;
+    clickElement(optHiddenView.render(optHiddenCx), "prs-keep-required-switch");
+    assert.ok(
+      host.runs.slice(runsBeforeOptHide).some((c) => c.cmd === "app.settings" && c.args?.section === "look"),
+      "option-hidden header opens Look settings"
+    );
+    optHiddenView.close?.();
+
+    host.layoutOptions = {};
+    host.layout = {
+      name: "keep",
+      id: "root",
+      children: [{ hidden: true, children: [{ id: "header", content: { mod: "keep-header" } }] }],
+    };
+    const { view: anonView, cx: anonCx } = mountView("keep-new-project", { overlay: "ov-anon" });
+    const runsBeforeAnon = host.runs.length;
+    clickElement(anonView.render(anonCx), "np-keep-required-switch");
+    assert.ok(
+      host.runs.slice(runsBeforeAnon).some((c) => c.cmd === "layout.switch" && c.args?.name === "keep"),
+      "hidden ancestor without id falls back to layout.switch instead of no-op layout.show"
+    );
+    anonView.close?.();
+
+    // (f) KeepHeader.init sets headerOwnerAlive synchronously before async loadSettingsFromDisk completes (Fix 5e)
+    resetLayout();
+    host.shared.delete("keep.headerOwnerAlive");
+    const hdrStartup = mountView("keep-header", {});
+    assert.equal(
+      core.isKeepLayoutActive(),
+      true,
+      "KeepHeader.init marks header mounted synchronously so immediate dialog opens succeed"
+    );
+    const { view: immView, cx: immCx } = mountView("keep-new-thread", { overlay: "ov-imm" });
+    assert.ok(findById(immView.render(immCx), "keep-new-thread-card").node);
+    immView.close?.();
+    hdrStartup.view.close?.();
+    await flushAsync();
+    assert.equal(host.shared.get("keep.headerOwnerAlive") ?? null, null, "KeepHeader.close clears headerOwnerAlive");
+
+    // (g) keep-prs Refresh & Settle block RPCs/actions when Keep layout becomes inactive mid-session (Fix 6a)
+    resetLayout();
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    host.spaces = [
+      { id: "sp-pr", name: "alpha", folder: "/tmp/alpha", active: true, tabs: [{ id: "tb-pr", active: true }] },
+    ];
+    core.mutateState((d) => {
+      d.gitCache = { "/tmp/alpha": { isGit: true, branch: "feat/x", root: "/tmp/alpha" } };
+    });
+    const prRpcs = [];
+    host.rpcHandler = async (method, params) => {
+      prRpcs.push(method);
+      if (method === "pr.list") {
+        return {
+          prs: [
+            {
+              number: 1,
+              title: "Fix",
+              state: "OPEN",
+              url: "https://example/1",
+              headRefName: "feat/x",
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+          errors: [],
+        };
+      }
+      return {};
+    };
+    const { view: prLiveView, cx: prLiveCx } = mountView("keep-prs", { overlay: "ov-pr-live" });
+    await flushAsync();
+    assert.equal(prRpcs.filter((m) => m === "pr.list").length, 1);
+    const prLiveTree = prLiveView.render(prLiveCx);
+    host.layout = { name: "main", id: "root", children: [{ id: "active-tab", children: [] }] };
+    const countBeforeRefresh = prRpcs.length;
+    clickElement(prLiveTree, "prs-refresh");
+    await flushAsync();
+    assert.equal(prRpcs.length, countBeforeRefresh, "prs-refresh issues zero RPCs outside Keep layout");
+    assert.ok(findById(prLiveView.render(prLiveCx), "prs-keep-required").node);
+    prLiveView.close?.();
+
+    // (h) cloneGitRepository & createNewThread: pre-write shouldSend abort, post-write error preserved (Fix 4), and toast on mid-flight layout leave
+    resetLayout();
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    const cloneCalls = [];
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.expand") return { path: params?.path || "/tmp/ws/repo" };
+      if (method === "fs.clone") {
+        cloneCalls.push(params);
+        if (params?.dest_folder?.includes("post-err")) {
+          // Leave Keep after ws.write, then fail RPC with peer_offline -> real error must NOT become "aborted"
+          host.layout = { name: "main", id: "root", children: [{ id: "active-tab", children: [] }] };
+          const e = new Error("peer offline");
+          e.code = "peer_offline";
+          throw e;
+        }
+        host.layout = { name: "main", id: "root", children: [{ id: "active-tab", children: [] }] };
+        return { ok: true, folder: "/tmp/ws/cloned-away" };
+      }
+      if (method === "workspace.prepare_thread") {
+        cloneCalls.push(params);
+        host.layout = { name: "main", id: "root", children: [{ id: "active-tab", children: [] }] };
+        return { ok: true, folder: "/tmp/wt-away", baseProjectFolder: "/tmp/alpha", isWorktree: true };
+      }
+      return {};
+    };
+    const preAbortClone = await core.cloneGitRepository({
+      url: "https://github.com/org/repo.git",
+      destFolder: "/tmp/ws/never",
+      shouldDispatch: () => false,
+    });
+    assert.equal(preAbortClone.aborted, true);
+    assert.equal(cloneCalls.length, 0, "pre-write shouldSend prevents fs.clone");
+
+    const postErrClone = await core.cloneGitRepository({
+      url: "https://github.com/org/post-err.git",
+      destFolder: "/tmp/ws/post-err",
+      shouldDispatch: () => core.isKeepLayoutActive(),
+    });
+    assert.equal(postErrClone.aborted, undefined, "post-write RPC failure is not overwritten with aborted");
+    assert.equal(postErrClone.ok, false);
+
+    // Clone finishes after leaving Keep -> toast instead of registering / space.new
+    resetLayout();
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    const { view: npLeaveView } = mountView("keep-new-project", { overlay: "ov-np-leave" });
+    await flushAsync();
+    npLeaveView.query = "https://github.com/org/cloned-away.git";
+    npLeaveView.cloneBase = "/tmp/ws";
+    const runsBeforeCloneLeave = host.runs.length;
+    const notifsBeforeClone = host.notifications.length;
+    await npLeaveView.submit(npLeaveView._scope);
+    assert.equal(host.runs.slice(runsBeforeCloneLeave).filter((c) => c.cmd === "space.new").length, 0);
+    assert.equal(host.notifications.length, notifsBeforeClone + 1, "clone after layout switch notifies user with path");
+    npLeaveView.close?.();
+    await flushAsync();
+
+    // Worktree prepares after leaving Keep -> toast instead of space.new
+    resetLayout();
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    const { view: ntLeaveView } = mountView("keep-new-thread", { folder: "/tmp/alpha", overlay: "ov-nt-leave" });
+    ntLeaveView.isScratch = false;
+    ntLeaveView.isGit = true;
+    ntLeaveView.worktreeMode = "worktree";
+    ntLeaveView.branchInput.set_value("feat/away");
+    const runsBeforeWtLeave = host.runs.length;
+    const notifsBeforeWt = host.notifications.length;
+    await ntLeaveView.submit(ntLeaveView._scope);
+    assert.equal(host.runs.slice(runsBeforeWtLeave).filter((c) => c.cmd === "space.new").length, 0);
+    assert.equal(host.notifications.length, notifsBeforeWt + 1);
+    assert.ok(
+      host.notifications.at(-1)?.body?.includes("/tmp/wt-away"),
+      `worktree prepared after leaving Keep notifies user without opening tab/space (got ${JSON.stringify(host.notifications.at(-1))})`
+    );
+    ntLeaveView.close?.();
+    await flushAsync();
+
+    // (i) Stale project switch in KeepNewThread + cleanupNow machine capture & debounced loc close flush in KeepSettings
+    resetLayout();
+    let resolveBranchesA = null;
+    host.rpcHandler = async (method, params) => {
+      if (method === "fs.expand") return { path: params?.path || "/tmp/repo-a" };
+      if (method === "git.refresh") return { folders: [{ path: params?.folders?.[0] || "/tmp/repo-a", isGit: true }] };
+      if (method === "fs.branches") {
+        return await new Promise((res) => {
+          resolveBranchesA = res;
+        });
+      }
+      if (method === "cleanup.run") return { ran: true, entries: [] };
+      return {};
+    };
+    const { view: ntRaceView, cx: ntRaceCx } = mountView("keep-new-thread", {
+      folder: "/tmp/repo-a",
+      overlay: "ov-nt-race",
+    });
+    await flushAsync();
+    ntRaceView.folder = "/tmp/repo-b";
+    ntRaceView.selectMachine("gpu-box", ntRaceCx);
+    resolveBranchesA?.({ ok: true, isGit: true, branches: [{ name: "stale-a" }] });
+    await flushAsync();
+    assert.equal(ntRaceView.branches.length, 0, "stale fs.branches for old project does not overwrite switched target");
+    ntRaceView.close?.();
+
+    core.updateMachineSettings("gpu-box", {
+      worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, worktreeSettledAfterDays: 7 },
+    });
+    const { view: setCleanView, cx: setCleanCx } = mountView("keep-settings", {
+      tab: "storage",
+      overlay: "ov-set-clean",
+    });
+    await flushAsync();
+    let cleanupMachineUsed = "unset";
+    host.rpcHandler = async (method, params) => {
+      if (method === "cleanup.run") {
+        cleanupMachineUsed = params?.machine ?? null;
+        return { ran: true, entries: [] };
+      }
+      return {};
+    };
+    setCleanView.targetMachine = "gpu-box";
+    const setTreeClean = setCleanView.render(setCleanCx);
+    clickElement(setTreeClean, "set-delete-now");
+    setCleanView.targetMachine = null;
+    await flushAsync();
+    assert.equal(cleanupMachineUsed, "gpu-box", "cleanupNow captures targetMachine at click time");
+
+    setCleanView.projectsDirInput.set_value("/tmp/custom-projects");
+    setCleanView.projectsDirInput.emit("change", {}, setCleanCx);
+    setCleanView.close?.();
+    assert.equal(
+      core.getMachineSettings(null).projectsBaseDir,
+      "/tmp/custom-projects",
+      "KeepSettings.close flushes debounced location edits synchronously"
+    );
+    await flushAsync();
+
+    console.log(
+      "PASS (22): command palette guards, option/stack recovery, KeepHeader sync mark, pre-write abort, and race fixes"
+    );
+  } finally {
+    core.stopDaemonSync({ disconnect: true });
+    await core.releaseTransientRpcClient().catch(() => {});
+    host.layout = savedLayout;
+    host.layoutOptions = savedLayoutOptions;
+    host.unavailableLayoutOptions = savedUnavailOptions;
+    host.wsMockActive = savedWsActive;
+    host.rpcHandler = savedRpcHandler;
+    host.spaces = savedSpaces;
+    host.notifications.length = 0;
+    host.notifications.push(...savedNotifications);
+    if (savedHeaderOwner === undefined) host.shared.delete("keep.headerOwnerAlive");
+    else host.shared.set("keep.headerOwnerAlive", savedHeaderOwner);
+    if (savedDaemonSt === undefined) host.shared.delete("keep.daemonStatus");
+    else host.shared.set("keep.daemonStatus", savedDaemonSt);
+    core.updateSettings(savedSettings22);
+  }
+}
+
+assert.equal(
+  stats.inputReleased,
+  stats.inputCreated,
+  `Leaked InputState after (22): created=${stats.inputCreated} released=${stats.inputReleased}`
+);
+assert.equal(
+  stats.editorReleased,
+  stats.editorCreated,
+  `Leaked EditorState after (22): created=${stats.editorCreated} released=${stats.editorReleased}`
+);
+assert.equal(
+  stats.focusReleased,
+  stats.focusCreated,
+  `Leaked FocusHandle after (22): created=${stats.focusCreated} released=${stats.focusReleased}`
+);
+assert.equal(
+  stats.watchCanceled,
+  stats.watchCreated,
+  `Leaked watchFolder after (22): created=${stats.watchCreated} canceled=${stats.watchCanceled}`
+);
+assert.equal(
+  stats.scrollReleased,
+  stats.scrollCreated,
+  `Leaked ScrollHandle after (22): created=${stats.scrollCreated} released=${stats.scrollReleased}`
 );

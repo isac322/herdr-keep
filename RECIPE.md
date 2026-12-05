@@ -111,6 +111,7 @@ A full-window workspace laid out left-to-right into a collapsible sidebar and a 
 - **Shortcuts (`layout:keep` section in `keys.json`)**:
   - **macOS**: `cmd-b` toggle sidebar, `cmd-shift-n` new thread, `cmd-shift-o` new project, `cmd-shift-,` settings, `cmd-shift-b` toggle panel, `cmd-shift-s` toggle settle, `cmd-shift-z` open snooze, `cmd-alt-p` toggle pin.
   - **Linux**: `alt-shift-b` toggle sidebar, `alt-shift-n` new thread, `alt-shift-o` new project, `alt-shift-,` settings, `alt-shift-i` toggle panel, `alt-shift-s` toggle settle, `alt-shift-z` open snooze, `alt-shift-p` toggle pin.
+- **Command palette (herdr-app 0.1.18+)**: `keep-header`'s `mod.json` adds a **Keep** group to the herdr command palette (`New thread`, `New project`, `Settings`, `Pull requests`). Titles are English like the rest of the palette; Korean labels from `src/keep_i18n.ts` are search words, so typing `새 스레드` also finds them. herdr-app 0.1.17 ignores the field. These dialogs require an active, visible `keep-header` (including custom layouts with a running, shown Keep header); when opened without one, they issue zero daemon RPCs and prompt to recover in place (**Show Keep header** for a manually hidden header or inactive stack, **Open Settings → Look** when a `keep` layout option hides the header, or **Switch to Keep layout** from other layouts). Layout-scoped commands (`toggle_sidebar`, `toggle_panel`, thread actions) remain on `layout:keep` shortcuts until herdr supports scoping mod palette rows by layout.
 
 ## Built from
 

@@ -59,6 +59,7 @@ import {
   loadSettingsFromDisk,
   refreshLocalHostLabel,
   setSyncTimerProviderFromCx,
+  markKeepHeaderMounted,
   startDaemonSync,
   stopDaemonSync,
   checkPendingDaemonReconnect,
@@ -125,6 +126,7 @@ export default class KeepHeader extends View {
 
     if (!checking()) {
       setSyncTimerProviderFromCx(cx);
+      markKeepHeaderMounted();
       this._scope.spawn(async (c2, isClosed) => {
         this._asyncCx = c2;
         await loadSettingsFromDisk();
