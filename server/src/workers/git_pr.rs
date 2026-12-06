@@ -2,7 +2,7 @@ use crate::domain::path::{clean_display_path, verified_folder_key};
 use crate::protocol::domain::{DomainEvent, GitInfoRecord, PrInfoRecord};
 use crate::protocol::EventBus;
 use crate::store::{now_ms, Store};
-use crate::workers::git_cmd::{is_gh_transient_or_auth_error, run_git_async};
+use crate::workers::git_cmd::{is_gh_transient_or_auth_error, run_git_async, GitError};
 use crate::workers::pending_prs::{
     is_default_branch, parse_fetch_specs, parse_push_reflog_line, reflog_line_identity,
     repo_spec_from_remote_url, resolve_tracking_ref, split_push_reflog_path, ObservedPush,
@@ -285,6 +285,13 @@ impl GitPrWorker {
                     let mut target_cwds = Vec::new();
                     for rec in git_cache.values() {
                         if !rec.is_git {
+                            continue;
+                        }
+                        if rec.is_worktree
+                            && !Path::new(&rec.cwd).is_dir()
+                            && !rec.dirty
+                            && !rec.ahead_known
+                        {
                             continue;
                         }
                         let norm_cwd = rec.cwd.replace('\\', "/");
@@ -731,6 +738,52 @@ impl GitPrWorker {
             tracing::Span::current().record("cache_hit", false);
 
             let folder_path = Path::new(folder);
+            let dir_exists = tokio::fs::metadata(folder_path)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if !dir_exists {
+                let prev = self
+                    .mem_get_git(folder)
+                    .or_else(|| store.get_git_cache(folder).ok().flatten());
+                let prev_canon = prev.as_ref().and_then(|p| p.canonical_cwd.clone());
+                let checked_at = now_ms();
+                let rec = if let Some(mut prev_rec) = prev.filter(|p| p.is_git) {
+                    prev_rec.checked_at = checked_at;
+                    prev_rec.dirty = false;
+                    prev_rec.ahead_count = 0;
+                    prev_rec.ahead_known = false;
+                    prev_rec
+                } else {
+                    GitInfoRecord {
+                        cwd: folder.to_string(),
+                        canonical_cwd: prev_canon.clone(),
+                        machine: None,
+                        checked_at,
+                        is_git: false,
+                        root: prev_canon.unwrap_or_else(|| folder.to_string()),
+                        common_dir: None,
+                        branch: None,
+                        is_worktree: false,
+                        dirty: false,
+                        ahead_count: 0,
+                        ahead_known: false,
+                        ..Default::default()
+                    }
+                };
+                return match store.upsert_git_cache_if_changed_with_bus(core_id, &rec, Some(events))
+                {
+                    Ok((eff, changed, _)) => {
+                        self.mem_put_git(eff.clone());
+                        tracing::Span::current().record("updated", changed);
+                        Some((eff, changed))
+                    }
+                    Err(_) => {
+                        tracing::Span::current().record("updated", false);
+                        Some((rec, false))
+                    }
+                };
+            }
             let canonical_cwd = verified_folder_key(folder).filter(|path| path != folder);
             let (rev_res, st_res) = {
                 let _permit = self.sem.acquire().await.ok()?;
@@ -756,9 +809,12 @@ impl GitPrWorker {
             let rev_out = match rev_res {
                 Ok(o) => o,
                 Err(e) => {
-                    if e.is_timeout() {
+                    if e.is_timeout() || matches!(e, GitError::SpawnFailed { .. }) {
                         tracing::Span::current().record("updated", false);
-                        return self.mem_get_git(folder).map(|r| (r, false));
+                        return self
+                            .mem_get_git(folder)
+                            .or_else(|| store.get_git_cache(folder).ok().flatten())
+                            .map(|r| (r, false));
                     }
                     let checked_at = now_ms();
                     let rec = GitInfoRecord {
@@ -1667,5 +1723,101 @@ mod tests {
             worker.read_new_pushes(&key),
             vec![("9".repeat(40), 600_000)]
         );
+    }
+
+    #[tokio::test]
+    async fn deleted_worktree_preserves_git_lineage_while_existing_non_git_dir_clears() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        git_sync(&main_repo, &["init", "-b", "main"]);
+        std::fs::write(main_repo.join("README.md"), "hello\n").unwrap();
+        git_sync(&main_repo, &["add", "README.md"]);
+        git_sync(&main_repo, &["commit", "-m", "init"]);
+        git_sync(
+            &main_repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/demo.git",
+            ],
+        );
+
+        let wt_dir = tmp.path().join("wt-removed");
+        git_sync(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/gone",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(wt_dir.join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let store = std::sync::Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let events = crate::protocol::EventBus::new(16);
+        let worker = super::GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-local".into()),
+        );
+
+        let wt_str = wt_dir.to_string_lossy().into_owned();
+        let (initial, _) = worker
+            .refresh_git_info_detailed(&store, &events, "c", &wt_str, true)
+            .await
+            .expect("initial worktree git info");
+        assert!(initial.is_git);
+        assert!(initial.is_worktree);
+        assert!(initial.dirty);
+        assert_eq!(
+            initial.repo_identity.as_deref(),
+            Some("github.com/acme/demo")
+        );
+
+        // Remove the worktree directory on disk, then force-refresh git info.
+        git_sync(
+            &main_repo,
+            &["worktree", "remove", "--force", wt_dir.to_str().unwrap()],
+        );
+        assert!(!wt_dir.exists());
+
+        let (after_delete, _) = worker
+            .refresh_git_info_detailed(&store, &events, "c", &wt_str, true)
+            .await
+            .expect("missing dir preserves lineage");
+        assert!(after_delete.is_git);
+        assert!(after_delete.is_worktree);
+        assert_eq!(after_delete.common_dir, initial.common_dir);
+        assert_eq!(
+            after_delete.repo_identity.as_deref(),
+            Some("github.com/acme/demo")
+        );
+        assert!(!after_delete.dirty);
+        assert_eq!(after_delete.ahead_count, 0);
+        assert!(!after_delete.ahead_known);
+
+        // Control: an existing directory whose .git is removed transitions to is_git=false.
+        let plain_repo = tmp.path().join("plain-repo");
+        std::fs::create_dir_all(&plain_repo).unwrap();
+        git_sync(&plain_repo, &["init", "-b", "main"]);
+        let plain_str = plain_repo.to_string_lossy().into_owned();
+        let (plain_before, _) = worker
+            .refresh_git_info_detailed(&store, &events, "c", &plain_str, true)
+            .await
+            .expect("plain git");
+        assert!(plain_before.is_git);
+
+        std::fs::remove_dir_all(plain_repo.join(".git")).unwrap();
+        let (plain_after, _) = worker
+            .refresh_git_info_detailed(&store, &events, "c", &plain_str, true)
+            .await
+            .expect("plain after .git removal");
+        assert!(!plain_after.is_git);
+        assert!(!plain_after.is_worktree);
+        assert_eq!(plain_after.common_dir, None);
     }
 }

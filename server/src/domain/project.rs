@@ -1,4 +1,6 @@
-use crate::domain::path::{canonical_folder_key, is_home_folder, is_scratch_folder};
+use crate::domain::path::{
+    canonical_folder_key, is_home_folder, is_managed_worktree_folder, is_scratch_folder,
+};
 use crate::domain::DomainError;
 use crate::protocol::domain::ProjectRecord;
 use serde_json::{Map, Value};
@@ -196,7 +198,7 @@ pub fn apply_project_upsert(
     let Some((key, norm)) = canonical_project_identity(&spec.folder) else {
         return Ok(None);
     };
-    if is_scratch_folder(&norm, settings) {
+    if is_scratch_folder(&norm, settings) || is_managed_worktree_folder(&norm, settings) {
         return Ok(None);
     }
     if is_home_folder(&norm) && !spec.allow_home_git && !spec.is_home_git {
@@ -308,4 +310,49 @@ pub fn apply_project_set_color(
     }
     next.updated_at = now_ms;
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn apply_project_upsert_skips_managed_worktree_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_base = tmp.path().join("worktrees");
+        let existing_wt = wt_base.join("repo").join("wt-exists");
+        std::fs::create_dir_all(&existing_wt).unwrap();
+        let deleted_wt = wt_base.join("repo").join("wt-deleted");
+
+        let mut settings = Map::new();
+        settings.insert("worktreeBaseDir".into(), json!(wt_base.to_string_lossy()));
+
+        for path in [
+            existing_wt.to_string_lossy().into_owned(),
+            deleted_wt.to_string_lossy().into_owned(),
+            tmp.path()
+                .join(".keep-worktrees")
+                .join("repo")
+                .join("wt-default")
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            let spec = ProjectUpsertSpec {
+                folder: path,
+                name: Some("repo".into()),
+                custom_name: None,
+                color: None,
+                custom_color: None,
+                allow_home_git: false,
+                is_home_git: false,
+                favicon_path: String::new(),
+                default_sort_order: 0,
+                is_auto_reconcile: false,
+                now_ms: 1_000,
+            };
+            let res = apply_project_upsert(None, false, &spec, &settings, &[]).unwrap();
+            assert!(res.is_none(), "managed worktree path must be skipped");
+        }
+    }
 }

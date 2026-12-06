@@ -1,5 +1,8 @@
 use crate::config::home_dir;
-use crate::domain::path::{canonical_path, clean_display_path, expand_tilde_nonempty};
+use crate::domain::path::{
+    canonical_path, clean_display_path, expand_tilde_nonempty, is_managed_worktree_folder,
+    is_scratch_folder,
+};
 use crate::domain::settings::main_repo_root_from_common_dir;
 use crate::workers::git_cmd::{
     generate_safe_worktree_leaf, run_git_async, run_git_blocking, validate_git_branch_name,
@@ -422,6 +425,14 @@ pub fn discover_repos_with_warnings(
     limit: usize,
     root_specs: &[String],
 ) -> (Vec<RepoDiscoveryItem>, Vec<String>) {
+    discover_repos_with_settings(limit, root_specs, &serde_json::Map::new())
+}
+
+pub fn discover_repos_with_settings(
+    limit: usize,
+    root_specs: &[String],
+    settings: &serde_json::Map<String, Value>,
+) -> (Vec<RepoDiscoveryItem>, Vec<String>) {
     let span = tracing::info_span!(
         "worker.fs.discover_repos",
         visited = tracing::field::Empty,
@@ -478,7 +489,7 @@ pub fn discover_repos_with_warnings(
         }
         let canon = canonical_path(&expanded);
         let disp = clean_display_path(&canon);
-        if disp.contains("/.keep-worktrees/") || disp.contains("/.herdr/scratch/") {
+        if is_managed_worktree_folder(&disp, settings) || is_scratch_folder(&disp, settings) {
             continue;
         }
         root_dirs.insert(canon.clone());
@@ -499,7 +510,9 @@ pub fn discover_repos_with_warnings(
             }
             if meta.is_dir() {
                 let disp = clean_display_path(&dir);
-                if !disp.contains("/.keep-worktrees/") && !disp.contains("/.herdr/scratch/") {
+                if !is_managed_worktree_folder(&disp, settings)
+                    && !is_scratch_folder(&disp, settings)
+                {
                     let name = dir
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -548,6 +561,12 @@ pub fn discover_repos_with_warnings(
                 continue;
             }
             let canon_sub = canonical_path(&ent.path());
+            let disp_sub = clean_display_path(&canon_sub);
+            if is_managed_worktree_folder(&disp_sub, settings)
+                || is_scratch_folder(&disp_sub, settings)
+            {
+                continue;
+            }
             if seen_dirs.insert(canon_sub.clone()) {
                 queue.push_back((canon_sub, depth_left - 1));
             }

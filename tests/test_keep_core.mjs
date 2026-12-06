@@ -3093,6 +3093,142 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     "getAllProjects hides stale non-git $HOME project"
   );
 
+  // Managed worktrees: registerProject rejects them, deleted worktrees merge onto unique parent repo,
+  // ambiguous leaf names do not cross-merge, and legacy non-custom worktree rows stay hidden.
+  const prevSpacesWt = host.spaces;
+  const prevProjectsWt = core.getState().projects;
+  const prevGitCacheWt = core.getState().gitCache;
+  const prevSettingsWt = core.getSettings().worktreeBaseDir;
+  const prevOutboxWt = host.shared.get("keep.rpcOutbox");
+  host.shared.delete("keep.rpcOutbox");
+  try {
+    core.updateSettings({ worktreeBaseDir: "/Volumes/SSD/worktrees" });
+    assert.equal(
+      core.registerProject({ name: "repo-a", folder: "/Users/tester/.keep-worktrees/repo-a/wt-1", machine: null }),
+      null,
+      "registerProject rejects default .keep-worktrees path"
+    );
+    assert.equal(
+      core.registerProject({ name: "repo-a", folder: "/Volumes/SSD/worktrees/repo-a/wt-2", machine: null }),
+      null,
+      "registerProject rejects custom worktreeBaseDir path"
+    );
+
+    const parentFolder = "/data/workspace/cc-lb";
+    const deletedWtA = "/Volumes/SSD/worktrees/cc-lb/keep-100";
+    const deletedWtB = "/Volumes/SSD/worktrees/cc-lb/keep-200";
+    const legacyGhostWt = "/Volumes/SSD/worktrees/cc-lb/keep-legacy";
+    host.spaces = [
+      { id: "sp-cc-main", name: "cc-lb", folder: parentFolder, machine: null, tabs: [] },
+      { id: "sp-cc-wt1", name: "cc-lb", folder: deletedWtA, machine: null, tabs: [] },
+      { id: "sp-cc-wt2", name: "cc-lb", folder: deletedWtB, machine: null, tabs: [] },
+    ];
+    core.mutateState((d) => {
+      d.projects = {
+        [`local::${parentFolder}`]: {
+          key: `local::${parentFolder}`,
+          name: "cc-lb",
+          folder: parentFolder,
+          machine: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        [`local::${legacyGhostWt}`]: {
+          key: `local::${legacyGhostWt}`,
+          name: "cc-lb",
+          folder: legacyGhostWt,
+          machine: null,
+          customName: false,
+          customColor: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      };
+      d.gitCache = {
+        [`local::${parentFolder}`]: {
+          isGit: true,
+          isWorktree: false,
+          root: parentFolder,
+          commonDir: `${parentFolder}/.git`,
+          repoIdentity: "github.com/acme/cc-lb",
+        },
+        [`local::${deletedWtA}`]: {
+          isGit: false,
+          isWorktree: false,
+          root: deletedWtA,
+          commonDir: null,
+        },
+        [`local::${deletedWtB}`]: {
+          isGit: false,
+          isWorktree: false,
+          root: deletedWtB,
+          commonDir: null,
+        },
+      };
+    });
+
+    const mergedWtAll = core.getAllProjects().filter((p) => !p.isScratch);
+    assert.equal(mergedWtAll.length, 1, "deleted worktree spaces & legacy ghost merge into unique parent project");
+    assert.deepEqual(
+      [...mergedWtAll[0].spaceIds].sort(),
+      ["sp-cc-main", "sp-cc-wt1", "sp-cc-wt2"],
+      "merged parent includes deleted worktree spaceIds"
+    );
+    const mergedUnified = core.getUnifiedProjects().filter((p) => !p.isScratch);
+    assert.equal(mergedUnified.length, 1);
+    assert.ok(
+      core.findUnifiedProjectByKey("wt:local:cc-lb")?.projectId === mergedUnified[0].projectId,
+      "findUnifiedProjectByKey resolves wt: alias to parent unified project"
+    );
+
+    // Ambiguous parent leaf names: two different repos both named "dup-repo" stay separate from wt:local:dup-repo
+    host.spaces = [
+      { id: "sp-dup-1", name: "dup-repo", folder: "/data/a/dup-repo", machine: null, tabs: [] },
+      { id: "sp-dup-2", name: "dup-repo", folder: "/data/b/dup-repo", machine: null, tabs: [] },
+      { id: "sp-dup-wt1", name: "dup-repo", folder: "/Volumes/SSD/worktrees/dup-repo/keep-1", machine: null, tabs: [] },
+      { id: "sp-dup-wt2", name: "dup-repo", folder: "/Volumes/SSD/worktrees/dup-repo/keep-2", machine: null, tabs: [] },
+    ];
+    core.mutateState((d) => {
+      d.projects = {};
+      d.gitCache = {};
+    });
+    const ambigProjs = core.getAllProjects().filter((p) => !p.isScratch);
+    assert.equal(
+      ambigProjs.length,
+      3,
+      "ambiguous leaf names group worktrees into single wt: entry without guessing parent"
+    );
+    const wtOnlyEntry = ambigProjs.find((p) => p.key === "wt:local:dup-repo");
+    assert.ok(wtOnlyEntry, "wt:local:dup-repo entry present");
+    assert.deepEqual([...wtOnlyEntry.spaceIds].sort(), ["sp-dup-wt1", "sp-dup-wt2"]);
+
+    // createNewThread in local mode from a worktree space must not register the worktree path
+    host.runs.length = 0;
+    core.mutateState((d) => {
+      d.projects = {};
+      d.gitCache = {};
+    });
+    await core.createNewThread({
+      projectName: "cc-lb",
+      folder: deletedWtA,
+      worktreeMode: "local",
+    });
+    assert.equal(
+      Object.keys(core.getState().projects || {}).length,
+      0,
+      "createNewThread in local mode from managed worktree must not register worktree in st.projects"
+    );
+  } finally {
+    core.updateSettings({ worktreeBaseDir: prevSettingsWt || "" });
+    if (prevOutboxWt === undefined) host.shared.delete("keep.rpcOutbox");
+    else host.shared.set("keep.rpcOutbox", prevOutboxWt);
+    host.spaces = prevSpacesWt;
+    core.mutateState((d) => {
+      d.projects = prevProjectsWt;
+      d.gitCache = prevGitCacheWt;
+    });
+  }
+
   // #11: Multi-remote applySingleMachineSnapshot preservation + banner show/hide for not_installed peers
   const prevBannerHidden = host.layout.children[0].hidden;
   const prevSpaces11 = host.spaces;

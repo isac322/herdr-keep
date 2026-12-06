@@ -7429,7 +7429,13 @@ export function registerProject({
 } = {}): ProjectMeta | null {
   const normFolder = normalizeFolderPath(folder);
   const targetMachine = machine || null;
-  if (!normFolder || isScratchFolder(normFolder, null, targetMachine)) return null;
+  if (
+    !normFolder ||
+    isScratchFolder(normFolder, null, targetMachine) ||
+    isManagedWorktreePath(normFolder, null, targetMachine)
+  ) {
+    return null;
+  }
   const stNow = getState();
   const gi = stNow.gitCache?.[locKey(targetMachine, normFolder)] || stNow.gitCache?.[normFolder] || null;
   if (isHomeFolder(normFolder) && !gi?.isGit && !gi?.commonDir && !allowHomeGit) {
@@ -7864,13 +7870,18 @@ export async function removeUnifiedProject(
   return allOk;
 }
 
-export function resolveEffectiveProject(space: any, gitInfo: any, groupingMode: string): Record<string, any> {
+export function resolveEffectiveProject(
+  space: any,
+  gitInfo: any,
+  groupingMode: string,
+  settings: KeepSettings | null = null
+): Record<string, any> {
   const machine = space?.machine ?? null;
   const mPrefix = machine || "local";
   const folder = space?.folder || "";
   const normFolder = normalizeFolderPath(folder);
   const isHomeNonGit = isHomeFolder(normFolder) && !gitInfo?.isGit && !gitInfo?.commonDir;
-  if (isScratchFolder(folder, null, machine) || space?.name === "No project" || isHomeNonGit) {
+  if (isScratchFolder(folder, settings, machine) || space?.name === "No project" || isHomeNonGit) {
     return {
       key: SCRATCH_PROJECT_KEY,
       machine,
@@ -7882,7 +7893,7 @@ export function resolveEffectiveProject(space: any, gitInfo: any, groupingMode: 
     };
   }
   const mainRepoDir = gitInfo?.commonDir?.endsWith("/.git") ? gitInfo.commonDir.slice(0, -5) : null;
-  const wtRepoName = extractWorktreeRepoName(folder, null, machine);
+  const wtRepoName = extractWorktreeRepoName(folder, settings, machine);
   const folderLeaf = folder ? folder.split("/").filter(Boolean).pop() : "";
   const root = gitInfo?.root || folder;
   let name = space?.name || folderLeaf || "Project";
@@ -7914,6 +7925,24 @@ export function resolveEffectiveProject(space: any, gitInfo: any, groupingMode: 
       isScratch: false,
     };
   }
+  if (
+    groupingMode === "repository" &&
+    !gitInfo?.commonDir &&
+    isManagedWorktreePath(folder, settings, machine) &&
+    wtRepoName
+  ) {
+    return {
+      key: `wt:${mPrefix}:${wtRepoName}`,
+      machine,
+      name,
+      folder: canonicalComparePath(root || folder, machine),
+      root: canonicalComparePath(root, machine),
+      commonDir: null,
+      isScratch: false,
+      isManagedWorktree: true,
+      worktreeRepoName: wtRepoName,
+    };
+  }
   return {
     key: `path:${mPrefix}:${canonicalComparePath(root || space?.id, machine)}`,
     machine,
@@ -7939,7 +7968,7 @@ export function getAllProjects(
 
   for (const sp of spaceList as any[]) {
     const gi = curSt.gitCache?.[locKey(sp.machine, sp.folder)] || curSt.gitCache?.[sp.folder] || null;
-    const proj = resolveEffectiveProject(sp, gi, groupingMode);
+    const proj = resolveEffectiveProject(sp, gi, groupingMode, s);
     if (gi?.canonicalCwd) {
       const canonicalFolder = canonicalComparePath(gi.canonicalCwd, sp.machine);
       let aliases = workspaceAliases.get(proj.key);
@@ -7973,6 +8002,7 @@ export function getAllProjects(
     const pf = normalizeFolderPath(p.folder);
     const gi = curSt.gitCache?.[locKey(pm, pf)] || curSt.gitCache?.[pf] || null;
     if (isScratchFolder(pf, s, pm) || (isHomeFolder(pf) && !gi?.isGit && !gi?.commonDir)) continue;
+    if (isManagedWorktreePath(pf, s, pm) && !p.customName && !p.customColor) continue;
     const pfCanon = canonicalComparePath(pf, pm);
     const pIsWt = Boolean(gi?.isWorktree);
     const matches: ProjectMeta[] = [];
@@ -8038,9 +8068,41 @@ export function getAllProjects(
     }
   }
 
+  if (groupingMode === "repository") {
+    const leafOf = (p: string | null | undefined) =>
+      normalizeFolderPath(p || "")
+        .split("/")
+        .filter(Boolean)
+        .pop() || "";
+    for (const [entryKey, entry] of Array.from(map.entries())) {
+      if (!entry.isManagedWorktree || !entry.worktreeRepoName) continue;
+      const targetMachine = entry.machine ?? null;
+      const targetRepo = entry.worktreeRepoName;
+      const candidates: ProjectMeta[] = [];
+      for (const cand of map.values()) {
+        if (cand === entry || cand.isScratch || cand.isManagedWorktree) continue;
+        if ((cand.machine ?? null) !== targetMachine) continue;
+        if (leafOf(cand.folder) === targetRepo || leafOf(cand.root) === targetRepo) {
+          candidates.push(cand);
+        }
+      }
+      if (candidates.length === 1) {
+        const parent = candidates[0];
+        for (const sid of entry.spaceIds || []) {
+          if (!parent.spaceIds.includes(sid)) parent.spaceIds.push(sid);
+        }
+        parent.aliasKeys = parent.aliasKeys || [];
+        if (!parent.aliasKeys.includes(entry.key)) parent.aliasKeys.push(entry.key);
+        map.delete(entryKey);
+      }
+    }
+  }
+
   for (const entry of map.values()) {
     delete entry._persistedWt;
     delete entry._persistedExact;
+    delete entry.isManagedWorktree;
+    delete entry.worktreeRepoName;
     if (entry.createdAt === Infinity) entry.createdAt = entry.updatedAt || 0;
   }
 
@@ -8148,6 +8210,8 @@ export function getUnifiedProjects(
     const pCustomName = Boolean(p.customName && p.name);
     const pCustomColor = Boolean(p.customColor && p.color);
     const isLocalBinding = binding.machine == null;
+    const aliasList = Array.isArray(p.aliasKeys) ? p.aliasKeys : [];
+    if ("aliasKeys" in p) delete p.aliasKeys;
     if (!existing) {
       grouped.set(projectId, {
         projectId,
@@ -8159,7 +8223,7 @@ export function getUnifiedProjects(
         repoIdentity,
         remote,
         spaceIds: [...binding.spaceIds],
-        memberKeys: [p.key],
+        memberKeys: Array.from(new Set([p.key, ...aliasList])),
         bindings: [binding],
         hostCount: 1,
         bindingCount: 1,
@@ -8173,7 +8237,9 @@ export function getUnifiedProjects(
       });
     } else {
       existing.bindings.push(binding);
-      if (!existing.memberKeys.includes(p.key)) existing.memberKeys.push(p.key);
+      for (const mk of [p.key, ...aliasList]) {
+        if (!existing.memberKeys.includes(mk)) existing.memberKeys.push(mk);
+      }
       for (const sid of binding.spaceIds) {
         if (!existing.spaceIds.includes(sid)) existing.spaceIds.push(sid);
       }
@@ -11262,11 +11328,11 @@ export async function createNewThread({
       null
     : null;
   const worktreeRepoRoot =
-    isWorktree && baseProjectFolder && baseGit?.isWorktree && baseGit?.commonDir?.endsWith("/.git")
+    baseProjectFolder && baseGit?.isWorktree && baseGit?.commonDir?.endsWith("/.git")
       ? normalizeFolderPath(baseGit.commonDir.slice(0, -5))
       : null;
   const persistedProjectFolder =
-    isWorktree && isManagedWorktreePath(baseProjectFolder, getSettings(), targetMachine) && worktreeRepoRoot
+    baseProjectFolder && isManagedWorktreePath(baseProjectFolder, getSettings(), targetMachine) && worktreeRepoRoot
       ? worktreeRepoRoot
       : baseProjectFolder;
   const fallbackBaseName = persistedProjectFolder
@@ -11277,7 +11343,11 @@ export async function createNewThread({
   const resolvedProjectName = isScratch
     ? "No project"
     : String(projectName || "").trim() || matchedById?.name || fallbackBaseName || "Project";
-  if (!isScratch && persistedProjectFolder) {
+  if (
+    !isScratch &&
+    persistedProjectFolder &&
+    !isManagedWorktreePath(persistedProjectFolder, getSettings(), targetMachine)
+  ) {
     registerProject({ name: resolvedProjectName, folder: persistedProjectFolder, machine: targetMachine });
     const uProj = findUnifiedProjectByKey(bindingPrefKey(targetMachine, persistedProjectFolder));
     if (uProj && uProj.bindings.length > 1) {
