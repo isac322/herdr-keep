@@ -2363,6 +2363,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
 
     assert.equal(core.isScratchFolder("/Volumes/FastSSD/scratch/2026-11-25-foo"), true);
+    assert.equal(core.isScratchFolder("/Volumes/FastSSD/scratch"), true);
+    assert.equal(core.isManagedWorktreePath("/Volumes/FastSSD/worktrees"), true);
     assert.equal(core.isManagedWorktreePath("/Volumes/FastSSD/worktrees/app-x/feat-1"), true);
     const customWtEff = core.resolveEffectiveProject(
       { id: "sp-ssd-wt", name: "feat-1", folder: "/Volumes/FastSSD/worktrees/app-x/feat-1", machine: null, tabs: [] },
@@ -3092,6 +3094,437 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     0,
     "getAllProjects hides stale non-git $HOME project"
   );
+
+  // Managed worktrees: registerProject rejects them, deleted worktrees merge onto unique parent repo,
+  // ambiguous leaf names do not cross-merge, and legacy non-custom worktree rows stay hidden.
+  const prevSpacesWt = host.spaces;
+  const prevProjectsWt = core.getState().projects;
+  const prevGitCacheWt = core.getState().gitCache;
+  const prevSettingsWt = core.getSettings().worktreeBaseDir;
+  const prevOutboxWt = host.shared.get("keep.rpcOutbox");
+  host.shared.delete("keep.rpcOutbox");
+  try {
+    core.updateSettings({ worktreeBaseDir: "/Volumes/SSD/worktrees" });
+    assert.equal(
+      core.registerProject({ name: "repo-a", folder: "/Users/tester/.keep-worktrees/repo-a/wt-1", machine: null }),
+      null,
+      "registerProject rejects default .keep-worktrees path"
+    );
+    assert.equal(
+      core.registerProject({ name: "repo-a", folder: "/Volumes/SSD/worktrees/repo-a/wt-2", machine: null }),
+      null,
+      "registerProject rejects custom worktreeBaseDir path"
+    );
+    assert.equal(
+      core.registerProject({ name: "worktrees", folder: "/Volumes/SSD/worktrees", machine: null }),
+      null,
+      "registerProject rejects worktreeBaseDir root itself"
+    );
+    assert.equal(
+      core.isManagedWorktreePath("/data/workspace/cc-lb", { worktreeBaseDir: "/" }),
+      false,
+      'worktreeBaseDir "/" must not match unrelated workspace paths'
+    );
+    assert.equal(
+      core.isScratchFolder("/private/tmp", { scratchBaseDir: "/private/tmp" }),
+      true,
+      "isScratchFolder matches exact scratchBaseDir root (/private/tmp)"
+    );
+    const scratchRootHidden = core.getAllProjects(
+      {
+        projects: {
+          "local::/private/tmp": {
+            key: "local::/private/tmp",
+            name: "tmp",
+            folder: "/private/tmp",
+            machine: null,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        },
+        gitCache: {},
+      },
+      [],
+      { ...core.getSettings(), scratchBaseDir: "/private/tmp" }
+    );
+    assert.equal(
+      scratchRootHidden.filter((p) => p.folder === "/private/tmp").length,
+      0,
+      "getAllProjects hides legacy project matching exact scratchBaseDir (/private/tmp)"
+    );
+
+    // ~/scratch / ~/worktrees must not false-positive on unrelated subdirectories ending in /scratch or /worktrees
+    assert.equal(
+      core.isScratchFolder("/Users/alice/dev/app/scratch", { scratchBaseDir: "~/scratch" }),
+      false,
+      "~/scratch must not match unrelated /Users/alice/dev/app/scratch"
+    );
+    assert.equal(
+      core.isScratchFolder("/Users/alice/scratch", { scratchBaseDir: "~/scratch" }),
+      true,
+      "~/scratch matches /Users/alice/scratch"
+    );
+    assert.equal(
+      core.isManagedWorktreePath("/Users/alice/dev/app/worktrees/repo/wt-1", { worktreeBaseDir: "~/worktrees" }),
+      false,
+      "~/worktrees must not match unrelated /Users/alice/dev/app/worktrees/..."
+    );
+
+    // Windows drive-root bases ("W:\\", "D:/") preserve trailing "/" and must match descendants
+    assert.equal(
+      core.isManagedWorktreePath("W:/my-repo/wt-1", { worktreeBaseDir: "W:\\" }),
+      true,
+      "Windows drive-root worktreeBaseDir matches descendant path"
+    );
+    assert.equal(
+      core.isManagedWorktreePath("W:/", { worktreeBaseDir: "W:\\" }),
+      true,
+      "Windows drive-root worktreeBaseDir matches root itself"
+    );
+    assert.equal(
+      core.isManagedWorktreePath("D:/my-repo/wt-1", { worktreeBaseDir: "W:\\" }),
+      false,
+      "Windows drive-root worktreeBaseDir does not match another drive"
+    );
+    assert.equal(
+      core.extractWorktreeRepoName("W:/my-repo/wt-1", { worktreeBaseDir: "W:\\" }),
+      "my-repo",
+      "extractWorktreeRepoName preserves full repo name under drive-root worktreeBaseDir"
+    );
+    assert.equal(
+      core.isScratchFolder("D:/task-1", { scratchBaseDir: "D:/" }),
+      true,
+      "Windows drive-root scratchBaseDir matches descendant path"
+    );
+    assert.equal(
+      core.isScratchFolder("C:/task-1", { scratchBaseDir: "D:/" }),
+      false,
+      "Windows drive-root scratchBaseDir does not match another drive"
+    );
+
+    // @peer keep.remoteMachineEffective: getAllProjects/getUnifiedProjects (settings=null) must honor peer bases
+    const prevRemoteEff = host.shared.get("keep.remoteMachineEffective");
+    const prevMachineHomes = host.shared.get("keep.machineHomes");
+    try {
+      // Uncached remote peer with /var/home/* tilde base must match & reject unrelated nested paths
+      const fedoraSettings = { machineSettings: { fedora: { worktreeBaseDir: "~/worktrees" } } };
+      assert.equal(
+        core.isManagedWorktreePath("/var/home/alice/worktrees/repo/keep-1", fedoraSettings, "fedora"),
+        true,
+        "peer ~/worktrees matches /var/home/alice/worktrees/repo/keep-1 even before home is cached"
+      );
+      assert.equal(
+        core.extractWorktreeRepoName("/var/home/alice/worktrees/repo/keep-1", fedoraSettings, "fedora"),
+        "repo",
+        "peer ~/worktrees extracts repo name under /var/home/*"
+      );
+      assert.equal(
+        core.isManagedWorktreePath("/var/home/alice/dev/app/worktrees/repo/keep-1", fedoraSettings, "fedora"),
+        false,
+        "peer ~/worktrees rejects unrelated /var/home/alice/dev/app/worktrees/..."
+      );
+
+      // Non-standard peer home (/srv/alice) via explicit machineHome or shared keep.machineHomes
+      const srvSettings = { machineSettings: { "srv-box": { worktreeBaseDir: "~/worktrees" } } };
+      assert.equal(
+        core.isManagedWorktreePath("/srv/alice/worktrees/repo/keep-1", srvSettings, "srv-box", "/srv/alice"),
+        true,
+        "peer ~/worktrees matches /srv/alice when machineHome is provided"
+      );
+      assert.equal(
+        core.extractWorktreeRepoName("/srv/alice/worktrees/repo/keep-1", srvSettings, "srv-box", "/srv/alice"),
+        "repo",
+        "extractWorktreeRepoName extracts repo name under non-standard /srv/alice home"
+      );
+
+      const gpuSettings = { machineSettings: { "gpu-box": { worktreeBaseDir: "~/worktrees" } } };
+      host.shared.set("keep.machineHomes", { "gpu-box": "/srv/alice" });
+      assert.equal(
+        core.isManagedWorktreePath("/Users/tester/worktrees/repo/keep-1", gpuSettings, "gpu-box"),
+        false,
+        "peer with resolved /srv/alice home must not fall back to local tester home"
+      );
+      assert.equal(
+        core.isManagedWorktreePath("/srv/alice/dev/app/worktrees/repo/keep-1", gpuSettings, "gpu-box"),
+        false,
+        "peer with resolved /srv/alice home rejects unrelated nested path"
+      );
+
+      host.shared.set("keep.remoteMachineEffective", {
+        "gpu-box": {
+          scratchBaseDir: "/srv/peer-scratch",
+          worktreeBaseDir: "~/worktrees",
+        },
+      });
+      host.spaces = [
+        { id: "sp-peer-scr", name: "peer-scratch", folder: "/srv/peer-scratch/s1", machine: "gpu-box", tabs: [] },
+        { id: "sp-peer-main", name: "peer-repo", folder: "/srv/code/peer-repo", machine: "gpu-box", tabs: [] },
+        {
+          id: "sp-peer-wt",
+          name: "peer-repo",
+          folder: "/srv/alice/worktrees/peer-repo/keep-1",
+          machine: "gpu-box",
+          tabs: [],
+        },
+      ];
+      core.mutateState((d) => {
+        d.projects = {};
+        d.gitCache = {};
+      });
+      const peerUnified = core.getUnifiedProjects().filter((p) => !p.isScratch);
+      assert.equal(
+        peerUnified.length,
+        1,
+        "@peer scratch is excluded and deleted @peer worktree under ~/worktrees merges onto peer-repo"
+      );
+      assert.deepEqual([...peerUnified[0].spaceIds].sort(), ["sp-peer-main", "sp-peer-wt"]);
+
+      // Initial startup/snapshot sync with both home caches empty must warm connected peer homes via bounded fs.stat("~") and regroup
+      host.shared.delete("keep.machineHomes");
+      core.stopDaemonSync({ disconnect: true });
+      const prevWsSyncHome = host.wsMockActive;
+      const prevRpcHandlerHome = host.rpcHandler;
+      const prevSpacesSyncHome = host.spaces;
+      const prevSettingsSyncHome = host.shared.get("keep.settings");
+      const prevSyncedSettingsSyncHome = host.shared.get("keep.syncedSettings");
+      const prevDaemonPeersSyncHome = host.shared.get("keep.daemonPeers");
+      const prevDaemonStatusSyncHome = host.shared.get("keep.daemonStatus");
+      const prevStateSyncHome = host.shared.get("keep.state");
+      const prevStateRevSyncHome = host.shared.get("keep.stateRev");
+      const prevOutboxSyncHome = host.shared.get("keep.rpcOutbox");
+      const prevActionFlightSyncHome = host.shared.get("keep.rpcActionFlight");
+      let resolvePeerHomeRpc = null;
+      const fsStatCalls = [];
+      let notifyCalls = 0;
+      const syncCx = {
+        notify: () => {
+          notifyCalls += 1;
+        },
+      };
+      try {
+        host.shared.delete("keep.remoteMachineEffective");
+        host.spaces = [
+          { id: "sp-srv-main", name: "peer-repo", folder: "/srv/code/peer-repo", machine: "srv-sync", tabs: [] },
+          {
+            id: "sp-srv-wt",
+            name: "peer-repo",
+            folder: "/srv/alice/worktrees/peer-repo/keep-1",
+            machine: "srv-sync",
+            tabs: [],
+          },
+        ];
+        core.mutateState((d) => {
+          d.projects = {};
+          d.gitCache = {};
+          d.threads = {};
+        });
+        host.wsMockActive = true;
+        host.rpcHandler = async (method, params) => {
+          if (method === "state.snapshot") {
+            return {
+              local_core_id: "local-1",
+              machines: {
+                "local-1": { core_id: "local-1", machine: null, head_seq: 1, settings: {} },
+                "peer-srv-1": {
+                  core_id: "peer-srv-1",
+                  machine: "srv-sync",
+                  head_seq: 2,
+                  settings: { worktreeBaseDir: "~/worktrees" },
+                  projects: {
+                    "local::/srv/code/peer-repo": {
+                      key: "local::/srv/code/peer-repo",
+                      name: "peer-repo",
+                      folder: "/srv/code/peer-repo",
+                      createdAt: 1,
+                      updatedAt: 1,
+                    },
+                  },
+                },
+              },
+              peers: [{ name: "srv-sync", core_id: "peer-srv-1", state: "connected", protocol_mismatch: false }],
+            };
+          }
+          if (method === "fs.stat" && params?.path === "~") {
+            fsStatCalls.push({ machine: params?.machine ?? null, path: params?.path });
+            return await new Promise((resolve) => {
+              resolvePeerHomeRpc = resolve;
+            });
+          }
+          return { ok: true };
+        };
+
+        core.startDaemonSync(syncCx);
+        await new Promise((r) => setTimeout(r, 45));
+        assert.equal(fsStatCalls.length, 1, "initial sync dispatches scoped fs.stat('~') for connected peer");
+        assert.deepEqual(fsStatCalls[0], { machine: "srv-sync", path: "~" });
+        assert.equal(
+          host.shared.get("keep.machineHomes"),
+          undefined,
+          "machineHomes stays empty until fs.stat resolves"
+        );
+        assert.equal(
+          core.getUnifiedProjects().filter((p) => !p.isScratch).length,
+          2,
+          "before peer home resolves, uncached /srv/alice worktree stays separate"
+        );
+
+        const notifiesBeforeHome = notifyCalls;
+        resolvePeerHomeRpc({ home: "/srv/alice", expanded: "/srv/alice", exists: true, isDir: true });
+        await new Promise((r) => setTimeout(r, 25));
+
+        assert.equal(
+          (host.shared.get("keep.machineHomes") || {})["srv-sync"],
+          "/srv/alice",
+          "initial sync caches resolved non-standard peer home into shared keep.machineHomes"
+        );
+        assert.ok(notifyCalls > notifiesBeforeHome, "cx.notify fires after peer home resolves so grouping recomputes");
+        const unifiedAfterWarm = core.getUnifiedProjects().filter((p) => !p.isScratch);
+        assert.equal(
+          unifiedAfterWarm.length,
+          1,
+          "once peer home /srv/alice resolves, existing peer worktree under ~/worktrees regroups onto peer-repo"
+        );
+        assert.deepEqual([...unifiedAfterWarm[0].spaceIds].sort(), ["sp-srv-main", "sp-srv-wt"]);
+      } finally {
+        core.stopDaemonSync({ disconnect: true });
+        host.wsMockActive = prevWsSyncHome;
+        host.rpcHandler = prevRpcHandlerHome;
+        host.spaces = prevSpacesSyncHome;
+        for (const [k, v] of [
+          ["keep.settings", prevSettingsSyncHome],
+          ["keep.syncedSettings", prevSyncedSettingsSyncHome],
+          ["keep.daemonPeers", prevDaemonPeersSyncHome],
+          ["keep.daemonStatus", prevDaemonStatusSyncHome],
+          ["keep.state", prevStateSyncHome],
+          ["keep.stateRev", prevStateRevSyncHome],
+          ["keep.rpcOutbox", prevOutboxSyncHome],
+          ["keep.rpcActionFlight", prevActionFlightSyncHome],
+        ]) {
+          if (v === undefined) host.shared.delete(k);
+          else host.shared.set(k, v);
+        }
+      }
+    } finally {
+      if (prevRemoteEff === undefined) host.shared.delete("keep.remoteMachineEffective");
+      else host.shared.set("keep.remoteMachineEffective", prevRemoteEff);
+      if (prevMachineHomes === undefined) host.shared.delete("keep.machineHomes");
+      else host.shared.set("keep.machineHomes", prevMachineHomes);
+    }
+
+    const parentFolder = "/data/workspace/cc-lb";
+    const deletedWtA = "/Volumes/SSD/worktrees/cc-lb/keep-100";
+    const deletedWtB = "/Volumes/SSD/worktrees/cc-lb/keep-200";
+    const legacyGhostWt = "/Volumes/SSD/worktrees/cc-lb/keep-legacy";
+    host.spaces = [
+      { id: "sp-cc-main", name: "cc-lb", folder: parentFolder, machine: null, tabs: [] },
+      { id: "sp-cc-wt1", name: "cc-lb", folder: deletedWtA, machine: null, tabs: [] },
+      { id: "sp-cc-wt2", name: "cc-lb", folder: deletedWtB, machine: null, tabs: [] },
+    ];
+    core.mutateState((d) => {
+      d.projects = {
+        [`local::${parentFolder}`]: {
+          key: `local::${parentFolder}`,
+          name: "cc-lb",
+          folder: parentFolder,
+          machine: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        [`local::${legacyGhostWt}`]: {
+          key: `local::${legacyGhostWt}`,
+          name: "cc-lb",
+          folder: legacyGhostWt,
+          machine: null,
+          customName: false,
+          customColor: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      };
+      d.gitCache = {
+        [`local::${parentFolder}`]: {
+          isGit: true,
+          isWorktree: false,
+          root: parentFolder,
+          commonDir: `${parentFolder}/.git`,
+          repoIdentity: "github.com/acme/cc-lb",
+        },
+        [`local::${deletedWtA}`]: {
+          isGit: false,
+          isWorktree: false,
+          root: deletedWtA,
+          commonDir: null,
+        },
+        [`local::${deletedWtB}`]: {
+          isGit: false,
+          isWorktree: false,
+          root: deletedWtB,
+          commonDir: null,
+        },
+      };
+    });
+
+    const mergedWtAll = core.getAllProjects().filter((p) => !p.isScratch);
+    assert.equal(mergedWtAll.length, 1, "deleted worktree spaces & legacy ghost merge into unique parent project");
+    assert.deepEqual(
+      [...mergedWtAll[0].spaceIds].sort(),
+      ["sp-cc-main", "sp-cc-wt1", "sp-cc-wt2"],
+      "merged parent includes deleted worktree spaceIds"
+    );
+    const mergedUnified = core.getUnifiedProjects().filter((p) => !p.isScratch);
+    assert.equal(mergedUnified.length, 1);
+    assert.ok(
+      core.findUnifiedProjectByKey("wt:local:cc-lb")?.projectId === mergedUnified[0].projectId,
+      "findUnifiedProjectByKey resolves wt: alias to parent unified project"
+    );
+
+    // Ambiguous parent leaf names: two different repos both named "dup-repo" stay separate from wt:local:dup-repo
+    host.spaces = [
+      { id: "sp-dup-1", name: "dup-repo", folder: "/data/a/dup-repo", machine: null, tabs: [] },
+      { id: "sp-dup-2", name: "dup-repo", folder: "/data/b/dup-repo", machine: null, tabs: [] },
+      { id: "sp-dup-wt1", name: "dup-repo", folder: "/Volumes/SSD/worktrees/dup-repo/keep-1", machine: null, tabs: [] },
+      { id: "sp-dup-wt2", name: "dup-repo", folder: "/Volumes/SSD/worktrees/dup-repo/keep-2", machine: null, tabs: [] },
+    ];
+    core.mutateState((d) => {
+      d.projects = {};
+      d.gitCache = {};
+    });
+    const ambigProjs = core.getAllProjects().filter((p) => !p.isScratch);
+    assert.equal(
+      ambigProjs.length,
+      3,
+      "ambiguous leaf names group worktrees into single wt: entry without guessing parent"
+    );
+    const wtOnlyEntry = ambigProjs.find((p) => p.key === "wt:local:dup-repo");
+    assert.ok(wtOnlyEntry, "wt:local:dup-repo entry present");
+    assert.deepEqual([...wtOnlyEntry.spaceIds].sort(), ["sp-dup-wt1", "sp-dup-wt2"]);
+
+    // createNewThread in local mode from a worktree space must not register the worktree path
+    host.runs.length = 0;
+    core.mutateState((d) => {
+      d.projects = {};
+      d.gitCache = {};
+    });
+    await core.createNewThread({
+      projectName: "cc-lb",
+      folder: deletedWtA,
+      worktreeMode: "local",
+    });
+    assert.equal(
+      Object.keys(core.getState().projects || {}).length,
+      0,
+      "createNewThread in local mode from managed worktree must not register worktree in st.projects"
+    );
+  } finally {
+    core.updateSettings({ worktreeBaseDir: prevSettingsWt || "" });
+    if (prevOutboxWt === undefined) host.shared.delete("keep.rpcOutbox");
+    else host.shared.set("keep.rpcOutbox", prevOutboxWt);
+    host.spaces = prevSpacesWt;
+    core.mutateState((d) => {
+      d.projects = prevProjectsWt;
+      d.gitCache = prevGitCacheWt;
+    });
+  }
 
   // #11: Multi-remote applySingleMachineSnapshot preservation + banner show/hide for not_installed peers
   const prevBannerHidden = host.layout.children[0].hidden;

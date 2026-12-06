@@ -122,37 +122,134 @@ pub fn is_home_folder(folder: &str) -> bool {
         && (norm == home_lex || norm == home_disp || canon == home_disp || canon == home_lex)
 }
 
+fn canonicalize_existing_ancestor(norm: &str) -> Option<String> {
+    let mut cur = Path::new(norm);
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while !cur.exists() {
+        let name = cur.file_name()?;
+        tail.push(name);
+        cur = cur.parent()?;
+    }
+    let mut base = fs::canonicalize(cur).ok()?;
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    Some(normalize_folder(&clean_display_path(&base)))
+}
+
+fn path_eq_or_under_base(candidate: &str, base: &str) -> bool {
+    if candidate.is_empty() || base.is_empty() || base == "/" {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let c = candidate.to_ascii_lowercase();
+        let b = base.to_ascii_lowercase();
+        c == b
+            || if b.ends_with('/') {
+                c.starts_with(&b)
+            } else {
+                c.starts_with(&format!("{}/", b))
+            }
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == base
+            || if base.ends_with('/') {
+                candidate.starts_with(base)
+            } else {
+                candidate.starts_with(&format!("{}/", base))
+            }
+    }
+}
+
+fn folder_matches_configured_base(
+    norm: &str,
+    canon: &str,
+    ancestor_canon: Option<&str>,
+    raw_base: &str,
+) -> bool {
+    let Some(exp_path) = expand_tilde_nonempty(raw_base) else {
+        return false;
+    };
+    let exp_lex = normalize_folder(&clean_display_path(&exp_path));
+    if exp_lex.is_empty() {
+        return false;
+    }
+    let exp_canon = canonical_folder_key(&exp_lex).unwrap_or_else(|| exp_lex.clone());
+    let exp_ancestor = canonicalize_existing_ancestor(&exp_lex);
+    let bases = [
+        Some(exp_lex.as_str()),
+        Some(exp_canon.as_str()),
+        exp_ancestor.as_deref(),
+    ];
+    let candidates = [Some(norm), Some(canon), ancestor_canon];
+    for b in bases.into_iter().flatten() {
+        for c in candidates.into_iter().flatten() {
+            if path_eq_or_under_base(c, b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns true when `folder` belongs to scratch space (`/.herdr/scratch`, `/.keep/scratch`, or non-empty `scratchBaseDir`).
 pub fn is_scratch_folder(folder: &str, settings: &Map<String, Value>) -> bool {
     let norm = normalize_folder(folder);
     if norm.is_empty() {
         return false;
     }
-    let canon = canonical_folder_key(&norm).unwrap_or_else(|| norm.clone());
+    let expanded = expand_tilde_nonempty(&norm)
+        .map(|p| normalize_folder(&clean_display_path(&p)))
+        .unwrap_or_else(|| norm.clone());
+    let canon = canonical_folder_key(&norm).unwrap_or_else(|| expanded.clone());
+    let ancestor_canon = (canon == expanded)
+        .then(|| canonicalize_existing_ancestor(&expanded))
+        .flatten();
     let matches_default_scratch = |s: &str| {
         s.contains("/.herdr/scratch/")
             || s.ends_with("/.herdr/scratch")
             || s.contains("/.keep/scratch/")
             || s.ends_with("/.keep/scratch")
     };
-    if matches_default_scratch(&norm) || matches_default_scratch(&canon) {
+    if matches_default_scratch(&norm)
+        || matches_default_scratch(&canon)
+        || ancestor_canon
+            .as_deref()
+            .is_some_and(matches_default_scratch)
+    {
         return true;
     }
     if let Some(sb) = settings.get("scratchBaseDir").and_then(|v| v.as_str()) {
-        if let Some(exp_path) = expand_tilde_nonempty(sb) {
-            let exp_lex = normalize_folder(&clean_display_path(&exp_path));
-            let exp_canon = canonical_folder_key(&exp_lex).unwrap_or_else(|| exp_lex.clone());
-            for base in [&exp_lex, &exp_canon] {
-                if !base.is_empty()
-                    && (norm == *base
-                        || norm.starts_with(&format!("{}/", base))
-                        || canon == *base
-                        || canon.starts_with(&format!("{}/", base)))
-                {
-                    return true;
-                }
-            }
-        }
+        return folder_matches_configured_base(&norm, &canon, ancestor_canon.as_deref(), sb);
+    }
+    false
+}
+
+/// Returns true when `folder` belongs to managed worktree storage (`/.keep-worktrees` or non-empty `worktreeBaseDir`).
+pub fn is_managed_worktree_folder(folder: &str, settings: &Map<String, Value>) -> bool {
+    let norm = normalize_folder(folder);
+    if norm.is_empty() {
+        return false;
+    }
+    let expanded = expand_tilde_nonempty(&norm)
+        .map(|p| normalize_folder(&clean_display_path(&p)))
+        .unwrap_or_else(|| norm.clone());
+    let canon = canonical_folder_key(&norm).unwrap_or_else(|| expanded.clone());
+    let ancestor_canon = (canon == expanded)
+        .then(|| canonicalize_existing_ancestor(&expanded))
+        .flatten();
+    let matches_default_wt =
+        |s: &str| s.contains("/.keep-worktrees/") || s.ends_with("/.keep-worktrees");
+    if matches_default_wt(&norm)
+        || matches_default_wt(&canon)
+        || ancestor_canon.as_deref().is_some_and(matches_default_wt)
+    {
+        return true;
+    }
+    if let Some(wb) = settings.get("worktreeBaseDir").and_then(|v| v.as_str()) {
+        return folder_matches_configured_base(&norm, &canon, ancestor_canon.as_deref(), wb);
     }
     false
 }
@@ -251,5 +348,99 @@ mod tests {
             None,
             "lossy non-UTF-8 canonical target must not skip canonicalize round-trip"
         );
+    }
+
+    #[test]
+    fn managed_worktree_folder_matches_default_and_custom_bases() {
+        let mut settings = Map::new();
+        settings.insert("worktreeBaseDir".into(), json!(""));
+
+        let home_proj = format!("{}/projects/my-app", clean_display_path(&home_dir()));
+        assert!(!is_managed_worktree_folder(&home_proj, &settings));
+
+        let default_wt = format!(
+            "{}/.keep-worktrees/my-app/keep-123",
+            clean_display_path(&home_dir())
+        );
+        assert!(is_managed_worktree_folder(&default_wt, &settings));
+
+        // Root "/" must never match unrelated directories.
+        settings.insert("worktreeBaseDir".into(), json!("/"));
+        assert!(!is_managed_worktree_folder(&home_proj, &settings));
+
+        // Tilde base matches both existing and deleted leaf paths and the root itself.
+        settings.insert("worktreeBaseDir".into(), json!("~/custom-worktrees"));
+        let custom_wt_root = format!("{}/custom-worktrees", clean_display_path(&home_dir()));
+        let custom_wt = format!(
+            "{}/custom-worktrees/repo/wt-1",
+            clean_display_path(&home_dir())
+        );
+        assert!(is_managed_worktree_folder(&custom_wt_root, &settings));
+        assert!(is_managed_worktree_folder(&custom_wt, &settings));
+        assert!(!is_managed_worktree_folder(&home_proj, &settings));
+        // Unrelated path ending in /custom-worktrees must NOT match ~/custom-worktrees.
+        assert!(!is_managed_worktree_folder(
+            "/opt/unrelated/custom-worktrees/repo/wt-1",
+            &settings
+        ));
+
+        let mut scratch_settings = Map::new();
+        scratch_settings.insert("scratchBaseDir".into(), json!("/tmp"));
+        assert!(is_scratch_folder("/tmp", &scratch_settings));
+        assert!(!is_scratch_folder("/opt/tmp", &scratch_settings));
+
+        // Windows drive-root bases (e.g. "W:\\" / "D:/") preserve trailing slash after normalize_folder.
+        let mut drive_wt_settings = Map::new();
+        drive_wt_settings.insert("worktreeBaseDir".into(), json!("W:\\"));
+        assert!(is_managed_worktree_folder("W:/", &drive_wt_settings));
+        assert!(is_managed_worktree_folder(
+            "W:/my-repo/wt-1",
+            &drive_wt_settings
+        ));
+        assert!(is_managed_worktree_folder(
+            "W:\\my-repo\\wt-1",
+            &drive_wt_settings
+        ));
+        assert!(!is_managed_worktree_folder(
+            "D:/my-repo/wt-1",
+            &drive_wt_settings
+        ));
+
+        let mut drive_scratch_settings = Map::new();
+        drive_scratch_settings.insert("scratchBaseDir".into(), json!("D:/"));
+        assert!(is_scratch_folder("D:/", &drive_scratch_settings));
+        assert!(is_scratch_folder("D:/scratch-1", &drive_scratch_settings));
+        assert!(!is_scratch_folder("C:/scratch-1", &drive_scratch_settings));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_worktree_folder_handles_symlinks_and_deleted_leaves() {
+        let tmp = TempDir::new().unwrap();
+        let real_wt_base = tmp.path().join("real-worktrees");
+        fs::create_dir_all(&real_wt_base).unwrap();
+        let link_wt_base = tmp.path().join("link-worktrees");
+        std::os::unix::fs::symlink(&real_wt_base, &link_wt_base).unwrap();
+
+        let mut settings = Map::new();
+        settings.insert(
+            "worktreeBaseDir".into(),
+            json!(real_wt_base.to_string_lossy()),
+        );
+        let deleted_via_link = link_wt_base.join("repo").join("deleted-wt");
+        assert!(is_managed_worktree_folder(
+            deleted_via_link.to_str().unwrap(),
+            &settings
+        ));
+
+        settings.insert(
+            "worktreeBaseDir".into(),
+            json!(link_wt_base.to_string_lossy()),
+        );
+        let deleted_via_real = real_wt_base.join("repo").join("deleted-wt");
+        assert!(is_managed_worktree_folder(
+            deleted_via_real.to_str().unwrap(),
+            &settings
+        ));
     }
 }

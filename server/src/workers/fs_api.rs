@@ -1,5 +1,8 @@
 use crate::config::home_dir;
-use crate::domain::path::{canonical_path, clean_display_path, expand_tilde_nonempty};
+use crate::domain::path::{
+    canonical_path, clean_display_path, expand_tilde_nonempty, is_managed_worktree_folder,
+    is_scratch_folder,
+};
 use crate::domain::settings::main_repo_root_from_common_dir;
 use crate::workers::git_cmd::{
     generate_safe_worktree_leaf, run_git_async, run_git_blocking, validate_git_branch_name,
@@ -422,6 +425,14 @@ pub fn discover_repos_with_warnings(
     limit: usize,
     root_specs: &[String],
 ) -> (Vec<RepoDiscoveryItem>, Vec<String>) {
+    discover_repos_with_settings(limit, root_specs, &serde_json::Map::new())
+}
+
+pub fn discover_repos_with_settings(
+    limit: usize,
+    root_specs: &[String],
+    settings: &serde_json::Map<String, Value>,
+) -> (Vec<RepoDiscoveryItem>, Vec<String>) {
     let span = tracing::info_span!(
         "worker.fs.discover_repos",
         visited = tracing::field::Empty,
@@ -478,7 +489,7 @@ pub fn discover_repos_with_warnings(
         }
         let canon = canonical_path(&expanded);
         let disp = clean_display_path(&canon);
-        if disp.contains("/.keep-worktrees/") || disp.contains("/.herdr/scratch/") {
+        if is_managed_worktree_folder(&disp, settings) || is_scratch_folder(&disp, settings) {
             continue;
         }
         root_dirs.insert(canon.clone());
@@ -499,7 +510,9 @@ pub fn discover_repos_with_warnings(
             }
             if meta.is_dir() {
                 let disp = clean_display_path(&dir);
-                if !disp.contains("/.keep-worktrees/") && !disp.contains("/.herdr/scratch/") {
+                if !is_managed_worktree_folder(&disp, settings)
+                    && !is_scratch_folder(&disp, settings)
+                {
                     let name = dir
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -548,6 +561,12 @@ pub fn discover_repos_with_warnings(
                 continue;
             }
             let canon_sub = canonical_path(&ent.path());
+            let disp_sub = clean_display_path(&canon_sub);
+            if is_managed_worktree_folder(&disp_sub, settings)
+                || is_scratch_folder(&disp_sub, settings)
+            {
+                continue;
+            }
             if seen_dirs.insert(canon_sub.clone()) {
                 queue.push_back((canon_sub, depth_left - 1));
             }
@@ -2106,6 +2125,43 @@ mod tests {
             }
             let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
         }
+    }
+
+    #[test]
+    fn discover_repos_with_settings_skips_custom_worktree_and_scratch_bases() {
+        let dir = TempDir::new().unwrap();
+        let projects_root = dir.path().join("projects");
+        let real_repo = projects_root.join("real-repo");
+        let wt_base = dir.path().join("custom-worktrees");
+        let wt_repo = wt_base.join("real-repo").join("wt-1");
+        let scratch_base = dir.path().join("custom-scratch");
+        let scratch_repo = scratch_base.join("tmp-repo");
+        fs::create_dir_all(real_repo.join(".git")).unwrap();
+        fs::create_dir_all(wt_repo.join(".git")).unwrap();
+        fs::create_dir_all(scratch_repo.join(".git")).unwrap();
+
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "worktreeBaseDir".into(),
+            json!(wt_base.to_string_lossy().into_owned()),
+        );
+        settings.insert(
+            "scratchBaseDir".into(),
+            json!(scratch_base.to_string_lossy().into_owned()),
+        );
+
+        let (repos, warnings) = discover_repos_with_settings(
+            20,
+            &[
+                format!("3:{}", dir.path().to_string_lossy()),
+                format!("2:{}", wt_base.to_string_lossy()),
+                format!("2:{}", scratch_base.to_string_lossy()),
+            ],
+            &settings,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "real-repo");
     }
 
     #[tokio::test]

@@ -1789,6 +1789,8 @@ export default class KeepSidebar extends View {
     const cacheSig = [
       liveSig,
       machinesSig,
+      JSON.stringify(shared("keep.machineHomes") || {}),
+      JSON.stringify(shared("keep.remoteMachineEffective") || {}),
       localHostLabel,
       activeLocale,
       q,
@@ -1836,11 +1838,15 @@ export default class KeepSidebar extends View {
       const items: ClassifiedThread[] = [];
       const projectsMap = new Map<string, SidebarProjectEntry>();
       const memberToUnified = new Map<string, string>();
-      const unifiedList = getUnifiedProjects(st, allSpaces, s);
+      const spaceToUnified = new Map<string, string>();
+      const unifiedList = getUnifiedProjects(st, allSpaces);
       for (const up of unifiedList) {
         const primaryB = up.bindings[0] || null;
         for (const mk of up.memberKeys || [up.projectId]) {
           memberToUnified.set(mk, up.projectId);
+        }
+        for (const sid of up.spaceIds || []) {
+          spaceToUnified.set(sid, up.projectId);
         }
         projectsMap.set(up.projectId, {
           key: up.projectId,
@@ -1874,7 +1880,10 @@ export default class KeepSidebar extends View {
         const gi = st.gitCache?.[locKey(sp.machine, sp.folder)] || st.gitCache?.[sp.folder] || null;
         const proj = resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
         const mappedKey =
-          memberToUnified.get(proj.key) || findUnifiedProjectByKey(proj.key, st, allSpaces, s)?.projectId || proj.key;
+          memberToUnified.get(proj.key) ||
+          spaceToUnified.get(sp.id) ||
+          findUnifiedProjectByKey(proj.key, st, allSpaces)?.projectId ||
+          proj.key;
         if (proj.isScratch && !projectsMap.has(mappedKey)) {
           projectsMap.set(mappedKey, {
             ...proj,

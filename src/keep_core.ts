@@ -844,25 +844,67 @@ export function isHomeFolder(folder: string | null | undefined, machineHome: str
   return /^\/(Users|home)\/[^/]+$/.test(norm) || /^[a-zA-Z]:\/(?:Users|home)\/[^/]+$/i.test(norm);
 }
 
-function matchesConfiguredBasePrefix(normFolder: string, settingVal: string | null | undefined): string | null {
+function normalizeResolvedHome(rawHome: string | null | undefined): string {
+  const norm = normalizeFolderPath(rawHome || "");
+  return norm && norm !== "~" ? norm : "";
+}
+
+function cacheMachineHome(on: string | null | undefined, rawHome: string | null | undefined): void {
+  const mk = normalizeMachineKey(on);
+  if (mk === "local") return;
+  const h = normalizeResolvedHome(rawHome);
+  if (!h) return;
+  _daemonHomeCache.set(mk, h);
+  const prev = (shared("keep.machineHomes") as Record<string, string> | null) || {};
+  if (prev[mk] !== h) {
+    setShared("keep.machineHomes", { ...prev, [mk]: h });
+  }
+}
+
+function getCachedMachineHome(machine: string | null | undefined): string {
+  const mk = normalizeMachineKey(machine);
+  if (mk === "local") return normalizeResolvedHome(home() || "");
+  const cached = normalizeResolvedHome(_daemonHomeCache.get(mk));
+  if (cached) return cached;
+  return normalizeResolvedHome((shared("keep.machineHomes") as Record<string, string> | null)?.[mk]);
+}
+
+function matchesConfiguredBasePrefix(
+  normFolder: string,
+  settingVal: string | null | undefined,
+  machine: string | null = null,
+  machineHome: string | null = null
+): string | null {
   const custom = normalizeFolderPath(settingVal || "");
   if (!custom) return null;
-  const homeDir = normalizeFolderPath(home() || "");
+  const targetHome = normalizeResolvedHome(machineHome) || getCachedMachineHome(machine);
   const exp =
     custom === "~"
-      ? homeDir
-      : custom.startsWith("~/") && homeDir
-        ? `${homeDir === "/" ? "" : homeDir}/${custom.slice(2)}`
+      ? targetHome
+      : custom.startsWith("~/")
+        ? targetHome
+          ? `${targetHome === "/" ? "" : targetHome}/${custom.slice(2)}`
+          : ""
         : custom;
-  const cNorm = canonicalComparePath(normFolder);
-  const cBase = canonicalComparePath(exp);
-  if (cBase && cNorm.startsWith(`${cBase}/`)) {
-    return cNorm.slice(cBase.length + 1);
+  const cNorm = canonicalComparePath(normFolder, machine);
+  const cBase = canonicalComparePath(exp, machine);
+  if (cBase && cBase !== "/") {
+    if (cNorm === cBase) return "";
+    const prefix = cBase.endsWith("/") ? cBase : `${cBase}/`;
+    if (cNorm.startsWith(prefix)) return cNorm.slice(prefix.length);
   }
-  if (custom.startsWith("~/")) {
+  if (custom.startsWith("~/") && (!machine || !targetHome)) {
     const rel = custom.slice(1);
-    const idx = normFolder.indexOf(`${rel}/`);
-    if (idx >= 0) return normFolder.slice(idx + rel.length + 1);
+    if (rel && rel !== "/") {
+      const homeRootMatch = normFolder.match(
+        /^(\/(?:Users|home|var\/home)\/[^/]+|\/root|[a-zA-Z]:\/(?:Users|home)\/[^/]+)(\/.*)?$/i
+      );
+      if (homeRootMatch) {
+        const tail = homeRootMatch[2] || "";
+        if (tail === rel) return "";
+        if (tail.startsWith(`${rel}/`)) return tail.slice(rel.length + 1);
+      }
+    }
   }
   return null;
 }
@@ -870,7 +912,8 @@ function matchesConfiguredBasePrefix(normFolder: string, settingVal: string | nu
 export function isScratchFolder(
   folder: string | null | undefined,
   settings: KeepSettings | null = null,
-  machine: string | null = null
+  machine: string | null = null,
+  machineHome: string | null = null
 ): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
@@ -879,20 +922,21 @@ export function isScratchFolder(
     settings && !settings.machineSettings && !("worktreeBaseDir" in settings)
       ? settings
       : getMachineSettings(machine, settings);
-  return matchesConfiguredBasePrefix(norm, ms?.scratchBaseDir) !== null;
+  return matchesConfiguredBasePrefix(norm, ms?.scratchBaseDir, machine, machineHome) !== null;
 }
 
 export function extractWorktreeRepoName(
   folder: string | null | undefined,
   settings: KeepSettings | null = null,
-  machine: string | null = null
+  machine: string | null = null,
+  machineHome: string | null = null
 ): string | null {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return null;
   const wtMatch = norm.match(/\/\.keep-worktrees\/([^/]+)\//);
   if (wtMatch) return wtMatch[1];
   const ms = getMachineSettings(machine, settings);
-  const rel = matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir);
+  const rel = matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome);
   if (rel) {
     const first = rel.split("/").filter(Boolean)[0];
     if (first) return first;
@@ -903,11 +947,14 @@ export function extractWorktreeRepoName(
 export function isManagedWorktreePath(
   folder: string | null | undefined,
   settings: KeepSettings | null = null,
-  machine: string | null = null
+  machine: string | null = null,
+  machineHome: string | null = null
 ): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
-  return norm.includes("/.keep-worktrees/") || Boolean(extractWorktreeRepoName(norm, settings, machine));
+  if (norm.includes("/.keep-worktrees/") || norm.endsWith("/.keep-worktrees")) return true;
+  const ms = getMachineSettings(machine, settings);
+  return matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome) !== null;
 }
 
 export const DORMANT_PREVIEW_LINES = 14;
@@ -4327,6 +4374,7 @@ async function syncSnapshotFromDaemon(
       syncToastTimer(cx);
       sweepUiFlightHints();
       syncHostChrome();
+      warmConnectedPeerHomes(cx);
       cx?.notify?.();
     } catch {
     } finally {
@@ -4590,6 +4638,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
         _livePendingCx = null;
       }
       applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+      warmConnectedPeerHomes(cx);
       flushDaemonRpcOutbox(cx).catch(() => {});
     } else if (ev.event === "state.patch" || ev.event === "live.updated") {
       if (
@@ -4629,6 +4678,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       setShared("keep.daemonPeers", peers);
       if (ev.data.state !== "connected") _settingsAckSeqByMachine.delete(ev.data.name);
       if (ev.data.state === "connected") {
+        warmConnectedPeerHomes(cx);
         scheduleOutboxReconcile();
         flushDaemonRpcOutbox(cx).catch(() => {});
       }
@@ -4727,6 +4777,8 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _pendingDeletedTabs.clear();
   publishPendingDeletedTabs();
   _syncedMachines.clear();
+  _daemonHomePending.clear();
+  if (disconnect) _daemonHomeCache.clear();
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;
@@ -6567,27 +6619,61 @@ export function parentDir(p: string | null | undefined): string {
   return clean.slice(0, idx);
 }
 
+function warmConnectedPeerHomes(cx: KeepCx | Record<string, any> | null = null): void {
+  if ((typeof checking === "function" && checking()) || !_daemonSyncOwner || !_daemonClient) return;
+  const client = _daemonClient;
+  if (!client.isConnected()) return;
+  for (const peer of getDaemonPeers()) {
+    if (!peer?.name || peer.state !== "connected" || peer.protocol_mismatch) continue;
+    const mk = normalizeMachineKey(peer.name);
+    if (mk === "local" || getCachedMachineHome(mk) || _daemonHomePending.has(mk)) continue;
+    const pending = (async () => {
+      try {
+        const res = (await client.fsStat("~", resolveDaemonTarget(peer.name))) as Record<string, any> | null;
+        if (!_daemonSyncOwner || _daemonClient !== client) return "~";
+        const h = normalizeResolvedHome(res?.home || res?.expanded || "");
+        if (h) {
+          cacheMachineHome(mk, h);
+          sweepUiFlightHints();
+          syncHostChrome();
+          cx?.notify?.();
+          return h;
+        }
+      } catch {}
+      return "~";
+    })();
+    _daemonHomePending.set(mk, pending);
+    pending.finally(() => {
+      if (_daemonHomePending.get(mk) === pending) {
+        _daemonHomePending.delete(mk);
+      }
+    });
+  }
+}
+
 export async function resolveMachineHome(on: string | null = null): Promise<string> {
   if (!on) return home();
-  if (_daemonHomeCache.has(on)) return _daemonHomeCache.get(on)!;
-  if (_daemonHomePending.has(on)) return _daemonHomePending.get(on)!;
+  const mk = normalizeMachineKey(on);
+  if (mk === "local") return home();
+  if (_daemonHomeCache.has(mk)) return _daemonHomeCache.get(mk)!;
+  if (_daemonHomePending.has(mk)) return _daemonHomePending.get(mk)!;
   const pending = (async () => {
     try {
       const res = (await sendDaemonRpc((c) => c.fsStat("~", resolveDaemonTarget(on)))) as Record<string, any> | null;
-      const h = String(res?.home || res?.expanded || "").trim();
+      const h = normalizeResolvedHome(res?.home || res?.expanded || "");
       if (h) {
-        _daemonHomeCache.set(on, h);
+        cacheMachineHome(mk, h);
         return h;
       }
     } catch {}
     return "~";
   })();
-  _daemonHomePending.set(on, pending);
+  _daemonHomePending.set(mk, pending);
   try {
     return await pending;
   } finally {
-    if (_daemonHomePending.get(on) === pending) {
-      _daemonHomePending.delete(on);
+    if (_daemonHomePending.get(mk) === pending) {
+      _daemonHomePending.delete(mk);
     }
   }
 }
@@ -6692,7 +6778,7 @@ export async function resolveProjectsBaseDir(
   const st = getState();
   for (const p of getAllProjects(st, spaces(), s)) {
     if (p.isScratch || (p.machine ?? null) !== (machine ?? null) || !p.folder) continue;
-    if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine)) continue;
+    if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine, baseHome)) continue;
     const par = parentDir(p.folder);
     if (!par || par === baseHome || SYSTEM_PARENT_DIRS.has(par)) continue;
     counts.set(par, (counts.get(par) || 0) + 1);
@@ -6810,7 +6896,7 @@ export async function discoverMachineRepos(
   const addSpec = (rawPath: string, depth: number) => {
     const p = normalizeFolderPath(rawPath);
     if (!p) return;
-    if (isManagedWorktreePath(p, ms, machine) || isScratchFolder(p, ms, machine)) return;
+    if (isManagedWorktreePath(p, ms, machine, baseHome) || isScratchFolder(p, ms, machine, baseHome)) return;
     const prev = specMap.get(p) || 0;
     if (depth > prev) specMap.set(p, depth);
   };
@@ -6831,7 +6917,7 @@ export async function discoverMachineRepos(
 
   for (const p of projects) {
     if (p.isScratch || (p.machine ?? null) !== (machine ?? null) || !p.folder) continue;
-    if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine)) continue;
+    if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine, baseHome)) continue;
     const par = parentDir(p.folder);
     if (par && par !== baseHome && !SYSTEM_PARENT_DIRS.has(par)) {
       addSpec(par, 1);
@@ -7248,7 +7334,7 @@ export async function probeMachineAgents(on: string | null = null): Promise<{ ag
   try {
     const res = (await sendDaemonRpc((c) => c.probeAgents(resolveDaemonTarget(on)))) as Record<string, any> | null;
     if (res && typeof res === "object") {
-      if (on && res.home) _daemonHomeCache.set(on, res.home);
+      if (on && res.home) cacheMachineHome(on, res.home);
       return {
         agents: Array.isArray(res.agents) ? res.agents : [],
         home: res.home || "",
@@ -7429,7 +7515,13 @@ export function registerProject({
 } = {}): ProjectMeta | null {
   const normFolder = normalizeFolderPath(folder);
   const targetMachine = machine || null;
-  if (!normFolder || isScratchFolder(normFolder, null, targetMachine)) return null;
+  if (
+    !normFolder ||
+    isScratchFolder(normFolder, null, targetMachine) ||
+    isManagedWorktreePath(normFolder, null, targetMachine)
+  ) {
+    return null;
+  }
   const stNow = getState();
   const gi = stNow.gitCache?.[locKey(targetMachine, normFolder)] || stNow.gitCache?.[normFolder] || null;
   if (isHomeFolder(normFolder) && !gi?.isGit && !gi?.commonDir && !allowHomeGit) {
@@ -7864,13 +7956,18 @@ export async function removeUnifiedProject(
   return allOk;
 }
 
-export function resolveEffectiveProject(space: any, gitInfo: any, groupingMode: string): Record<string, any> {
+export function resolveEffectiveProject(
+  space: any,
+  gitInfo: any,
+  groupingMode: string,
+  settings: KeepSettings | null = null
+): Record<string, any> {
   const machine = space?.machine ?? null;
   const mPrefix = machine || "local";
   const folder = space?.folder || "";
   const normFolder = normalizeFolderPath(folder);
   const isHomeNonGit = isHomeFolder(normFolder) && !gitInfo?.isGit && !gitInfo?.commonDir;
-  if (isScratchFolder(folder, null, machine) || space?.name === "No project" || isHomeNonGit) {
+  if (isScratchFolder(folder, settings, machine) || space?.name === "No project" || isHomeNonGit) {
     return {
       key: SCRATCH_PROJECT_KEY,
       machine,
@@ -7882,7 +7979,7 @@ export function resolveEffectiveProject(space: any, gitInfo: any, groupingMode: 
     };
   }
   const mainRepoDir = gitInfo?.commonDir?.endsWith("/.git") ? gitInfo.commonDir.slice(0, -5) : null;
-  const wtRepoName = extractWorktreeRepoName(folder, null, machine);
+  const wtRepoName = extractWorktreeRepoName(folder, settings, machine);
   const folderLeaf = folder ? folder.split("/").filter(Boolean).pop() : "";
   const root = gitInfo?.root || folder;
   let name = space?.name || folderLeaf || "Project";
@@ -7914,6 +8011,24 @@ export function resolveEffectiveProject(space: any, gitInfo: any, groupingMode: 
       isScratch: false,
     };
   }
+  if (
+    groupingMode === "repository" &&
+    !gitInfo?.commonDir &&
+    isManagedWorktreePath(folder, settings, machine) &&
+    wtRepoName
+  ) {
+    return {
+      key: `wt:${mPrefix}:${wtRepoName}`,
+      machine,
+      name,
+      folder: canonicalComparePath(root || folder, machine),
+      root: canonicalComparePath(root, machine),
+      commonDir: null,
+      isScratch: false,
+      isManagedWorktree: true,
+      worktreeRepoName: wtRepoName,
+    };
+  }
   return {
     key: `path:${mPrefix}:${canonicalComparePath(root || space?.id, machine)}`,
     machine,
@@ -7939,7 +8054,7 @@ export function getAllProjects(
 
   for (const sp of spaceList as any[]) {
     const gi = curSt.gitCache?.[locKey(sp.machine, sp.folder)] || curSt.gitCache?.[sp.folder] || null;
-    const proj = resolveEffectiveProject(sp, gi, groupingMode);
+    const proj = resolveEffectiveProject(sp, gi, groupingMode, settings);
     if (gi?.canonicalCwd) {
       const canonicalFolder = canonicalComparePath(gi.canonicalCwd, sp.machine);
       let aliases = workspaceAliases.get(proj.key);
@@ -7972,7 +8087,8 @@ export function getAllProjects(
     const pm: string | null = p.machine ?? null;
     const pf = normalizeFolderPath(p.folder);
     const gi = curSt.gitCache?.[locKey(pm, pf)] || curSt.gitCache?.[pf] || null;
-    if (isScratchFolder(pf, s, pm) || (isHomeFolder(pf) && !gi?.isGit && !gi?.commonDir)) continue;
+    if (isScratchFolder(pf, settings, pm) || (isHomeFolder(pf) && !gi?.isGit && !gi?.commonDir)) continue;
+    if (isManagedWorktreePath(pf, settings, pm) && !p.customName && !p.customColor) continue;
     const pfCanon = canonicalComparePath(pf, pm);
     const pIsWt = Boolean(gi?.isWorktree);
     const matches: ProjectMeta[] = [];
@@ -8038,9 +8154,42 @@ export function getAllProjects(
     }
   }
 
+  if (groupingMode === "repository") {
+    const leafOf = (p: string | null | undefined) =>
+      normalizeFolderPath(p || "")
+        .split("/")
+        .filter(Boolean)
+        .pop() || "";
+    for (const [entryKey, entry] of Array.from(map.entries())) {
+      if (!entry.isManagedWorktree || !entry.worktreeRepoName) continue;
+      if (entry.persisted || entry.customName || entry.customColor) continue;
+      const targetMachine = entry.machine ?? null;
+      const targetRepo = entry.worktreeRepoName;
+      const candidates: ProjectMeta[] = [];
+      for (const cand of map.values()) {
+        if (cand === entry || cand.isScratch || cand.isManagedWorktree) continue;
+        if ((cand.machine ?? null) !== targetMachine) continue;
+        if (leafOf(cand.folder) === targetRepo || leafOf(cand.root) === targetRepo) {
+          candidates.push(cand);
+        }
+      }
+      if (candidates.length === 1) {
+        const parent = candidates[0];
+        for (const sid of entry.spaceIds || []) {
+          if (!parent.spaceIds.includes(sid)) parent.spaceIds.push(sid);
+        }
+        parent.aliasKeys = parent.aliasKeys || [];
+        if (!parent.aliasKeys.includes(entry.key)) parent.aliasKeys.push(entry.key);
+        map.delete(entryKey);
+      }
+    }
+  }
+
   for (const entry of map.values()) {
     delete entry._persistedWt;
     delete entry._persistedExact;
+    delete entry.isManagedWorktree;
+    delete entry.worktreeRepoName;
     if (entry.createdAt === Infinity) entry.createdAt = entry.updatedAt || 0;
   }
 
@@ -8102,7 +8251,7 @@ export function getUnifiedProjects(
   const curSt = st || getState();
   const s = settings || getSettings();
   const groupingMode = s.sidebarProjectGroupingMode || "repository";
-  const rawProjects = getAllProjects(curSt, allSpaces, s);
+  const rawProjects = getAllProjects(curSt, allSpaces, settings);
   const grouped = new Map<
     string,
     UnifiedProject & { _customName?: boolean; _nameLocal?: boolean; _faviconLocal?: boolean }
@@ -8148,6 +8297,8 @@ export function getUnifiedProjects(
     const pCustomName = Boolean(p.customName && p.name);
     const pCustomColor = Boolean(p.customColor && p.color);
     const isLocalBinding = binding.machine == null;
+    const aliasList = Array.isArray(p.aliasKeys) ? p.aliasKeys : [];
+    if ("aliasKeys" in p) delete p.aliasKeys;
     if (!existing) {
       grouped.set(projectId, {
         projectId,
@@ -8159,7 +8310,7 @@ export function getUnifiedProjects(
         repoIdentity,
         remote,
         spaceIds: [...binding.spaceIds],
-        memberKeys: [p.key],
+        memberKeys: Array.from(new Set([p.key, ...aliasList])),
         bindings: [binding],
         hostCount: 1,
         bindingCount: 1,
@@ -8173,7 +8324,9 @@ export function getUnifiedProjects(
       });
     } else {
       existing.bindings.push(binding);
-      if (!existing.memberKeys.includes(p.key)) existing.memberKeys.push(p.key);
+      for (const mk of [p.key, ...aliasList]) {
+        if (!existing.memberKeys.includes(mk)) existing.memberKeys.push(mk);
+      }
       for (const sid of binding.spaceIds) {
         if (!existing.spaceIds.includes(sid)) existing.spaceIds.push(sid);
       }
@@ -11262,11 +11415,11 @@ export async function createNewThread({
       null
     : null;
   const worktreeRepoRoot =
-    isWorktree && baseProjectFolder && baseGit?.isWorktree && baseGit?.commonDir?.endsWith("/.git")
+    baseProjectFolder && baseGit?.isWorktree && baseGit?.commonDir?.endsWith("/.git")
       ? normalizeFolderPath(baseGit.commonDir.slice(0, -5))
       : null;
   const persistedProjectFolder =
-    isWorktree && isManagedWorktreePath(baseProjectFolder, getSettings(), targetMachine) && worktreeRepoRoot
+    baseProjectFolder && isManagedWorktreePath(baseProjectFolder, null, targetMachine) && worktreeRepoRoot
       ? worktreeRepoRoot
       : baseProjectFolder;
   const fallbackBaseName = persistedProjectFolder
@@ -11277,7 +11430,7 @@ export async function createNewThread({
   const resolvedProjectName = isScratch
     ? "No project"
     : String(projectName || "").trim() || matchedById?.name || fallbackBaseName || "Project";
-  if (!isScratch && persistedProjectFolder) {
+  if (!isScratch && persistedProjectFolder && !isManagedWorktreePath(persistedProjectFolder, null, targetMachine)) {
     registerProject({ name: resolvedProjectName, folder: persistedProjectFolder, machine: targetMachine });
     const uProj = findUnifiedProjectByKey(bindingPrefKey(targetMachine, persistedProjectFolder));
     if (uProj && uProj.bindings.length > 1) {

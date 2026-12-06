@@ -28,14 +28,14 @@ use crate::protocol::{
 use crate::store::{now_ms, CachedSyncOutcome, MutationPolicy, Store, StoreMutationError};
 use crate::tab_locks::TabLockRegistry;
 use crate::workers::fs_api::{
-    clone_repo, detect_project_favicon, discover_repos_with_warnings, git_diff_for_dir_async,
+    clone_repo, detect_project_favicon, discover_repos_with_settings, git_diff_for_dir_async,
     git_fetch_prune, list_branches, list_dirs, list_files, prepare_thread_workspace, probe_agents,
     read_file_text, stat_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
-    delete_local_thread_locked, evaluate_tab_live, is_home_folder, is_scratch_folder,
-    normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
+    delete_local_thread_locked, evaluate_tab_live, is_home_folder, is_managed_worktree_folder,
+    is_scratch_folder, normalize_folder, normalize_tab_id, restore_closed_tab_dormant_locked,
     resume_local_thread_locked, sync_tab_name_in_doc_value, unload_local_thread_locked,
     CompoundResumeSpec, DeleteThreadError, ResumeError, TabLiveSummary,
 };
@@ -2196,7 +2196,9 @@ impl Hub {
                     return Ok(json!({ "skipped": true }));
                 };
                 let settings = self.store.get_settings_map().unwrap_or_default();
-                if is_scratch_folder(&norm, &settings) {
+                if is_scratch_folder(&norm, &settings)
+                    || is_managed_worktree_folder(&norm, &settings)
+                {
                     return Ok(json!({ "skipped": true }));
                 }
                 let is_home_git = if is_home_folder(&norm) {
@@ -2488,8 +2490,8 @@ impl Hub {
                 mut root_specs,
                 ..
             } => {
+                let s = self.store.get_settings_map().unwrap_or_default();
                 if root_specs.is_empty() {
-                    let s = self.store.get_settings_map().unwrap_or_default();
                     if let Some(base) = s.get("projectsBaseDir").and_then(|v| v.as_str()) {
                         let tr = base.trim();
                         if !tr.is_empty() {
@@ -2510,7 +2512,7 @@ impl Hub {
                     root_specs.push("1:~".to_string());
                 }
                 let (items, warnings) = tokio::task::spawn_blocking(move || {
-                    discover_repos_with_warnings(limit, &root_specs)
+                    discover_repos_with_settings(limit, &root_specs, &s)
                 })
                 .await
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
@@ -7518,5 +7520,52 @@ mod tests {
             full["machines"]["core-remote"]["projects"]["gpu-box::/srv/hydrated"].is_object(),
             "unreachable peer project snapshot remains visible in aggregated snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn project_upsert_rejects_managed_worktree_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_base = tmp.path().join("custom-worktrees");
+        let existing_wt = wt_base.join("repo").join("wt-exists");
+        std::fs::create_dir_all(&existing_wt).unwrap();
+        let deleted_wt = wt_base.join("repo").join("wt-deleted");
+        let default_wt = tmp.path().join(".keep-worktrees").join("repo").join("wt-1");
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .update_settings_patch(
+                json!({ "worktreeBaseDir": wt_base.to_string_lossy() })
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        let hub = make_test_hub(
+            Arc::clone(&store),
+            CoreClient::new(tmp.path().join("no-core.sock")),
+            EventBus::new(16),
+            tmp.path(),
+        );
+        let codec = codec_for(2).unwrap();
+
+        for path in [existing_wt, deleted_wt, default_wt] {
+            let res = hub
+                .execute_local_json(
+                    codec.as_ref(),
+                    "core-local".into(),
+                    DomainRequest::ProjectUpsert {
+                        target: TargetSpec::default(),
+                        folder: path.to_string_lossy().into_owned(),
+                        name: Some("repo".into()),
+                        custom_name: None,
+                        color: None,
+                        custom_color: None,
+                        allow_home_git: false,
+                    },
+                )
+                .await
+                .expect("project upsert returns skipped");
+            assert_eq!(res["skipped"], json!(true));
+        }
+        assert!(store.list_projects().unwrap().is_empty());
     }
 }

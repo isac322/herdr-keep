@@ -181,13 +181,14 @@ export default class KeepHeader extends View {
               const gi = curSp
                 ? stNow.gitCache?.[`${curSp.machine || "local"}::${curSp.folder}`] || stNow.gitCache?.[curSp.folder]
                 : null;
+              const curSettings = getSettings();
               const eff = curSp
-                ? resolveEffectiveProject(curSp, gi, getSettings().sidebarProjectGroupingMode || "repository")
+                ? resolveEffectiveProject(curSp, gi, curSettings.sidebarProjectGroupingMode || "repository")
                 : null;
               const uProj =
                 eff && !eff.isScratch
-                  ? findUnifiedProjectByKey(eff.key, stNow, allSp, getSettings())
-                  : getUnifiedProjects(stNow, allSp, getSettings()).find((p) => !p.isScratch) || null;
+                  ? findUnifiedProjectByKey(eff.key, stNow, allSp)
+                  : getUnifiedProjects(stNow, allSp).find((p) => !p.isScratch) || null;
               if (uProj) openProjectHome(uProj.projectId, { prevTabId: curTabId });
             }
             cCmd.notify();
@@ -375,6 +376,7 @@ export default class KeepHeader extends View {
         dStatus.status || "",
         dStatus.errorCode || "",
         dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(","),
+        JSON.stringify(shared("keep.machineHomes") || {}),
         allSpaces
           .map(
             (x) =>
@@ -648,7 +650,8 @@ export default class KeepHeader extends View {
     const tabPanes = allPanes.filter((p) => p.tab === tab.id);
     const info = classifyThread(tab, sp, st.threads[tab.id], s, st, tabPanes, termMap, Date.now(), agentMap, c);
     const baseProj = resolveEffectiveProject(sp, info.gitInfo, s.sidebarProjectGroupingMode);
-    const proj = getAllProjects(st, allSpaces, s).find((p) => p.key === baseProj.key) || baseProj;
+    const proj =
+      getAllProjects(st, allSpaces).find((p) => p.key === baseProj.key || p.spaceIds?.includes(sp.id)) || baseProj;
 
     let badgeTone = "neutral";
     if (info.badge?.id === "pending_approval") badgeTone = "blocked";

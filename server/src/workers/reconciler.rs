@@ -4,7 +4,9 @@ use crate::core_client::{
     CoreSnapshot, CoreSpace, CoreTab, CoreTerminal, TerminalRunOpts,
 };
 use crate::domain::path::{canonical_folder_key, expand_tilde_nonempty};
-pub use crate::domain::path::{is_home_folder, is_scratch_folder, normalize_folder};
+pub use crate::domain::path::{
+    is_home_folder, is_managed_worktree_folder, is_scratch_folder, normalize_folder,
+};
 pub use crate::domain::project::{
     apply_project_upsert, canonical_project_identity, ProjectUpsertSpec,
 };
@@ -25,7 +27,7 @@ use crate::protocol::EventBus;
 use crate::store::{now_ms, DeferredOrphanCleanup, MutationPolicy, Store, StoreMutationError};
 use crate::tab_locks::{TabLockGuard, TabLockRegistry};
 use crate::workers::fs_api::detect_project_favicon;
-use crate::workers::git_cmd::run_git_async;
+use crate::workers::git_cmd::{run_git_async, GitError};
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::scheduler::DeadlineEvalCtx;
 use crate::workers::sessions::{
@@ -1072,31 +1074,47 @@ fn parse_dormant_pane_snapshot(
     })
 }
 
-async fn probe_dir_git_status_async(folder: &str) -> (bool, bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirGitProbe {
+    Git { is_worktree: bool },
+    NotGit,
+    Unavailable,
+}
+
+async fn probe_dir_git_status_async(folder: &str) -> DirGitProbe {
     let trimmed = folder.trim();
     if trimmed.is_empty() {
-        return (false, false);
+        return DirGitProbe::Unavailable;
     }
     let dir = Path::new(trimmed);
-    let Ok(out) = run_git_async(
+    if !tokio::fs::metadata(dir)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return DirGitProbe::Unavailable;
+    }
+    let out = match run_git_async(
         Some(dir),
         &["rev-parse", "--git-dir", "--git-common-dir"],
         Duration::from_secs(2),
     )
     .await
-    else {
-        return (false, false);
+    {
+        Ok(out) => out,
+        Err(GitError::Failed { .. }) => return DirGitProbe::NotGit,
+        Err(_) => return DirGitProbe::Unavailable,
     };
     if !out.status.success() {
-        return (false, false);
+        return DirGitProbe::NotGit;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut lines = stdout.lines().map(str::trim).filter(|s| !s.is_empty());
     let Some(gd_raw) = lines.next() else {
-        return (false, false);
+        return DirGitProbe::NotGit;
     };
     let Some(cd_raw) = lines.next() else {
-        return (true, false);
+        return DirGitProbe::Git { is_worktree: false };
     };
     let resolve = |raw: &str| -> String {
         let p = Path::new(raw);
@@ -1110,7 +1128,9 @@ async fn probe_dir_git_status_async(folder: &str) -> (bool, bool) {
     };
     let gd = resolve(gd_raw);
     let cd = resolve(cd_raw);
-    (true, !gd.is_empty() && !cd.is_empty() && gd != cd)
+    DirGitProbe::Git {
+        is_worktree: !gd.is_empty() && !cd.is_empty() && gd != cd,
+    }
 }
 
 fn tab_has_alias_or_machine_leak(tab_id: &str, tab_panes: &[&CorePane]) -> bool {
@@ -1444,12 +1464,15 @@ pub async fn reconcile_local_with_forest(
             working_hysteresis_ms: hysteresis_ms,
         };
 
-        // F-24: Backfill-prune stale non-custom linked-worktree project rows confirmed by git_cache.
+        // F-24: Backfill-prune stale non-custom managed-worktree / linked-worktree project rows.
         let stale_wt_keys: Vec<String> = cur_projects
             .iter()
             .filter_map(|(pkey, proj)| {
                 if proj.machine.is_some() || proj.custom_name || proj.custom_color {
                     return None;
+                }
+                if is_managed_worktree_folder(&proj.folder, &settings) {
+                    return Some(pkey.clone());
                 }
                 let norm_f = normalize_folder(&proj.folder);
                 let canon_f = canonical_folder_key(&proj.folder).unwrap_or_else(|| norm_f.clone());
@@ -1559,17 +1582,29 @@ pub async fn reconcile_local_with_forest(
                     if !cur_projects.contains_key(&pkey)
                         && !deleted_projects.contains(&pkey)
                         && !is_scratch_folder(&norm_sp_folder, &settings)
+                        && !is_managed_worktree_folder(&norm_sp_folder, &settings)
+                        && tokio::fs::metadata(&norm_sp_folder)
+                            .await
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false)
                     {
                         let lex_folder = normalize_folder(&sp.folder);
                         let gi = git_cache
                             .get(&format!("local::{}", norm_sp_folder))
                             .or_else(|| git_cache.get(&format!("local::{}", lex_folder)));
-                        let (allow_home, is_linked_wt) = if let Some(g) = gi {
-                            (g.is_git || g.common_dir.is_some(), g.is_worktree)
+                        let (allow_home, is_linked_wt, probe_ok) = if let Some(g) = gi {
+                            (g.is_git || g.common_dir.is_some(), g.is_worktree, true)
                         } else {
-                            probe_dir_git_status_async(&norm_sp_folder).await
+                            match probe_dir_git_status_async(&norm_sp_folder).await {
+                                DirGitProbe::Git { is_worktree } => (true, is_worktree, true),
+                                DirGitProbe::NotGit => (false, false, true),
+                                DirGitProbe::Unavailable => (false, false, false),
+                            }
                         };
-                        if !is_linked_wt && (!is_home_folder(&norm_sp_folder) || allow_home) {
+                        if probe_ok
+                            && !is_linked_wt
+                            && (!is_home_folder(&norm_sp_folder) || allow_home)
+                        {
                             let norm_clone = norm_sp_folder.clone();
                             let app_home_clone = app_home.to_path_buf();
                             let favicon_path = tokio::task::spawn_blocking(move || {
@@ -8450,5 +8485,227 @@ mod tests {
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].core_id.as_deref(), Some("core-a"));
         assert_eq!(persisted[0].tids, vec!["t-from-a".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn deleted_managed_worktree_and_missing_spaces_never_auto_register_and_stale_rows_prune()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            std::path::PathBuf::from(clean_display_path(&dir.path().canonicalize().unwrap()));
+        let repo = root.join("main-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-c")
+                .arg("commit.gpgsign=false")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        let wt_base = root.join("custom-worktrees");
+        let wt_dir = wt_base.join("main-repo").join("keep-123");
+        std::fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "keep/123",
+                &clean_display_path(&wt_dir),
+            ],
+        );
+        let deleted_non_managed = root.join("gone-external-dir");
+
+        let store = std::sync::Arc::new(Store::open_in_memory().unwrap());
+        store
+            .update_settings_patch(
+                json!({ "worktreeBaseDir": clean_display_path(&wt_base) })
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [
+                    {
+                        "id": "sp-wt",
+                        "name": "main-repo",
+                        "folder": clean_display_path(&wt_dir),
+                        "tabs": []
+                    },
+                    {
+                        "id": "sp-gone",
+                        "name": "gone-external-dir",
+                        "folder": clean_display_path(&deleted_non_managed),
+                        "tabs": []
+                    }
+                ]
+            }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+        let events = EventBus::new(32);
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".into()),
+        ));
+        let tab_locks = TabLockRegistry::default();
+        let mut rstate = ReconcileState::default();
+
+        // 1. Reconcile while worktree exists -> never auto-registers managed worktree or missing dir.
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        assert!(store.list_projects().unwrap().is_empty());
+
+        // 2. Delete the worktree on disk AND poison git_cache with is_git=false, is_worktree=false.
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &clean_display_path(&wt_dir),
+            ],
+        );
+        assert!(!wt_dir.exists());
+        let wt_str = clean_display_path(&wt_dir);
+        store
+            .upsert_git_cache_if_changed_with_bus(
+                "core-test",
+                &crate::protocol::domain::GitInfoRecord {
+                    cwd: wt_str.clone(),
+                    checked_at: now_ms(),
+                    is_git: false,
+                    is_worktree: false,
+                    root: wt_str.clone(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        assert!(
+            store.list_projects().unwrap().is_empty(),
+            "deleted managed worktree with poisoned git_cache must not auto-register"
+        );
+
+        // 3. F-24 backfill-prune removes legacy non-custom ghost worktree rows even when git_cache says is_git=false,
+        //    without creating tombstones, while preserving normal and custom-named projects.
+        let ghost_custom_wt = wt_base.join("main-repo").join("keep-ghost-custom");
+        let ghost_default_wt = root
+            .join(".keep-worktrees")
+            .join("main-repo")
+            .join("keep-ghost-def");
+        let make_proj = |folder: &std::path::Path, custom_name: bool, name: &str| {
+            let f = clean_display_path(folder);
+            crate::protocol::domain::ProjectRecord {
+                key: format!("local::{f}"),
+                folder: f,
+                machine: None,
+                name: name.into(),
+                custom_name,
+                color: None,
+                custom_color: false,
+                favicon_path: String::new(),
+                favicon_checked_at: 0,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+                archived_at: None,
+            }
+        };
+        store
+            .upsert_project(&make_proj(&ghost_custom_wt, false, "main-repo"))
+            .unwrap();
+        store
+            .upsert_project(&make_proj(&ghost_default_wt, false, "main-repo"))
+            .unwrap();
+        store
+            .upsert_project(&make_proj(&repo, false, "main-repo"))
+            .unwrap();
+        let custom_wt_keep = wt_base.join("main-repo").join("keep-custom-pinned");
+        store
+            .upsert_project(&make_proj(&custom_wt_keep, true, "Custom WT"))
+            .unwrap();
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        let remaining = store.list_projects().unwrap();
+        let remaining_keys: Vec<&String> = remaining.keys().collect();
+        assert!(
+            !remaining.contains_key(&format!("local::{}", clean_display_path(&ghost_custom_wt))),
+            "non-custom ghost row under worktreeBaseDir must be pruned (remaining: {remaining_keys:?})"
+        );
+        assert!(
+            !remaining.contains_key(&format!("local::{}", clean_display_path(&ghost_default_wt))),
+            "non-custom ghost row under .keep-worktrees must be pruned (remaining: {remaining_keys:?})"
+        );
+        assert!(
+            remaining.contains_key(&format!("local::{}", clean_display_path(&repo))),
+            "normal project must remain (remaining: {remaining_keys:?})"
+        );
+        assert!(
+            remaining.contains_key(&format!("local::{}", clean_display_path(&custom_wt_keep))),
+            "custom-named row must remain (remaining: {remaining_keys:?})"
+        );
+        assert!(
+            store.list_deleted_projects().unwrap().is_empty(),
+            "backfill-prune must not write deleted_projects tombstones"
+        );
+        drop(mock);
     }
 }
