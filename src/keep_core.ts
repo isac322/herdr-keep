@@ -856,13 +856,17 @@ function matchesConfiguredBasePrefix(normFolder: string, settingVal: string | nu
         : custom;
   const cNorm = canonicalComparePath(normFolder);
   const cBase = canonicalComparePath(exp);
-  if (cBase && cNorm.startsWith(`${cBase}/`)) {
-    return cNorm.slice(cBase.length + 1);
+  if (cBase && cBase !== "/") {
+    if (cNorm === cBase) return "";
+    if (cNorm.startsWith(`${cBase}/`)) return cNorm.slice(cBase.length + 1);
   }
   if (custom.startsWith("~/")) {
     const rel = custom.slice(1);
-    const idx = normFolder.indexOf(`${rel}/`);
-    if (idx >= 0) return normFolder.slice(idx + rel.length + 1);
+    if (rel && rel !== "/") {
+      const idx = normFolder.indexOf(`${rel}/`);
+      if (idx >= 0) return normFolder.slice(idx + rel.length + 1);
+      if (normFolder.endsWith(rel)) return "";
+    }
   }
   return null;
 }
@@ -907,7 +911,9 @@ export function isManagedWorktreePath(
 ): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
-  return norm.includes("/.keep-worktrees/") || Boolean(extractWorktreeRepoName(norm, settings, machine));
+  if (norm.includes("/.keep-worktrees/") || norm.endsWith("/.keep-worktrees")) return true;
+  const ms = getMachineSettings(machine, settings);
+  return matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir) !== null;
 }
 
 export const DORMANT_PREVIEW_LINES = 14;

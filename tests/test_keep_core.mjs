@@ -2363,6 +2363,8 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     );
 
     assert.equal(core.isScratchFolder("/Volumes/FastSSD/scratch/2026-11-25-foo"), true);
+    assert.equal(core.isScratchFolder("/Volumes/FastSSD/scratch"), true);
+    assert.equal(core.isManagedWorktreePath("/Volumes/FastSSD/worktrees"), true);
     assert.equal(core.isManagedWorktreePath("/Volumes/FastSSD/worktrees/app-x/feat-1"), true);
     const customWtEff = core.resolveEffectiveProject(
       { id: "sp-ssd-wt", name: "feat-1", folder: "/Volumes/FastSSD/worktrees/app-x/feat-1", machine: null, tabs: [] },
@@ -3112,6 +3114,43 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       core.registerProject({ name: "repo-a", folder: "/Volumes/SSD/worktrees/repo-a/wt-2", machine: null }),
       null,
       "registerProject rejects custom worktreeBaseDir path"
+    );
+    assert.equal(
+      core.registerProject({ name: "worktrees", folder: "/Volumes/SSD/worktrees", machine: null }),
+      null,
+      "registerProject rejects worktreeBaseDir root itself"
+    );
+    assert.equal(
+      core.isManagedWorktreePath("/data/workspace/cc-lb", { worktreeBaseDir: "/" }),
+      false,
+      'worktreeBaseDir "/" must not match unrelated workspace paths'
+    );
+    assert.equal(
+      core.isScratchFolder("/private/tmp", { scratchBaseDir: "/private/tmp" }),
+      true,
+      "isScratchFolder matches exact scratchBaseDir root (/private/tmp)"
+    );
+    const scratchRootHidden = core.getAllProjects(
+      {
+        projects: {
+          "local::/private/tmp": {
+            key: "local::/private/tmp",
+            name: "tmp",
+            folder: "/private/tmp",
+            machine: null,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        },
+        gitCache: {},
+      },
+      [],
+      { ...core.getSettings(), scratchBaseDir: "/private/tmp" }
+    );
+    assert.equal(
+      scratchRootHidden.filter((p) => p.folder === "/private/tmp").length,
+      0,
+      "getAllProjects hides legacy project matching exact scratchBaseDir (/private/tmp)"
     );
 
     const parentFolder = "/data/workspace/cc-lb";
