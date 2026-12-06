@@ -1789,6 +1789,8 @@ export default class KeepSidebar extends View {
     const cacheSig = [
       liveSig,
       machinesSig,
+      JSON.stringify(shared("keep.machineHomes") || {}),
+      JSON.stringify(shared("keep.remoteMachineEffective") || {}),
       localHostLabel,
       activeLocale,
       q,

@@ -376,6 +376,7 @@ export default class KeepHeader extends View {
         dStatus.status || "",
         dStatus.errorCode || "",
         dPeers.map((p) => `${p?.core_id || ""}:${p?.state || ""}:${p?.protocol_mismatch ? 1 : 0}`).join(","),
+        JSON.stringify(shared("keep.machineHomes") || {}),
         allSpaces
           .map(
             (x) =>

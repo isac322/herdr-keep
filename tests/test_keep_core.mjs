@@ -3278,6 +3278,132 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         "@peer scratch is excluded and deleted @peer worktree under ~/worktrees merges onto peer-repo"
       );
       assert.deepEqual([...peerUnified[0].spaceIds].sort(), ["sp-peer-main", "sp-peer-wt"]);
+
+      // Initial startup/snapshot sync with both home caches empty must warm connected peer homes via bounded fs.stat("~") and regroup
+      host.shared.delete("keep.machineHomes");
+      core.stopDaemonSync({ disconnect: true });
+      const prevWsSyncHome = host.wsMockActive;
+      const prevRpcHandlerHome = host.rpcHandler;
+      const prevSpacesSyncHome = host.spaces;
+      const prevSettingsSyncHome = host.shared.get("keep.settings");
+      const prevSyncedSettingsSyncHome = host.shared.get("keep.syncedSettings");
+      const prevDaemonPeersSyncHome = host.shared.get("keep.daemonPeers");
+      const prevDaemonStatusSyncHome = host.shared.get("keep.daemonStatus");
+      const prevStateSyncHome = host.shared.get("keep.state");
+      const prevStateRevSyncHome = host.shared.get("keep.stateRev");
+      const prevOutboxSyncHome = host.shared.get("keep.rpcOutbox");
+      const prevActionFlightSyncHome = host.shared.get("keep.rpcActionFlight");
+      let resolvePeerHomeRpc = null;
+      const fsStatCalls = [];
+      let notifyCalls = 0;
+      const syncCx = {
+        notify: () => {
+          notifyCalls += 1;
+        },
+      };
+      try {
+        host.shared.delete("keep.remoteMachineEffective");
+        host.spaces = [
+          { id: "sp-srv-main", name: "peer-repo", folder: "/srv/code/peer-repo", machine: "srv-sync", tabs: [] },
+          {
+            id: "sp-srv-wt",
+            name: "peer-repo",
+            folder: "/srv/alice/worktrees/peer-repo/keep-1",
+            machine: "srv-sync",
+            tabs: [],
+          },
+        ];
+        core.mutateState((d) => {
+          d.projects = {};
+          d.gitCache = {};
+          d.threads = {};
+        });
+        host.wsMockActive = true;
+        host.rpcHandler = async (method, params) => {
+          if (method === "state.snapshot") {
+            return {
+              local_core_id: "local-1",
+              machines: {
+                "local-1": { core_id: "local-1", machine: null, head_seq: 1, settings: {} },
+                "peer-srv-1": {
+                  core_id: "peer-srv-1",
+                  machine: "srv-sync",
+                  head_seq: 2,
+                  settings: { worktreeBaseDir: "~/worktrees" },
+                  projects: {
+                    "local::/srv/code/peer-repo": {
+                      key: "local::/srv/code/peer-repo",
+                      name: "peer-repo",
+                      folder: "/srv/code/peer-repo",
+                      createdAt: 1,
+                      updatedAt: 1,
+                    },
+                  },
+                },
+              },
+              peers: [{ name: "srv-sync", core_id: "peer-srv-1", state: "connected", protocol_mismatch: false }],
+            };
+          }
+          if (method === "fs.stat" && params?.path === "~") {
+            fsStatCalls.push({ machine: params?.machine ?? null, path: params?.path });
+            return await new Promise((resolve) => {
+              resolvePeerHomeRpc = resolve;
+            });
+          }
+          return { ok: true };
+        };
+
+        core.startDaemonSync(syncCx);
+        await new Promise((r) => setTimeout(r, 45));
+        assert.equal(fsStatCalls.length, 1, "initial sync dispatches scoped fs.stat('~') for connected peer");
+        assert.deepEqual(fsStatCalls[0], { machine: "srv-sync", path: "~" });
+        assert.equal(
+          host.shared.get("keep.machineHomes"),
+          undefined,
+          "machineHomes stays empty until fs.stat resolves"
+        );
+        assert.equal(
+          core.getUnifiedProjects().filter((p) => !p.isScratch).length,
+          2,
+          "before peer home resolves, uncached /srv/alice worktree stays separate"
+        );
+
+        const notifiesBeforeHome = notifyCalls;
+        resolvePeerHomeRpc({ home: "/srv/alice", expanded: "/srv/alice", exists: true, isDir: true });
+        await new Promise((r) => setTimeout(r, 25));
+
+        assert.equal(
+          (host.shared.get("keep.machineHomes") || {})["srv-sync"],
+          "/srv/alice",
+          "initial sync caches resolved non-standard peer home into shared keep.machineHomes"
+        );
+        assert.ok(notifyCalls > notifiesBeforeHome, "cx.notify fires after peer home resolves so grouping recomputes");
+        const unifiedAfterWarm = core.getUnifiedProjects().filter((p) => !p.isScratch);
+        assert.equal(
+          unifiedAfterWarm.length,
+          1,
+          "once peer home /srv/alice resolves, existing peer worktree under ~/worktrees regroups onto peer-repo"
+        );
+        assert.deepEqual([...unifiedAfterWarm[0].spaceIds].sort(), ["sp-srv-main", "sp-srv-wt"]);
+      } finally {
+        core.stopDaemonSync({ disconnect: true });
+        host.wsMockActive = prevWsSyncHome;
+        host.rpcHandler = prevRpcHandlerHome;
+        host.spaces = prevSpacesSyncHome;
+        for (const [k, v] of [
+          ["keep.settings", prevSettingsSyncHome],
+          ["keep.syncedSettings", prevSyncedSettingsSyncHome],
+          ["keep.daemonPeers", prevDaemonPeersSyncHome],
+          ["keep.daemonStatus", prevDaemonStatusSyncHome],
+          ["keep.state", prevStateSyncHome],
+          ["keep.stateRev", prevStateRevSyncHome],
+          ["keep.rpcOutbox", prevOutboxSyncHome],
+          ["keep.rpcActionFlight", prevActionFlightSyncHome],
+        ]) {
+          if (v === undefined) host.shared.delete(k);
+          else host.shared.set(k, v);
+        }
+      }
     } finally {
       if (prevRemoteEff === undefined) host.shared.delete("keep.remoteMachineEffective");
       else host.shared.set("keep.remoteMachineEffective", prevRemoteEff);

@@ -4374,6 +4374,7 @@ async function syncSnapshotFromDaemon(
       syncToastTimer(cx);
       sweepUiFlightHints();
       syncHostChrome();
+      warmConnectedPeerHomes(cx);
       cx?.notify?.();
     } catch {
     } finally {
@@ -4637,6 +4638,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
         _livePendingCx = null;
       }
       applySingleMachineSnapshot(ev.core_id, ev.data?.snapshot);
+      warmConnectedPeerHomes(cx);
       flushDaemonRpcOutbox(cx).catch(() => {});
     } else if (ev.event === "state.patch" || ev.event === "live.updated") {
       if (
@@ -4676,6 +4678,7 @@ export function startDaemonSync(cx: KeepCx | Record<string, any> | null = null):
       setShared("keep.daemonPeers", peers);
       if (ev.data.state !== "connected") _settingsAckSeqByMachine.delete(ev.data.name);
       if (ev.data.state === "connected") {
+        warmConnectedPeerHomes(cx);
         scheduleOutboxReconcile();
         flushDaemonRpcOutbox(cx).catch(() => {});
       }
@@ -4774,6 +4777,8 @@ export function stopDaemonSync({ disconnect = true }: { disconnect?: boolean } =
   _pendingDeletedTabs.clear();
   publishPendingDeletedTabs();
   _syncedMachines.clear();
+  _daemonHomePending.clear();
+  if (disconnect) _daemonHomeCache.clear();
   _localStartAttemptedAt = 0;
   _localStartInFlight = false;
   _outboxFlushRunning = false;
@@ -6612,6 +6617,38 @@ export function parentDir(p: string | null | undefined): string {
   if (idx === 0) return "/";
   if (/^[a-zA-Z]:$/.test(clean.slice(0, idx))) return `${clean.slice(0, idx)}/`;
   return clean.slice(0, idx);
+}
+
+function warmConnectedPeerHomes(cx: KeepCx | Record<string, any> | null = null): void {
+  if ((typeof checking === "function" && checking()) || !_daemonSyncOwner || !_daemonClient) return;
+  const client = _daemonClient;
+  if (!client.isConnected()) return;
+  for (const peer of getDaemonPeers()) {
+    if (!peer?.name || peer.state !== "connected" || peer.protocol_mismatch) continue;
+    const mk = normalizeMachineKey(peer.name);
+    if (mk === "local" || getCachedMachineHome(mk) || _daemonHomePending.has(mk)) continue;
+    const pending = (async () => {
+      try {
+        const res = (await client.fsStat("~", resolveDaemonTarget(peer.name))) as Record<string, any> | null;
+        if (!_daemonSyncOwner || _daemonClient !== client) return "~";
+        const h = normalizeResolvedHome(res?.home || res?.expanded || "");
+        if (h) {
+          cacheMachineHome(mk, h);
+          sweepUiFlightHints();
+          syncHostChrome();
+          cx?.notify?.();
+          return h;
+        }
+      } catch {}
+      return "~";
+    })();
+    _daemonHomePending.set(mk, pending);
+    pending.finally(() => {
+      if (_daemonHomePending.get(mk) === pending) {
+        _daemonHomePending.delete(mk);
+      }
+    });
+  }
 }
 
 export async function resolveMachineHome(on: string | null = null): Promise<string> {
