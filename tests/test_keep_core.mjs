@@ -3170,6 +3170,38 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "~/worktrees must not match unrelated /Users/alice/dev/app/worktrees/..."
     );
 
+    // Windows drive-root bases ("W:\\", "D:/") preserve trailing "/" and must match descendants
+    assert.equal(
+      core.isManagedWorktreePath("W:/my-repo/wt-1", { worktreeBaseDir: "W:\\" }),
+      true,
+      "Windows drive-root worktreeBaseDir matches descendant path"
+    );
+    assert.equal(
+      core.isManagedWorktreePath("W:/", { worktreeBaseDir: "W:\\" }),
+      true,
+      "Windows drive-root worktreeBaseDir matches root itself"
+    );
+    assert.equal(
+      core.isManagedWorktreePath("D:/my-repo/wt-1", { worktreeBaseDir: "W:\\" }),
+      false,
+      "Windows drive-root worktreeBaseDir does not match another drive"
+    );
+    assert.equal(
+      core.extractWorktreeRepoName("W:/my-repo/wt-1", { worktreeBaseDir: "W:\\" }),
+      "my-repo",
+      "extractWorktreeRepoName preserves full repo name under drive-root worktreeBaseDir"
+    );
+    assert.equal(
+      core.isScratchFolder("D:/task-1", { scratchBaseDir: "D:/" }),
+      true,
+      "Windows drive-root scratchBaseDir matches descendant path"
+    );
+    assert.equal(
+      core.isScratchFolder("C:/task-1", { scratchBaseDir: "D:/" }),
+      false,
+      "Windows drive-root scratchBaseDir does not match another drive"
+    );
+
     // @peer keep.remoteMachineEffective: getAllProjects/getUnifiedProjects (settings=null) must honor peer bases
     const prevRemoteEff = host.shared.get("keep.remoteMachineEffective");
     try {

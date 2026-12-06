@@ -145,11 +145,21 @@ fn path_eq_or_under_base(candidate: &str, base: &str) -> bool {
     {
         let c = candidate.to_ascii_lowercase();
         let b = base.to_ascii_lowercase();
-        c == b || c.starts_with(&format!("{}/", b))
+        c == b
+            || if b.ends_with('/') {
+                c.starts_with(&b)
+            } else {
+                c.starts_with(&format!("{}/", b))
+            }
     }
     #[cfg(not(windows))]
     {
-        candidate == base || candidate.starts_with(&format!("{}/", base))
+        candidate == base
+            || if base.ends_with('/') {
+                candidate.starts_with(base)
+            } else {
+                candidate.starts_with(&format!("{}/", base))
+            }
     }
 }
 
@@ -378,6 +388,29 @@ mod tests {
         scratch_settings.insert("scratchBaseDir".into(), json!("/tmp"));
         assert!(is_scratch_folder("/tmp", &scratch_settings));
         assert!(!is_scratch_folder("/opt/tmp", &scratch_settings));
+
+        // Windows drive-root bases (e.g. "W:\\" / "D:/") preserve trailing slash after normalize_folder.
+        let mut drive_wt_settings = Map::new();
+        drive_wt_settings.insert("worktreeBaseDir".into(), json!("W:\\"));
+        assert!(is_managed_worktree_folder("W:/", &drive_wt_settings));
+        assert!(is_managed_worktree_folder(
+            "W:/my-repo/wt-1",
+            &drive_wt_settings
+        ));
+        assert!(is_managed_worktree_folder(
+            "W:\\my-repo\\wt-1",
+            &drive_wt_settings
+        ));
+        assert!(!is_managed_worktree_folder(
+            "D:/my-repo/wt-1",
+            &drive_wt_settings
+        ));
+
+        let mut drive_scratch_settings = Map::new();
+        drive_scratch_settings.insert("scratchBaseDir".into(), json!("D:/"));
+        assert!(is_scratch_folder("D:/", &drive_scratch_settings));
+        assert!(is_scratch_folder("D:/scratch-1", &drive_scratch_settings));
+        assert!(!is_scratch_folder("C:/scratch-1", &drive_scratch_settings));
     }
 
     #[cfg(unix)]

@@ -858,7 +858,8 @@ function matchesConfiguredBasePrefix(normFolder: string, settingVal: string | nu
   const cBase = canonicalComparePath(exp);
   if (cBase && cBase !== "/") {
     if (cNorm === cBase) return "";
-    if (cNorm.startsWith(`${cBase}/`)) return cNorm.slice(cBase.length + 1);
+    const prefix = cBase.endsWith("/") ? cBase : `${cBase}/`;
+    if (cNorm.startsWith(prefix)) return cNorm.slice(prefix.length);
   }
   if (custom.startsWith("~/")) {
     const rel = custom.slice(1);
