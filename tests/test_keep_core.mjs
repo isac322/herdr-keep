@@ -3153,6 +3153,55 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       "getAllProjects hides legacy project matching exact scratchBaseDir (/private/tmp)"
     );
 
+    // ~/scratch / ~/worktrees must not false-positive on unrelated subdirectories ending in /scratch or /worktrees
+    assert.equal(
+      core.isScratchFolder("/Users/alice/dev/app/scratch", { scratchBaseDir: "~/scratch" }),
+      false,
+      "~/scratch must not match unrelated /Users/alice/dev/app/scratch"
+    );
+    assert.equal(
+      core.isScratchFolder("/Users/alice/scratch", { scratchBaseDir: "~/scratch" }),
+      true,
+      "~/scratch matches /Users/alice/scratch"
+    );
+    assert.equal(
+      core.isManagedWorktreePath("/Users/alice/dev/app/worktrees/repo/wt-1", { worktreeBaseDir: "~/worktrees" }),
+      false,
+      "~/worktrees must not match unrelated /Users/alice/dev/app/worktrees/..."
+    );
+
+    // @peer keep.remoteMachineEffective: getAllProjects/getUnifiedProjects (settings=null) must honor peer bases
+    const prevRemoteEff = host.shared.get("keep.remoteMachineEffective");
+    try {
+      host.shared.set("keep.remoteMachineEffective", {
+        "gpu-box": {
+          scratchBaseDir: "/srv/peer-scratch",
+          worktreeBaseDir: "/srv/peer-worktrees",
+        },
+      });
+      host.spaces = [
+        { id: "sp-peer-scr", name: "peer-scratch", folder: "/srv/peer-scratch/s1", machine: "gpu-box", tabs: [] },
+        { id: "sp-peer-main", name: "peer-repo", folder: "/srv/code/peer-repo", machine: "gpu-box", tabs: [] },
+        {
+          id: "sp-peer-wt",
+          name: "peer-repo",
+          folder: "/srv/peer-worktrees/peer-repo/keep-1",
+          machine: "gpu-box",
+          tabs: [],
+        },
+      ];
+      core.mutateState((d) => {
+        d.projects = {};
+        d.gitCache = {};
+      });
+      const peerUnified = core.getUnifiedProjects().filter((p) => !p.isScratch);
+      assert.equal(peerUnified.length, 1, "@peer scratch is excluded and deleted @peer worktree merges onto peer-repo");
+      assert.deepEqual([...peerUnified[0].spaceIds].sort(), ["sp-peer-main", "sp-peer-wt"]);
+    } finally {
+      if (prevRemoteEff === undefined) host.shared.delete("keep.remoteMachineEffective");
+      else host.shared.set("keep.remoteMachineEffective", prevRemoteEff);
+    }
+
     const parentFolder = "/data/workspace/cc-lb";
     const deletedWtA = "/Volumes/SSD/worktrees/cc-lb/keep-100";
     const deletedWtB = "/Volumes/SSD/worktrees/cc-lb/keep-200";

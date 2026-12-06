@@ -190,9 +190,12 @@ pub fn is_scratch_folder(folder: &str, settings: &Map<String, Value>) -> bool {
     if norm.is_empty() {
         return false;
     }
-    let canon = canonical_folder_key(&norm).unwrap_or_else(|| norm.clone());
-    let ancestor_canon = (canon == norm)
-        .then(|| canonicalize_existing_ancestor(&norm))
+    let expanded = expand_tilde_nonempty(&norm)
+        .map(|p| normalize_folder(&clean_display_path(&p)))
+        .unwrap_or_else(|| norm.clone());
+    let canon = canonical_folder_key(&norm).unwrap_or_else(|| expanded.clone());
+    let ancestor_canon = (canon == expanded)
+        .then(|| canonicalize_existing_ancestor(&expanded))
         .flatten();
     let matches_default_scratch = |s: &str| {
         s.contains("/.herdr/scratch/")
@@ -220,9 +223,12 @@ pub fn is_managed_worktree_folder(folder: &str, settings: &Map<String, Value>) -
     if norm.is_empty() {
         return false;
     }
-    let canon = canonical_folder_key(&norm).unwrap_or_else(|| norm.clone());
-    let ancestor_canon = (canon == norm)
-        .then(|| canonicalize_existing_ancestor(&norm))
+    let expanded = expand_tilde_nonempty(&norm)
+        .map(|p| normalize_folder(&clean_display_path(&p)))
+        .unwrap_or_else(|| norm.clone());
+    let canon = canonical_folder_key(&norm).unwrap_or_else(|| expanded.clone());
+    let ancestor_canon = (canon == expanded)
+        .then(|| canonicalize_existing_ancestor(&expanded))
         .flatten();
     let matches_default_wt =
         |s: &str| s.contains("/.keep-worktrees/") || s.ends_with("/.keep-worktrees");
@@ -352,14 +358,26 @@ mod tests {
         settings.insert("worktreeBaseDir".into(), json!("/"));
         assert!(!is_managed_worktree_folder(&home_proj, &settings));
 
-        // Tilde base matches both existing and deleted leaf paths.
+        // Tilde base matches both existing and deleted leaf paths and the root itself.
         settings.insert("worktreeBaseDir".into(), json!("~/custom-worktrees"));
+        let custom_wt_root = format!("{}/custom-worktrees", clean_display_path(&home_dir()));
         let custom_wt = format!(
             "{}/custom-worktrees/repo/wt-1",
             clean_display_path(&home_dir())
         );
+        assert!(is_managed_worktree_folder(&custom_wt_root, &settings));
         assert!(is_managed_worktree_folder(&custom_wt, &settings));
         assert!(!is_managed_worktree_folder(&home_proj, &settings));
+        // Unrelated path ending in /custom-worktrees must NOT match ~/custom-worktrees.
+        assert!(!is_managed_worktree_folder(
+            "/opt/unrelated/custom-worktrees/repo/wt-1",
+            &settings
+        ));
+
+        let mut scratch_settings = Map::new();
+        scratch_settings.insert("scratchBaseDir".into(), json!("/tmp"));
+        assert!(is_scratch_folder("/tmp", &scratch_settings));
+        assert!(!is_scratch_folder("/opt/tmp", &scratch_settings));
     }
 
     #[cfg(unix)]

@@ -1837,7 +1837,7 @@ export default class KeepSidebar extends View {
       const projectsMap = new Map<string, SidebarProjectEntry>();
       const memberToUnified = new Map<string, string>();
       const spaceToUnified = new Map<string, string>();
-      const unifiedList = getUnifiedProjects(st, allSpaces, s);
+      const unifiedList = getUnifiedProjects(st, allSpaces);
       for (const up of unifiedList) {
         const primaryB = up.bindings[0] || null;
         for (const mk of up.memberKeys || [up.projectId]) {
@@ -1876,11 +1876,11 @@ export default class KeepSidebar extends View {
       }
       for (const sp of allSpaces) {
         const gi = st.gitCache?.[locKey(sp.machine, sp.folder)] || st.gitCache?.[sp.folder] || null;
-        const proj = resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode, s);
+        const proj = resolveEffectiveProject(sp, gi, s.sidebarProjectGroupingMode);
         const mappedKey =
           memberToUnified.get(proj.key) ||
           spaceToUnified.get(sp.id) ||
-          findUnifiedProjectByKey(proj.key, st, allSpaces, s)?.projectId ||
+          findUnifiedProjectByKey(proj.key, st, allSpaces)?.projectId ||
           proj.key;
         if (proj.isScratch && !projectsMap.has(mappedKey)) {
           projectsMap.set(mappedKey, {

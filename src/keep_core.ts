@@ -863,9 +863,14 @@ function matchesConfiguredBasePrefix(normFolder: string, settingVal: string | nu
   if (custom.startsWith("~/")) {
     const rel = custom.slice(1);
     if (rel && rel !== "/") {
-      const idx = normFolder.indexOf(`${rel}/`);
-      if (idx >= 0) return normFolder.slice(idx + rel.length + 1);
-      if (normFolder.endsWith(rel)) return "";
+      const homeRootMatch = normFolder.match(
+        /^(\/(?:Users|home)\/[^/]+|\/root|[a-zA-Z]:\/(?:Users|home)\/[^/]+)(\/.*)?$/i
+      );
+      if (homeRootMatch) {
+        const tail = homeRootMatch[2] || "";
+        if (tail === rel) return "";
+        if (tail.startsWith(`${rel}/`)) return tail.slice(rel.length + 1);
+      }
     }
   }
   return null;
@@ -7974,7 +7979,7 @@ export function getAllProjects(
 
   for (const sp of spaceList as any[]) {
     const gi = curSt.gitCache?.[locKey(sp.machine, sp.folder)] || curSt.gitCache?.[sp.folder] || null;
-    const proj = resolveEffectiveProject(sp, gi, groupingMode, s);
+    const proj = resolveEffectiveProject(sp, gi, groupingMode, settings);
     if (gi?.canonicalCwd) {
       const canonicalFolder = canonicalComparePath(gi.canonicalCwd, sp.machine);
       let aliases = workspaceAliases.get(proj.key);
@@ -8007,8 +8012,8 @@ export function getAllProjects(
     const pm: string | null = p.machine ?? null;
     const pf = normalizeFolderPath(p.folder);
     const gi = curSt.gitCache?.[locKey(pm, pf)] || curSt.gitCache?.[pf] || null;
-    if (isScratchFolder(pf, s, pm) || (isHomeFolder(pf) && !gi?.isGit && !gi?.commonDir)) continue;
-    if (isManagedWorktreePath(pf, s, pm) && !p.customName && !p.customColor) continue;
+    if (isScratchFolder(pf, settings, pm) || (isHomeFolder(pf) && !gi?.isGit && !gi?.commonDir)) continue;
+    if (isManagedWorktreePath(pf, settings, pm) && !p.customName && !p.customColor) continue;
     const pfCanon = canonicalComparePath(pf, pm);
     const pIsWt = Boolean(gi?.isWorktree);
     const matches: ProjectMeta[] = [];
@@ -8082,6 +8087,7 @@ export function getAllProjects(
         .pop() || "";
     for (const [entryKey, entry] of Array.from(map.entries())) {
       if (!entry.isManagedWorktree || !entry.worktreeRepoName) continue;
+      if (entry.persisted || entry.customName || entry.customColor) continue;
       const targetMachine = entry.machine ?? null;
       const targetRepo = entry.worktreeRepoName;
       const candidates: ProjectMeta[] = [];
@@ -8170,7 +8176,7 @@ export function getUnifiedProjects(
   const curSt = st || getState();
   const s = settings || getSettings();
   const groupingMode = s.sidebarProjectGroupingMode || "repository";
-  const rawProjects = getAllProjects(curSt, allSpaces, s);
+  const rawProjects = getAllProjects(curSt, allSpaces, settings);
   const grouped = new Map<
     string,
     UnifiedProject & { _customName?: boolean; _nameLocal?: boolean; _faviconLocal?: boolean }
@@ -11338,7 +11344,7 @@ export async function createNewThread({
       ? normalizeFolderPath(baseGit.commonDir.slice(0, -5))
       : null;
   const persistedProjectFolder =
-    baseProjectFolder && isManagedWorktreePath(baseProjectFolder, getSettings(), targetMachine) && worktreeRepoRoot
+    baseProjectFolder && isManagedWorktreePath(baseProjectFolder, null, targetMachine) && worktreeRepoRoot
       ? worktreeRepoRoot
       : baseProjectFolder;
   const fallbackBaseName = persistedProjectFolder
@@ -11349,11 +11355,7 @@ export async function createNewThread({
   const resolvedProjectName = isScratch
     ? "No project"
     : String(projectName || "").trim() || matchedById?.name || fallbackBaseName || "Project";
-  if (
-    !isScratch &&
-    persistedProjectFolder &&
-    !isManagedWorktreePath(persistedProjectFolder, getSettings(), targetMachine)
-  ) {
+  if (!isScratch && persistedProjectFolder && !isManagedWorktreePath(persistedProjectFolder, null, targetMachine)) {
     registerProject({ name: resolvedProjectName, folder: persistedProjectFolder, machine: targetMachine });
     const uProj = findUnifiedProjectByKey(bindingPrefKey(targetMachine, persistedProjectFolder));
     if (uProj && uProj.bindings.length > 1) {

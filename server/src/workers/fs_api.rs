@@ -2127,6 +2127,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn discover_repos_with_settings_skips_custom_worktree_and_scratch_bases() {
+        let dir = TempDir::new().unwrap();
+        let projects_root = dir.path().join("projects");
+        let real_repo = projects_root.join("real-repo");
+        let wt_base = dir.path().join("custom-worktrees");
+        let wt_repo = wt_base.join("real-repo").join("wt-1");
+        let scratch_base = dir.path().join("custom-scratch");
+        let scratch_repo = scratch_base.join("tmp-repo");
+        fs::create_dir_all(real_repo.join(".git")).unwrap();
+        fs::create_dir_all(wt_repo.join(".git")).unwrap();
+        fs::create_dir_all(scratch_repo.join(".git")).unwrap();
+
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "worktreeBaseDir".into(),
+            json!(wt_base.to_string_lossy().into_owned()),
+        );
+        settings.insert(
+            "scratchBaseDir".into(),
+            json!(scratch_base.to_string_lossy().into_owned()),
+        );
+
+        let (repos, warnings) = discover_repos_with_settings(
+            20,
+            &[
+                format!("3:{}", dir.path().to_string_lossy()),
+                format!("2:{}", wt_base.to_string_lossy()),
+                format!("2:{}", scratch_base.to_string_lossy()),
+            ],
+            &settings,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "real-repo");
+    }
+
     #[tokio::test]
     async fn git_diff_async_matches_sync_across_nongit_unborn_and_committed_repos() {
         let dir = TempDir::new().unwrap();
