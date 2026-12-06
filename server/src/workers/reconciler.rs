@@ -8491,7 +8491,8 @@ mod tests {
     async fn deleted_managed_worktree_and_missing_spaces_never_auto_register_and_stale_rows_prune()
     {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root =
+            std::path::PathBuf::from(clean_display_path(&dir.path().canonicalize().unwrap()));
         let repo = root.join("main-repo");
         std::fs::create_dir_all(&repo).unwrap();
         let run_git = |cwd: &std::path::Path, args: &[&str]| {
@@ -8506,7 +8507,12 @@ mod tests {
                 .env("GIT_COMMITTER_EMAIL", "test@example.com")
                 .output()
                 .expect("git");
-            assert!(out.status.success(), "{:?}", args);
+            assert!(
+                out.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         run_git(&repo, &["init", "-b", "main"]);
         std::fs::write(repo.join("README.md"), "hi\n").unwrap();
@@ -8523,7 +8529,7 @@ mod tests {
                 "add",
                 "-b",
                 "keep/123",
-                wt_dir.to_str().unwrap(),
+                &clean_display_path(&wt_dir),
             ],
         );
         let deleted_non_managed = root.join("gone-external-dir");
@@ -8585,7 +8591,12 @@ mod tests {
         // 2. Delete the worktree on disk AND poison git_cache with is_git=false, is_worktree=false.
         run_git(
             &repo,
-            &["worktree", "remove", "--force", wt_dir.to_str().unwrap()],
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &clean_display_path(&wt_dir),
+            ],
         );
         assert!(!wt_dir.exists());
         let wt_str = wt_dir.to_string_lossy().into_owned();
