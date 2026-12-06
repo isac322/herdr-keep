@@ -3204,11 +3204,56 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     // @peer keep.remoteMachineEffective: getAllProjects/getUnifiedProjects (settings=null) must honor peer bases
     const prevRemoteEff = host.shared.get("keep.remoteMachineEffective");
+    const prevMachineHomes = host.shared.get("keep.machineHomes");
     try {
+      // Uncached remote peer with /var/home/* tilde base must match & reject unrelated nested paths
+      const fedoraSettings = { machineSettings: { fedora: { worktreeBaseDir: "~/worktrees" } } };
+      assert.equal(
+        core.isManagedWorktreePath("/var/home/alice/worktrees/repo/keep-1", fedoraSettings, "fedora"),
+        true,
+        "peer ~/worktrees matches /var/home/alice/worktrees/repo/keep-1 even before home is cached"
+      );
+      assert.equal(
+        core.extractWorktreeRepoName("/var/home/alice/worktrees/repo/keep-1", fedoraSettings, "fedora"),
+        "repo",
+        "peer ~/worktrees extracts repo name under /var/home/*"
+      );
+      assert.equal(
+        core.isManagedWorktreePath("/var/home/alice/dev/app/worktrees/repo/keep-1", fedoraSettings, "fedora"),
+        false,
+        "peer ~/worktrees rejects unrelated /var/home/alice/dev/app/worktrees/..."
+      );
+
+      // Non-standard peer home (/srv/alice) via explicit machineHome or shared keep.machineHomes
+      const srvSettings = { machineSettings: { "srv-box": { worktreeBaseDir: "~/worktrees" } } };
+      assert.equal(
+        core.isManagedWorktreePath("/srv/alice/worktrees/repo/keep-1", srvSettings, "srv-box", "/srv/alice"),
+        true,
+        "peer ~/worktrees matches /srv/alice when machineHome is provided"
+      );
+      assert.equal(
+        core.extractWorktreeRepoName("/srv/alice/worktrees/repo/keep-1", srvSettings, "srv-box", "/srv/alice"),
+        "repo",
+        "extractWorktreeRepoName extracts repo name under non-standard /srv/alice home"
+      );
+
+      const gpuSettings = { machineSettings: { "gpu-box": { worktreeBaseDir: "~/worktrees" } } };
+      host.shared.set("keep.machineHomes", { "gpu-box": "/srv/alice" });
+      assert.equal(
+        core.isManagedWorktreePath("/Users/tester/worktrees/repo/keep-1", gpuSettings, "gpu-box"),
+        false,
+        "peer with resolved /srv/alice home must not fall back to local tester home"
+      );
+      assert.equal(
+        core.isManagedWorktreePath("/srv/alice/dev/app/worktrees/repo/keep-1", gpuSettings, "gpu-box"),
+        false,
+        "peer with resolved /srv/alice home rejects unrelated nested path"
+      );
+
       host.shared.set("keep.remoteMachineEffective", {
         "gpu-box": {
           scratchBaseDir: "/srv/peer-scratch",
-          worktreeBaseDir: "/srv/peer-worktrees",
+          worktreeBaseDir: "~/worktrees",
         },
       });
       host.spaces = [
@@ -3217,7 +3262,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         {
           id: "sp-peer-wt",
           name: "peer-repo",
-          folder: "/srv/peer-worktrees/peer-repo/keep-1",
+          folder: "/srv/alice/worktrees/peer-repo/keep-1",
           machine: "gpu-box",
           tabs: [],
         },
@@ -3227,11 +3272,17 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         d.gitCache = {};
       });
       const peerUnified = core.getUnifiedProjects().filter((p) => !p.isScratch);
-      assert.equal(peerUnified.length, 1, "@peer scratch is excluded and deleted @peer worktree merges onto peer-repo");
+      assert.equal(
+        peerUnified.length,
+        1,
+        "@peer scratch is excluded and deleted @peer worktree under ~/worktrees merges onto peer-repo"
+      );
       assert.deepEqual([...peerUnified[0].spaceIds].sort(), ["sp-peer-main", "sp-peer-wt"]);
     } finally {
       if (prevRemoteEff === undefined) host.shared.delete("keep.remoteMachineEffective");
       else host.shared.set("keep.remoteMachineEffective", prevRemoteEff);
+      if (prevMachineHomes === undefined) host.shared.delete("keep.machineHomes");
+      else host.shared.set("keep.machineHomes", prevMachineHomes);
     }
 
     const parentFolder = "/data/workspace/cc-lb";

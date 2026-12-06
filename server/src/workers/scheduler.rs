@@ -667,16 +667,31 @@ pub async fn run_storage_cleanup(
             }
             let mut removed_worktree = false;
             if gi.map(|g| g.is_worktree).unwrap_or(false) {
-                if Path::new(&ws_root).exists() {
-                    let (rm_ok, wt_reason) = maybe_remove_worktree(&ws_root, keep_when).await;
-                    if !rm_ok {
+                match tokio::fs::try_exists(&ws_root).await {
+                    Ok(true) => {
+                        let (rm_ok, wt_reason) = maybe_remove_worktree(&ws_root, keep_when).await;
+                        if !rm_ok {
+                            kept += 1;
+                            entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "kept", "reason": wt_reason }));
+                            continue;
+                        }
+                        removed_worktree = true;
+                    }
+                    Ok(false) => {
+                        if action == "worktree_only" {
+                            continue;
+                        }
+                    }
+                    Err(_) => {
                         kept += 1;
-                        entries.push(json!({ "tabId": tab.id, "title": cur_meta.title, "outcome": "kept", "reason": wt_reason }));
+                        entries.push(json!({
+                            "tabId": tab.id,
+                            "title": cur_meta.title,
+                            "outcome": "kept",
+                            "reason": "workspace-inaccessible",
+                        }));
                         continue;
                     }
-                    removed_worktree = true;
-                } else if action == "worktree_only" {
-                    continue;
                 }
             } else if action == "worktree_only" {
                 continue;
@@ -3436,5 +3451,136 @@ mod tests {
         .await;
         assert!(res_del["lastRun"]["counts"]["removed"].as_i64().unwrap() >= 1);
         assert!(store.get_thread("tb-del").unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_storage_cleanup_preserves_thread_when_workspace_inaccessible() {
+        use crate::protocol::domain::{GitInfoRecord, ThreadRecord, ThreadSnapshot};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms(PathBuf, u32);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent_dir = dir.path().join("locked-parent");
+        let wt_dir = parent_dir.join("dirty-wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join("uncommitted.txt"), "keep me\n").unwrap();
+
+        let _restore = RestorePerms(parent_dir.clone(), 0o755);
+        std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if !matches!(
+            tokio::fs::try_exists(&wt_dir).await,
+            Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ) {
+            // Root / CAP_DAC_OVERRIDE bypasses 0o000; skip cleanly when OS allows stat anyway.
+            return;
+        }
+
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "repo",
+                    "folder": dir.path().to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-locked",
+                        "name": "Locked WT",
+                        "root": { "id": "p1", "type": "block", "content": { "mod": "keep-dormant", "props": { "tabId": "tb-locked" } } }
+                    }]
+                }]
+            }),
+            vec![],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let events = EventBus::new(32);
+        let tab_locks = TabLockRegistry::default();
+        let now = now_ms();
+        let old_ts = now - 5 * 86_400_000;
+        let wt_str = wt_dir.to_string_lossy().into_owned();
+        store
+            .upsert_thread(&ThreadRecord {
+                id: "tb-locked".into(),
+                space_id: "sp1".into(),
+                title: "Locked WT".into(),
+                settled: true,
+                settled_at: Some(old_ts),
+                unloaded: true,
+                unloaded_at: Some(old_ts),
+                created_at: old_ts,
+                updated_at: old_ts,
+                last_activity_at: old_ts,
+                snapshot: Some(ThreadSnapshot {
+                    tab_id: "tb-locked".into(),
+                    agent: "claude".into(),
+                    cwd: wt_str.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_git_cache_if_changed_with_bus(
+                "core-test",
+                &GitInfoRecord {
+                    cwd: wt_str.clone(),
+                    checked_at: now,
+                    is_git: true,
+                    is_worktree: true,
+                    root: wt_str,
+                    common_dir: Some(dir.path().join("main/.git").to_string_lossy().into_owned()),
+                    dirty: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "worktreeCleanup".into(),
+            json!({
+                "mode": "custom",
+                "worktreeSettledAfterDays": 1,
+                "worktreeKeepWhen": "uncommitted-changes"
+            }),
+        );
+        settings.insert("settledThreadCleanupAction".into(), json!("delete_thread"));
+        store.update_settings_patch(&settings).unwrap();
+
+        let res = run_storage_cleanup(
+            &store,
+            &core_client,
+            &events,
+            "core-test",
+            &tab_locks,
+            false,
+        )
+        .await;
+        assert_eq!(res["lastRun"]["counts"]["removed"], json!(0));
+        assert!(
+            res["lastRun"]["counts"]["kept"].as_i64().unwrap() >= 1,
+            "inaccessible worktree must be kept: {res}"
+        );
+        let entry = res["lastRun"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["tabId"] == "tb-locked")
+            .unwrap();
+        assert_eq!(entry["outcome"], json!("kept"));
+        assert_eq!(entry["reason"], json!("workspace-inaccessible"));
+        assert!(
+            store.get_thread("tb-locked").unwrap().is_some(),
+            "thread must not be deleted when workspace accessibility cannot be verified"
+        );
     }
 }

@@ -844,28 +844,60 @@ export function isHomeFolder(folder: string | null | undefined, machineHome: str
   return /^\/(Users|home)\/[^/]+$/.test(norm) || /^[a-zA-Z]:\/(?:Users|home)\/[^/]+$/i.test(norm);
 }
 
-function matchesConfiguredBasePrefix(normFolder: string, settingVal: string | null | undefined): string | null {
+function normalizeResolvedHome(rawHome: string | null | undefined): string {
+  const norm = normalizeFolderPath(rawHome || "");
+  return norm && norm !== "~" ? norm : "";
+}
+
+function cacheMachineHome(on: string | null | undefined, rawHome: string | null | undefined): void {
+  const mk = normalizeMachineKey(on);
+  if (mk === "local") return;
+  const h = normalizeResolvedHome(rawHome);
+  if (!h) return;
+  _daemonHomeCache.set(mk, h);
+  const prev = (shared("keep.machineHomes") as Record<string, string> | null) || {};
+  if (prev[mk] !== h) {
+    setShared("keep.machineHomes", { ...prev, [mk]: h });
+  }
+}
+
+function getCachedMachineHome(machine: string | null | undefined): string {
+  const mk = normalizeMachineKey(machine);
+  if (mk === "local") return normalizeResolvedHome(home() || "");
+  const cached = normalizeResolvedHome(_daemonHomeCache.get(mk));
+  if (cached) return cached;
+  return normalizeResolvedHome((shared("keep.machineHomes") as Record<string, string> | null)?.[mk]);
+}
+
+function matchesConfiguredBasePrefix(
+  normFolder: string,
+  settingVal: string | null | undefined,
+  machine: string | null = null,
+  machineHome: string | null = null
+): string | null {
   const custom = normalizeFolderPath(settingVal || "");
   if (!custom) return null;
-  const homeDir = normalizeFolderPath(home() || "");
+  const targetHome = normalizeResolvedHome(machineHome) || getCachedMachineHome(machine);
   const exp =
     custom === "~"
-      ? homeDir
-      : custom.startsWith("~/") && homeDir
-        ? `${homeDir === "/" ? "" : homeDir}/${custom.slice(2)}`
+      ? targetHome
+      : custom.startsWith("~/")
+        ? targetHome
+          ? `${targetHome === "/" ? "" : targetHome}/${custom.slice(2)}`
+          : ""
         : custom;
-  const cNorm = canonicalComparePath(normFolder);
-  const cBase = canonicalComparePath(exp);
+  const cNorm = canonicalComparePath(normFolder, machine);
+  const cBase = canonicalComparePath(exp, machine);
   if (cBase && cBase !== "/") {
     if (cNorm === cBase) return "";
     const prefix = cBase.endsWith("/") ? cBase : `${cBase}/`;
     if (cNorm.startsWith(prefix)) return cNorm.slice(prefix.length);
   }
-  if (custom.startsWith("~/")) {
+  if (custom.startsWith("~/") && (!machine || !targetHome)) {
     const rel = custom.slice(1);
     if (rel && rel !== "/") {
       const homeRootMatch = normFolder.match(
-        /^(\/(?:Users|home)\/[^/]+|\/root|[a-zA-Z]:\/(?:Users|home)\/[^/]+)(\/.*)?$/i
+        /^(\/(?:Users|home|var\/home)\/[^/]+|\/root|[a-zA-Z]:\/(?:Users|home)\/[^/]+)(\/.*)?$/i
       );
       if (homeRootMatch) {
         const tail = homeRootMatch[2] || "";
@@ -880,7 +912,8 @@ function matchesConfiguredBasePrefix(normFolder: string, settingVal: string | nu
 export function isScratchFolder(
   folder: string | null | undefined,
   settings: KeepSettings | null = null,
-  machine: string | null = null
+  machine: string | null = null,
+  machineHome: string | null = null
 ): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
@@ -889,20 +922,21 @@ export function isScratchFolder(
     settings && !settings.machineSettings && !("worktreeBaseDir" in settings)
       ? settings
       : getMachineSettings(machine, settings);
-  return matchesConfiguredBasePrefix(norm, ms?.scratchBaseDir) !== null;
+  return matchesConfiguredBasePrefix(norm, ms?.scratchBaseDir, machine, machineHome) !== null;
 }
 
 export function extractWorktreeRepoName(
   folder: string | null | undefined,
   settings: KeepSettings | null = null,
-  machine: string | null = null
+  machine: string | null = null,
+  machineHome: string | null = null
 ): string | null {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return null;
   const wtMatch = norm.match(/\/\.keep-worktrees\/([^/]+)\//);
   if (wtMatch) return wtMatch[1];
   const ms = getMachineSettings(machine, settings);
-  const rel = matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir);
+  const rel = matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome);
   if (rel) {
     const first = rel.split("/").filter(Boolean)[0];
     if (first) return first;
@@ -913,13 +947,14 @@ export function extractWorktreeRepoName(
 export function isManagedWorktreePath(
   folder: string | null | undefined,
   settings: KeepSettings | null = null,
-  machine: string | null = null
+  machine: string | null = null,
+  machineHome: string | null = null
 ): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm) return false;
   if (norm.includes("/.keep-worktrees/") || norm.endsWith("/.keep-worktrees")) return true;
   const ms = getMachineSettings(machine, settings);
-  return matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir) !== null;
+  return matchesConfiguredBasePrefix(norm, ms?.worktreeBaseDir, machine, machineHome) !== null;
 }
 
 export const DORMANT_PREVIEW_LINES = 14;
@@ -6581,25 +6616,27 @@ export function parentDir(p: string | null | undefined): string {
 
 export async function resolveMachineHome(on: string | null = null): Promise<string> {
   if (!on) return home();
-  if (_daemonHomeCache.has(on)) return _daemonHomeCache.get(on)!;
-  if (_daemonHomePending.has(on)) return _daemonHomePending.get(on)!;
+  const mk = normalizeMachineKey(on);
+  if (mk === "local") return home();
+  if (_daemonHomeCache.has(mk)) return _daemonHomeCache.get(mk)!;
+  if (_daemonHomePending.has(mk)) return _daemonHomePending.get(mk)!;
   const pending = (async () => {
     try {
       const res = (await sendDaemonRpc((c) => c.fsStat("~", resolveDaemonTarget(on)))) as Record<string, any> | null;
-      const h = String(res?.home || res?.expanded || "").trim();
+      const h = normalizeResolvedHome(res?.home || res?.expanded || "");
       if (h) {
-        _daemonHomeCache.set(on, h);
+        cacheMachineHome(mk, h);
         return h;
       }
     } catch {}
     return "~";
   })();
-  _daemonHomePending.set(on, pending);
+  _daemonHomePending.set(mk, pending);
   try {
     return await pending;
   } finally {
-    if (_daemonHomePending.get(on) === pending) {
-      _daemonHomePending.delete(on);
+    if (_daemonHomePending.get(mk) === pending) {
+      _daemonHomePending.delete(mk);
     }
   }
 }
@@ -6704,7 +6741,7 @@ export async function resolveProjectsBaseDir(
   const st = getState();
   for (const p of getAllProjects(st, spaces(), s)) {
     if (p.isScratch || (p.machine ?? null) !== (machine ?? null) || !p.folder) continue;
-    if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine)) continue;
+    if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine, baseHome)) continue;
     const par = parentDir(p.folder);
     if (!par || par === baseHome || SYSTEM_PARENT_DIRS.has(par)) continue;
     counts.set(par, (counts.get(par) || 0) + 1);
@@ -6822,7 +6859,7 @@ export async function discoverMachineRepos(
   const addSpec = (rawPath: string, depth: number) => {
     const p = normalizeFolderPath(rawPath);
     if (!p) return;
-    if (isManagedWorktreePath(p, ms, machine) || isScratchFolder(p, ms, machine)) return;
+    if (isManagedWorktreePath(p, ms, machine, baseHome) || isScratchFolder(p, ms, machine, baseHome)) return;
     const prev = specMap.get(p) || 0;
     if (depth > prev) specMap.set(p, depth);
   };
@@ -6843,7 +6880,7 @@ export async function discoverMachineRepos(
 
   for (const p of projects) {
     if (p.isScratch || (p.machine ?? null) !== (machine ?? null) || !p.folder) continue;
-    if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine)) continue;
+    if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine, baseHome)) continue;
     const par = parentDir(p.folder);
     if (par && par !== baseHome && !SYSTEM_PARENT_DIRS.has(par)) {
       addSpec(par, 1);
@@ -7260,7 +7297,7 @@ export async function probeMachineAgents(on: string | null = null): Promise<{ ag
   try {
     const res = (await sendDaemonRpc((c) => c.probeAgents(resolveDaemonTarget(on)))) as Record<string, any> | null;
     if (res && typeof res === "object") {
-      if (on && res.home) _daemonHomeCache.set(on, res.home);
+      if (on && res.home) cacheMachineHome(on, res.home);
       return {
         agents: Array.isArray(res.agents) ? res.agents : [],
         home: res.home || "",
