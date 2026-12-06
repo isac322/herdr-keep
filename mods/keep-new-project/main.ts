@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
+import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
 import { props, closeOverlay, pickFolder, run, notify, home, checking } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -9,11 +9,14 @@ import {
   UI,
   getSettings,
   updateSettings,
-  getAllProjects,
+  getUnifiedProjects,
   findUnifiedProjectByKey,
   openProjectHome,
   bindingPrefKey,
+  getMachineHealth,
   isMachineOnline,
+  refreshGitInfo,
+  formatHostLabel,
   getRememberedBrowsePath,
   getMachineSettings,
   hasMachineOverride,
@@ -96,8 +99,10 @@ export default class KeepNewProject extends View {
   error!: string | null;
   cloneBase!: string;
   fallbackNotice!: string | null;
+  linkProjectId!: string | null;
   browser!: FolderBrowserController;
   queryInput!: InputState;
+  listScroll!: ScrollHandle | null;
   handle!: FocusHandle;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -141,6 +146,8 @@ export default class KeepNewProject extends View {
     this.scanning = false;
     this.error = null;
     this.cloneBase = "";
+    const linkedUProj = p.linkProjectKey ? findUnifiedProjectByKey(String(p.linkProjectKey)) : null;
+    this.linkProjectId = linkedUProj?.projectId || null;
 
     this.browser = new FolderBrowserController({ scope: this._scope });
     this.browser.pathInput.on("submit", (_e, c2) => {
@@ -150,9 +157,13 @@ export default class KeepNewProject extends View {
       else c2.spawn(runNav);
     });
 
-    this.queryInput = trackInputFocus(InputState.new({ placeholder: t("newProject.searchPlaceholder") }), {
-      initialFocused: !this.browsing,
-    });
+    const initialQ = linkedUProj?.remote?.url || "";
+    this.queryInput = trackInputFocus(
+      InputState.new({ placeholder: t("newProject.searchPlaceholder"), value: initialQ }),
+      { initialFocused: !this.browsing }
+    );
+    if (initialQ) this.query = initialQ;
+    this.listScroll = ScrollHandle.new();
     this.queryInput.on("change", (_e, c2) => {
       this.query = this.queryInput.value();
       this.selectedIdx = 0;
@@ -200,6 +211,8 @@ export default class KeepNewProject extends View {
     this._scope?.close();
     this._scope = null;
     this.queryInput?.release();
+    this.listScroll?.release();
+    this.listScroll = null;
     this.browser?.release();
     this.handle?.release();
   }
@@ -256,7 +269,9 @@ export default class KeepNewProject extends View {
     this.discoveredRepos = [];
     this.cloneBase = "";
     this.fallbackNotice = null;
-    updateSettings({ lastAddProjectMachine: next });
+    if (getMachineHealth(next).online) {
+      updateSettings({ lastAddProjectMachine: next });
+    }
     this.queryInput.focus();
     cx.notify();
     if (!checking()) {
@@ -264,7 +279,7 @@ export default class KeepNewProject extends View {
     }
   }
 
-  finishAdd({
+  async finishAdd({
     folder,
     name = null,
     machine = this.machine,
@@ -272,9 +287,13 @@ export default class KeepNewProject extends View {
     folder?: string | null;
     name?: string | null;
     machine?: string | null;
-  }): void {
+  }): Promise<void> {
     if (!folder || !isKeepLayoutActive()) return;
     const saved = registerProject({ name: name ?? undefined, folder, machine: machine ?? null });
+    if (this.openTabNow && !checking() && getMachineHealth(machine ?? null).online) {
+      await refreshGitInfo(folder, machine ?? null).catch(() => null);
+      if (this._closed || !isKeepLayoutActive()) return;
+    }
     if (this.openTabNow) {
       const bKey = bindingPrefKey(machine ?? null, folder);
       const uProj = findUnifiedProjectByKey(bKey);
@@ -319,7 +338,7 @@ export default class KeepNewProject extends View {
         this._scope?.notify?.();
         return;
       }
-      this.finishAdd({ folder: picked, machine: null });
+      await this.finishAdd({ folder: picked, machine: null });
       return;
     }
     this.browsing = true;
@@ -412,13 +431,28 @@ export default class KeepNewProject extends View {
     const idx = Math.max(0, Math.min(this.selectedIdx, items.length - 1));
     const item = items[idx];
     const targetMachine = this.machine;
+    const rawItemPath = item.kind === "clone" ? item.destPath : item.path;
+    const normItemPath = normalizeFolderPath(rawItemPath || "");
+    const boundProj = normItemPath
+      ? getUnifiedProjects().find((up) =>
+          up.bindings.some(
+            (b) => (b.machine ?? null) === (targetMachine ?? null) && normalizeFolderPath(b.folder) === normItemPath
+          )
+        ) || null
+      : null;
+    if (boundProj) {
+      const bKey = bindingPrefKey(targetMachine ?? null, normItemPath);
+      openProjectHome(boundProj.projectId, { bindingKey: bKey });
+      closeOverlay(props()?.overlay);
+      return;
+    }
     this._submitting = true;
     this.error = null;
     cx?.notify?.();
 
     try {
       if (item.kind === "repo") {
-        this.finishAdd({ folder: item.path, name: item.name, machine: targetMachine });
+        await this.finishAdd({ folder: item.path, name: item.name, machine: targetMachine });
         return;
       }
       if (item.kind === "path") {
@@ -436,7 +470,7 @@ export default class KeepNewProject extends View {
           this.error = t("newProject.pathNotFound", { path: expanded || item.path });
           return;
         }
-        this.finishAdd({ folder: chk.canonical || chk.expanded || expanded, machine: targetMachine });
+        await this.finishAdd({ folder: chk.canonical || chk.expanded || expanded, machine: targetMachine });
         return;
       }
       if (item.kind === "clone") {
@@ -470,7 +504,7 @@ export default class KeepNewProject extends View {
           }
           return;
         }
-        this.finishAdd({ folder: res.folder, name: item.repoName, machine: targetMachine });
+        await this.finishAdd({ folder: res.folder, name: item.repoName, machine: targetMachine });
       }
     } finally {
       this._submitting = false;
@@ -536,6 +570,22 @@ export default class KeepNewProject extends View {
     const items = this.getItems();
     const safeIdx = items.length > 0 ? Math.max(0, Math.min(this.selectedIdx, items.length - 1)) : -1;
     const noMatches = items.length === 0;
+    const existingUnified = getUnifiedProjects().filter((up) => !up.isScratch);
+    const activeItem = safeIdx >= 0 ? items[safeIdx] : null;
+    const activeRawPath = activeItem ? (activeItem.kind === "clone" ? activeItem.destPath : activeItem.path) : "";
+    const activeNormPath = normalizeFolderPath(activeRawPath || "");
+    const selectedAlreadyBound = Boolean(
+      activeNormPath &&
+        existingUnified.some((up) =>
+          up.bindings.some(
+            (b) => (b.machine ?? null) === (this.machine ?? null) && normalizeFolderPath(b.folder) === activeNormPath
+          )
+        )
+    );
+    const curHealth = getMachineHealth(this.machine);
+    const machineNotice = !curHealth.online
+      ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
+      : this.fallbackNotice;
     const pickLabel =
       !this.machine && isMacPlatform()
         ? t("newProject.finderBtn")
@@ -566,10 +616,12 @@ export default class KeepNewProject extends View {
         } else if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified && items.length > 0) {
           c2?.stop_propagation?.();
           this.selectedIdx = (safeIdx + 1) % items.length;
+          this.listScroll?.scroll_to_item?.(this.selectedIdx);
           c2.notify();
         } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified && items.length > 0) {
           c2?.stop_propagation?.();
           this.selectedIdx = (safeIdx - 1 + items.length) % items.length;
+          this.listScroll?.scroll_to_item?.(this.selectedIdx);
           c2.notify();
         } else if (nk.key === "enter" && nk.unmodified) {
           c2?.stop_propagation?.();
@@ -601,9 +653,12 @@ export default class KeepNewProject extends View {
                 .children(
                   machineOpts.map((m) => {
                     const on = (this.machine ?? null) === m.name;
-                    const isOnline =
-                      (m.state === "connected" || m.layout === "ready") &&
-                      (!m.daemonState || m.daemonState === "connected");
+                    const h = getMachineHealth(m.name);
+                    const dotColor = h.online
+                      ? c.done
+                      : h.state === "not_installed" || h.state === "mismatch"
+                        ? c.error
+                        : c.blocked;
                     const icon = m.name ? "server" : "monitor";
                     return h_flex()
                       .id(`np-m-${m.name || "local"}`)
@@ -630,17 +685,9 @@ export default class KeepNewProject extends View {
                           .text_size(UI.fsControl)
                           .font_medium()
                           .text_color(on ? c.fg : c.muted)
-                          .child(m.name ? `@${m.name}` : m.label)
+                          .child(formatHostLabel(m.name))
                       )
-                      .when(Boolean(m.name), (el) =>
-                        el.child(
-                          div()
-                            .w(5)
-                            .h(5)
-                            .rounded_full()
-                            .bg(isOnline ? c.done : c.blocked)
-                        )
-                      );
+                      .when(Boolean(m.name), (el) => el.child(div().w(5).h(5).rounded_full().bg(dotColor)));
                   })
                 )
                 .child(
@@ -722,7 +769,7 @@ export default class KeepNewProject extends View {
           })
         )
         // 3. Borderless Zebra Repo / Action List
-        .when(Boolean(this.fallbackNotice), (el) =>
+        .when(Boolean(machineNotice), (el) =>
           el.child(
             h_flex()
               .id("np-offline-fallback")
@@ -734,11 +781,13 @@ export default class KeepNewProject extends View {
               .bg(c.blockedSurface)
               .items_center()
               .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
-              .child(flexTruncateText(this.fallbackNotice!, { size: UI.fsMeta, color: c.blocked }))
+              .child(flexTruncateText(machineNotice!, { size: UI.fsMeta, color: c.blocked }))
           )
         )
         .child(
           v_flex()
+            .id("np-list")
+            .track_scroll(this.listScroll!)
             .flex_1()
             .min_h(0)
             .overflow_y_scrollbar()
@@ -755,20 +804,36 @@ export default class KeepNewProject extends View {
               items.map((item, i) => {
                 const on = i === safeIdx;
                 const badgeTxt = item.kind === "repo" ? item.branch : item.badge;
-                const existingProjects = getAllProjects();
                 const rawItemPath = item.kind === "clone" ? item.destPath : item.path;
                 const normItemPath = normalizeFolderPath(rawItemPath || "");
                 const alreadyBound = Boolean(
                   normItemPath &&
-                    existingProjects.some(
-                      (ep) =>
-                        (ep.machine ?? null) === (this.machine ?? null) &&
-                        normalizeFolderPath(ep.folder) === normItemPath
+                    existingUnified.some((up) =>
+                      up.bindings.some(
+                        (b) =>
+                          (b.machine ?? null) === (this.machine ?? null) &&
+                          normalizeFolderPath(b.folder) === normItemPath
+                      )
                     )
                 );
+                const itemRepoId = item.kind === "repo" ? item.repoIdentity || null : null;
+                const itemCloneKey =
+                  item.kind === "clone" ? parseGitCloneUrl(item.url)?.url?.toLowerCase() || null : null;
                 const repoLinkMatch =
-                  !alreadyBound && item.kind === "repo"
-                    ? existingProjects.find((ep) => !ep.isScratch && ep.name && ep.name === item.name) || null
+                  !alreadyBound && (item.kind === "repo" || item.kind === "clone")
+                    ? (itemRepoId
+                        ? existingUnified.find((up) => up.repoIdentity && up.repoIdentity === itemRepoId)
+                        : null) ||
+                      (itemCloneKey
+                        ? existingUnified.find(
+                            (up) =>
+                              up.remote?.url && parseGitCloneUrl(up.remote.url)?.url?.toLowerCase() === itemCloneKey
+                          )
+                        : null) ||
+                      existingUnified.find(
+                        (up) => up.name && up.name === (item.kind === "clone" ? item.repoName : item.name)
+                      ) ||
+                      null
                     : null;
                 const linkBadge = alreadyBound
                   ? t("newProject.addedLabel")
@@ -945,7 +1010,11 @@ export default class KeepNewProject extends View {
             .child(
               zedBtn(c, {
                 id: "np-submit",
-                label: this._submitting ? t("newProject.cloning") : `+ ${t("newProject.addBtn")}`,
+                label: selectedAlreadyBound
+                  ? t("projectHome.openTip")
+                  : this._submitting
+                    ? t("newProject.cloning")
+                    : `+ ${t("newProject.addBtn")}`,
                 kbd: this._submitting ? null : "↵",
                 variant: "primary",
                 flush: true,

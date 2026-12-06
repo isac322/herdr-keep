@@ -12,6 +12,7 @@ import {
   hostAlertStatus,
   renderAgentIcon,
   showSubAgent,
+  closeProjectHome,
   zedBtn,
 } from "../../src/keep_core.ts";
 import type { SessionToast, SessionToastStatus } from "../../src/keep_core.ts";
@@ -148,12 +149,16 @@ export default class KeepToast extends View {
         const terminal = actionTerminal(p);
         if (p.keep?.subAgent && p.action?.name === "terminal.show" && terminal) {
           if (terminals().some((tm) => tm.address === terminal && tm.state !== "finished")) {
+            closeProjectHome({ restorePrev: false });
             run("tab.select", { id: p.keep.tabId });
             showSubAgent(p.keep.tabId, terminal);
           } else {
             notify({ title: t("toast.sessionEnded"), body: t("toast.sessionEndedBody"), level: "info" });
           }
         } else if (p.action?.name) {
+          if (p.action.name === "tab.select" || p.action.name === "terminal.show") {
+            closeProjectHome({ restorePrev: false });
+          }
           run(p.action.name, p.action.args ?? {});
         }
         if (p?.overlay) closeOverlay(p.overlay);

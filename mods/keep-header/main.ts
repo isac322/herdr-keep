@@ -48,6 +48,9 @@ import {
   closeProjectHome,
   isProjectHomeOpen,
   findUnifiedProjectByKey,
+  getUnifiedProjects,
+  bindingPrefKey,
+  canonicalComparePath,
   getRememberedRightPanelTab,
   capturePopupTriggerPress,
   toggleAnchoredPopup,
@@ -164,7 +167,32 @@ export default class KeepHeader extends View {
           } else if (cmd === "reconnect_daemon") {
             checkPendingDaemonReconnect();
             cCmd.notify();
+          } else if (cmd === "open_project_home") {
+            const stNow = getState();
+            if (isProjectHomeOpen(stNow)) {
+              closeProjectHome();
+            } else {
+              const curTabId = focused()?.tab || null;
+              const allSp = spaces();
+              const curSp =
+                allSp.find((x) => x.id === focused()?.space) ||
+                allSp.find((x) => x.tabs?.some((tb) => tb.id === curTabId)) ||
+                null;
+              const gi = curSp
+                ? stNow.gitCache?.[`${curSp.machine || "local"}::${curSp.folder}`] || stNow.gitCache?.[curSp.folder]
+                : null;
+              const eff = curSp
+                ? resolveEffectiveProject(curSp, gi, getSettings().sidebarProjectGroupingMode || "repository")
+                : null;
+              const uProj =
+                eff && !eff.isScratch
+                  ? findUnifiedProjectByKey(eff.key, stNow, allSp, getSettings())
+                  : getUnifiedProjects(stNow, allSp, getSettings()).find((p) => !p.isScratch) || null;
+              if (uProj) openProjectHome(uProj.projectId, { prevTabId: curTabId });
+            }
+            cCmd.notify();
           } else {
+            if (isProjectHomeOpen(getState())) continue;
             const curTab =
               focused()?.tab ||
               spaces()
@@ -398,13 +426,20 @@ export default class KeepHeader extends View {
           const prevFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
           sweepUiFlightHints();
           const currentTab = focused()?.tab;
-          if (!chromeRes?.suppressMarkSeen && currentTab && currentTab === f?.tab && hostWindow()?.active !== false) {
+          const homeOpenNow = isProjectHomeOpen(st);
+          if (
+            !homeOpenNow &&
+            !chromeRes?.suppressMarkSeen &&
+            currentTab &&
+            currentTab === f?.tab &&
+            hostWindow()?.active !== false
+          ) {
             markTabSeen(currentTab);
           }
           // Only the host's real focus counts: `tab.active` is per workspace, so a hidden
           // workspace's selected tab is not being looked at. While focus is in transition,
           // treat every tab as unfocused so baselines keep up.
-          dismissWokeOnNewTurn(chromeRes?.suppressMarkSeen ? null : f?.tab || null);
+          dismissWokeOnNewTurn(homeOpenNow || chromeRes?.suppressMarkSeen ? null : f?.tab || null);
           const nextRev = Number(shared("keep.stateRev")) || 0;
           const nextOutbox = JSON.stringify(shared("keep.rpcOutbox") || []);
           const nextFlight = JSON.stringify(shared("keep.rpcActionFlight") || []);
@@ -472,15 +507,25 @@ export default class KeepHeader extends View {
       const prevMeta = prevTabId ? st.threads?.[prevTabId] : null;
       const prevTabObj = prevTabId ? allSpaces.flatMap((x) => x.tabs || []).find((tb) => tb.id === prevTabId) : null;
       const backLabel = prevMeta?.title || prevTabObj?.name || t("projectHome.backToThread");
-      const hasBackTarget = Boolean(prevTabId && (prevTabObj || prevMeta));
+      const hasBackTarget = Boolean(prevTabId && prevTabObj);
+      const seenPrUrls = new Set<string>();
       const projPrCount = homeProj
-        ? Object.values(st.prCache || {}).filter(
-            (pr) =>
-              pr &&
-              !pr.none &&
-              String(pr.state || "").toUpperCase() === "OPEN" &&
-              homeProj.bindings.some((b) => b.root && pr.root === b.root)
-          ).length
+        ? Object.values(st.prCache || {}).filter((pr) => {
+            if (!pr || pr.none || String(pr.state || "").toUpperCase() !== "OPEN") return false;
+            const prM = pr.machine ?? null;
+            const prRoot = pr.root ? canonicalComparePath(pr.root, prM) : "";
+            const matchesBinding = homeProj.bindings.some(
+              (b) => (b.machine ?? null) === prM && b.root && prRoot === canonicalComparePath(b.root, prM)
+            );
+            if (!matchesBinding) return false;
+            const urlKey = String(pr.url || pr.number || "")
+              .trim()
+              .replace(/\/+$/, "")
+              .toLowerCase();
+            if (!urlKey || seenPrUrls.has(urlKey)) return false;
+            seenPrUrls.add(urlKey);
+            return true;
+          }).length
         : 0;
       return h_flex()
         .id("keep-header-root")
@@ -499,6 +544,7 @@ export default class KeepHeader extends View {
             .items_center()
             .flex_1()
             .min_w(0)
+            .overflow_hidden()
             .when(sideHidden, (el) =>
               el.child(
                 zedIconBtn(c, {
@@ -512,14 +558,21 @@ export default class KeepHeader extends View {
             )
             .when(hasBackTarget, (el) =>
               el.child(
-                zedBtn(c, {
-                  id: "ph-back-btn",
-                  label: backLabel,
-                  icon: "chevron-left",
-                  variant: "ghost",
-                  size: "xs",
-                  onClick: () => closeProjectHome(),
-                })
+                h_flex()
+                  .flex_initial()
+                  .min_w(0)
+                  .max_w(compactXs ? 140 : compactSm ? 200 : 280)
+                  .overflow_hidden()
+                  .child(
+                    zedBtn(c, {
+                      id: "ph-back-btn",
+                      label: backLabel,
+                      icon: "chevron-left",
+                      variant: "ghost",
+                      size: "xs",
+                      onClick: () => closeProjectHome(),
+                    })
+                  )
               )
             )
         )
@@ -528,46 +581,34 @@ export default class KeepHeader extends View {
             .flex_none()
             .gap(6)
             .items_center()
-            .when(Boolean(homeProj?.remote?.slug), (el) =>
+            .when(!compactXs && Boolean(homeProj?.remote?.slug), (el) =>
               el.child(
-                h_flex()
-                  .id("ph-remote-link")
-                  .h(26)
-                  .px(6)
-                  .gap(4)
-                  .items_center()
-                  .cursor_pointer()
-                  .hover((sh) => sh.bg(c.hover))
-                  .on_click((_e, c2) => {
+                zedBtn(c, {
+                  id: "ph-remote-link",
+                  label: homeProj!.remote!.slug,
+                  icon: "external-link",
+                  variant: "ghost",
+                  size: "xs",
+                  onClick: (_e, c2) => {
+                    c2?.stop_propagation?.();
                     if (homeProj?.remote?.url) openExternalUrl(homeProj.remote.url, c2);
-                  })
-                  .child(
-                    flexTruncateText(homeProj!.remote!.slug, {
-                      size: 11.5,
-                      color: c.dim,
-                      maxW: 190,
-                    })
-                  )
-                  .child(svg(I("external-link")).w(10).h(10).flex_none().text_color(c.dim))
+                  },
+                })
               )
             )
-            .when(projPrCount > 0, (el) =>
+            .when(!compactXs && projPrCount > 0, (el) =>
               el.child(
-                h_flex()
-                  .id("ph-hdr-prs")
-                  .h(26)
-                  .px(6)
-                  .gap(4)
-                  .items_center()
-                  .cursor_pointer()
-                  .hover((sh) => sh.bg(c.hover))
-                  .on_click(() => openPrsDialog())
-                  .child(
-                    div()
-                      .text_size(11.5)
-                      .text_color(c.dim)
-                      .child(t("projectHome.openPrsCount", { n: projPrCount }))
-                  )
+                zedBtn(c, {
+                  id: "ph-hdr-prs",
+                  label: t("projectHome.openPrsCount", { n: projPrCount }),
+                  icon: "git-pull-request",
+                  variant: "ghost",
+                  size: "xs",
+                  onClick: (_e, c2) => {
+                    c2?.stop_propagation?.();
+                    openPrsDialog({ projectId: homeProj?.projectId || null });
+                  },
+                })
               )
             )
             .when(Boolean(w?.buttons), (el) => el.child(this.winControls(c, w)!))
@@ -687,47 +728,55 @@ export default class KeepHeader extends View {
               el.child(zedPill(c, { label: sp.machine!, icon: "server", tone: "accent" }))
             )
             .child(
-              h_flex()
-                .id("hdr-project-crumb")
-                .when(!compactSm, (el) => el.flex_none())
-                .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 30 : 64))
-                .overflow_hidden()
-                .h(32)
-                .gap(compactXs ? 4 : 7)
-                .items_center()
-                .px(compactXs ? 4 : 8)
-                .cursor_pointer()
-                .hover((sh) => sh.bg(c.hover))
-                .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
-                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                .on_click(() => {
-                  if (proj.isScratch) {
-                    openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
-                  } else {
-                    openProjectHome(proj.persistedKey || proj.key, { prevTabId: tab.id });
-                  }
-                })
-                .child(
-                  renderProjectIcon(proj.name, {
-                    isScratch: Boolean(proj.isScratch),
-                    size: 17,
-                    c,
-                    color: proj.color,
-                    faviconPath: proj.faviconPath,
+              (() => {
+                const crumbProj = !proj.isScratch
+                  ? findUnifiedProjectByKey(proj.persistedKey || proj.key, st, allSpaces, s)
+                  : null;
+                const crumbName = proj.isScratch
+                  ? t("common.noProject")
+                  : crumbProj?.name || proj.name || sp.name || t("common.project");
+                return h_flex()
+                  .id("hdr-project-crumb")
+                  .when(!compactSm, (el) => el.flex_none())
+                  .when(compactSm, (el) => el.flex_initial().min_w(compactXs ? 30 : 64))
+                  .overflow_hidden()
+                  .h(32)
+                  .gap(compactXs ? 4 : 7)
+                  .items_center()
+                  .px(compactXs ? 4 : 8)
+                  .cursor_pointer()
+                  .hover((sh) => sh.bg(c.hover))
+                  .tooltip(proj.isScratch ? t("header.newThreadScratchTip") : t("projectHome.openTip"))
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .on_click(() => {
+                    if (proj.isScratch) {
+                      openNewThreadDialog({ isScratch: true, machine: sp.machine ?? null });
+                    } else {
+                      openProjectHome(crumbProj?.projectId || proj.persistedKey || proj.key, {
+                        bindingKey: bindingPrefKey(sp.machine ?? null, proj.root || proj.folder),
+                        prevTabId: tab.id,
+                      });
+                    }
                   })
-                )
-                .when(!compactXs, (el) => el.child(renderAgentIcon(info.agent, 17, { c })))
-                .child(
-                  flexTruncateText(
-                    proj.isScratch ? t("common.noProject") : proj.name || sp.name || t("common.project"),
-                    {
+                  .child(
+                    renderProjectIcon(crumbName, {
+                      isScratch: Boolean(proj.isScratch),
+                      size: 17,
+                      c,
+                      color: crumbProj?.color || proj.color,
+                      faviconPath: crumbProj?.faviconPath || proj.faviconPath,
+                    })
+                  )
+                  .when(!compactXs, (el) => el.child(renderAgentIcon(info.agent, 17, { c })))
+                  .child(
+                    flexTruncateText(crumbName, {
                       size: UI.fsBody,
                       color: c.muted,
                       flex: false,
                       maxW: compactXs ? 64 : compactSm ? 112 : 172,
-                    }
-                  )
-                )
+                    })
+                  );
+              })()
             )
             .child(div().flex_none().text_size(UI.fsBody).text_color(c.dim).child("/"))
             .when(isRenamingCur, (el) =>

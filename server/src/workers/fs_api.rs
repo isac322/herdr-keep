@@ -21,6 +21,19 @@ const MAX_SCAN_ENTRIES: usize = 20_000;
 const SCAN_BUDGET_MS: u64 = 1200;
 const GIT_BUDGET_MS: u64 = 300;
 
+struct DiscoveredRepoMeta {
+    name: String,
+    branch: String,
+    mtime_ms: u64,
+    remote_info: Option<(String, String)>,
+}
+
+struct LinkedWorktreeEntry {
+    path: String,
+    branch: Option<String>,
+    detached: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirEntryItem {
@@ -61,6 +74,10 @@ pub struct RepoDiscoveryItem {
     pub name: String,
     pub branch: String,
     pub mtime_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_slug: Option<String>,
 }
 
 fn is_entry_dir(ent: &fs::DirEntry) -> bool {
@@ -441,7 +458,7 @@ pub fn discover_repos_with_warnings(
     let mut visited_count = 0usize;
     let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut root_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut found: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
+    let mut found: BTreeMap<String, DiscoveredRepoMeta> = BTreeMap::new();
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_warnings: BTreeSet<String> = BTreeSet::new();
@@ -488,10 +505,16 @@ pub fn discover_repos_with_warnings(
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| disp.clone());
                     let branch = read_git_branch(&dot_git);
+                    let remote_info = read_git_repo_identity_from_dot_git(&dot_git);
                     let mtime = modified_ms(&dot_git.join("index"))
                         .max(modified_ms(&dot_git.join("HEAD")))
                         .max(modified_ms(&dir));
-                    found.entry(disp).or_insert((name, branch, mtime));
+                    found.entry(disp).or_insert(DiscoveredRepoMeta {
+                        name,
+                        branch,
+                        mtime_ms: mtime,
+                        remote_info,
+                    });
                 }
                 continue;
             }
@@ -533,18 +556,24 @@ pub fn discover_repos_with_warnings(
 
     let mut rows: Vec<RepoDiscoveryItem> = found
         .into_iter()
-        .map(|(p, (name, branch, mtime_ms))| {
+        .map(|(p, meta)| {
             let display_path = if !home_prefix.is_empty() && p.starts_with(&home_prefix) {
                 format!("~/{}", &p[home_prefix.len()..])
             } else {
                 p.clone()
             };
+            let (repo_identity, remote_slug) = match meta.remote_info {
+                Some((id, slug)) => (Some(id), Some(slug)),
+                None => (None, None),
+            };
             RepoDiscoveryItem {
                 path: p,
                 display_path,
-                name,
-                branch,
-                mtime_ms,
+                name: meta.name,
+                branch: meta.branch,
+                mtime_ms: meta.mtime_ms,
+                repo_identity,
+                remote_slug,
             }
         })
         .collect();
@@ -942,48 +971,99 @@ pub fn probe_agents() -> Value {
     })
 }
 
-fn git_worktree_list_checked_out(repo_dir: &Path) -> BTreeMap<String, String> {
+fn git_worktree_list_details(
+    repo_dir: &Path,
+    main_root: &Path,
+) -> (BTreeMap<String, String>, Vec<LinkedWorktreeEntry>) {
     let mut out_map = BTreeMap::new();
+    let mut linked = Vec::new();
     let Ok(out) = run_git_blocking(
         Some(repo_dir),
         &["worktree", "list", "--porcelain"],
         Duration::from_secs(10),
     ) else {
-        return out_map;
+        return (out_map, linked);
     };
+    let canon_main = clean_display_path(&canonical_path(main_root));
+    let raw_main = clean_display_path(main_root);
     let text = String::from_utf8_lossy(&out.stdout);
     let mut cur_path = String::new();
     let mut cur_branch = String::new();
+    let mut cur_detached = false;
     let mut prunable = false;
 
     let flush = |path: &mut String,
                  branch: &mut String,
+                 detached: &mut bool,
                  prun: &mut bool,
-                 dst: &mut BTreeMap<String, String>| {
-        if !*prun && !path.is_empty() && !branch.is_empty() {
-            dst.insert(branch.clone(), path.clone());
+                 dst_map: &mut BTreeMap<String, String>,
+                 dst_linked: &mut Vec<LinkedWorktreeEntry>| {
+        if !*prun && !path.is_empty() {
+            if !branch.is_empty() {
+                dst_map.insert(branch.clone(), path.clone());
+            }
+            let wt_canon = clean_display_path(&canonical_path(Path::new(path.as_str())));
+            let is_main_checkout = wt_canon == canon_main || path.as_str() == raw_main;
+            if !is_main_checkout {
+                let short_branch = if branch.is_empty() {
+                    None
+                } else {
+                    Some(
+                        branch
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(branch)
+                            .to_string(),
+                    )
+                };
+                dst_linked.push(LinkedWorktreeEntry {
+                    path: path.clone(),
+                    branch: short_branch,
+                    detached: *detached || branch.is_empty(),
+                });
+            }
         }
         path.clear();
         branch.clear();
+        *detached = false;
         *prun = false;
     };
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
-            flush(&mut cur_path, &mut cur_branch, &mut prunable, &mut out_map);
+            flush(
+                &mut cur_path,
+                &mut cur_branch,
+                &mut cur_detached,
+                &mut prunable,
+                &mut out_map,
+                &mut linked,
+            );
             continue;
         }
         if let Some(p) = line.strip_prefix("worktree ") {
             cur_path = p.trim().to_string();
         } else if let Some(b) = line.strip_prefix("branch ") {
             cur_branch = b.trim().to_string();
+        } else if line == "detached" {
+            cur_detached = true;
         } else if line == "prunable" || line.starts_with("prunable ") {
             prunable = true;
         }
     }
-    flush(&mut cur_path, &mut cur_branch, &mut prunable, &mut out_map);
-    out_map
+    flush(
+        &mut cur_path,
+        &mut cur_branch,
+        &mut cur_detached,
+        &mut prunable,
+        &mut out_map,
+        &mut linked,
+    );
+    (out_map, linked)
+}
+
+fn git_worktree_list_checked_out(repo_dir: &Path) -> BTreeMap<String, String> {
+    git_worktree_list_details(repo_dir, repo_dir).0
 }
 
 fn resolve_main_repo_root(target: &Path) -> Result<(String, bool), String> {
@@ -1093,7 +1173,12 @@ fn split_remote_host_and_path(raw_url: &str) -> Option<(String, String)> {
             .rsplit_once('@')
             .map(|(_, r)| r)
             .unwrap_or(authority);
-        let clean_host = strip_default_port(Some(scheme.as_str()), without_auth);
+        let mut clean_host = strip_default_port(Some(scheme.as_str()), without_auth);
+        if matches!(scheme.as_str(), "ssh" | "git+ssh")
+            && clean_host.eq_ignore_ascii_case("ssh.github.com:443")
+        {
+            clean_host = "github.com".to_string();
+        }
         (clean_host, p)
     } else if !trimmed.starts_with('/') && !trimmed.starts_with('.') {
         let without_auth = trimmed.split_once('@').map(|(_, r)| r).unwrap_or(trimmed);
@@ -1121,6 +1206,38 @@ fn split_remote_host_and_path(raw_url: &str) -> Option<(String, String)> {
         return None;
     }
     Some((host, clean_path.to_string()))
+}
+
+fn read_git_repo_identity_from_dot_git(dot_git: &Path) -> Option<(String, String)> {
+    let cfg = fs::read_to_string(dot_git.join("config")).ok()?;
+    let mut section = String::new();
+    let mut upstream_url: Option<String> = None;
+    let mut origin_url: Option<String> = None;
+    for raw in cfg.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("url") {
+                let url = v.trim().trim_matches('"').to_string();
+                if section == "remote \"upstream\"" && upstream_url.is_none() {
+                    upstream_url = Some(url);
+                } else if section == "remote \"origin\"" && origin_url.is_none() {
+                    origin_url = Some(url);
+                }
+            }
+        }
+    }
+    let meta = upstream_url
+        .as_deref()
+        .and_then(normalize_repo_remote)
+        .or_else(|| origin_url.as_deref().and_then(normalize_repo_remote))?;
+    Some((meta.0, meta.2))
 }
 
 pub fn normalize_repo_remote(raw_url: &str) -> Option<(String, String, String, String)> {
@@ -1288,7 +1405,8 @@ pub fn list_branches(folder: &str) -> Value {
         });
     };
 
-    let checked_out = git_worktree_list_checked_out(Path::new(&repo_root));
+    let (checked_out, linked_worktrees) =
+        git_worktree_list_details(Path::new(&repo_root), Path::new(&repo_root));
     let mut branches: Vec<Value> = Vec::new();
     let mut current: Option<String> = None;
 
@@ -1356,13 +1474,13 @@ pub fn list_branches(folder: &str) -> Value {
     let remote_val = remote_meta
         .as_ref()
         .map(|(_, forge, slug, url)| json!({ "forge": forge, "slug": slug, "url": url }));
-    let worktrees: Vec<Value> = checked_out
-        .iter()
-        .map(|(full_ref, wt_path)| {
-            let short = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
+    let worktrees: Vec<Value> = linked_worktrees
+        .into_iter()
+        .map(|entry| {
             json!({
-                "path": wt_path,
-                "branch": short,
+                "path": entry.path,
+                "branch": entry.branch,
+                "detached": entry.detached,
             })
         })
         .collect();
@@ -2286,10 +2404,27 @@ mod tests {
             "remote-feature"
         );
 
-        // 5. Upstream default is prioritized over origin, new branches use --no-track, and git_fetch_prune works
+        // 5. Upstream default is prioritized over origin, new branches use --no-track, and linked worktrees exclude main checkout
         assert_eq!(br_list["defaultBranch"], json!("upstream/main"));
         assert_eq!(br_list["upstreamDefault"], json!("upstream/main"));
-        assert!(!br_list["worktrees"].as_array().unwrap().is_empty());
+        assert!(
+            br_list["worktrees"].as_array().unwrap().is_empty(),
+            "fresh repo with 0 linked worktrees must not list main checkout in worktrees"
+        );
+        let br_list_after_wt = list_branches(&repo.to_string_lossy());
+        assert!(
+            !br_list_after_wt["worktrees"].as_array().unwrap().is_empty(),
+            "linked worktrees appear once created, excluding main checkout"
+        );
+        assert!(
+            br_list_after_wt["worktrees"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w["path"].as_str()
+                    != Some(clean_display_path(&canonical_path(&repo)).as_str())),
+            "main repo checkout must stay excluded from linked worktrees"
+        );
 
         let wt_default = prepare_thread_workspace(
             &repo.to_string_lossy(),
@@ -2623,5 +2758,51 @@ mod tests {
             String::from_utf8_lossy(&br_head.stdout).trim(),
             "origin/topic"
         );
+    }
+
+    #[test]
+    fn ssh_github_443_detached_worktree_and_discovery_repo_identity() {
+        let ssh443 =
+            normalize_repo_remote("ssh://git@ssh.github.com:443/Acme/Web-App.git").unwrap();
+        assert_eq!(ssh443.0, "github.com/acme/web-app");
+        assert_eq!(ssh443.1, "github");
+
+        let tmp = TempDir::new().unwrap();
+        let parent = tmp.path().join("scan");
+        let repo = parent.join("app");
+        fs::create_dir_all(&repo).unwrap();
+        git_sync(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "1\n").unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-m", "init"]);
+        git_sync(
+            &repo,
+            &["remote", "add", "origin", "https://github.com/Acme/App.git"],
+        );
+
+        let items = discover_repos(10, &[parent.to_string_lossy().into_owned()]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].repo_identity.as_deref(),
+            Some("github.com/acme/app")
+        );
+        assert_eq!(items[0].remote_slug.as_deref(), Some("Acme/App"));
+
+        let det_wt = tmp.path().join("det-wt");
+        git_sync(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                det_wt.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let br = list_branches(&repo.to_string_lossy());
+        let wts = br["worktrees"].as_array().unwrap();
+        assert_eq!(wts.len(), 1);
+        assert_eq!(wts[0]["detached"], json!(true));
+        assert_eq!(wts[0]["branch"], Value::Null);
     }
 }

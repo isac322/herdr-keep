@@ -35,6 +35,10 @@ import {
   parentDir,
   listMachineFiles,
   readMachineFile,
+  getMachineHealth,
+  formatHostLabel,
+  renderHostPill,
+  openSettingsDialog,
   isWindowsDriveRoot,
   isWindowVisible,
   zedIconBtn,
@@ -581,6 +585,15 @@ export default class KeepFiles extends View {
     if (!this.cwd || !name || name.endsWith("/")) return;
     const reqCwd = this.cwd;
     const reqMachine = this.machine;
+    const offlineCheckMachine = reqMachine ?? this.activeLoc().on;
+    if (offlineCheckMachine) {
+      const mHealth = getMachineHealth(offlineCheckMachine);
+      if (mHealth.known && !mHealth.online) {
+        this.loadError = t("files.offlineNotice", { host: formatHostLabel(offlineCheckMachine) });
+        cx.notify();
+        return;
+      }
+    }
     const full = exactPath || childPath(reqCwd, name);
     this.selectedFile = name;
     this.releasePreview();
@@ -768,11 +781,8 @@ export default class KeepFiles extends View {
 
     const c = C();
     const cf = hostCodeFont();
-    const headerTitle = this.cwd
-      ? this.machine
-        ? `${this.machine}:${this.cwd}`
-        : `${this.cwd}`
-      : t("files.noWorkspace");
+    const effectiveMachine = this.machine ?? on ?? null;
+    const mHealth = getMachineHealth(effectiveMachine);
     const panelOut = getPanelAnim() !== "open";
     const hasPreview = Boolean(this.selectedFile);
     const previewName = this.selectedFile
@@ -805,7 +815,24 @@ export default class KeepFiles extends View {
               .items_center()
               .justify_between()
               .gap(8)
-              .child(flexTruncateText(headerTitle, { size: UI.fsSub, color: c.dim }))
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(6)
+                  .items_center()
+                  .when(Boolean(this.cwd || this.machine), (el) =>
+                    el.child(
+                      renderHostPill(c, {
+                        id: "files-host-pill",
+                        machine: this.machine,
+                        online: getMachineHealth(this.machine).online,
+                        showLocalIcon: true,
+                      })
+                    )
+                  )
+                  .child(flexTruncateText(this.cwd || t("files.noWorkspace"), { size: UI.fsSub, color: c.dim }))
+              )
               .child(
                 h_flex()
                   .flex_none()
@@ -844,7 +871,35 @@ export default class KeepFiles extends View {
                   )
               )
           )
-          // Error banner sits above virtual-list flex container so list & scrollbar keep their own bounds
+          // Offline / Error banners sit above virtual-list flex container so list & scrollbar keep their own bounds
+          .when(Boolean(effectiveMachine && mHealth.known && !mHealth.online), (el) =>
+            el.child(
+              h_flex()
+                .id("files-offline-notice")
+                .flex_none()
+                .w_full()
+                .px(14)
+                .py(10)
+                .gap(8)
+                .bg(c.blockedSurface)
+                .items_center()
+                .justify_between()
+                .child(
+                  flexTruncateText(t("files.offlineNotice", { host: formatHostLabel(effectiveMachine) }), {
+                    size: UI.fsControl,
+                    color: c.blocked,
+                  })
+                )
+                .child(
+                  zedBtn(c, {
+                    id: "files-open-machines",
+                    label: t("projectHome.openMachines"),
+                    size: "xs",
+                    onClick: () => openSettingsDialog({ tab: "machines" }),
+                  })
+                )
+            )
+          )
           .when(Boolean(this.loadError), (el) =>
             el.child(
               h_flex()

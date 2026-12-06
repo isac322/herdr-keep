@@ -2318,6 +2318,20 @@ impl Hub {
                 let seq = ev_opt
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                {
+                    let store_bg = Arc::clone(&self.store);
+                    let events_bg = self.events.clone();
+                    let git_pr_bg = Arc::clone(&self.git_pr);
+                    let cid_bg = core_id.clone();
+                    let folder_bg = rec.folder.clone();
+                    tokio::spawn(async move {
+                        let _ = git_pr_bg
+                            .refresh_git_info_detailed(
+                                &store_bg, &events_bg, &cid_bg, &folder_bg, false,
+                            )
+                            .await;
+                    });
+                }
                 Ok(json!({ "seq": seq, "project": rec }))
             }
             DomainRequest::ProjectRename { key, name, .. } => {
@@ -2737,7 +2751,8 @@ impl Hub {
                     if !desired.contains_key(&k) {
                         pstate.remove(&k);
                     } else if let Some(entry) = pstate.get_mut(&k) {
-                        entry.snapshot = None;
+                        // Preserve last-known snapshot while unreachable / needs_login so offline bindings stay visible.
+                        entry.generation = self.next_peer_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     }
                 }
             }
@@ -2782,7 +2797,6 @@ impl Hub {
                     let mut pstate = self.peers_state.write().await;
                     let entry = pstate.entry(cid.clone()).or_default();
                     entry.generation = generation;
-                    entry.snapshot = None;
                 }
                 let (req_tx, req_rx) = mpsc::channel(256);
                 let (stop_tx, stop_rx) = watch::channel(false);
@@ -7366,6 +7380,143 @@ mod tests {
                 .iter()
                 .any(|(m, p)| m == "terminal.kill" && p["terminal"] == json!("t-busy-child-2")),
             "secondary kill_children branch must refresh stale terminals even when doc_loaded=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_upsert_hydrates_git_cache_and_offline_peer_keeps_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("zero-space-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-c")
+                .arg("commit.gpgsign=false")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "{:?}", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        run_git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/hydrated.git",
+        ]);
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let hub = make_test_hub(
+            Arc::clone(&store),
+            CoreClient::new(tmp.path().join("no-core.sock")),
+            EventBus::new(16),
+            tmp.path(),
+        );
+        let codec = codec_for(2).unwrap();
+
+        let res = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectUpsert {
+                    target: TargetSpec::default(),
+                    folder: repo.to_string_lossy().into_owned(),
+                    name: Some("hydrated".into()),
+                    custom_name: Some(true),
+                    color: None,
+                    custom_color: None,
+                    allow_home_git: false,
+                },
+            )
+            .await
+            .expect("project upsert");
+        assert!(res["project"]["key"].is_string());
+
+        let mut hydrated_identity = None;
+        for _ in 0..40 {
+            let gc = store.list_git_cache().unwrap_or_default();
+            if let Some(id) = gc.values().find_map(|g| g.repo_identity.clone()) {
+                hydrated_identity = Some(id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            hydrated_identity.as_deref(),
+            Some("github.com/acme/hydrated")
+        );
+
+        // Verify offline/unreachable peer snapshot stays preserved in state.snapshot
+        {
+            let mut pstate = hub.peers_state.write().await;
+            let mut peer_snap = MachineStateSnapshot {
+                machine: Some("gpu-box".into()),
+                ..Default::default()
+            };
+            peer_snap.projects.insert(
+                "gpu-box::/srv/hydrated".into(),
+                crate::protocol::domain::ProjectRecord {
+                    key: "gpu-box::/srv/hydrated".into(),
+                    folder: "/srv/hydrated".into(),
+                    machine: Some("gpu-box".into()),
+                    name: "hydrated".into(),
+                    custom_name: true,
+                    color: None,
+                    custom_color: false,
+                    favicon_path: String::new(),
+                    favicon_checked_at: 0,
+                    sort_order: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                    archived_at: None,
+                },
+            );
+            pstate.insert(
+                "core-remote".into(),
+                PeerStateEntry {
+                    generation: 1,
+                    status: Some(PeerStatusInfo {
+                        core_id: "core-remote".into(),
+                        name: "gpu-box".into(),
+                        target: "gpu".into(),
+                        via: false,
+                        state: "unreachable".into(),
+                        daemon_version: None,
+                        protocol_version: None,
+                        protocol_mismatch: false,
+                        error_code: Some("unreachable".into()),
+                        message: None,
+                        head_seq: 1,
+                    }),
+                    snapshot: Some(Arc::new(peer_snap)),
+                    ..Default::default()
+                },
+            );
+        }
+        let full = match hub
+            .execute_local(
+                codec.as_ref(),
+                DomainRequest::StateSnapshot {
+                    target: TargetSpec::default(),
+                },
+            )
+            .await
+            .unwrap()
+        {
+            RpcResult::Raw(r) => serde_json::from_str::<Value>(r.get()).unwrap(),
+            RpcResult::Json(v) => v,
+        };
+        assert!(
+            full["machines"]["core-remote"]["projects"]["gpu-box::/srv/hydrated"].is_object(),
+            "unreachable peer project snapshot remains visible in aggregated snapshot"
         );
     }
 }

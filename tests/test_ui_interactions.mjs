@@ -2922,7 +2922,8 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
         const resolveRemApp = setDeferred("gpu-box::/srv/app");
         const remFrame0Txt = collectText(v24.render(cx24)).join("\n");
         assert.ok(
-          remFrame0Txt.includes("gpu-box:/srv/app") &&
+          remFrame0Txt.includes("@gpu-box") &&
+            remFrame0Txt.includes("/srv/app") &&
             remFrame0Txt.includes(core.t("diff.loading")) &&
             !remFrame0Txt.includes("local-app.ts") &&
             !remFrame0Txt.includes("+LOCAL_APP"),
@@ -12077,6 +12078,280 @@ assert.equal(
     if (savedDaemonSt === undefined) host.shared.delete("keep.daemonStatus");
     else host.shared.set("keep.daemonStatus", savedDaemonSt);
     core.updateSettings(savedSettings22);
+  }
+}
+
+// --- (23) Polish batch: keep-project-home keyboard/health/remote tracking, keep-settings, keep-prs, keep-details/diff/files & 0 leaks ---
+{
+  const savedSpaces = host.spaces;
+  const savedPanes = host.panes;
+  const savedFocused = host.focused;
+  const savedLayout = host.layout;
+  const savedPeers = host.shared.get("keep.daemonPeers");
+  const savedSettings = { ...core.getSettings() };
+  const savedState = core.getState();
+  const origWs = host.wsMockActive;
+  const origRpc = host.rpcHandler;
+
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    host.wsMockActive = true;
+    host.layout = {
+      id: "root",
+      options: { show_bar: { kind: "switch", default: true } },
+      children: [
+        { id: "header", hidden: false, content: { mod: "keep-header" } },
+        {
+          id: "work-content",
+          type: "stack",
+          active: "active-tab",
+          children: [{ id: "active-tab" }, { id: "project-home", content: { mod: "keep-project-home" } }],
+        },
+        {
+          id: "panel",
+          hidden: false,
+          children: [
+            {
+              id: "panel-body",
+              type: "stack",
+              active: "diff",
+              children: [{ id: "diff" }, { id: "files" }, { id: "details" }],
+            },
+          ],
+        },
+      ],
+    };
+    host.shared.set("keep.daemonPeers", [
+      { name: "gpu-box", core_id: "core-gpu", state: "needs_login", protocol_mismatch: false },
+    ]);
+    core.mutateState((d) => {
+      d.machines = [{ name: "gpu-box", target: "gpu-box" }];
+      d.projects = {
+        "local::/Users/tester/app": {
+          key: "local::/Users/tester/app",
+          name: "App",
+          folder: "/Users/tester/app",
+          machine: null,
+          persisted: true,
+        },
+        "gpu-box::/srv/app": {
+          key: "gpu-box::/srv/app",
+          name: "App",
+          folder: "/srv/app",
+          machine: "gpu-box",
+          persisted: true,
+        },
+      };
+      d.gitCache = {
+        "local::/Users/tester/app": {
+          isGit: true,
+          branch: "main",
+          root: "/Users/tester/app",
+          commonDir: "/Users/tester/app/.git",
+          repoIdentity: "github.com/acme/app",
+        },
+        "gpu-box::/srv/app": {
+          isGit: true,
+          branch: "gpu-dev",
+          root: "/srv/app",
+          commonDir: "/srv/app/.git",
+          repoIdentity: "github.com/acme/app",
+        },
+      };
+      d.threads = {
+        "gpu-box/tb-arch": {
+          id: "gpu-box/tb-arch",
+          title: "Archived GPU Thread",
+          archivedAt: Date.now() - 60000,
+          snapshot: { machine: "gpu-box", agent: "codex", cwd: "/srv/app" },
+        },
+      };
+    });
+    host.spaces = [
+      {
+        id: "sp-app",
+        name: "App",
+        folder: "/Users/tester/app",
+        machine: null,
+        active: true,
+        tabs: [{ id: "tb-app", active: true }],
+      },
+    ];
+    host.panes = [{ pane: "p-app", tab: "tb-app", terminal: "term-app", cwd: "/Users/tester/app" }];
+    host.focused = { space: "sp-app", tab: "tb-app", pane: "p-app" };
+
+    // 1. keep-project-home: Alt+W, agent popover + 1..6 shortcut, needs_login notice, >8 matching branches "+N more"
+    const appProj = core.findUnifiedProjectByKey("local::/Users/tester/app");
+    core.openProjectHome(appProj.projectId, { bindingKey: "gpu-box::/srv/app" });
+    const { view: phView, cx: phCx } = mountView("keep-project-home", {});
+    let phTree = phView.render(phCx);
+    assert.ok(
+      collectIds(phTree).includes("ph-offline-machines"),
+      "needs_login host shows Open Machines CTA in Project Home"
+    );
+    assert.equal(
+      findById(phTree, "ph-input-row")?.node?._meta?.props?.h,
+      34,
+      "needs_login notice preserves ph-input-row h=34"
+    );
+
+    // Switch back to online local binding, open agent popover and press "2" (Codex) and "Alt+W"
+    core.openProjectHome(appProj.projectId, { bindingKey: "local::/Users/tester/app" });
+    phView.branchCache["local::/Users/tester/app"] = {
+      branches: Array.from({ length: 26 }, (_, i) => ({
+        kind: "local",
+        name: `feat/b${i}`,
+        ref: `refs/heads/feat/b${i}`,
+      })),
+      worktrees: [],
+    };
+    core.setInputFocusTracked(phView.branchInput, false);
+    core.setInputFocusTracked(phView.titleInput, false);
+    phView.branchInput.set_value("feat/");
+    phView.popover = "agent";
+    phTree = phView.render(phCx);
+    const rootKd = phTree?._meta?.handlers?.keydown;
+    assert.equal(typeof rootKd, "function");
+    rootKd({ key: "2" }, phCx);
+    assert.equal(phView.agent, "codex", "Number key 2 switches agent even when agent popover is open");
+    const modeBefore = core.getRememberedWorktreeMode(null, "/Users/tester/app");
+    rootKd({ key: "w", modifiers: { alt: true } }, phCx);
+    assert.notEqual(
+      core.getRememberedWorktreeMode(null, "/Users/tester/app"),
+      modeBefore,
+      "Alt+W toggles worktree/local mode"
+    );
+    phTree = phView.render(phCx);
+    phTree._meta.handlers.keydown({ key: "w", modifiers: { alt: true } }, phCx);
+    assert.equal(core.getRememberedWorktreeMode(null, "/Users/tester/app"), modeBefore, "Alt+W toggles back");
+    core.setRememberedWorktreeMode(null, "/Users/tester/app", "worktree");
+    phView.popover = "base";
+    const moreBranchesTxt = collectText(phView.render(phCx)).join("\n");
+    assert.ok(moreBranchesTxt.includes("+2"), "Branch matcher shows +N more indicator when > 24 branches match");
+    phView.close?.();
+    core.closeProjectHome();
+
+    // 2. keep-settings: scope offline notice + local-prefs reset button + archived @host pill
+    const { view: setView, cx: setCx } = mountView("keep-settings", { tab: "general", overlay: "ov-set-23" });
+    clickElement(setView.render(setCx), "set-reset-remembered-btn");
+    setView.tab = "storage";
+    setView.targetMachine = "gpu-box";
+    const storageTree = setView.render(setCx);
+    assert.ok(
+      collectIds(storageTree).includes("set-scope-offline-notice"),
+      "Settings shows offline scope notice for known offline machine"
+    );
+    setView.tab = "archived";
+    const archTxt = collectText(setView.render(setCx)).join("\n");
+    assert.ok(
+      archTxt.includes("@gpu-box") && archTxt.includes(core.t("projectHome.offline")),
+      "Archived list labels remote host and offline pill"
+    );
+    setView.close?.();
+
+    // 3. keep-details, keep-diff, keep-files: Project Home row & offline host indicators on knownOffline peer
+    host.spaces[0].machine = "gpu-box";
+    host.spaces[0].folder = "/srv/app";
+    host.panes[0].cwd = "/srv/app";
+    host.panes[0].machine = "gpu-box";
+    host.layout.children.find((ch) => ch.id === "panel").hidden = false;
+
+    host.layout.children.find((ch) => ch.id === "panel").children[0].active = "details";
+    const { view: dtView, cx: dtCx } = mountView("keep-details", {});
+    const dtTree = dtView.render(dtCx);
+    assert.ok(collectIds(dtTree).includes("dt-open-ph"), "Details renders Project Home action row");
+    assert.ok(collectText(dtTree).join("\n").includes(core.t("details.offlineNote")), "Details notes offline host");
+    dtView.close?.();
+
+    host.layout.children.find((ch) => ch.id === "panel").children[0].active = "diff";
+    const { view: dfView, cx: dfCx } = mountView("keep-diff", {});
+    dfView.machine = "gpu-box";
+    dfView.cwd = "/srv/app";
+    const dfTree = dfView.render(dfCx);
+    assert.ok(
+      collectIds(dfTree).includes("diff-offline-notice"),
+      "Diff shows offline notice with Machines CTA for known offline host"
+    );
+    dfView.close?.();
+
+    host.layout.children.find((ch) => ch.id === "panel").children[0].active = "files";
+    const { view: flView, cx: flCx } = mountView("keep-files", {});
+    flView.machine = "gpu-box";
+    flView.cwd = "/srv/app";
+    const flTree = flView.render(flCx);
+    await flushAsync();
+    assert.ok(
+      collectIds(flTree).includes("files-offline-notice"),
+      "Files shows offline notice banner for known offline host"
+    );
+    await flView.openPreview("a.ts", flCx);
+    assert.ok(
+      flView.loadError && flView.selectedFile === null,
+      "Files openPreview refuses offline remote reads cleanly"
+    );
+    flView.close?.();
+
+    // 4. keep-prs: unique IDs when two repos share same PR #1 & repo-filtered Settle
+    host.spaces[0].machine = null;
+    host.spaces[0].folder = "/Users/tester/app";
+    host.rpcHandler = async () => ({
+      prs: [
+        {
+          number: 1,
+          title: "Repo One PR",
+          state: "OPEN",
+          url: "https://github.com/acme/one/pull/1",
+          headRefName: "feat/1",
+          updatedAt: new Date().toISOString(),
+          repoIdentity: "github.com/acme/one",
+        },
+        {
+          number: 1,
+          title: "Repo Two PR",
+          state: "OPEN",
+          url: "https://github.com/acme/two/pull/1",
+          headRefName: "feat/1",
+          updatedAt: new Date().toISOString(),
+          repoIdentity: "github.com/acme/two",
+        },
+      ],
+    });
+    const { view: prsView, cx: prsCx } = mountView("keep-prs", { projectId: appProj.projectId });
+    await flushAsync();
+    const prsTree = prsView.render(prsCx);
+    assert.ok(
+      collectIds(prsTree).includes("pr-open-0-1") && collectIds(prsTree).includes("pr-open-1-1"),
+      "Duplicate PR numbers across repos get unique element IDs"
+    );
+    prsView.close?.();
+
+    // 5. ScrollHandle clean release on keep-project-filter & keep-new-project & keep-new-thread
+    for (const modName of ["keep-project-filter", "keep-new-project", "keep-new-thread"]) {
+      const { view, cx } = mountView(modName, {});
+      view.render(cx);
+      view.close?.();
+    }
+
+    console.log(
+      "PASS (23): Project Home keyboard/health/branches, Settings scope/reset, Details/Diff/Files offline notices, PRs dedupe IDs & ScrollHandle release"
+    );
+  } finally {
+    core.closeProjectHome();
+    core.stopDaemonSync({ disconnect: true });
+    await core.releaseTransientRpcClient().catch(() => {});
+    host.wsMockActive = origWs;
+    host.rpcHandler = origRpc;
+    host.spaces = savedSpaces;
+    host.panes = savedPanes;
+    host.focused = savedFocused;
+    host.layout = savedLayout;
+    if (savedPeers === undefined) host.shared.delete("keep.daemonPeers");
+    else host.shared.set("keep.daemonPeers", savedPeers);
+    core.updateSettings(savedSettings);
+    core.mutateState((d) => {
+      Object.assign(d, savedState);
+    });
   }
 }
 

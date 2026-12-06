@@ -43,6 +43,8 @@ import {
   getUnifiedProjects,
   findUnifiedProjectByKey,
   openProjectHome,
+  formatBindingCountLabel,
+  formatHostLabel,
   isProjectCollapsedLocal,
   toggleCollapsedProjectKey,
   isShelfCollapsedLocal,
@@ -159,8 +161,14 @@ type SidebarProjectEntry = ProjectMeta & {
   spaceIds: any[];
   rows: ClassifiedThread[];
   totalThreads: number;
+  memberKeys?: string[];
+  hostCount?: number;
+  bindingCount?: number;
   bindings?: any[];
   isMultiMachine?: boolean;
+  isMultiHost?: boolean;
+  isMultiBinding?: boolean;
+  remote?: { forge: string; slug: string; url: string } | null;
 };
 
 type SidebarProjectGroup = SidebarProjectEntry & {
@@ -186,6 +194,7 @@ interface SidebarModelCache {
   hasBottomShelves: boolean;
   filterProject: SidebarProjectEntry | null;
   filterName: string;
+  resolvedFilterKey: string | null;
 }
 
 function isSectionCollapsed(
@@ -1653,6 +1662,11 @@ export default class KeepSidebar extends View {
                   .child(
                     flexTruncateText(item.title, { size: UI.fsControl, color: mode === "settled" ? c.muted : c.fg })
                   )
+                  .when(mode === "folder" && showHostInFolder && !item.machine, (el) =>
+                    el.child(
+                      svg(I("monitor")).w(11).h(11).flex_none().text_color(c.dim).tooltip(t("common.thisComputer"))
+                    )
+                  )
                   .when((mode !== "folder" || showHostInFolder) && Boolean(item.machine), (el) =>
                     el.child(zedPill(c, { label: item.machine!, size: "xs" }))
                   )
@@ -1762,7 +1776,9 @@ export default class KeepSidebar extends View {
 
     const c = C();
     const quiet = Boolean(s.uxQuietChrome);
-    const activeTabId = curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
+    const activeTabId = st.ui?.projectHomeKey
+      ? null
+      : curFocused?.tab || allSpaces.flatMap((sp) => sp.tabs || []).find((t) => t.active)?.id || null;
     const rawQuery = this.searchQuery || st.ui.searchQuery || "";
     const q = rawQuery.trim().toLowerCase();
     const projFilter = st.ui.projectFilter || null;
@@ -1840,8 +1856,14 @@ export default class KeepSidebar extends View {
           faviconPath: up.faviconPath,
           isScratch: up.isScratch,
           spaceIds: [...(up.spaceIds || [])],
+          memberKeys: [...(up.memberKeys || [up.projectId])],
+          hostCount: up.hostCount || 1,
+          bindingCount: up.bindingCount || up.bindings.length,
           bindings: up.bindings,
           isMultiMachine: up.bindings.length > 1,
+          isMultiHost: Boolean(up.isMultiHost),
+          isMultiBinding: Boolean(up.isMultiBinding),
+          remote: up.remote || null,
           updatedAt: up.updatedAt,
           createdAt: up.createdAt,
           rows: [],
@@ -1891,7 +1913,16 @@ export default class KeepSidebar extends View {
         if (m?.archivedAt != null && m.id && !isTabPendingDeletion(m.id)) archivedIds.add(m.id);
       }
       const archivedCount = archivedIds.size;
-      const openPrCount = Object.values(st.prCache || {}).filter((p) => p && !p.none && p.state === "OPEN").length;
+      const openPrUrls = new Set<string>();
+      for (const p of Object.values(st.prCache || {}) as any[]) {
+        if (!p || p.none || p.state !== "OPEN") continue;
+        const k = String(p.url || `${p.root || ""}#${p.number || ""}`)
+          .trim()
+          .replace(/\/+$/, "")
+          .toLowerCase();
+        if (k) openPrUrls.add(k);
+      }
+      const openPrCount = openPrUrls.size;
 
       const resolvedFilterKey =
         projFilter && projFilter !== SCRATCH_PROJECT_KEY
@@ -1943,13 +1974,16 @@ export default class KeepSidebar extends View {
 
       const searchMatches = q
         ? visible
-            .filter(
-              (i) =>
+            .filter((i) => {
+              const hostStr = formatHostLabel(i.machine ?? null).toLowerCase();
+              return (
                 i.title.toLowerCase().includes(q) ||
                 (i.projectName || "").toLowerCase().includes(q) ||
                 (i.branch || "").toLowerCase().includes(q) ||
-                (i.agent.name || "").toLowerCase().includes(q)
-            )
+                (i.agent.name || "").toLowerCase().includes(q) ||
+                hostStr.includes(q)
+              );
+            })
             .sort((a, b) => b[sortBy] - a[sortBy])
         : [];
 
@@ -1996,6 +2030,7 @@ export default class KeepSidebar extends View {
         hasBottomShelves,
         filterProject,
         filterName,
+        resolvedFilterKey,
       };
       this._modelCache = model;
     }
@@ -2018,6 +2053,7 @@ export default class KeepSidebar extends View {
       hasBottomShelves,
       filterProject,
       filterName,
+      resolvedFilterKey,
     } = model;
     this._lastSearchFirstMatch = searchMatches[0] || null;
     const activeWorkingItems = [...workingRows, ...attnRows, ...pinnedRows, ...activeRows].filter(
@@ -2080,6 +2116,69 @@ export default class KeepSidebar extends View {
     };
 
     if (q.length > 0) {
+      const matchingProjs = projectList.filter((p) => {
+        if (p.isScratch) return false;
+        const nameMatch = (p.name || "").toLowerCase().includes(q);
+        const remoteMatch = (p.remote?.slug || "").toLowerCase().includes(q);
+        const hostMatch = (p.bindings || []).some((b: any) =>
+          formatHostLabel(b?.machine ?? null)
+            .toLowerCase()
+            .includes(q)
+        );
+        return nameMatch || remoteMatch || hostMatch;
+      });
+      if (matchingProjs.length > 0) {
+        topFlowNodes.push(
+          div()
+            .w_full()
+            .h(28)
+            .px(12)
+            .bg(c.raised)
+            .flex()
+            .items_center()
+            .text_size(UI.fsMeta)
+            .font_semibold()
+            .text_color(c.dim)
+            .child(t("sidebar.projectsSection"))
+        );
+        topCursorY += 28;
+        for (const mp of matchingProjs.slice(0, 6)) {
+          const countTxt = formatBindingCountLabel(mp.hostCount || 1, mp.bindingCount || 1);
+          topFlowNodes.push(
+            zedRailRow(c, {
+              id: `sb-search-proj-${mp.key}`,
+              h: 32,
+              px: 12,
+              gap: 8,
+              hoverBg: c.hover,
+              onClick: () => openProjectHome(mp.key),
+              child: h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(6)
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(7)
+                    .items_center()
+                    .child(
+                      renderProjectIcon(mp.name, {
+                        size: 15,
+                        c,
+                        color: mp.color,
+                        faviconPath: mp.faviconPath,
+                      })
+                    )
+                    .child(flexTruncateText(mp.name, { size: UI.fsControl, weight: "medium", color: c.fg }))
+                )
+                .when(Boolean(countTxt), (el) => el.child(zedPill(c, { label: countTxt, size: "xs" }))),
+            })
+          );
+          topCursorY += 32;
+        }
+      }
       topFlowNodes.push(
         div()
           .w_full()
@@ -2098,7 +2197,7 @@ export default class KeepSidebar extends View {
         topFlowNodes.push(this.cardRow(c, item, s, activeTabId, false, now));
         topCursorY += this.cardRowHeight(item, s);
       }
-      if (searchMatches.length === 0) {
+      if (searchMatches.length === 0 && matchingProjs.length === 0) {
         topFlowNodes.push(
           div()
             .px(14)
@@ -2127,10 +2226,17 @@ export default class KeepSidebar extends View {
         for (const pg of projectGroups) {
           const pSecKey = `proj:${pg.key}`;
           const col = secCollapsed(pSecKey);
-          const isHomeActive = Boolean(activeHomeKey && activeHomeKey === pg.key);
+          const isHomeActive = Boolean(
+            activeHomeKey &&
+              (activeHomeKey === pg.key ||
+                pg.memberKeys?.includes(activeHomeKey) ||
+                pg.bindings?.some((b: any) => b.bindingKey === activeHomeKey || b.projectKey === activeHomeKey))
+          );
+          const countTxt = !pg.isScratch ? formatBindingCountLabel(pg.hostCount || 1, pg.bindingCount || 1) : "";
           const pgMenuId = `pg-menu-${pg.key}`;
           const projMenuProps = {
             mode: "project",
+            projectId: pg.key,
             projectKey: pg.persistedKey || pg.key,
             allowRename: Boolean(pg.persistedKey),
             projectName: pg.name,
@@ -2224,7 +2330,8 @@ export default class KeepSidebar extends View {
                       color: c.fg,
                     })
                   )
-                  .when(!pg.isMultiMachine && Boolean(pg.machine), (e3) =>
+                  .when(Boolean(countTxt), (e3) => e3.child(zedPill(c, { label: countTxt, size: "xs" })))
+                  .when(!countTxt && !pg.isMultiMachine && Boolean(pg.machine), (e3) =>
                     e3.child(zedPill(c, { label: `@${pg.machine}`, size: "xs" }))
                   )
               )
@@ -2270,12 +2377,14 @@ export default class KeepSidebar extends View {
                         openNewThreadDialog(
                           pg.isScratch
                             ? { isScratch: true, machine: pg.machine ?? null }
-                            : {
-                                projectKey: pg.key,
-                                projectSpaceId: pg.spaceIds?.[0] || null,
-                                folder: pg.folder,
-                                machine: pg.machine ?? null,
-                              }
+                            : pg.isMultiBinding
+                              ? { projectKey: pg.key }
+                              : {
+                                  projectKey: pg.key,
+                                  projectSpaceId: pg.spaceIds?.[0] || null,
+                                  folder: pg.folder,
+                                  machine: pg.machine ?? null,
+                                }
                         ),
                     })
                   )
@@ -2284,9 +2393,7 @@ export default class KeepSidebar extends View {
           topCursorY += 36;
           if (!col) {
             for (const item of pg.rows) {
-              groupChildren.push(
-                this.slimRow(c, item, s, activeTabId, "folder", now, false, Boolean(pg.isMultiMachine))
-              );
+              groupChildren.push(this.slimRow(c, item, s, activeTabId, "folder", now, false, Boolean(pg.isMultiHost)));
               topCursorY += this.slimRowHeight(item, s, "folder");
             }
             if (pg.rows.length === 0) {
@@ -2326,6 +2433,44 @@ export default class KeepSidebar extends View {
       }
       for (const item of activeRows) {
         pushTopRow(item, this.cardRowHeight(item, s), "active");
+      }
+      if (resolvedFilterKey && pinnedRows.length === 0 && activeRows.length === 0 && attnRows.length === 0) {
+        pushTopHdr(
+          "empty-filtered",
+          76,
+          v_flex()
+            .id("sb-empty-filtered")
+            .w_full()
+            .px(14)
+            .py(12)
+            .gap(8)
+            .child(div().text_size(UI.fsSub).text_color(c.dim).child(t("sidebar.emptyFilteredTitle")))
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .when(Boolean(filterProject && !filterProject.isScratch), (el) =>
+                  el.child(
+                    zedBtn(c, {
+                      id: "sb-empty-open-home",
+                      label: t("projectHome.openTip"),
+                      size: "xs",
+                      variant: "primary",
+                      onClick: () => openProjectHome(filterProject!.key),
+                    })
+                  )
+                )
+                .child(
+                  zedBtn(c, {
+                    id: "sb-empty-clear-filter",
+                    label: t("sidebar.clearFilter"),
+                    size: "xs",
+                    variant: "ghost",
+                    onClick: () => setUi({ projectFilter: null }),
+                  })
+                )
+            )
+        );
       }
     }
 

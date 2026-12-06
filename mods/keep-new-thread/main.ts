@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
+import { v_flex, h_flex, InputState, ScrollHandle } from "gpui-base";
 import { props, closeOverlay, spaces, focused, knownAgents, home, checking } from "herdr";
 import type { SpaceInfo } from "herdr";
 import {
@@ -16,7 +16,11 @@ import {
   getUnifiedProjects,
   findUnifiedProjectByKey,
   getDefaultOnlineBinding,
-  isMachineOnline,
+  getMachineHealth,
+  formatHostLabel,
+  formatBindingLabel,
+  formatBindingCountLabel,
+  backfillGitCacheFromBranches,
   getRememberedLastAgent,
   getRememberedWorktreeMode,
   setRememberedWorktreeMode,
@@ -97,6 +101,7 @@ export default class KeepNewThread extends View {
   isGit!: boolean;
   searchInput!: InputState;
   branchInput!: InputState;
+  listScroll!: ScrollHandle | null;
   handle!: FocusHandle;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
@@ -110,6 +115,7 @@ export default class KeepNewThread extends View {
     }
     this._keepLayoutRequired = false;
     this._scope = createViewScope(this, cx);
+    this.listScroll = ScrollHandle.new();
     this._submitting = false;
     this._seedGen = 0;
     this._branchGen = 0;
@@ -187,6 +193,8 @@ export default class KeepNewThread extends View {
     this._scope = null;
     this.searchInput?.release();
     this.branchInput?.release();
+    this.listScroll?.release();
+    this.listScroll = null;
     this.handle?.release();
   }
 
@@ -406,6 +414,7 @@ export default class KeepNewThread extends View {
     if (stale()) return;
     this.branchesLoading = false;
     this.branches = Array.isArray(brRes?.branches) ? brRes.branches : [];
+    backfillGitCacheFromBranches(expanded, startMachine, this.branches);
     const upDef = brRes?.upstreamDefault || brRes?.defaultBranch || null;
     if (upDef) {
       this.defaultBranch = upDef;
@@ -548,6 +557,20 @@ export default class KeepNewThread extends View {
         : (matched?.machine ?? this.machine);
     const effFolder = isScr ? "" : activeBinding?.folder || matched?.folder || this.folder;
     const effSpaceId = isScr ? null : this.spaceId || activeBinding?.spaceIds?.[0] || matched?.spaceIds?.[0] || null;
+    const targetHealth = getMachineHealth(effMachine);
+    if (!targetHealth.online) {
+      this._submitting = false;
+      this.error =
+        targetHealth.state === "needs_login"
+          ? t("projectHome.needsLoginNotice", { host: formatHostLabel(effMachine) })
+          : targetHealth.state === "not_installed"
+            ? t("projectHome.notInstalledNotice", { host: formatHostLabel(effMachine) })
+            : targetHealth.state === "mismatch"
+              ? t("projectHome.mismatchNotice", { host: formatHostLabel(effMachine) })
+              : t("projectHome.offlineMachineNotice", { host: formatHostLabel(effMachine) });
+      cx?.notify?.();
+      return;
+    }
     const ov = props()?.overlay;
     try {
       const res = await createNewThread({
@@ -732,6 +755,7 @@ export default class KeepNewThread extends View {
                 .flex_1()
                 .min_h(0)
                 .overflow_y_scrollbar()
+                .track_scroll(this.listScroll!)
                 .p(0)
                 .gap(0)
                 .bg(c.popover)
@@ -770,12 +794,13 @@ export default class KeepNewThread extends View {
                     const branchTxt = gi?.isGit && gi?.branch ? gi.branch : null;
                     const multiHostEnv = machineOpts.length > 1;
                     const isMultiBindingRow = Boolean(!item.isScratch && item.bindings && item.bindings.length > 1);
+                    const bindingHostsCount = isMultiBindingRow
+                      ? new Set((item.bindings || []).map((b) => b.machine || "__local__")).size
+                      : 1;
                     const hostPillLabel = isMultiBindingRow
-                      ? t("newThread.hostsCount", { n: item.bindings!.length })
+                      ? formatBindingCountLabel(bindingHostsCount, item.bindings!.length)
                       : multiHostEnv && !item.isScratch
-                        ? rowMachine
-                          ? `@${rowMachine}`
-                          : t("newThread.modeLocalShort")
+                        ? formatHostLabel(rowMachine, { namedLocal: false })
                         : null;
                     const label = item.isScratch ? t("common.noProject") : item.name;
                     const rowBg = on ? c.selected : idx % 2 === 1 ? c.rowAlt : "#00000000";
@@ -996,9 +1021,9 @@ export default class KeepNewThread extends View {
                                         .text_color(c.muted)
                                     )
                                     .child(
-                                      flexTruncateText(this.machine ? `@${this.machine}` : t("common.thisComputer"), {
+                                      flexTruncateText(formatHostLabel(this.machine), {
                                         size: UI.fsMeta,
-                                        color: c.fg,
+                                        color: getMachineHealth(this.machine).online ? c.fg : c.blocked,
                                       })
                                     )
                                 )
@@ -1023,6 +1048,7 @@ export default class KeepNewThread extends View {
                                         .children(
                                           (selectedItem!.bindings || []).map((bd) => {
                                             const onB = bd.bindingKey === this.selectedBindingKey;
+                                            const bdOnline = getMachineHealth(bd.machine).online;
                                             return h_flex()
                                               .id(`nt-bd-${bd.bindingKey}`)
                                               .w_full()
@@ -1040,15 +1066,12 @@ export default class KeepNewThread extends View {
                                                 this.applyBindingForProject(selectedItem!.key, bd, c2)
                                               )
                                               .child(
-                                                flexTruncateText(
-                                                  bd.machine ? `@${bd.machine}` : t("common.thisComputer"),
-                                                  {
-                                                    size: UI.fsSub,
-                                                    color: bd.online ? c.fg : c.dim,
-                                                  }
-                                                )
+                                                flexTruncateText(formatBindingLabel(bd, selectedItem!.bindings || []), {
+                                                  size: UI.fsSub,
+                                                  color: bdOnline ? c.fg : c.dim,
+                                                })
                                               )
-                                              .when(!bd.online, (e3) =>
+                                              .when(!bdOnline, (e3) =>
                                                 e3.child(
                                                   div()
                                                     .text_size(UI.fsMeta)
@@ -1227,8 +1250,11 @@ export default class KeepNewThread extends View {
                                     div()
                                       .text_size(UI.fsMeta)
                                       .font_medium()
-                                      .text_color(on ? c.fg : c.muted)
-                                      .child(m.name ? `@${m.name}` : t("common.thisComputer"))
+                                      .text_color(!getMachineHealth(m.name).online ? c.dim : on ? c.fg : c.muted)
+                                      .child(formatHostLabel(m.name))
+                                  )
+                                  .when(!getMachineHealth(m.name).online, (e3) =>
+                                    e3.child(div().w(5).h(5).rounded_full().bg(c.blocked))
                                   );
                               })
                             )
@@ -1259,7 +1285,7 @@ export default class KeepNewThread extends View {
                               .child(
                                 flexTruncateText(
                                   isScratch
-                                    ? `${this.machine ? `@${this.machine}` : t("common.thisComputer")} · ${t("newThread.badgeScratch")}`
+                                    ? `${formatHostLabel(this.machine)} · ${t("newThread.badgeScratch")}`
                                     : targetPath || selectedItem?.name || "",
                                   { size: UI.fsMeta, color: c.dim }
                                 )
@@ -1411,7 +1437,7 @@ export default class KeepNewThread extends View {
                         variant: "primary",
                         flush: true,
                         minW: 100,
-                        disabled: noMatches || this._submitting || (!isScratch && !isMachineOnline(this.machine)),
+                        disabled: noMatches || this._submitting || !getMachineHealth(this.machine).online,
                         onClick: (_e, c2) => this.triggerSubmit(c2),
                       })
                     )
@@ -1476,7 +1502,7 @@ export default class KeepNewThread extends View {
                             .cursor_pointer()
                             .tooltip(
                               notInstalled
-                                ? t("newThread.notDetectedOn", { host: this.machine || t("common.thisComputer") })
+                                ? t("newThread.notDetectedOn", { host: formatHostLabel(this.machine) })
                                 : def.name
                             )
                             .hover((sh) => {

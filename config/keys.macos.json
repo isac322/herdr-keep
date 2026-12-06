@@ -7,6 +7,7 @@
     "f2": "keep-header.rename_thread",
     "cmd-shift-r": "keep-header.rename_thread",
     "cmd-shift-b": "keep-header.toggle_panel",
+    "cmd-shift-h": "keep-header.open_project_home",
     "cmd-shift-s": "keep-header.toggle_settle",
     "cmd-alt-z": "keep-header.open_snooze",
     "cmd-alt-p": "keep-header.toggle_pin"

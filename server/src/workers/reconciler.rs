@@ -2672,6 +2672,23 @@ pub async fn reconcile_local_with_forest(
             }
         }
 
+        // Hydrate 0-thread persisted local projects that lack git_cache or repo_identity.
+        for proj in cur_projects.values() {
+            if proj.machine.is_some() {
+                continue;
+            }
+            let norm_f = normalize_folder(&proj.folder);
+            let canon_f = canonical_folder_key(&proj.folder).unwrap_or_else(|| norm_f.clone());
+            let gi = git_cache
+                .get(&format!("local::{}", canon_f))
+                .or_else(|| git_cache.get(&format!("local::{}", norm_f)))
+                .or_else(|| git_cache.get(&format!("local::{}", proj.folder)));
+            let needs_git = gi.is_none_or(|g| g.is_git && g.repo_identity.as_deref().unwrap_or("").is_empty());
+            if needs_git {
+                push_refresh_folder(&proj.folder);
+            }
+        }
+
         // Throttled git/PR sweep + immediate forced git refresh for finished_tabs
         let sweep_interval_ms = 15_000_i64.min(poll_secs * 1000);
         let sweep_due = force_git || (now - state.last_git_sweep_at >= sweep_interval_ms);

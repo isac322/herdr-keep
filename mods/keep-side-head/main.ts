@@ -6,6 +6,7 @@ import {
   t,
   getSettings,
   toggleLeftSidebar,
+  closeProjectHome,
   getSideAnim,
   isSidebarHidden,
   titlebarLeftPadding,
@@ -63,7 +64,10 @@ export default class KeepSideHead extends View {
               icon: "chevron-left",
               tip: prevTip,
               quiet,
-              onClick: () => run("tab.prev"),
+              onClick: () => {
+                closeProjectHome({ restorePrev: false });
+                run("tab.prev");
+              },
             })
           )
           .child(
@@ -72,7 +76,10 @@ export default class KeepSideHead extends View {
               icon: "chevron-right",
               tip: nextTip,
               quiet,
-              onClick: () => run("tab.next"),
+              onClick: () => {
+                closeProjectHome({ restorePrev: false });
+                run("tab.next");
+              },
             })
           )
       );

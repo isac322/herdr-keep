@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout, checking } from "herdr";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -15,6 +15,11 @@ import {
   classifyThread,
   resolveShownTerminalContext,
   locKey,
+  projectStorageKey,
+  findUnifiedProjectByKey,
+  openProjectHome,
+  getMachineHealth,
+  formatHostLabel,
   unloadThread,
   resumeThread,
   formatRelativeAge,
@@ -27,6 +32,7 @@ import {
   showToast,
   zedBtn,
   zedIconBtn,
+  zedPill,
   flexTruncateText,
   createViewScope,
   t,
@@ -44,6 +50,7 @@ export default class KeepDetails extends View {
   _shownSince!: number | null;
   _cancelSinceTick!: (() => void) | null;
   _sinceTickAt!: number;
+  bodyScroll!: ScrollHandle | null;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
@@ -51,10 +58,13 @@ export default class KeepDetails extends View {
     this._shownSince = null;
     this._cancelSinceTick = null;
     this._sinceTickAt = 0;
+    this.bodyScroll = ScrollHandle.new();
   }
 
   close(): void {
     this.cancelSinceTick();
+    this.bodyScroll?.release();
+    this.bodyScroll = null;
     this._scope?.close();
     this._scope = null;
   }
@@ -247,6 +257,8 @@ export default class KeepDetails extends View {
         )
       );
     }
+    const effHealth = getMachineHealth(effMachine);
+    const knownOffline = Boolean(effMachine && effHealth.known && !effHealth.online);
     const livePaneCount = tabPanes.filter((p) => p.terminal).length || tabPanes.length;
     stateRows.push((alt) =>
       this.kv(
@@ -260,7 +272,9 @@ export default class KeepDetails extends View {
             id: "dt-mem",
             label: info.isUnloaded ? t("common.resume") : t("common.unload"),
             size: "xs",
+            disabled: knownOffline,
             onClick: () => {
+              if (knownOffline) return;
               if (info.isUnloaded) resumeThread(tab.id, snap);
               else unloadThread(tab.id, true);
             },
@@ -271,9 +285,10 @@ export default class KeepDetails extends View {
 
     const wsRows: Array<(alt: boolean) => Element> = [];
     wsRows.push((alt) =>
-      this.kv(c, t("details.machine"), effMachine ? `@${effMachine}` : t("common.thisComputer"), {
-        valColor: effMachine ? c.accentText : c.fg,
+      this.kv(c, t("details.machine"), formatHostLabel(effMachine), {
+        valColor: knownOffline ? c.blocked : effMachine ? c.accentText : c.fg,
         alt,
+        actions: knownOffline ? zedPill(c, { label: t("details.offlineNote"), size: "xs", tone: "blocked" }) : null,
       })
     );
     wsRows.push((alt) => this.kv(c, t("details.agent"), effAgentName, { alt }));
@@ -325,6 +340,25 @@ export default class KeepDetails extends View {
           })
         );
       wsRows.push((alt) => this.kv(c, t("details.workspace"), middleTruncate(effCwd, 24), { actions: wsActions, alt }));
+      const projKey = projectStorageKey(effMachine, effCwd);
+      const uProj = findUnifiedProjectByKey(projKey, st, spaces(), s);
+      if (uProj && !uProj.isScratch) {
+        const activeBinding = uProj.bindings.find(
+          (b) => (b.machine ?? null) === (effMachine ?? null) && b.folder === effCwd
+        );
+        wsRows.push((alt) =>
+          this.kv(c, t("details.projectHome"), uProj.name, {
+            alt,
+            actions: zedBtn(c, {
+              id: "dt-open-ph",
+              label: t("details.projectHome"),
+              icon: "home",
+              size: "xs",
+              onClick: () => openProjectHome(uProj.projectId, { bindingKey: activeBinding?.bindingKey }),
+            }),
+          })
+        );
+      }
     }
     if (effBranch) {
       wsRows.push((alt) =>
@@ -425,6 +459,7 @@ export default class KeepDetails extends View {
               .flex_1()
               .min_h(0)
               .overflow_y_scrollbar()
+              .track_scroll(this.bodyScroll!)
               .gap(0)
               .child(this.sectionHead(c, "state", t("details.stateMachine"), false))
               .child(

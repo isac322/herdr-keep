@@ -8,6 +8,7 @@
     "f2": "keep-header.rename_thread",
     "alt-shift-r": "keep-header.rename_thread",
     "alt-shift-i": "keep-header.toggle_panel",
+    "alt-shift-h": "keep-header.open_project_home",
     "alt-shift-s": "keep-header.toggle_settle",
     "alt-shift-z": "keep-header.open_snooze",
     "alt-shift-p": "keep-header.toggle_pin"

@@ -1442,6 +1442,96 @@ export function zedPill(
   return el.child(fontWeight === "semibold" ? textEl.font_semibold() : textEl.font_medium());
 }
 
+function folderLeaf(folder: string | null | undefined): string {
+  const parts = String(folder || "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter(Boolean);
+  return parts[parts.length - 1] || String(folder || "");
+}
+
+/** Format a host machine identity consistently without using "Local" (reserved for Git checkout mode). */
+export function formatHostLabel(
+  machine: string | null | undefined,
+  { atPrefix = true, namedLocal = false }: { atPrefix?: boolean; namedLocal?: boolean } = {}
+): string {
+  const raw = typeof machine === "string" ? machine.trim() : "";
+  if (!raw || raw === "local") {
+    const thisComp = t("common.thisComputer");
+    if (namedLocal) {
+      const localHost = shared("keep.localHostLabel") as string | null;
+      if (localHost && localHost !== thisComp) {
+        return `${thisComp} (${localHost})`;
+      }
+    }
+    return thisComp;
+  }
+  return atPrefix ? `@${raw}` : raw;
+}
+
+/** Format a binding label, adding the checkout folder leaf when multiple bindings share one host. */
+export function formatBindingLabel(
+  binding: { machine?: string | null; folder?: string | null } | null | undefined,
+  allBindings: Array<{ machine?: string | null; folder?: string | null }> = [],
+  { atPrefix = true }: { atPrefix?: boolean } = {}
+): string {
+  const host = formatHostLabel(binding?.machine ?? null, { atPrefix });
+  const targetM = binding?.machine || null;
+  const sameHostCount = (allBindings || []).filter((b) => (b?.machine || null) === targetM).length;
+  if (sameHostCount > 1 && binding?.folder) {
+    return `${host} · ${folderLeaf(binding.folder)}`;
+  }
+  return host;
+}
+
+/** Format compact project binding summary badge ("N hosts" or "N checkouts"). */
+export function formatBindingCountLabel(hostCount: number, bindingCount: number): string {
+  if (hostCount > 1) return t("newThread.hostsCount", { n: hostCount });
+  if (bindingCount > 1) return t("project.checkoutsCount", { n: bindingCount });
+  return "";
+}
+
+/** Render a Carbon 2px host pill with online/offline status styling. */
+export function renderHostPill(
+  c: ThemePalette,
+  {
+    id = null,
+    machine = null,
+    label = null,
+    online = true,
+    size = "xs",
+    maxW = 128,
+    showLocalIcon = false,
+    onClick = null,
+    tooltip = null,
+  }: {
+    id?: string | null;
+    machine?: string | null;
+    label?: string | null;
+    online?: boolean;
+    size?: "sm" | "xs";
+    maxW?: number | null;
+    showLocalIcon?: boolean;
+    onClick?: ((ev: ClickEvent, cx: Context) => void) | null;
+    tooltip?: string | null;
+  } = {}
+): Element {
+  const isLocal = !machine || machine === "local";
+  const text = label || formatHostLabel(machine ?? null);
+  return zedPill(c, {
+    id,
+    label: text,
+    tone: online ? "neutral" : "error",
+    surface: online ? "raised" : "tinted",
+    size,
+    maxW,
+    dot: !online,
+    icon: online && isLocal && showLocalIcon ? "monitor" : null,
+    onClick,
+    tooltip,
+  });
+}
+
 export function zedKbd(c: ThemePalette, text: string): Element {
   return div().flex_none().text_size(UI.fsMeta).text_color(c.dim).child(text);
 }

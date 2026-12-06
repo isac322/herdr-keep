@@ -12,6 +12,7 @@ import {
   zedPill,
   flexTruncateText,
   getState,
+  isProjectHomeOpen,
   getEffectiveThreadView,
   resolveFocusedTab,
   resolveSubtabChildren,
@@ -130,6 +131,11 @@ export default class KeepSubtabs extends View {
   render(_cx: Context): Element {
     const c = C();
     const st = getState();
+    if (isProjectHomeOpen(st)) {
+      this._hoveredChildAddr = null;
+      this._childWidths = {};
+      return div().id("keep-subtabs-empty").w_full().h(0);
+    }
     const f = focused();
     const allSpaces = spaces();
     const { tab } = resolveFocusedTab(f, allSpaces);

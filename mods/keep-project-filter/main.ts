@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, ClickEvent, Context, Element, FocusHandle, MouseButtonEvent } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { props, spaces } from "herdr";
 import {
   C,
@@ -8,11 +8,12 @@ import {
   UI,
   t,
   renderProjectIcon,
+  renderHostPill,
+  formatBindingCountLabel,
   SCRATCH_PROJECT_KEY,
   getState,
   getSettings,
   setUi,
-  getAllProjects,
   getUnifiedProjects,
   findUnifiedProjectByKey,
   openProjectHome,
@@ -21,6 +22,7 @@ import {
   closePopupAction,
   zedRailRow,
   zedIconBtn,
+  zedPill,
   zedPopupFrame,
   bindPopupEscapeKey,
   captureAnchorBounds,
@@ -28,8 +30,9 @@ import {
   createViewScope,
   normalizeKey,
   flexTruncateText,
+  type UnifiedProject,
 } from "../../src/keep_core.ts";
-import type { ProjectMeta, ViewScope } from "../../src/keep_types.ts";
+import type { ViewScope } from "../../src/keep_types.ts";
 
 type AnchorBounds = { x: number; y: number; width: number; height: number };
 
@@ -37,6 +40,7 @@ export default class KeepProjectFilter extends View {
   _scope!: ViewScope | null;
   at!: number;
   handle!: FocusHandle | null;
+  scroll!: ScrollHandle | null;
   _menuBounds!: AnchorBounds | null;
 
   init(_props: Record<string, any> | undefined, cx: AsyncContext) {
@@ -44,6 +48,7 @@ export default class KeepProjectFilter extends View {
     bindPopupEscapeKey(cx);
     this.at = -1;
     this.handle = cx.focus_handle();
+    this.scroll = ScrollHandle.new();
     this.handle.focus();
     const p = props();
     if (p?.triggerId) markPopupOpened(p.triggerId, p.overlay);
@@ -54,6 +59,8 @@ export default class KeepProjectFilter extends View {
     this._scope = null;
     const p = props();
     markPopupClosed(p?.triggerId, p?.overlay, "dismiss");
+    this.scroll?.release();
+    this.scroll = null;
     this.handle?.release();
   }
 
@@ -62,45 +69,38 @@ export default class KeepProjectFilter extends View {
     const s = getSettings();
     const st = getState();
     const rawActive: string | null = st.ui.projectFilter || null;
-    const list = props()?.projects as ProjectMeta[] | undefined;
+    const list = props()?.projects as any[] | undefined;
 
-    const projMap = new Map<string, ProjectMeta>();
-    const sourceList: ProjectMeta[] = Array.isArray(list)
+    const unifiedList: UnifiedProject[] = getUnifiedProjects(st, spaces(), s);
+    const byId = new Map<string, UnifiedProject>();
+    for (const up of unifiedList) {
+      byId.set(up.projectId, up);
+    }
+    const projects: UnifiedProject[] = Array.isArray(list)
       ? list
-      : getUnifiedProjects(st, spaces(), s).map((up) => {
-          const defB = up.bindings[0] || null;
-          return {
-            key: up.projectId,
-            persistedKey: defB?.persistedKey || null,
-            persisted: up.bindings.some((b) => b.persisted),
-            machine: up.bindings.length === 1 ? (defB?.machine ?? null) : null,
-            name: up.name,
-            folder: defB?.folder || "",
-            root: defB?.root || "",
-            commonDir: defB?.commonDir || null,
-            color: up.color,
-            customColor: up.customColor,
-            faviconPath: up.faviconPath,
-            isScratch: up.isScratch,
-            spaceIds: up.spaceIds,
-            updatedAt: up.updatedAt,
-            createdAt: up.createdAt,
-          } as ProjectMeta;
-        });
+          .map(
+            (item) => findUnifiedProjectByKey(item?.projectId || item?.key, st, spaces(), s) || (item as UnifiedProject)
+          )
+          .filter(
+            (v, idx, arr) =>
+              v && arr.findIndex((x) => (x.projectId || (x as any).key) === (v.projectId || (v as any).key)) === idx
+          )
+      : Array.from(byId.values());
+
     const unifiedHit =
       rawActive && rawActive !== SCRATCH_PROJECT_KEY ? findUnifiedProjectByKey(rawActive, st, spaces(), s) : null;
     const active: string | null =
       rawActive && rawActive !== SCRATCH_PROJECT_KEY ? unifiedHit?.projectId || rawActive : rawActive;
-    for (const p of sourceList) {
-      if (!projMap.has(p.key)) projMap.set(p.key, p);
-    }
-    const projects = Array.from(projMap.values());
+
     projects.sort((a, b) => {
-      const aS = Boolean(a.isScratch || a.key === SCRATCH_PROJECT_KEY);
-      const bS = Boolean(b.isScratch || b.key === SCRATCH_PROJECT_KEY);
+      const aId = a.projectId || (a as any).key;
+      const bId = b.projectId || (b as any).key;
+      const aS = Boolean(a.isScratch || aId === SCRATCH_PROJECT_KEY);
+      const bS = Boolean(b.isScratch || bId === SCRATCH_PROJECT_KEY);
       return aS === bS ? 0 : aS ? 1 : -1;
     });
-    const entries: Array<string | null> = [null, ...projects.map((p) => p.key)];
+    const projIdOf = (u: UnifiedProject) => u.projectId || (u as any).key;
+    const entries: Array<string | null> = [null, ...projects.map(projIdOf)];
     if (this.at < 0 || this.at >= entries.length) {
       const idx = entries.indexOf(active);
       this.at = idx >= 0 ? idx : 0;
@@ -125,9 +125,11 @@ export default class KeepProjectFilter extends View {
         if (nk.key === "escape" && nk.unmodified) return closePopupAction(props(), "escape");
         if ((nk.key === "down" || nk.key === "arrowdown") && nk.unmodified) {
           this.at = (this.at + 1) % entries.length;
+          this.scroll?.scroll_to_item?.(this.at);
           c2.notify();
         } else if ((nk.key === "up" || nk.key === "arrowup") && nk.unmodified) {
           this.at = (this.at - 1 + entries.length) % entries.length;
+          this.scroll?.scroll_to_item?.(this.at);
           c2.notify();
         } else if (nk.key === "enter" && nk.unmodified) {
           selectFilter(entries[this.at] ?? null);
@@ -158,6 +160,7 @@ export default class KeepProjectFilter extends View {
         .child(
           v_flex()
             .id("pf-list")
+            .track_scroll(this.scroll!)
             .w_full()
             .when(pfNeedsScroll, (el) => el.h(pfMaxH).overflow_hidden().overflow_y_scrollbar())
             .py(3)
@@ -186,12 +189,22 @@ export default class KeepProjectFilter extends View {
               })
             )
             .children(
-              projects.map((p, i) => {
-                const isSel = active === p.key;
+              projects.map((up, i) => {
+                const pid = projIdOf(up);
+                const defB = up.bindings?.[0] || null;
+                const isSel = active === pid;
                 const isKey = this.at === i + 1;
-                const isScratchProj = Boolean(p.isScratch || p.key === SCRATCH_PROJECT_KEY);
-                const dispName = isScratchProj ? t("common.noProject") : p.name;
-                const menuTriggerId = `pf-menu-${p.key}`;
+                const isScratchProj = Boolean(up.isScratch || pid === SCRATCH_PROJECT_KEY);
+                const dispName = isScratchProj ? t("common.noProject") : up.name;
+                const menuTriggerId = `pf-menu-${pid}`;
+                const countTxt = !isScratchProj ? formatBindingCountLabel(up.hostCount || 1, up.bindingCount || 1) : "";
+                const singleMachine =
+                  (up.bindingCount || up.bindings?.length || 1) === 1 ? (defB?.machine ?? null) : null;
+                const allOffline =
+                  !isScratchProj &&
+                  Array.isArray(up.bindings) &&
+                  up.bindings.length > 0 &&
+                  up.bindings.every((b) => !b.online);
                 const openProjMenu = (
                   ev: MouseButtonEvent | ClickEvent,
                   overrideBounds: AnchorBounds | null = null
@@ -205,24 +218,25 @@ export default class KeepProjectFilter extends View {
                     align: "right",
                     props: {
                       mode: "project",
-                      projectKey: p.persistedKey || p.key,
+                      projectId: pid,
+                      projectKey: defB?.persistedKey || defB?.projectKey || pid,
                       projectName: dispName,
-                      folder: p.folder || "",
-                      machine: p.machine ?? null,
-                      spaceId: p.spaceIds?.[0] || null,
-                      color: p.color || null,
-                      faviconPath: p.faviconPath || "",
+                      folder: defB?.folder || "",
+                      machine: defB?.machine ?? null,
+                      spaceId: up.spaceIds?.[0] || null,
+                      color: up.color || null,
+                      faviconPath: up.faviconPath || "",
                     },
                   });
                 };
                 return zedRailRow(c, {
-                  id: `pf-${p.key}`,
+                  id: `pf-${pid}`,
                   h: 28,
                   px: 9,
                   railColor: isSel ? c.selRail : "#00000000",
                   bg: isSel ? c.selected : isKey ? c.hover : i % 2 === 1 ? c.rowAlt : "#00000000",
                   hoverBg: isSel ? c.selected : c.hover,
-                  onClick: () => selectFilter(p.key),
+                  onClick: () => selectFilter(pid),
                   onRightClick: !isScratchProj ? (ev) => openProjMenu(ev) : null,
                   child: h_flex()
                     .w_full()
@@ -240,16 +254,31 @@ export default class KeepProjectFilter extends View {
                             isScratch: isScratchProj,
                             size: 14,
                             c,
-                            color: p.color,
-                            faviconPath: p.faviconPath,
+                            color: up.color as `#${string}` | null,
+                            faviconPath: up.faviconPath,
                           })
                         )
                         .child(
-                          flexTruncateText(p.machine ? `${dispName} @${p.machine}` : dispName, {
+                          flexTruncateText(dispName, {
                             size: UI.fsControl,
                             weight: "medium",
                             color: isSel ? c.fg : c.muted,
                           })
+                        )
+                        .when(Boolean(countTxt), (el) =>
+                          el.child(
+                            zedPill(c, {
+                              label: countTxt,
+                              tone: allOffline ? "error" : "neutral",
+                              dot: allOffline,
+                              size: "xs",
+                            })
+                          )
+                        )
+                        .when(!countTxt && Boolean(singleMachine), (el) =>
+                          el.child(
+                            renderHostPill(c, { machine: singleMachine, online: !allOffline, size: "xs", maxW: 84 })
+                          )
                         )
                     )
                     .child(
@@ -262,14 +291,14 @@ export default class KeepProjectFilter extends View {
                           el
                             .child(
                               zedIconBtn(c, {
-                                id: `pf-home-${p.key}`,
+                                id: `pf-home-${pid}`,
                                 icon: "home",
                                 tip: t("projectHome.openTip"),
                                 size: 22,
                                 iconSize: 12,
                                 quiet: true,
                                 onClick: () => {
-                                  openProjectHome(p.persistedKey || p.key);
+                                  openProjectHome(pid);
                                   closePopupAction(props());
                                 },
                               })
