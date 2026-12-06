@@ -8537,7 +8537,7 @@ mod tests {
         let store = std::sync::Arc::new(Store::open_in_memory().unwrap());
         store
             .update_settings_patch(
-                json!({ "worktreeBaseDir": wt_base.to_string_lossy() })
+                json!({ "worktreeBaseDir": clean_display_path(&wt_base) })
                     .as_object()
                     .unwrap(),
             )
@@ -8550,13 +8550,13 @@ mod tests {
                     {
                         "id": "sp-wt",
                         "name": "main-repo",
-                        "folder": wt_dir.to_string_lossy(),
+                        "folder": clean_display_path(&wt_dir),
                         "tabs": []
                     },
                     {
                         "id": "sp-gone",
                         "name": "gone-external-dir",
-                        "folder": deleted_non_managed.to_string_lossy(),
+                        "folder": clean_display_path(&deleted_non_managed),
                         "tabs": []
                     }
                 ]
@@ -8599,7 +8599,7 @@ mod tests {
             ],
         );
         assert!(!wt_dir.exists());
-        let wt_str = wt_dir.to_string_lossy().into_owned();
+        let wt_str = clean_display_path(&wt_dir);
         store
             .upsert_git_cache_if_changed_with_bus(
                 "core-test",
@@ -8640,7 +8640,7 @@ mod tests {
             .join("main-repo")
             .join("keep-ghost-def");
         let make_proj = |folder: &std::path::Path, custom_name: bool, name: &str| {
-            let f = folder.to_string_lossy().into_owned();
+            let f = clean_display_path(folder);
             crate::protocol::domain::ProjectRecord {
                 key: format!("local::{f}"),
                 folder: f,
@@ -8685,21 +8685,22 @@ mod tests {
         .await;
 
         let remaining = store.list_projects().unwrap();
+        let remaining_keys: Vec<&String> = remaining.keys().collect();
         assert!(
-            !remaining.contains_key(&format!("local::{}", ghost_custom_wt.to_string_lossy())),
-            "non-custom ghost row under worktreeBaseDir must be pruned"
+            !remaining.contains_key(&format!("local::{}", clean_display_path(&ghost_custom_wt))),
+            "non-custom ghost row under worktreeBaseDir must be pruned (remaining: {remaining_keys:?})"
         );
         assert!(
-            !remaining.contains_key(&format!("local::{}", ghost_default_wt.to_string_lossy())),
-            "non-custom ghost row under .keep-worktrees must be pruned"
+            !remaining.contains_key(&format!("local::{}", clean_display_path(&ghost_default_wt))),
+            "non-custom ghost row under .keep-worktrees must be pruned (remaining: {remaining_keys:?})"
         );
         assert!(
-            remaining.contains_key(&format!("local::{}", repo.to_string_lossy())),
-            "normal project must remain"
+            remaining.contains_key(&format!("local::{}", clean_display_path(&repo))),
+            "normal project must remain (remaining: {remaining_keys:?})"
         );
         assert!(
-            remaining.contains_key(&format!("local::{}", custom_wt_keep.to_string_lossy())),
-            "custom-named row must remain"
+            remaining.contains_key(&format!("local::{}", clean_display_path(&custom_wt_keep))),
+            "custom-named row must remain (remaining: {remaining_keys:?})"
         );
         assert!(
             store.list_deleted_projects().unwrap().is_empty(),
