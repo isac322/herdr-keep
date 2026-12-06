@@ -8782,3 +8782,287 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     `PASS Part S: ${entryCount} command palette entries & isKeepLayoutActive match herdr rules, handlers & EN/KO i18n`
   );
 }
+
+// ---------------------------------------------------------------------------
+// Part U: UnifiedProject 3-layer metrics, machine health, cleanupByMachine,
+// listUnifiedRepoPrs, project Home banner/panel & local-pref cleanup.
+// ---------------------------------------------------------------------------
+{
+  const origWs = host.wsMockActive;
+  const origRpc = host.rpcHandler;
+  const savedSpaces = host.spaces;
+  const savedFocused = host.focused;
+  const savedLayout = host.layout;
+  const savedSettings = { ...core.getSettings() };
+  const savedState = core.getState();
+
+  try {
+    core.stopDaemonSync({ disconnect: true });
+    host.shared.set("keep.headerOwnerAlive", { at: Date.now() });
+    host.wsMockActive = true;
+    host.layout = {
+      id: "root",
+      options: { show_bar: { kind: "switch", default: true } },
+      children: [
+        { id: "header", hidden: false, content: { mod: "keep-header" } },
+        {
+          id: "work-content",
+          type: "stack",
+          active: "active-tab",
+          children: [{ id: "active-tab" }, { id: "project-home", content: { mod: "keep-project-home" } }],
+        },
+        {
+          id: "panel",
+          hidden: false,
+          children: [{ id: "panel-body", type: "stack", active: "diff", children: [{ id: "diff" }] }],
+        },
+      ],
+    };
+
+    // 1. UnifiedProject 3-layer metrics + precedence (customName/customColor/local faviconPath)
+    host.shared.set("keep.daemonPeers", [
+      { name: "gpu-box", core_id: "core-gpu", state: "connected", protocol_mismatch: false },
+      { name: "ml-box", core_id: "core-ml", state: "needs_login", protocol_mismatch: false },
+      { name: "old-box", core_id: "core-old", state: "connected", protocol_mismatch: true, error_code: "old_proto" },
+      { name: "bare-box", core_id: "core-bare", state: "not_installed", protocol_mismatch: false },
+    ]);
+    core.mutateState((d) => {
+      d.machines = [
+        { name: "gpu-box", target: "gpu-box" },
+        { name: "offline-listed", target: "offline-listed" },
+      ];
+      d.projects = {
+        "local::/Users/tester/mono-a": {
+          key: "local::/Users/tester/mono-a",
+          name: "Local Mono",
+          folder: "/Users/tester/mono-a",
+          machine: null,
+          persisted: true,
+          persistedKey: "local::/Users/tester/mono-a",
+          color: "#111111",
+          faviconPath: "/Users/tester/mono-a/favicon.png",
+        },
+        "local::/Users/tester/mono-b": {
+          key: "local::/Users/tester/mono-b",
+          name: "Second Local",
+          folder: "/Users/tester/mono-b",
+          machine: null,
+          persisted: true,
+          persistedKey: "local::/Users/tester/mono-b",
+        },
+        "gpu-box::/srv/mono": {
+          key: "gpu-box::/srv/mono",
+          name: "Unified Mono",
+          folder: "/srv/mono",
+          machine: "gpu-box",
+          persisted: true,
+          persistedKey: "gpu-box::/srv/mono",
+          customName: true,
+          color: "#22AA66",
+          customColor: true,
+          faviconPath: "/srv/mono/favicon.png",
+        },
+        "local::/Users/tester/dual-a": {
+          key: "local::/Users/tester/dual-a",
+          name: "Dual Local A",
+          folder: "/Users/tester/dual-a",
+          machine: null,
+          persisted: true,
+        },
+        "local::/Users/tester/dual-b": {
+          key: "local::/Users/tester/dual-b",
+          name: "Dual Local B",
+          folder: "/Users/tester/dual-b",
+          machine: null,
+          persisted: true,
+        },
+      };
+      d.gitCache = {
+        "local::/Users/tester/mono-a": { isGit: true, repoIdentity: "github.com/acme/mono", branch: "main" },
+        "local::/Users/tester/mono-b": { isGit: true, repoIdentity: "github.com/acme/mono", branch: "dev" },
+        "gpu-box::/srv/mono": { isGit: true, repoIdentity: "github.com/acme/mono", branch: "gpu" },
+        "local::/Users/tester/dual-a": { isGit: true, repoIdentity: "github.com/acme/dual", branch: "a" },
+        "local::/Users/tester/dual-b": { isGit: true, repoIdentity: "github.com/acme/dual", branch: "b" },
+      };
+      d.cleanup = {
+        lastRun: { finishedAt: 111, counts: { removed: 1, kept: 0, failed: 0 }, entries: [] },
+        running: false,
+      };
+    });
+    host.spaces = [];
+    const unifiedU = core.getUnifiedProjects();
+    const monoU = unifiedU.find((u) => u.repoIdentity === "github.com/acme/mono");
+    const dualU = unifiedU.find((u) => u.repoIdentity === "github.com/acme/dual");
+    assert.ok(monoU && dualU, "Unified projects created for both multi-host and multi-local repos");
+    assert.equal(monoU.hostCount, 2, "monoU has 2 distinct hosts");
+    assert.equal(monoU.bindingCount, 3, "monoU has 3 distinct checkouts/bindings");
+    assert.equal(monoU.isMultiHost, true);
+    assert.equal(monoU.isMultiBinding, true);
+    assert.equal(monoU.name, "Unified Mono", "customName wins over plain project names");
+    assert.equal(monoU.color, "#22AA66", "customColor wins over default color");
+    assert.equal(monoU.faviconPath, "/Users/tester/mono-a/favicon.png", "local faviconPath wins over remote");
+    assert.equal(dualU.hostCount, 1, "dualU has 1 host (same machine)");
+    assert.equal(dualU.bindingCount, 2, "dualU has 2 local checkouts");
+    assert.equal(dualU.isMultiHost, false, "2 local checkouts do not mark isMultiHost");
+    assert.equal(dualU.isMultiBinding, true, "2 local checkouts mark isMultiBinding");
+
+    // 2. getMachineHealth states + known flag
+    assert.deepEqual(
+      {
+        online: core.getMachineHealth(null).online,
+        known: core.getMachineHealth(null).known,
+        state: core.getMachineHealth(null).state,
+      },
+      { online: true, known: true, state: "connected" }
+    );
+    assert.equal(core.getMachineHealth("ml-box").state, "needs_login");
+    assert.equal(core.getMachineHealth("old-box").state, "mismatch");
+    assert.equal(core.getMachineHealth("bare-box").state, "not_installed");
+    assert.equal(
+      core.getMachineHealth("offline-listed").known,
+      true,
+      "Listed machine without active peer is known offline"
+    );
+    assert.equal(core.getMachineHealth("offline-listed").online, false);
+    assert.equal(core.getMachineHealth("phantom-host").known, false, "Unlisted host has known=false");
+    assert.equal(core.getMachineHealth("phantom-host").online, false);
+
+    // 3. cleanupByMachine isolated from local st.cleanup
+    host.rpcHandler = async (method, params) => {
+      if (method === "cleanup.run") {
+        return {
+          lastRun: { finishedAt: 222, counts: { removed: 3, kept: 1, failed: 0 }, entries: [] },
+          machine: params?.machine,
+        };
+      }
+      if (method === "pr.list") {
+        return {
+          prs: [
+            {
+              number: 42,
+              title: "Shared PR",
+              state: "OPEN",
+              url: "https://github.com/acme/mono/pull/42",
+              headRefName: "feat/x",
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+        };
+      }
+      return { ok: true };
+    };
+    await core.runStorageCleanup({ force: true, machine: "gpu-box" });
+    assert.equal(core.getState().cleanup?.lastRun?.finishedAt, 111, "Remote cleanup preserves local cleanup.lastRun");
+    assert.equal(
+      core.getState().cleanupByMachine?.["gpu-box"]?.lastRun?.finishedAt,
+      222,
+      "Remote cleanup stored in cleanupByMachine"
+    );
+
+    // 4. listUnifiedRepoPrs deduplicates same-repo bindings (1 RPC + repoIdentity populated)
+    const prList = await core.listUnifiedRepoPrs([monoU]);
+    assert.equal(prList.length, 1, "listUnifiedRepoPrs dedupes across multi-host bindings");
+    assert.equal(prList[0].repoIdentity, "github.com/acme/mono");
+
+    // 5. renameUnifiedProject + setUnifiedProjectColor fan out across member projects
+    core.renameUnifiedProject(monoU.projectId, "Renamed Mono");
+    core.setUnifiedProjectColor(monoU.projectId, "#3344FF");
+    assert.equal(core.getState().projects["local::/Users/tester/mono-a"]?.name, "Renamed Mono");
+    assert.equal(core.getState().projects["local::/Users/tester/mono-a"]?.customName, true);
+    assert.equal(core.getState().projects["gpu-box::/srv/mono"]?.name, "Renamed Mono");
+    assert.equal(core.getState().projects["gpu-box::/srv/mono"]?.customName, true);
+    assert.equal(core.getState().projects["gpu-box::/srv/mono"]?.color, "#3344FF");
+    assert.equal(core.getState().projects["gpu-box::/srv/mono"]?.customColor, true);
+
+    // 6. cleanupRemovedMachineLocalPrefs + resetRememberedLocalPrefs
+    core.updateSettings({
+      lastAddProjectMachine: "gpu-box",
+      lastScratchMachine: "gpu-box",
+      lastBrowsePathByMachine: { "gpu-box": "/srv", local: "/Users/tester" },
+      worktreeModeByBinding: { "gpu-box::/srv/mono": "worktree", "local::/Users/tester/mono-a": "local" },
+      lastMachineByProject: {
+        [monoU.projectId]: "gpu-box::/srv/mono",
+        [dualU.projectId]: "local::/Users/tester/dual-a",
+      },
+    });
+    core.cleanupRemovedMachineLocalPrefs("gpu-box");
+    const afterRm = core.getSettings();
+    assert.equal(afterRm.lastAddProjectMachine, null);
+    assert.equal(afterRm.lastScratchMachine, null);
+    assert.equal(afterRm.lastBrowsePathByMachine?.["gpu-box"], undefined);
+    assert.equal(
+      afterRm.lastBrowsePathByMachine?.local,
+      "/Users/tester",
+      "cleanupRemovedMachineLocalPrefs preserves other hosts"
+    );
+    assert.equal(afterRm.worktreeModeByBinding?.["gpu-box::/srv/mono"], undefined);
+    assert.equal(afterRm.worktreeModeByBinding?.["local::/Users/tester/mono-a"], "local");
+    assert.equal(afterRm.lastMachineByProject?.[monoU.projectId], undefined);
+    assert.equal(afterRm.lastMachineByProject?.[dualU.projectId], "local::/Users/tester/dual-a");
+
+    core.resetRememberedLocalPrefs();
+    const afterReset = core.getSettings();
+    assert.equal(Object.keys(afterReset.lastMachineByProject || {}).length, 0);
+    assert.equal(Object.keys(afterReset.worktreeModeByBinding || {}).length, 0);
+    assert.equal(afterReset.lastCustomSnooze, "45m");
+
+    // 7. openProjectHome auto-hides panel, closeProjectHome restores panel, computeBannerModel + syncSessionNotices
+    host.spaces = [
+      {
+        id: "sp-local",
+        name: "Local",
+        folder: "/Users/tester/mono-a",
+        machine: null,
+        active: true,
+        tabs: [{ id: "tb-1", active: true }],
+      },
+    ];
+    host.focused = { space: "sp-local", tab: "tb-1", pane: "p-1" };
+    core.setUi({ projectHomeKey: null, projectHomeBindingKey: null, projectHomePrevTabId: null });
+    assert.equal(core.openProjectHome(monoU.projectId, { bindingKey: "gpu-box::/srv/mono" }), true);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.hide" && r.args?.id === "panel"),
+      "openProjectHome hides open right panel"
+    );
+    // Panel now hidden in mock layout
+    host.layout.children.find((ch) => ch.id === "panel").hidden = true;
+    // computeBannerModel still reports another broken peer (ml-box needs_login) when Home is viewing gpu-box
+    const otherPeerBanner = core.computeBannerModel(core.getState(), { spaces: host.spaces, focused: host.focused });
+    assert.equal(otherPeerBanner.kind, "peer_problem");
+    assert.equal(otherPeerBanner.problemPeer?.name, "ml-box");
+    // When only gpu-box has needs_login and Home is actively viewing gpu-box, duplicate banner is suppressed
+    host.shared.set("keep.daemonPeers", [
+      { name: "gpu-box", core_id: "core-gpu", state: "needs_login", protocol_mismatch: false },
+    ]);
+    const suppressedHomeBanner = core.computeBannerModel(core.getState(), {
+      spaces: host.spaces,
+      focused: host.focused,
+    });
+    assert.equal(
+      suppressedHomeBanner.visible,
+      false,
+      "computeBannerModel suppresses duplicate peer_problem when Home already displays active host notice"
+    );
+    assert.equal(core.closeProjectHome({ restorePrev: false }), true);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "panel"),
+      "closeProjectHome restores auto-hidden right panel"
+    );
+
+    console.log(
+      "PASS Part U: UnifiedProject metrics, machine health/known, cleanupByMachine, listUnifiedRepoPrs, local-pref cleanup & Project Home panel lifecycle"
+    );
+  } finally {
+    core.closeProjectHome();
+    core.stopDaemonSync({ disconnect: true });
+    host.wsMockActive = origWs;
+    host.rpcHandler = origRpc;
+    host.spaces = savedSpaces;
+    host.focused = savedFocused;
+    host.layout = savedLayout;
+    core.updateSettings(savedSettings);
+    core.mutateState((d) => {
+      Object.assign(d, savedState);
+    });
+  }
+}

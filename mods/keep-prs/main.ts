@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import type { AsyncContext, Context, Element, FocusHandle } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { props, closeOverlay, spaces } from "herdr";
 import type { KeepCx, ViewScope } from "../../src/keep_types.ts";
 import {
@@ -11,15 +11,14 @@ import {
   normalizeKey,
   flexTruncateText,
   getState,
-  getAllProjects,
-  resolveEffectiveProject,
+  getUnifiedProjects,
+  findUnifiedProjectByKey,
+  listUnifiedRepoPrs,
+  projectStorageKey,
   requestSettleThread,
   formatRelativeAge,
   openExternalUrl,
-  isScratchFolder,
-  isHomeFolder,
   locKey,
-  listMachinePrs,
   type MachinePrListResult,
   zedBtn,
   zedIconBtn,
@@ -67,6 +66,7 @@ export default class KeepPullRequests extends View {
   loading!: boolean;
   prs!: PullRequestItem[];
   prErrors!: PrErrorItem[];
+  listScroll!: ScrollHandle | null;
   handle!: FocusHandle;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
@@ -76,11 +76,13 @@ export default class KeepPullRequests extends View {
     if (!isKeepLayoutActive()) {
       this._keepLayoutRequired = true;
       this._scope = null;
+      this.listScroll = null;
       return;
     }
     this._keepLayoutRequired = false;
     this._scope = createViewScope(this, cx);
     this._loader = new AsyncLoader({ view: this });
+    this.listScroll = ScrollHandle.new();
     this.filter = "OPEN";
     this.loading = true;
     this.prs = [];
@@ -93,6 +95,8 @@ export default class KeepPullRequests extends View {
     this._loader?.cancel();
     this._scope?.close();
     this._scope = null;
+    this.listScroll?.release();
+    this.listScroll = null;
     this.handle?.release();
   }
 
@@ -109,29 +113,19 @@ export default class KeepPullRequests extends View {
           return null;
         }
         const st = getState();
-        const seenLocs = new Map<string, { dir: string; machine: string | null }>();
-        for (const sp of spaces()) {
-          const m = sp.machine ?? null;
-          const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
-          if (
-            !sp.folder ||
-            isScratchFolder(sp.folder, null, m) ||
-            sp.name === "No project" ||
-            (isHomeFolder(sp.folder) && !gi?.isGit && !gi?.commonDir)
-          )
-            continue;
-          if (gi && gi.isGit === false) continue;
-          const k = `${m || "local"}::${gi?.commonDir || sp.folder}`;
-          if (!seenLocs.has(k)) seenLocs.set(k, { dir: gi?.root || sp.folder, machine: m });
-        }
-        const locs = Array.from(seenLocs.values());
+        const s = getSettings();
+        const pId = props()?.projectId as string | undefined;
+        const targetProj = pId ? findUnifiedProjectByKey(pId, st, spaces(), s) : null;
+        const projectsToQuery = targetProj
+          ? [targetProj]
+          : getUnifiedProjects(st, spaces(), s).filter((up) => !up.isScratch);
         if (!isKeepLayoutActive()) {
           this._keepLayoutRequired = true;
           return null;
         }
         const res: MachinePrListResult =
-          locs.length > 0
-            ? await listMachinePrs(locs)
+          projectsToQuery.length > 0
+            ? await listUnifiedRepoPrs(projectsToQuery)
             : Object.assign([] as PullRequestItem[], { errors: [] as PrErrorItem[] });
         if (isStale() || this._closed || !isKeepLayoutActive()) {
           if (!this._closed && !isKeepLayoutActive()) this._keepLayoutRequired = true;
@@ -255,6 +249,7 @@ export default class KeepPullRequests extends View {
             .min_h(0)
             .bg(c.popover)
             .overflow_y_scrollbar()
+            .track_scroll(this.listScroll!)
             .gap(0)
             .when(this.loading, (el) =>
               el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.loading")))
@@ -280,104 +275,125 @@ export default class KeepPullRequests extends View {
               el.child(div().px(12).py(14).text_size(UI.fsBody).text_color(c.dim).child(t("prs.empty")))
             )
             .children(
-              shown.map((pr, idx) => {
-                const col = pr.state === "MERGED" ? c.violet : pr.state === "CLOSED" ? c.error : c.done;
-                let matchTabId: string | null = null;
-                const bySnap = Object.values(st.threads || {}).find(
-                  (m) => !m.settled && (m.snapshot?.branch === pr.headRefName || m.branch === pr.headRefName)
-                );
-                if (bySnap?.id) {
-                  matchTabId = bySnap.id;
-                } else if (pr.headRefName) {
-                  for (const sp of spaces()) {
-                    const m = sp.machine ?? null;
-                    const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
-                    const branch = gi?.branch || sp.branch || null;
-                    if (branch !== pr.headRefName) continue;
-                    const liveTab = (sp.tabs || []).find((tb) => !st.threads?.[tb.id]?.settled);
-                    if (liveTab?.id) {
-                      matchTabId = liveTab.id;
-                      break;
+              (() => {
+                const prNumCounts = new Map<number, number>();
+                for (const p of shown) {
+                  prNumCounts.set(p.number, (prNumCounts.get(p.number) || 0) + 1);
+                }
+                return shown.map((pr, idx) => {
+                  const idSuffix = (prNumCounts.get(pr.number) || 0) > 1 ? `${idx}-${pr.number}` : `${pr.number}`;
+                  const col = pr.state === "MERGED" ? c.violet : pr.state === "CLOSED" ? c.error : c.done;
+                  const prRepoId = typeof pr.repoIdentity === "string" && pr.repoIdentity ? pr.repoIdentity : null;
+                  const matchesRepo = (m: string | null, dir: string | null | undefined): boolean => {
+                    if (!prRepoId) return true;
+                    const gi = dir ? st.gitCache?.[locKey(m, dir)] || st.gitCache?.[dir] : null;
+                    if (gi?.repoIdentity) return gi.repoIdentity === prRepoId;
+                    const up = dir ? findUnifiedProjectByKey(projectStorageKey(m, dir), st, spaces()) : null;
+                    if (up?.repoIdentity) return up.repoIdentity === prRepoId;
+                    if (pr.repoRoot && dir) return (m ?? null) === (pr.machine ?? null) && dir === pr.repoRoot;
+                    return true;
+                  };
+                  let matchTabId: string | null = null;
+                  const bySnap = Object.values(st.threads || {}).find(
+                    (m) =>
+                      !m.settled &&
+                      (m.snapshot?.branch === pr.headRefName || m.branch === pr.headRefName) &&
+                      matchesRepo(m.snapshot?.machine ?? null, m.snapshot?.cwd)
+                  );
+                  if (bySnap?.id) {
+                    matchTabId = bySnap.id;
+                  } else if (pr.headRefName) {
+                    for (const sp of spaces()) {
+                      const m = sp.machine ?? null;
+                      const gi = st.gitCache?.[locKey(m, sp.folder)] || st.gitCache?.[sp.folder] || null;
+                      const branch = gi?.branch || sp.branch || null;
+                      if (branch !== pr.headRefName) continue;
+                      if (!matchesRepo(m, gi?.root || sp.folder)) continue;
+                      const liveTab = (sp.tabs || []).find((tb) => !st.threads?.[tb.id]?.settled);
+                      if (liveTab?.id) {
+                        matchTabId = liveTab.id;
+                        break;
+                      }
                     }
                   }
-                }
-                const subMeta = [
-                  pr.machine ? `@${pr.machine}` : null,
-                  pr.headRefName,
-                  t("time.updatedAgo", { age: formatRelativeAge(Date.parse(pr.updatedAt)) }),
-                ]
-                  .filter(Boolean)
-                  .join(" · ");
-                const dimRow = pr.state !== "OPEN";
-                return div()
-                  .opacity(dimRow ? 0.72 : 1)
-                  .child(
-                    h_flex()
-                      .w_full()
-                      .px(12)
-                      .py(9)
-                      .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
-                      .items_center()
-                      .justify_between()
-                      .gap(10)
-                      .hover((sh) => sh.bg(c.hover))
-                      .child(
-                        v_flex()
-                          .flex_1()
-                          .min_w(0)
-                          .gap(4)
-                          .child(
-                            h_flex()
-                              .gap(8)
-                              .items_center()
-                              .child(
-                                div()
-                                  .text_size(UI.fsSub)
-                                  .font_semibold()
-                                  .text_color(col)
-                                  .flex_none()
-                                  .child(`#${pr.number}`)
+                  const subMeta = [
+                    pr.machine ? `@${pr.machine}` : null,
+                    pr.headRefName,
+                    t("time.updatedAgo", { age: formatRelativeAge(Date.parse(pr.updatedAt)) }),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const dimRow = pr.state !== "OPEN";
+                  return div()
+                    .opacity(dimRow ? 0.72 : 1)
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .px(12)
+                        .py(9)
+                        .bg(idx % 2 === 1 ? c.rowAlt : "#00000000")
+                        .items_center()
+                        .justify_between()
+                        .gap(10)
+                        .hover((sh) => sh.bg(c.hover))
+                        .child(
+                          v_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .gap(4)
+                            .child(
+                              h_flex()
+                                .gap(8)
+                                .items_center()
+                                .child(
+                                  div()
+                                    .text_size(UI.fsSub)
+                                    .font_semibold()
+                                    .text_color(col)
+                                    .flex_none()
+                                    .child(`#${pr.number}`)
+                                )
+                                .child(flexTruncateText(pr.title, { size: UI.fsBody, weight: "medium", color: c.fg }))
+                            )
+                            .child(flexTruncateText(subMeta, { size: UI.fsSub, color: c.dim, flex: false }))
+                        )
+                        .child(
+                          h_flex()
+                            .flex_none()
+                            .gap(6)
+                            .items_center()
+                            .when(Boolean(matchTabId), (el) =>
+                              el.child(
+                                zedBtn(c, {
+                                  id: `pr-stl-${idSuffix}`,
+                                  label: t("common.settle"),
+                                  variant: "primary",
+                                  size: "sm",
+                                  minW: 64,
+                                  onClick: (_e, c2) => {
+                                    if (!isKeepLayoutActive()) {
+                                      this._keepLayoutRequired = true;
+                                      c2?.notify?.();
+                                      return;
+                                    }
+                                    if (matchTabId) requestSettleThread(matchTabId, true, "pr_dialog");
+                                  },
+                                })
                               )
-                              .child(flexTruncateText(pr.title, { size: UI.fsBody, weight: "medium", color: c.fg }))
-                          )
-                          .child(flexTruncateText(subMeta, { size: UI.fsSub, color: c.dim, flex: false }))
-                      )
-                      .child(
-                        h_flex()
-                          .flex_none()
-                          .gap(6)
-                          .items_center()
-                          .when(Boolean(matchTabId), (el) =>
-                            el.child(
+                            )
+                            .child(
                               zedBtn(c, {
-                                id: `pr-stl-${pr.number}`,
-                                label: t("common.settle"),
-                                variant: "primary",
+                                id: `pr-open-${idSuffix}`,
+                                label: t("common.open"),
                                 size: "sm",
-                                minW: 64,
-                                onClick: (_e, c2) => {
-                                  if (!isKeepLayoutActive()) {
-                                    this._keepLayoutRequired = true;
-                                    c2?.notify?.();
-                                    return;
-                                  }
-                                  if (matchTabId) requestSettleThread(matchTabId, true, "pr_dialog");
-                                },
+                                minW: 60,
+                                onClick: (_e, c2) => openExternalUrl(pr.url, c2),
                               })
                             )
-                          )
-                          .child(
-                            zedBtn(c, {
-                              id: `pr-open-${pr.number}`,
-                              label: t("common.open"),
-                              size: "sm",
-                              minW: 60,
-                              onClick: (_e, c2) => openExternalUrl(pr.url, c2),
-                            })
-                          )
-                      )
-                  );
-              })
+                        )
+                    );
+                });
+              })()
             )
         )
         .child(

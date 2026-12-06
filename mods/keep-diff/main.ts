@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import type { AsyncContext, Color, Context, Element } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, ScrollHandle, v_virtual_list } from "gpui-base";
 import { focused, spaces, panes, terminals, agents, layout, watchFolder, home, checking } from "herdr";
 import type { FolderWatch, PaneInfo } from "herdr";
 import {
@@ -17,6 +17,10 @@ import {
   findLayoutNode,
   resolveShownTerminalContext,
   fetchGitDiff,
+  getMachineHealth,
+  formatHostLabel,
+  renderHostPill,
+  openSettingsDialog,
   isWindowsDriveRoot,
   isWindowVisible,
   zedBtn,
@@ -50,10 +54,12 @@ export default class KeepDiff extends View {
   pendingReload!: boolean;
   reloadTimer!: object | null;
   collapsed!: { files: boolean; diff: boolean };
+  filesScroll!: ScrollHandle | null;
 
   init(_props: Record<string, unknown> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this._loader = new AsyncLoader({ view: this });
+    this.filesScroll = ScrollHandle.new();
     this.cwd = null;
     this.machine = null;
     this.lines = [];
@@ -74,6 +80,8 @@ export default class KeepDiff extends View {
 
   close(): void {
     this._loader?.cancel();
+    this.filesScroll?.release();
+    this.filesScroll = null;
     this._scope?.close();
     this._scope = null;
     this.stopWatch();
@@ -331,7 +339,7 @@ export default class KeepDiff extends View {
     const c = C();
     const cf = hostCodeFont();
     const lineH = Math.max(22, Math.round(cf.size * 1.65));
-    const locLabel = this.cwd ? (this.machine ? `${this.machine}:${this.cwd}` : `${this.cwd}`) : t("diff.noWorkspace");
+    const mHealth = getMachineHealth(this.machine);
     const panelOut = getPanelAnim() !== "open";
     const filesOpen = !this.collapsed.files;
     const filesBodyH = Math.min(200, this.statusLines.length * 26 + 12);
@@ -375,12 +383,31 @@ export default class KeepDiff extends View {
               .items_center()
               .justify_between()
               .gap(8)
-              .child(flexTruncateText(locLabel, { size: UI.fsSub, color: c.dim }))
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(6)
+                  .items_center()
+                  .when(Boolean(this.cwd || this.machine), (el) =>
+                    el.child(
+                      renderHostPill(c, {
+                        id: "diff-host-pill",
+                        machine: this.machine,
+                        online: mHealth.online,
+                        showLocalIcon: true,
+                      })
+                    )
+                  )
+                  .child(flexTruncateText(this.cwd || t("diff.noWorkspace"), { size: UI.fsSub, color: c.dim }))
+              )
               .child(
                 zedIconBtn(c, {
                   id: "diff-refresh",
                   icon: "refresh-cw",
-                  tip: t("diff.refreshTip"),
+                  tip: this.machine
+                    ? `${t("diff.refreshTip")} · ${t("diff.remoteManualRefresh")}`
+                    : t("diff.refreshTip"),
                   size: 30,
                   iconSize: 15,
                   onClick: () => {
@@ -388,6 +415,34 @@ export default class KeepDiff extends View {
                   },
                 })
               )
+          )
+          .when(Boolean(this.cwd && this.machine && mHealth.known && !mHealth.online), (el) =>
+            el.child(
+              h_flex()
+                .id("diff-offline-notice")
+                .w_full()
+                .min_w(0)
+                .px(14)
+                .py(8)
+                .gap(8)
+                .bg(c.blockedSurface)
+                .items_center()
+                .justify_between()
+                .child(
+                  flexTruncateText(`${formatHostLabel(this.machine)} · ${t("details.offlineNote")}`, {
+                    size: UI.fsSub,
+                    color: c.blocked,
+                  })
+                )
+                .child(
+                  zedBtn(c, {
+                    id: "diff-open-machines",
+                    label: t("projectHome.openMachines"),
+                    size: "xs",
+                    onClick: () => openSettingsDialog({ tab: "machines" }),
+                  })
+                )
+            )
           )
           .when(showError, (el) =>
             el.child(
@@ -439,6 +494,7 @@ export default class KeepDiff extends View {
                 .h(filesOpen ? filesBodyH : 0)
                 .opacity(filesOpen ? 1 : 0)
                 .overflow_y_scrollbar()
+                .track_scroll(this.filesScroll!)
                 .px(0)
                 .py(filesOpen ? 4 : 0)
                 .gap(0)

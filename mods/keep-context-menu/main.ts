@@ -28,8 +28,16 @@ import {
   openNewThreadDialog,
   openLocalFolder,
   renameProject,
+  renameUnifiedProject,
   setProjectColor,
+  setUnifiedProjectColor,
   removeProject,
+  removeUnifiedProject,
+  findUnifiedProjectByKey,
+  openProjectHome,
+  formatBindingLabel,
+  formatHostLabel,
+  zedPill,
   renderProjectIcon,
   PROJECT_QUICK_SWATCHES,
   openRightPanel,
@@ -85,6 +93,7 @@ export default class KeepContextMenu extends View {
   _settingRename!: boolean;
   _renameCancelled!: boolean;
   _threadRenameActive!: boolean;
+  selectedBindingKey!: string | null;
   handle!: FocusHandle | null;
   renameInput!: InputState | null;
 
@@ -99,6 +108,7 @@ export default class KeepContextMenu extends View {
     this._threadRenameActive = false;
     this.handle = cx.focus_handle();
     const p = props();
+    this.selectedBindingKey = p?.bindingKey || null;
     if (p?.mode === "project") {
       this.renameInput = trackInputFocus(InputState.new({ placeholder: t("ctx.renameProjectPlaceholder") }));
       this._settingRename = true;
@@ -117,8 +127,9 @@ export default class KeepContextMenu extends View {
     if (p?.mode !== "project" || !this.renameInput || this._renameCancelled) return false;
     const nextVal = String(this.renameInput.value() || "").trim();
     const curVal = String(p.projectName || "").trim();
-    if (nextVal && nextVal !== curVal && p.projectKey) {
-      renameProject(p.projectKey, nextVal);
+    if (nextVal && nextVal !== curVal && (p.projectId || p.projectKey)) {
+      if (p.projectId) renameUnifiedProject(p.projectId, nextVal);
+      else renameProject(p.projectKey, nextVal);
     }
     if (closeAfter) {
       closePopupAction(p);
@@ -421,64 +432,85 @@ export default class KeepContextMenu extends View {
 
   renderProjectMenu(c: ThemePalette, p: Record<string, any>, cx: Context): Element {
     const st = getState();
-    const persisted = (p.projectKey && st.projects?.[p.projectKey]) || null;
-    const curName = persisted?.name || p.projectName || t("common.project");
-    const curColor = persisted?.color || p.color || null;
-    const isCustomColor = Boolean(persisted?.customColor);
-    const curFav = persisted?.faviconPath || p.faviconPath || "";
-    const ovKey = p.folder ? projectOverrideKeyForProject({ folder: p.folder, machine: p.machine ?? null }) : "";
-    const ms = getMachineSettings(p.machine ?? null);
+    const uProj = p.projectId || p.projectKey ? findUnifiedProjectByKey(p.projectId || p.projectKey) : null;
+    const isMultiBinding = Boolean(uProj && uProj.bindings.length > 1);
+    const activeBinding =
+      uProj && uProj.bindings.length > 0
+        ? (this.selectedBindingKey ? uProj.bindings.find((b) => b.bindingKey === this.selectedBindingKey) : null) ||
+          uProj.bindings.find((b) => b.projectKey === p.projectKey || b.persistedKey === p.projectKey) ||
+          uProj.bindings[0]
+        : null;
+    const targetMachine: string | null = activeBinding ? (activeBinding.machine ?? null) : (p.machine ?? null);
+    const targetFolder: string = activeBinding ? activeBinding.folder || "" : p.folder || "";
+    const targetProjectKey: string = activeBinding?.persistedKey || activeBinding?.projectKey || p.projectKey;
+    const persisted = (targetProjectKey && st.projects?.[targetProjectKey]) || null;
+    const curName = uProj?.name || persisted?.name || p.projectName || t("common.project");
+    const curColor = uProj?.color || persisted?.color || p.color || null;
+    const isCustomColor = Boolean(uProj?.customColor || persisted?.customColor);
+    const curFav = uProj?.faviconPath || persisted?.faviconPath || p.faviconPath || "";
+    const ovKey = targetFolder ? projectOverrideKeyForProject({ folder: targetFolder, machine: targetMachine }) : "";
+    const ms = getMachineSettings(targetMachine);
     const curOv = ovKey
-      ? ms.projectCleanupOverrides?.[ovKey] || ms.projectCleanupOverrides?.[p.projectKey] || null
+      ? ms.projectCleanupOverrides?.[ovKey] || ms.projectCleanupOverrides?.[targetProjectKey] || null
       : null;
     const curOvMode = curOv?.mode || "inherit";
     const setProjCleanupMode = (mode: string, c2: KeepCx | null | undefined) => {
       if (!ovKey) return;
-      const rule =
-        mode === "custom"
-          ? {
-              ...(curOv && curOv.mode === "custom"
-                ? curOv
-                : ms.worktreeCleanup?.mode === "custom"
-                  ? ms.worktreeCleanup
-                  : DEFAULT_WORKTREE_CLEANUP),
-              mode: "custom",
-            }
-          : { mode };
-      updateMachineSettings(p.machine ?? null, { projectCleanupOverrides: { [ovKey]: rule } });
+      const baseCustom =
+        curOv && curOv.mode === "custom"
+          ? curOv
+          : ms.worktreeCleanup?.mode === "custom"
+            ? ms.worktreeCleanup
+            : DEFAULT_WORKTREE_CLEANUP;
+      const clampedCustom = {
+        ...baseCustom,
+        worktreeKeepWhen:
+          baseCustom?.worktreeKeepWhen === "never"
+            ? "uncommitted-changes"
+            : baseCustom?.worktreeKeepWhen || "uncommitted-changes",
+        mode: "custom",
+      };
+      const rule = mode === "custom" ? clampedCustom : { mode };
+      updateMachineSettings(targetMachine, { projectCleanupOverrides: { [ovKey]: rule } });
       c2?.notify?.();
     };
     const actions: MenuItem[] = [
+      {
+        id: "proj-home",
+        label: t("ctx.openProjectHome"),
+        icon: "home",
+        run: () => openProjectHome(uProj?.projectId || p.projectKey),
+      },
       {
         id: "proj-new",
         label: t("sidebar.newThread"),
         icon: "plus",
         run: () =>
           openNewThreadDialog({
-            projectKey: p.projectKey,
-            projectSpaceId: p.spaceId || null,
-            folder: p.folder || "",
-            machine: p.machine ?? null,
+            projectKey: uProj?.projectId || p.projectKey,
+            projectSpaceId: activeBinding?.spaceIds?.[0] || p.spaceId || null,
+            folder: targetFolder,
+            machine: targetMachine,
           }),
       },
-      ...(!p.machine && p.folder
+      ...(!targetMachine && targetFolder
         ? [
             {
               id: "proj-open",
               label: t("ctx.openInFinder"),
               icon: "folder-open",
-              run: () => openLocalFolder(p.folder, p.machine ?? null),
+              run: () => openLocalFolder(targetFolder, targetMachine),
             },
           ]
         : []),
-      ...(p.folder
+      ...(targetFolder
         ? [
             {
               id: "proj-copy",
               label: t("ctx.copyPath"),
               icon: "copy",
               run: (c2?: KeepCx | null) => {
-                copyToClipboard(p.folder, c2);
+                copyToClipboard(targetFolder, c2);
                 showToast(t("toast.pathCopied"));
               },
             },
@@ -490,21 +522,48 @@ export default class KeepContextMenu extends View {
               id: "proj-cleanup-settings",
               label: t("ctx.projectCleanup"),
               icon: "trash",
-              run: () => openSettingsDialog({ tab: "storage" }),
+              run: () => openSettingsDialog({ tab: "storage", machine: targetMachine }),
             },
           ]
         : []),
       { sep: true },
-      {
-        id: "proj-remove",
-        label: t("sidebar.removeProj"),
-        icon: "trash",
-        danger: true,
-        run: () => {
-          this._renameCancelled = true;
-          removeProject(p.projectKey, { closeSpaces: false });
-        },
-      },
+      ...(isMultiBinding
+        ? [
+            {
+              id: "proj-remove-binding",
+              label: t("ctx.removeBinding", {
+                host: formatBindingLabel(activeBinding!, uProj!.bindings),
+              }),
+              icon: "trash",
+              danger: true,
+              run: () => {
+                this._renameCancelled = true;
+                removeProject(targetProjectKey, { closeSpaces: false });
+              },
+            },
+            {
+              id: "proj-remove-all",
+              label: t("ctx.removeAllBindings", { n: uProj!.bindings.length }),
+              icon: "trash",
+              danger: true,
+              run: () => {
+                this._renameCancelled = true;
+                removeUnifiedProject(uProj!.projectId, { closeSpaces: false });
+              },
+            },
+          ]
+        : [
+            {
+              id: "proj-remove",
+              label: t("sidebar.removeProj"),
+              icon: "trash",
+              danger: true,
+              run: () => {
+                this._renameCancelled = true;
+                removeProject(targetProjectKey, { closeSpaces: false });
+              },
+            },
+          ]),
     ];
     const actionable = actions.filter((a): a is MenuActionItem => !a.sep);
 
@@ -552,11 +611,46 @@ export default class KeepContextMenu extends View {
                 .items_center()
                 .child(renderProjectIcon(curName, { size: 14, c, color: curColor, faviconPath: curFav }))
                 .child(flexTruncateText(curName, { size: UI.fsControl, weight: "semibold", color: c.fg }))
-                .when(Boolean(p.machine), (el) =>
-                  el.child(div().text_size(UI.fsMeta).text_color(c.accentText).flex_none().child(`@${p.machine}`))
+                .when(!isMultiBinding && Boolean(targetMachine), (el) =>
+                  el.child(
+                    div()
+                      .text_size(UI.fsMeta)
+                      .text_color(c.accentText)
+                      .flex_none()
+                      .child(formatHostLabel(targetMachine))
+                  )
                 )
             )
             .child(zedKbd(c, t("ctx.projectMenuTag")))
+        )
+        .when(Boolean(isMultiBinding && uProj), (el) =>
+          el.child(
+            h_flex()
+              .px(9)
+              .py(5)
+              .gap(4)
+              .bg(c.chrome)
+              .border_t(1)
+              .border_color(c.floatEdge)
+              .flex_wrap()
+              .children(
+                uProj!.bindings.map((bd) => {
+                  const sel = activeBinding?.bindingKey === bd.bindingKey;
+                  return zedPill(c, {
+                    id: `cm-proj-bind-${bd.bindingKey}`,
+                    label: formatBindingLabel(bd, uProj!.bindings),
+                    tone: sel ? "accent" : !bd.online ? "error" : "neutral",
+                    surface: sel ? "tinted" : "raised",
+                    size: "xs",
+                    dot: !bd.online,
+                    onClick: (_e, c2) => {
+                      this.selectedBindingKey = bd.bindingKey;
+                      c2?.notify?.();
+                    },
+                  });
+                })
+              )
+          )
         )
         .child(
           v_flex()
@@ -589,7 +683,8 @@ export default class KeepContextMenu extends View {
                           .cursor_pointer()
                           .hover((sh) => sh.border_color(c.fg))
                           .on_click((_e, c2) => {
-                            setProjectColor(p.projectKey, hex);
+                            if (uProj) setUnifiedProjectColor(uProj.projectId, hex);
+                            else setProjectColor(p.projectKey, hex);
                             c2.notify();
                           });
                       })
@@ -602,7 +697,8 @@ export default class KeepContextMenu extends View {
                     size: "xs",
                     variant: !isCustomColor ? "primary" : "default",
                     onClick: (_e, c2) => {
-                      setProjectColor(p.projectKey, null);
+                      if (uProj) setUnifiedProjectColor(uProj.projectId, null);
+                      else setProjectColor(p.projectKey, null);
                       c2.notify();
                     },
                   })

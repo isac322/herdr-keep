@@ -14,6 +14,7 @@ import {
   archiveThread,
   deleteThread,
   removeProject,
+  removeUnifiedProject,
   zedBtn,
   zedDlgHead,
   zedDlgFoot,
@@ -63,6 +64,17 @@ export default class KeepConfirm extends View {
       cx?.notify?.();
       try {
         await removeProject(action.projectKey, { closeSpaces: Boolean(action.closeSpaces) });
+      } finally {
+        this._submitting = false;
+        closeOverlay(p.overlay);
+      }
+      return;
+    }
+    if (action.type === "removeUnifiedProject" && action.projectKey) {
+      this._submitting = true;
+      cx?.notify?.();
+      try {
+        await removeUnifiedProject(action.projectKey, { closeSpaces: Boolean(action.closeSpaces) });
       } finally {
         this._submitting = false;
         closeOverlay(p.overlay);

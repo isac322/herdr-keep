@@ -224,6 +224,7 @@ export type KeepState = {
   projects: Record<string, ProjectMeta>;
   ui: KeepUiState;
   cleanup: Record<string, any>;
+  cleanupByMachine?: Record<string, any>;
   prCache: Record<string, any>;
   gitCache: Record<string, any>;
   machines: any[];

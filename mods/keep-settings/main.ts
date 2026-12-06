@@ -46,6 +46,8 @@ import {
   getAllProjects,
   isTabPendingDeletion,
   normalizeMachineKey,
+  getMachineHealth,
+  formatHostLabel,
   getSettings,
   getMachineSettings,
   hasMachineOverride,
@@ -54,6 +56,8 @@ import {
   projectCleanupFieldPatch,
   resetSettingKey as _resetSettingKey,
   resetMachineSettings as _resetMachineSettings,
+  resetRememberedLocalPrefs,
+  cleanupRemovedMachineLocalPrefs,
   getState,
   unarchiveThread,
   deleteThread,
@@ -371,6 +375,13 @@ export default class KeepSettings extends View {
   async refreshAgentsCheck(): Promise<void> {
     if (!isKeepLayoutActive()) return;
     const reqMachine = this.targetMachine ?? null;
+    if (reqMachine && !getMachineHealth(reqMachine).online) {
+      this.agentsInfo = [];
+      this.cliAgentSet = new Set<string>();
+      this.agentMachine = reqMachine;
+      this.agentsLoaded = true;
+      return;
+    }
     this.agentsLoaded = false;
     const [ka, probeRes] = await Promise.all([
       knownAgents({ on: reqMachine }).catch(() => []),
@@ -477,94 +488,128 @@ export default class KeepSettings extends View {
     const machineOpts = getMachineOptions();
     const isRemote = Boolean(this.targetMachine);
     const hasCustom = isRemote && hasMachineOverride(this.targetMachine, null, s);
+    const targetHealth = getMachineHealth(this.targetMachine);
 
-    return h_flex()
+    return v_flex()
       .w_full()
-      .h(36)
-      .px(12)
-      .py(0)
-      .bg(c.chrome)
-      .items_center()
-      .justify_between()
-      .gap(10)
+      .gap(0)
       .child(
         h_flex()
-          .flex_1()
-          .min_w(0)
-          .h_full()
-          .gap(10)
+          .w_full()
+          .h(36)
+          .px(12)
+          .py(0)
+          .bg(c.chrome)
           .items_center()
-          .child(
-            div().text_size(UI.fsSub).font_semibold().text_color(c.dim).flex_none().child(t("settings.machineTarget"))
-          )
+          .justify_between()
+          .gap(10)
           .child(
             h_flex()
+              .flex_1()
+              .min_w(0)
               .h_full()
-              .p(0)
-              .gap(0)
+              .gap(10)
               .items_center()
-              .children(
-                machineOpts.map((m) => {
-                  const on = (this.targetMachine ?? null) === m.name;
-                  return h_flex()
-                    .id(`set-scope-${m.name || "local"}`)
-                    .h_full()
-                    .px(10)
-                    .gap(5)
-                    .items_center()
-                    .bg(on ? c.selected : c.chrome)
-                    .border_b(on ? 2 : 0)
-                    .border_color(c.accent)
-                    .cursor_pointer()
-                    .hover((sh) => {
-                      if (!on) sh.bg(c.hover);
+              .child(
+                div()
+                  .text_size(UI.fsSub)
+                  .font_semibold()
+                  .text_color(c.dim)
+                  .flex_none()
+                  .child(t("settings.machineTarget"))
+              )
+              .child(
+                h_flex()
+                  .h_full()
+                  .p(0)
+                  .gap(0)
+                  .items_center()
+                  .children(
+                    machineOpts.map((m) => {
+                      const on = (this.targetMachine ?? null) === m.name;
+                      const mHealth = getMachineHealth(m.name);
+                      return h_flex()
+                        .id(`set-scope-${m.name || "local"}`)
+                        .h_full()
+                        .px(10)
+                        .gap(5)
+                        .items_center()
+                        .bg(on ? c.selected : c.chrome)
+                        .border_b(on ? 2 : 0)
+                        .border_color(c.accent)
+                        .cursor_pointer()
+                        .hover((sh) => {
+                          if (!on) sh.bg(c.hover);
+                        })
+                        .on_click((_e, c2) => this.selectTargetMachine(m.name, c2))
+                        .child(
+                          svg(I(m.name ? "server" : "monitor"))
+                            .w(13)
+                            .h(13)
+                            .text_color(on ? c.accentText : c.muted)
+                        )
+                        .child(
+                          div()
+                            .text_size(UI.fsControl)
+                            .font_medium()
+                            .text_color(on ? c.fg : m.name && !mHealth.online ? c.dim : c.muted)
+                            .child(m.label)
+                        )
+                        .when(Boolean(m.name && !mHealth.online), (el) =>
+                          el.child(div().w(5).h(5).rounded_full().bg(c.blocked))
+                        );
                     })
-                    .on_click((_e, c2) => this.selectTargetMachine(m.name, c2))
-                    .child(
-                      svg(I(m.name ? "server" : "monitor"))
-                        .w(13)
-                        .h(13)
-                        .text_color(on ? c.accentText : c.muted)
-                    )
-                    .child(
-                      div()
-                        .text_size(UI.fsControl)
-                        .font_medium()
-                        .text_color(on ? c.fg : c.muted)
-                        .child(m.label)
-                    );
-                })
+                  )
               )
           )
+          .when(showOverrideBadge && isRemote, (el) =>
+            el.child(
+              h_flex()
+                .flex_none()
+                .h_full()
+                .gap(8)
+                .items_center()
+                .child(
+                  zedPill(c, {
+                    label: hasCustom ? t("settings.machineCustom") : t("settings.machineUsingDefault"),
+                    tone: hasCustom ? "accent" : "neutral",
+                  })
+                )
+                .when(hasCustom, (el2) =>
+                  el2.child(
+                    zedBtn(c, {
+                      id: "set-scope-reset",
+                      label: t("settings.machineReset"),
+                      size: "xs",
+                      flush: true,
+                      onClick: (_e, c2) => {
+                        this.cancelPendingLocEdit();
+                        resetMachineSettings(this.targetMachine);
+                        this.syncLocationInputsForMachine();
+                        c2?.notify?.();
+                      },
+                    })
+                  )
+                )
+            )
+          )
       )
-      .when(showOverrideBadge && isRemote, (el) =>
+      .when(isRemote && targetHealth.known && !targetHealth.online, (el) =>
         el.child(
           h_flex()
-            .flex_none()
-            .h_full()
-            .gap(8)
+            .id("set-scope-offline-notice")
+            .w_full()
+            .px(12)
+            .py(6)
+            .gap(6)
             .items_center()
+            .bg(c.rowAlt)
+            .child(svg(I("alert-circle")).w(12).h(12).flex_none().text_color(c.blocked))
             .child(
-              zedPill(c, {
-                label: hasCustom ? t("settings.machineCustom") : t("settings.machineUsingDefault"),
-                tone: hasCustom ? "accent" : "neutral",
+              flexTruncateText(t("settings.scopeMachineNoticeOffline", { host: formatHostLabel(this.targetMachine) }), {
+                size: UI.fsMeta,
+                color: c.muted,
               })
-            )
-            .when(hasCustom, (el2) =>
-              el2.child(
-                zedBtn(c, {
-                  id: "set-scope-reset",
-                  label: t("settings.machineReset"),
-                  size: "xs",
-                  flush: true,
-                  onClick: (_e, c2) => {
-                    this.cancelPendingLocEdit();
-                    resetMachineSettings(this.targetMachine);
-                    this.syncLocationInputsForMachine();
-                    c2?.notify?.();
-                  },
-                })
-              )
             )
         )
       );
@@ -722,6 +767,7 @@ export default class KeepSettings extends View {
           }
         )
       )
+      .child(zedColHead(c, t("settings.scopeThreadsGlobal"), null, true))
       .child(
         this.row(
           c,
@@ -1060,6 +1106,24 @@ export default class KeepSettings extends View {
                 : null,
           }
         )
+      )
+      .child(zedColHead(c, t("settings.localPrefsNote"), null, true))
+      .child(
+        this.row(
+          c,
+          "set-reset-remembered",
+          t("settings.resetRemembered"),
+          t("settings.localPrefsNote"),
+          zedBtn(c, {
+            id: "set-reset-remembered-btn",
+            label: t("settings.resetRemembered"),
+            size: "xs",
+            onClick: (_e, c2) => {
+              resetRememberedLocalPrefs();
+              c2?.notify?.();
+            },
+          })
+        )
       );
   }
 
@@ -1159,7 +1223,7 @@ export default class KeepSettings extends View {
       .child(
         zedColHead(
           c,
-          t("settings.secSnoozePresets", { count: presets.length }),
+          `${t("settings.secSnoozePresets", { count: presets.length })} · ${t("settings.scopeSnoozeGlobal")}`,
           div()
             .id("set-snz-reset")
             .cursor_pointer()
@@ -1246,8 +1310,9 @@ export default class KeepSettings extends View {
     const baseAction = DEFAULT_SETTINGS.settledThreadCleanupAction;
     const baseWc = DEFAULT_WORKTREE_CLEANUP;
     const st = getState();
-    const lastRun = isRemote ? null : st.cleanup?.lastRun;
-    const running = Boolean(st.cleanup?.running);
+    const cleanSlice = isRemote ? st.cleanupByMachine?.[normalizeMachineKey(this.targetMachine)] : st.cleanup;
+    const lastRun = cleanSlice?.lastRun ?? null;
+    const running = Boolean(cleanSlice?.running);
     const canCleanupNow = anyCleanupRuleActive(ms);
     const updateWc = (patch: Record<string, any>): KeepSettingsData =>
       updateMachineSettings(this.targetMachine, { worktreeCleanup: { ...wc, ...patch } });
@@ -1848,7 +1913,14 @@ export default class KeepSettings extends View {
               id: "set-delete-now",
               label: running ? t("settings.cleanupRunning") : t("settings.cleanupBtn"),
               variant: running ? "default" : "primary",
-              disabled: running || !canCleanupNow,
+              disabled:
+                running ||
+                !canCleanupNow ||
+                Boolean(
+                  this.targetMachine &&
+                    getMachineHealth(this.targetMachine).known &&
+                    !getMachineHealth(this.targetMachine).online
+                ),
               minW: 96,
               onClick: (_e, c2) => {
                 if (!isKeepLayoutActive()) {
@@ -2021,8 +2093,11 @@ export default class KeepSettings extends View {
         el.child(div().px(12).py(12).text_size(UI.fsControl).text_color(c.dim).child(t("settings.noArchived")))
       )
       .children(
-        list.map((m, idx) =>
-          h_flex()
+        list.map((m, idx) => {
+          const slashIdx = typeof m.id === "string" ? m.id.indexOf("/") : -1;
+          const mHost = m.snapshot?.machine ?? (slashIdx > 0 ? m.id.slice(0, slashIdx) : null);
+          const mHealth = getMachineHealth(mHost);
+          return h_flex()
             .w_full()
             .px(12)
             .py(9)
@@ -2042,6 +2117,7 @@ export default class KeepSettings extends View {
                 .child(
                   flexTruncateText(
                     [
+                      mHost ? formatHostLabel(mHost) : null,
                       m.snapshot?.agent || "shell",
                       m.snapshot?.cwd,
                       t("settings.archivedAt", { age: formatRelativeAge(m.archivedAt) }),
@@ -2055,7 +2131,11 @@ export default class KeepSettings extends View {
             .child(
               h_flex()
                 .flex_none()
+                .items_center()
                 .gap(8)
+                .when(Boolean(mHost && !mHealth.online), (el) =>
+                  el.child(zedPill(c, { label: t("projectHome.offline"), size: "xs", tone: "blocked" }))
+                )
                 .child(
                   zedBtn(c, {
                     id: `arch-rest-${m.id}`,
@@ -2075,8 +2155,8 @@ export default class KeepSettings extends View {
                     onClick: () => deleteThread(m.id, true),
                   })
                 )
-            )
-        )
+            );
+        })
       );
   }
 
@@ -2502,6 +2582,12 @@ export default class KeepSettings extends View {
                               cx.notify();
                               this._scope?.spawn(async (c2, isClosed) => {
                                 await hc(["machine", "rm", m.name]).catch(() => {});
+                                cleanupRemovedMachineLocalPrefs(m.name);
+                                if (this.targetMachine === m.name) {
+                                  this.cancelPendingLocEdit();
+                                  this.targetMachine = null;
+                                  this.syncLocationInputsForMachine();
+                                }
                                 delete this.machineBusy[m.name];
                                 this.machineNotice = t("settings.removedMachineNotice", { name: m.name });
                                 await refreshMachinesList();
