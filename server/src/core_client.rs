@@ -1584,6 +1584,17 @@ impl CoreClient {
                 .iter()
                 .all(|(k, expected)| labels.get(k) == expected.as_ref())
         };
+        let snapshot_matches_expected = |snap: &CoreSnapshot| -> bool {
+            let pane = snap
+                .panes
+                .iter()
+                .find(|p| p.terminal.as_deref() == Some(terminal));
+            snap.connected
+                && snap
+                    .terminals
+                    .get(terminal)
+                    .is_some_and(|t| still_eligible(t, pane) && labels_match_expected(&t.labels))
+        };
 
         let mut guard = self.rpc_conn.lock().await;
         // Revalidate against the latest snapshot without holding the snapshot RwLock across I/O.
@@ -1594,11 +1605,7 @@ impl CoreClient {
                 .iter()
                 .find(|p| p.terminal.as_deref() == Some(terminal))
                 .cloned();
-            let ok = snap.connected
-                && snap.terminals.get(terminal).is_some_and(|t| {
-                    still_eligible(t, pane.as_ref()) && labels_match_expected(&t.labels)
-                });
-            (ok, pane)
+            (snapshot_matches_expected(&snap), pane)
         };
         if !snap_ok {
             return Ok(false);
@@ -1702,12 +1709,22 @@ impl CoreClient {
         }
         drop(guard);
 
-        {
+        let updated_cache = {
             let mut snap_guard = self.snapshot.write().await;
-            if let Some(entry) = Arc::make_mut(&mut *snap_guard).terminals.get_mut(terminal) {
-                merge_labels(&mut entry.labels, &label_map, false);
-                self.bump_terminal_rev(terminal);
+            if snapshot_matches_expected(&snap_guard) {
+                if let Some(entry) = Arc::make_mut(&mut *snap_guard).terminals.get_mut(terminal) {
+                    merge_labels(&mut entry.labels, &label_map, false);
+                    self.bump_terminal_rev(terminal);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        if !updated_cache {
+            return Ok(false);
         }
         let _ = self.updates.send(CoreUpdate::TerminalChanged {
             address: terminal.to_string(),
@@ -3343,6 +3360,10 @@ pub(crate) mod test_mock {
         pub fail_rm_terminals: HashMap<String, String>,
         pub fail_label_terminals: HashMap<String, String>,
         pub inject_on_next_terminal_get: Option<(String, Value)>,
+        pub gate_next_terminal_label: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
         pub hello_core_id: String,
         pub drop_conn_on_kill_then_core_id: Option<String>,
         run_call_count: usize,
@@ -3383,6 +3404,7 @@ pub(crate) mod test_mock {
                 fail_rm_terminals: HashMap::new(),
                 fail_label_terminals: HashMap::new(),
                 inject_on_next_terminal_get: None,
+                gate_next_terminal_label: None,
                 hello_core_id: "core-test".into(),
                 drop_conn_on_kill_then_core_id: None,
                 run_call_count: 0,
@@ -3415,6 +3437,10 @@ pub(crate) mod test_mock {
                                 .to_string();
                             let params = req.get("params").cloned().unwrap_or(json!({}));
 
+                            let mut pending_label_gate: Option<(
+                                tokio::sync::oneshot::Sender<()>,
+                                tokio::sync::oneshot::Receiver<()>,
+                            )> = None;
                             let resp = {
                                 let mut guard = st.lock().unwrap();
                                 guard.calls.push((method.clone(), params.clone()));
@@ -3575,6 +3601,8 @@ pub(crate) mod test_mock {
                                                     }
                                                 }
                                             }
+                                            pending_label_gate =
+                                                guard.gate_next_terminal_label.take();
                                             Ok(json!({ "ok": true }))
                                         }
                                     }
@@ -3595,6 +3623,10 @@ pub(crate) mod test_mock {
                                     _ => Ok(json!({ "ok": true })),
                                 }
                             };
+                            if let Some((entered_tx, release_rx)) = pending_label_gate {
+                                let _ = entered_tx.send(());
+                                let _ = release_rx.await;
+                            }
                             let frame = match resp {
                                 Ok(result) => {
                                     json!({ "jsonrpc": "2.0", "id": id, "result": result })
@@ -5568,5 +5600,124 @@ mod tests {
             st.terminals["t-1"]["labels"]["keep.session_id"].as_str(),
             Some("sid-new")
         );
+    }
+
+    #[tokio::test]
+    async fn c4_clear_terminal_labels_preserves_replacement_snapshot_while_rpc_pending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mock, client) = test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-1",
+                    "name": "Proj",
+                    "folder": "/tmp/synthetic/proj",
+                    "tabs": [{
+                        "id": "tb-1",
+                        "name": "Tab",
+                        "root": { "id": "p-1", "type": "block", "content": { "terminal": "t-1" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-1",
+                "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+                "foreground": { "name": "zsh", "argv": ["-zsh"] },
+                "status": null,
+                "labels": {
+                    "keep.agent": "codex",
+                    "keep.session_id": "sid-old",
+                    "keep.session_file": "/tmp/synthetic/old.jsonl"
+                }
+            })],
+        );
+        client.refresh_all().await.unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        mock.state.lock().unwrap().gate_next_terminal_label = Some((entered_tx, release_rx));
+
+        let mut clear_labels = BTreeMap::new();
+        clear_labels.insert("keep.agent".into(), String::new());
+        clear_labels.insert("keep.session_id".into(), String::new());
+        clear_labels.insert("keep.session_file".into(), String::new());
+        let expected: BTreeMap<String, Option<String>> = [
+            ("keep.agent", Some("codex")),
+            ("keep.session_id", Some("sid-old")),
+            ("keep.session_file", Some("/tmp/synthetic/old.jsonl")),
+            ("t3.agent", None),
+            ("t3.session_id", None),
+            ("t3.session_file", None),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+        .collect();
+
+        let client_task = Arc::clone(&client);
+        let fut = tokio::spawn(async move {
+            client_task
+                .clear_terminal_labels_if_current("t-1", clear_labels, &expected, |t, _| {
+                    t.term_state != "finished"
+                        && !t.has_live_agent_status
+                        && terminal_program_is_shell(t)
+                })
+                .await
+        });
+
+        // Wait deterministically until herdr-core applied terminal.label and its response is pending.
+        entered_rx.await.unwrap();
+
+        // While the terminal.label response / cache update is pending, a replacement SessionStart
+        // updates CoreClient's snapshot with fresh foreground & session labels.
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "foreground",
+                    "terminal": "t-1",
+                    "data": {
+                        "program": { "key": "codex", "name": "codex", "shell": false, "agent": true },
+                        "argv": ["codex"]
+                    }
+                })
+            )
+            .await
+        );
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "labels",
+                    "terminal": "t-1",
+                    "data": {
+                        "labels": {
+                            "keep.agent": "codex",
+                            "keep.session_id": "sid-replacement",
+                            "keep.session_file": "/tmp/synthetic/replacement.jsonl"
+                        }
+                    }
+                })
+            )
+            .await
+        );
+
+        let _ = release_tx.send(());
+        let ran = fut.await.unwrap().unwrap();
+        assert!(
+            !ran,
+            "post-RPC cache update must skip when replacement events already updated snapshot"
+        );
+        let snap = client.snapshot().await;
+        let labels = &snap.terminals["t-1"].labels;
+        assert_eq!(labels.get("keep.agent").map(String::as_str), Some("codex"));
+        assert_eq!(
+            labels.get("keep.session_id").map(String::as_str),
+            Some("sid-replacement")
+        );
+        assert_eq!(
+            labels.get("keep.session_file").map(String::as_str),
+            Some("/tmp/synthetic/replacement.jsonl")
+        );
+        drop(mock);
     }
 }
