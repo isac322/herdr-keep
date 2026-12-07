@@ -3642,11 +3642,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spawn_background_loop_core_event_burst_does_not_starve_git_poll() {
         let dir = TempDir::new().unwrap();
-        let repo_dir = fs::canonicalize(dir.path())
-            .unwrap()
-            .join("repo-core-starve");
+        let base_dir = PathBuf::from(crate::domain::path::clean_display_path(
+            &fs::canonicalize(dir.path()).unwrap(),
+        ));
+        let repo_dir = base_dir.join("repo-core-starve");
         init_clean_git_repo_for_scheduler_test(&repo_dir);
-        let repo_str = repo_dir.to_string_lossy().into_owned();
+        let repo_str = crate::domain::path::clean_display_path(&repo_dir);
+        let cache_key = format!("local::{}", repo_str);
 
         let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
             dir.path(),
@@ -3704,14 +3706,14 @@ mod tests {
 
         let initial_checked_at = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                if let Some(rec) = store
-                    .list_git_cache()
-                    .unwrap()
-                    .values()
-                    .find(|g| g.is_git)
-                    .cloned()
-                {
+                let cache = store.list_git_cache().unwrap();
+                if let Some(rec) = cache.get(&cache_key).filter(|g| g.is_git).cloned() {
                     assert!(!rec.dirty, "initial repo state must be clean");
+                    assert_eq!(
+                        cache.len(),
+                        1,
+                        "normalized repo path must produce a single git_cache entry"
+                    );
                     return rec.checked_at;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3736,8 +3738,7 @@ mod tests {
         let control_rec = store
             .list_git_cache()
             .unwrap()
-            .values()
-            .find(|g| g.is_git)
+            .get(&cache_key)
             .cloned()
             .unwrap();
         assert!(
@@ -3763,8 +3764,7 @@ mod tests {
             let rec = store
                 .list_git_cache()
                 .unwrap()
-                .values()
-                .find(|g| g.is_git)
+                .get(&cache_key)
                 .cloned()
                 .unwrap();
             if rec.dirty && rec.checked_at > initial_checked_at {
@@ -3788,8 +3788,7 @@ mod tests {
         let rec_after = store
             .list_git_cache()
             .unwrap()
-            .values()
-            .find(|g| g.is_git)
+            .get(&cache_key)
             .cloned()
             .unwrap();
         assert_eq!(
@@ -3801,11 +3800,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spawn_background_loop_wake_and_git_push_honor_lowered_pr_poll_seconds() {
         let dir = TempDir::new().unwrap();
-        let repo_dir = fs::canonicalize(dir.path())
-            .unwrap()
-            .join("repo-wake-starve");
+        let base_dir = PathBuf::from(crate::domain::path::clean_display_path(
+            &fs::canonicalize(dir.path()).unwrap(),
+        ));
+        let repo_dir = base_dir.join("repo-wake-starve");
         init_clean_git_repo_for_scheduler_test(&repo_dir);
-        let repo_str = repo_dir.to_string_lossy().into_owned();
+        let repo_str = crate::domain::path::clean_display_path(&repo_dir);
+        let cache_key = format!("local::{}", repo_str);
 
         let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
             dir.path(),
@@ -3862,14 +3863,14 @@ mod tests {
 
         let initial_checked_at = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                if let Some(rec) = store
-                    .list_git_cache()
-                    .unwrap()
-                    .values()
-                    .find(|g| g.is_git)
-                    .cloned()
-                {
+                let cache = store.list_git_cache().unwrap();
+                if let Some(rec) = cache.get(&cache_key).filter(|g| g.is_git).cloned() {
                     assert!(!rec.dirty, "initial repo state must be clean");
+                    assert_eq!(
+                        cache.len(),
+                        1,
+                        "normalized repo path must produce a single git_cache entry"
+                    );
                     return rec.checked_at;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3896,8 +3897,7 @@ mod tests {
         let before_lower = store
             .list_git_cache()
             .unwrap()
-            .values()
-            .find(|g| g.is_git)
+            .get(&cache_key)
             .cloned()
             .unwrap();
         assert!(
@@ -3925,8 +3925,7 @@ mod tests {
             let rec = store
                 .list_git_cache()
                 .unwrap()
-                .values()
-                .find(|g| g.is_git)
+                .get(&cache_key)
                 .cloned()
                 .unwrap();
             if rec.dirty && rec.checked_at > initial_checked_at {
@@ -3946,8 +3945,7 @@ mod tests {
         let rec_after = store
             .list_git_cache()
             .unwrap()
-            .values()
-            .find(|g| g.is_git)
+            .get(&cache_key)
             .cloned()
             .unwrap();
         assert_eq!(
@@ -4041,11 +4039,12 @@ mod tests {
     #[tokio::test]
     async fn spawn_background_loop_non_git_workspace_does_not_force_poll() {
         let dir = TempDir::new().unwrap();
-        let plain_dir = fs::canonicalize(dir.path())
-            .unwrap()
-            .join("plain-workspace");
+        let base_dir = PathBuf::from(crate::domain::path::clean_display_path(
+            &fs::canonicalize(dir.path()).unwrap(),
+        ));
+        let plain_dir = base_dir.join("plain-workspace");
         fs::create_dir_all(&plain_dir).unwrap();
-        let plain_str = plain_dir.to_string_lossy().into_owned();
+        let plain_str = crate::domain::path::clean_display_path(&plain_dir);
 
         let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
             dir.path(),
