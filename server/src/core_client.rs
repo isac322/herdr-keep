@@ -1558,6 +1558,163 @@ impl CoreClient {
         Ok(())
     }
 
+    /// Clears stale agent labels on `terminal` only if both `CoreClient`'s latest snapshot
+    /// (checked after acquiring `rpc_conn` serialization, with the snapshot lock dropped
+    /// before any socket I/O) and a live `terminal.get` probe still confirm `still_eligible`
+    /// and unchanged values for `expected_stale_labels`.
+    pub async fn clear_terminal_labels_if_current<F>(
+        &self,
+        terminal: &str,
+        clear_labels: BTreeMap<String, String>,
+        expected_stale_labels: &BTreeMap<String, Option<String>>,
+        still_eligible: F,
+    ) -> Result<bool, String>
+    where
+        F: Fn(&CoreTerminal, Option<&CorePane>) -> bool,
+    {
+        if clear_labels.is_empty() {
+            return Ok(false);
+        }
+        let label_map: serde_json::Map<String, Value> = clear_labels
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        let labels_match_expected = |labels: &BTreeMap<String, String>| -> bool {
+            expected_stale_labels
+                .iter()
+                .all(|(k, expected)| labels.get(k) == expected.as_ref())
+        };
+
+        let mut guard = self.rpc_conn.lock().await;
+        // Revalidate against the latest snapshot without holding the snapshot RwLock across I/O.
+        let (snap_ok, cur_pane) = {
+            let snap = self.snapshot.read().await;
+            let pane = snap
+                .panes
+                .iter()
+                .find(|p| p.terminal.as_deref() == Some(terminal))
+                .cloned();
+            let ok = snap.connected
+                && snap.terminals.get(terminal).is_some_and(|t| {
+                    still_eligible(t, pane.as_ref()) && labels_match_expected(&t.labels)
+                });
+            (ok, pane)
+        };
+        if !snap_ok {
+            return Ok(false);
+        }
+
+        let mut conn = match guard.take() {
+            Some(c) => c,
+            None => RpcConn::connect(&self.sock_path)
+                .await
+                .map_err(|e| format!("herdr-core {}: {e}", self.sock_path.display()))?,
+        };
+
+        // Revalidate live state on herdr-core (e.g. a replacement SessionStart hook writing
+        // through a separate connection before the push event reaches CoreClient).
+        let get_params = json!({ "terminal": terminal });
+        let live_val = match conn.call("terminal.get", get_params.clone()).await {
+            Ok(v) => v,
+            Err(RpcCallError::Protocol(msg)) => {
+                *guard = Some(conn);
+                return Err(msg);
+            }
+            Err(RpcCallError::Transport(_)) => {
+                drop(conn);
+                let mut fresh = RpcConn::connect(&self.sock_path)
+                    .await
+                    .map_err(|e| format!("herdr-core {}: {e}", self.sock_path.display()))?;
+                match fresh.call("terminal.get", get_params).await {
+                    Ok(v) => {
+                        conn = fresh;
+                        v
+                    }
+                    Err(RpcCallError::Protocol(msg)) => {
+                        *guard = Some(fresh);
+                        return Err(msg);
+                    }
+                    Err(RpcCallError::Transport(msg)) => return Err(msg),
+                }
+            }
+        };
+
+        let raw = live_val.get("terminal").unwrap_or(&live_val);
+        if let Some(obj) = raw.get("labels").and_then(|v| v.as_object()) {
+            let mut live_labels = BTreeMap::new();
+            merge_labels(&mut live_labels, obj, true);
+            if !labels_match_expected(&live_labels) {
+                *guard = Some(conn);
+                return Ok(false);
+            }
+        }
+        if let Some(live_term) = parse_terminal(raw) {
+            if !still_eligible(&live_term, cur_pane.as_ref()) {
+                *guard = Some(conn);
+                return Ok(false);
+            }
+        } else {
+            // Minimal mocks may omit address/program on terminal.get; still guard status/foreground/state.
+            if raw.get("state").and_then(|v| v.as_str()) == Some("finished") {
+                *guard = Some(conn);
+                return Ok(false);
+            }
+            if let Some(st) = raw.get("status") {
+                let st_str = st
+                    .as_str()
+                    .or_else(|| st.get("state").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                if matches!(st_str, "working" | "pending_approval" | "awaiting_input") {
+                    *guard = Some(conn);
+                    return Ok(false);
+                }
+            }
+            if let Some(fg) = raw.get("foreground").filter(|v| !v.is_null()) {
+                let (fg_prog, fg_sh, fg_ag) =
+                    parse_program_value(fg.get("program").or_else(|| fg.get("name")));
+                if fg_ag == Some(true)
+                    || (fg_sh != Some(true) && !fg_prog.is_empty() && !is_shell_program(&fg_prog))
+                {
+                    *guard = Some(conn);
+                    return Ok(false);
+                }
+            }
+        }
+
+        match conn
+            .call(
+                "terminal.label",
+                json!({ "terminal": terminal, "labels": label_map }),
+            )
+            .await
+        {
+            Ok(_) => {
+                *guard = Some(conn);
+            }
+            Err(RpcCallError::Protocol(msg)) => {
+                *guard = Some(conn);
+                return Err(msg);
+            }
+            Err(RpcCallError::Transport(msg)) => {
+                drop(conn);
+                return Err(msg);
+            }
+        }
+        drop(guard);
+
+        {
+            let mut snap_guard = self.snapshot.write().await;
+            if let Some(entry) = Arc::make_mut(&mut *snap_guard).terminals.get_mut(terminal) {
+                merge_labels(&mut entry.labels, &label_map, false);
+                self.bump_terminal_rev(terminal);
+            }
+        }
+        let _ = self.updates.send(CoreUpdate::TerminalChanged {
+            address: terminal.to_string(),
+        });
+        Ok(true)
+    }
+
     pub fn spawn_listeners(self: &Arc<Self>, shutdown: tokio::sync::watch::Receiver<bool>) {
         // Subscription 1: terminals & status changes
         let client1 = Arc::clone(self);
@@ -3185,6 +3342,7 @@ pub(crate) mod test_mock {
         pub force_next_doc_set_conflict: bool,
         pub fail_rm_terminals: HashMap<String, String>,
         pub fail_label_terminals: HashMap<String, String>,
+        pub inject_on_next_terminal_get: Option<(String, Value)>,
         pub hello_core_id: String,
         pub drop_conn_on_kill_then_core_id: Option<String>,
         run_call_count: usize,
@@ -3224,6 +3382,7 @@ pub(crate) mod test_mock {
                 force_next_doc_set_conflict: false,
                 fail_rm_terminals: HashMap::new(),
                 fail_label_terminals: HashMap::new(),
+                inject_on_next_terminal_get: None,
                 hello_core_id: "core-test".into(),
                 drop_conn_on_kill_then_core_id: None,
                 run_call_count: 0,
@@ -3342,6 +3501,16 @@ pub(crate) mod test_mock {
                                             .get("terminal")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
+                                        if let Some((target, replacement)) =
+                                            guard.inject_on_next_terminal_get.take()
+                                        {
+                                            if target == addr {
+                                                guard.terminals.insert(target, replacement);
+                                            } else {
+                                                guard.inject_on_next_terminal_get =
+                                                    Some((target, replacement));
+                                            }
+                                        }
                                         Ok(guard.terminals.get(addr).cloned().unwrap_or_else(
                                             || json!({ "address": addr, "labels": {} }),
                                         ))
@@ -5196,5 +5365,208 @@ mod tests {
 
         let _ = stop_tx.send(true);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn c4_clear_terminal_labels_skips_when_snapshot_updates_under_rpc_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mock, client) = test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-1",
+                    "name": "Proj",
+                    "folder": "/tmp/synthetic/proj",
+                    "tabs": [{
+                        "id": "tb-1",
+                        "name": "Tab",
+                        "root": { "id": "p-1", "type": "block", "content": { "terminal": "t-1" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-1",
+                "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+                "foreground": { "name": "zsh", "argv": ["-zsh"] },
+                "status": null,
+                "labels": {
+                    "keep.agent": "codex",
+                    "keep.session_id": "sid-old",
+                    "keep.session_file": "/tmp/synthetic/old.jsonl"
+                }
+            })],
+        );
+        client.refresh_all().await.unwrap();
+        mock.state.lock().unwrap().calls.clear();
+
+        let mut clear_labels = BTreeMap::new();
+        clear_labels.insert("keep.agent".into(), String::new());
+        clear_labels.insert("keep.session_id".into(), String::new());
+        clear_labels.insert("keep.session_file".into(), String::new());
+        let expected: BTreeMap<String, Option<String>> = [
+            ("keep.agent", Some("codex")),
+            ("keep.session_id", Some("sid-old")),
+            ("keep.session_file", Some("/tmp/synthetic/old.jsonl")),
+            ("t3.agent", None),
+            ("t3.session_id", None),
+            ("t3.session_file", None),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+        .collect();
+
+        // Hold RPC serialization while a replacement agent + session start updates CoreClient's snapshot.
+        let rpc_hold = client.rpc_conn.lock().await;
+        let client_task = Arc::clone(&client);
+        let fut = tokio::spawn(async move {
+            client_task
+                .clear_terminal_labels_if_current("t-1", clear_labels, &expected, |t, _| {
+                    t.term_state != "finished"
+                        && !t.has_live_agent_status
+                        && terminal_program_is_shell(t)
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "foreground",
+                    "terminal": "t-1",
+                    "data": {
+                        "program": { "key": "codex", "name": "codex", "shell": false, "agent": true },
+                        "argv": ["codex"]
+                    }
+                })
+            )
+            .await
+        );
+        assert!(
+            apply_terminal_event_to_snapshot(
+                &client,
+                &json!({
+                    "type": "labels",
+                    "terminal": "t-1",
+                    "data": {
+                        "labels": {
+                            "keep.agent": "codex",
+                            "keep.session_id": "sid-new",
+                            "keep.session_file": "/tmp/synthetic/new.jsonl"
+                        }
+                    }
+                })
+            )
+            .await
+        );
+        drop(rpc_hold);
+
+        let ran = fut.await.unwrap().unwrap();
+        assert!(
+            !ran,
+            "cleanup must skip once snapshot reflects replacement session"
+        );
+        assert!(
+            mock.state.lock().unwrap().calls.is_empty(),
+            "snapshot revalidation must skip before issuing terminal.get or terminal.label"
+        );
+        let snap = client.snapshot().await;
+        assert_eq!(
+            snap.terminals["t-1"]
+                .labels
+                .get("keep.session_id")
+                .map(String::as_str),
+            Some("sid-new")
+        );
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn c4_clear_terminal_labels_skips_when_live_terminal_get_sees_external_session_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mock, client) = test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-1",
+                    "name": "Proj",
+                    "folder": "/tmp/synthetic/proj",
+                    "tabs": [{
+                        "id": "tb-1",
+                        "name": "Tab",
+                        "root": { "id": "p-1", "type": "block", "content": { "terminal": "t-1" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-1",
+                "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+                "foreground": { "name": "zsh", "argv": ["-zsh"] },
+                "status": null,
+                "labels": {
+                    "keep.agent": "codex",
+                    "keep.session_id": "sid-old",
+                    "keep.session_file": "/tmp/synthetic/old.jsonl"
+                }
+            })],
+        );
+        client.refresh_all().await.unwrap();
+        mock.state.lock().unwrap().calls.clear();
+
+        // Simulate SessionStart hook writing fresh labels directly to herdr-core via external socket
+        // before the push event reaches CoreClient's snapshot.
+        mock.state.lock().unwrap().terminals.insert(
+            "t-1".into(),
+            json!({
+                "address": "t-1",
+                "program": { "key": "codex", "name": "codex", "shell": false, "agent": true },
+                "foreground": { "name": "codex", "argv": ["codex"] },
+                "status": "idle",
+                "labels": {
+                    "keep.agent": "codex",
+                    "keep.session_id": "sid-new",
+                    "keep.session_file": "/tmp/synthetic/new.jsonl"
+                }
+            }),
+        );
+
+        let mut clear_labels = BTreeMap::new();
+        clear_labels.insert("keep.agent".into(), String::new());
+        clear_labels.insert("keep.session_id".into(), String::new());
+        clear_labels.insert("keep.session_file".into(), String::new());
+        let expected: BTreeMap<String, Option<String>> = [
+            ("keep.agent", Some("codex")),
+            ("keep.session_id", Some("sid-old")),
+            ("keep.session_file", Some("/tmp/synthetic/old.jsonl")),
+            ("t3.agent", None),
+            ("t3.session_id", None),
+            ("t3.session_file", None),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+        .collect();
+
+        let ran = client
+            .clear_terminal_labels_if_current("t-1", clear_labels, &expected, |t, _| {
+                t.term_state != "finished"
+                    && !t.has_live_agent_status
+                    && terminal_program_is_shell(t)
+            })
+            .await
+            .unwrap();
+        assert!(
+            !ran,
+            "cleanup must skip when live terminal.get observes replacement session"
+        );
+        let st = mock.state.lock().unwrap();
+        assert!(
+            !st.calls.iter().any(|(m, _)| m == "terminal.label"),
+            "must not issue terminal.label when live terminal.get sees replacement session"
+        );
+        assert_eq!(
+            st.terminals["t-1"]["labels"]["keep.session_id"].as_str(),
+            Some("sid-new")
+        );
     }
 }

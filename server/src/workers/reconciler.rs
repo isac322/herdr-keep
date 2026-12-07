@@ -199,6 +199,15 @@ pub fn shell_argv_has_command_flag(argv: &[String]) -> bool {
     false
 }
 
+fn is_idle_shell_eligible_for_label_cleanup(term: &CoreTerminal, pane: Option<&CorePane>) -> bool {
+    let cur_ag = detect_terminal_agent_kind(term, pane);
+    (cur_ag.is_empty() || cur_ag == "shell")
+        && term.term_state != "finished"
+        && !term.has_live_agent_status
+        && terminal_program_is_shell(term)
+        && !shell_argv_has_command_flag(&term.fg_argv)
+}
+
 pub fn detect_terminal_agent_kind(term: &CoreTerminal, pane: Option<&CorePane>) -> String {
     let pane_is_non_shell_agent = pane.is_some_and(|p| {
         p.program_is_agent == Some(true)
@@ -1768,6 +1777,7 @@ pub async fn reconcile_local_with_forest(
                 // F-11: Clear sticky agent labels & volatile caches once a pane settles back to an
                 // interactive shell (either immediately after observing a prior agent or after 2.5s idle shell).
                 let mut mutated_labels = false;
+                let mut refresh_tab_snap = false;
                 if eff_snap.connected {
                     for p in &eff_tab_panes {
                         let Some(term) = p
@@ -1783,11 +1793,7 @@ pub async fn reconcile_local_with_forest(
                                 .prior_agent_by_term
                                 .insert(term.address.clone(), cur_ag);
                             state.shell_idle_since_by_term.remove(&term.address);
-                        } else if term.term_state != "finished"
-                            && !term.has_live_agent_status
-                            && terminal_program_is_shell(term)
-                            && !shell_argv_has_command_flag(&term.fg_argv)
-                        {
+                        } else if is_idle_shell_eligible_for_label_cleanup(term, Some(p)) {
                             const STALE_AGENT_LABELS: [&str; 6] = [
                                 "keep.agent",
                                 "keep.session_id",
@@ -1801,6 +1807,11 @@ pub async fn reconcile_local_with_forest(
                                 .filter(|k| term.labels.contains_key(**k))
                                 .map(|k| ((*k).to_string(), String::new()))
                                 .collect();
+                            let expected_stale_labels: BTreeMap<String, Option<String>> =
+                                STALE_AGENT_LABELS
+                                    .iter()
+                                    .map(|k| ((*k).to_string(), term.labels.get(*k).cloned()))
+                                    .collect();
                             let has_stale_labels = !clear_labels.is_empty();
                             let saw_prior_agent =
                                 state.prior_agent_by_term.contains_key(&term.address);
@@ -1812,14 +1823,30 @@ pub async fn reconcile_local_with_forest(
                                 let mut cleared_ok = true;
                                 if has_stale_labels {
                                     // Herdr terminal.label merges patches; empty string deletes keys.
-                                    if core_client
-                                        .label_terminal(&term.address, clear_labels)
+                                    // Revalidate current snapshot & live terminal state before deleting
+                                    // so a replacement agent/SessionStart cannot have fresh labels wiped.
+                                    match core_client
+                                        .clear_terminal_labels_if_current(
+                                            &term.address,
+                                            clear_labels,
+                                            &expected_stale_labels,
+                                            |cur_term, cur_pane| {
+                                                is_idle_shell_eligible_for_label_cleanup(
+                                                    cur_term, cur_pane,
+                                                )
+                                            },
+                                        )
                                         .await
-                                        .is_ok()
                                     {
-                                        mutated_labels = true;
-                                    } else {
-                                        cleared_ok = false;
+                                        Ok(true) => {
+                                            mutated_labels = true;
+                                        }
+                                        Ok(false) => {
+                                            refresh_tab_snap = true;
+                                        }
+                                        Err(_) => {
+                                            cleared_ok = false;
+                                        }
                                     }
                                 }
                                 if cleared_ok && (saw_prior_agent || has_stale_labels) {
@@ -1842,11 +1869,11 @@ pub async fn reconcile_local_with_forest(
                     }
                 }
 
-                // Re-read final snapshot only if label cleanup actually mutated labels.
+                // Re-read final snapshot if label cleanup mutated labels or detected a concurrent change.
                 if mutated_labels {
                     did_local_mutate = true;
                 }
-                let final_tab_snap = if eff_snap.connected && mutated_labels {
+                let final_tab_snap = if eff_snap.connected && (mutated_labels || refresh_tab_snap) {
                     Some(core_client.snapshot().await)
                 } else {
                     None
@@ -9158,6 +9185,125 @@ mod tests {
                 .map(String::as_str),
             Some("keep-me")
         );
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn c4_reconcile_skips_stale_label_clear_when_replacement_session_arrives_mid_tick() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("proj-race");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let events = EventBus::new(64);
+        let tab_locks = TabLockRegistry::new();
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-race",
+                    "name": "Project Race",
+                    "folder": proj.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-race",
+                        "name": "RaceTab",
+                        "root": { "id": "p-race", "type": "block", "content": { "terminal": "t-race" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-race",
+                "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+                "foreground": { "name": "zsh", "argv": ["-zsh"], "cwd": proj.to_string_lossy() },
+                "status": null,
+                "cwd": proj.to_string_lossy(),
+                "labels": {
+                    "keep.agent": "codex",
+                    "keep.session_id": "sid-old",
+                    "keep.session_file": "/tmp/synthetic/old.jsonl",
+                    "herdr.space": "sp-race",
+                    "custom.tag": "keep-me"
+                }
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        // Between initial snapshot capture and label cleanup, simulate a replacement agent
+        // starting and writing fresh SessionStart labels onto herdr-core via a separate connection.
+        mock.state.lock().unwrap().inject_on_next_terminal_get = Some((
+            "t-race".into(),
+            json!({
+                "address": "t-race",
+                "program": { "key": "codex", "name": "codex", "shell": false, "agent": true },
+                "foreground": { "name": "codex", "argv": ["codex"], "cwd": proj.to_string_lossy() },
+                "app": "codex",
+                "agent": "codex",
+                "status": "idle",
+                "cwd": proj.to_string_lossy(),
+                "labels": {
+                    "keep.agent": "codex",
+                    "keep.session_id": "sid-replacement",
+                    "keep.session_file": "/tmp/synthetic/replacement.jsonl",
+                    "herdr.space": "sp-race",
+                    "custom.tag": "keep-me"
+                }
+            }),
+        ));
+
+        let mut rstate = ReconcileState::default();
+        rstate
+            .prior_agent_by_term
+            .insert("t-race".into(), "codex".into());
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        let st = mock.state.lock().unwrap();
+        assert!(
+            !st.calls.iter().any(|(m, _)| m == "terminal.label"),
+            "reconciler must not erase replacement session labels when terminal changed mid-tick"
+        );
+        let mock_labels = st.terminals["t-race"]["labels"].as_object().unwrap();
+        assert_eq!(
+            mock_labels.get("keep.agent").and_then(|v| v.as_str()),
+            Some("codex")
+        );
+        assert_eq!(
+            mock_labels.get("keep.session_id").and_then(|v| v.as_str()),
+            Some("sid-replacement")
+        );
+        assert_eq!(
+            mock_labels
+                .get("keep.session_file")
+                .and_then(|v| v.as_str()),
+            Some("/tmp/synthetic/replacement.jsonl")
+        );
+        assert_eq!(
+            mock_labels.get("herdr.space").and_then(|v| v.as_str()),
+            Some("sp-race")
+        );
+        assert_eq!(
+            mock_labels.get("custom.tag").and_then(|v| v.as_str()),
+            Some("keep-me")
+        );
+        assert!(!rstate.prior_agent_by_term.contains_key("t-race"));
+        drop(st);
         drop(mock);
     }
 }
