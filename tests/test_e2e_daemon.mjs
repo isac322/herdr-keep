@@ -178,6 +178,22 @@ function startMockCore(sockPath, state = {}) {
           result = { ok: true };
         } else if (msg.method === "terminal.keep") {
           result = { ok: true };
+        } else if (msg.method === "terminal.label") {
+          const tObj = terminals.find((t) => t.address === msg.params?.terminal);
+          const patch = msg.params?.labels;
+          if (tObj && patch && typeof patch === "object") {
+            if (!tObj.labels || typeof tObj.labels !== "object") {
+              tObj.labels = {};
+            }
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === "" || v === null) {
+                delete tObj.labels[k];
+              } else {
+                tObj.labels[k] = v;
+              }
+            }
+          }
+          result = { ok: true };
         }
         if (id !== null && id !== undefined) {
           sock.write(`${JSON.stringify(error ? { jsonrpc: "2.0", id, error } : { jsonrpc: "2.0", id, result })}\n`);
@@ -213,6 +229,7 @@ function startMockCore(sockPath, state = {}) {
           terminals.length = 0;
           terminals.push(...nextTerms);
         },
+        getTerminals: () => terminals,
         emit,
         close: () =>
           new Promise((res) => {
@@ -2214,6 +2231,180 @@ try {
       } catch {}
       try {
         fs.rmSync(coldTmp, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // E2E-22 (C4): Stale keep/t3 labels cleared via empty values without ~10Hz merge loop
+  // -------------------------------------------------------------------------
+  {
+    const c4Tmp = fs.mkdtempSync(path.join(shortTmpBase, "hk-c4-"));
+    const c4Proj = path.join(c4Tmp, "proj");
+    const c4Home = path.join(c4Tmp, "home");
+    const c4AppHome = path.join(c4Tmp, "app");
+    const c4StateDir = path.join(c4Tmp, "state");
+    const c4Sock = makeCoreSock(c4Tmp, "core-c4");
+    fs.mkdirSync(c4Proj, { recursive: true });
+    fs.mkdirSync(c4Home, { recursive: true });
+    fs.mkdirSync(c4AppHome, { recursive: true });
+    fs.mkdirSync(c4StateDir, { recursive: true });
+    const c4WsPath = path.join(c4StateDir, "ws.json");
+    const c4Env = {
+      ...process.env,
+      HOME: c4Home,
+      HERDR_CORE_SOCK: c4Sock,
+      HERDR_APP_HOME: c4AppHome,
+      HERDR_KEEPD_STATE_DIR: c4StateDir,
+      RUST_LOG: "error",
+    };
+    let c4Core = null;
+    let cC4 = null;
+    try {
+      const agentTerm = {
+        address: "t-c4",
+        pid: 401,
+        cwd: c4Proj,
+        state: "live",
+        status: "idle",
+        app: "codex",
+        agent: "codex",
+        program: { key: "codex", name: "codex", shell: false, agent: true },
+        foreground: { name: "codex", argv: ["codex"], cwd: c4Proj },
+        labels: {
+          "keep.agent": "codex",
+          "keep.session_id": "sid-e2e-c4",
+          "keep.session_file": "/tmp/synthetic/e2e-c4.jsonl",
+          "herdr.space": "sp-c4",
+          "custom.tag": "keep-me",
+        },
+      };
+      c4Core = await startMockCore(c4Sock, {
+        coreId: "core-c4",
+        cwd: c4Proj,
+        spaces: [
+          {
+            id: "sp-c4",
+            name: "C4 Space",
+            folder: c4Proj,
+            tabs: [
+              {
+                id: "tb-c4",
+                name: "C4Tab",
+                active: true,
+                root: {
+                  type: "block",
+                  id: "p-c4",
+                  content: { terminal: "t-c4" },
+                },
+              },
+            ],
+          },
+        ],
+        terminals: [agentTerm],
+      });
+      await execFileAsync(DAEMON_BIN, ["serve", "--daemon"], { env: c4Env, timeout: 20000 });
+      await waitForFile(c4WsPath);
+      const sdkC4 = loadSdkClient(c4Home, { noTimers: true });
+      cC4 = new sdkC4.KeepClient({
+        subscribeEvents: true,
+        autoReconnect: false,
+        clientKind: "herdr-app",
+        clientName: "c4-v2",
+        readWsConfig: async () => JSON.parse(await fsp.readFile(c4WsPath, "utf8")),
+        timerProvider: {
+          sleep: (ms) =>
+            new Promise((resolve) => {
+              const t = setTimeout(resolve, Math.max(0, Number(ms) || 0));
+              t.unref?.();
+            }),
+        },
+      });
+      await cC4.connect({ timeoutMs: 5000 });
+
+      // Wait for daemon to reconcile initial live agent thread so prior_agent_by_term is recorded.
+      const dlInit = Date.now() + 3000;
+      let seenInit = false;
+      while (Date.now() < dlInit) {
+        const s = await cC4.getSnapshot(null);
+        const m = s.machines[s.local_core_id];
+        if (m?.threads?.["tb-c4"]) {
+          seenInit = true;
+          break;
+        }
+        await sleep(50);
+      }
+      assert.ok(seenInit, "E2E-22: daemon must observe initial live agent tab tb-c4");
+
+      // Agent exits back to interactive zsh while sticky keep.* labels remain on the terminal.
+      const shellTerm = {
+        address: "t-c4",
+        pid: 401,
+        cwd: c4Proj,
+        state: "live",
+        status: null,
+        program: { key: "shell", name: "zsh", shell: true, agent: false },
+        foreground: { name: "zsh", argv: ["-zsh"], cwd: c4Proj },
+        labels: { ...agentTerm.labels },
+      };
+      c4Core.setTerminals([shellTerm]);
+      c4Core.emit("event", { type: "foreground", terminal: shellTerm });
+
+      const dlClear = Date.now() + 3000;
+      while (Date.now() < dlClear) {
+        const t = c4Core.getTerminals().find((x) => x.address === "t-c4");
+        if (
+          t &&
+          !("keep.agent" in (t.labels || {})) &&
+          !("keep.session_id" in (t.labels || {})) &&
+          !("keep.session_file" in (t.labels || {}))
+        ) {
+          break;
+        }
+        await sleep(50);
+      }
+
+      const clearedTerm = c4Core.getTerminals().find((x) => x.address === "t-c4");
+      assert.ok(clearedTerm, "E2E-22: terminal t-c4 still present");
+      assert.equal("keep.agent" in clearedTerm.labels, false, "E2E-22: keep.agent deleted");
+      assert.equal("keep.session_id" in clearedTerm.labels, false, "E2E-22: keep.session_id deleted");
+      assert.equal("keep.session_file" in clearedTerm.labels, false, "E2E-22: keep.session_file deleted");
+      assert.equal(clearedTerm.labels["herdr.space"], "sp-c4", "E2E-22: herdr.space preserved");
+      assert.equal(clearedTerm.labels["custom.tag"], "keep-me", "E2E-22: custom.tag preserved");
+
+      const labelCallsNow = c4Core.rpcCalls.filter(
+        (c) => c.method === "terminal.label" && c.params?.terminal === "t-c4"
+      );
+      assert.equal(labelCallsNow.length, 1, "E2E-22: expected exactly 1 terminal.label RPC");
+      assert.deepEqual(
+        labelCallsNow[0].params.labels,
+        { "keep.agent": "", "keep.session_id": "", "keep.session_file": "" },
+        "E2E-22: terminal.label sends empty-string deletions only for stale keys"
+      );
+
+      // Observe for 800ms to prove scheduler+reconciler do NOT spin in a ~10Hz terminal.label loop.
+      await sleep(800);
+      const labelCallsAfterWindow = c4Core.rpcCalls.filter(
+        (c) => c.method === "terminal.label" && c.params?.terminal === "t-c4"
+      );
+      assert.equal(
+        labelCallsAfterWindow.length,
+        1,
+        `E2E-22: expected no repeated terminal.label loop, saw ${labelCallsAfterWindow.length} calls`
+      );
+      console.log("PASS E2E-22 (C4): stale keep labels deleted once via empty values without reconcile loop");
+    } finally {
+      try {
+        await cC4?.disconnect();
+      } catch {}
+      try {
+        await execFileAsync(DAEMON_BIN, ["stop"], { env: c4Env, timeout: 20000 });
+      } catch {}
+      try {
+        await c4Core?.close();
+      } catch {}
+      try {
+        fs.rmSync(c4Tmp, { recursive: true, force: true });
       } catch {}
     }
   }
