@@ -3184,6 +3184,7 @@ pub(crate) mod test_mock {
         pub fail_on_run_call: Option<usize>,
         pub force_next_doc_set_conflict: bool,
         pub fail_rm_terminals: HashMap<String, String>,
+        pub fail_label_terminals: HashMap<String, String>,
         pub hello_core_id: String,
         pub drop_conn_on_kill_then_core_id: Option<String>,
         run_call_count: usize,
@@ -3222,6 +3223,7 @@ pub(crate) mod test_mock {
                 fail_on_run_call: None,
                 force_next_doc_set_conflict: false,
                 fail_rm_terminals: HashMap::new(),
+                fail_label_terminals: HashMap::new(),
                 hello_core_id: "core-test".into(),
                 drop_conn_on_kill_then_core_id: None,
                 run_call_count: 0,
@@ -3380,24 +3382,32 @@ pub(crate) mod test_mock {
                                             .get("terminal")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
-                                        if let Some(t) = guard.terminals.get_mut(addr) {
-                                            if !t.get("labels").is_some_and(|v| v.is_object()) {
-                                                t["labels"] = json!({});
-                                            }
-                                            if let (Some(dst), Some(src)) = (
-                                                t.get_mut("labels").and_then(|v| v.as_object_mut()),
-                                                params.get("labels").and_then(|v| v.as_object()),
-                                            ) {
-                                                for (k, v) in src {
-                                                    if v.as_str() == Some("") || v.is_null() {
-                                                        dst.remove(k);
-                                                    } else {
-                                                        dst.insert(k.clone(), v.clone());
+                                        if let Some(err_msg) = guard.fail_label_terminals.get(addr)
+                                        {
+                                            Err(json!({ "code": -32000, "message": err_msg }))
+                                        } else {
+                                            if let Some(t) = guard.terminals.get_mut(addr) {
+                                                if !t.get("labels").is_some_and(|v| v.is_object()) {
+                                                    t["labels"] = json!({});
+                                                }
+                                                if let (Some(dst), Some(src)) = (
+                                                    t.get_mut("labels")
+                                                        .and_then(|v| v.as_object_mut()),
+                                                    params
+                                                        .get("labels")
+                                                        .and_then(|v| v.as_object()),
+                                                ) {
+                                                    for (k, v) in src {
+                                                        if v.as_str() == Some("") || v.is_null() {
+                                                            dst.remove(k);
+                                                        } else {
+                                                            dst.insert(k.clone(), v.clone());
+                                                        }
                                                     }
                                                 }
                                             }
+                                            Ok(json!({ "ok": true }))
                                         }
-                                        Ok(json!({ "ok": true }))
                                     }
                                     "terminal.keep" => {
                                         let addr = params

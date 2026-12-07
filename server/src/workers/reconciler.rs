@@ -1788,16 +1788,20 @@ pub async fn reconcile_local_with_forest(
                             && terminal_program_is_shell(term)
                             && !shell_argv_has_command_flag(&term.fg_argv)
                         {
-                            let has_stale_labels = [
+                            const STALE_AGENT_LABELS: [&str; 6] = [
                                 "keep.agent",
                                 "keep.session_id",
                                 "keep.session_file",
                                 "t3.agent",
                                 "t3.session_id",
                                 "t3.session_file",
-                            ]
-                            .iter()
-                            .any(|k| term.labels.contains_key(*k));
+                            ];
+                            let clear_labels: BTreeMap<String, String> = STALE_AGENT_LABELS
+                                .iter()
+                                .filter(|k| term.labels.contains_key(**k))
+                                .map(|k| ((*k).to_string(), String::new()))
+                                .collect();
+                            let has_stale_labels = !clear_labels.is_empty();
                             let saw_prior_agent =
                                 state.prior_agent_by_term.contains_key(&term.address);
                             let idle_since = *state
@@ -1805,22 +1809,20 @@ pub async fn reconcile_local_with_forest(
                                 .entry(term.address.clone())
                                 .or_insert(now);
                             if saw_prior_agent || now - idle_since >= 2_500 {
+                                let mut cleared_ok = true;
                                 if has_stale_labels {
-                                    let mut cleaned = term.labels.clone();
-                                    for k in [
-                                        "keep.agent",
-                                        "keep.session_id",
-                                        "keep.session_file",
-                                        "t3.agent",
-                                        "t3.session_id",
-                                        "t3.session_file",
-                                    ] {
-                                        cleaned.remove(k);
+                                    // Herdr terminal.label merges patches; empty string deletes keys.
+                                    if core_client
+                                        .label_terminal(&term.address, clear_labels)
+                                        .await
+                                        .is_ok()
+                                    {
+                                        mutated_labels = true;
+                                    } else {
+                                        cleared_ok = false;
                                     }
-                                    let _ = core_client.label_terminal(&term.address, cleaned).await;
-                                    mutated_labels = true;
                                 }
-                                if saw_prior_agent || has_stale_labels {
+                                if cleared_ok && (saw_prior_agent || has_stale_labels) {
                                     state.prior_agent_by_term.remove(&term.address);
                                     state.tab_enrich_checked_at.remove(&tab.id);
                                     state.live_claim_checked_at.remove(&tab.id);
@@ -7396,11 +7398,28 @@ mod tests {
             .iter()
             .any(|(m, p)| m == "terminal.label"
                 && p.get("terminal").and_then(|v| v.as_str()) == Some("t-sh")));
+        {
+            let st = mock.state.lock().unwrap();
+            let mock_labels = st.terminals["t-sh"]
+                .get("labels")
+                .and_then(|v| v.as_object())
+                .unwrap();
+            assert!(!mock_labels.contains_key("keep.agent"));
+            assert!(!mock_labels.contains_key("keep.session_id"));
+        }
+        let snap_after_f11 = core_client.snapshot().await;
+        assert!(!snap_after_f11.terminals["t-sh"]
+            .labels
+            .contains_key("keep.agent"));
+        assert!(!snap_after_f11.terminals["t-sh"]
+            .labels
+            .contains_key("keep.session_id"));
         // F-09: not yet pruned at t=0, missing_prune_due_at is set
         assert!(store.get_thread("tb-orphan-live").unwrap().is_some());
         assert!(out1.missing_prune_due_at.is_some());
 
         // Backdate first_missing_at_by_tab past 5s -> active orphan pruned, archived kept!
+        mock.state.lock().unwrap().calls.clear();
         if let Some(ts) = rstate.first_missing_at_by_tab.get_mut("tb-orphan-live") {
             *ts -= 6_000;
         }
@@ -7416,6 +7435,16 @@ mod tests {
             &mut rstate,
         )
         .await;
+        assert!(
+            !mock
+                .state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .any(|(m, _)| m == "terminal.label"),
+            "second reconcile must not re-emit terminal.label after stale keys are cleared"
+        );
         assert!(store.get_thread("tb-orphan-live").unwrap().is_none());
         assert!(store.get_thread("tb-orphan-arch").unwrap().is_some());
 
@@ -8705,6 +8734,429 @@ mod tests {
         assert!(
             store.list_deleted_projects().unwrap().is_empty(),
             "backfill-prune must not write deleted_projects tombstones"
+        );
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn c4_stale_label_clear_deletes_keys_and_converges_without_loop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("proj-c4");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let events = EventBus::new(64);
+        let tab_locks = TabLockRegistry::new();
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-c4",
+                    "name": "Project C4",
+                    "folder": proj.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-sh",
+                        "name": "ShellTab",
+                        "root": { "id": "p-sh", "type": "block", "content": { "terminal": "t-sh" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-sh",
+                "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+                "foreground": { "name": "zsh", "argv": ["-zsh"], "cwd": proj.to_string_lossy() },
+                "status": null,
+                "cwd": proj.to_string_lossy(),
+                "labels": {
+                    "keep.agent": "codex",
+                    "keep.session_id": "sid-stale-1",
+                    "keep.session_file": "/tmp/synthetic/rollout-1.jsonl",
+                    "t3.agent": "claude",
+                    "t3.session_id": "sid-stale-2",
+                    "t3.session_file": "/tmp/synthetic/claude-2.jsonl",
+                    "herdr.space": "sp-c4",
+                    "herdr.tab": "tb-sh",
+                    "custom.tag": "preserve-me"
+                }
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let mut rstate = ReconcileState::default();
+        rstate
+            .prior_agent_by_term
+            .insert("t-sh".into(), "codex".into());
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        let stale_keys = [
+            "keep.agent",
+            "keep.session_id",
+            "keep.session_file",
+            "t3.agent",
+            "t3.session_id",
+            "t3.session_file",
+        ];
+
+        // QA-C4-1 & QA-C4-3: MockCore received empty-string deletions only for stale keys,
+        // and both MockCore and CoreClient::snapshot() deleted stale keys while keeping others.
+        {
+            let st = mock.state.lock().unwrap();
+            let label_calls: Vec<&Value> = st
+                .calls
+                .iter()
+                .filter(|(m, p)| {
+                    m == "terminal.label"
+                        && p.get("terminal").and_then(|v| v.as_str()) == Some("t-sh")
+                })
+                .map(|(_, p)| p)
+                .collect();
+            assert_eq!(label_calls.len(), 1, "expected 1 terminal.label call");
+            let sent_labels = label_calls[0]
+                .get("labels")
+                .and_then(|v| v.as_object())
+                .expect("labels map in RPC");
+            for k in stale_keys {
+                assert_eq!(
+                    sent_labels.get(k).and_then(|v| v.as_str()),
+                    Some(""),
+                    "stale key {k} must be deleted via empty string"
+                );
+            }
+            for keep_k in ["herdr.space", "herdr.tab", "custom.tag"] {
+                assert!(
+                    !sent_labels.contains_key(keep_k),
+                    "unrelated label {keep_k} must not be included in delete patch"
+                );
+            }
+
+            let mock_labels = st.terminals["t-sh"]
+                .get("labels")
+                .and_then(|v| v.as_object())
+                .expect("mock terminal labels");
+            for k in stale_keys {
+                assert!(
+                    !mock_labels.contains_key(k),
+                    "MockCore must remove stale key {k}, remaining: {mock_labels:?}"
+                );
+            }
+            assert_eq!(
+                mock_labels.get("herdr.space").and_then(|v| v.as_str()),
+                Some("sp-c4")
+            );
+            assert_eq!(
+                mock_labels.get("herdr.tab").and_then(|v| v.as_str()),
+                Some("tb-sh")
+            );
+            assert_eq!(
+                mock_labels.get("custom.tag").and_then(|v| v.as_str()),
+                Some("preserve-me")
+            );
+        }
+
+        let snap_after_1 = core_client.snapshot().await;
+        let snap_labels = &snap_after_1.terminals["t-sh"].labels;
+        for k in stale_keys {
+            assert!(
+                !snap_labels.contains_key(k),
+                "CoreClient::snapshot() must remove stale key {k}, remaining: {snap_labels:?}"
+            );
+        }
+        assert_eq!(
+            snap_labels.get("herdr.space").map(String::as_str),
+            Some("sp-c4")
+        );
+        assert_eq!(
+            snap_labels.get("herdr.tab").map(String::as_str),
+            Some("tb-sh")
+        );
+        assert_eq!(
+            snap_labels.get("custom.tag").map(String::as_str),
+            Some("preserve-me")
+        );
+
+        // QA-C4-2: Subsequent reconcile_local_once calls emit 0 terminal.label RPCs.
+        mock.state.lock().unwrap().calls.clear();
+        for tick in 2..=3 {
+            reconcile_local_once(
+                &store,
+                &core_client,
+                &git_pr,
+                &events,
+                "core-test",
+                dir.path(),
+                false,
+                &tab_locks,
+                &mut rstate,
+            )
+            .await;
+            let st = mock.state.lock().unwrap();
+            let extra_label_calls = st
+                .calls
+                .iter()
+                .filter(|(m, _)| m == "terminal.label")
+                .count();
+            assert_eq!(
+                extra_label_calls, 0,
+                "tick {tick} must emit 0 terminal.label RPCs after convergence"
+            );
+        }
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn c4_live_agent_tab_keeps_labels_untouched() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("proj-ag");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let events = EventBus::new(64);
+        let tab_locks = TabLockRegistry::new();
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-ag",
+                    "name": "Project Agent",
+                    "folder": proj.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-ag",
+                        "name": "AgentTab",
+                        "root": { "id": "p-ag", "type": "block", "content": { "terminal": "t-ag" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-ag",
+                "program": { "key": "codex", "name": "codex", "shell": false, "agent": true },
+                "foreground": { "name": "codex", "argv": ["codex"], "cwd": proj.to_string_lossy() },
+                "app": "codex",
+                "agent": "codex",
+                "status": "idle",
+                "cwd": proj.to_string_lossy(),
+                "labels": {
+                    "keep.agent": "codex",
+                    "keep.session_id": "sid-live-1",
+                    "keep.session_file": "/tmp/synthetic/live-1.jsonl",
+                    "herdr.space": "sp-ag",
+                    "custom.tag": "user-val"
+                }
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let mut rstate = ReconcileState::default();
+        for _ in 0..2 {
+            reconcile_local_once(
+                &store,
+                &core_client,
+                &git_pr,
+                &events,
+                "core-test",
+                dir.path(),
+                false,
+                &tab_locks,
+                &mut rstate,
+            )
+            .await;
+        }
+
+        let label_calls = mock
+            .state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(m, _)| m == "terminal.label")
+            .count();
+        assert_eq!(
+            label_calls, 0,
+            "live agent tab must not clear keep.* labels"
+        );
+        let snap = core_client.snapshot().await;
+        let labels = &snap.terminals["t-ag"].labels;
+        assert_eq!(labels.get("keep.agent").map(String::as_str), Some("codex"));
+        assert_eq!(
+            labels.get("keep.session_id").map(String::as_str),
+            Some("sid-live-1")
+        );
+        assert_eq!(
+            labels.get("keep.session_file").map(String::as_str),
+            Some("/tmp/synthetic/live-1.jsonl")
+        );
+        assert_eq!(labels.get("herdr.space").map(String::as_str), Some("sp-ag"));
+        assert_eq!(
+            labels.get("custom.tag").map(String::as_str),
+            Some("user-val")
+        );
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn c4_label_terminal_error_does_not_mark_mutated_and_retries_safely() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("proj-err");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let store = std::sync::Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let events = EventBus::new(64);
+        let tab_locks = TabLockRegistry::new();
+        let git_pr = std::sync::Arc::new(GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        ));
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-err",
+                    "name": "Project Err",
+                    "folder": proj.to_string_lossy(),
+                    "tabs": [{
+                        "id": "tb-err",
+                        "name": "ErrTab",
+                        "root": { "id": "p-err", "type": "block", "content": { "terminal": "t-err" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-err",
+                "program": { "key": "shell", "name": "zsh", "shell": true, "agent": false },
+                "foreground": { "name": "zsh", "argv": ["-zsh"], "cwd": proj.to_string_lossy() },
+                "status": null,
+                "cwd": proj.to_string_lossy(),
+                "labels": {
+                    "keep.agent": "claude",
+                    "keep.session_id": "sid-err-1",
+                    "herdr.space": "sp-err",
+                    "custom.tag": "keep-me"
+                }
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.fail_label_terminals
+                .insert("t-err".into(), "injected label failure".into());
+        }
+
+        let mut updates = core_client.subscribe_updates();
+        let mut rstate = ReconcileState::default();
+        rstate
+            .prior_agent_by_term
+            .insert("t-err".into(), "claude".into());
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        // Error path: no TerminalChanged emitted, stale labels still present, prior_agent_by_term retained for retry.
+        while let Ok(upd) = updates.try_recv() {
+            assert!(
+                !matches!(
+                    upd,
+                    crate::core_client::CoreUpdate::TerminalChanged { ref address } if address == "t-err"
+                ),
+                "failed terminal.label must not emit TerminalChanged"
+            );
+        }
+        assert!(
+            rstate.prior_agent_by_term.contains_key("t-err"),
+            "prior_agent_by_term must stay intact when terminal.label fails so retry runs cleanly"
+        );
+        let snap_err = core_client.snapshot().await;
+        assert_eq!(
+            snap_err.terminals["t-err"]
+                .labels
+                .get("keep.agent")
+                .map(String::as_str),
+            Some("claude")
+        );
+
+        // Clear the error and run next reconcile: retries immediately and converges.
+        mock.state.lock().unwrap().fail_label_terminals.clear();
+        mock.state.lock().unwrap().calls.clear();
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            dir.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        let retry_calls = mock
+            .state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(m, _)| m == "terminal.label")
+            .count();
+        assert_eq!(retry_calls, 1, "retry tick must issue terminal.label");
+        assert!(
+            !rstate.prior_agent_by_term.contains_key("t-err"),
+            "prior_agent_by_term must clear after successful label deletion"
+        );
+        let snap_ok = core_client.snapshot().await;
+        assert!(!snap_ok.terminals["t-err"].labels.contains_key("keep.agent"));
+        assert!(!snap_ok.terminals["t-err"]
+            .labels
+            .contains_key("keep.session_id"));
+        assert_eq!(
+            snap_ok.terminals["t-err"]
+                .labels
+                .get("herdr.space")
+                .map(String::as_str),
+            Some("sp-err")
+        );
+        assert_eq!(
+            snap_ok.terminals["t-err"]
+                .labels
+                .get("custom.tag")
+                .map(String::as_str),
+            Some("keep-me")
         );
         drop(mock);
     }
