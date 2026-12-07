@@ -1221,12 +1221,7 @@ fn spawn_pending_pr_poller(
             std::collections::HashMap::new();
         loop {
             let settings = store.get_settings_map().unwrap_or_default();
-            let poll_ms = settings
-                .get("prPollSeconds")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(60)
-                .clamp(5, 3600)
-                * 1000;
+            let poll_ms = pr_poll_interval_ms(&settings);
             if store.has_pending_prs().unwrap_or(false) {
                 crate::workers::pending_prs::refresh_pending_prs_throttled(
                     &store,
@@ -1439,6 +1434,56 @@ fn spawn_orphan_cleanup_loop(
     });
 }
 
+fn pr_poll_interval_ms(settings: &Map<String, Value>) -> i64 {
+    settings
+        .get("prPollSeconds")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(60)
+        .clamp(5, 3600)
+        * 1000
+}
+
+/// Evaluates whether the periodic forced git/PR sweep is due regardless of which `select!`
+/// branch woke the scheduler loop.
+fn should_force_git_poll(
+    has_local_git: bool,
+    now: i64,
+    last_pr_poll_ms: i64,
+    pr_poll_ms: i64,
+) -> bool {
+    has_local_git && now.saturating_sub(last_pr_poll_ms) >= pr_poll_ms
+}
+
+fn update_past_due_backoff(
+    consecutive_past_due: &mut u32,
+    wake_at: Option<i64>,
+    now_after: i64,
+) -> u64 {
+    if wake_at.is_some_and(|dl| dl <= now_after) {
+        *consecutive_past_due = consecutive_past_due.saturating_add(1);
+        if *consecutive_past_due == 4 || (*consecutive_past_due).is_multiple_of(100) {
+            tracing::warn!(
+                consecutive_past_due = *consecutive_past_due,
+                ?wake_at,
+                now_after,
+                "scheduler encountered repeated past-due wakeup deadline; backing off"
+            );
+        }
+    } else {
+        *consecutive_past_due = 0;
+    }
+    let min_sleep_ms: i64 = if *consecutive_past_due >= 4 {
+        500
+    } else if *consecutive_past_due >= 2 {
+        250
+    } else {
+        100
+    };
+    wake_at
+        .map(|dl| (dl - now_after).clamp(min_sleep_ms, 3_600_000) as u64)
+        .unwrap_or(3_600_000)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_background_loop(
     store: Arc<Store>,
@@ -1476,15 +1521,16 @@ pub fn spawn_background_loop(
         let mut last_pr_poll_ms = now_ms();
         let mut last_cleanup_ms = now_ms();
         let mut trigger: &'static str = "initial";
-        let mut next_force_git = false;
         let mut rec_state = ReconcileState::default();
         let mut consecutive_past_due: u32 = 0;
 
         loop {
-            let force_git = std::mem::take(&mut next_force_git);
-            if force_git {
-                last_pr_poll_ms = now_ms();
-            }
+            let force_git = {
+                let settings = store.get_settings_map().unwrap_or_default();
+                let pr_poll_ms = pr_poll_interval_ms(&settings);
+                let has_local_git = store.has_any_git_repo().unwrap_or(false);
+                should_force_git_poll(has_local_git, now_ms(), last_pr_poll_ms, pr_poll_ms)
+            };
             let cid = core_id_fn();
             let cycle_span = tracing::info_span!(
                 "worker.scheduler.cycle",
@@ -1535,6 +1581,9 @@ pub fn spawn_background_loop(
             }
             .instrument(cycle_span)
             .await;
+            if force_git {
+                last_pr_poll_ms = now_ms();
+            }
 
             let settings = store.get_settings_map().unwrap_or_default();
             let cleanup_active = any_cleanup_rule_active(&settings);
@@ -1545,12 +1594,7 @@ pub fn spawn_background_loop(
                 last_cleanup_ms = now_ms();
             }
 
-            let pr_poll_ms = settings
-                .get("prPollSeconds")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(60)
-                .clamp(5, 3600)
-                * 1000;
+            let pr_poll_ms = pr_poll_interval_ms(&settings);
             let has_local_git = store.has_any_git_repo().unwrap_or(false);
             let pr_due_at = if has_local_git {
                 Some(last_pr_poll_ms + pr_poll_ms)
@@ -1577,30 +1621,7 @@ pub fn spawn_background_loop(
             {
                 wake_at = Some(wake_at.map(|cur| cur.min(cand)).unwrap_or(cand));
             }
-            let now_after = now_ms();
-            if wake_at.is_some_and(|dl| dl <= now_after) {
-                consecutive_past_due = consecutive_past_due.saturating_add(1);
-                if consecutive_past_due == 4 || consecutive_past_due.is_multiple_of(100) {
-                    tracing::warn!(
-                        consecutive_past_due,
-                        ?wake_at,
-                        now_after,
-                        "scheduler encountered repeated past-due wakeup deadline; backing off"
-                    );
-                }
-            } else {
-                consecutive_past_due = 0;
-            }
-            let min_sleep_ms: i64 = if consecutive_past_due >= 4 {
-                500
-            } else if consecutive_past_due >= 2 {
-                250
-            } else {
-                100
-            };
-            let sleep_ms = wake_at
-                .map(|dl| (dl - now_after).clamp(min_sleep_ms, 3_600_000) as u64)
-                .unwrap_or(3_600_000);
+            let sleep_ms = update_past_due_backoff(&mut consecutive_past_due, wake_at, now_ms());
 
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -1610,19 +1631,15 @@ pub fn spawn_background_loop(
                 }
                 _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {
                     trigger = "timeout";
-                    next_force_git = has_local_git && now_ms() >= last_pr_poll_ms + pr_poll_ms;
                 }
                 _ = wake_notify.notified() => {
                     trigger = "wake";
-                    next_force_git = false;
                 }
                 _ = git_pr.push_notify.notified() => {
                     trigger = "git_push";
-                    next_force_git = false;
                 }
                 ev = core_rx.recv() => {
                     trigger = "core_event";
-                    next_force_git = false;
                     match ev {
                         Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             tokio::select! {
@@ -3581,6 +3598,542 @@ mod tests {
         assert!(
             store.get_thread("tb-locked").unwrap().is_some(),
             "thread must not be deleted when workspace accessibility cannot be verified"
+        );
+    }
+
+    fn init_clean_git_repo_for_scheduler_test(repo_dir: &Path) {
+        fs::create_dir_all(repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+        fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-gpg-sign",
+            "-q",
+            "-m",
+            "initial commit",
+        ]);
+    }
+
+    struct ShutdownOnDrop(watch::Sender<bool>);
+    impl Drop for ShutdownOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(true);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_background_loop_core_event_burst_does_not_starve_git_poll() {
+        let dir = TempDir::new().unwrap();
+        let repo_dir = fs::canonicalize(dir.path())
+            .unwrap()
+            .join("repo-core-starve");
+        init_clean_git_repo_for_scheduler_test(&repo_dir);
+        let repo_str = repo_dir.to_string_lossy().into_owned();
+
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-starve-1",
+                    "name": "repo-core-starve",
+                    "folder": repo_str,
+                    "tabs": [{
+                        "id": "tb-starve-1",
+                        "name": "Starve Test",
+                        "root": { "id": "p-starve-1", "type": "block", "content": { "terminal": "t-starve-1" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-starve-1",
+                "status": "idle",
+                "state": "live",
+                "cwd": repo_str,
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut settings = Map::new();
+        settings.insert("prPollSeconds".into(), json!(60));
+        store.update_settings_patch(&settings).unwrap();
+
+        let events = EventBus::new(64);
+        let git_pr = Arc::new(GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-test".into()),
+        ));
+        let tab_locks = Arc::new(TabLockRegistry::default());
+        let wake_notify = Arc::new(Notify::new());
+        let forest = Arc::new(tokio::sync::RwLock::new(LiveTerminalForest::default()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let _shutdown_guard = ShutdownOnDrop(shutdown_tx);
+
+        let loop_started_ms = now_ms();
+        spawn_background_loop(
+            Arc::clone(&store),
+            Arc::clone(&core_client),
+            Arc::clone(&git_pr),
+            events,
+            Arc::new(|| "core-test".into()),
+            dir.path().to_path_buf(),
+            tab_locks,
+            wake_notify,
+            forest,
+            shutdown_rx,
+        );
+
+        let initial_checked_at = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(rec) = store
+                    .list_git_cache()
+                    .unwrap()
+                    .values()
+                    .find(|g| g.is_git)
+                    .cloned()
+                {
+                    assert!(!rec.dirty, "initial repo state must be clean");
+                    return rec.checked_at;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial git_cache entry populated");
+
+        // Make repo dirty; passive 15s git cache TTL will NOT pick this up unless force_git fires.
+        fs::write(repo_dir.join("dirty.txt"), "uncommitted change\n").unwrap();
+
+        // Healthy control (QA-C6-3): while prPollSeconds=60 has not elapsed, core_event traffic must not force git poll.
+        let mut ticker = tokio::time::interval(Duration::from_millis(75));
+        let control_start = tokio::time::Instant::now();
+        while control_start.elapsed() < Duration::from_millis(1500) {
+            ticker.tick().await;
+            core_client
+                .label_terminal("t-starve-1", BTreeMap::new())
+                .await
+                .unwrap();
+        }
+        let control_rec = store
+            .list_git_cache()
+            .unwrap()
+            .values()
+            .find(|g| g.is_git)
+            .cloned()
+            .unwrap();
+        assert!(
+            !control_rec.dirty && control_rec.checked_at == initial_checked_at,
+            "QA-C6-3 control: git poll must not force before prPollSeconds=60 elapses (since_spawn_ms={})",
+            now_ms() - loop_started_ms
+        );
+
+        // Lower prPollSeconds to 5s and continue pumping core_event faster than min_sleep_ms so timeout cannot win.
+        let mut lowered = Map::new();
+        lowered.insert("prPollSeconds".into(), json!(5));
+        store.update_settings_patch(&lowered).unwrap();
+
+        let poll_start = tokio::time::Instant::now();
+        let mut observed_poll_at = None;
+        while poll_start.elapsed() < Duration::from_secs(6) {
+            ticker.tick().await;
+            core_client
+                .label_terminal("t-starve-1", BTreeMap::new())
+                .await
+                .unwrap();
+
+            let rec = store
+                .list_git_cache()
+                .unwrap()
+                .values()
+                .find(|g| g.is_git)
+                .cloned()
+                .unwrap();
+            if rec.dirty && rec.checked_at > initial_checked_at {
+                observed_poll_at = Some(rec.checked_at);
+                break;
+            }
+        }
+
+        let polled_checked_at = observed_poll_at.expect(
+            "QA-C6-1: continuous core_event traffic must not starve periodic force_git poll past 5s",
+        );
+
+        // Confirm last_pr_poll_ms advanced so subsequent core_event bursts do not spin force_git.
+        for _ in 0..8 {
+            ticker.tick().await;
+            core_client
+                .label_terminal("t-starve-1", BTreeMap::new())
+                .await
+                .unwrap();
+        }
+        let rec_after = store
+            .list_git_cache()
+            .unwrap()
+            .values()
+            .find(|g| g.is_git)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            rec_after.checked_at, polled_checked_at,
+            "last_pr_poll_ms must advance after forced poll so next interval is respected"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_background_loop_wake_and_git_push_honor_lowered_pr_poll_seconds() {
+        let dir = TempDir::new().unwrap();
+        let repo_dir = fs::canonicalize(dir.path())
+            .unwrap()
+            .join("repo-wake-starve");
+        init_clean_git_repo_for_scheduler_test(&repo_dir);
+        let repo_str = repo_dir.to_string_lossy().into_owned();
+
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-wake-1",
+                    "name": "repo-wake-starve",
+                    "folder": repo_str,
+                    "tabs": [{
+                        "id": "tb-wake-1",
+                        "name": "Wake Starve Test",
+                        "root": { "id": "p-wake-1", "type": "block", "content": { "terminal": "t-wake-1" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-wake-1",
+                "status": "idle",
+                "state": "live",
+                "cwd": repo_str,
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut initial_settings = Map::new();
+        initial_settings.insert("prPollSeconds".into(), json!(60));
+        store.update_settings_patch(&initial_settings).unwrap();
+
+        let events = EventBus::new(64);
+        let git_pr = Arc::new(GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-test".into()),
+        ));
+        let tab_locks = Arc::new(TabLockRegistry::default());
+        let wake_notify = Arc::new(Notify::new());
+        let forest = Arc::new(tokio::sync::RwLock::new(LiveTerminalForest::default()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let _shutdown_guard = ShutdownOnDrop(shutdown_tx);
+
+        spawn_background_loop(
+            Arc::clone(&store),
+            Arc::clone(&core_client),
+            Arc::clone(&git_pr),
+            events,
+            Arc::new(|| "core-test".into()),
+            dir.path().to_path_buf(),
+            tab_locks,
+            Arc::clone(&wake_notify),
+            forest,
+            shutdown_rx,
+        );
+
+        let initial_checked_at = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(rec) = store
+                    .list_git_cache()
+                    .unwrap()
+                    .values()
+                    .find(|g| g.is_git)
+                    .cloned()
+                {
+                    assert!(!rec.dirty, "initial repo state must be clean");
+                    return rec.checked_at;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial git_cache entry populated");
+
+        fs::write(repo_dir.join("dirty.txt"), "uncommitted change\n").unwrap();
+
+        // Pump wake_notify + git_push while prPollSeconds=60 has not elapsed.
+        let mut warmup_ticker = tokio::time::interval(Duration::from_millis(250));
+        let start = tokio::time::Instant::now();
+        let mut step = 0usize;
+        while start.elapsed() < Duration::from_millis(5150) {
+            warmup_ticker.tick().await;
+            if step.is_multiple_of(2) {
+                wake_notify.notify_one();
+            } else {
+                git_pr.push_notify.notify_one();
+            }
+            step += 1;
+        }
+        let before_lower = store
+            .list_git_cache()
+            .unwrap()
+            .values()
+            .find(|g| g.is_git)
+            .cloned()
+            .unwrap();
+        assert!(
+            !before_lower.dirty && before_lower.checked_at == initial_checked_at,
+            "QA-C6-3 control: must not force git poll while prPollSeconds=60 has not elapsed"
+        );
+
+        // Dynamically lower prPollSeconds to 5s (which is already elapsed) while pumping wake_notify + git_push
+        // faster than min_sleep_ms so timeout cannot win.
+        let mut lowered = Map::new();
+        lowered.insert("prPollSeconds".into(), json!(5));
+        store.update_settings_patch(&lowered).unwrap();
+
+        let mut ticker = tokio::time::interval(Duration::from_millis(75));
+        let lower_start = tokio::time::Instant::now();
+        let mut polled_checked_at = None;
+        while lower_start.elapsed() < Duration::from_secs(2) {
+            ticker.tick().await;
+            if step.is_multiple_of(2) {
+                wake_notify.notify_one();
+            } else {
+                git_pr.push_notify.notify_one();
+            }
+            step += 1;
+            let rec = store
+                .list_git_cache()
+                .unwrap()
+                .values()
+                .find(|g| g.is_git)
+                .cloned()
+                .unwrap();
+            if rec.dirty && rec.checked_at > initial_checked_at {
+                polled_checked_at = Some(rec.checked_at);
+                break;
+            }
+        }
+
+        let polled_checked_at = polled_checked_at.expect(
+            "QA-C6-2/C6-4: wake_notify/git_push bursts must trigger force_git once lowered prPollSeconds has elapsed",
+        );
+
+        for _ in 0..8 {
+            ticker.tick().await;
+            wake_notify.notify_one();
+        }
+        let rec_after = store
+            .list_git_cache()
+            .unwrap()
+            .values()
+            .find(|g| g.is_git)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            rec_after.checked_at, polled_checked_at,
+            "last_pr_poll_ms must advance after forced poll under wake_notify bursts"
+        );
+    }
+
+    #[test]
+    fn should_force_git_poll_respects_has_local_git_and_deadline() {
+        let last_poll = 10_000;
+        let poll_ms = 5_000;
+
+        // Startup: now == last_pr_poll_ms -> false.
+        assert!(!should_force_git_poll(true, last_poll, last_poll, poll_ms));
+        // Before deadline -> false.
+        assert!(!should_force_git_poll(
+            true,
+            last_poll + poll_ms - 1,
+            last_poll,
+            poll_ms
+        ));
+        // At exact deadline -> true.
+        assert!(should_force_git_poll(
+            true,
+            last_poll + poll_ms,
+            last_poll,
+            poll_ms
+        ));
+        // Past deadline -> true.
+        assert!(should_force_git_poll(
+            true,
+            last_poll + 60_000,
+            last_poll,
+            poll_ms
+        ));
+        // Healthy control: no local git repo -> always false.
+        assert!(!should_force_git_poll(
+            false,
+            last_poll + 60_000,
+            last_poll,
+            poll_ms
+        ));
+        // Clock skew backward -> false rather than underflow.
+        assert!(!should_force_git_poll(
+            true,
+            last_poll - 500,
+            last_poll,
+            poll_ms
+        ));
+        // Dynamic lowering of prPollSeconds (60s -> 5s) honors new deadline immediately.
+        let now = last_poll + 6_000;
+        assert!(!should_force_git_poll(true, now, last_poll, 60_000));
+        assert!(should_force_git_poll(true, now, last_poll, 5_000));
+    }
+
+    #[test]
+    fn update_past_due_backoff_resets_when_pr_poll_deadline_advances() {
+        let mut consecutive = 0u32;
+        let past_due = Some(10_000);
+        assert_eq!(
+            update_past_due_backoff(&mut consecutive, past_due, 10_500),
+            100
+        );
+        assert_eq!(consecutive, 1);
+        assert_eq!(
+            update_past_due_backoff(&mut consecutive, past_due, 10_600),
+            250
+        );
+        assert_eq!(consecutive, 2);
+        assert_eq!(
+            update_past_due_backoff(&mut consecutive, past_due, 10_850),
+            250
+        );
+        assert_eq!(consecutive, 3);
+        assert_eq!(
+            update_past_due_backoff(&mut consecutive, past_due, 11_100),
+            500
+        );
+        assert_eq!(consecutive, 4);
+
+        // Once force_git catches up and advances pr_due_at into the future, consecutive resets to 0.
+        let caught_up_due = Some(16_100);
+        assert_eq!(
+            update_past_due_backoff(&mut consecutive, caught_up_due, 11_100),
+            5_000
+        );
+        assert_eq!(consecutive, 0);
+    }
+
+    #[tokio::test]
+    async fn spawn_background_loop_non_git_workspace_does_not_force_poll() {
+        let dir = TempDir::new().unwrap();
+        let plain_dir = fs::canonicalize(dir.path())
+            .unwrap()
+            .join("plain-workspace");
+        fs::create_dir_all(&plain_dir).unwrap();
+        let plain_str = plain_dir.to_string_lossy().into_owned();
+
+        let (_mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            dir.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-plain-1",
+                    "name": "plain-workspace",
+                    "folder": plain_str,
+                    "tabs": [{
+                        "id": "tb-plain-1",
+                        "name": "Plain Test",
+                        "root": { "id": "p-plain-1", "type": "block", "content": { "terminal": "t-plain-1" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "t-plain-1",
+                "status": "idle",
+                "state": "live",
+                "cwd": plain_str,
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut settings = Map::new();
+        settings.insert("prPollSeconds".into(), json!(5));
+        store.update_settings_patch(&settings).unwrap();
+
+        let events = EventBus::new(32);
+        let git_pr = Arc::new(GitPrWorker::new(
+            Arc::clone(&store),
+            events.clone(),
+            Arc::new(|| "core-test".into()),
+        ));
+        let tab_locks = Arc::new(TabLockRegistry::default());
+        let wake_notify = Arc::new(Notify::new());
+        let forest = Arc::new(tokio::sync::RwLock::new(LiveTerminalForest::default()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let _shutdown_guard = ShutdownOnDrop(shutdown_tx);
+
+        spawn_background_loop(
+            Arc::clone(&store),
+            Arc::clone(&core_client),
+            Arc::clone(&git_pr),
+            events,
+            Arc::new(|| "core-test".into()),
+            dir.path().to_path_buf(),
+            tab_locks,
+            wake_notify,
+            forest,
+            shutdown_rx,
+        );
+
+        let initial_checked_at = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(rec) = store.list_git_cache().unwrap().values().next().cloned() {
+                    assert!(!rec.is_git, "plain folder must be cached with is_git=false");
+                    return rec.checked_at;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial non-git entry cached");
+
+        assert!(!store.has_any_git_repo().unwrap());
+
+        // Pump core_event traffic past 5s prPollSeconds; without any git repo, force_git stays false.
+        let mut ticker = tokio::time::interval(Duration::from_millis(120));
+        let start = tokio::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(6) {
+            ticker.tick().await;
+            core_client
+                .label_terminal("t-plain-1", BTreeMap::new())
+                .await
+                .unwrap();
+        }
+        let rec_after = store
+            .list_git_cache()
+            .unwrap()
+            .values()
+            .next()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            rec_after.checked_at, initial_checked_at,
+            "QA-C6-3 control: non-git workspace must not trigger forced git poll"
         );
     }
 }
