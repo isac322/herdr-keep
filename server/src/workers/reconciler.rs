@@ -655,11 +655,36 @@ fn file_is_excluded(file: &str, filter: &SessionDiscoveryFilter) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct LiveClaimRef<'a> {
+    live_agent: Option<&'a str>,
+    live_session_id: Option<&'a str>,
+    live_session_file: Option<&'a str>,
+}
+
+impl<'a> LiveClaimRef<'a> {
+    fn from_record(rec: &'a ThreadRecord) -> Self {
+        Self {
+            live_agent: rec.live_agent.as_deref(),
+            live_session_id: rec.live_session_id.as_deref(),
+            live_session_file: rec.live_session_file.as_deref(),
+        }
+    }
+
+    fn from_state(state: &'a ThreadState) -> Self {
+        Self {
+            live_agent: state.live_agent.as_deref(),
+            live_session_id: state.live_session_id.as_deref(),
+            live_session_file: state.live_session_file.as_deref(),
+        }
+    }
+}
+
 fn resolve_lead_agent_info<'a, 'b>(
     tab_panes: &[&'a CorePane],
     terminals: &'a BTreeMap<String, CoreTerminal>,
     best_agent: Option<&'b str>,
-    rec: Option<&ThreadRecord>,
+    live_claim: Option<LiveClaimRef<'_>>,
     snapshot: Option<&ThreadSnapshot>,
 ) -> Option<(&'b str, Option<&'a CoreTerminal>, String, String)> {
     let ag_kind = best_agent.filter(|a| !a.is_empty() && *a != "shell")?;
@@ -674,7 +699,7 @@ fn resolve_lead_agent_info<'a, 'b>(
                 .iter()
                 .find_map(|p| p.terminal.as_ref().and_then(|a| terminals.get(a)))
         });
-    let live_matches_agent = rec.is_some_and(|r| r.live_agent.as_deref() == Some(ag_kind));
+    let live_matches_agent = live_claim.is_some_and(|c| c.live_agent == Some(ag_kind));
     let sid = lead_term
         .and_then(|t| {
             t.labels
@@ -685,8 +710,10 @@ fn resolve_lead_agent_info<'a, 'b>(
         .filter(|s| !s.is_empty())
         .or_else(|| {
             if live_matches_agent {
-                rec.and_then(|r| r.live_session_id.clone())
+                live_claim
+                    .and_then(|c| c.live_session_id)
                     .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
             } else {
                 None
             }
@@ -707,8 +734,10 @@ fn resolve_lead_agent_info<'a, 'b>(
         .filter(|s| !s.is_empty())
         .or_else(|| {
             if live_matches_agent {
-                rec.and_then(|r| r.live_session_file.clone())
+                live_claim
+                    .and_then(|c| c.live_session_file)
                     .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
             } else {
                 None
             }
@@ -720,6 +749,38 @@ fn resolve_lead_agent_info<'a, 'b>(
         })
         .unwrap_or_default();
     Some((ag_kind, lead_term, sid, sfile))
+}
+
+fn should_clear_jsonl_title(
+    base_state: &ThreadState,
+    is_new: bool,
+    has_dormant_pane: bool,
+    has_live_term_tab: bool,
+    live_sum: &TabLiveSummary,
+    cur_panes: &[&CorePane],
+    terminals: &BTreeMap<String, CoreTerminal>,
+) -> bool {
+    if is_new
+        || base_state.title_source == "manual"
+        || base_state.dormant.is_unloaded()
+        || has_dormant_pane
+        || !has_live_term_tab
+        || base_state.jsonl_title.is_empty()
+        || live_sum.max_turn != 0
+        || live_sum.status != "idle"
+    {
+        return false;
+    }
+    resolve_lead_agent_info(
+        cur_panes,
+        terminals,
+        live_sum.best_agent.as_deref(),
+        Some(LiveClaimRef::from_state(base_state)),
+        base_state.snapshot.as_ref(),
+    )
+    .is_some_and(|(_, lead_term, sid, sfile)| {
+        lead_term.is_some_and(|t| t.term_state != "finished") && sid.is_empty() && sfile.is_empty()
+    })
 }
 
 #[cfg(test)]
@@ -799,9 +860,13 @@ fn enqueue_tab_probes(
     state: &mut ReconcileState,
     pending_enrich: &mut Vec<PendingEnrichTask>,
 ) -> Option<i64> {
-    let Some((ag_kind, lead_term, sid, sfile)) =
-        resolve_lead_agent_info(tab_panes, terminals, best_agent, rec, snapshot)
-    else {
+    let Some((ag_kind, lead_term, sid, sfile)) = resolve_lead_agent_info(
+        tab_panes,
+        terminals,
+        best_agent,
+        rec.map(LiveClaimRef::from_record),
+        snapshot,
+    ) else {
         state.live_claim_checked_at.remove(tab_id);
         return None;
     };
@@ -1970,31 +2035,15 @@ pub async fn reconcile_local_with_forest(
                     |base_state: &ThreadState,
                      is_new: bool,
                      debounced_override: Option<&Option<(String, String)>>| {
-                        let mut clear_jsonl_title = false;
-                        if !is_new
-                            && base_state.title_source != "manual"
-                            && !base_state.dormant.is_unloaded()
-                            && dormant_pane.is_none()
-                            && has_live_term_tab
-                            && !base_state.jsonl_title.is_empty()
-                            && live_sum.max_turn == 0
-                            && live_sum.status == "idle"
-                        {
-                            if let Some((_, lead_term, sid, sfile)) = resolve_lead_agent_info(
-                                &cur_panes,
-                                &tab_snap.terminals,
-                                live_sum.best_agent.as_deref(),
-                                None,
-                                base_state.snapshot.as_ref(),
-                            ) {
-                                if lead_term.is_some_and(|t| t.term_state != "finished")
-                                    && sid.is_empty()
-                                    && sfile.is_empty()
-                                {
-                                    clear_jsonl_title = true;
-                                }
-                            }
-                        }
+                        let clear_jsonl_title = should_clear_jsonl_title(
+                            base_state,
+                            is_new,
+                            dormant_pane.is_some(),
+                            has_live_term_tab,
+                            &live_sum,
+                            &cur_panes,
+                            &tab_snap.terminals,
+                        );
 
                         let recovered_snapshot = if !has_live_term_tab
                             && base_state.snapshot.is_none()
@@ -2072,25 +2121,15 @@ pub async fn reconcile_local_with_forest(
                 if let Some(existing_rec) = cur_threads.get(&tab.id) {
                     let pre_base = ThreadState::from_record(existing_rec);
                     let (clear_jl, raw_title_opt) = {
-                        let clear_jl = pre_base.title_source != "manual"
-                            && !pre_base.dormant.is_unloaded()
-                            && dormant_pane.is_none()
-                            && has_live_term_tab
-                            && !pre_base.jsonl_title.is_empty()
-                            && live_sum.max_turn == 0
-                            && live_sum.status == "idle"
-                            && resolve_lead_agent_info(
-                                &cur_panes,
-                                &tab_snap.terminals,
-                                live_sum.best_agent.as_deref(),
-                                None,
-                                pre_base.snapshot.as_ref(),
-                            )
-                            .is_some_and(|(_, lt, sid, sf)| {
-                                lt.is_some_and(|t| t.term_state != "finished")
-                                    && sid.is_empty()
-                                    && sf.is_empty()
-                            });
+                        let clear_jl = should_clear_jsonl_title(
+                            &pre_base,
+                            false,
+                            dormant_pane.is_some(),
+                            has_live_term_tab,
+                            &live_sum,
+                            &cur_panes,
+                            &tab_snap.terminals,
+                        );
                         let rec_snap = if !has_live_term_tab && pre_base.snapshot.is_none() {
                             dormant_pane.and_then(|dp| {
                                 parse_dormant_pane_snapshot(
@@ -8706,6 +8745,409 @@ mod tests {
             store.list_deleted_projects().unwrap().is_empty(),
             "backfill-prune must not write deleted_projects tombstones"
         );
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn qa_c7_hookless_idle_agy_live_claim_preserves_jsonl_title_and_avoids_oscillation() {
+        use rusqlite::Connection;
+
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_tmp = tmp.path().join("home");
+        let repo_dir = tmp.path().join("syn-repo");
+        let db_dir = home_tmp.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let _home_guard = crate::workers::sessions::TestHomeGuard::set(&home_tmp);
+
+        let db_path = db_dir.join("conversation_summaries.db");
+        let uri_json =
+            serde_json::to_string(&vec![format!("file://{}", repo_dir.display())]).unwrap();
+        {
+            let conn = Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    parent_conversation_id TEXT,
+                    workspace_uris TEXT,
+                    last_modified_time TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    "syn-agy-session-1",
+                    "Synthetic Task Title",
+                    "",
+                    uri_json,
+                    "2026-12-01 05:00:00+00:00"
+                ],
+            )
+            .unwrap();
+        }
+
+        let codex_file = tmp.path().join("syn-codex-session.jsonl");
+        std::fs::write(
+            &codex_file,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"syn-codex-1\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Synthetic Codex Title\"}]}}\n",
+        )
+        .unwrap();
+        let codex_file_str = clean_display_path(&codex_file);
+
+        let repo_str = clean_display_path(&repo_dir);
+        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let events = EventBus::new(64);
+        let tab_locks = TabLockRegistry::new();
+        let git_pr = GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        );
+        let mut rstate = ReconcileState::default();
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "syn-repo",
+                    "folder": repo_str,
+                    "tabs": [
+                        {
+                            "id": "tb-agy-hookless",
+                            "name": "Tab 1",
+                            "root": { "id": "p1", "type": "block", "content": { "terminal": "term-agy" } }
+                        },
+                        {
+                            "id": "tb-codex-file",
+                            "name": "Tab 2",
+                            "root": { "id": "p2", "type": "block", "content": { "terminal": "term-codex" } }
+                        }
+                    ]
+                }]
+            }),
+            vec![
+                json!({
+                    "address": "term-agy",
+                    "program": "agy",
+                    "agent": "agy",
+                    "status": null,
+                    "turn": 0,
+                    "cwd": repo_str,
+                    "created_ms": 1_796_015_000_000i64
+                }),
+                json!({
+                    "address": "term-codex",
+                    "program": { "key": "codex", "name": "codex", "shell": false, "agent": true },
+                    "status": { "app": "codex", "state": "idle" },
+                    "turn": 0,
+                    "cwd": repo_str,
+                    "created_ms": 1_796_015_000_000i64
+                }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        // Warm up project registration & git_cache so subsequent ticks isolate thread writes.
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        // QA-C7-1: Seed claimed hookless 0-turn idle agy thread with existing jsonl_title.
+        let mut agy_rec = store.get_thread("tb-agy-hookless").unwrap().unwrap();
+        agy_rec.live_agent = Some("agy".into());
+        agy_rec.live_session_id = Some("syn-agy-session-1".into());
+        agy_rec.live_session_file = None;
+        agy_rec.jsonl_title = "Synthetic Task Title".into();
+        agy_rec.title = "Synthetic Task Title".into();
+        agy_rec.title_source = "auto".into();
+        agy_rec.last_known_agent = Some("agy".into());
+        store.upsert_thread(&agy_rec).unwrap();
+
+        // QA-C7-2 (live_session_file when live_session_id is empty): Seed hookless 0-turn idle codex thread.
+        let mut codex_rec = store.get_thread("tb-codex-file").unwrap().unwrap();
+        codex_rec.live_agent = Some("codex".into());
+        codex_rec.live_session_id = None;
+        codex_rec.live_session_file = Some(codex_file_str.clone());
+        codex_rec.jsonl_title = "Synthetic Codex Title".into();
+        codex_rec.title = "Synthetic Codex Title".into();
+        codex_rec.title_source = "auto".into();
+        codex_rec.last_known_agent = Some("codex".into());
+        store.upsert_thread(&codex_rec).unwrap();
+
+        let rev_agy_0 = store
+            .get_thread("tb-agy-hookless")
+            .unwrap()
+            .unwrap()
+            .revision;
+        let rev_codex_0 = store.get_thread("tb-codex-file").unwrap().unwrap().revision;
+        let seq_0 = store.head_seq().unwrap();
+        let epoch_0 = store.write_epoch();
+
+        // Repeated ticks (including expired 15s enrich throttle) must preserve jsonl_title with 0 DB writes.
+        for _ in 0..3 {
+            for (ts, _) in rstate.tab_enrich_checked_at.values_mut() {
+                *ts -= 20_000;
+            }
+            for (ts, _) in rstate.agy_meta_cache.values_mut() {
+                *ts -= 20_000;
+            }
+            reconcile_local_once(
+                &store,
+                &core_client,
+                &git_pr,
+                &events,
+                "core-test",
+                tmp.path(),
+                false,
+                &tab_locks,
+                &mut rstate,
+            )
+            .await;
+
+            let agy_cur = store.get_thread("tb-agy-hookless").unwrap().unwrap();
+            assert_eq!(agy_cur.jsonl_title, "Synthetic Task Title");
+            assert_eq!(agy_cur.title, "Synthetic Task Title");
+            assert_eq!(
+                agy_cur.revision, rev_agy_0,
+                "hookless claimed agy thread must not bump revision"
+            );
+
+            let codex_cur = store.get_thread("tb-codex-file").unwrap().unwrap();
+            assert_eq!(codex_cur.jsonl_title, "Synthetic Codex Title");
+            assert_eq!(codex_cur.title, "Synthetic Codex Title");
+            assert_eq!(
+                codex_cur.revision, rev_codex_0,
+                "hookless live_session_file-only thread must not bump revision"
+            );
+
+            assert_eq!(
+                store.head_seq().unwrap(),
+                seq_0,
+                "event_log must not grow on no-op hookless ticks"
+            );
+            assert_eq!(
+                store.write_epoch(),
+                epoch_0,
+                "pre-eval skip_transition_rec must avoid SQLite writes"
+            );
+        }
+
+        // QA-C7-2 (full EnrichTitle -> reconcile cycle): Start with empty jsonl_title, enrich from DB,
+        // then verify subsequent reconcile ticks neither clear nor oscillate jsonl_title.
+        let mut agy_unenriched = store.get_thread("tb-agy-hookless").unwrap().unwrap();
+        agy_unenriched.jsonl_title.clear();
+        agy_unenriched.title = "syn-repo".into();
+        agy_unenriched.jsonl_title_checked_at = 0;
+        store.upsert_thread(&agy_unenriched).unwrap();
+        rstate.tab_enrich_checked_at.remove("tb-agy-hookless");
+        rstate.agy_meta_cache.clear();
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        let after_enrich = store.get_thread("tb-agy-hookless").unwrap().unwrap();
+        assert_eq!(after_enrich.jsonl_title, "Synthetic Task Title");
+        assert_eq!(after_enrich.title, "Synthetic Task Title");
+
+        let rev_after_enrich = after_enrich.revision;
+        let seq_after_enrich = store.head_seq().unwrap();
+        let epoch_after_enrich = store.write_epoch();
+
+        // First check an immediate tick within the 15s enrich throttle, then 3 ticks past 15s.
+        for expire_throttle in [false, true, true, true] {
+            if expire_throttle {
+                for (ts, _) in rstate.tab_enrich_checked_at.values_mut() {
+                    *ts -= 20_000;
+                }
+                for (ts, _) in rstate.agy_meta_cache.values_mut() {
+                    *ts -= 20_000;
+                }
+            }
+            reconcile_local_once(
+                &store,
+                &core_client,
+                &git_pr,
+                &events,
+                "core-test",
+                tmp.path(),
+                false,
+                &tab_locks,
+                &mut rstate,
+            )
+            .await;
+
+            let stable = store.get_thread("tb-agy-hookless").unwrap().unwrap();
+            assert_eq!(stable.jsonl_title, "Synthetic Task Title");
+            assert_eq!(stable.title, "Synthetic Task Title");
+            assert_eq!(stable.revision, rev_after_enrich);
+            assert_eq!(store.head_seq().unwrap(), seq_after_enrich);
+            assert_eq!(store.write_epoch(), epoch_after_enrich);
+        }
+
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn qa_c7_unclaimed_and_mismatched_idle_tabs_clear_stale_jsonl_title() {
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_tmp = tmp.path().join("home");
+        let repo_dir = tmp.path().join("syn-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&home_tmp).unwrap();
+        let _home_guard = crate::workers::sessions::TestHomeGuard::set(&home_tmp);
+
+        let repo_str = clean_display_path(&repo_dir);
+        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let events = EventBus::new(64);
+        let tab_locks = TabLockRegistry::new();
+        let git_pr = GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        );
+        let mut rstate = ReconcileState::default();
+
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp1",
+                    "name": "syn-repo",
+                    "folder": repo_str,
+                    "tabs": [
+                        {
+                            "id": "tb-unclaimed",
+                            "name": "Tab 1",
+                            "root": { "id": "p1", "type": "block", "content": { "terminal": "term-unclaimed" } }
+                        },
+                        {
+                            "id": "tb-mismatched",
+                            "name": "Tab 2",
+                            "root": { "id": "p2", "type": "block", "content": { "terminal": "term-mismatched" } }
+                        }
+                    ]
+                }]
+            }),
+            vec![
+                json!({
+                    "address": "term-unclaimed",
+                    "program": "agy",
+                    "agent": "agy",
+                    "status": null,
+                    "turn": 0,
+                    "cwd": repo_str,
+                    "created_ms": 1_796_015_000_000i64
+                }),
+                json!({
+                    "address": "term-mismatched",
+                    "program": "agy",
+                    "agent": "agy",
+                    "status": null,
+                    "turn": 0,
+                    "cwd": repo_str,
+                    "created_ms": 1_796_015_000_000i64
+                }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        // QA-C7-3 (Healthy control A): Unclaimed 0-turn idle tab with stale jsonl_title clears it.
+        let mut unclaimed = store.get_thread("tb-unclaimed").unwrap().unwrap();
+        unclaimed.live_agent = None;
+        unclaimed.live_session_id = None;
+        unclaimed.live_session_file = None;
+        unclaimed.snapshot = None;
+        unclaimed.jsonl_title = "Stale Unclaimed Title".into();
+        unclaimed.title = "Stale Unclaimed Title".into();
+        unclaimed.title_source = "auto".into();
+        store.upsert_thread(&unclaimed).unwrap();
+
+        // QA-C7-4 (Healthy control B): Mismatched live_agent ("omp" vs live "agy") ignores stale
+        // session claim and clears stale jsonl_title.
+        let mut mismatched = store.get_thread("tb-mismatched").unwrap().unwrap();
+        mismatched.live_agent = Some("omp".into());
+        mismatched.live_session_id = Some("syn-omp-session-9".into());
+        mismatched.live_session_file = Some("/tmp/syn-omp.jsonl".into());
+        mismatched.snapshot = None;
+        mismatched.jsonl_title = "Stale Omp Title".into();
+        mismatched.title = "Stale Omp Title".into();
+        mismatched.title_source = "auto".into();
+        store.upsert_thread(&mismatched).unwrap();
+
+        let rev_unclaimed_0 = store.get_thread("tb-unclaimed").unwrap().unwrap().revision;
+        let rev_mismatched_0 = store.get_thread("tb-mismatched").unwrap().unwrap().revision;
+        let seq_0 = store.head_seq().unwrap();
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        let unclaimed_after = store.get_thread("tb-unclaimed").unwrap().unwrap();
+        assert_eq!(unclaimed_after.jsonl_title, "");
+        assert_eq!(unclaimed_after.title, "syn-repo");
+        assert!(
+            unclaimed_after.revision > rev_unclaimed_0,
+            "QA-C7-5: pre-eval must not skip legitimate clear_jsonl_title transition"
+        );
+
+        let mismatched_after = store.get_thread("tb-mismatched").unwrap().unwrap();
+        assert_eq!(mismatched_after.jsonl_title, "");
+        assert_eq!(mismatched_after.title, "syn-repo");
+        assert!(mismatched_after.live_agent.is_none());
+        assert!(mismatched_after.live_session_id.is_none());
+        assert!(mismatched_after.live_session_file.is_none());
+        assert!(
+            mismatched_after.revision > rev_mismatched_0,
+            "QA-C7-5: pre-eval must not skip mismatched-agent clear_jsonl_title transition"
+        );
+
+        assert!(store.head_seq().unwrap() > seq_0);
         drop(mock);
     }
 }
