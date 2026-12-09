@@ -54,21 +54,84 @@ EOF
 fi
 
 if [ "$agent" = "agy" ]; then
+  sfile=""
   if [ -n "${pcid:-}" ]; then
     sid="$pcid"
-    sfile=""
   elif [ "${is_sub:-}" = "1" ]; then
     sid=""
-    sfile=""
   fi
   if [ -n "$sid" ] && command -v sqlite3 >/dev/null 2>&1; then
     agy_db="${HOME:-}/"".gemini/antigravity-cli/conversation_summaries.db"
     if [ -f "$agy_db" ]; then
       esc_sid=$(printf '%s' "$sid" | sed "s/'/''/g")
-      root_cid=$(sqlite3 -readonly "$agy_db" "WITH RECURSIVE anc(id, p, d) AS (SELECT conversation_id, COALESCE(parent_conversation_id, ''), 0 FROM conversation_summaries WHERE conversation_id = '$esc_sid' UNION ALL SELECT cs.conversation_id, COALESCE(cs.parent_conversation_id, ''), anc.d + 1 FROM conversation_summaries cs JOIN anc ON cs.conversation_id = anc.p WHERE anc.p != '' AND cs.conversation_id != anc.id AND anc.d < 16) SELECT id FROM anc ORDER BY d DESC LIMIT 1;" 2>/dev/null || true)
-      if [ -n "$root_cid" ] && [ "$root_cid" != "$sid" ]; then
-        sid="$root_cid"
-        sfile=""
+      cols=$(sqlite3 -cmd ".timeout 1200" -readonly "$agy_db" "PRAGMA table_info(conversation_summaries);" 2>/dev/null || true)
+      depth_expr="0"
+      agent_expr="''"
+      cs_depth_expr="0"
+      cs_agent_expr="''"
+      case "$cols" in *'|nesting_depth|'*) depth_expr="COALESCE(nesting_depth, 0)"; cs_depth_expr="COALESCE(cs.nesting_depth, 0)" ;; esac
+      case "$cols" in *'|agent_name|'*) agent_expr="COALESCE(agent_name, '')"; cs_agent_expr="COALESCE(cs.agent_name, '')" ;; esac
+      row_out=$(sqlite3 -cmd ".timeout 1200" -readonly "$agy_db" "
+        WITH RECURSIVE anc(id, p, is_sub, d, path, ok) AS (
+          SELECT conversation_id,
+                 TRIM(COALESCE(parent_conversation_id, '')),
+                 ($depth_expr > 0 OR TRIM($agent_expr) != ''),
+                 0,
+                 ',' || conversation_id || ',',
+                 1
+          FROM conversation_summaries
+          WHERE conversation_id = '$esc_sid'
+          UNION ALL
+          SELECT COALESCE(cs.conversation_id, ''),
+                 TRIM(COALESCE(cs.parent_conversation_id, '')),
+                 CASE WHEN cs.conversation_id IS NULL THEN 1 ELSE ($cs_depth_expr > 0 OR TRIM($cs_agent_expr) != '') END,
+                 anc.d + 1,
+                 anc.path || COALESCE(cs.conversation_id, '') || ',',
+                 CASE WHEN cs.conversation_id IS NULL THEN 0 ELSE 1 END
+          FROM anc
+          LEFT JOIN conversation_summaries cs ON cs.conversation_id = anc.p
+          WHERE anc.ok = 1
+            AND anc.p != ''
+            AND anc.p != anc.id
+            AND anc.d < 16
+            AND instr(anc.path, ',' || anc.p || ',') = 0
+        )
+        SELECT id || '|' || p || '|' || is_sub || '|' || d || '|' || ok
+        FROM anc
+        ORDER BY d DESC
+        LIMIT 1;
+      " 2>/dev/null || true)
+      if [ -n "$row_out" ]; then
+        r_id=""
+        r_p=""
+        r_sub=""
+        r_d=""
+        r_ok=""
+        IFS='|' read -r r_id r_p r_sub r_d r_ok <<EOF
+$row_out
+EOF
+        if [ "$r_ok" = "1" ] && [ -n "$r_id" ] && { [ -z "$r_p" ] || { [ "$r_p" = "$r_id" ] && [ "$r_d" = "0" ]; }; } && [ "$r_sub" = "0" ]; then
+          sid="$r_id"
+        else
+          sid=""
+        fi
+      elif [ -n "${HC_TERMINAL_ID:-}" ] && command -v hc >/dev/null 2>&1; then
+        existing_json=$(hc get "$HC_TERMINAL_ID" --json 2>/dev/null || true)
+        if [ -n "$existing_json" ]; then
+          existing_sid=$(printf '%s' "$existing_json" | tr '\n' ' ' | awk '
+            {
+              if (match($0, /"keep\.session_id"[[:space:]]*:[[:space:]]*"([^"]*)"/)) {
+                m = substr($0, RSTART, RLENGTH)
+                sub(/^[^:]*:[[:space:]]*"/, "", m)
+                sub(/"$/, "", m)
+                print m
+              }
+            }
+          ' 2>/dev/null || true)
+          if [ -n "$existing_sid" ] && [ "$existing_sid" != "$sid" ]; then
+            sid=""
+          fi
+        fi
       fi
     fi
   fi

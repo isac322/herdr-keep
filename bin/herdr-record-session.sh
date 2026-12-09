@@ -38,7 +38,9 @@ set -- "keep.agent=$agent"
 if [ -n "$sid" ]; then
   set -- "$@" "keep.session_id=$sid"
 fi
-if [ -n "$sfile" ]; then
+if [ "$agent" = "agy" ]; then
+  set -- "$@" "keep.session_file="
+elif [ -n "$sfile" ]; then
   set -- "$@" "keep.session_file=$sfile"
 fi
 
