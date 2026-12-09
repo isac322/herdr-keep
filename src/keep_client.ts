@@ -1843,6 +1843,18 @@ export class KeepClient {
     );
   }
 
+  setProjectIcon(key: string, icon: string | null = null, target: KeepTarget = null): Promise<any> {
+    return this.request(
+      "project.set_icon",
+      { ...toTargetParams(target), key, icon },
+      { timeoutMs: this._rpcTimeout(target, DEFAULT_RPC_TIMEOUT_MS) }
+    );
+  }
+
+  syncProjectFavicon(machine: string, relPath: string): Promise<any> {
+    return this.request("project.sync_favicon", { machine, rel_path: relPath }, { timeoutMs: DEFAULT_RPC_TIMEOUT_MS });
+  }
+
   reorderProjects(order: string[], target: KeepTarget = null): Promise<any> {
     return this.request(
       "project.reorder",

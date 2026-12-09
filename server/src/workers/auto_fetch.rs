@@ -321,6 +321,7 @@ mod tests {
             custom_color: false,
             favicon_path: String::new(),
             favicon_checked_at: 0,
+            icon: None,
             sort_order: 0,
             created_at: 0,
             updated_at: 0,

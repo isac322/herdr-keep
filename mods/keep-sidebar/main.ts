@@ -170,6 +170,9 @@ type SidebarProjectEntry = ProjectMeta & {
   isMultiMachine?: boolean;
   isMultiHost?: boolean;
   isMultiBinding?: boolean;
+  repoIdentity?: string | null;
+  faviconMachine?: string | null;
+  icon?: string | null;
   remote?: { forge: string; slug: string; url: string } | null;
 };
 
@@ -1258,10 +1261,13 @@ export default class KeepSidebar extends View {
               .child(
                 renderProjectIcon(projectLabel, {
                   isScratch: item.isScratch,
-                  size: 17,
+                  size: 16,
                   c,
                   color: item.projectColor,
                   faviconPath: item.projectFavicon,
+                  faviconMachine: item.projectFaviconMachine,
+                  icon: item.projectIcon,
+                  seed: item.projectSeed || item.projectKey,
                 })
               )
               .when(item.pinned, (el) => el.child(svg(I("pin")).w(12).h(12).flex_none().text_color(c.dim)))
@@ -1611,6 +1617,9 @@ export default class KeepSidebar extends View {
                           opacity: mode === "settled" && !isSel && !isHov ? 0.55 : 1,
                           color: item.projectColor,
                           faviconPath: item.projectFavicon,
+                          faviconMachine: item.projectFaviconMachine,
+                          icon: item.projectIcon,
+                          seed: item.projectSeed || item.projectKey,
                         })
                       : div()
                           .w(16)
@@ -1771,7 +1780,7 @@ export default class KeepSidebar extends View {
         .join(";"),
       Object.entries(st.projects || {})
         .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}`)
+        .map(([k, v]) => `${k}:${v?.name || ""}:${v?.color || ""}:${v?.faviconPath || ""}:${v?.icon || ""}`)
         .join(","),
       st.ui?.toast?.id || "",
       st.ui?.checkingResult ? "checking-result" : "",
@@ -1875,6 +1884,9 @@ export default class KeepSidebar extends View {
           color: up.color,
           customColor: up.customColor,
           faviconPath: up.faviconPath,
+          faviconMachine: up.faviconMachine ?? null,
+          icon: up.icon || null,
+          repoIdentity: up.repoIdentity || null,
           isScratch: up.isScratch,
           spaceIds: [...(up.spaceIds || [])],
           memberKeys: [...(up.memberKeys || [up.projectId])],
@@ -1932,6 +1944,9 @@ export default class KeepSidebar extends View {
           item.projectName = pEntry?.name || proj.name;
           item.projectColor = pEntry?.color || null;
           item.projectFavicon = pEntry?.faviconPath || "";
+          item.projectFaviconMachine = pEntry?.faviconMachine ?? null;
+          item.projectIcon = pEntry?.icon || null;
+          item.projectSeed = pEntry?.repoIdentity || mappedKey || proj.name;
           items.push(item);
           if (!item.archived && pEntry) {
             pEntry.totalThreads += 1;
@@ -2200,10 +2215,13 @@ export default class KeepSidebar extends View {
                     .items_center()
                     .child(
                       renderProjectIcon(mp.name, {
-                        size: 15,
+                        size: 16,
                         c,
                         color: mp.color,
                         faviconPath: mp.faviconPath,
+                        faviconMachine: mp.faviconMachine,
+                        icon: mp.icon,
+                        seed: mp.repoIdentity || mp.key || mp.name,
                       })
                     )
                     .child(flexTruncateText(mp.name, { size: UI.fsControl, weight: "medium", color: c.fg }))
@@ -2280,6 +2298,9 @@ export default class KeepSidebar extends View {
             spaceId: pg.spaceIds?.[0] || null,
             color: pg.color || null,
             faviconPath: pg.faviconPath || "",
+            faviconMachine: pg.faviconMachine ?? null,
+            icon: pg.icon || null,
+            repoIdentity: pg.repoIdentity || null,
           };
           const openProjMenuFromHdr = (ev: MouseButtonEvent) => {
             if (pg.isScratch) return;
@@ -2352,10 +2373,13 @@ export default class KeepSidebar extends View {
                   .child(
                     renderProjectIcon(pg.name, {
                       isScratch: Boolean(pg.isScratch),
-                      size: 17,
+                      size: 16,
                       c,
                       color: pg.color,
                       faviconPath: pg.faviconPath,
+                      faviconMachine: pg.faviconMachine,
+                      icon: pg.icon,
+                      seed: pg.repoIdentity || pg.key || pg.name,
                     })
                   )
                   .child(
@@ -3078,10 +3102,13 @@ export default class KeepSidebar extends View {
                       projFilter
                         ? renderProjectIcon(filterName, {
                             isScratch: projFilter === SCRATCH_PROJECT_KEY || Boolean(filterProject?.isScratch),
-                            size: 17,
+                            size: 16,
                             c,
                             color: filterProject?.color,
                             faviconPath: filterProject?.faviconPath,
+                            faviconMachine: filterProject?.faviconMachine,
+                            icon: filterProject?.icon,
+                            seed: filterProject?.repoIdentity || filterProject?.key || filterName,
                           })
                         : svg(I("list-filter")).w(16).h(16).text_color(c.muted)
                     )

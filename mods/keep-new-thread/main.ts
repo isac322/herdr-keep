@@ -440,6 +440,9 @@ export default class KeepNewThread extends View {
           color: up.color,
           customColor: up.customColor,
           faviconPath: up.faviconPath,
+          faviconMachine: up.faviconMachine ?? null,
+          icon: up.icon || null,
+          repoIdentity: up.repoIdentity || null,
           spaceIds: up.spaceIds,
           updatedAt: up.updatedAt,
           createdAt: up.createdAt,
@@ -838,6 +841,9 @@ export default class KeepNewThread extends View {
                               c,
                               color: item.color,
                               faviconPath: item.faviconPath,
+                              faviconMachine: item.faviconMachine ?? null,
+                              icon: item.icon || null,
+                              seed: item.repoIdentity || item.key || item.name,
                             })
                           )
                           .child(

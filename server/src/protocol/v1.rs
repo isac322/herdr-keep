@@ -589,6 +589,20 @@ pub fn encode_domain_request_v1(req: &DomainRequest) -> (String, Value) {
             "project.set_color".into(),
             json!({ "key": key, "color": color }),
         ),
+        DomainRequest::ProjectSetIcon { key, icon, .. } => (
+            "project.set_icon".into(),
+            json!({ "key": key, "icon": icon }),
+        ),
+        DomainRequest::ProjectReadFavicon { rel_path, .. } => (
+            "project.read_favicon".into(),
+            json!({ "rel_path": rel_path }),
+        ),
+        DomainRequest::ProjectSyncFavicon {
+            machine, rel_path, ..
+        } => (
+            "project.sync_favicon".into(),
+            json!({ "machine": machine, "rel_path": rel_path }),
+        ),
         DomainRequest::ProjectReorder { order, .. } => {
             ("project.reorder".into(), json!({ "order": order }))
         }

@@ -581,6 +581,7 @@ impl Store {
                     custom_color       INTEGER NOT NULL DEFAULT 0,
                     favicon_path       TEXT NOT NULL DEFAULT '',
                     favicon_checked_at INTEGER NOT NULL DEFAULT 0,
+                    icon               TEXT,
                     sort_order         INTEGER NOT NULL DEFAULT 0,
                     created_at         INTEGER NOT NULL,
                     updated_at         INTEGER NOT NULL,
@@ -870,6 +871,10 @@ impl Store {
             conn.execute_batch(
                 "ALTER TABLE threads ADD COLUMN turn_starts INTEGER NOT NULL DEFAULT 0;",
             )?;
+        }
+        // Additive column (no `user_version` bump): custom Lucide project icon slug.
+        if !Self::table_has_column(&conn, "projects", "icon")? {
+            conn.execute_batch("ALTER TABLE projects ADD COLUMN icon TEXT;")?;
         }
 
         if !reclaim_tids.is_empty() {
@@ -1166,10 +1171,11 @@ impl Store {
             custom_color: r.get::<_, i64>(5)? != 0,
             favicon_path: r.get(6)?,
             favicon_checked_at: r.get(7)?,
-            sort_order: r.get(8)?,
-            created_at: r.get(9)?,
-            updated_at: r.get(10)?,
-            archived_at: r.get(11)?,
+            icon: r.get(8)?,
+            sort_order: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+            archived_at: r.get(12)?,
         })
     }
 
@@ -1181,7 +1187,7 @@ impl Store {
         conn: &Connection,
     ) -> Result<BTreeMap<String, ProjectRecord>, StoreError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
+            "SELECT key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, icon, sort_order, created_at, updated_at, archived_at
              FROM projects WHERE archived_at IS NULL ORDER BY sort_order ASC, key ASC",
         )?;
         let mut out = BTreeMap::new();
@@ -1198,7 +1204,7 @@ impl Store {
         key: &str,
     ) -> Result<Option<ProjectRecord>, StoreError> {
         let mut stmt = tx.prepare_cached(
-            "SELECT key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
+            "SELECT key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, icon, sort_order, created_at, updated_at, archived_at
              FROM projects WHERE key = ?1 AND archived_at IS NULL",
         )?;
         Ok(stmt
@@ -1216,7 +1222,7 @@ impl Store {
         let (conn, wait_us) = self.lock_timed();
         span.record("db.lock_wait_us", wait_us);
         let mut stmt = conn.prepare_cached(
-            "SELECT key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
+            "SELECT key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, icon, sort_order, created_at, updated_at, archived_at
              FROM projects WHERE key = ?1 AND archived_at IS NULL",
         )?;
         let found = stmt
@@ -2236,8 +2242,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO projects(
-                key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, sort_order, created_at, updated_at, archived_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                key, folder, name, custom_name, color, custom_color, favicon_path, favicon_checked_at, icon, sort_order, created_at, updated_at, archived_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(key) DO UPDATE SET
                 folder = excluded.folder,
                 name = excluded.name,
@@ -2246,6 +2252,7 @@ impl Store {
                 custom_color = excluded.custom_color,
                 favicon_path = excluded.favicon_path,
                 favicon_checked_at = excluded.favicon_checked_at,
+                icon = excluded.icon,
                 sort_order = excluded.sort_order,
                 created_at = MIN(projects.created_at, excluded.created_at),
                 updated_at = excluded.updated_at,
@@ -2260,6 +2267,7 @@ impl Store {
             if rec.custom_color { 1 } else { 0 },
             rec.favicon_path,
             rec.favicon_checked_at,
+            rec.icon,
             rec.sort_order,
             rec.created_at,
             rec.updated_at,
@@ -2329,6 +2337,9 @@ impl Store {
             if survivor.favicon_path.is_empty() {
                 survivor.favicon_path.clone_from(&alias.favicon_path);
                 survivor.favicon_checked_at = alias.favicon_checked_at;
+            }
+            if survivor.icon.is_none() {
+                survivor.icon.clone_from(&alias.icon);
             }
             survivor.key.clone_from(&key);
             survivor.folder = folder;
@@ -3823,6 +3834,12 @@ impl Store {
                                         .get("faviconCheckedAt")
                                         .and_then(|x| x.as_i64())
                                         .unwrap_or(0),
+                                    icon: v
+                                        .get("icon")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string),
                                     sort_order: v
                                         .get("sortOrder")
                                         .and_then(|x| x.as_i64())
@@ -3937,6 +3954,7 @@ mod tests {
             custom_color: custom,
             favicon_path: String::new(),
             favicon_checked_at: 0,
+            icon: None,
             sort_order: order,
             created_at: i64::from(order),
             updated_at: 42,
@@ -4100,6 +4118,7 @@ mod tests {
             custom_color: false,
             favicon_path: String::new(),
             favicon_checked_at: 0,
+            icon: None,
             sort_order: 0,
             created_at: 100,
             updated_at: 100,
@@ -4229,6 +4248,7 @@ mod tests {
             custom_color: false,
             favicon_path: "".into(),
             favicon_checked_at: 0,
+            icon: None,
             sort_order: 0,
             created_at: 1,
             updated_at: 1,
@@ -4538,6 +4558,7 @@ mod tests {
             custom_color: false,
             favicon_path: String::new(),
             favicon_checked_at: 0,
+            icon: None,
             sort_order: 0,
             created_at: now,
             updated_at: now,
@@ -5185,5 +5206,51 @@ mod tests {
         store.checkpoint_and_vacuum(true).unwrap();
         let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         assert_eq!(wal_len, 0, "checkpoint_and_vacuum(true) must truncate WAL");
+    }
+
+    #[test]
+    fn projects_icon_additive_migration_and_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("no_icon_v2.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 2;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '2');
+                 CREATE TABLE projects (
+                    key TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL,
+                    custom_name INTEGER NOT NULL DEFAULT 0, color TEXT,
+                    custom_color INTEGER NOT NULL DEFAULT 0, favicon_path TEXT NOT NULL DEFAULT '',
+                    favicon_checked_at INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER
+                 );
+                 CREATE TABLE threads (tab_id TEXT PRIMARY KEY, space_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'auto', last_seen_tab_name TEXT NOT NULL DEFAULT '', jsonl_title TEXT NOT NULL DEFAULT '', jsonl_title_checked_at INTEGER NOT NULL DEFAULT 0, session_discovery_checked_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL, last_status TEXT NOT NULL DEFAULT 'idle', working_since INTEGER, working_left_at INTEGER, settled INTEGER NOT NULL DEFAULT 0, settled_at INTEGER, settled_reason TEXT, settled_while_working INTEGER NOT NULL DEFAULT 0, snoozed_until INTEGER, snoozed_at INTEGER, woke_from_snooze INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, archived_at INTEGER, seen_turn INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, unloaded INTEGER NOT NULL DEFAULT 0, unloaded_at INTEGER, dormant_pane_synced INTEGER NOT NULL DEFAULT 1, pending_close_panes_json TEXT NOT NULL DEFAULT '[]', shelf_state TEXT NOT NULL DEFAULT 'active', settled_active_anchor TEXT, status_kind TEXT, status_msg TEXT, status_progress INTEGER, last_known_agent TEXT, revision INTEGER NOT NULL DEFAULT 0, live_agent TEXT, live_session_id TEXT, live_session_file TEXT, agent_started_at_ms INTEGER, turn_starts INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE thread_snapshots (tab_id TEXT PRIMARY KEY REFERENCES threads(tab_id) ON DELETE CASCADE, agent TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', session_file TEXT NOT NULL DEFAULT '', session_file_exists INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL DEFAULT '', branch TEXT, is_scratch INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', preview_lines_json TEXT NOT NULL DEFAULT '[]', captured_at INTEGER NOT NULL, secondary_panes_json TEXT NOT NULL DEFAULT '[]', pane_layout_json TEXT);
+                 CREATE TABLE machine_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE git_cache (cwd TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 0, root TEXT NOT NULL DEFAULT '', common_dir TEXT, branch TEXT, is_worktree INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, ahead_count INTEGER NOT NULL DEFAULT 0, ahead_known INTEGER NOT NULL DEFAULT 0, canonical_cwd TEXT, repo_identity TEXT, remote_url TEXT, remote_forge TEXT, remote_slug TEXT, default_branch TEXT);
+                 CREATE TABLE pr_cache (root TEXT NOT NULL, branch TEXT NOT NULL, checked_at INTEGER NOT NULL, none INTEGER NOT NULL DEFAULT 1, number INTEGER, title TEXT, url TEXT, state TEXT, is_draft INTEGER, head_ref_name TEXT, base_ref_name TEXT, additions INTEGER, deletions INTEGER, PRIMARY KEY (root, branch));
+                 CREATE TABLE event_log (seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_tabs (tab_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 CREATE TABLE deleted_projects (key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+                 INSERT INTO projects(key, folder, name, created_at, updated_at) VALUES ('local::/tmp/p1', '/tmp/p1', 'p1', 10, 10);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let mut p1 = store.get_project("local::/tmp/p1").unwrap().unwrap();
+        assert_eq!(p1.icon, None);
+        p1.icon = Some("cpu".into());
+        p1.updated_at = 20;
+        store.upsert_project(&p1).unwrap();
+        assert_eq!(
+            store
+                .get_project("local::/tmp/p1")
+                .unwrap()
+                .unwrap()
+                .icon
+                .as_deref(),
+            Some("cpu")
+        );
     }
 }

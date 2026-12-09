@@ -59,6 +59,7 @@ import {
   isInputFocused,
   anyInputFocused,
   C,
+  mixHex,
   flexTruncateText,
   flexRowClipped,
   zedIconBtn,
@@ -112,6 +113,7 @@ export {
   isInputFocused,
   anyInputFocused,
   C,
+  mixHex,
   flexTruncateText,
   flexRowClipped,
   zedIconBtn,
@@ -855,7 +857,7 @@ function cacheMachineHome(on: string | null | undefined, rawHome: string | null 
   }
 }
 
-function getCachedMachineHome(machine: string | null | undefined): string {
+export function getCachedMachineHome(machine: string | null | undefined): string {
   const mk = normalizeMachineKey(machine);
   if (mk === "local") return normalizeResolvedHome(home() || "");
   const cached = normalizeResolvedHome(_daemonHomeCache.get(mk));
@@ -1077,6 +1079,110 @@ export function projectMonogram(name: unknown, colorOverride: Color | null = nul
   return { code, color };
 }
 
+export const PROJECT_CUSTOM_ICONS = [
+  "cpu",
+  "server",
+  "hard-drive",
+  "files",
+  "sliders",
+  "terminal",
+  "folder-git",
+  "sparkles",
+  "git-branch",
+  "home",
+] as const;
+const PROJECT_CUSTOM_ICON_SET = new Set<string>(PROJECT_CUSTOM_ICONS);
+
+type FaviconCacheEntry = {
+  status: "checking" | "ready" | "missing";
+  localPath?: string;
+  checkedAt: number;
+};
+
+const _faviconCache = new Map<string, FaviconCacheEntry>();
+
+export function clearFaviconCache(): void {
+  _faviconCache.clear();
+}
+
+function bumpFaviconRev(): void {
+  const next = (Number(shared("keep.faviconRev") || 0) || 0) + 1;
+  setShared("keep.faviconRev", next);
+}
+
+export function resolveVerifiedFaviconPath(
+  faviconPath: string | null | undefined,
+  machine: string | null | undefined = null
+): string | null {
+  const raw = String(faviconPath || "").trim();
+  if (!raw || /^(?:https?:|data:)/i.test(raw)) return null;
+  if (typeof checking === "function" && checking()) return null;
+  // Subscribe calling view to reactive favicon availability updates
+  void shared("keep.faviconRev");
+  const baseApp = String(appHome() || "").replace(/[\\/]+$/, "");
+  const cleanMachine = machine && String(machine).trim() ? String(machine).trim() : null;
+  const cacheKey = `${cleanMachine || "local"}::${baseApp}::${raw}`;
+  const cached = _faviconCache.get(cacheKey);
+  if (cached) {
+    if (cached.status === "ready") return cached.localPath || null;
+    if (cached.status === "checking") return null;
+    const retryMs = cleanMachine ? 60_000 : 30_000;
+    if (Date.now() - cached.checkedAt < retryMs) return null;
+  }
+
+  if (!cleanMachine) {
+    const checkPath = raw.startsWith("/") ? raw : baseApp ? `${baseApp}/${raw}` : "";
+    if (!checkPath || typeof fs?.exists !== "function") return null;
+    _faviconCache.set(cacheKey, { status: "checking", checkedAt: Date.now() });
+    void fs
+      .exists(checkPath)
+      .then((ok) => {
+        if (ok) {
+          _faviconCache.set(cacheKey, { status: "ready", localPath: raw, checkedAt: Date.now() });
+        } else {
+          _faviconCache.set(cacheKey, { status: "missing", checkedAt: Date.now() });
+        }
+        bumpFaviconRev();
+      })
+      .catch(() => {
+        _faviconCache.set(cacheKey, { status: "missing", checkedAt: Date.now() });
+      });
+    return null;
+  }
+
+  if (!raw.startsWith("keep-favicons/")) return null;
+  const fname = raw.slice("keep-favicons/".length);
+  if (!fname || fname.includes("/") || fname.includes("\\") || fname.includes("..")) return null;
+  const machineSlug = cleanMachine.replace(/[^a-zA-Z0-9_-]/g, "-") || "peer";
+  const peerRel = `keep-favicons/peer-${machineSlug}-${fname}`;
+  const fullPeer = baseApp ? `${baseApp}/${peerRel}` : "";
+
+  _faviconCache.set(cacheKey, { status: "checking", checkedAt: Date.now() });
+  void (async () => {
+    try {
+      if (fullPeer && typeof fs?.exists === "function" && (await fs.exists(fullPeer))) {
+        _faviconCache.set(cacheKey, { status: "ready", localPath: peerRel, checkedAt: Date.now() });
+        bumpFaviconRev();
+        return;
+      }
+      if (!isMachineOnline(cleanMachine)) {
+        _faviconCache.set(cacheKey, { status: "missing", checkedAt: Date.now() });
+        return;
+      }
+      const res = (await sendDaemonRpc((c) => c.syncProjectFavicon(cleanMachine, raw))) as Record<string, any> | null;
+      if (res?.ok && res.localPath) {
+        _faviconCache.set(cacheKey, { status: "ready", localPath: String(res.localPath), checkedAt: Date.now() });
+        bumpFaviconRev();
+      } else {
+        _faviconCache.set(cacheKey, { status: "missing", checkedAt: Date.now() });
+      }
+    } catch {
+      _faviconCache.set(cacheKey, { status: "missing", checkedAt: Date.now() });
+    }
+  })();
+  return null;
+}
+
 export function renderProjectIcon(
   projectName: unknown,
   {
@@ -1086,6 +1192,9 @@ export function renderProjectIcon(
     opacity = 1,
     color = null,
     faviconPath = null,
+    faviconMachine = null,
+    icon = null,
+    seed = null,
   }: {
     isScratch?: boolean;
     size?: number;
@@ -1093,15 +1202,44 @@ export function renderProjectIcon(
     opacity?: number;
     color?: Color | null;
     faviconPath?: string | null;
+    faviconMachine?: string | null;
+    icon?: string | null;
+    seed?: string | null;
   } = {}
 ): Element {
   const pal = c || C();
+  const r = Math.max(3, Math.round(size * 0.25));
+  const rawIcon = typeof icon === "string" && icon.trim() ? icon.trim() : null;
+  const cleanIcon = rawIcon && PROJECT_CUSTOM_ICON_SET.has(rawIcon) ? rawIcon : null;
+  const seedStr = String(seed || projectName || "project").trim() || "project";
+  const seedHash = fnv1aHash(seedStr);
+  const baseColor = color || MONOGRAM_COLORS[seedHash % MONOGRAM_COLORS.length];
+  const verifiedFav =
+    !isScratch && !cleanIcon && getSettings().showRepoFavicons !== false
+      ? resolveVerifiedFaviconPath(faviconPath, faviconMachine)
+      : null;
+
   let el: Element;
-  const showFav = !isScratch && Boolean(faviconPath) && getSettings().showRepoFavicons !== false;
   if (isScratch) {
     el = svg(I("message-square-dashed")).w(size).h(size).flex_none().text_color(pal.dim);
-  } else if (showFav) {
-    const r = Math.max(3, Math.round(size * 0.25));
+  } else if (cleanIcon) {
+    const plateBg = mixHex(baseColor, pal.canvas, pal.isDark ? 0.78 : 0.84);
+    const plateBorder = mixHex(baseColor, pal.canvas, pal.isDark ? 0.5 : 0.62);
+    const iconTint = mixHex(baseColor, pal.fg, pal.isDark ? 0.48 : 0.14);
+    const icoSz = Math.max(9, Math.round(size * 0.62));
+    el = div()
+      .w(size)
+      .h(size)
+      .flex_none()
+      .rounded(r)
+      .bg(plateBg)
+      .border_1()
+      .border_color(plateBorder)
+      .flex()
+      .items_center()
+      .justify_center()
+      .child(svg(I(cleanIcon)).w(icoSz).h(icoSz).flex_none().text_color(iconTint));
+  } else if (verifiedFav) {
     el = div()
       .w(size)
       .h(size)
@@ -1112,20 +1250,63 @@ export function renderProjectIcon(
       .flex()
       .items_center()
       .justify_center()
-      .child(image(faviconPath!).w(size).h(size).flex_none());
+      .child(image(verifiedFav).w(size).h(size).flex_none());
   } else {
-    const { code, color: finalColor } = projectMonogram(projectName, color);
-    const fs = Math.max(8, Math.round(size * 0.53));
+    // 2x2 Carbon Bauhaus Geometric Sigil
+    const cellSz = Math.max(4, Math.floor(size / 2));
+    const outerSz = cellSz * 2;
+    const plateBg = mixHex(baseColor, pal.canvas, pal.isDark ? 0.62 : 0.72);
+    const hiTone = pal.isDark ? mixHex(baseColor, "#ffffff", 0.36) : mixHex(baseColor, pal.fg, 0.24);
+    const midTone = baseColor;
+    const loTone = mixHex(baseColor, pal.canvas, pal.isDark ? 0.34 : 0.42);
+    const tones = [hiTone, midTone, loTone] as const;
+    const quadrant = (qIdx: number): Element => {
+      const bits = (seedHash >>> (qIdx * 6)) & 0x3f;
+      const shape = bits % 5; // 0: square, 1: quarter-arc, 2: circle, 3: dot-inset, 4: recessed
+      const fill = tones[(bits >> 3) % tones.length];
+      let cell = div().w(cellSz).h(cellSz).flex_none();
+      if (shape === 0) {
+        cell = cell.bg(fill);
+      } else if (shape === 1) {
+        cell = cell.bg(fill);
+        if (qIdx === 0) cell = cell.rounded_tl(cellSz);
+        else if (qIdx === 1) cell = cell.rounded_tr(cellSz);
+        else if (qIdx === 2) cell = cell.rounded_bl(cellSz);
+        else cell = cell.rounded_br(cellSz);
+      } else if (shape === 2) {
+        cell = cell.rounded_full().bg(fill);
+      } else if (shape === 3) {
+        const dot = Math.max(2, Math.floor(cellSz * 0.5));
+        cell = cell
+          .bg(loTone)
+          .flex()
+          .items_center()
+          .justify_center()
+          .child(div().w(dot).h(dot).rounded_full().bg(hiTone));
+      } else {
+        cell = cell.bg(mixHex(plateBg, fill, 0.3));
+      }
+      return cell;
+    };
     el = div()
       .w(size)
       .h(size)
       .flex_none()
-      .rounded(Math.max(3, Math.round(size * 0.25)))
-      .bg(finalColor)
+      .rounded(r)
+      .bg(plateBg)
+      .overflow_hidden()
       .flex()
       .items_center()
       .justify_center()
-      .child(div().text_size(fs).font_bold().text_color("#ffffff").child(code));
+      .child(
+        v_flex()
+          .w(outerSz)
+          .h(outerSz)
+          .p(0)
+          .gap(0)
+          .child(h_flex().w(outerSz).h(cellSz).p(0).gap(0).child(quadrant(0)).child(quadrant(1)))
+          .child(h_flex().w(outerSz).h(cellSz).p(0).gap(0).child(quadrant(2)).child(quadrant(3)))
+      );
   }
   return opacity < 1 ? el.opacity(opacity) : el;
 }
@@ -2917,6 +3098,8 @@ function outboxResultMatches(
       return !project;
     case "project.set_color":
       return project != null && project.color === entry.projectPatch?.color;
+    case "project.set_icon":
+      return project != null && (project.icon || null) === (entry.projectPatch?.icon || null);
     case "project.upsert":
     case "project.rename":
       return project != null && project.name === entry.projectPatch?.name;
@@ -6856,6 +7039,68 @@ export function parseGitCloneUrl(raw: string | null | undefined): { url: string;
   return { url: s, repoName };
 }
 
+export function normalizeRepoRemoteIdentity(rawUrl: string | null | undefined): string | null {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const cc = trimmed.charCodeAt(i);
+    if (cc < 0x20 || cc === 0x7f || /\s/.test(trimmed[i])) return null;
+  }
+  let hostPart = "";
+  let pathPart = "";
+  const schemeIdx = trimmed.indexOf("://");
+  if (schemeIdx >= 0) {
+    const scheme = trimmed.slice(0, schemeIdx).toLowerCase();
+    const afterScheme = trimmed.slice(schemeIdx + 3);
+    const slashIdx = afterScheme.indexOf("/");
+    if (slashIdx <= 0) return null;
+    const authority = afterScheme.slice(0, slashIdx);
+    pathPart = afterScheme.slice(slashIdx + 1);
+    const atIdx = authority.lastIndexOf("@");
+    const withoutAuth = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+    let cleanHost = withoutAuth;
+    if ((scheme === "ssh" || scheme === "git+ssh") && cleanHost.toLowerCase() === "ssh.github.com:443") {
+      cleanHost = "github.com";
+    } else if (
+      ((scheme === "ssh" || scheme === "git+ssh") && cleanHost.endsWith(":22")) ||
+      (scheme === "https" && cleanHost.endsWith(":443")) ||
+      (scheme === "http" && cleanHost.endsWith(":80")) ||
+      (scheme === "git" && cleanHost.endsWith(":9418"))
+    ) {
+      cleanHost = cleanHost.slice(0, cleanHost.lastIndexOf(":"));
+    }
+    hostPart = cleanHost;
+  } else if (!trimmed.startsWith("/") && !trimmed.startsWith(".")) {
+    const atIdx = trimmed.indexOf("@");
+    const withoutAuth = atIdx >= 0 ? trimmed.slice(atIdx + 1) : trimmed;
+    const colonIdx = withoutAuth.indexOf(":");
+    if (colonIdx <= 0) return null;
+    hostPart = withoutAuth.slice(0, colonIdx);
+    pathPart = withoutAuth.slice(colonIdx + 1);
+  } else {
+    return null;
+  }
+
+  const host = hostPart.trim().toLowerCase();
+  const pathNoQ = pathPart.split(/[?#]/)[0];
+  let cleanPath = pathNoQ.trim().replace(/^\/+|\/+$/g, "");
+  if (cleanPath.toLowerCase().endsWith(".git")) {
+    cleanPath = cleanPath.slice(0, -4).replace(/\/+$/g, "");
+  }
+  if (!host || !cleanPath || !cleanPath.includes("/")) return null;
+  const segs = cleanPath.split("/");
+  if (segs.some((seg) => !seg || seg === "." || seg === "..")) return null;
+
+  const lastColon = host.lastIndexOf(":");
+  const hostname = lastColon >= 0 ? host.slice(0, lastColon) : host;
+  const caseInsensitive =
+    hostname === "github.com" ||
+    hostname.includes("gitlab") ||
+    hostname === "bitbucket.org" ||
+    hostname === "dev.azure.com";
+  return `${host}/${caseInsensitive ? cleanPath.toLowerCase() : cleanPath}`;
+}
+
 export async function cloneGitRepository({
   url,
   destFolder,
@@ -7573,6 +7818,7 @@ export function registerProject({
     customColor: customColor !== undefined ? Boolean(customColor) : Boolean(prev?.customColor),
     faviconPath: faviconPath !== undefined ? faviconPath : prev?.faviconPath || "",
     faviconCheckedAt: prev?.faviconCheckedAt || 0,
+    icon: prev?.icon ?? null,
     createdAt: prev?.createdAt || now,
     updatedAt: now,
   };
@@ -7685,6 +7931,38 @@ export function renameProject(projectKey: string, newName: string): ProjectMeta 
   return getState().projects[pKey] || updatedProj;
 }
 
+export function setProjectIcon(projectKey: string, iconSlugOrNull: string | null = null): ProjectMeta | null {
+  const hit = resolvePersistedProjectTarget(projectKey);
+  if (!hit) return null;
+  const { proj, pKey } = hit;
+  const st = getState();
+  const existing = st.projects?.[pKey];
+  const cleanIcon = iconSlugOrNull && String(iconSlugOrNull).trim() ? String(iconSlugOrNull).trim() : null;
+  const updatedProj: ProjectMeta = {
+    key: pKey,
+    name: existing?.name || proj.name || "Project",
+    customName: Boolean(existing?.customName),
+    folder: existing?.folder || canonicalComparePath(proj.folder, proj.machine ?? null),
+    machine: proj.machine ?? null,
+    color: existing?.color || proj.color || null,
+    customColor: Boolean(existing?.customColor),
+    faviconPath: existing?.faviconPath || proj.faviconPath || "",
+    faviconCheckedAt: existing?.faviconCheckedAt || 0,
+    createdAt: existing?.createdAt || proj.createdAt || Date.now(),
+    ...(existing || {}),
+    icon: cleanIcon,
+    updatedAt: Date.now(),
+  };
+  const m = proj.machine ?? null;
+  enqueueDaemonMutation({
+    method: "project.set_icon",
+    params: { ...toRpcTargetParams(resolveDaemonTarget(m)), key: wireProjectKeyForMachine(pKey, m), icon: cleanIcon },
+    projectKey: pKey,
+    projectPatch: updatedProj,
+  });
+  return getState().projects[pKey] || updatedProj;
+}
+
 export function openLocalFolder(folder: string | null | undefined, machine: string | null = null): boolean {
   const norm = normalizeFolderPath(folder || "");
   if (!norm || machine) return false;
@@ -7693,57 +7971,6 @@ export function openLocalFolder(folder: string | null | undefined, machine: stri
   else if (plat === "windows") exec("explorer", [norm]).catch(() => {});
   else exec("xdg-open", [norm]).catch(() => {});
   return true;
-}
-
-const FAVICON_CANDIDATES = [
-  "favicon.svg",
-  "public/favicon.svg",
-  "assets/favicon.svg",
-  "docs/favicon.svg",
-  "app/favicon.svg",
-  "src/assets/favicon.svg",
-  "static/favicon.svg",
-  "web/favicon.svg",
-  "docs/public/logo.svg",
-  "assets/logo.svg",
-  "logo.svg",
-  "favicon.png",
-  "public/favicon.png",
-  "assets/favicon.png",
-  "app/icon.png",
-  "app/icon.svg",
-  "src/app/icon.png",
-  "src/app/icon.svg",
-  "icon.png",
-  "public/apple-touch-icon.png",
-  "apple-touch-icon.png",
-];
-
-export async function detectProjectFavicon(
-  folder: string | null | undefined,
-  machine: string | null = null
-): Promise<string> {
-  const norm = normalizeFolderPath(folder || "");
-  if (!norm || machine || isScratchFolder(norm, null, machine) || isHomeFolder(norm)) return "";
-  for (const relCand of FAVICON_CANDIDATES) {
-    const srcPath = `${norm === "/" ? "" : norm}/${relCand}`;
-    try {
-      if (!(await fs.exists(srcPath))) continue;
-      const ext = relCand.toLowerCase().endsWith(".svg") ? "svg" : "png";
-      const fileName = `${fnv1aHash(norm).toString(16)}.${ext}`;
-      const baseApp = String(appHome() || "").replace(/[\\/]+$/, "");
-      if (!baseApp) return "";
-      const dir = `${baseApp}/keep-favicons`;
-      const relOut = `keep-favicons/${fileName}`;
-      const dst = `${dir}/${fileName}`;
-      const data = await fs.readFile(srcPath);
-      if (!data || data.length === 0 || data.length > 512 * 1024) continue;
-      await fs.mkdir(dir, { recursive: true });
-      await fs.writeFile(dst, data);
-      return relOut;
-    } catch {}
-  }
-  return "";
 }
 
 export function cleanupRemovedProjectLocalPrefs(bindingKeys: string[] = [], projectIds: string[] = []): void {
@@ -7943,6 +8170,17 @@ export function setUnifiedProjectColor(keyOrId: string, colorHexOrNull: string |
   return anyOk;
 }
 
+export function setUnifiedProjectIcon(keyOrId: string, iconSlugOrNull: string | null = null): boolean {
+  const uProj = findUnifiedProjectByKey(keyOrId);
+  if (!uProj) return Boolean(setProjectIcon(keyOrId, iconSlugOrNull));
+  const cleanIcon = iconSlugOrNull && String(iconSlugOrNull).trim() ? String(iconSlugOrNull).trim() : null;
+  let anyOk = false;
+  for (const b of uProj.bindings) {
+    if (setProjectIcon(b.persistedKey || b.projectKey, cleanIcon)) anyOk = true;
+  }
+  return anyOk;
+}
+
 export async function removeProjectBinding(
   bindingOrProjectKey: string,
   opts: { closeSpaces?: boolean } = {}
@@ -8095,6 +8333,7 @@ export function getAllProjects(
         color: null,
         customColor: false,
         faviconPath: "",
+        icon: null,
         spaceIds: [sp.id],
         updatedAt: 0,
         createdAt: Infinity,
@@ -8149,6 +8388,7 @@ export function getAllProjects(
         if (p.color) matched.color = p.color;
         matched.customColor = Boolean(p.customColor);
         if (p.faviconPath) matched.faviconPath = p.faviconPath;
+        if (p.icon !== undefined) matched.icon = p.icon || null;
         if (p.updatedAt) matched.updatedAt = Math.max(matched.updatedAt || 0, p.updatedAt);
         if (p.createdAt) matched.createdAt = Math.min(matched.createdAt || Infinity, p.createdAt);
       }
@@ -8168,6 +8408,7 @@ export function getAllProjects(
           color: p.color || null,
           customColor: Boolean(p.customColor),
           faviconPath: p.faviconPath || "",
+          icon: p.icon || null,
           spaceIds: [],
           updatedAt: p.updatedAt || p.createdAt || 0,
           createdAt: p.createdAt || p.updatedAt || 0,
@@ -8242,6 +8483,9 @@ export interface UnifiedProject {
   color: string | null;
   customColor: boolean;
   faviconPath: string;
+  faviconMachine?: string | null;
+  faviconProjectKey?: string | null;
+  icon?: string | null;
   isScratch: boolean;
   repoIdentity: string | null;
   remote: { forge: string; slug: string; url: string } | null;
@@ -8276,7 +8520,7 @@ export function getUnifiedProjects(
   const rawProjects = getAllProjects(curSt, allSpaces, settings);
   const grouped = new Map<
     string,
-    UnifiedProject & { _customName?: boolean; _nameLocal?: boolean; _faviconLocal?: boolean }
+    UnifiedProject & { _customName?: boolean; _nameLocal?: boolean; _faviconLocal?: boolean; _iconLocal?: boolean }
   >();
 
   for (const p of rawProjects) {
@@ -8328,6 +8572,9 @@ export function getUnifiedProjects(
         color: p.color || null,
         customColor: Boolean(p.customColor),
         faviconPath: p.faviconPath || "",
+        faviconMachine: p.faviconPath ? (p.machine ?? null) : null,
+        faviconProjectKey: p.faviconPath ? p.key : null,
+        icon: p.icon || null,
         isScratch,
         repoIdentity,
         remote,
@@ -8343,6 +8590,7 @@ export function getUnifiedProjects(
         _customName: pCustomName,
         _nameLocal: isLocalBinding,
         _faviconLocal: isLocalBinding && Boolean(p.faviconPath),
+        _iconLocal: isLocalBinding && Boolean(p.icon),
       });
     } else {
       existing.bindings.push(binding);
@@ -8364,7 +8612,14 @@ export function getUnifiedProjects(
       // Prefer local favicon when present
       if (p.faviconPath && (!existing.faviconPath || (isLocalBinding && !existing._faviconLocal))) {
         existing.faviconPath = p.faviconPath;
+        existing.faviconMachine = p.machine ?? null;
+        existing.faviconProjectKey = p.key;
         if (isLocalBinding) existing._faviconLocal = true;
+      }
+      // Prefer local custom icon when present
+      if (p.icon && (!existing.icon || (isLocalBinding && !existing._iconLocal))) {
+        existing.icon = p.icon;
+        if (isLocalBinding) existing._iconLocal = true;
       }
       // Custom name beats inferred name; local beats remote on tie.
       if (p.name) {
@@ -8389,6 +8644,7 @@ export function getUnifiedProjects(
     delete up._customName;
     delete up._nameLocal;
     delete up._faviconLocal;
+    delete up._iconLocal;
     up.bindings.sort((a, b) => {
       if (a.machine == null && b.machine != null) return -1;
       if (a.machine != null && b.machine == null) return 1;

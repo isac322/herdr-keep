@@ -776,10 +776,14 @@ export default class KeepHeader extends View {
                   .child(
                     renderProjectIcon(crumbName, {
                       isScratch: Boolean(proj.isScratch),
-                      size: 17,
+                      size: 16,
                       c,
                       color: crumbProj?.color || proj.color,
                       faviconPath: crumbProj?.faviconPath || proj.faviconPath,
+                      faviconMachine: crumbProj?.faviconMachine ?? proj.machine ?? null,
+                      icon: crumbProj?.icon || proj.icon || null,
+                      seed:
+                        crumbProj?.repoIdentity || crumbProj?.projectId || proj.persistedKey || proj.key || crumbName,
                     })
                   )
                   .when(!compactXs, (el) => el.child(renderAgentIcon(info.agent, 17, { c })))

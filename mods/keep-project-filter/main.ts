@@ -256,6 +256,9 @@ export default class KeepProjectFilter extends View {
                             c,
                             color: up.color as `#${string}` | null,
                             faviconPath: up.faviconPath,
+                            faviconMachine: up.faviconMachine ?? null,
+                            icon: up.icon || null,
+                            seed: up.repoIdentity || up.projectId || dispName,
                           })
                         )
                         .child(

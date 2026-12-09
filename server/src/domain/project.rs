@@ -182,6 +182,7 @@ pub struct ProjectUpsertSpec {
     pub allow_home_git: bool,
     pub is_home_git: bool,
     pub favicon_path: String,
+    pub refresh_favicon: bool,
     pub default_sort_order: i32,
     pub is_auto_reconcile: bool,
     pub now_ms: i64,
@@ -235,10 +236,18 @@ pub fn apply_project_upsert(
         .clone()
         .or_else(|| prev.and_then(|p| p.color.clone()))
         .unwrap_or_else(|| pick_distinct_color(other_colors, &norm));
-    let resolved_favicon = prev
-        .map(|p| p.favicon_path.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| spec.favicon_path.clone());
+    let resolved_favicon = if spec.refresh_favicon {
+        spec.favicon_path.clone()
+    } else {
+        prev.map(|p| p.favicon_path.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| spec.favicon_path.clone())
+    };
+    let resolved_favicon_checked_at = if spec.refresh_favicon {
+        spec.now_ms
+    } else {
+        prev.map(|p| p.favicon_checked_at).unwrap_or(spec.now_ms)
+    };
 
     Ok(Some(ProjectRecord {
         key,
@@ -253,7 +262,8 @@ pub fn apply_project_upsert(
             .custom_color
             .unwrap_or_else(|| prev.map(|p| p.custom_color).unwrap_or(false)),
         favicon_path: resolved_favicon,
-        favicon_checked_at: prev.map(|p| p.favicon_checked_at).unwrap_or(spec.now_ms),
+        favicon_checked_at: resolved_favicon_checked_at,
+        icon: prev.and_then(|p| p.icon.clone()),
         sort_order: prev
             .map(|p| p.sort_order)
             .unwrap_or(spec.default_sort_order),
@@ -312,6 +322,51 @@ pub fn apply_project_set_color(
     Ok(next)
 }
 
+pub const ALLOWED_PROJECT_ICONS: &[&str] = &[
+    "cpu",
+    "server",
+    "hard-drive",
+    "files",
+    "sliders",
+    "terminal",
+    "folder-git",
+    "sparkles",
+    "git-branch",
+    "home",
+];
+
+fn is_valid_icon_slug(slug: &str) -> bool {
+    ALLOWED_PROJECT_ICONS.contains(&slug)
+}
+
+pub fn apply_project_set_icon(
+    key: &str,
+    existing: Option<&ProjectRecord>,
+    icon: Option<String>,
+    now_ms: i64,
+) -> Result<ProjectRecord, DomainError> {
+    let Some(prev) = existing else {
+        return Err(DomainError::ProjectNotFound(key.to_string()));
+    };
+    let clean_icon = icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref slug) = clean_icon {
+        if !is_valid_icon_slug(slug) {
+            return Err(DomainError::InvalidInput(format!(
+                "invalid project icon slug: {}",
+                slug
+            )));
+        }
+    }
+    let mut next = prev.clone();
+    next.icon = clean_icon;
+    next.updated_at = now_ms;
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +402,7 @@ mod tests {
                 allow_home_git: false,
                 is_home_git: false,
                 favicon_path: String::new(),
+                refresh_favicon: false,
                 default_sort_order: 0,
                 is_auto_reconcile: false,
                 now_ms: 1_000,
@@ -354,5 +410,71 @@ mod tests {
             let res = apply_project_upsert(None, false, &spec, &settings, &[]).unwrap();
             assert!(res.is_none(), "managed worktree path must be skipped");
         }
+    }
+
+    #[test]
+    fn apply_project_set_icon_validates_slug_and_upsert_preserves_icon() {
+        let mut spec = ProjectUpsertSpec {
+            folder: "/tmp/acme".into(),
+            name: Some("acme".into()),
+            custom_name: None,
+            color: None,
+            custom_color: None,
+            allow_home_git: false,
+            is_home_git: false,
+            favicon_path: "keep-favicons/abc.svg".into(),
+            refresh_favicon: false,
+            default_sort_order: 0,
+            is_auto_reconcile: false,
+            now_ms: 1_000,
+        };
+        let created = apply_project_upsert(None, false, &spec, &Map::new(), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.icon, None);
+
+        let with_icon = apply_project_set_icon(
+            &created.key,
+            Some(&created),
+            Some("  server  ".into()),
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(with_icon.icon.as_deref(), Some("server"));
+
+        spec.now_ms = 3_000;
+        let preserved = apply_project_upsert(Some(&with_icon), false, &spec, &Map::new(), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(preserved.icon.as_deref(), Some("server"));
+
+        spec.favicon_path = String::new();
+        spec.refresh_favicon = true;
+        spec.now_ms = 4_000;
+        let refreshed = apply_project_upsert(Some(&preserved), false, &spec, &Map::new(), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.favicon_path, "");
+        assert_eq!(refreshed.favicon_checked_at, 4_000);
+        assert_eq!(refreshed.icon.as_deref(), Some("server"));
+
+        assert!(apply_project_set_icon(
+            &created.key,
+            Some(&refreshed),
+            Some("bad slug!".into()),
+            5_000
+        )
+        .is_err());
+        assert!(apply_project_set_icon(
+            &created.key,
+            Some(&refreshed),
+            Some("unknown-icon".into()),
+            5_000
+        )
+        .is_err());
+        let reset =
+            apply_project_set_icon(&created.key, Some(&refreshed), Some("   ".into()), 5_000)
+                .unwrap();
+        assert_eq!(reset.icon, None);
     }
 }

@@ -32,6 +32,8 @@ import {
   renameUnifiedProject,
   setProjectColor,
   setUnifiedProjectColor,
+  setProjectIcon,
+  setUnifiedProjectIcon,
   removeProject,
   removeUnifiedProject,
   findUnifiedProjectByKey,
@@ -41,6 +43,7 @@ import {
   zedPill,
   renderProjectIcon,
   PROJECT_QUICK_SWATCHES,
+  PROJECT_CUSTOM_ICONS,
   openRightPanel,
   openSettingsDialog,
   showToast,
@@ -449,6 +452,9 @@ export default class KeepContextMenu extends View {
     const curColor = uProj?.color || persisted?.color || p.color || null;
     const isCustomColor = Boolean(uProj?.customColor || persisted?.customColor);
     const curFav = uProj?.faviconPath || persisted?.faviconPath || p.faviconPath || "";
+    const curFavMachine = uProj?.faviconMachine ?? (curFav ? targetMachine : null);
+    const curIcon = uProj?.icon ?? persisted?.icon ?? p.icon ?? null;
+    const curSeed = uProj?.repoIdentity || uProj?.projectId || targetProjectKey || curName;
     const ovKey = targetFolder ? projectOverrideKeyForProject({ folder: targetFolder, machine: targetMachine }) : "";
     const ms = getMachineSettings(targetMachine);
     const curOv = ovKey
@@ -610,7 +616,17 @@ export default class KeepContextMenu extends View {
                 .min_w(0)
                 .gap(6)
                 .items_center()
-                .child(renderProjectIcon(curName, { size: 14, c, color: curColor, faviconPath: curFav }))
+                .child(
+                  renderProjectIcon(curName, {
+                    size: 14,
+                    c,
+                    color: curColor,
+                    faviconPath: curFav,
+                    faviconMachine: curFavMachine,
+                    icon: curIcon,
+                    seed: curSeed,
+                  })
+                )
                 .child(flexTruncateText(curName, { size: UI.fsControl, weight: "semibold", color: c.fg }))
                 .when(!isMultiBinding && Boolean(targetMachine), (el) =>
                   el.child(
@@ -704,6 +720,73 @@ export default class KeepContextMenu extends View {
                     },
                   })
                 )
+            )
+        )
+        .child(
+          v_flex()
+            .px(9)
+            .py(7)
+            .gap(6)
+            .bg(c.raised)
+            .border_t(1)
+            .border_color(c.floatEdge)
+            .child(
+              h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(div().text_size(UI.fsMeta).font_medium().text_color(c.dim).child(t("ctx.projectIcon")))
+                .child(
+                  zedBtn(c, {
+                    id: "cm-proj-icon-auto",
+                    label: t("ctx.projectIconAuto"),
+                    size: "xs",
+                    variant: !curIcon ? "primary" : "default",
+                    onClick: (_e, c2) => {
+                      if (uProj) setUnifiedProjectIcon(uProj.projectId, null);
+                      else setProjectIcon(targetProjectKey, null);
+                      c2.notify();
+                    },
+                  })
+                )
+            )
+            .children(
+              [PROJECT_CUSTOM_ICONS.slice(0, 5), PROJECT_CUSTOM_ICONS.slice(5, 10)].map((rowSlugs) =>
+                h_flex()
+                  .w_full()
+                  .gap(4)
+                  .children(
+                    rowSlugs.map((slug) => {
+                      const sel = curIcon === slug;
+                      return div()
+                        .id(`cm-proj-icon-${slug}`)
+                        .flex_1()
+                        .h(24)
+                        .rounded(0)
+                        .bg(sel ? c.selected : c.chrome)
+                        .border_1()
+                        .border_color(sel ? c.accent : "#00000000")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover((sh) => {
+                          if (!sel) sh.bg(c.hover);
+                        })
+                        .on_click((_e, c2) => {
+                          if (uProj) setUnifiedProjectIcon(uProj.projectId, slug);
+                          else setProjectIcon(targetProjectKey, slug);
+                          c2.notify();
+                        })
+                        .child(
+                          svg(I(slug))
+                            .w(13)
+                            .h(13)
+                            .text_color(sel ? c.accentText : c.muted)
+                        );
+                    })
+                  )
+              )
             )
         )
         .when(Boolean(ovKey), (el) =>

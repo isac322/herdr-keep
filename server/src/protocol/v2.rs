@@ -44,6 +44,20 @@ impl WireCodec for V2Codec {
                 target,
                 folder: req_str(&params, &["folder", "cwd", "path"])?,
             }),
+            "project.set_icon" => Ok(DomainRequest::ProjectSetIcon {
+                target,
+                key: req_str(&params, &["key"])?,
+                icon: opt_str(&params, &["icon"]).filter(|s| !s.trim().is_empty()),
+            }),
+            "project.read_favicon" => Ok(DomainRequest::ProjectReadFavicon {
+                target,
+                rel_path: req_str(&params, &["rel_path", "relPath", "path"])?,
+            }),
+            "project.sync_favicon" => Ok(DomainRequest::ProjectSyncFavicon {
+                target,
+                machine: req_str(&params, &["machine"])?,
+                rel_path: req_str(&params, &["rel_path", "relPath", "path"])?,
+            }),
             _ => V1Codec.decode_request(method, params),
         }
     }
@@ -88,6 +102,20 @@ impl WireCodec for V2Codec {
             DomainRequest::GitFetch { folder, .. } => {
                 ("git.fetch".into(), json!({ "folder": folder }))
             }
+            DomainRequest::ProjectSetIcon { key, icon, .. } => (
+                "project.set_icon".into(),
+                json!({ "key": key, "icon": icon }),
+            ),
+            DomainRequest::ProjectReadFavicon { rel_path, .. } => (
+                "project.read_favicon".into(),
+                json!({ "rel_path": rel_path }),
+            ),
+            DomainRequest::ProjectSyncFavicon {
+                machine, rel_path, ..
+            } => (
+                "project.sync_favicon".into(),
+                json!({ "machine": machine, "rel_path": rel_path }),
+            ),
             other => V1Codec.encode_request(other),
         }
     }
@@ -136,6 +164,9 @@ impl WireCodec for V2Codec {
                     "thread.detach_child",
                     "thread.reattach_child",
                     "git.fetch",
+                    "project.set_icon",
+                    "project.read_favicon",
+                    "project.sync_favicon",
                 ] {
                     if !methods.iter().any(|x| x.as_str() == Some(m)) {
                         methods.push(json!(m));

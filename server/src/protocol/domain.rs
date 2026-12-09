@@ -86,6 +86,8 @@ pub struct ProjectRecord {
     pub favicon_path: String,
     #[serde(default)]
     pub favicon_checked_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(default)]
     pub sort_order: i32,
     #[serde(default)]
@@ -661,6 +663,20 @@ pub enum DomainRequest {
         key: String,
         color: Option<String>,
     },
+    ProjectSetIcon {
+        target: TargetSpec,
+        key: String,
+        icon: Option<String>,
+    },
+    ProjectReadFavicon {
+        target: TargetSpec,
+        rel_path: String,
+    },
+    ProjectSyncFavicon {
+        target: TargetSpec,
+        machine: String,
+        rel_path: String,
+    },
     ProjectReorder {
         target: TargetSpec,
         order: Vec<String>,
@@ -756,7 +772,7 @@ pub enum DomainRequest {
 impl DomainRequest {
     pub fn target(&self) -> Option<&TargetSpec> {
         match self {
-            Self::ProtocolDescribe | Self::PeerRefresh => None,
+            Self::ProtocolDescribe | Self::PeerRefresh | Self::ProjectSyncFavicon { .. } => None,
             Self::StateSnapshot { target }
             | Self::SyncSince { target, .. }
             | Self::ThreadPin { target, .. }
@@ -778,6 +794,8 @@ impl DomainRequest {
             | Self::ProjectUpsert { target, .. }
             | Self::ProjectRename { target, .. }
             | Self::ProjectSetColor { target, .. }
+            | Self::ProjectSetIcon { target, .. }
+            | Self::ProjectReadFavicon { target, .. }
             | Self::ProjectReorder { target, .. }
             | Self::ProjectRemove { target, .. }
             | Self::SettingsUpdate { target, .. }
@@ -823,6 +841,9 @@ impl DomainRequest {
             Self::ProjectUpsert { .. } => "project.upsert",
             Self::ProjectRename { .. } => "project.rename",
             Self::ProjectSetColor { .. } => "project.set_color",
+            Self::ProjectSetIcon { .. } => "project.set_icon",
+            Self::ProjectReadFavicon { .. } => "project.read_favicon",
+            Self::ProjectSyncFavicon { .. } => "project.sync_favicon",
             Self::ProjectReorder { .. } => "project.reorder",
             Self::ProjectRemove { .. } => "project.remove",
             Self::SettingsUpdate { .. } => "settings.update",
@@ -883,6 +904,7 @@ impl DomainRequest {
             }
             Self::ProjectRename { key, .. }
             | Self::ProjectSetColor { key, .. }
+            | Self::ProjectSetIcon { key, .. }
             | Self::ProjectRemove { key, .. } => {
                 let effective_target = target_scope
                     .or_else(|| {
@@ -926,6 +948,8 @@ impl DomainRequest {
             | Self::GitFetch { .. }
             | Self::GitRefresh { .. }
             | Self::PrList { .. }
+            | Self::ProjectReadFavicon { .. }
+            | Self::ProjectSyncFavicon { .. }
             | Self::PeerRefresh => None,
         }
     }
@@ -963,6 +987,8 @@ impl DomainRequest {
             | Self::GitRefresh { target, .. }
             | Self::PrList { target, .. }
             | Self::CleanupRun { target, .. }
+            | Self::ProjectReadFavicon { target, .. }
+            | Self::ProjectSyncFavicon { target, .. }
             | Self::ProjectUpsert { target, .. } => {
                 *target = TargetSpec::default();
             }
@@ -1007,6 +1033,7 @@ impl DomainRequest {
             }
             Self::ProjectRename { target, key, .. }
             | Self::ProjectSetColor { target, key, .. }
+            | Self::ProjectSetIcon { target, key, .. }
             | Self::ProjectRemove { target, key } => {
                 *target = TargetSpec::default();
                 rewrite_proj(key);
