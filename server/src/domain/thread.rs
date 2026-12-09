@@ -941,6 +941,7 @@ pub fn merge_resume_snapshot(
         agent: "shell".to_string(),
         machine: None,
         session_id: String::new(),
+        pending_session_id: None,
         session_file: String::new(),
         session_file_exists: false,
         cwd: String::new(),
@@ -961,6 +962,22 @@ pub fn merge_resume_snapshot(
         }
         if snap.session_id.trim().is_empty() && !fb.session_id.trim().is_empty() {
             snap.session_id = fb.session_id.clone();
+        }
+        if snap
+            .pending_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            if let Some(psid) = fb.pending_session_id.as_deref().map(str::trim).filter(|s| {
+                !s.is_empty()
+                    && *s != snap.session_id.trim()
+                    && (snap.session_id.trim().is_empty()
+                        || fb.session_id.trim() == snap.session_id.trim())
+            }) {
+                snap.pending_session_id = Some(psid.to_string());
+            }
         }
         if snap.session_file.trim().is_empty() && !fb.session_file.trim().is_empty() {
             snap.session_file = fb.session_file.clone();

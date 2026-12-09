@@ -3101,6 +3101,10 @@ fn parse_fallback_snapshot(tab_id: &str, val: Value) -> Option<ThreadSnapshot> {
         agent: get_s("agent", "agent"),
         machine: None,
         session_id: get_s("sessionId", "session_id"),
+        pending_session_id: {
+            let p = get_s("pendingSessionId", "pending_session_id");
+            (!p.is_empty()).then_some(p)
+        },
         session_file: get_s("sessionFile", "session_file"),
         session_file_exists: obj
             .get("sessionFileExists")
