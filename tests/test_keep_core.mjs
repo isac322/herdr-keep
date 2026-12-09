@@ -9723,6 +9723,63 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       core.extractSessionTitleFromPane([{ pane: "p1", terminal: "t2", title: "Fix auth flow" }]),
       "Fix auth flow"
     );
+
+    // 8. 2B helpers: normalizeRepoRemoteIdentity, resolveVerifiedFaviconPath (local exists + fallback), setProjectIcon & setUnifiedProjectIcon
+    assert.equal(core.normalizeRepoRemoteIdentity("git@github.com:Acme/My-Repo.git"), "github.com/acme/my-repo");
+    assert.equal(
+      core.normalizeRepoRemoteIdentity("ssh://git@ssh.github.com:443/Acme/My-Repo.git"),
+      "github.com/acme/my-repo"
+    );
+    assert.equal(core.normalizeRepoRemoteIdentity("https://github.com/Acme/My-Repo"), "github.com/acme/my-repo");
+
+    core.clearFaviconCache();
+    assert.equal(
+      core.resolveVerifiedFaviconPath("keep-favicons/nonexistent.svg", null),
+      null,
+      "unverified local favicon returns null on initial pass (never renders blank image box)"
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(
+      core.resolveVerifiedFaviconPath("keep-favicons/nonexistent.svg", null),
+      null,
+      "missing local favicon stays null after fs.exists check"
+    );
+
+    // Existing local favicon becomes ready after async fs.exists verification
+    const tmpFavApp = fs.mkdtempSync(path.join(os.tmpdir(), "keep-fav-core-"));
+    const prevFavHome = host.appHome;
+    try {
+      host.appHome = tmpFavApp;
+      fs.mkdirSync(path.join(tmpFavApp, "keep-favicons"), { recursive: true });
+      fs.writeFileSync(path.join(tmpFavApp, "keep-favicons", "1234.svg"), "<svg/>");
+      core.clearFaviconCache();
+      assert.equal(core.resolveVerifiedFaviconPath("keep-favicons/1234.svg", null), null);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(
+        core.resolveVerifiedFaviconPath("keep-favicons/1234.svg", null),
+        "keep-favicons/1234.svg",
+        "Verified local favicon resolves after async exists check"
+      );
+    } finally {
+      host.appHome = prevFavHome;
+      core.clearFaviconCache();
+      fs.rmSync(tmpFavApp, { recursive: true, force: true });
+    }
+
+    // setProjectIcon & setUnifiedProjectIcon persist icon on state and enqueue project.set_icon
+    core.setUnifiedProjectIcon(monoU.projectId, "cpu");
+    assert.equal(core.getState().projects["local::/Users/tester/mono-a"]?.icon, "cpu");
+    assert.equal(core.getState().projects["gpu-box::/srv/mono"]?.icon, "cpu");
+    assert.equal(core.findUnifiedProjectByKey(monoU.projectId)?.icon, "cpu");
+    core.setUnifiedProjectIcon(monoU.projectId, null);
+    assert.equal(core.getState().projects["local::/Users/tester/mono-a"]?.icon, null);
+    // registerProject preserves existing icon when updating metadata
+    core.setProjectIcon("local::/Users/tester/mono-a", "cpu");
+    const reRegistered = core.registerProject({ folder: "/Users/tester/mono-a", name: "mono-a-renamed" });
+    assert.equal(reRegistered?.icon, "cpu");
+    core.setProjectIcon("local::/Users/tester/mono-a", null);
+    // Unsupported custom icon slug falls back cleanly without crashing
+    assert.ok(core.renderProjectIcon("mono-a", { icon: "unknown-slug" }));
   } finally {
     core.closeProjectHome();
     core.stopDaemonSync({ disconnect: true });

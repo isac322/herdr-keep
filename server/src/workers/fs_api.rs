@@ -1931,7 +1931,7 @@ pub fn read_file_text(raw_path: &str, max_bytes: usize) -> Value {
     })
 }
 
-const FAVICON_CANDIDATES: &[&str] = &[
+const FAVICON_CANDIDATES_PRE_LOGO: &[&str] = &[
     "favicon.svg",
     "public/favicon.svg",
     "assets/favicon.svg",
@@ -1940,20 +1940,25 @@ const FAVICON_CANDIDATES: &[&str] = &[
     "src/assets/favicon.svg",
     "static/favicon.svg",
     "web/favicon.svg",
-    "docs/public/logo.svg",
-    "assets/logo.svg",
-    "logo.svg",
+    "public/icon.svg",
+    "app/icon.svg",
+    "src/app/icon.svg",
+    "assets/icon.svg",
     "favicon.png",
     "public/favicon.png",
     "assets/favicon.png",
+    "public/icon.png",
     "app/icon.png",
-    "app/icon.svg",
     "src/app/icon.png",
-    "src/app/icon.svg",
+    "assets/icon.png",
     "icon.png",
     "public/apple-touch-icon.png",
     "apple-touch-icon.png",
 ];
+
+const FAVICON_LOGO_CANDIDATES: &[&str] = &["docs/public/logo.svg", "assets/logo.svg", "logo.svg"];
+
+const MAX_FAVICON_BYTES: usize = 512 * 1024;
 
 fn fnv1a_32(input: &str) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
@@ -1962,6 +1967,205 @@ fn fnv1a_32(input: &str) -> u32 {
         hash = hash.wrapping_mul(0x0100_0193);
     }
     hash
+}
+
+fn is_square_like_ratio(w: f64, h: f64) -> bool {
+    w > 0.0 && h > 0.0 && (0.625..=1.6).contains(&(w / h))
+}
+
+fn extract_svg_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = attr_name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0usize;
+    while let Some(found) = lower[pos..].find(&needle) {
+        let start = pos + found;
+        let prev_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
+        let after = start + needle.len();
+        pos = after;
+        if !prev_ok {
+            continue;
+        }
+        let rest_orig = &tag[after..];
+        let trimmed = rest_orig.trim_start();
+        let Some(after_eq) = trimmed.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let quote = after_eq.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        let val_start = &after_eq[1..];
+        if let Some(end_q) = val_start.find(quote) {
+            return Some(val_start[..end_q].trim().to_string());
+        }
+    }
+    None
+}
+
+fn parse_svg_len(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.ends_with('%') {
+        return None;
+    }
+    let num = s.strip_suffix("px").unwrap_or(s).trim();
+    let v = num.parse::<f64>().ok()?;
+    (v.is_finite() && v > 0.0).then_some(v)
+}
+
+pub fn is_square_like_favicon(bytes: &[u8], ext: &str) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
+        return false;
+    }
+    if ext == "png" {
+        if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+            return false;
+        }
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return is_square_like_ratio(w as f64, h as f64);
+    }
+    if ext == "svg" {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
+        let lower = head.to_ascii_lowercase();
+        let Some(svg_start) = lower.find("<svg") else {
+            return false;
+        };
+        let Some(rel_end) = lower[svg_start..].find('>') else {
+            return false;
+        };
+        let tag = &head[svg_start..=svg_start + rel_end];
+        if let Some(vb) = extract_svg_attr(tag, "viewBox") {
+            let nums: Vec<f64> = vb
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|p| !p.is_empty())
+                .filter_map(|p| p.parse::<f64>().ok())
+                .collect();
+            if nums.len() == 4 && nums[2].is_finite() && nums[3].is_finite() {
+                return is_square_like_ratio(nums[2], nums[3]);
+            }
+        }
+        if let (Some(w_raw), Some(h_raw)) = (
+            extract_svg_attr(tag, "width"),
+            extract_svg_attr(tag, "height"),
+        ) {
+            if let (Some(w), Some(h)) = (parse_svg_len(&w_raw), parse_svg_len(&h_raw)) {
+                return is_square_like_ratio(w, h);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn manifest_favicon_candidates(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for manifest_rel in [
+        "manifest.json",
+        "public/manifest.json",
+        "public/site.webmanifest",
+        "app/manifest.webmanifest",
+    ] {
+        let mpath = root.join(manifest_rel);
+        if !mpath.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&mpath) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(icons) = parsed.get("icons").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let base_dir = Path::new(manifest_rel).parent().unwrap_or(Path::new(""));
+        for item in icons {
+            let Some(src) = item.get("src").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let clean = src.split(['?', '#']).next().unwrap_or("").trim();
+            if clean.is_empty()
+                || clean.contains("://")
+                || clean.starts_with("data:")
+                || clean.contains("..")
+                || clean.contains('\\')
+            {
+                continue;
+            }
+            let lower = clean.to_ascii_lowercase();
+            if !lower.ends_with(".svg") && !lower.ends_with(".png") {
+                continue;
+            }
+            let stripped = clean.trim_start_matches("./");
+            let is_safe_rel = |p: &Path| -> bool {
+                !p.as_os_str().is_empty()
+                    && p.components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+            };
+            if stripped.starts_with('/') {
+                let abs_sub = stripped.trim_start_matches('/');
+                let abs_path = Path::new(abs_sub);
+                if is_safe_rel(abs_path) {
+                    out.push(abs_sub.to_string());
+                    if !base_dir.as_os_str().is_empty() {
+                        out.push(base_dir.join(abs_sub).to_string_lossy().into_owned());
+                    }
+                }
+            } else {
+                let rel_path = Path::new(stripped);
+                if is_safe_rel(rel_path) {
+                    if base_dir.as_os_str().is_empty() {
+                        out.push(stripped.to_string());
+                    } else {
+                        out.push(base_dir.join(stripped).to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn validate_cached_favicon_rel_path(rel_path: &str) -> Result<String, String> {
+    let trimmed = rel_path.trim();
+    let Some(fname) = trimmed.strip_prefix("keep-favicons/") else {
+        return Err("favicon path must stay inside keep-favicons/".into());
+    };
+    if fname.is_empty()
+        || fname.len() > 128
+        || fname.contains("..")
+        || fname.contains('/')
+        || fname.contains('\\')
+        || !fname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid cached favicon filename".into());
+    }
+    if !(fname.ends_with(".svg") || fname.ends_with(".png")) {
+        return Err("unsupported favicon extension".into());
+    }
+    Ok(fname.to_string())
+}
+
+pub fn read_cached_favicon_hex(
+    app_home: &Path,
+    rel_path: &str,
+) -> Result<(String, String), String> {
+    let fname = validate_cached_favicon_rel_path(rel_path)?;
+    let dir = app_home.join("keep-favicons");
+    let canon_dir = fs::canonicalize(&dir).map_err(|_| "not_found".to_string())?;
+    let canon_file = fs::canonicalize(dir.join(&fname)).map_err(|_| "not_found".to_string())?;
+    if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+        return Err("not_found".into());
+    }
+    let bytes = fs::read(&canon_file).map_err(|_| "not_found".to_string())?;
+    if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
+        return Err("invalid_size".into());
+    }
+    Ok((fname, hex::encode(&bytes)))
 }
 
 pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
@@ -1973,16 +2177,50 @@ pub fn detect_project_favicon(folder: &str, app_home: &Path) -> String {
         return String::new();
     }
     let root = Path::new(norm);
-    for rel in FAVICON_CANDIDATES {
-        let src = root.join(rel);
-        if !src.is_file() {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        span.record("found", false);
+        return String::new();
+    };
+    let mut candidates: Vec<String> = FAVICON_CANDIDATES_PRE_LOGO
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for m in manifest_favicon_candidates(root) {
+        if !candidates.contains(&m) {
+            candidates.push(m);
+        }
+    }
+    for l in FAVICON_LOGO_CANDIDATES {
+        let s = (*l).to_string();
+        if !candidates.contains(&s) {
+            candidates.push(s);
+        }
+    }
+    for rel in candidates {
+        let rel_path = Path::new(&rel);
+        if rel_path
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
             continue;
         }
-        let Ok(bytes) = fs::read(&src) else { continue };
-        if bytes.is_empty() || bytes.len() > 512 * 1024 {
+        let Ok(canon_src) = fs::canonicalize(canon_root.join(rel_path)) else {
+            continue;
+        };
+        if !canon_src.starts_with(&canon_root) || !canon_src.is_file() {
             continue;
         }
-        let ext = if rel.ends_with(".svg") { "svg" } else { "png" };
+        let Ok(bytes) = fs::read(&canon_src) else {
+            continue;
+        };
+        let ext = if rel.to_ascii_lowercase().ends_with(".svg") {
+            "svg"
+        } else {
+            "png"
+        };
+        if !is_square_like_favicon(&bytes, ext) {
+            continue;
+        }
         let fname = format!("{:x}.{}", fnv1a_32(norm), ext);
         let dir = app_home.join("keep-favicons");
         if fs::create_dir_all(&dir).is_ok() && fs::write(dir.join(&fname), &bytes).is_ok() {
@@ -2860,5 +3098,85 @@ mod tests {
         assert_eq!(wts.len(), 1);
         assert_eq!(wts[0]["detached"], json!(true));
         assert_eq!(wts[0]["branch"], Value::Null);
+    }
+
+    #[test]
+    fn favicon_aspect_ratio_manifest_and_traversal_safety() {
+        let tmp = TempDir::new().unwrap();
+        let app_home = tmp.path().join("app-home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("public/icons")).unwrap();
+
+        // Wide 4:1 wordmark logo.svg must be rejected even though it is an SVG
+        fs::write(
+            repo.join("logo.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 60"><rect width="240" height="60"/></svg>"#,
+        )
+        .unwrap();
+        // Square manifest-referenced SVG must be picked
+        fs::write(
+            repo.join("public/icons/brand.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="14"/></svg>"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("public/manifest.json"),
+            r#"{"icons":[{"src":"/icons/brand.svg"}]}"#,
+        )
+        .unwrap();
+
+        let fav_rel = detect_project_favicon(&repo.to_string_lossy(), &app_home);
+        assert!(fav_rel.starts_with("keep-favicons/") && fav_rel.ends_with(".svg"));
+
+        let (fname, hex_data) = read_cached_favicon_hex(&app_home, &fav_rel).unwrap();
+        assert!(fname.ends_with(".svg"));
+        assert!(String::from_utf8(hex::decode(&hex_data).unwrap())
+            .unwrap()
+            .contains("viewBox=\"0 0 32 32\""));
+
+        // Wide PNG (320x80) rejected, square PNG (32x32) accepted
+        let make_png = |w: u32, h: u32| -> Vec<u8> {
+            let mut buf = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"[..]);
+            buf.extend_from_slice(&w.to_be_bytes());
+            buf.extend_from_slice(&h.to_be_bytes());
+            buf.extend_from_slice(&[8, 6, 0, 0, 0]);
+            buf
+        };
+        assert!(!is_square_like_favicon(&make_png(320, 80), "png"));
+        assert!(is_square_like_favicon(&make_png(32, 32), "png"));
+
+        // Path traversal and bad extension must be refused
+        assert!(read_cached_favicon_hex(&app_home, "keep-favicons/../secret.svg").is_err());
+        assert!(read_cached_favicon_hex(&app_home, "../etc/passwd").is_err());
+        assert!(read_cached_favicon_hex(&app_home, "keep-favicons/bad.txt").is_err());
+
+        // Double-slash manifest icon src ("//...") and symlinks escaping repo root must never be read
+        let outside_svg = tmp.path().join("outside-secret.svg");
+        fs::write(
+            &outside_svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32"/></svg>"#,
+        )
+        .unwrap();
+        let sym_repo = tmp.path().join("sym-repo");
+        fs::create_dir_all(&sym_repo).unwrap();
+        fs::write(
+            sym_repo.join("manifest.json"),
+            r#"{"icons":[{"src":"//etc/evil.png"},{"src":"favicon.svg"}]}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_svg, sym_repo.join("favicon.svg")).unwrap();
+            assert_eq!(
+                detect_project_favicon(&sym_repo.to_string_lossy(), &app_home),
+                ""
+            );
+        }
+        assert!(manifest_favicon_candidates(&sym_repo)
+            .iter()
+            .all(|c| !c.starts_with('/') && !c.contains("etc/evil.png") || c == "etc/evil.png"));
+        assert!(!manifest_favicon_candidates(&sym_repo)
+            .iter()
+            .any(|c| Path::new(c).is_absolute()));
     }
 }

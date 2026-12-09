@@ -720,7 +720,7 @@ function resolveColor(raw: unknown, bgHex: Color, fallback: Color): Color {
   return compositeHex(raw, bgHex, fallback);
 }
 
-function mixHex(baseHex: Color, tintHex: Color, weight: number): Color {
+export function mixHex(baseHex: Color, tintHex: Color, weight: number): Color {
   const base = parseHexRgba(compositeHex(baseHex, "#08090b")) || { r: 8, g: 9, b: 11, a: 1 };
   const tint = parseHexRgba(compositeHex(tintHex, baseHex)) || base;
   const w = Math.max(0, Math.min(1, weight));

@@ -1848,6 +1848,9 @@ export default class KeepProjectHome extends View {
                               c,
                               color: (proj.color as Color | null) || null,
                               faviconPath: proj.faviconPath,
+                              faviconMachine: proj.faviconMachine ?? null,
+                              icon: proj.icon || null,
+                              seed: proj.repoIdentity || proj.projectId || proj.name,
                               isScratch: false,
                             })
                           )

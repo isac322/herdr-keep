@@ -12496,6 +12496,223 @@ assert.equal(
     );
     phU2View.close?.();
 
+    // 7. Topic A (1C) cross-machine provenance, separate mode, tilde alreadyBound, no Tier-3 name collision & Context Menu 2B custom icon picker
+    core.mutateState((d) => {
+      d.projects = {
+        "gpu-box::/srv/homelab": {
+          key: "gpu-box::/srv/homelab",
+          folder: "/srv/homelab",
+          machine: "gpu-box",
+          name: "homelab",
+          color: "#2563eb",
+          icon: "server",
+          persisted: true,
+        },
+        "gpu-box::/srv/backend": {
+          key: "gpu-box::/srv/backend",
+          folder: "/srv/backend",
+          machine: "gpu-box",
+          name: "acme-api",
+          color: "#16a34a",
+          persisted: true,
+        },
+        "local::/Users/tester/other-folder-repo": {
+          key: "local::/Users/tester/other-folder-repo",
+          folder: "/Users/tester/other-folder-repo",
+          machine: null,
+          name: "other-copy",
+          color: "#9333ea",
+          persisted: true,
+        },
+        "local::/Users/tester/projects/already-added": {
+          key: "local::/Users/tester/projects/already-added",
+          folder: "/Users/tester/projects/already-added",
+          machine: null,
+          name: "already-added",
+          persisted: true,
+        },
+        "gpu-box::/srv/same-name-different-repo": {
+          key: "gpu-box::/srv/same-name-different-repo",
+          folder: "/srv/same-name-different-repo",
+          machine: "gpu-box",
+          name: "homelab-clone",
+          persisted: true,
+        },
+      };
+      d.gitCache = {
+        "gpu-box::/srv/homelab": {
+          isGit: true,
+          branch: "master",
+          root: "/srv/homelab",
+          repoIdentity: "github.com/acme/homelab",
+        },
+        "gpu-box::/srv/backend": {
+          isGit: true,
+          branch: "main",
+          root: "/srv/backend",
+          repoIdentity: "github.com/acme/backend-svc",
+        },
+        "local::/Users/tester/other-folder-repo": {
+          isGit: true,
+          branch: "main",
+          root: "/Users/tester/other-folder-repo",
+          repoIdentity: "github.com/acme/monorepo",
+        },
+        "gpu-box::/srv/same-name-different-repo": {
+          isGit: true,
+          branch: "main",
+          root: "/srv/same-name-different-repo",
+          repoIdentity: "github.com/other/completely-unrelated",
+        },
+      };
+    });
+    core.updateSettings({ sidebarProjectGroupingMode: "repository" });
+    const { view: np1cView, cx: np1cCx } = mountView("keep-new-project", { machine: null });
+    np1cView.discoveredRepos = [
+      {
+        name: "homelab",
+        path: "/Users/tester/projects/homelab",
+        displayPath: "~/projects/homelab",
+        branch: "master",
+        repoIdentity: "github.com/acme/homelab",
+      },
+      {
+        name: "backend-svc",
+        path: "/Users/tester/projects/backend-svc",
+        displayPath: "~/projects/backend-svc",
+        branch: "feat/v2",
+        repoIdentity: "github.com/acme/backend-svc",
+      },
+      {
+        name: "monorepo-2",
+        path: "/Users/tester/projects/monorepo-2",
+        displayPath: "~/projects/monorepo-2",
+        branch: "main",
+        repoIdentity: "github.com/acme/monorepo",
+      },
+      {
+        name: "homelab-clone",
+        path: "/Users/tester/projects/homelab-clone",
+        displayPath: "~/projects/homelab-clone",
+        branch: "main",
+        repoIdentity: "github.com/acme/homelab-clone-own",
+      },
+    ];
+    np1cView.selectedIdx = 0;
+    const np1cTree0 = np1cView.render(np1cCx);
+    const np1cTxt0 = collectText(np1cTree0).join(" | ");
+    assert.ok(np1cTxt0.includes("gpu-box"), "1C row 0 displays remote host gpu-box");
+    assert.ok(
+      np1cTxt0.includes("함께 묶임") || np1cTxt0.includes("grouped"),
+      "1C row 0 shows quiet grouped provenance"
+    );
+    assert.ok(
+      np1cTxt0.includes("연결 추가") || np1cTxt0.includes("Link & add"),
+      "1C contextual footer CTA says Link & add on grouped match"
+    );
+    assert.ok(np1cTxt0.includes("acme-api"), "1C row 1 shows differing unified project name acme-api");
+    assert.ok(
+      np1cTxt0.includes("다른 폴더에 있음") || np1cTxt0.includes("Other folder on this host"),
+      "1C row 2 shows same-host other-folder grouped provenance"
+    );
+    // Row 3 ('homelab-clone') has different repoIdentity -> MUST NOT match Tier-3 plain name!
+    const npRow3Text = collectText(findById(np1cTree0, "np-repo-3")?.node).join(" | ");
+    assert.ok(
+      !npRow3Text.includes("gpu-box") && !npRow3Text.includes("묶임") && !npRow3Text.includes("grouped"),
+      "Tier-3 plain name fallback is removed; unrelated repo shows no link provenance"
+    );
+    // Switching grouping mode to separate updates provenance to separate and CTA to + Add
+    core.updateSettings({ sidebarProjectGroupingMode: "separate" });
+    const np1cSepText = collectText(np1cView.render(np1cCx)).join(" | ");
+    assert.ok(
+      np1cSepText.includes("개별 추가") || np1cSepText.includes("separate"),
+      "1C respects separate grouping mode"
+    );
+    assert.ok(
+      !np1cSepText.includes("연결 추가") && !np1cSepText.includes("Link & add"),
+      "Separate mode footer CTA stays + Add instead of Link & add"
+    );
+    core.updateSettings({ sidebarProjectGroupingMode: "repository" });
+
+    // Tilde path matches alreadyBound & turns CTA into Open project home
+    np1cView.query = "~/projects/already-added";
+    const npAlreadyText = collectText(np1cView.render(np1cCx)).join(" | ");
+    assert.ok(
+      npAlreadyText.includes("이미 추가됨") || npAlreadyText.includes("Already added"),
+      "Tilde path expands home for alreadyBound detection"
+    );
+    assert.ok(
+      npAlreadyText.includes(core.t("projectHome.openTip")),
+      "alreadyBound row switches footer CTA to Open project home"
+    );
+    np1cView.close?.();
+
+    // Context menu custom Lucide icon picker & reset to Auto
+    const { view: cmIconView, cx: cmIconCx } = mountView("keep-context-menu", {
+      mode: "project",
+      projectKey: "gpu-box::/srv/homelab",
+      projectName: "homelab",
+      folder: "/srv/homelab",
+      machine: "gpu-box",
+    });
+    const cmIconTree0 = cmIconView.render(cmIconCx);
+    clickElement(cmIconTree0, "cm-proj-icon-terminal");
+    assert.equal(
+      core.getState().projects["gpu-box::/srv/homelab"]?.icon,
+      "terminal",
+      "keep-context-menu sets custom Lucide icon"
+    );
+    clickElement(cmIconView.render(cmIconCx), "cm-proj-icon-auto");
+    assert.equal(
+      core.getState().projects["gpu-box::/srv/homelab"]?.icon,
+      null,
+      "cm-proj-icon-auto resets custom Lucide icon to null"
+    );
+    cmIconView.close?.();
+
+    // 2B renderProjectIcon tree tests: custom Lucide plate, deterministic 2x2 Bauhaus sigil, and verified local favicon image()
+    core.clearFaviconCache();
+    const customSvgNode = core.renderProjectIcon("homelab", {
+      size: 16,
+      color: "#2563eb",
+      icon: "server",
+      faviconPath: "keep-favicons/nonexistent.svg",
+      seed: "github.com/acme/homelab",
+    });
+    assert.ok(
+      JSON.stringify(customSvgNode).includes("server.svg"),
+      "renderProjectIcon renders custom Lucide plate and ignores missing favicon"
+    );
+    const bau1 = core.renderProjectIcon("alpha", { size: 16, seed: "github.com/acme/alpha" });
+    const bau1Dup = core.renderProjectIcon("alpha", { size: 16, seed: "github.com/acme/alpha" });
+    const bau2 = core.renderProjectIcon("beta", { size: 16, seed: "github.com/acme/beta" });
+    assert.equal(JSON.stringify(bau1), JSON.stringify(bau1Dup), "2x2 Bauhaus sigil tree is deterministic per seed");
+    assert.notEqual(JSON.stringify(bau1), JSON.stringify(bau2), "2x2 Bauhaus sigil differs across seeds");
+
+    const tmpFavUiApp = fs.mkdtempSync(path.join(os.tmpdir(), "keep-fav-ui-"));
+    const prevUiAppHome = host.appHome;
+    try {
+      host.appHome = tmpFavUiApp;
+      fs.mkdirSync(path.join(tmpFavUiApp, "keep-favicons"), { recursive: true });
+      fs.writeFileSync(path.join(tmpFavUiApp, "keep-favicons", "ui1234.svg"), "<svg/>");
+      core.clearFaviconCache();
+      const firstPass = core.renderProjectIcon("real-fav", { size: 16, faviconPath: "keep-favicons/ui1234.svg" });
+      assert.ok(
+        !JSON.stringify(firstPass).includes("ui1234.svg"),
+        "Unverified favicon falls back to Bauhaus instead of blank image box"
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      const readyPass = core.renderProjectIcon("real-fav", { size: 16, faviconPath: "keep-favicons/ui1234.svg" });
+      assert.ok(
+        JSON.stringify(readyPass).includes("keep-favicons/ui1234.svg"),
+        "Verified local favicon renders image() element after async exists check"
+      );
+    } finally {
+      host.appHome = prevUiAppHome;
+      core.clearFaviconCache();
+      fs.rmSync(tmpFavUiApp, { recursive: true, force: true });
+    }
+
     console.log(
       "PASS (23): Project Home keyboard/health/branches, Settings scope/reset, Details/Diff/Files offline notices, PRs dedupe IDs & ScrollHandle release"
     );

@@ -1031,6 +1031,16 @@ try {
     for (const d of [remARoot, remBRoot, missRoot, hubRoot, projLocal, projA, projB]) {
       fs.mkdirSync(d, { recursive: true });
     }
+    // Wide 4:1 wordmark logo.svg must be skipped in favor of square public/icon.svg
+    fs.mkdirSync(path.join(projA, "public"), { recursive: true });
+    fs.writeFileSync(
+      path.join(projA, "logo.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 60"><rect width="240" height="60"/></svg>'
+    );
+    fs.writeFileSync(
+      path.join(projA, "public", "icon.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="14"/></svg>'
+    );
 
     const setupRemoteHost = async (dir, coreId, extraSpaces = []) => {
       const rHome = path.join(dir, "home");
@@ -1245,6 +1255,28 @@ try {
       assert.ok(
         Object.values(remASnap.projects).some((p) => p.name === "Remote A Proj"),
         "remote-a cached snapshot reflects Remote A Proj patch"
+      );
+      const remAProjEntry = Object.values(remASnap.projects).find((p) => p.name === "Remote A Proj");
+      assert.ok(
+        remAProjEntry?.faviconPath?.endsWith(".svg"),
+        "remote-a picks square public/icon.svg after rejecting wide logo.svg"
+      );
+      const iconSetRes = await hubClient1.setProjectIcon(remAProjEntry.key, "server", { machine: "remote-a" });
+      assert.equal(iconSetRes?.project?.icon, "server", "project.set_icon updates remote project icon");
+      const iconClearedRes = await hubClient1.setProjectIcon(remAProjEntry.key, null, { machine: "remote-a" });
+      assert.equal(iconClearedRes?.project?.icon ?? null, null, "project.set_icon clears remote project icon");
+
+      const favSyncRes = await hubClient1.syncProjectFavicon("remote-a", remAProjEntry.faviconPath);
+      assert.equal(favSyncRes?.ok, true, "project.sync_favicon succeeds across peer tunnel");
+      assert.ok(
+        favSyncRes?.localPath?.startsWith("keep-favicons/peer-remote-a-"),
+        "synced remote favicon lands under keep-favicons/peer-remote-a-*"
+      );
+      const syncedDiskPath = path.join(hubApp, favSyncRes.localPath);
+      assert.ok(fs.existsSync(syncedDiskPath), "synced remote favicon file exists on local hub app_home");
+      assert.ok(
+        fs.readFileSync(syncedDiskPath, "utf8").includes('viewBox="0 0 32 32"'),
+        "synced remote favicon preserves exact square SVG payload"
       );
       assert.ok(remASnap.threads["tb-ra-1"]?.pinnedAt != null, "remote-a cached snapshot reflects tb-ra-1 pin patch");
       assert.ok(

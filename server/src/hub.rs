@@ -1,7 +1,7 @@
 use crate::config::DaemonPaths;
 use crate::core_client::{CoreClient, CorePane, CoreSnapshot, CoreTab, CoreUpdate};
 use crate::domain::project::{
-    apply_project_rename, apply_project_set_color, apply_project_upsert,
+    apply_project_rename, apply_project_set_color, apply_project_set_icon, apply_project_upsert,
     canonical_project_identity, ProjectUpsertSpec,
 };
 use crate::domain::settings::{
@@ -30,7 +30,7 @@ use crate::tab_locks::TabLockRegistry;
 use crate::workers::fs_api::{
     clone_repo, detect_project_favicon, discover_repos_with_settings, git_diff_for_dir_async,
     git_fetch_prune, list_branches, list_dirs, list_files, prepare_thread_workspace, probe_agents,
-    read_file_text, stat_path,
+    read_cached_favicon_hex, read_file_text, stat_path, validate_cached_favicon_rel_path,
 };
 use crate::workers::git_pr::GitPrWorker;
 use crate::workers::reconciler::{
@@ -2242,23 +2242,25 @@ impl Hub {
                 .await
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
                 .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
-                let existing_favicon = self
-                    .store
-                    .get_project(&key)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.favicon_path)
-                    .filter(|s| !s.is_empty());
-                let resolved_favicon = match existing_favicon {
-                    Some(f) => f,
+                let now = now_ms();
+                let existing_favicon_fresh =
+                    self.store.get_project(&key).ok().flatten().and_then(|p| {
+                        let valid_file = !p.favicon_path.is_empty()
+                            && self.paths.app_home.join(&p.favicon_path).is_file();
+                        let fresh = now.saturating_sub(p.favicon_checked_at) < 86_400_000;
+                        (valid_file && fresh).then_some(p.favicon_path)
+                    });
+                let (resolved_favicon, refresh_favicon) = match existing_favicon_fresh {
+                    Some(f) => (f, false),
                     None => {
                         let norm_fav = norm.clone();
                         let app_home_fav = self.paths.app_home.clone();
-                        tokio::task::spawn_blocking(move || {
+                        let detected = tokio::task::spawn_blocking(move || {
                             detect_project_favicon(&norm_fav, &app_home_fav)
                         })
                         .await
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                        (detected, true)
                     }
                 };
                 let clean_color = color
@@ -2266,7 +2268,6 @@ impl Hub {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                let now = now_ms();
                 let spec = ProjectUpsertSpec {
                     folder: norm,
                     name,
@@ -2276,6 +2277,7 @@ impl Hub {
                     allow_home_git,
                     is_home_git,
                     favicon_path: resolved_favicon,
+                    refresh_favicon,
                     default_sort_order: 0,
                     is_auto_reconcile: false,
                     now_ms: now,
@@ -2392,6 +2394,154 @@ impl Hub {
                     .map(|e| e.seq)
                     .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
                 Ok(json!({ "seq": seq, "project": rec }))
+            }
+            DomainRequest::ProjectSetIcon { key, icon, .. } => {
+                let now = now_ms();
+                let (rec_opt, ev_opt) = self
+                    .store
+                    .transition_project(
+                        &core_id,
+                        &key,
+                        MutationPolicy::ExistingOnly,
+                        Some(&self.events),
+                        |pctx| {
+                            let next = apply_project_set_icon(
+                                &key,
+                                pctx.existing.as_ref(),
+                                icon.clone(),
+                                now,
+                            )?;
+                            let changed = pctx.existing.as_ref() != Some(&next);
+                            Ok(Some((next, changed)))
+                        },
+                    )
+                    .map_err(map_mutation_err)?;
+                let rec = rec_opt.ok_or_else(|| {
+                    RpcErr::new("not_found", format!("Project not found: {}", key))
+                })?;
+                let seq = ev_opt
+                    .map(|e| e.seq)
+                    .unwrap_or_else(|| self.store.head_seq().unwrap_or(0));
+                Ok(json!({ "seq": seq, "project": rec }))
+            }
+            DomainRequest::ProjectReadFavicon { rel_path, .. } => {
+                let app_home = self.paths.app_home.clone();
+                let (filename, hex_data) = tokio::task::spawn_blocking(move || {
+                    read_cached_favicon_hex(&app_home, &rel_path)
+                })
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
+                .map_err(|err| {
+                    if err == "not_found" {
+                        RpcErr::new("not_found", "Cached favicon not found")
+                    } else {
+                        RpcErr::new("invalid_params", err)
+                    }
+                })?;
+                Ok(json!({ "ok": true, "filename": filename, "hex": hex_data }))
+            }
+            DomainRequest::ProjectSyncFavicon {
+                machine, rel_path, ..
+            } => {
+                let clean_machine = machine.trim().to_string();
+                if clean_machine.is_empty() || clean_machine == "local" || clean_machine == "all" {
+                    return Err(RpcErr::new(
+                        "invalid_params",
+                        "remote machine name is required",
+                    ));
+                }
+                let src_filename = validate_cached_favicon_rel_path(&rel_path)
+                    .map_err(|e| RpcErr::new("invalid_params", e))?;
+                let target_spec = TargetSpec {
+                    machine: Some(clean_machine.clone()),
+                    target_core: None,
+                };
+                let remote_cid = self
+                    .resolve_target_core(&target_spec)
+                    .await?
+                    .ok_or_else(|| RpcErr::new("invalid_params", "remote machine is required"))?;
+                let res = self
+                    .forward_to_peer(
+                        &remote_cid,
+                        &DomainRequest::ProjectReadFavicon {
+                            target: target_spec,
+                            rel_path,
+                        },
+                    )
+                    .await?;
+                let remote_fname = res
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&src_filename);
+                let safe_remote_fname =
+                    validate_cached_favicon_rel_path(&format!("keep-favicons/{}", remote_fname))
+                        .map_err(|e| RpcErr::new("internal_error", e))?;
+                let hex_str = res
+                    .get("hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcErr::new("internal_error", "missing favicon hex payload"))?;
+                let bytes = hex::decode(hex_str).map_err(|e| {
+                    RpcErr::new("internal_error", format!("invalid hex payload: {}", e))
+                })?;
+                if bytes.is_empty() || bytes.len() > 512 * 1024 {
+                    return Err(RpcErr::new(
+                        "invalid_params",
+                        "remote favicon exceeds size limit",
+                    ));
+                }
+                let ext = if safe_remote_fname.ends_with(".svg") {
+                    "svg"
+                } else {
+                    "png"
+                };
+                if !crate::workers::fs_api::is_square_like_favicon(&bytes, ext) {
+                    return Err(RpcErr::new(
+                        "invalid_params",
+                        "remote favicon aspect ratio is not square-like",
+                    ));
+                }
+                let machine_slug: String = clean_machine
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                            ch
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+                let local_name = format!(
+                    "peer-{}-{}",
+                    if machine_slug.is_empty() {
+                        "peer"
+                    } else {
+                        &machine_slug
+                    },
+                    safe_remote_fname
+                );
+                let local_rel = format!("keep-favicons/{}", local_name);
+                let app_home = self.paths.app_home.clone();
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                    let dir = app_home.join("keep-favicons");
+                    std::fs::create_dir_all(&dir)?;
+                    let tmp = dir.join(format!(
+                        ".{}.{}.{}.tmp",
+                        local_name,
+                        std::process::id(),
+                        nonce
+                    ));
+                    std::fs::write(&tmp, &bytes)?;
+                    std::fs::rename(&tmp, dir.join(&local_name))?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?
+                .map_err(|e| RpcErr::new("internal_error", e.to_string()))?;
+                Ok(json!({ "ok": true, "localPath": local_rel }))
             }
             DomainRequest::ProjectReorder { order, .. } => {
                 let emitted = self
@@ -7530,6 +7680,7 @@ mod tests {
                     custom_color: false,
                     favicon_path: String::new(),
                     favicon_checked_at: 0,
+                    icon: None,
                     sort_order: 0,
                     created_at: 1,
                     updated_at: 1,
@@ -7622,5 +7773,93 @@ mod tests {
             assert_eq!(res["skipped"], json!(true));
         }
         assert!(store.list_projects().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn project_set_icon_and_read_favicon_rpc_handlers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj_dir = tmp.path().join("acme");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(
+            proj_dir.join("favicon.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24"/></svg>"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let hub = make_test_hub(
+            Arc::clone(&store),
+            CoreClient::new(tmp.path().join("no-core.sock")),
+            EventBus::new(16),
+            tmp.path(),
+        );
+        let codec = codec_for(2).unwrap();
+
+        let upserted = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectUpsert {
+                    target: TargetSpec::default(),
+                    folder: proj_dir.to_string_lossy().into_owned(),
+                    name: Some("acme".into()),
+                    custom_name: None,
+                    color: None,
+                    custom_color: None,
+                    allow_home_git: false,
+                },
+            )
+            .await
+            .unwrap();
+        let pkey = upserted["project"]["key"].as_str().unwrap().to_string();
+        let fav_path = upserted["project"]["faviconPath"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(fav_path.starts_with("keep-favicons/"));
+
+        let set_icon = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectSetIcon {
+                    target: TargetSpec::default(),
+                    key: pkey.clone(),
+                    icon: Some("server".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_icon["project"]["icon"], json!("server"));
+
+        let fav_read = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectReadFavicon {
+                    target: TargetSpec::default(),
+                    rel_path: fav_path,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fav_read["ok"], json!(true));
+        let decoded =
+            String::from_utf8(hex::decode(fav_read["hex"].as_str().unwrap()).unwrap()).unwrap();
+        assert!(decoded.contains("viewBox=\"0 0 24 24\""));
+
+        let cleared = hub
+            .execute_local_json(
+                codec.as_ref(),
+                "core-local".into(),
+                DomainRequest::ProjectSetIcon {
+                    target: TargetSpec::default(),
+                    key: pkey,
+                    icon: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cleared["project"].get("icon").is_none());
     }
 }

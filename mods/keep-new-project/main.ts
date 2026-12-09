@@ -14,6 +14,7 @@ import {
   openProjectHome,
   bindingPrefKey,
   getMachineHealth,
+  getCachedMachineHome,
   isMachineOnline,
   refreshGitInfo,
   formatHostLabel,
@@ -27,6 +28,8 @@ import {
   expandMachinePath,
   statMachinePath,
   normalizeFolderPath,
+  canonicalComparePath,
+  normalizeRepoRemoteIdentity,
   isWindowsDrivePath,
   resolveProjectsBaseDir,
   parseGitCloneUrl,
@@ -47,6 +50,7 @@ import {
   isKeepLayoutActive,
   renderKeepLayoutRequiredDialog,
   t,
+  type UnifiedProject,
 } from "../../src/keep_core.ts";
 import { FolderBrowserController } from "../../src/keep_folder_browser.ts";
 
@@ -404,6 +408,141 @@ export default class KeepNewProject extends View {
       }));
   }
 
+  getMatchedItemInfo(
+    item: NewProjectItem,
+    targetMachine: string | null,
+    existingUnified: UnifiedProject[]
+  ): {
+    rawPath: string;
+    canonPath: string;
+    boundProj: UnifiedProject | null;
+    alreadyBound: boolean;
+    matchedUnified: UnifiedProject[];
+    willMerge: boolean;
+    itemIdentity: string | null;
+    branchBadge: string | null;
+    displayProj: UnifiedProject | null;
+    provenance: { text: string; icon: string; kind: "added" | "merged" | "separate" } | null;
+  } {
+    const expandPath = (rawP: string | null | undefined): string => {
+      const norm = normalizeFolderPath(rawP || "");
+      if (!norm) return "";
+      if (norm === "~" || norm.startsWith("~/")) {
+        const baseH = normalizeFolderPath(targetMachine ? getCachedMachineHome(targetMachine) : home());
+        if (baseH && baseH !== "~" && !baseH.startsWith("~/")) {
+          const joined = norm === "~" ? baseH : `${baseH === "/" ? "" : baseH}${norm.slice(1)}`;
+          return canonicalComparePath(joined, targetMachine);
+        }
+      }
+      return canonicalComparePath(norm, targetMachine);
+    };
+
+    const rawPath = item.kind === "clone" ? item.destPath : item.path;
+    const canonPath = expandPath(rawPath);
+    const matchedDiscovered =
+      item.kind === "path" && canonPath
+        ? this.discoveredRepos.find((r) => expandPath(r.path) === canonPath) || null
+        : null;
+    const boundProj = canonPath
+      ? existingUnified.find((up) =>
+          up.bindings.some((b) => (b.machine ?? null) === (targetMachine ?? null) && expandPath(b.folder) === canonPath)
+        ) || null
+      : null;
+    const alreadyBound = Boolean(boundProj);
+    const itemIdentity =
+      (matchedDiscovered?.repoIdentity as string | null) ||
+      (item.kind === "repo" ? (item.repoIdentity as string | null) || null : null) ||
+      (item.kind === "clone" ? normalizeRepoRemoteIdentity(item.url) : null);
+
+    const matchedUnified =
+      !alreadyBound && itemIdentity
+        ? existingUnified.filter(
+            (up) =>
+              (up.repoIdentity && up.repoIdentity === itemIdentity) ||
+              (up.remote?.url && normalizeRepoRemoteIdentity(up.remote.url) === itemIdentity)
+          )
+        : [];
+
+    const allMatchedBindings = matchedUnified.flatMap((up) => up.bindings || []);
+    const otherHostBindings = allMatchedBindings.filter((b) => (b.machine ?? null) !== (targetMachine ?? null));
+    const sameHostOtherFolderBindings = allMatchedBindings.filter(
+      (b) => (b.machine ?? null) === (targetMachine ?? null) && expandPath(b.folder) !== canonPath
+    );
+    const uniqueOtherHosts: string[] = [];
+    for (const b of otherHostBindings) {
+      const lbl = formatHostLabel(b.machine ?? null);
+      if (!uniqueOtherHosts.includes(lbl)) uniqueOtherHosts.push(lbl);
+    }
+
+    const groupingMode = getSettings().sidebarProjectGroupingMode || "repository";
+    const isGrouped = groupingMode !== "separate";
+    const willMerge =
+      !alreadyBound && isGrouped && (otherHostBindings.length > 0 || sameHostOtherFolderBindings.length > 0);
+
+    let provenance: { text: string; icon: string; kind: "added" | "merged" | "separate" } | null = null;
+    if (alreadyBound) {
+      provenance = { text: t("newProject.addedLabel"), icon: "check", kind: "added" };
+    } else if (otherHostBindings.length > 0) {
+      const firstMachine = otherHostBindings[0].machine ?? null;
+      const firstHost = formatHostLabel(firstMachine);
+      const hostIcon = firstMachine ? "server" : "monitor";
+      if (!isGrouped) {
+        provenance = { text: t("newProject.onHostSeparate", { host: firstHost }), icon: hostIcon, kind: "separate" };
+      } else if (uniqueOtherHosts.length > 1) {
+        provenance = {
+          text: t("newProject.onHostsMerged", { host: firstHost, n: uniqueOtherHosts.length - 1 }),
+          icon: hostIcon,
+          kind: "merged",
+        };
+      } else {
+        const primaryMatch = matchedUnified[0] || null;
+        const itemDispName =
+          item.kind === "clone" ? item.repoName : (matchedDiscovered?.name as string | undefined) || item.name;
+        if (primaryMatch?.name && itemDispName && primaryMatch.name !== itemDispName) {
+          provenance = {
+            text: t("newProject.onHostMergedNamed", { host: firstHost, name: primaryMatch.name }),
+            icon: hostIcon,
+            kind: "merged",
+          };
+        } else {
+          provenance = { text: t("newProject.onHostMerged", { host: firstHost }), icon: hostIcon, kind: "merged" };
+        }
+      }
+    } else if (sameHostOtherFolderBindings.length > 0) {
+      if (!isGrouped) {
+        provenance = {
+          text: t("newProject.onHostSeparate", { host: formatHostLabel(targetMachine) }),
+          icon: "folder-git",
+          kind: "separate",
+        };
+      } else {
+        provenance = { text: t("newProject.onOtherFolderMerged"), icon: "folder-git", kind: "merged" };
+      }
+    }
+
+    const branchBadge =
+      item.kind === "repo"
+        ? (item.branch as string | null) || null
+        : matchedDiscovered?.branch
+          ? String(matchedDiscovered.branch)
+          : item.kind === "clone" || item.kind === "path"
+            ? item.badge
+            : null;
+    const displayProj = boundProj || matchedUnified[0] || null;
+    return {
+      rawPath,
+      canonPath,
+      boundProj,
+      alreadyBound,
+      matchedUnified,
+      willMerge,
+      itemIdentity,
+      branchBadge,
+      displayProj,
+      provenance,
+    };
+  }
+
   triggerSubmit(cx: KeepCx | null = null): void {
     if (this._submitting || this._closed) return;
     if (!isKeepLayoutActive()) {
@@ -431,18 +570,11 @@ export default class KeepNewProject extends View {
     const idx = Math.max(0, Math.min(this.selectedIdx, items.length - 1));
     const item = items[idx];
     const targetMachine = this.machine;
-    const rawItemPath = item.kind === "clone" ? item.destPath : item.path;
-    const normItemPath = normalizeFolderPath(rawItemPath || "");
-    const boundProj = normItemPath
-      ? getUnifiedProjects().find((up) =>
-          up.bindings.some(
-            (b) => (b.machine ?? null) === (targetMachine ?? null) && normalizeFolderPath(b.folder) === normItemPath
-          )
-        ) || null
-      : null;
-    if (boundProj) {
-      const bKey = bindingPrefKey(targetMachine ?? null, normItemPath);
-      openProjectHome(boundProj.projectId, { bindingKey: bKey });
+    const existingUnified = getUnifiedProjects().filter((up) => !up.isScratch);
+    const matchInfo = this.getMatchedItemInfo(item, targetMachine, existingUnified);
+    if (matchInfo.boundProj) {
+      const bKey = bindingPrefKey(targetMachine ?? null, matchInfo.canonPath || matchInfo.rawPath);
+      openProjectHome(matchInfo.boundProj.projectId, { bindingKey: bKey });
       closeOverlay(props()?.overlay);
       return;
     }
@@ -572,16 +704,9 @@ export default class KeepNewProject extends View {
     const noMatches = items.length === 0;
     const existingUnified = getUnifiedProjects().filter((up) => !up.isScratch);
     const activeItem = safeIdx >= 0 ? items[safeIdx] : null;
-    const activeRawPath = activeItem ? (activeItem.kind === "clone" ? activeItem.destPath : activeItem.path) : "";
-    const activeNormPath = normalizeFolderPath(activeRawPath || "");
-    const selectedAlreadyBound = Boolean(
-      activeNormPath &&
-        existingUnified.some((up) =>
-          up.bindings.some(
-            (b) => (b.machine ?? null) === (this.machine ?? null) && normalizeFolderPath(b.folder) === activeNormPath
-          )
-        )
-    );
+    const activeMatch = activeItem ? this.getMatchedItemInfo(activeItem, this.machine ?? null, existingUnified) : null;
+    const selectedAlreadyBound = Boolean(activeMatch?.alreadyBound);
+    const selectedWillMerge = Boolean(activeMatch?.willMerge);
     const curHealth = getMachineHealth(this.machine);
     const machineNotice = !curHealth.online
       ? t("projectHome.offlineMachineNotice", { host: formatHostLabel(this.machine) })
@@ -803,144 +928,139 @@ export default class KeepNewProject extends View {
             .children(
               items.map((item, i) => {
                 const on = i === safeIdx;
-                const badgeTxt = item.kind === "repo" ? item.branch : item.badge;
-                const rawItemPath = item.kind === "clone" ? item.destPath : item.path;
-                const normItemPath = normalizeFolderPath(rawItemPath || "");
-                const alreadyBound = Boolean(
-                  normItemPath &&
-                    existingUnified.some((up) =>
-                      up.bindings.some(
-                        (b) =>
-                          (b.machine ?? null) === (this.machine ?? null) &&
-                          normalizeFolderPath(b.folder) === normItemPath
-                      )
-                    )
-                );
-                const itemRepoId = item.kind === "repo" ? item.repoIdentity || null : null;
-                const itemCloneKey =
-                  item.kind === "clone" ? parseGitCloneUrl(item.url)?.url?.toLowerCase() || null : null;
-                const repoLinkMatch =
-                  !alreadyBound && (item.kind === "repo" || item.kind === "clone")
-                    ? (itemRepoId
-                        ? existingUnified.find((up) => up.repoIdentity && up.repoIdentity === itemRepoId)
-                        : null) ||
-                      (itemCloneKey
-                        ? existingUnified.find(
-                            (up) =>
-                              up.remote?.url && parseGitCloneUrl(up.remote.url)?.url?.toLowerCase() === itemCloneKey
-                          )
-                        : null) ||
-                      existingUnified.find(
-                        (up) => up.name && up.name === (item.kind === "clone" ? item.repoName : item.name)
-                      ) ||
-                      null
-                    : null;
-                const linkBadge = alreadyBound
-                  ? t("newProject.addedLabel")
-                  : repoLinkMatch
-                    ? t("newProject.linksToProj", { name: repoLinkMatch.name })
-                    : null;
-                return h_flex()
-                  .id(item.id)
-                  .w_full()
-                  .flex_none()
-                  .h(42)
-                  .px(11)
-                  .border_l(on ? 3 : 0)
-                  .border_color(c.accent)
-                  .bg(on ? c.selected : i % 2 === 1 ? c.rowAlt : "#00000000")
-                  .items_center()
-                  .justify_between()
-                  .gap(8)
-                  .cursor_pointer()
-                  .hover((sh) => {
-                    if (!on) sh.bg(c.hover);
-                  })
-                  .on_click((ev, c2) => {
-                    this.selectedIdx = i;
-                    this.error = null;
-                    this.queryInput.focus();
-                    c2.notify();
-                    if (ev?.click_count >= 2) this.triggerSubmit(c2);
-                  })
-                  .child(
-                    h_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .gap(8)
-                      .items_center()
-                      .child(
-                        item.icon
-                          ? div()
-                              .w(22)
-                              .h(22)
-                              .bg(c.raised)
-                              .flex_none()
-                              .flex()
-                              .items_center()
-                              .justify_center()
-                              .child(svg(I(item.icon)).w(13).h(13).text_color(c.accentText))
-                          : renderProjectIcon(item.name, { size: 16, c })
-                      )
-                      .child(
-                        v_flex()
-                          .flex_1()
-                          .min_w(0)
-                          .gap(1)
-                          .child(
-                            flexTruncateText(item.name, {
-                              size: UI.fsBody,
-                              weight: "medium",
-                              color: on ? c.fg : c.muted,
-                              flex: false,
-                            })
-                          )
-                          .child(
-                            flexTruncateText(item.displayPath || (item.kind !== "clone" ? item.path : "") || "", {
-                              size: UI.fsMeta,
-                              color: c.dim,
-                              flex: false,
-                            })
-                          )
-                      )
-                  )
-                  .child(
-                    h_flex()
-                      .flex_none()
-                      .gap(6)
-                      .items_center()
-                      .when(Boolean(linkBadge), (e2) =>
-                        e2.child(
-                          div()
-                            .px(6)
-                            .h(19)
-                            .bg(alreadyBound ? c.raised : c.accentSurface)
-                            .flex()
+                const match = this.getMatchedItemInfo(item, this.machine ?? null, existingUnified);
+                const badgeTxt = match.branchBadge;
+                const prov = match.provenance;
+                const provColor = prov?.kind === "merged" ? c.accentText : prov?.kind === "separate" ? c.muted : c.dim;
+                const displayPath = item.displayPath || (item.kind !== "clone" ? item.path : "") || "";
+                return (
+                  v_flex()
+                    .id(item.id)
+                    .w_full()
+                    .flex_none()
+                    .h(46)
+                    .px(11)
+                    .border_l(on ? 3 : 0)
+                    .border_color(c.accent)
+                    .bg(on ? c.selected : i % 2 === 1 ? c.rowAlt : "#00000000")
+                    .justify_center()
+                    .gap(2)
+                    .cursor_pointer()
+                    .hover((sh) => {
+                      if (!on) sh.bg(c.hover);
+                    })
+                    .on_click((ev, c2) => {
+                      this.selectedIdx = i;
+                      this.error = null;
+                      this.queryInput.focus();
+                      c2.notify();
+                      if (ev?.click_count >= 2) this.triggerSubmit(c2);
+                    })
+                    // Line 1: [16px icon] name ... [branch zedPill maxW:154] [↵]
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .min_w(0)
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .child(
+                          h_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .gap(8)
                             .items_center()
-                            .text_size(UI.fsMeta)
-                            .text_color(alreadyBound ? c.dim : c.accentText)
-                            .child(linkBadge!)
+                            .child(
+                              item.icon
+                                ? div()
+                                    .w(16)
+                                    .h(16)
+                                    .bg(c.raised)
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(svg(I(item.icon)).w(11).h(11).text_color(c.accentText))
+                                : renderProjectIcon(item.name, {
+                                    size: 16,
+                                    c,
+                                    color: (match.displayProj?.color as `#${string}` | null) || null,
+                                    faviconPath: match.displayProj?.faviconPath || null,
+                                    faviconMachine: match.displayProj?.faviconMachine ?? null,
+                                    icon: match.displayProj?.icon || null,
+                                    seed:
+                                      match.itemIdentity ||
+                                      match.displayProj?.repoIdentity ||
+                                      match.canonPath ||
+                                      item.name,
+                                  })
+                            )
+                            .child(
+                              flexTruncateText(item.name, {
+                                size: UI.fsBody,
+                                weight: "medium",
+                                color: on ? c.fg : c.muted,
+                                flex: false,
+                              })
+                            )
                         )
-                      )
-                      .when(Boolean(badgeTxt), (e2) =>
-                        e2.child(
-                          zedPill(c, {
-                            label: badgeTxt!,
-                            tone: item.kind === "repo" ? "done" : "neutral",
-                            surface: "raised",
-                            size: "xs",
+                        .child(
+                          h_flex()
+                            .flex_none()
+                            .gap(6)
+                            .items_center()
+                            .when(Boolean(badgeTxt), (e2) =>
+                              e2.child(
+                                zedPill(c, {
+                                  label: badgeTxt!,
+                                  tone: item.kind === "repo" || match.branchBadge !== item.badge ? "done" : "neutral",
+                                  surface: "raised",
+                                  size: "xs",
+                                  maxW: 154,
+                                })
+                              )
+                            )
+                            .child(
+                              h_flex()
+                                .w(18)
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .when(on, (e2) => e2.child(zedKbd(c, "↵")))
+                            )
+                        )
+                    )
+                    // Line 2 (pl 24): displayPath ... [icon + quiet provenance]
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .min_w(0)
+                        .pl(24)
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .child(
+                          flexTruncateText(displayPath, {
+                            size: UI.fsMeta,
+                            color: c.dim,
                           })
                         )
-                      )
-                      .child(
-                        h_flex()
-                          .w(18)
-                          .flex_none()
-                          .items_center()
-                          .justify_center()
-                          .when(on, (e2) => e2.child(zedKbd(c, "↵")))
-                      )
-                  );
+                        .when(Boolean(prov), (e2) =>
+                          e2.child(
+                            h_flex()
+                              .max_w(260)
+                              .min_w(0)
+                              .overflow_hidden()
+                              .gap(4)
+                              .items_center()
+                              .child(svg(I(prov!.icon)).w(11).h(11).flex_none().text_color(provColor))
+                              .child(
+                                div().min_w(0).truncate().text_size(UI.fsMeta).text_color(provColor).child(prov!.text)
+                              )
+                          )
+                        )
+                    )
+                );
               })
             )
         )
@@ -1014,11 +1134,13 @@ export default class KeepNewProject extends View {
                   ? t("projectHome.openTip")
                   : this._submitting
                     ? t("newProject.cloning")
-                    : `+ ${t("newProject.addBtn")}`,
+                    : selectedWillMerge
+                      ? t("newProject.ctaLinkAdd")
+                      : `+ ${t("newProject.addBtn")}`,
                 kbd: this._submitting ? null : "↵",
                 variant: "primary",
                 flush: true,
-                minW: 96,
+                minW: 108,
                 disabled: noMatches || this._submitting,
                 onClick: (_e, c2) => this.triggerSubmit(c2),
               })
