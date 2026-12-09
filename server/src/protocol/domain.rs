@@ -112,6 +112,8 @@ pub struct SecondaryPaneSnapshot {
     pub agent: String,
     #[serde(default)]
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_session_id: Option<String>,
     #[serde(default)]
     pub session_file: String,
     #[serde(default)]
@@ -150,6 +152,8 @@ pub struct ThreadSnapshot {
     pub machine: Option<String>,
     #[serde(default)]
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_session_id: Option<String>,
     #[serde(default)]
     pub session_file: String,
     #[serde(default)]

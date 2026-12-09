@@ -603,7 +603,8 @@ impl Store {
                     preview_lines_json   TEXT NOT NULL DEFAULT '[]',
                     captured_at          INTEGER NOT NULL,
                     secondary_panes_json TEXT NOT NULL DEFAULT '[]',
-                    pane_layout_json     TEXT
+                    pane_layout_json     TEXT,
+                    pending_session_id   TEXT
                  );
 
                  CREATE TABLE IF NOT EXISTS machine_settings (
@@ -875,6 +876,10 @@ impl Store {
         // Additive column (no `user_version` bump): custom Lucide project icon slug.
         if !Self::table_has_column(&conn, "projects", "icon")? {
             conn.execute_batch("ALTER TABLE projects ADD COLUMN icon TEXT;")?;
+        }
+        // Additive column (no `user_version` bump): uncommitted pending agy session switch candidate.
+        if !Self::table_has_column(&conn, "thread_snapshots", "pending_session_id")? {
+            conn.execute_batch("ALTER TABLE thread_snapshots ADD COLUMN pending_session_id TEXT;")?;
         }
 
         if !reclaim_tids.is_empty() {
@@ -1246,11 +1251,16 @@ impl Store {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .and_then(|s| serde_json::from_str(s).ok());
+        let pending_session_id: Option<String> = r
+            .get::<_, Option<String>>(13)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Ok(ThreadSnapshot {
             tab_id: r.get(0)?,
             agent: r.get(1)?,
             machine: None,
             session_id: r.get(2)?,
+            pending_session_id,
             session_file: r.get(3)?,
             session_file_exists: r.get::<_, i64>(4)? != 0,
             cwd: r.get(5)?,
@@ -1320,7 +1330,7 @@ impl Store {
 
     fn list_threads_conn(conn: &Connection) -> Result<BTreeMap<String, ThreadRecord>, StoreError> {
         let mut snap_stmt = conn.prepare_cached(
-            "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json
+            "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_session_id
              FROM thread_snapshots",
         )?;
         let mut snap_map: BTreeMap<String, ThreadSnapshot> = BTreeMap::new();
@@ -1371,7 +1381,7 @@ impl Store {
             .optional()?;
         if let Some(ref mut thread) = rec {
             let mut snap_stmt = tx.prepare_cached(
-                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json
+                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_session_id
                  FROM thread_snapshots WHERE tab_id = ?1",
             )?;
             thread.snapshot = snap_stmt
@@ -1406,7 +1416,7 @@ impl Store {
             .optional()?;
         if let Some(ref mut thread) = rec {
             let mut snap_stmt = conn.prepare_cached(
-                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json
+                "SELECT tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_session_id
                  FROM thread_snapshots WHERE tab_id = ?1",
             )?;
             thread.snapshot = snap_stmt
@@ -2908,10 +2918,15 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let pending_session_id = snap
+            .pending_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut sstmt = tx.prepare_cached(
             "INSERT INTO thread_snapshots(
-                tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                tab_id, agent, session_id, session_file, session_file_exists, cwd, branch, is_scratch, title, preview_lines_json, captured_at, secondary_panes_json, pane_layout_json, pending_session_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(tab_id) DO UPDATE SET
                 agent = excluded.agent,
                 session_id = excluded.session_id,
@@ -2924,7 +2939,8 @@ impl Store {
                 preview_lines_json = excluded.preview_lines_json,
                 captured_at = excluded.captured_at,
                 secondary_panes_json = excluded.secondary_panes_json,
-                pane_layout_json = excluded.pane_layout_json",
+                pane_layout_json = excluded.pane_layout_json,
+                pending_session_id = excluded.pending_session_id",
         )?;
         sstmt.execute(params![
             tab_id,
@@ -2940,6 +2956,7 @@ impl Store {
             snap.captured_at,
             secondary_json,
             pane_layout_json,
+            pending_session_id,
         ])?;
         Ok(())
     }

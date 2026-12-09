@@ -1572,15 +1572,58 @@ impl CoreClient {
     where
         F: Fn(&CoreTerminal, Option<&CorePane>) -> bool,
     {
-        if clear_labels.is_empty() {
+        self.update_terminal_labels_if_current_inner(
+            terminal,
+            clear_labels,
+            expected_stale_labels,
+            still_eligible,
+            true,
+        )
+        .await
+    }
+
+    /// Applies `patch_labels` onto `terminal` only if both `CoreClient`'s latest snapshot
+    /// and a live `terminal.get` probe still satisfy `still_eligible` and match `expected_labels`.
+    pub async fn update_terminal_labels_if_current<F>(
+        &self,
+        terminal: &str,
+        patch_labels: BTreeMap<String, String>,
+        expected_labels: &BTreeMap<String, Option<String>>,
+        still_eligible: F,
+    ) -> Result<bool, String>
+    where
+        F: Fn(&CoreTerminal, Option<&CorePane>) -> bool,
+    {
+        self.update_terminal_labels_if_current_inner(
+            terminal,
+            patch_labels,
+            expected_labels,
+            still_eligible,
+            false,
+        )
+        .await
+    }
+
+    async fn update_terminal_labels_if_current_inner<F>(
+        &self,
+        terminal: &str,
+        patch_labels: BTreeMap<String, String>,
+        expected_labels: &BTreeMap<String, Option<String>>,
+        still_eligible: F,
+        require_idle_shell_if_unparsed: bool,
+    ) -> Result<bool, String>
+    where
+        F: Fn(&CoreTerminal, Option<&CorePane>) -> bool,
+    {
+        if patch_labels.is_empty() {
             return Ok(false);
         }
-        let label_map: serde_json::Map<String, Value> = clear_labels
+        let label_map: serde_json::Map<String, Value> = patch_labels
             .iter()
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
         let labels_match_expected = |labels: &BTreeMap<String, String>| -> bool {
-            expected_stale_labels
+            expected_labels
                 .iter()
                 .all(|(k, expected)| labels.get(k) == expected.as_ref())
         };
@@ -1661,29 +1704,34 @@ impl CoreClient {
                 return Ok(false);
             }
         } else {
-            // Minimal mocks may omit address/program on terminal.get; still guard status/foreground/state.
+            // Minimal mocks may omit address/program on terminal.get; always reject finished terminals,
+            // and enforce idle-shell guards when clearing stale agent labels.
             if raw.get("state").and_then(|v| v.as_str()) == Some("finished") {
                 *guard = Some(conn);
                 return Ok(false);
             }
-            if let Some(st) = raw.get("status") {
-                let st_str = st
-                    .as_str()
-                    .or_else(|| st.get("state").and_then(|v| v.as_str()))
-                    .unwrap_or("");
-                if matches!(st_str, "working" | "pending_approval" | "awaiting_input") {
-                    *guard = Some(conn);
-                    return Ok(false);
+            if require_idle_shell_if_unparsed {
+                if let Some(st) = raw.get("status") {
+                    let st_str = st
+                        .as_str()
+                        .or_else(|| st.get("state").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    if matches!(st_str, "working" | "pending_approval" | "awaiting_input") {
+                        *guard = Some(conn);
+                        return Ok(false);
+                    }
                 }
-            }
-            if let Some(fg) = raw.get("foreground").filter(|v| !v.is_null()) {
-                let (fg_prog, fg_sh, fg_ag) =
-                    parse_program_value(fg.get("program").or_else(|| fg.get("name")));
-                if fg_ag == Some(true)
-                    || (fg_sh != Some(true) && !fg_prog.is_empty() && !is_shell_program(&fg_prog))
-                {
-                    *guard = Some(conn);
-                    return Ok(false);
+                if let Some(fg) = raw.get("foreground").filter(|v| !v.is_null()) {
+                    let (fg_prog, fg_sh, fg_ag) =
+                        parse_program_value(fg.get("program").or_else(|| fg.get("name")));
+                    if fg_ag == Some(true)
+                        || (fg_sh != Some(true)
+                            && !fg_prog.is_empty()
+                            && !is_shell_program(&fg_prog))
+                    {
+                        *guard = Some(conn);
+                        return Ok(false);
+                    }
                 }
             }
         }
