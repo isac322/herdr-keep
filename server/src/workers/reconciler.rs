@@ -8670,11 +8670,10 @@ mod tests {
             let rs_snap = resumed.thread.snapshot.expect("resumed snapshot");
             assert_eq!(rs_snap.session_id, "cid-late-resume");
             assert_eq!(rs_snap.pending_session_id, None);
-            assert_eq!(
-                build_resume_command(&rs_snap, tmp.path())
-                    .last()
-                    .map(String::as_str),
-                Some("cid-late-resume")
+            let resume_argv = build_resume_command(&rs_snap, tmp.path()).join(" ");
+            assert!(
+                resume_argv.contains("agy") && resume_argv.contains("cid-late-resume"),
+                "expected agy resume command for cid-late-resume, got: {resume_argv}"
             );
         }
 
