@@ -581,13 +581,15 @@ fn collect_claimed_sessions(
             if !sid.is_empty() {
                 entry.0.insert(sid.to_string());
             }
-            if let Some(psid) = th_snap
-                .pending_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                entry.0.insert(psid.to_string());
+            if rec.unloaded {
+                if let Some(psid) = th_snap
+                    .pending_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    entry.0.insert(psid.to_string());
+                }
             }
             insert_claimed_file(&mut entry.1, &th_snap.session_file);
         }
@@ -970,12 +972,13 @@ fn enqueue_tab_probes(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let pending_label_sid = if ag_kind == "agy" {
-        lead_term
-            .and_then(|t| t.labels.get("keep.pending_session_id"))
-            .or_else(|| snapshot.and_then(|s| s.pending_session_id.as_ref()))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default()
+        match lead_term {
+            Some(t) => t.labels.get("keep.pending_session_id"),
+            None => snapshot.and_then(|s| s.pending_session_id.as_ref()),
+        }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
     } else {
         String::new()
     };
@@ -6036,24 +6039,46 @@ pub async fn resume_local_thread_locked(
 
     // Stamp herdr.space/herdr.tab labels AFTER doc CAS attaches the terminals cleanly.
     let reconciled_labels = build_terminal_spawn_labels(&final_space_id, tab_id);
+    let mut cleared_primary_snap_pending = false;
+    let mut cleared_sec_snap_pending = vec![false; merged.secondary_panes.len()];
     for (idx, tid) in spawned_tids.iter().enumerate() {
         let mut lbls = reconciled_labels.clone();
+        let mut stamped_pending = false;
         if let Some(slot_snap) = slot_snaps.get(idx) {
             if slot_snap.agent == "agy" {
                 if let Some(ref psid) = slot_snap.pending_session_id {
                     let trimmed = psid.trim();
                     if !trimmed.is_empty() && trimmed != slot_snap.session_id.trim() {
                         lbls.insert("keep.pending_session_id".to_string(), trimmed.to_string());
+                        stamped_pending = true;
                     }
                 }
             }
         }
-        let _ = core_client.label_terminal(tid, lbls).await;
+        if core_client.label_terminal(tid, lbls).await.is_ok() && stamped_pending {
+            if idx == 0 {
+                cleared_primary_snap_pending = true;
+            } else if let Some(slot) = cleared_sec_snap_pending.get_mut(idx - 1) {
+                *slot = true;
+            }
+        }
     }
 
     // Stage 4: Single SQLite TX committing shelf + space_id + DormantState::Live + activity reset + grace reset.
     let final_sid_for_tx = final_space_id.clone();
-    let merged_for_tx = merged.clone();
+    let mut merged_for_tx = merged.clone();
+    if cleared_primary_snap_pending {
+        merged_for_tx.pending_session_id = None;
+    }
+    for (sec, cleared) in merged_for_tx
+        .secondary_panes
+        .iter_mut()
+        .zip(cleared_sec_snap_pending.iter())
+    {
+        if *cleared {
+            sec.pending_session_id = None;
+        }
+    }
     let home_for_tx = home_str.clone();
     let tx_res = store.transition_thread(
         core_id,
@@ -8704,6 +8729,267 @@ mod tests {
             .expect("dormant snapshot after reconcile");
         assert_eq!(dsnap.session_id, "cid-late-dormant");
         assert_eq!(dsnap.pending_session_id, None);
+    }
+
+    #[tokio::test]
+    async fn agy_resume_pending_superseded_by_confirmed_hook_ignores_stale_snapshot_pending() {
+        use rusqlite::Connection;
+
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_tmp = tmp.path().join("home");
+        let repo_dir = tmp.path().join("demo");
+        let agy_dir = home_tmp.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let _home_guard = crate::workers::sessions::TestHomeGuard::set(&home_tmp);
+
+        let db_path = agy_dir.join("conversation_summaries.db");
+        let uri_json =
+            serde_json::to_string(&vec![format!("file://{}", repo_dir.display())]).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT,
+                    last_modified_time TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cid-root",
+                    "Root Session",
+                    "",
+                    0,
+                    "",
+                    uri_json,
+                    "2026-12-09 10:00:00+00:00"
+                ],
+            )
+            .unwrap();
+        }
+
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let events = EventBus::new(128);
+        let tab_locks = TabLockRegistry::new();
+        let git_pr = GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        );
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-1",
+                    "name": "demo",
+                    "folder": repo_str,
+                    "tabs": [{
+                        "id": "tb-sup",
+                        "name": "",
+                        "active": true,
+                        "root": { "id": "p-sup", "type": "block", "content": { "terminal": "term-sup" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "term-sup",
+                "program": "agy",
+                "agent": "agy",
+                "status": { "app": "antigravity", "state": "idle" },
+                "turn": 1,
+                "cwd": repo_str,
+                "title": "agy",
+                "created_ms": 1_796_800_000_000i64,
+                "labels": {
+                    "keep.agent": "agy",
+                    "keep.session_id": "cid-root",
+                    "keep.pending_session_id": "cid-pending-b"
+                }
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+        let mut rstate = ReconcileState::default();
+
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        // Unload while cid-pending-b is still NotFound -> retained in dormant snapshot.
+        assert!(matches!(
+            unload_local_thread(
+                &tab_locks,
+                &store,
+                &core_client,
+                &events,
+                "core-test",
+                "tb-sup",
+                true,
+            )
+            .await,
+            Ok(Some(_))
+        ));
+        let unloaded = store.get_thread("tb-sup").unwrap().unwrap();
+        assert_eq!(
+            unloaded
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.pending_session_id.as_deref()),
+            Some("cid-pending-b")
+        );
+
+        // Resume BEFORE cid-pending-b commits -> terminal receives keep.pending_session_id,
+        // and live snapshot clears pending_session_id once transferred to the live terminal.
+        let live_tid = {
+            let g = tab_locks.lock("tb-sup").await;
+            let resumed = resume_local_thread_locked(
+                &g,
+                &store,
+                &core_client,
+                &events,
+                "core-test",
+                tmp.path(),
+                "tb-sup",
+                CompoundResumeSpec::default(),
+            )
+            .await
+            .expect("resume succeeds");
+            assert_eq!(
+                resumed
+                    .thread
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.pending_session_id.as_deref()),
+                None
+            );
+            let st = mock.state.lock().unwrap();
+            let (tid, term) = st
+                .terminals
+                .iter()
+                .find(|(_, v)| {
+                    v["labels"].get("herdr.tab").and_then(|t| t.as_str()) == Some("tb-sup")
+                })
+                .expect("spawned terminal");
+            assert_eq!(
+                term["labels"]
+                    .get("keep.pending_session_id")
+                    .and_then(|v| v.as_str()),
+                Some("cid-pending-b")
+            );
+            tid.clone()
+        };
+
+        // Now a hook confirms conversation C, updating keep.session_id=cid-confirmed-c and clearing
+        // keep.pending_session_id on the live terminal. Meanwhile, cid-pending-b commits as a Root.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cid-confirmed-c",
+                    "Conversation C",
+                    "",
+                    0,
+                    "",
+                    uri_json,
+                    "2026-12-09 10:08:00+00:00"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cid-pending-b",
+                    "Superseded Candidate B",
+                    "",
+                    0,
+                    "",
+                    uri_json,
+                    "2026-12-09 10:08:30+00:00"
+                ],
+            )
+            .unwrap();
+            let mut st = mock.state.lock().unwrap();
+            let term = st.terminals.get_mut(&live_tid).unwrap();
+            term["program"] = json!("agy");
+            term["agent"] = json!("agy");
+            term["status"] = json!({ "app": "antigravity", "state": "idle" });
+            term["labels"]["keep.agent"] = json!("agy");
+            term["labels"]["keep.session_id"] = json!("cid-confirmed-c");
+            term["labels"]
+                .as_object_mut()
+                .unwrap()
+                .remove("keep.pending_session_id");
+        }
+        core_client.refresh_all().await.unwrap();
+        for (ts, _) in rstate.tab_enrich_checked_at.values_mut() {
+            *ts -= 20_000;
+        }
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+
+        let after_c = store.get_thread("tb-sup").unwrap().unwrap();
+        assert_eq!(after_c.title, "Conversation C");
+        assert_eq!(after_c.live_session_id.as_deref(), Some("cid-confirmed-c"));
+        {
+            let st = mock.state.lock().unwrap();
+            let labels = st.terminals[&live_tid]["labels"].as_object().unwrap();
+            assert_eq!(
+                labels.get("keep.session_id").and_then(|v| v.as_str()),
+                Some("cid-confirmed-c")
+            );
+            assert!(!labels.contains_key("keep.pending_session_id"));
+        }
+
+        // Subsequent unload must resume cid-confirmed-c, not superseded cid-pending-b.
+        assert!(matches!(
+            unload_local_thread(
+                &tab_locks,
+                &store,
+                &core_client,
+                &events,
+                "core-test",
+                "tb-sup",
+                true,
+            )
+            .await,
+            Ok(Some(_))
+        ));
+        let final_snap = store
+            .get_thread("tb-sup")
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .expect("final snapshot");
+        assert_eq!(final_snap.session_id, "cid-confirmed-c");
+        assert_eq!(final_snap.pending_session_id, None);
     }
 
     #[tokio::test]
