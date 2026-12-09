@@ -25,6 +25,7 @@ import {
   getState,
   getSettings,
   getAllProjects,
+  lookupThreadMeta,
   classifyThread,
   threadStateSince,
   formatTimeClock,
@@ -648,7 +649,18 @@ export default class KeepHeader extends View {
     }
 
     const tabPanes = allPanes.filter((p) => p.tab === tab.id);
-    const info = classifyThread(tab, sp, st.threads[tab.id], s, st, tabPanes, termMap, Date.now(), agentMap, c);
+    const info = classifyThread(
+      tab,
+      sp,
+      lookupThreadMeta(st.threads, tab.id),
+      s,
+      st,
+      tabPanes,
+      termMap,
+      Date.now(),
+      agentMap,
+      c
+    );
     const baseProj = resolveEffectiveProject(sp, info.gitInfo, s.sidebarProjectGroupingMode);
     const proj =
       getAllProjects(st, allSpaces).find((p) => p.key === baseProj.key || p.spaceIds?.includes(sp.id)) || baseProj;

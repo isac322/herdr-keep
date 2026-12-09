@@ -2,7 +2,7 @@ use crate::config::home_dir;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -185,7 +185,9 @@ pub fn detect_agent_from_argv(argv: &[String]) -> String {
 fn is_spinner_prefix_char(c: char) -> bool {
     c.is_whitespace()
         || ('\u{2800}'..='\u{28FF}').contains(&c)
-        || "✳✶✻✽✦✧✓✔✕✖✗✘⚙\u{fe0f}●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~".contains(c)
+        || ('\u{E000}'..='\u{F8FF}').contains(&c)
+        || ('\u{F0000}'..='\u{FFFFD}').contains(&c)
+        || "✳✶✻✽✦✧✓✔✕✖✗✘⚙\u{fe0f}●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~⏸…❏".contains(c)
 }
 
 fn strip_spinner_prefixes(s: &str) -> &str {
@@ -274,12 +276,25 @@ fn is_generic_title_token(low: &str) -> bool {
     }
     for slug in ["keep-", "t3-"] {
         if let Some(rest) = low.strip_prefix(slug) {
-            if rest.len() >= 6 && rest.chars().all(|c| c.is_ascii_alphanumeric()) {
+            if is_worktree_slug_rest(rest) {
                 return true;
             }
         }
     }
     false
+}
+
+fn is_worktree_slug_rest(rest: &str) -> bool {
+    if rest.len() >= 6 && rest.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return true;
+    }
+    let parts: Vec<&str> = rest.split('-').collect();
+    (2..=3).contains(&parts.len())
+        && parts[0].len() >= 8
+        && parts[0].chars().all(|c| c.is_ascii_digit())
+        && parts[1..]
+            .iter()
+            .all(|p| p.len() >= 4 && p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 fn is_user_host_title(s: &str) -> bool {
@@ -715,6 +730,61 @@ pub(crate) fn parse_iso_timestamp_ms(raw: &str) -> Option<i64> {
     local_ms.checked_sub(offset_ms)
 }
 
+pub fn resolve_agy_root_conversation(conn: &Connection, sid: &str) -> Option<(String, String)> {
+    let mut cur = sid.trim().to_string();
+    if cur.is_empty() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut last_title = String::new();
+    for hop in 0..16 {
+        if !seen.insert(cur.clone()) {
+            return Some((cur, last_title));
+        }
+        let row = conn
+            .query_row(
+                "SELECT conversation_id, COALESCE(title, ''), COALESCE(parent_conversation_id, '')
+                 FROM conversation_summaries
+                 WHERE conversation_id = ?1
+                 LIMIT 1",
+                rusqlite::params![cur],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .ok();
+        let Some((cid, title, parent_id)) = row else {
+            return (hop > 0).then_some((cur, String::new()));
+        };
+        last_title = title;
+        let parent_clean = parent_id.trim();
+        if parent_clean.is_empty() || parent_clean == cid {
+            return Some((cid, last_title));
+        }
+        cur = parent_clean.to_string();
+    }
+    Some((cur, last_title))
+}
+
+pub fn resolve_agy_root_from_db(db_path: &Path, sid: &str) -> Option<(String, String)> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+    let _ = conn.execute_batch("PRAGMA query_only=ON;");
+    resolve_agy_root_conversation(&conn, sid)
+}
+
+pub fn resolve_agy_root(sid: &str) -> Option<(String, String)> {
+    let db_path = home_dir().join(".gemini/antigravity-cli/conversation_summaries.db");
+    resolve_agy_root_from_db(&db_path, sid)
+}
+
 pub fn read_agy_conversation_meta_from_db_filtered(
     db_path: &Path,
     cwd: &str,
@@ -730,18 +800,13 @@ pub fn read_agy_conversation_meta_from_db_filtered(
 
     let sid_clean = session_id.trim();
     if !sid_clean.is_empty() {
-        return conn
-            .query_row(
-                "SELECT conversation_id, COALESCE(title, '') FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-                rusqlite::params![sid_clean],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .ok()
-            .map(|(cid, title)| DiscoveredSession {
+        return resolve_agy_root_conversation(&conn, sid_clean).map(|(cid, title)| {
+            DiscoveredSession {
                 session_id: cid,
                 session_file: String::new(),
                 title,
-            });
+            }
+        });
     }
 
     let (raw_cwd, real_cwd) = {
@@ -1250,6 +1315,136 @@ fn export_claude_git_hook_env() {
         .and_then(|mut f| f.write_all(line.as_bytes()));
 }
 
+fn first_bool_in_obj(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    for k in keys {
+        if obj.get(*k).and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_positive_depth(obj: &serde_json::Map<String, Value>) -> bool {
+    for k in ["nesting_depth", "nestingDepth"] {
+        if obj.get(k).and_then(|v| v.as_i64()).is_some_and(|n| n > 0) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_hook_labels(
+    agent: &str,
+    raw_stdin: &str,
+    agy_db_path: Option<&Path>,
+) -> Option<BTreeMap<String, String>> {
+    let mut sid = String::new();
+    let mut sfile = String::new();
+    let mut parent_cid = String::new();
+    let mut explicit_subagent = false;
+
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_stdin.trim()) {
+        sid = first_str_in_obj(
+            &obj,
+            &[
+                "session_id",
+                "sessionId",
+                "conversationId",
+                "conversation_id",
+                "thread_id",
+                "threadId",
+            ],
+        );
+        sfile = first_str_in_obj(
+            &obj,
+            &[
+                "transcript_path",
+                "transcriptPath",
+                "session_file",
+                "sessionFile",
+            ],
+        );
+        parent_cid = first_str_in_obj(&obj, &["parent_conversation_id", "parentConversationId"]);
+        explicit_subagent =
+            first_bool_in_obj(&obj, &["is_subagent", "isSubagent"]) || has_positive_depth(&obj);
+
+        for nk in ["session", "conversation", "payload", "context"] {
+            if let Some(Value::Object(nested)) = obj.get(nk) {
+                if sid.is_empty() {
+                    sid = first_str_in_obj(
+                        nested,
+                        &[
+                            "session_id",
+                            "sessionId",
+                            "conversationId",
+                            "conversation_id",
+                            "id",
+                            "thread_id",
+                        ],
+                    );
+                }
+                if sfile.is_empty() {
+                    sfile = first_str_in_obj(
+                        nested,
+                        &[
+                            "transcript_path",
+                            "transcriptPath",
+                            "session_file",
+                            "sessionFile",
+                        ],
+                    );
+                }
+                if parent_cid.is_empty() {
+                    parent_cid = first_str_in_obj(
+                        nested,
+                        &["parent_conversation_id", "parentConversationId"],
+                    );
+                }
+                if !explicit_subagent {
+                    explicit_subagent = first_bool_in_obj(nested, &["is_subagent", "isSubagent"])
+                        || has_positive_depth(nested);
+                }
+            }
+        }
+    }
+
+    if agent == "agy" {
+        if !parent_cid.is_empty() {
+            let root = agy_db_path
+                .and_then(|db| resolve_agy_root_from_db(db, &parent_cid))
+                .map(|(cid, _)| cid)
+                .unwrap_or(parent_cid);
+            sid = root;
+            sfile.clear();
+        } else if explicit_subagent {
+            return None;
+        } else if !sid.is_empty() {
+            if let Some((root_cid, _)) =
+                agy_db_path.and_then(|db| resolve_agy_root_from_db(db, &sid))
+            {
+                if root_cid != sid {
+                    sid = root_cid;
+                    sfile.clear();
+                }
+            }
+        }
+    }
+
+    if sid.is_empty() && sfile.is_empty() {
+        return None;
+    }
+
+    let mut labels = BTreeMap::new();
+    labels.insert("keep.agent".to_string(), agent.to_string());
+    if !sid.is_empty() {
+        labels.insert("keep.session_id".to_string(), sid);
+    }
+    if !sfile.is_empty() {
+        labels.insert("keep.session_file".to_string(), sfile);
+    }
+    Some(labels)
+}
+
 pub fn run_hook_cli(agent: &str) -> i32 {
     let emit_agy = || {
         if agent == "agy" {
@@ -1275,70 +1470,9 @@ pub fn run_hook_cli(agent: &str) -> i32 {
         let _ = io::stdin().read_to_string(&mut raw);
     }
 
-    let mut sid = String::new();
-    let mut sfile = String::new();
-    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw.trim()) {
-        sid = first_str_in_obj(
-            &obj,
-            &[
-                "session_id",
-                "sessionId",
-                "conversationId",
-                "conversation_id",
-                "thread_id",
-                "threadId",
-            ],
-        );
-        sfile = first_str_in_obj(
-            &obj,
-            &[
-                "transcript_path",
-                "transcriptPath",
-                "session_file",
-                "sessionFile",
-            ],
-        );
-        if sid.is_empty() || sfile.is_empty() {
-            for nk in ["session", "conversation", "payload", "context"] {
-                if let Some(Value::Object(nested)) = obj.get(nk) {
-                    if sid.is_empty() {
-                        sid = first_str_in_obj(
-                            nested,
-                            &[
-                                "session_id",
-                                "sessionId",
-                                "conversationId",
-                                "conversation_id",
-                                "id",
-                                "thread_id",
-                            ],
-                        );
-                    }
-                    if sfile.is_empty() {
-                        sfile = first_str_in_obj(
-                            nested,
-                            &[
-                                "transcript_path",
-                                "transcriptPath",
-                                "session_file",
-                                "sessionFile",
-                            ],
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    if !sid.is_empty() || !sfile.is_empty() {
-        let mut labels = BTreeMap::new();
-        labels.insert("keep.agent".to_string(), agent.to_string());
-        if !sid.is_empty() {
-            labels.insert("keep.session_id".to_string(), sid.clone());
-        }
-        if !sfile.is_empty() {
-            labels.insert("keep.session_file".to_string(), sfile.clone());
-        }
+    let agy_db = (agent == "agy")
+        .then(|| home_dir().join(".gemini/antigravity-cli/conversation_summaries.db"));
+    if let Some(labels) = resolve_hook_labels(agent, &raw, agy_db.as_deref()) {
         write_own_terminal_labels(&term_id, &labels);
     }
 
@@ -1482,8 +1616,34 @@ mod tests {
                 "/tmp/web-app",
                 "/tmp/web-app"
             ),
-            "󰌙 API: Diagnose api.example.com access failure"
+            "API: Diagnose api.example.com access failure"
         );
+        assert_eq!(
+            clean_harness_title("π > 󰓩 SUBTAB: Fix remote Settle delay", "", ""),
+            "SUBTAB: Fix remote Settle delay"
+        );
+        assert_eq!(
+            clean_harness_title(
+                "⏸ keep-1796809539-a92eed-a92eed",
+                "/tmp/w/keep-1796809539-a92eed-a92eed",
+                ""
+            ),
+            ""
+        );
+        assert_eq!(
+            clean_harness_title("… keep-1796809539-a92eed-a92eed", "", ""),
+            ""
+        );
+        assert_eq!(
+            clean_harness_title("!important CSS fix", "", ""),
+            "!important CSS fix"
+        );
+        assert_eq!(
+            clean_harness_title("keep-project-home", "", ""),
+            "keep-project-home"
+        );
+        assert!(is_auto_placeholder_title("keep-1796809539-a92eed", ""));
+        assert!(!is_auto_placeholder_title("keep-project-home", ""));
         assert_eq!(
             clean_harness_title("✓ claude: Fix auth race", "/tmp/repo", "/tmp/repo"),
             "Fix auth race"
@@ -1550,6 +1710,106 @@ mod tests {
         let fallback = read_agy_conversation_meta_from_db(&db_path, &cwd_str, "").expect("cwd hit");
         assert_eq!(fallback.session_id, "cid-1");
         assert_eq!(fallback.title, "Real Session One");
+
+        // Exact subagent sid (1-hop & 2-hop) walks parent_conversation_id to root and never returns empty child title.
+        let conn = Connection::open(&db_path).expect("open sqlite");
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "cid-sub-empty",
+                "",
+                "cid-1",
+                uri_json,
+                "2026-11-29 12:00:00"
+            ],
+        )
+        .expect("insert cid-sub-empty");
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "cid-grandchild",
+                "",
+                "cid-sub-empty",
+                uri_json,
+                "2026-11-29 12:05:00"
+            ],
+        )
+        .expect("insert cid-grandchild");
+        // Cycle guard check
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "cid-cyc-a",
+                "Cycle",
+                "cid-cyc-b",
+                uri_json,
+                "2026-11-29 12:06:00"
+            ],
+        )
+        .expect("insert cid-cyc-a");
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "cid-cyc-b",
+                "",
+                "cid-cyc-a",
+                uri_json,
+                "2026-11-29 12:07:00"
+            ],
+        )
+        .expect("insert cid-cyc-b");
+        drop(conn);
+
+        let sub1 = read_agy_conversation_meta_from_db(&db_path, &cwd_str, "cid-sub-empty")
+            .expect("1-hop subagent resolves to root");
+        assert_eq!(sub1.session_id, "cid-1");
+        assert_eq!(sub1.title, "Real Session One");
+
+        let sub2 = read_agy_conversation_meta_from_db(&db_path, &cwd_str, "cid-grandchild")
+            .expect("2-hop subagent resolves to root");
+        assert_eq!(sub2.session_id, "cid-1");
+        assert_eq!(sub2.title, "Real Session One");
+
+        let cyc = read_agy_conversation_meta_from_db(&db_path, &cwd_str, "cid-cyc-b");
+        assert!(
+            cyc.is_some(),
+            "cycle terminates safely without infinite loop"
+        );
+
+        // Hook resolution for agy subagent preserves root session_id and omits keep.session_file.
+        let sub_hook = resolve_hook_labels(
+            "agy",
+            r#"{"conversation_id":"cid-grandchild","transcript_path":"/tmp/sub.jsonl"}"#,
+            Some(&db_path),
+        )
+        .expect("subagent hook labels");
+        assert_eq!(
+            sub_hook.get("keep.session_id").map(String::as_str),
+            Some("cid-1")
+        );
+        assert!(!sub_hook.contains_key("keep.session_file"));
+
+        let root_hook = resolve_hook_labels(
+            "agy",
+            r#"{"conversation_id":"cid-1","transcript_path":"/tmp/root.jsonl"}"#,
+            Some(&db_path),
+        )
+        .expect("root hook labels");
+        assert_eq!(
+            root_hook.get("keep.session_id").map(String::as_str),
+            Some("cid-1")
+        );
+        assert_eq!(
+            root_hook.get("keep.session_file").map(String::as_str),
+            Some("/tmp/root.jsonl")
+        );
+
+        assert!(resolve_hook_labels(
+            "agy",
+            r#"{"conversation_id":"cid-x","is_subagent":true}"#,
+            Some(&db_path)
+        )
+        .is_none());
     }
 
     #[test]
@@ -2067,7 +2327,7 @@ mod tests {
     fn clean_harness_title_and_placeholder_handle_pi_and_all_braille_spinners() {
         assert_eq!(
             clean_harness_title("π ⠸ 󰾆 TASK1", "/tmp/w", "/tmp/w"),
-            "󰾆 TASK1"
+            "TASK1"
         );
         assert_eq!(clean_harness_title("π ⣠ TASK3", "", ""), "TASK3");
         assert_eq!(

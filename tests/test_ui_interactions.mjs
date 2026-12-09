@@ -11492,6 +11492,7 @@ console.log(
 {
   const savedSpaces = host.spaces;
   const savedPanes = host.panes;
+  const savedTerminals = host.terminals;
   const savedFocused = host.focused;
   const origWs = host.wsMockActive;
   const origRpcHandler = host.rpcHandler;
@@ -11741,6 +11742,7 @@ console.log(
     host.rpcHandler = origRpcHandler;
     host.spaces = savedSpaces;
     host.panes = savedPanes;
+    host.terminals = savedTerminals;
     host.focused = savedFocused;
   }
 }
@@ -12169,6 +12171,7 @@ assert.equal(
 {
   const savedSpaces = host.spaces;
   const savedPanes = host.panes;
+  const savedTerminals = host.terminals;
   const savedFocused = host.focused;
   const savedLayout = host.layout;
   const savedPeers = host.shared.get("keep.daemonPeers");
@@ -12417,6 +12420,82 @@ assert.equal(
       view.close?.();
     }
 
+    // 6. Project Home threads popover shows real agent icons (not terminal >_ fallback) + 3U2 untitled branch promotion
+    host.spaces = [
+      {
+        id: "sp-ph-u2",
+        name: "app",
+        folder: "/Users/tester/app",
+        machine: null,
+        tabs: [
+          { id: "tb-ph-agy", index: 1, name: "", active: true },
+          { id: "tb-ph-br", index: 2, name: "", active: false },
+        ],
+      },
+    ];
+    host.panes = [
+      { pane: "p-ph-1", tab: "tb-ph-agy", terminal: "t-ph-1", cwd: "/Users/tester/app" },
+      { pane: "p-ph-2", tab: "tb-ph-br", terminal: "t-ph-2", cwd: "/Users/tester/app-wt" },
+    ];
+    host.terminals = [
+      { address: "t-ph-1", program: "agy", agent: "agy", status: "working", cwd: "/Users/tester/app" },
+      { address: "t-ph-2", program: "claude", agent: "claude", status: "idle", cwd: "/Users/tester/app-wt" },
+    ];
+    core.mutateState((d) => {
+      d.projects = {
+        "local::/Users/tester/app": {
+          key: "local::/Users/tester/app",
+          folder: "/Users/tester/app",
+          name: "app",
+          machine: null,
+          persisted: true,
+          color: "#2563eb",
+        },
+      };
+      d.gitCache = {
+        "local::/Users/tester/app": { isGit: true, branch: "main", root: "/Users/tester/app" },
+        "local::/Users/tester/app-wt": {
+          isGit: true,
+          branch: "feat/oauth-refresh",
+          root: "/Users/tester/app",
+          isWorktree: true,
+        },
+      };
+      d.threads = {
+        "tb-ph-agy": {
+          id: "tb-ph-agy",
+          spaceId: "sp-ph-u2",
+          jsonlTitle: "Agy Real Session",
+          title: "Agy Real Session",
+        },
+        "tb-ph-br": { id: "tb-ph-br", spaceId: "sp-ph-u2", lastKnownAgent: "claude" },
+      };
+    });
+    const phU2Proj = core.findUnifiedProjectByKey("local::/Users/tester/app");
+    core.openProjectHome(phU2Proj.projectId, { bindingKey: "local::/Users/tester/app" });
+    const { view: phU2View, cx: phU2Cx } = mountView("keep-project-home", {});
+    phU2View.render(phU2Cx);
+    phU2View.popover = "threads";
+    const phU2Tree = phU2View.render(phU2Cx);
+    const phU2Text = collectText(phU2Tree).join(" | ");
+    assert.ok(phU2Text.includes("Agy Real Session"), "Project Home threads popover displays agy jsonlTitle");
+    assert.ok(phU2Text.includes("feat/oauth-refresh"), "Project Home threads popover promotes meaningful branch");
+    assert.ok(
+      phU2Text.includes("Untitled · Claude Code") || phU2Text.includes("제목 없음 · Claude Code"),
+      "Project Home threads popover shows untitled agent sublabel for promoted branch"
+    );
+    const agyRowNode = findById(phU2Tree, "ph-th-tb-ph-agy");
+    const agyRowSerialized = JSON.stringify(agyRowNode);
+    assert.ok(
+      agyRowSerialized.includes("harness-antigravity.png"),
+      "Project Home threads popover uses cls.agentKind to render Antigravity icon instead of terminal.svg"
+    );
+    assert.ok(
+      !agyRowSerialized.includes("terminal.svg"),
+      "Project Home agy row must not fall back to generic terminal.svg"
+    );
+    phU2View.close?.();
+
     console.log(
       "PASS (23): Project Home keyboard/health/branches, Settings scope/reset, Details/Diff/Files offline notices, PRs dedupe IDs & ScrollHandle release"
     );
@@ -12428,6 +12507,7 @@ assert.equal(
     host.rpcHandler = origRpc;
     host.spaces = savedSpaces;
     host.panes = savedPanes;
+    host.terminals = savedTerminals;
     host.focused = savedFocused;
     host.layout = savedLayout;
     if (savedPeers === undefined) host.shared.delete("keep.daemonPeers");

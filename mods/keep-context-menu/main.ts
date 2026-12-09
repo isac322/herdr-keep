@@ -10,6 +10,7 @@ import {
   getState,
   getSettings,
   getMachineSettings,
+  lookupThreadMeta,
   updateMachineSettings,
   projectOverrideKeyForProject,
   spaceMachine,
@@ -247,7 +248,7 @@ export default class KeepContextMenu extends View {
     const tabId = p.tabId;
     const s = getSettings();
     const st = getState();
-    const meta = tabId ? st.threads[tabId] : null;
+    const meta = tabId ? lookupThreadMeta(st.threads, tabId) : null;
     const now = Date.now();
     const isPinned = meta?.pinnedAt != null;
     const isSnoozed = meta?.snoozedUntil != null && meta.snoozedUntil > now && !meta?.wokeFromSnooze;

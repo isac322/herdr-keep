@@ -10,6 +10,7 @@ import {
   hostCodeFont,
   t,
   AGENT_DEFS,
+  agentMeta,
   renderAgentIcon,
   renderProjectIcon,
   renderHostPill,
@@ -423,6 +424,9 @@ export default class KeepProjectHome extends View {
     all: Array<{
       tabId: string;
       title: string;
+      isUntitled: boolean;
+      promotedBranchTitle: boolean;
+      untitledSubLabel: string | null;
       agent: string;
       machine: string | null;
       bindingKey: string;
@@ -447,6 +451,9 @@ export default class KeepProjectHome extends View {
     const rows: Array<{
       tabId: string;
       title: string;
+      isUntitled: boolean;
+      promotedBranchTitle: boolean;
+      untitledSubLabel: string | null;
       agent: string;
       machine: string | null;
       bindingKey: string;
@@ -528,8 +535,11 @@ export default class KeepProjectHome extends View {
         );
         rows.push({
           tabId: tab.id,
-          title: cls.title || meta?.title || tab.name || "Thread",
-          agent: cls.agent || meta?.snapshot?.agent || meta?.lastKnownAgent || "shell",
+          title: cls.title || meta?.title || tab.name || t("thread.untitled"),
+          isUntitled: Boolean(cls.isUntitled),
+          promotedBranchTitle: Boolean(cls.promotedBranchTitle),
+          untitledSubLabel: cls.untitledSubLabel || null,
+          agent: cls.agentKind || meta?.snapshot?.agent || meta?.lastKnownAgent || "shell",
           machine: spMachine,
           bindingKey: owningBKey,
           folder: sp.folder || null,
@@ -1261,20 +1271,22 @@ export default class KeepProjectHome extends View {
                       .child(t("projectHome.emptyThreadsForHost")),
                   ]
                 : filtered.map((row, idx) => {
-                    const def = AGENT_DEFS[row.agent] || {
-                      id: row.agent,
-                      name: t("newThread.shell"),
-                      icon: I("terminal"),
-                      tint: true,
-                      color: c.muted,
-                    };
+                    const def = AGENT_DEFS[row.agent]
+                      ? agentMeta(row.agent, c)
+                      : {
+                          id: row.agent,
+                          name: t("newThread.shell"),
+                          icon: I("terminal"),
+                          tint: true,
+                          color: c.muted,
+                        };
                     const dotColor = row.urgent ? c.blocked : row.status === "working" ? c.working : c.dim;
                     const rowBinding = proj.bindings.find((b) => b.bindingKey === row.bindingKey) || null;
                     const rowHostLabel = rowBinding
                       ? formatBindingLabel(rowBinding, proj.bindings)
                       : formatHostLabel(row.machine);
                     const kbdHi = this.popover === "threads" && this.popIdx === idx;
-                    const isDimmed = row.settled || row.snoozed;
+                    const isDimmed = row.settled || row.snoozed || (row.isUntitled && !row.promotedBranchTitle);
                     return zedRailRow(c, {
                       id: `ph-th-${row.tabId}`,
                       bg: kbdHi ? c.hover : "#00000000",
@@ -1310,14 +1322,15 @@ export default class KeepProjectHome extends View {
                                   flexTruncateText(row.title, {
                                     size: UI.fsControl,
                                     color: isDimmed ? c.dim : c.fg,
+                                    fontFamily: row.promotedBranchTitle ? hostCodeFont().family : null,
                                   })
                                 )
-                                .when(Boolean(row.branch), (el) =>
+                                .when(Boolean(row.promotedBranchTitle ? row.untitledSubLabel : row.branch), (el) =>
                                   el.child(
-                                    flexTruncateText(row.branch!, {
+                                    flexTruncateText((row.promotedBranchTitle ? row.untitledSubLabel : row.branch)!, {
                                       size: UI.fsMeta,
                                       color: c.dim,
-                                      fontFamily: hostCodeFont().family,
+                                      fontFamily: row.promotedBranchTitle ? null : hostCodeFont().family,
                                     })
                                   )
                                 )

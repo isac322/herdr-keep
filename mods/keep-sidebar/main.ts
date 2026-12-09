@@ -23,6 +23,8 @@ import {
   C,
   I,
   UI,
+  hostCodeFont,
+  lookupThreadMeta,
   renderAgentIcon,
   renderProjectIcon,
   middleTruncate,
@@ -1273,7 +1275,12 @@ export default class KeepSidebar extends View {
           .justify_between()
           .gap(6)
           .child(
-            flexTruncateText(item.title, { size: UI.fsBody, weight: "medium", color: item.isUnloaded ? c.muted : c.fg })
+            flexTruncateText(item.title, {
+              size: UI.fsBody,
+              weight: "medium",
+              color: item.isUntitled && !item.promotedBranchTitle ? c.dim : item.isUnloaded ? c.muted : c.fg,
+              fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
+            })
           )
           .when(twoLine, (el) =>
             el.child(
@@ -1299,7 +1306,10 @@ export default class KeepSidebar extends View {
                     .min_w(0)
                     .gap(5)
                     .items_center()
-                    .when(Boolean(item.branch), (el) =>
+                    .when(Boolean(item.promotedBranchTitle && item.untitledSubLabel), (el) =>
+                      el.child(flexTruncateText(item.untitledSubLabel!, { size: UI.fsMeta, color: c.dim, flex: false }))
+                    )
+                    .when(!item.promotedBranchTitle && Boolean(item.branch), (el) =>
                       el
                         .when(item.isWorktree, (wEl) =>
                           wEl.child(svg(I("folder-git")).w(12).h(12).flex_none().text_color(c.dim))
@@ -1518,7 +1528,8 @@ export default class KeepSidebar extends View {
 
     const sub: string[] = [];
     if (mode === "folder" && s.boringSidebarMultilineRows) {
-      if (item.branch) sub.push(middleTruncate(item.branch, 24));
+      if (item.promotedBranchTitle && item.untitledSubLabel) sub.push(item.untitledSubLabel);
+      else if (!item.promotedBranchTitle && item.branch) sub.push(middleTruncate(item.branch, 24));
       const tracked = sortTrackedPrs(item.trackedPrs);
       if (tracked[0]) sub.push(tracked[0].number ? `#${tracked[0].number}` : t("pr.pushed"));
       if (tracked.length > 1) sub.push(`+${tracked.length - 1}`);
@@ -1660,7 +1671,11 @@ export default class KeepSidebar extends View {
                           )
                   )
                   .child(
-                    flexTruncateText(item.title, { size: UI.fsControl, color: mode === "settled" ? c.muted : c.fg })
+                    flexTruncateText(item.title, {
+                      size: UI.fsControl,
+                      color: item.isUntitled && !item.promotedBranchTitle ? c.dim : mode === "settled" ? c.muted : c.fg,
+                      fontFamily: item.promotedBranchTitle ? hostCodeFont().family : null,
+                    })
                   )
                   .when(mode === "folder" && showHostInFolder && !item.machine, (el) =>
                     el.child(
@@ -1751,7 +1766,7 @@ export default class KeepSidebar extends View {
       Object.entries(st.threads || {})
         .map(
           ([id, m]) =>
-            `${id}:${m.lastStatus || ""}:${m.statusKind || ""}:${m.titleSource || ""}:${m.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}:${(m.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
+            `${id}:${m.lastStatus || ""}:${m.statusKind || ""}:${m.titleSource || ""}:${m.title || ""}:${m.jsonlTitle || ""}:${m.snapshot?.title || ""}:${m.settled ? 1 : 0}:${m.snoozedUntil || 0}:${m.wokeFromSnooze ? 1 : 0}:${m.unloaded ? 1 : 0}:${m.dormantPaneSynced ? 1 : 0}:${m.workingLeftAt ? 1 : 0}:${m.resuming ? 1 : 0}:${m.pinnedAt ? 1 : 0}:${m.archivedAt ? 1 : 0}:${m.unread ? 1 : 0}:${m.seenTurn || 0}:${m.lastTurn || 0}:${m.workingSince || 0}:${m.lastActivityAt || 0}:${(m.trackedPrs || []).map((p: TrackedPr) => `${p.number || ""}/${p.state || ""}/${p.isDraft ? 1 : 0}/${p.additions || 0}/${p.deletions || 0}/${p.causedSettleAt || 0}`).join("+")}`
         )
         .join(";"),
       Object.entries(st.projects || {})
@@ -1901,7 +1916,18 @@ export default class KeepSidebar extends View {
         for (const tab of sp.tabs || []) {
           if (isTabPendingDeletion(tab.id)) continue;
           const tabPanes = panesByTab.get(tab.id) || [];
-          const item = classifyThread(tab, sp, st.threads[tab.id], s, st, tabPanes, termMap, now, agentMap, c);
+          const item = classifyThread(
+            tab,
+            sp,
+            lookupThreadMeta(st.threads, tab.id),
+            s,
+            st,
+            tabPanes,
+            termMap,
+            now,
+            agentMap,
+            c
+          );
           item.projectKey = mappedKey;
           item.projectName = pEntry?.name || proj.name;
           item.projectColor = pEntry?.color || null;

@@ -12,6 +12,7 @@ import {
   getPanelAnim,
   isPanelOpen,
   findLayoutNode,
+  lookupThreadMeta,
   classifyThread,
   resolveShownTerminalContext,
   locKey,
@@ -188,7 +189,18 @@ export default class KeepDetails extends View {
     const tabPanes = panes().filter((p) => p.tab === tab.id);
     const termMap = new Map(terminals().map((t) => [t.address, t]));
     const agentMap = new Map(agents().map((a) => [a.address, a]));
-    const info = classifyThread(tab, sp, st.threads[tab.id], s, st, tabPanes, termMap, Date.now(), agentMap, c);
+    const info = classifyThread(
+      tab,
+      sp,
+      lookupThreadMeta(st.threads, tab.id),
+      s,
+      st,
+      tabPanes,
+      termMap,
+      Date.now(),
+      agentMap,
+      c
+    );
     const shownCtx = resolveShownTerminalContext(f, st);
     const effMachine = shownCtx?.machine ?? sp.machine ?? null;
     const effCwd = shownCtx?.cwd || info.cwd;

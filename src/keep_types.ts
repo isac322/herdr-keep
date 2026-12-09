@@ -239,6 +239,25 @@ export type KeepSettings = Record<string, any> & {
 };
 export type DaemonStatus = KeepClientStatusInfo & Record<string, any>;
 export type DaemonPeer = Record<string, any>;
-export type ClassifiedThread = Record<string, any>;
+export interface AgentDef {
+  id: string;
+  name: string;
+  icon: string;
+  tint: boolean;
+  color: Color | null;
+  tile?: Color;
+}
+
+export type ClassifiedThread = {
+  tabId: string;
+  spaceId: string;
+  title: string;
+  agentKind: string;
+  agent: AgentDef;
+  isUntitled: boolean;
+  promotedBranchTitle?: boolean;
+  untitledSubLabel?: string | null;
+  [key: string]: any;
+};
 
 export type InputFocusTrackable = InputState | null | undefined;
