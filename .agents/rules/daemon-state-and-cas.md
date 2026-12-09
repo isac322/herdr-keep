@@ -28,7 +28,7 @@ paths:
 
 ## 3. Isolated Domain State Machine (`server/src/domain/`)
 
-- Keep pure transitions and all 17 settings-key validations inside `server/src/domain/{thread,project,settings,path}.rs`, strictly separated from wire codecs (`protocol/v1.rs`).
+- Keep pure transitions and all 19 settings-key validations inside `server/src/domain/{thread,project,settings,path}.rs`, strictly separated from wire codecs (`protocol/v1.rs`).
 - Enforce **shelf mutual exclusion** (`active` / `working` / `snoozed` / `settled` / `archived`). `DormantState::Dormant` (`unloaded`) is orthogonal to `settled` and `snoozed`.
 - Never auto-unsettle a `settled` thread on wall-clock/reconciler ticks unless triggered by an explicit user unsettle or a genuine new turn/resume.
 - **Safe orphan DB cleanup**: Delete missing-tab DB rows only when `snap.connected && snap.doc_loaded && snap.doc_version.unwrap_or(0) > 0`, and require `>= 2` ticks plus `>= 5s` absence.

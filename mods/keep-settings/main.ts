@@ -1317,6 +1317,40 @@ export default class KeepSettings extends View {
     const updateWc = (patch: Record<string, any>): KeepSettingsData =>
       updateMachineSettings(this.targetMachine, { worktreeCleanup: { ...wc, ...patch } });
 
+    const projects = getAllProjects(st);
+    const mkTarget = normalizeMachineKey(this.targetMachine);
+    const projectItems = (overrides: Record<string, unknown>) => {
+      const items: Array<{ ovKey: string; name: string; folder: string }> = [];
+      const seen = new Set<string>();
+      for (const pr of projects) {
+        if (pr.isScratch || (pr.machine ?? null) !== (this.targetMachine ?? null) || !pr.folder) continue;
+        const ovKey = projectOverrideKeyForProject(pr);
+        if (!ovKey || seen.has(ovKey)) continue;
+        seen.add(ovKey);
+        items.push({ ovKey, name: pr.name || ovKey, folder: pr.folder });
+      }
+      for (const [key, rule] of Object.entries(overrides)) {
+        if (seen.has(key) || !rule || typeof rule !== "object" || !key.startsWith(`${mkTarget}::`)) continue;
+        const folder = key.slice(mkTarget.length + 2);
+        const name = folder.split("/").filter(Boolean).pop() || folder;
+        items.push({ ovKey: key, name, folder });
+      }
+      return items;
+    };
+    const fetchIntervalOptions = (minutes: number, allowOff: boolean) => {
+      const values = allowOff ? [0, 5, 15, 30, 60] : [5, 15, 30, 60];
+      if (!values.includes(minutes)) values.push(minutes);
+      return values.map((n) => ({ value: String(n), label: n === 0 ? t("common.off") : t("time.min", { n }) }));
+    };
+    const fetchMinutes = ms.gitAutoFetchMinutes;
+    const fetchModified =
+      fetchMinutes !== DEFAULT_SETTINGS.gitAutoFetchMinutes ||
+      (isRemote && hasMachineOverride(this.targetMachine, "gitAutoFetchMinutes", s));
+    const fetchOverrides = ms.projectGitAutoFetchOverrides;
+    const fetchProjects = projectItems(fetchOverrides);
+    const setProjectFetch = (ovKey: string, rule: { mode: "off" } | { mode: "custom"; minutes: number } | null) =>
+      updateMachineSettings(this.targetMachine, { projectGitAutoFetchOverrides: { [ovKey]: rule } });
+
     const settledDayOpts: Array<number | null> = [null, 0, 1, 3, 7, 14, 30];
     const afterDayOpts: Array<number | null> = [null, 1, 3, 7, 14, 30, 90];
     const stepList = <T>(list: T[], cur: T, dir: number): T => {
@@ -1660,26 +1694,8 @@ export default class KeepSettings extends View {
       )
       .child(
         (() => {
-          const mkTarget = normalizeMachineKey(this.targetMachine);
           const rawOverrides = ms.projectCleanupOverrides || {};
-          const projItems: Array<{ ovKey: string; name: string; folder: string }> = [];
-          const seenOv = new Set<string>();
-          for (const pr of getAllProjects(st)) {
-            if (pr.isScratch || (pr.machine ?? null) !== (this.targetMachine ?? null) || !pr.folder) continue;
-            const ovKey = projectOverrideKeyForProject(pr);
-            if (!ovKey || seenOv.has(ovKey)) continue;
-            seenOv.add(ovKey);
-            projItems.push({ ovKey, name: pr.name || ovKey, folder: pr.folder });
-          }
-          for (const [k, v] of Object.entries(rawOverrides)) {
-            if (seenOv.has(k) || !v || typeof v !== "object") continue;
-            if (k.startsWith(`${mkTarget}::`)) {
-              seenOv.add(k);
-              const folderPart = k.slice(mkTarget.length + 2);
-              const label = folderPart.split("/").filter(Boolean).pop() || folderPart;
-              projItems.push({ ovKey: k, name: label, folder: folderPart });
-            }
-          }
+          const projItems = projectItems(rawOverrides);
           const setPcRule = (ovKey: string, nextRule: Record<string, any> | null): KeepSettingsData =>
             updateMachineSettings(this.targetMachine, { projectCleanupOverrides: { [ovKey]: nextRule } });
 
@@ -1877,6 +1893,79 @@ export default class KeepSettings extends View {
               })
             );
         })()
+      )
+      .child(
+        this.row(
+          c,
+          "git-auto-fetch",
+          t("settings.gitAutoFetchTitle"),
+          t("settings.gitAutoFetchDesc"),
+          zedSeg(c, "git-auto-fetch", fetchIntervalOptions(fetchMinutes, true), String(fetchMinutes), (v) =>
+            updateMachineSettings(this.targetMachine, { gitAutoFetchMinutes: Number(v) })
+          ),
+          {
+            modified: fetchModified,
+            highlightNeeds: hl,
+            resetAction: fetchModified ? () => resetMachineSettings(this.targetMachine, "gitAutoFetchMinutes") : null,
+          }
+        )
+      )
+      .child(zedColHead(c, t("settings.pcFetchSection")))
+      .when(fetchProjects.length === 0, (el) =>
+        el.child(div().px(12).py(10).text_size(UI.fsSub).text_color(c.dim).child(t("settings.pcFetchEmpty")))
+      )
+      .children(
+        fetchProjects.map((proj, idx) => {
+          const rule = fetchOverrides[proj.ovKey];
+          const mode = rule?.mode ?? "inherit";
+          const minutes = rule?.mode === "custom" ? rule.minutes : fetchMinutes || DEFAULT_SETTINGS.gitAutoFetchMinutes;
+          return v_flex()
+            .w_full()
+            .child(
+              this.row(
+                c,
+                `pc-fetch-mode-${idx}`,
+                proj.name,
+                proj.folder,
+                zedSeg(
+                  c,
+                  `pc-fetch-mode-${idx}`,
+                  [
+                    { value: "inherit", label: t("settings.pcInherit") },
+                    { value: "off", label: t("settings.pcOff") },
+                    { value: "custom", label: t("settings.pcCustom") },
+                  ],
+                  mode,
+                  (v) => {
+                    if (v === "inherit") setProjectFetch(proj.ovKey, null);
+                    else if (v === "off") setProjectFetch(proj.ovKey, { mode: "off" });
+                    else setProjectFetch(proj.ovKey, { mode: "custom", minutes });
+                  }
+                ),
+                {
+                  modified: mode !== "inherit",
+                  highlightNeeds: hl,
+                  resetAction: mode !== "inherit" ? () => setProjectFetch(proj.ovKey, null) : null,
+                }
+              )
+            )
+            .child(
+              this.animatedReveal(
+                `set-pc-fetch-reveal-${proj.ovKey}`,
+                mode === "custom",
+                this.row(
+                  c,
+                  `pc-fetch-interval-${idx}`,
+                  t("settings.pcFetchInterval"),
+                  null,
+                  zedSeg(c, `pc-fetch-interval-${idx}`, fetchIntervalOptions(minutes, false), String(minutes), (v) =>
+                    setProjectFetch(proj.ovKey, { mode: "custom", minutes: Number(v) })
+                  )
+                ),
+                { duration: 220, opacityDuration: 170 }
+              )
+            );
+        })
       )
       .child(
         h_flex()

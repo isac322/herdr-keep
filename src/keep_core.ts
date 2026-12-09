@@ -1263,13 +1263,18 @@ const LOCAL_ONLY_PREF_KEYS = new Set([
   "language",
 ]);
 
+export const PROJECT_OVERRIDE_MAP_KEYS = ["projectCleanupOverrides", "projectGitAutoFetchOverrides"] as const;
+type ProjectOverrideMapKey = (typeof PROJECT_OVERRIDE_MAP_KEYS)[number];
+type ProjectOverrideDeltas = Partial<Record<ProjectOverrideMapKey, Record<string, any>>>;
+
 const SYNCED_SETTINGS_KEYS = new Set([
   "sidebarAutoSettleOnMerge",
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleKeepPullRequests",
   "snoozePresets",
   "worktreeCleanup",
-  "projectCleanupOverrides",
+  ...PROJECT_OVERRIDE_MAP_KEYS,
+  "gitAutoFetchMinutes",
   "settledThreadCleanupAction",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
@@ -1300,7 +1305,8 @@ export const MACHINE_SCOPED_KEYS = [
   "worktreeBaseDir",
   "scratchBaseDir",
   "worktreeCleanup",
-  "projectCleanupOverrides",
+  ...PROJECT_OVERRIDE_MAP_KEYS,
+  "gitAutoFetchMinutes",
   "settledThreadCleanupAction",
   "unloadSettledWhenIdle",
   "unloadGraceSeconds",
@@ -1311,7 +1317,10 @@ export const MACHINE_SCOPED_KEYS = [
   "sidebarAutoSettleKeepPullRequests",
 ];
 
-export const DEFAULT_SETTINGS: KeepSettings = {
+type ResolvedKeepSettings = KeepSettings &
+  Required<Pick<KeepSettings, "gitAutoFetchMinutes" | "projectGitAutoFetchOverrides">>;
+
+export const DEFAULT_SETTINGS: ResolvedKeepSettings = {
   sidebarWorkingShelfEnabled: true,
   boringSidebarEnabled: false,
   boringSidebarMultilineRows: false,
@@ -1336,6 +1345,8 @@ export const DEFAULT_SETTINGS: KeepSettings = {
   snoozePresets: DEFAULT_SNOOZE_PRESETS,
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   projectCleanupOverrides: {},
+  gitAutoFetchMinutes: 15,
+  projectGitAutoFetchOverrides: {},
   settledThreadCleanupAction: "delete_thread",
   unloadSettledWhenIdle: true,
   unloadGraceSeconds: 10,
@@ -1391,11 +1402,11 @@ function cloneStringMap(rawMap: Record<string, any> | null | undefined): Record<
   return out;
 }
 
-function mergeSettings(raw: unknown): KeepSettings {
+function mergeSettings(raw: unknown): ResolvedKeepSettings {
   const r = raw && typeof raw === "object" ? (raw as Record<string, any>) : null;
-  const s: KeepSettings = { ...DEFAULT_SETTINGS, ...(r || {}) };
+  const s: ResolvedKeepSettings = { ...DEFAULT_SETTINGS, ...(r || {}) };
   s.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...(r?.worktreeCleanup || {}) };
-  s.projectCleanupOverrides = { ...(r?.projectCleanupOverrides || {}) };
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) s[key] = { ...(r?.[key] || {}) };
   s.machineSettings = cloneMachineSettingsMap(r?.machineSettings);
   if (!Array.isArray(s.snoozePresets) || s.snoozePresets.length === 0) {
     s.snoozePresets = DEFAULT_SNOOZE_PRESETS.map((p) => ({ ...p }));
@@ -1478,13 +1489,15 @@ function aliasProjectKeysInSettingsObj(
       typeof k === "string" && k.startsWith("local::") ? `${prefix}${k.slice(7)}` : k
     );
   }
-  if (obj.projectCleanupOverrides && typeof obj.projectCleanupOverrides === "object") {
-    const ov: Record<string, any> = {};
-    for (const [k, v] of Object.entries(obj.projectCleanupOverrides)) {
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+    const map = obj[key];
+    if (!map || typeof map !== "object") continue;
+    const overrides: Record<string, any> = {};
+    for (const [k, v] of Object.entries(map)) {
       const nk = k.startsWith("local::") ? `${prefix}${k.slice(7)}` : k;
-      ov[canonicalProjectOverrideKey(nk)] = v;
+      overrides[canonicalProjectOverrideKey(nk)] = v;
     }
-    out.projectCleanupOverrides = ov;
+    out[key] = overrides;
   }
   return out;
 }
@@ -1501,40 +1514,50 @@ function wireProjectKeysInSettingsObj(
       typeof k === "string" && k.startsWith(prefix) ? `local::${k.slice(prefix.length)}` : k
     );
   }
-  if (obj.projectCleanupOverrides && typeof obj.projectCleanupOverrides === "object") {
-    const ov: Record<string, any> = {};
-    for (const [k, v] of Object.entries(obj.projectCleanupOverrides)) {
-      const ck = canonicalProjectOverrideKey(k, alias);
-      const wk = prefix && ck.startsWith(prefix) ? `local::${ck.slice(prefix.length)}` : ck;
-      ov[wk] = v;
-    }
-    out.projectCleanupOverrides = ov;
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+    const map = obj[key];
+    if (map && typeof map === "object") out[key] = wireProjectOverrideMap(map, alias, prefix);
   }
   return out;
 }
 
-function remoteMachineIsolatedDefaults(): KeepSettings {
-  return {
+function wireProjectOverrideMap(
+  map: Record<string, any>,
+  alias: string | null | undefined,
+  prefix: string | null
+): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(map)) {
+    const ck = canonicalProjectOverrideKey(k, alias);
+    const wk = prefix && ck.startsWith(prefix) ? `local::${ck.slice(prefix.length)}` : ck;
+    out[wk] = v;
+  }
+  return out;
+}
+
+function remoteMachineIsolatedDefaults(): Partial<KeepSettings> {
+  const defaults: Partial<KeepSettings> = {
     ...pickKeys(DEFAULT_SETTINGS, MACHINE_SCOPED_KEYS),
     worktreeCleanup: { ...DEFAULT_WORKTREE_CLEANUP },
-    projectCleanupOverrides: {},
     projectsBaseDir: "",
     worktreeBaseDir: "",
     scratchBaseDir: "",
   };
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) defaults[key] = {};
+  return defaults;
 }
 
 export function getMachineSettings(
   machine: string | null | undefined = null,
   rawSettings: KeepSettings | null = null
-): KeepSettings {
+): ResolvedKeepSettings {
   const s = rawSettings ? mergeSettings(rawSettings) : getSettings();
   const mk = normalizeMachineKey(machine);
   if (mk === "local") return s;
   const peerEff = !rawSettings ? (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk] : null;
   const ov = s.machineSettings?.[mk];
   const defaults = remoteMachineIsolatedDefaults();
-  const baseRemote: KeepSettings = {
+  const baseRemote: ResolvedKeepSettings = {
     ...s,
     ...defaults,
     ...(peerEff && typeof peerEff === "object" ? pickKeys(peerEff, MACHINE_SCOPED_KEYS) : {}),
@@ -1542,8 +1565,9 @@ export function getMachineSettings(
   if (peerEff?.worktreeCleanup && typeof peerEff.worktreeCleanup === "object") {
     baseRemote.worktreeCleanup = { ...DEFAULT_WORKTREE_CLEANUP, ...peerEff.worktreeCleanup };
   }
-  if (peerEff?.projectCleanupOverrides && typeof peerEff.projectCleanupOverrides === "object") {
-    baseRemote.projectCleanupOverrides = { ...peerEff.projectCleanupOverrides };
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+    const map = peerEff?.[key];
+    if (map && typeof map === "object") baseRemote[key] = { ...map };
   }
   if (peerEff) {
     const confirmed = (shared("keep.settings") as KeepSettings | null)?.machineSettings?.[mk];
@@ -1552,12 +1576,13 @@ export function getMachineSettings(
     }
   }
   if (!ov || typeof ov !== "object") return baseRemote;
-  const merged: KeepSettings = { ...baseRemote, ...pickKeys(ov, MACHINE_SCOPED_KEYS) };
+  const merged: ResolvedKeepSettings = { ...baseRemote, ...pickKeys(ov, MACHINE_SCOPED_KEYS) };
   if (ov.worktreeCleanup && typeof ov.worktreeCleanup === "object") {
     merged.worktreeCleanup = { ...baseRemote.worktreeCleanup, ...ov.worktreeCleanup };
   }
-  if (ov.projectCleanupOverrides && typeof ov.projectCleanupOverrides === "object") {
-    merged.projectCleanupOverrides = { ...ov.projectCleanupOverrides };
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+    const map = ov[key];
+    if (map && typeof map === "object") merged[key] = { ...map };
   }
   return merged;
 }
@@ -1578,7 +1603,7 @@ export function hasMachineOverride(
   return ov[key] !== undefined;
 }
 
-export function getSettings(): KeepSettings {
+export function getSettings(): ResolvedKeepSettings {
   const settings = mergeSettings(shared("keep.settings"));
   // The outbox is the optimistic layer; removing an intent reveals the confirmed settings below it.
   for (const entry of readRpcOutbox()) {
@@ -1586,32 +1611,29 @@ export function getSettings(): KeepSettings {
     const machine = outboxMachine(entry);
     if (machine === undefined) continue;
     if (entry.method === "settings.update") {
+      const mk = normalizeMachineKey(machine);
       const patch = entry.params.patch;
-      if (machine) {
-        const mk = normalizeMachineKey(machine);
-        const values =
-          patch?.projectOrder || patch?.projectCleanupOverrides ? aliasProjectKeysInSettingsObj(patch, mk) : patch;
-        settings.machineSettings[mk] ??= {};
-        const overrides = settings.machineSettings[mk];
-        const peerMap = (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk]
-          ?.projectCleanupOverrides;
-        const prevMap = overrides.projectCleanupOverrides ?? peerMap;
-        for (const key of MACHINE_SCOPED_KEYS) {
-          if (values?.[key] !== undefined) overrides[key] = values[key];
-        }
-        // A project edit carries only its own projects; it lands on whatever the layers below hold.
-        if (entry.projectOverrideDelta) {
-          overrides.projectCleanupOverrides = mergeProjectCleanupOverridesMap(prevMap, entry.projectOverrideDelta, mk);
-        }
-      } else {
-        const prevMap = settings.projectCleanupOverrides;
-        Object.assign(settings, pickKeys(patch, SYNCED_SETTINGS_KEYS));
-        if (entry.projectOverrideDelta) {
-          settings.projectCleanupOverrides = mergeProjectCleanupOverridesMap(
-            prevMap,
-            entry.projectOverrideDelta,
-            "local"
-          );
+      const deltas = entry.projectOverrideDeltas;
+      const values =
+        machine && (patch?.projectOrder || PROJECT_OVERRIDE_MAP_KEYS.some((key) => patch?.[key]))
+          ? aliasProjectKeysInSettingsObj(patch, mk)
+          : patch;
+      if (machine && !settings.machineSettings[mk]) settings.machineSettings[mk] = {};
+      const target = machine ? settings.machineSettings[mk] : settings;
+      const peer =
+        machine && deltas ? (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk] : null;
+      // Apply only the edited projects to the current base, not the captured preview.
+      for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+        const delta = deltas?.[key];
+        if (delta) target[key] = mergeProjectOverrideMap(key, target[key] ?? peer?.[key], delta, mk);
+      }
+      for (const [key, value] of Object.entries(values || {})) {
+        if (
+          value !== undefined &&
+          (!deltas || !Object.hasOwn(deltas, key)) &&
+          (machine ? MACHINE_SCOPED_KEYS.includes(key) : SYNCED_SETTINGS_KEYS.has(key))
+        ) {
+          target[key] = value;
         }
       }
     } else {
@@ -1624,7 +1646,7 @@ export function getSettings(): KeepSettings {
         if (!Object.keys(overrides).length) delete settings.machineSettings[mk];
       } else {
         for (const key of keys) {
-          if (SYNCED_SETTINGS_KEYS.has(key)) settings[key] = DEFAULT_SETTINGS[key];
+          if (SYNCED_SETTINGS_KEYS.has(key)) settings[key] = cloneMachineSettingDefault(key);
         }
       }
     }
@@ -1800,7 +1822,8 @@ export function projectCleanupFieldPatch(fields: Record<string, any>): Record<st
   return { $fields: { ...fields } };
 }
 
-function mergeProjectCleanupOverridesMap(
+function mergeProjectOverrideMap(
+  key: ProjectOverrideMapKey,
   curMap: Record<string, any> | null | undefined,
   patchMap: Record<string, any> | null | undefined,
   machineHint = "local"
@@ -1818,7 +1841,7 @@ function mergeProjectCleanupOverridesMap(
     if (!ck) continue;
     if (!v || typeof v !== "object" || (v.mode === "inherit" && Object.keys(v).length <= 1)) {
       delete out[ck];
-    } else if (v.$fields && typeof v.$fields === "object") {
+    } else if (key === "projectCleanupOverrides" && v.$fields && typeof v.$fields === "object") {
       const prev = out[ck];
       if (prev?.mode === "custom") out[ck] = { ...prev, ...v.$fields, mode: "custom" };
     } else {
@@ -1828,29 +1851,38 @@ function mergeProjectCleanupOverridesMap(
   return out;
 }
 
+function captureProjectOverrideDeltas(patch: Partial<KeepSettings>): ProjectOverrideDeltas | undefined {
+  let deltas: ProjectOverrideDeltas | undefined;
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+    if (patch[key]) {
+      deltas ??= {};
+      deltas[key] = { ...patch[key] };
+    }
+  }
+  return deltas;
+}
+
 export function updateSettings(patch: Partial<KeepSettings>): KeepSettings {
   const cur = getSettings();
-  const next = mergeSettings({
+  const projectOverrideDeltas = captureProjectOverrideDeltas(patch);
+  const preview: KeepSettings = {
     ...cur,
     ...patch,
     worktreeCleanup: patch.worktreeCleanup ? { ...cur.worktreeCleanup, ...patch.worktreeCleanup } : cur.worktreeCleanup,
-    projectCleanupOverrides: patch.projectCleanupOverrides
-      ? mergeProjectCleanupOverridesMap(cur.projectCleanupOverrides, patch.projectCleanupOverrides, "local")
-      : cur.projectCleanupOverrides,
     machineSettings: patch.machineSettings !== undefined ? patch.machineSettings : cur.machineSettings,
-  });
+  };
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+    const delta = projectOverrideDeltas?.[key];
+    preview[key] = delta ? mergeProjectOverrideMap(key, cur[key], delta) : cur[key];
+  }
+  const next = mergeSettings(preview);
 
   const localPatch: Record<string, any> = {};
   const syncedPatch: Record<string, any> = {};
   for (const [k, v] of Object.entries(patch || {})) {
     if (v === undefined) continue;
     if (SYNCED_SETTINGS_KEYS.has(k)) {
-      syncedPatch[k] =
-        k === "worktreeCleanup"
-          ? next.worktreeCleanup
-          : k === "projectCleanupOverrides"
-            ? next.projectCleanupOverrides
-            : v;
+      syncedPatch[k] = k === "worktreeCleanup" || PROJECT_OVERRIDE_MAP_KEYS.some((key) => key === k) ? next[k] : v;
     } else {
       localPatch[k] = next[k];
     }
@@ -1864,7 +1896,7 @@ export function updateSettings(patch: Partial<KeepSettings>): KeepSettings {
     enqueueDaemonMutation({
       method: "settings.update",
       params: { patch: syncedPatch },
-      projectOverrideDelta: patch.projectCleanupOverrides ? { ...patch.projectCleanupOverrides } : null,
+      projectOverrideDeltas,
     });
     return getSettings();
   }
@@ -1872,10 +1904,8 @@ export function updateSettings(patch: Partial<KeepSettings>): KeepSettings {
 }
 
 export function resetSettingKey(key: string): KeepSettings {
-  if (key === "worktreeCleanup") return updateSettings({ worktreeCleanup: { ...DEFAULT_WORKTREE_CLEANUP } });
-  if (key === "projectCleanupOverrides") return updateSettings({ projectCleanupOverrides: {} });
   if (key === "snoozePresets") return updateSettings({ snoozePresets: DEFAULT_SNOOZE_PRESETS.map((p) => ({ ...p })) });
-  return updateSettings({ [key]: DEFAULT_SETTINGS[key] });
+  return updateSettings({ [key]: cloneMachineSettingDefault(key) });
 }
 
 export function updateMachineSettings(
@@ -1891,29 +1921,29 @@ export function updateMachineSettings(
   const cur = getSettings();
   const prevEff = getMachineSettings(mk);
   const prevOv = cur.machineSettings?.[mk] || {};
-  const nextOv: Record<string, any> = { ...prevOv, ...patch };
+  const projectOverrideDeltas = captureProjectOverrideDeltas(patch);
+  const wireSource: Partial<KeepSettings> = { ...patch };
   if (patch.worktreeCleanup) {
-    nextOv.worktreeCleanup = { ...(prevOv.worktreeCleanup || prevEff.worktreeCleanup), ...patch.worktreeCleanup };
+    wireSource.worktreeCleanup = { ...(prevOv.worktreeCleanup || prevEff.worktreeCleanup), ...patch.worktreeCleanup };
   }
-  if (patch.projectCleanupOverrides) {
-    nextOv.projectCleanupOverrides = mergeProjectCleanupOverridesMap(
-      prevOv.projectCleanupOverrides || prevEff.projectCleanupOverrides,
-      patch.projectCleanupOverrides,
-      mk
-    );
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+    const delta = projectOverrideDeltas?.[key];
+    if (delta) wireSource[key] = mergeProjectOverrideMap(key, prevOv[key] || prevEff[key], delta, mk);
   }
-  const wireSource = {
-    ...patch,
-    ...(patch.worktreeCleanup ? { worktreeCleanup: nextOv.worktreeCleanup } : {}),
-    ...(patch.projectCleanupOverrides ? { projectCleanupOverrides: nextOv.projectCleanupOverrides } : {}),
-  };
   const wirePatch = wireProjectKeysInSettingsObj(wireSource, mk);
   enqueueDaemonMutation({
     method: "settings.update",
     params: { ...toRpcTargetParams(mk), patch: wirePatch },
-    projectOverrideDelta: patch.projectCleanupOverrides ? { ...patch.projectCleanupOverrides } : null,
+    projectOverrideDeltas,
   });
   return getSettings();
+}
+
+function cloneMachineSettingDefault(key: string): unknown {
+  if (key === "worktreeCleanup") return { ...DEFAULT_WORKTREE_CLEANUP };
+  if (PROJECT_OVERRIDE_MAP_KEYS.some((mapKey) => mapKey === key)) return {};
+  if (key === "projectOrder") return [];
+  return DEFAULT_SETTINGS[key];
 }
 
 export function resetMachineSettings(
@@ -1921,19 +1951,13 @@ export function resetMachineSettings(
   key: string | null = null
 ): KeepSettings {
   const mk = normalizeMachineKey(machine);
-  const cloneDefault = (k: string): any => {
-    if (k === "worktreeCleanup") return { ...DEFAULT_WORKTREE_CLEANUP };
-    if (k === "projectCleanupOverrides") return {};
-    if (k === "projectOrder") return [];
-    return DEFAULT_SETTINGS[k];
-  };
   if (mk === "local") {
     const patch: Record<string, any> = {};
     if (key) {
-      patch[key] = cloneDefault(key);
+      patch[key] = cloneMachineSettingDefault(key);
     } else {
       for (const k of MACHINE_SCOPED_KEYS) {
-        patch[k] = cloneDefault(k);
+        patch[k] = cloneMachineSettingDefault(k);
       }
     }
     const next = updateSettings(patch);
@@ -2613,8 +2637,8 @@ interface OutboxEntry {
   phase?: "handed-off" | "sent-unknown";
   owner?: string | null;
   settingsCheckUntil?: number;
-  /** settings.update project edits: only the edited projects, composed onto confirmed settings at send time. */
-  projectOverrideDelta?: Record<string, any>;
+  /** Project edits keyed by setting, composed onto confirmed settings at send time. */
+  projectOverrideDeltas?: ProjectOverrideDeltas;
 }
 
 function readRpcOutbox(): OutboxEntry[] {
@@ -2631,7 +2655,7 @@ function enqueueDaemonMutation({
   projectPatch = null,
   projectRemove = false,
   dedupeKey = null,
-  projectOverrideDelta = null,
+  projectOverrideDeltas,
 }: {
   method: string;
   params?: Record<string, any>;
@@ -2641,7 +2665,7 @@ function enqueueDaemonMutation({
   projectPatch?: Record<string, any> | null;
   projectRemove?: boolean;
   dedupeKey?: string | null;
-  projectOverrideDelta?: Record<string, any> | null;
+  projectOverrideDeltas?: ProjectOverrideDeltas;
 }): OutboxEntry | null {
   if (typeof checking === "function" && checking()) return null;
   if (!method) return null;
@@ -2659,7 +2683,7 @@ function enqueueDaemonMutation({
     projectPatch,
     projectRemove: Boolean(projectRemove),
     dedupeKey,
-    ...(projectOverrideDelta ? { projectOverrideDelta } : {}),
+    ...(projectOverrideDeltas ? { projectOverrideDeltas } : {}),
   };
   next.push(entry);
   if (next.length > OUTBOX_MAX_ENTRIES) {
@@ -3005,29 +3029,28 @@ function rpcDeliveryUnknown(err: MutationRpcError | null): boolean {
  */
 function composeProjectOverrideEntry(entry: OutboxEntry): OutboxEntry | null {
   const machine = outboxMachine(entry);
-  if (machine === undefined || !entry.projectOverrideDelta) return entry;
-  const mk = machine === null ? "local" : normalizeMachineKey(machine);
-  const confirmedSettings = mergeSettings(shared("keep.settings"));
-  const base =
-    machine === null
-      ? confirmedSettings.projectCleanupOverrides
-      : (confirmedSettings.machineSettings?.[mk]?.projectCleanupOverrides ??
-        (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk]?.projectCleanupOverrides);
-  const merged = mergeProjectCleanupOverridesMap(base, entry.projectOverrideDelta, mk);
-  const { projectCleanupOverrides: _captured, ...rest } = entry.params.patch || {};
-  let patch: Record<string, any>;
-  if (JSON.stringify(merged) === JSON.stringify(mergeProjectCleanupOverridesMap(base, null, mk))) {
-    if (Object.keys(rest).length === 0) {
-      removeOutboxEntryById(entry.id);
-      return null;
+  const deltas = entry.projectOverrideDeltas;
+  if (machine === undefined || !deltas) return entry;
+  const mk = normalizeMachineKey(machine);
+  const prefix = machine ? `${mk}::` : null;
+  const confirmed = mergeSettings(shared("keep.settings"));
+  const overrides = machine ? confirmed.machineSettings?.[mk] : confirmed;
+  const peer = machine ? (shared("keep.remoteMachineEffective") as Record<string, any> | null)?.[mk] : null;
+  const patch = { ...entry.params.patch };
+  for (const key of PROJECT_OVERRIDE_MAP_KEYS) {
+    const delta = deltas[key];
+    if (!delta) continue;
+    const base = overrides?.[key] ?? peer?.[key];
+    const merged = mergeProjectOverrideMap(key, base, delta, mk);
+    if (JSON.stringify(merged) === JSON.stringify(mergeProjectOverrideMap(key, base, null, mk))) {
+      delete patch[key];
+    } else {
+      patch[key] = machine ? wireProjectOverrideMap(merged, mk, prefix) : merged;
     }
-    patch = rest;
-  } else {
-    const overrides =
-      machine === null
-        ? merged
-        : wireProjectKeysInSettingsObj({ projectCleanupOverrides: merged }, mk)?.projectCleanupOverrides;
-    patch = { ...rest, projectCleanupOverrides: overrides };
+  }
+  if (!Object.keys(patch).length) {
+    removeOutboxEntryById(entry.id);
+    return null;
   }
   const composed: OutboxEntry = { ...entry, params: { ...entry.params, patch } };
   setShared(

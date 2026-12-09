@@ -4807,6 +4807,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     const targetedSnapshots = new Map();
     let fullSnapshotOverride = null;
     let syncSinceOverride = null;
+    let autoFetchPeer = null;
     host.rpcHandler = async (method, params) => {
       seenMethods.push({ method, params });
       if (method === "sync.since" && syncSinceOverride) return syncSinceOverride;
@@ -4876,6 +4877,22 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         const settings = { unloadSnoozedWhenIdle: true, unloadGraceSeconds: 10, ...params.patch };
         const history = settingsReplyHistory ? { history: settingsReplyHistory } : {};
         return { seq: settingsAckSeq, settings, settings_overrides: settings, ...history };
+      }
+      if (autoFetchPeer && params.machine === "gpu-remote") {
+        const peer = autoFetchPeer;
+        if (method === "settings.update") {
+          if (params.patch.gitAutoFetchMinutes !== undefined && !peer.releaseIntervalUpdate) {
+            await new Promise((resolve) => {
+              peer.releaseIntervalUpdate = resolve;
+            });
+          }
+          Object.assign(peer.settings, params.patch);
+        } else if (method === "settings.reset_machine") {
+          delete peer.settings[params.key];
+        }
+        if (method === "settings.update" || method === "settings.reset_machine") {
+          return { seq: ++peer.seq, settings: peer.settings, settings_overrides: peer.settings };
+        }
       }
       if (method === "settings.update" && failMode === "project_override_admission") {
         return { seq: settingsAckSeq + 2, settings: params.patch, settings_overrides: params.patch };
@@ -5027,7 +5044,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     // a replay would carry intent captured at the click (the children a Stop & settle confirmed, a Snooze
     // deadline, settings values, a composed override map) into a state that may have moved on.
     const overrideDelta = { "proj-k": { mode: "off" } };
-    for (const [label, method, params, threadKey, projectOverrideDelta] of [
+    for (const [label, method, params, threadKey, projectOverrideDeltas] of [
       ["Settle", "thread.settle", { tab_id: "tb-k", settled: true }, "tb-k", null],
       ["Stop & settle", "thread.settle", { tab_id: "tb-k", settled: true, cascade: "kill_children" }, "tb-k", null],
       ["Snooze", "thread.snooze", { tab_id: "tb-k", until_ms: Date.now() + 60_000 }, "tb-k", null],
@@ -5038,7 +5055,13 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
         null,
         null,
       ],
-      ["override map", "settings.update", { patch: { projectCleanupOverrides: overrideDelta } }, null, overrideDelta],
+      [
+        "override map",
+        "settings.update",
+        { patch: { projectCleanupOverrides: overrideDelta } },
+        null,
+        { projectCleanupOverrides: overrideDelta },
+      ],
     ]) {
       coreOutbox.clearToast();
       const daemon = coreOutbox.getDaemonClient();
@@ -5067,7 +5090,7 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
             projectKey: null,
             projectPatch: null,
             projectRemove: false,
-            ...(projectOverrideDelta ? { projectOverrideDelta } : {}),
+            ...(projectOverrideDeltas ? { projectOverrideDeltas } : {}),
           },
         ]);
         await coreOutbox.flushDaemonRpcOutbox();
@@ -5581,6 +5604,124 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
       0,
       "a toggle to the value already confirmed sends nothing"
     );
+
+    {
+      const machine = "gpu-remote";
+      const cleanup = "projectCleanupOverrides";
+      const fetch = "projectGitAutoFetchOverrides";
+      const interval = "gitAutoFetchMinutes";
+      const project = (alias, name) => `${alias}::/tmp/fetch-${name}`;
+      const localA = project("local", "a");
+      const localB = project("local", "b");
+      const localC = project("local", "c");
+      const remoteA = project(machine, "a");
+      const remoteB = project(machine, "b");
+      const remoteC = project(machine, "c");
+      const off = { mode: "off" };
+      const fetchRule = { mode: "custom", minutes: 45 };
+      const peer = { seq: settingsAckSeq + 2, settings: {}, releaseIntervalUpdate: null };
+      autoFetchPeer = peer;
+      const pushPeerSnapshot = (patch) => {
+        Object.assign(peer.settings, patch);
+        host._activeWsPush?.({
+          type: "event",
+          event: "state.snapshot",
+          core_id: "rem-gpu",
+          data: {
+            snapshot: {
+              ...settingsSnapshot.snapshot,
+              head_seq: ++peer.seq,
+              settings: peer.settings,
+              settings_overrides: peer.settings,
+            },
+          },
+        });
+      };
+      const remoteMap = (key) => JSON.parse(JSON.stringify(coreOutbox.getMachineSettings(machine)[key]));
+
+      // A fetch-only settings event is aliased to the peer, never installed locally.
+      peer.settings[fetch] = { [localA]: fetchRule, [localB]: off };
+      host._activeWsPush?.({
+        type: "event",
+        event: "state.patch",
+        core_id: "rem-gpu",
+        seq: ++peer.seq,
+        data: { machine, kind: "update_settings", payload: peer.settings },
+      });
+      await nextTurn();
+      assert.deepEqual(remoteMap(fetch), { [remoteA]: fetchRule, [remoteB]: off });
+      assert.deepEqual(Object.keys(coreOutbox.getSettings()[fetch]), []);
+      assert.equal(coreOutbox.getSettings()[interval], 15);
+
+      // Use snapshots for the rebase so it does not depend on the live patch coalescing timer.
+      pushPeerSnapshot({ [cleanup]: { [localA]: off, [localB]: customRule } });
+      await nextTurn();
+      coreOutbox.updateMachineSettings(machine, { [interval]: 25 });
+      await nextTurn();
+      assert.equal(typeof peer.releaseIntervalUpdate, "function");
+      seenMethods.length = 0;
+      coreOutbox.updateMachineSettings(machine, { [cleanup]: { [remoteA]: customRule } });
+      coreOutbox.updateMachineSettings(machine, { [fetch]: { [remoteA]: off } });
+      pushPeerSnapshot({
+        [cleanup]: { ...peer.settings[cleanup], [localC]: off },
+        [fetch]: { ...peer.settings[fetch], [localC]: fetchRule },
+      });
+      await nextTurn();
+      const expectedCleanup = { [remoteA]: customRule, [remoteB]: customRule, [remoteC]: off };
+      const expectedFetch = { [remoteA]: off, [remoteB]: off, [remoteC]: fetchRule };
+      assert.deepEqual(remoteMap(cleanup), expectedCleanup, "optimistic cleanup uses the latest cleanup map");
+      assert.deepEqual(remoteMap(fetch), expectedFetch, "custom-to-off replaces the entry, including minutes");
+
+      peer.releaseIntervalUpdate();
+      await nextTurn();
+      const peerWrites = seenMethods.filter(({ method }) => method === "settings.update");
+      assert.deepEqual(
+        peerWrites.map(({ params }) => params.patch),
+        [
+          { [cleanup]: { [localA]: customRule, [localB]: customRule, [localC]: off } },
+          { [fetch]: { [localA]: off, [localB]: off, [localC]: fetchRule } },
+        ],
+        "queued cleanup and fetch writes rebase independently and use local:: on the wire"
+      );
+      assert.deepEqual(remoteMap(cleanup), expectedCleanup);
+      assert.deepEqual(remoteMap(fetch), expectedFetch);
+      assert.deepEqual(Object.keys(coreOutbox.getSettings()[fetch]), []);
+      assert.equal(coreOutbox.getSettings()[interval], 15);
+
+      coreOutbox.updateMachineSettings(machine, { [fetch]: { [remoteA]: null, [remoteB]: { mode: "inherit" } } });
+      await nextTurn();
+      assert.deepEqual(remoteMap(fetch), { [remoteC]: fetchRule }, "null and inherit remove only their fetch entries");
+
+      coreOutbox.resetMachineSettings(machine, interval);
+      assert.equal(coreOutbox.getMachineSettings(machine)[interval], 15);
+      await nextTurn();
+      assert.equal(coreOutbox.hasMachineOverride(machine, interval), false);
+      assert.deepEqual(remoteMap(fetch), { [remoteC]: fetchRule }, "resetting the interval keeps project fetch rules");
+      assert.deepEqual(remoteMap(cleanup), expectedCleanup);
+
+      coreOutbox.updateMachineSettings(machine, { [interval]: 25 });
+      await nextTurn();
+      coreOutbox.resetMachineSettings(machine, fetch);
+      assert.deepEqual(remoteMap(fetch), {});
+      await nextTurn();
+      assert.equal(coreOutbox.hasMachineOverride(machine, fetch), false);
+      assert.equal(coreOutbox.getMachineSettings(machine)[interval], 25, "resetting the map keeps the interval");
+      assert.deepEqual(remoteMap(cleanup), expectedCleanup, "resetting a fetch key never resets cleanup");
+      autoFetchPeer = null;
+
+      for (const key of coreOutbox.PROJECT_OVERRIDE_MAP_KEYS) {
+        const defaults = coreOutbox.DEFAULT_SETTINGS[key];
+        assert.notStrictEqual(coreOutbox.getSettings()[key], defaults);
+        assert.notStrictEqual(coreOutbox.getMachineSettings(null, coreOutbox.DEFAULT_SETTINGS)[key], defaults);
+        assert.notStrictEqual(coreOutbox.getMachineSettings("unconfigured-peer")[key], defaults);
+        coreOutbox.resetMachineSettings(null, key);
+        const reset = coreOutbox.getSettings()[key];
+        assert.deepEqual(Object.keys(reset), [], "the optimistic reset exposes an empty override map");
+        assert.notStrictEqual(reset, defaults, "a reset never exposes the default map by reference");
+      }
+      await nextTurn();
+    }
+
     // A restarted peer (store restored) disconnects first, which clears its ACK; the resync
     // snapshot then sets the new baseline below the old ACK.
     host._activeWsPush?.({

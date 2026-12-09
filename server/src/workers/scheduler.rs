@@ -1511,6 +1511,11 @@ pub fn spawn_background_loop(
         Arc::clone(&git_pr),
         shutdown.clone(),
     );
+    super::auto_fetch::spawn_auto_fetch_loop(
+        Arc::clone(&store),
+        Arc::clone(&core_client),
+        shutdown.clone(),
+    );
     spawn_orphan_cleanup_loop(
         Arc::clone(&store),
         Arc::clone(&core_client),

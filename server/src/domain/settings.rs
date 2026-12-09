@@ -3,7 +3,7 @@ use crate::domain::DomainError;
 use serde_json::{json, Map, Value};
 use std::path::{Component, Path, PathBuf};
 
-/// Authoritative list of the 17 settings keys synchronized through SQLite (`machine_settings`).
+/// Authoritative list of the 19 settings keys synchronized through SQLite (`machine_settings`).
 pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
     "sidebarAutoSettleOnMerge",
     "sidebarAutoSettleAfterDays",
@@ -11,6 +11,8 @@ pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
     "snoozePresets",
     "worktreeCleanup",
     "projectCleanupOverrides",
+    "gitAutoFetchMinutes",
+    "projectGitAutoFetchOverrides",
     "settledThreadCleanupAction",
     "unloadSettledWhenIdle",
     "unloadGraceSeconds",
@@ -23,6 +25,9 @@ pub const SYNCED_SETTINGS_KEYS: &[&str] = &[
     "worktreeBaseDir",
     "scratchBaseDir",
 ];
+
+pub const PROJECT_OVERRIDE_MAP_KEYS: &[&str] =
+    &["projectCleanupOverrides", "projectGitAutoFetchOverrides"];
 
 pub const VALID_SETTLED_CLEANUP_ACTIONS: &[&str] =
     &["delete_thread", "archive_thread", "worktree_only"];
@@ -113,6 +118,7 @@ pub fn validate_settings_patch(
             "sidebarAutoSettleAfterDays" => expect_opt_i64_range(key, val, 0, 3650)?,
             "unloadGraceSeconds" => expect_i64_range(key, val, 0, 86_400)?,
             "prPollSeconds" => expect_i64_range(key, val, 5, 86_400)?,
+            "gitAutoFetchMinutes" => expect_i64_range(key, val, 0, 1440)?,
             "workingHysteresisMs" => expect_i64_range(key, val, 0, 120_000)?,
             "projectsBaseDir" | "worktreeBaseDir" | "scratchBaseDir" => expect_string(key, val)?,
             "settledThreadCleanupAction" => expect_enum(key, val, VALID_SETTLED_CLEANUP_ACTIONS)?,
@@ -120,6 +126,9 @@ pub fn validate_settings_patch(
             "snoozePresets" => validate_snooze_presets(val)?,
             "worktreeCleanup" => Value::Object(validate_worktree_cleanup_rule(val, false)?),
             "projectCleanupOverrides" => Value::Object(validate_project_cleanup_overrides(val)?),
+            "projectGitAutoFetchOverrides" => {
+                Value::Object(validate_project_auto_fetch_overrides(val)?)
+            }
             _ => unreachable!(),
         };
         out.insert(key.clone(), clean);
@@ -146,6 +155,7 @@ pub fn normalize_stored_setting_entry(key: &str, val: Value) -> Option<Value> {
         },
         "unloadGraceSeconds" => Some(json!(val.as_i64().unwrap_or(10).clamp(0, 86_400))),
         "prPollSeconds" => Some(json!(val.as_i64().unwrap_or(60).clamp(5, 86_400))),
+        "gitAutoFetchMinutes" => Some(json!(val.as_i64().unwrap_or(15).clamp(0, 1440))),
         "workingHysteresisMs" => Some(json!(val.as_i64().unwrap_or(2000).clamp(0, 120_000))),
         "projectsBaseDir" | "worktreeBaseDir" | "scratchBaseDir" => {
             Some(Value::String(val.as_str().unwrap_or("").trim().to_string()))
@@ -173,6 +183,9 @@ pub fn normalize_stored_setting_entry(key: &str, val: Value) -> Option<Value> {
         "projectCleanupOverrides" => Some(Value::Object(normalize_project_overrides_map(
             val.as_object(),
         ))),
+        "projectGitAutoFetchOverrides" => Some(Value::Object(
+            normalize_project_auto_fetch_overrides_map(val),
+        )),
         _ => None,
     }
 }
@@ -367,6 +380,55 @@ fn validate_project_cleanup_overrides(val: &Value) -> Result<Map<String, Value>,
     Ok(out)
 }
 
+fn validate_project_auto_fetch_override(rule: &Value) -> Result<Option<&Value>, DomainError> {
+    if rule.is_null() {
+        return Ok(None);
+    }
+    let obj = rule.as_object().ok_or_else(|| {
+        DomainError::InvalidInput("projectGitAutoFetchOverrides rule must be an object".into())
+    })?;
+    for key in obj.keys() {
+        if key != "mode" && key != "minutes" {
+            return Err(DomainError::InvalidInput(format!(
+                "Unknown projectGitAutoFetchOverrides key: {key}"
+            )));
+        }
+    }
+    match (obj.get("mode").and_then(Value::as_str), obj.get("minutes")) {
+        (Some("inherit"), None) => Ok(None),
+        (Some("off"), None) => Ok(Some(rule)),
+        (Some("custom"), Some(minutes)) => {
+            expect_i64_range("projectGitAutoFetchOverrides.minutes", minutes, 1, 1440)?;
+            Ok(Some(rule))
+        }
+        (Some("custom"), None) => Err(DomainError::InvalidInput(
+            "projectGitAutoFetchOverrides.minutes is required in custom mode".into(),
+        )),
+        (Some("inherit" | "off"), Some(_)) => Err(DomainError::InvalidInput(
+            "projectGitAutoFetchOverrides.minutes is only allowed in custom mode".into(),
+        )),
+        _ => Err(DomainError::InvalidInput(
+            "projectGitAutoFetchOverrides.mode must be inherit, off, or custom".into(),
+        )),
+    }
+}
+
+fn validate_project_auto_fetch_overrides(val: &Value) -> Result<Map<String, Value>, DomainError> {
+    let obj = val.as_object().ok_or_else(|| {
+        DomainError::InvalidInput("projectGitAutoFetchOverrides must be an object".into())
+    })?;
+    let mut out = Map::new();
+    for (raw_key, rule) in obj {
+        let key = normalize_override_key(raw_key).ok_or_else(|| {
+            DomainError::InvalidInput("projectGitAutoFetchOverrides key must be non-empty".into())
+        })?;
+        if let Some(rule) = validate_project_auto_fetch_override(rule)? {
+            out.insert(key, rule.clone());
+        }
+    }
+    Ok(out)
+}
+
 fn normalize_worktree_cleanup_map(
     raw: Option<&Map<String, Value>>,
     is_project_override: bool,
@@ -437,6 +499,18 @@ fn normalize_project_overrides_map(raw: Option<&Map<String, Value>>) -> Map<Stri
         }
     }
     out
+}
+
+fn normalize_project_auto_fetch_overrides_map(raw: Value) -> Map<String, Value> {
+    let Value::Object(map) = raw else {
+        return Map::new();
+    };
+    map.into_iter()
+        .filter_map(|(key, rule)| {
+            validate_project_auto_fetch_override(&rule).ok()??;
+            Some((normalize_override_key(&key)?, rule))
+        })
+        .collect()
 }
 
 /// Resolves the main repository root directory from a worktree's `root` and `git_common_dir`.
@@ -537,6 +611,48 @@ pub fn normalized_global_cleanup_rule(settings: &Map<String, Value>) -> Value {
     ))
 }
 
+/// Returns the per-project override entry matching any candidate folder (same key matching as cleanup).
+pub fn find_project_override<'a>(
+    ov_map: &'a Map<String, Value>,
+    candidates: &[&str],
+) -> Option<&'a Value> {
+    if ov_map.is_empty() {
+        return None;
+    }
+    for &raw in candidates {
+        let canon = canonical_folder_key(raw);
+        if let Some(c) = canon.as_deref() {
+            if let Some(rule) = ov_map.get(&format!("local::{c}")).or_else(|| ov_map.get(c)) {
+                return Some(rule);
+            }
+        }
+        let norm = normalize_folder(raw);
+        if !norm.is_empty() && canon.as_deref() != Some(norm.as_str()) {
+            if let Some(rule) = ov_map
+                .get(&format!("local::{norm}"))
+                .or_else(|| ov_map.get(&norm))
+            {
+                return Some(rule);
+            }
+        }
+        if !raw.is_empty() {
+            if let Some(rule) = ov_map.get(raw) {
+                return Some(rule);
+            }
+        }
+        // Stored keys may use a symlink or an unnormalized path.
+        if let Some(c) = canon.as_deref() {
+            if let Some(rule) = ov_map.iter().find_map(|(key, rule)| {
+                let path = key.strip_prefix("local::").unwrap_or(key);
+                (canonical_folder_key(path).as_deref() == Some(c)).then_some(rule)
+            }) {
+                return Some(rule);
+            }
+        }
+    }
+    None
+}
+
 pub fn resolve_project_cleanup_rule(
     global_rule: &Value,
     settings: &Map<String, Value>,
@@ -546,52 +662,11 @@ pub fn resolve_project_cleanup_rule(
         global_rule.as_object(),
         false,
     ));
-    let Some(ov_map) = settings
+    let Some(ov) = settings
         .get("projectCleanupOverrides")
-        .and_then(|v| v.as_object())
+        .and_then(Value::as_object)
+        .and_then(|ov_map| find_project_override(ov_map, candidates))
     else {
-        return safe_global;
-    };
-    let mut matched: Option<&Value> = None;
-    for raw in candidates {
-        let norm = normalize_folder(raw);
-        let canon = canonical_folder_key(raw);
-        let mut keys_to_try: Vec<String> = Vec::new();
-        if let Some(ref c) = canon {
-            keys_to_try.push(format!("local::{}", c));
-            keys_to_try.push(c.clone());
-        }
-        if !norm.is_empty() {
-            keys_to_try.push(format!("local::{}", norm));
-            keys_to_try.push(norm);
-        }
-        if !raw.is_empty() {
-            keys_to_try.push((*raw).to_string());
-        }
-        for key in keys_to_try {
-            if let Some(v) = ov_map.get(&key) {
-                matched = Some(v);
-                break;
-            }
-        }
-        if matched.is_some() {
-            break;
-        }
-        // Fallback: canonicalize keys in ov_map in case stored key used a symlink or unnormalized form.
-        if let Some(ref c) = canon {
-            for (ok, ov_val) in ov_map {
-                let raw_path = ok.strip_prefix("local::").unwrap_or(ok);
-                if canonical_folder_key(raw_path).as_deref() == Some(c.as_str()) {
-                    matched = Some(ov_val);
-                    break;
-                }
-            }
-            if matched.is_some() {
-                break;
-            }
-        }
-    }
-    let Some(ov) = matched else {
         return safe_global;
     };
     match ov.get("mode").and_then(|v| v.as_str()) {
@@ -600,6 +675,29 @@ pub fn resolve_project_cleanup_rule(
         Some("inherit") | None => safe_global,
         _ => Value::Object(off_worktree_cleanup_defaults()),
     }
+}
+
+/// Effective auto-fetch interval in minutes for a project folder; None = disabled.
+pub fn resolve_project_auto_fetch_minutes(
+    settings: &Map<String, Value>,
+    candidates: &[&str],
+) -> Option<u64> {
+    if let Some(ov) = settings
+        .get("projectGitAutoFetchOverrides")
+        .and_then(Value::as_object)
+        .and_then(|ov_map| find_project_override(ov_map, candidates))
+    {
+        match ov.get("mode").and_then(Value::as_str) {
+            Some("off") => return None,
+            Some("custom") => return ov.get("minutes").and_then(Value::as_u64),
+            _ => {}
+        }
+    }
+    let minutes = settings
+        .get("gitAutoFetchMinutes")
+        .and_then(Value::as_u64)
+        .unwrap_or(15);
+    (minutes != 0).then_some(minutes)
 }
 
 pub fn any_cleanup_rule_active(settings: &Map<String, Value>) -> bool {
@@ -629,7 +727,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn validates_all_17_keys_and_rejects_unknown_or_bad_values() {
+    fn validates_known_settings_and_rejects_unknown_or_bad_values() {
         let mut ok_patch = Map::new();
         ok_patch.insert("unloadGraceSeconds".into(), json!(15));
         ok_patch.insert("prPollSeconds".into(), json!(10));
@@ -669,6 +767,135 @@ mod tests {
             validate_settings_patch(&bad_poll),
             Err(DomainError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn validates_git_auto_fetch_settings() {
+        for val in [json!(0), json!(15), json!(1440)] {
+            let patch = json!({ "gitAutoFetchMinutes": val });
+            assert_eq!(
+                validate_settings_patch(patch.as_object().unwrap()).unwrap(),
+                *patch.as_object().unwrap()
+            );
+        }
+        for val in [json!(-1), json!(1441), json!(1.5), json!("15"), Value::Null] {
+            let patch = json!({ "gitAutoFetchMinutes": val });
+            assert!(matches!(
+                validate_settings_patch(patch.as_object().unwrap()),
+                Err(DomainError::InvalidInput(_))
+            ));
+        }
+        let patch = json!({
+            "projectGitAutoFetchOverrides": {
+                "local::/worktrees-example/null": null,
+                "local::/worktrees-example/inherit": { "mode": "inherit" },
+                "local::/worktrees-example/off/": { "mode": "off" },
+                "local::/worktrees-example/minimum": { "mode": "custom", "minutes": 1 },
+                "/worktrees-example/maximum": { "mode": "custom", "minutes": 1440 }
+            }
+        });
+        let clean = validate_settings_patch(patch.as_object().unwrap()).unwrap();
+        assert_eq!(
+            clean["projectGitAutoFetchOverrides"],
+            json!({
+                "local::/worktrees-example/off": { "mode": "off" },
+                "local::/worktrees-example/minimum": { "mode": "custom", "minutes": 1 },
+                "/worktrees-example/maximum": { "mode": "custom", "minutes": 1440 }
+            })
+        );
+        for invalid_map in [
+            Value::Null,
+            json!([]),
+            json!({ " ": { "mode": "off" } }),
+            json!({ "local::": { "mode": "off" } }),
+        ] {
+            let patch = json!({ "projectGitAutoFetchOverrides": invalid_map });
+            assert!(matches!(
+                validate_settings_patch(patch.as_object().unwrap()),
+                Err(DomainError::InvalidInput(_))
+            ));
+        }
+        for invalid_rule in [
+            json!("off"),
+            json!({}),
+            json!({ "mode": "unknown" }),
+            json!({ "mode": "inherit", "extra": true }),
+            json!({ "mode": "inherit", "minutes": 5 }),
+            json!({ "mode": "off", "minutes": 5 }),
+            json!({ "mode": "custom" }),
+            json!({ "mode": "custom", "minutes": 0 }),
+            json!({ "mode": "custom", "minutes": 1441 }),
+            json!({ "mode": "custom", "minutes": 1.5 }),
+            json!({ "mode": "custom", "minutes": "5" }),
+        ] {
+            let patch = json!({
+                "projectGitAutoFetchOverrides": { "/worktrees-example/repo": invalid_rule }
+            });
+            assert!(matches!(
+                validate_settings_patch(patch.as_object().unwrap()),
+                Err(DomainError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn normalizes_stored_git_auto_fetch_settings() {
+        for (stored, expected) in [(json!(-1), 0), (json!(1441), 1440), (json!("15"), 15)] {
+            assert_eq!(
+                normalize_stored_setting_entry("gitAutoFetchMinutes", stored),
+                Some(json!(expected))
+            );
+        }
+        assert_eq!(
+            normalize_stored_setting_entry(
+                "projectGitAutoFetchOverrides",
+                json!({
+                    "mbp::/worktrees-example/minimum/": { "mode": "custom", "minutes": 1 },
+                    "/worktrees-example/off": { "mode": "off" },
+                    "/worktrees-example/inherit": { "mode": "inherit" },
+                    "/worktrees-example/below-minimum": { "mode": "custom", "minutes": 0 },
+                    "/worktrees-example/above-maximum": { "mode": "custom", "minutes": 1441 },
+                    "/worktrees-example/bad-off": { "mode": "off", "minutes": 15 },
+                    "/worktrees-example/unknown": { "mode": "unknown" }
+                }),
+            ),
+            Some(json!({
+                "mbp::/worktrees-example/minimum": { "mode": "custom", "minutes": 1 },
+                "/worktrees-example/off": { "mode": "off" }
+            }))
+        );
+    }
+
+    #[test]
+    fn resolves_project_git_auto_fetch_minutes() {
+        let settings = json!({
+            "gitAutoFetchMinutes": 15,
+            "projectGitAutoFetchOverrides": {
+                "/worktrees-example/inherit": { "mode": "inherit" },
+                "local::/worktrees-example/off": { "mode": "off" },
+                "/worktrees-example/custom": { "mode": "custom", "minutes": 4 }
+            }
+        });
+        let mut settings = settings.as_object().unwrap().clone();
+        let inherit = ["/worktrees-example/inherit"];
+        let absent = ["/worktrees-example/absent"];
+        let off = ["/worktrees-example/missing", "/worktrees-example/off/"];
+        let custom = ["/worktrees-example/custom"];
+        assert_eq!(
+            resolve_project_auto_fetch_minutes(&settings, &inherit),
+            Some(15)
+        );
+        assert_eq!(
+            resolve_project_auto_fetch_minutes(&settings, &absent),
+            Some(15)
+        );
+        assert_eq!(resolve_project_auto_fetch_minutes(&settings, &off), None);
+        settings.insert("gitAutoFetchMinutes".into(), json!(0));
+        assert_eq!(resolve_project_auto_fetch_minutes(&settings, &absent), None);
+        assert_eq!(
+            resolve_project_auto_fetch_minutes(&settings, &custom),
+            Some(4)
+        );
     }
 
     #[test]

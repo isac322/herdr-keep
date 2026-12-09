@@ -1,5 +1,7 @@
 use crate::domain::path::verified_folder_key;
-use crate::domain::settings::normalize_stored_setting_entry;
+use crate::domain::settings::{
+    normalize_stored_setting_entry, PROJECT_OVERRIDE_MAP_KEYS, SYNCED_SETTINGS_KEYS,
+};
 use crate::domain::thread::ThreadState;
 use crate::domain::DomainError;
 use crate::protocol::domain::{
@@ -191,6 +193,8 @@ pub fn default_synced_settings_map() -> Map<String, Value> {
             serde_json::from_str(DEFAULT_WORKTREE_CLEANUP_JSON).unwrap_or(json!({})),
         );
         m.insert("projectCleanupOverrides".into(), json!({}));
+        m.insert("gitAutoFetchMinutes".into(), json!(15));
+        m.insert("projectGitAutoFetchOverrides".into(), json!({}));
         m.insert("settledThreadCleanupAction".into(), json!("delete_thread"));
         m.insert("unloadSettledWhenIdle".into(), Value::Bool(true));
         m.insert("unloadGraceSeconds".into(), json!(10));
@@ -2393,7 +2397,7 @@ impl Store {
         events: &mut Vec<EventLogEntry>,
     ) -> Result<(), StoreError> {
         let mut changed = false;
-        for setting in ["projectOrder", "projectCleanupOverrides"] {
+        for &setting in ["projectOrder"].iter().chain(PROJECT_OVERRIDE_MAP_KEYS) {
             let raw: Option<String> = tx
                 .query_row(
                     "SELECT value_json FROM machine_settings WHERE key = ?1",
@@ -2455,7 +2459,7 @@ impl Store {
                 {
                     overrides.extend(normalized);
                 }
-                // Leave the raw rules intact if reordering them would change cleanup behavior.
+                // Leave raw rules intact if reordering them would change the normalized rules.
                 if dirty && normalize_stored_setting_entry(setting, value.clone()) != prior_rules {
                     continue;
                 }
@@ -3874,27 +3878,8 @@ impl Store {
             if let Ok(raw) = fs::read_to_string(&settings_path) {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                     if let Some(obj) = parsed.as_object() {
-                        let sync_keys = [
-                            "sidebarAutoSettleOnMerge",
-                            "sidebarAutoSettleAfterDays",
-                            "sidebarAutoSettleKeepPullRequests",
-                            "snoozePresets",
-                            "worktreeCleanup",
-                            "projectCleanupOverrides",
-                            "settledThreadCleanupAction",
-                            "unloadSettledWhenIdle",
-                            "unloadGraceSeconds",
-                            "unloadSnoozedWhenIdle",
-                            "autoResumeOnUnsettle",
-                            "projectOrder",
-                            "prPollSeconds",
-                            "workingHysteresisMs",
-                            "projectsBaseDir",
-                            "worktreeBaseDir",
-                            "scratchBaseDir",
-                        ];
                         let mut patch = Map::new();
-                        for k in sync_keys {
+                        for &k in SYNCED_SETTINGS_KEYS {
                             if let Some(val) = obj.get(k) {
                                 patch.insert(k.to_string(), val.clone());
                             }
@@ -3981,6 +3966,9 @@ mod tests {
                         (&override_key): { "mode": "custom", "worktreeOnDelete": true },
                         (real.to_str().unwrap()): { "mode": "custom", "worktreeOnDelete": true },
                     },
+                    "projectGitAutoFetchOverrides": {
+                        (&override_key): { "mode": "custom", "minutes": 3 }
+                    },
                 })
                 .as_object()
                 .unwrap(),
@@ -4021,6 +4009,20 @@ mod tests {
             settings["projectCleanupOverrides"][&real_key]["mode"],
             "off"
         );
+        let stored_fetch_rules: String = store
+            .conn_lock()
+            .query_row(
+                "SELECT value_json FROM machine_settings WHERE key = 'projectGitAutoFetchOverrides'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fetch_rules = json!({ (&real_key): { "mode": "custom", "minutes": 3 } });
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_fetch_rules).unwrap(),
+            fetch_rules
+        );
+        assert_eq!(settings["projectGitAutoFetchOverrides"], fetch_rules);
         assert!(!store.list_deleted_projects().unwrap().contains(&alias_key));
         let after = store.head_seq().unwrap();
         assert_eq!(after - before, 4);
