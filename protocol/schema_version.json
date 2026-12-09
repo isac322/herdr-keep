@@ -1,11 +1,11 @@
 {
   "client": {
     "schema_version": 2,
-    "release_version": "0.5.0"
+    "release_version": "0.6.0"
   },
   "server": {
     "min_schema_version": 1,
     "max_schema_version": 2,
-    "release_version": "0.5.0"
+    "release_version": "0.6.0"
   }
 }
