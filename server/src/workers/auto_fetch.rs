@@ -116,21 +116,22 @@ fn collect_repo_intervals(
         if *shutdown.borrow() {
             break;
         }
-        let Some(minutes) = resolve_project_auto_fetch_minutes(settings, &[&folder]) else {
-            continue;
-        };
         let Some(path) = expand_tilde_nonempty(&folder) else {
             continue;
         };
         if !path.is_dir() || is_scratch_folder(&folder, settings) {
             continue;
         }
-        if let Ok((root, _)) = resolve_main_repo_root(&path) {
-            repositories
-                .entry(root)
-                .and_modify(|interval| *interval = (*interval).min(minutes))
-                .or_insert(minutes);
-        }
+        let Ok((root, _)) = resolve_main_repo_root(&path) else {
+            continue;
+        };
+        let Some(minutes) = resolve_project_auto_fetch_minutes(settings, &[&folder, &root]) else {
+            continue;
+        };
+        repositories
+            .entry(root)
+            .and_modify(|interval| *interval = (*interval).min(minutes))
+            .or_insert(minutes);
     }
     repositories
 }
@@ -436,6 +437,40 @@ mod tests {
         sweep(&store, &mut state, 5 * MINUTE_MS).await;
         assert_eq!(repo.origin_main(), second);
         drop(stop);
+    }
+
+    #[tokio::test]
+    async fn linked_space_inherits_main_project_off_unless_it_has_own_override() {
+        let repo = Repo::new();
+        let store = Store::open_in_memory().unwrap();
+        let main = register(&store, &repo.primary, None);
+        let linked = clean_display_path(&repo.root.path().join("linked"));
+        git(&repo.primary, &["worktree", "add", "-b", "topic", &linked]);
+        let original = repo.origin_main();
+        let updated = repo.push();
+        let (_stop, shutdown) = watch::channel(false);
+        let mut state = AutoFetchState::default();
+
+        set_settings(
+            &store,
+            json!({
+                "projectGitAutoFetchOverrides": { (main.clone()): {"mode": "off"} }
+            }),
+        );
+        run_auto_fetch_sweep(&store, vec![linked.clone()], &mut state, || 0, &shutdown).await;
+        assert_eq!(repo.origin_main(), original);
+
+        set_settings(
+            &store,
+            json!({
+                "projectGitAutoFetchOverrides": {
+                    (main): {"mode": "off"},
+                    (linked.clone()): {"mode": "custom", "minutes": 5}
+                }
+            }),
+        );
+        run_auto_fetch_sweep(&store, vec![linked], &mut state, || MINUTE_MS, &shutdown).await;
+        assert_eq!(repo.origin_main(), updated);
     }
 
     #[tokio::test]
