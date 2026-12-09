@@ -370,6 +370,10 @@ const EN = {
   "newThread.modeWorktreeShort": "Worktree",
   "newThread.scratchHint": "Git / Worktree hidden (No project)",
   "newThread.start": "Start",
+  "thread.untitled": "Untitled thread",
+  "thread.untitledWithAgent": "Untitled · {agent}",
+  "thread.newShell": "New shell",
+  "thread.newAgentSession": "New {agent} session",
 
   // New Project dialog & Folder Browser
   "newProject.hostShort": "Host",
@@ -1122,6 +1126,10 @@ const KO = {
   "newThread.modeWorktreeShort": "워크트리",
   "newThread.scratchHint": "Git / 워크트리 숨김 (프로젝트 없음)",
   "newThread.start": "시작",
+  "thread.untitled": "제목 없는 스레드",
+  "thread.untitledWithAgent": "제목 없음 · {agent}",
+  "thread.newShell": "새 셸",
+  "thread.newAgentSession": "새 {agent} 세션",
 
   // New Project dialog & Folder Browser
   "newProject.hostShort": "호스트",

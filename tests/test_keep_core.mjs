@@ -2693,6 +2693,79 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     ),
     ""
   );
+  assert.equal(
+    core.cleanHarnessTitle("π > 󰓩 SUBTAB: Fix remote Settle delay", { cwd: "/tmp/app" }),
+    "SUBTAB: Fix remote Settle delay"
+  );
+  assert.equal(
+    core.cleanHarnessTitle("⏸ keep-1796809539-a92eed-a92eed", {
+      cwd: "/tmp/wt/keep-1796809539-a92eed-a92eed",
+    }),
+    ""
+  );
+  assert.equal(core.cleanHarnessTitle("… keep-1796809539-a92eed"), "");
+  assert.equal(core.cleanHarnessTitle("!important CSS fix"), "!important CSS fix");
+  assert.equal(core.cleanHarnessTitle("keep-project-home"), "keep-project-home");
+  assert.equal(
+    core.extractSessionTitleFromPane(
+      [{ pane: "p-tm", terminal: "term-tm", title: "" }],
+      new Map(),
+      { cwd: "/tmp/app" },
+      new Map([["term-tm", { address: "term-tm", agent_title: "✳ Add OAuth", title: "app" }]])
+    ),
+    "Add OAuth"
+  );
+  {
+    const prevLang = core.getSettings().language;
+    try {
+      core.updateSettings({ language: "ko" });
+      const spDemo = { id: "sp-u2", name: "demo-app", folder: "/tmp/demo-app" };
+      const u2Branch = core.classifyThread(
+        { id: "tb-u2b", index: 1, name: "" },
+        spDemo,
+        { id: "tb-u2b", lastKnownAgent: "claude" },
+        core.getSettings(),
+        { threads: {}, gitCache: { "local::/tmp/demo-app": { branch: "feat/oauth-refresh" } } },
+        [{ pane: "p-u2b", tab: "tb-u2b", terminal: "t-u2b" }],
+        new Map([["t-u2b", { address: "t-u2b", program: "claude", status: "idle" }]])
+      );
+      assert.equal(u2Branch.isUntitled, true);
+      assert.equal(u2Branch.promotedBranchTitle, true);
+      assert.equal(u2Branch.title, "feat/oauth-refresh");
+      assert.equal(u2Branch.untitledSubLabel, "제목 없음 · Claude Code");
+
+      const u2AutoSlug = core.classifyThread(
+        { id: "tb-u2s", index: 2, name: "" },
+        spDemo,
+        { id: "tb-u2s", lastKnownAgent: "agy" },
+        core.getSettings(),
+        { threads: {}, gitCache: { "local::/tmp/wt": { branch: "keep/1796809539-a92eed" } } },
+        [{ pane: "p-u2s", tab: "tb-u2s", terminal: "t-u2s", cwd: "/tmp/wt" }],
+        new Map([["t-u2s", { address: "t-u2s", program: "agy", status: "idle" }]])
+      );
+      assert.equal(u2AutoSlug.isUntitled, true);
+      assert.equal(u2AutoSlug.promotedBranchTitle, false);
+      assert.equal(u2AutoSlug.title, "새 Antigravity 세션");
+
+      const u2DormantSnap = core.classifyThread(
+        { id: "tb-u2d", index: 3, name: "" },
+        spDemo,
+        {
+          id: "tb-u2d",
+          unloaded: true,
+          snapshot: { agent: "omp", title: "π > 󰓩 SUBTAB: Fix unload", cwd: "/tmp/demo-app" },
+        },
+        core.getSettings(),
+        { threads: {}, gitCache: {} },
+        [{ pane: "p-u2d", tab: "tb-u2d", mod: "keep-dormant" }],
+        new Map()
+      );
+      assert.equal(u2DormantSnap.isUntitled, false);
+      assert.equal(u2DormantSnap.title, "SUBTAB: Fix unload");
+    } finally {
+      core.updateSettings({ language: prevLang || "system" });
+    }
+  }
 
   host.spaces = [
     {
@@ -9625,6 +9698,30 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
 
     console.log(
       "PASS Part U: UnifiedProject metrics, machine health/known, cleanupByMachine, listUnifiedRepoPrs, local-pref cleanup & Project Home panel lifecycle"
+    );
+
+    // Real herdr-app populates pane.title / agent.title / term.title with terminal address (e.g. "t2", "qa-peer/t1") when term.title is empty
+    assert.equal(core.extractSessionTitleFromPane([{ pane: "p1", terminal: "t2", title: "t2" }]), "");
+    assert.equal(core.extractSessionTitleFromPane([{ pane: "p1", terminal: "qa-peer/t1", title: "qa-peer/t1" }]), "");
+    assert.equal(
+      core.extractSessionTitleFromPane(
+        [{ pane: "p1", terminal: "t4", title: "" }],
+        new Map([["t4", { terminal: "t4", title: "t4" }]])
+      ),
+      ""
+    );
+    assert.equal(
+      core.extractSessionTitleFromPane(
+        [{ pane: "p1", terminal: "qa-peer/t1", title: "" }],
+        null,
+        {},
+        new Map([["qa-peer/t1", { address: "qa-peer/t1", title: "t1" }]])
+      ),
+      ""
+    );
+    assert.equal(
+      core.extractSessionTitleFromPane([{ pane: "p1", terminal: "t2", title: "Fix auth flow" }]),
+      "Fix auth flow"
     );
   } finally {
     core.closeProjectHome();

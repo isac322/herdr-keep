@@ -34,7 +34,7 @@ use crate::workers::sessions::{
     can_scan_fallback_sessions, canonical_path, clean_display_path, clean_harness_title,
     detect_agent_from_argv, detect_agent_kind, discover_session_filtered,
     extract_first_message_title, is_auto_placeholder_title, read_agy_conversation_meta_filtered,
-    read_session_jsonl_title, SessionDiscoveryFilter,
+    read_session_jsonl_title, resolve_agy_root, SessionDiscoveryFilter,
 };
 use futures_util::future::join_all;
 use rand::Rng;
@@ -126,6 +126,7 @@ struct PendingEnrichTask {
     key: TitleProbeKey,
     ag_kind: String,
     clear_stale_on_empty: bool,
+    had_prev_sid: bool,
     want_title: bool,
     want_live_claim: bool,
     agent_started_at_ms: Option<i64>,
@@ -923,8 +924,16 @@ fn enqueue_tab_probes(
         (false, None)
     };
 
+    let (last_checked, prev_sid) = state
+        .tab_enrich_checked_at
+        .get(tab_id)
+        .map(|(ts, s)| (*ts, s.as_str()))
+        .unwrap_or((jsonl_title_checked_at, ""));
+    let had_prev_sid = !prev_sid.is_empty();
+    let sid_changed = !sid.is_empty() && sid != prev_sid;
+
     let mut want_title =
-        title_source != "manual" && (ag_kind == "agy" || live_pane_title.is_empty());
+        title_source != "manual" && (ag_kind == "agy" || live_pane_title.is_empty() || sid_changed);
     let lead_reported = lead_term.is_some_and(|t| t.reported || t.status != "idle");
     let lead_fg_name = lead_term.map(|t| t.program.as_str()).unwrap_or("");
     // Skip cwd fallback on brand-new untouched or shell-only sessions so they never steal another tab's title.
@@ -937,12 +946,6 @@ fn enqueue_tab_probes(
         want_title = false;
     }
 
-    let (last_checked, prev_sid) = state
-        .tab_enrich_checked_at
-        .get(tab_id)
-        .map(|(ts, s)| (*ts, s.as_str()))
-        .unwrap_or((jsonl_title_checked_at, ""));
-    let sid_changed = !sid.is_empty() && sid != prev_sid;
     if want_title && !sid_changed && last_checked > 0 && now - last_checked < 15_000 {
         want_title = false;
     }
@@ -1049,6 +1052,7 @@ fn enqueue_tab_probes(
             key: k,
             ag_kind: ag_kind.to_string(),
             clear_stale_on_empty: want_title && sid_changed,
+            had_prev_sid,
             want_title,
             want_live_claim,
             agent_started_at_ms: Some(eff_started_at),
@@ -2181,8 +2185,6 @@ pub async fn reconcile_local_with_forest(
                         Some((chosen, src))
                             if src == "auto"
                                 && !clear_jl
-                                && !live_pane_title.is_empty()
-                                && chosen == live_pane_title
                                 && !existing_rec.title.is_empty()
                                 && !is_auto_tab_placeholder(&existing_rec.title, &sp.name)
                                 && chosen != existing_rec.title =>
@@ -2413,6 +2415,7 @@ pub async fn reconcile_local_with_forest(
                 title: String,
                 discovered: Option<(String, String, String, String, String)>,
                 agy_sid: Option<String>,
+                agy_row_found: bool,
             }
             let mut uniq_probes: BTreeSet<TitleProbeKey> = BTreeSet::new();
             let mut probe_results: HashMap<TitleProbeKey, ProbeOutcome> = HashMap::new();
@@ -2438,6 +2441,7 @@ pub async fn reconcile_local_with_forest(
                                         title: title.clone(),
                                         discovered: None,
                                         agy_sid: Some(sid.clone()),
+                                        agy_row_found: true,
                                     },
                                 );
                                 continue;
@@ -2467,6 +2471,7 @@ pub async fn reconcile_local_with_forest(
                             let _g = enrich_span.enter();
                             let meta_opt =
                                 read_agy_conversation_meta_filtered(&cwd, &sid, filter.as_ref());
+                            let row_found = meta_opt.is_some();
                             let clean = meta_opt
                                 .as_ref()
                                 .map(|meta| {
@@ -2483,6 +2488,7 @@ pub async fn reconcile_local_with_forest(
                                     title: clean,
                                     discovered: None,
                                     agy_sid,
+                                    agy_row_found: row_found,
                                 },
                             )
                         }
@@ -2507,6 +2513,7 @@ pub async fn reconcile_local_with_forest(
                                     title: clean,
                                     discovered: None,
                                     agy_sid: None,
+                                    agy_row_found: false,
                                 },
                             )
                         }
@@ -2544,6 +2551,7 @@ pub async fn reconcile_local_with_forest(
                                         disc.session_file,
                                     )),
                                     agy_sid: None,
+                                    agy_row_found: false,
                                 },
                             )
                         }
@@ -2558,7 +2566,10 @@ pub async fn reconcile_local_with_forest(
                         filter: None,
                     } = key
                     {
-                        if !sid.is_empty() {
+                        if !sid.is_empty()
+                            && outcome.agy_row_found
+                            && outcome.agy_sid.as_deref() == Some(sid.as_str())
+                        {
                             state.agy_meta_cache.insert(
                                 (cwd.clone(), sid.clone(), space_folder.clone()),
                                 (now, outcome.title.clone()),
@@ -2574,10 +2585,25 @@ pub async fn reconcile_local_with_forest(
                 }
             }
 
+            // Rewind throttle for fast 1.5s retry if agy sid changed away from an active session to an uncommitted row.
+            for t in &pending_enrich {
+                if t.ag_kind == "agy"
+                    && t.had_prev_sid
+                    && probe_results
+                        .get(&t.key)
+                        .is_some_and(|o| !o.agy_row_found && o.title.is_empty())
+                {
+                    if let Some(entry) = state.tab_enrich_checked_at.get_mut(&t.tab_id) {
+                        entry.0 = now - 13_500;
+                    }
+                }
+            }
+
             let has_updates = pending_enrich.iter().any(|t| {
                 probe_results.get(&t.key).is_some_and(|o| {
-                    let has_title_upd =
-                        t.want_title && (!o.title.is_empty() || t.clear_stale_on_empty);
+                    let allow_clear = t.clear_stale_on_empty
+                        && !(t.ag_kind == "agy" && t.had_prev_sid && !o.agy_row_found);
+                    let has_title_upd = t.want_title && (!o.title.is_empty() || allow_clear);
                     let has_claim_upd = t.want_live_claim
                         && (o.agy_sid.as_deref().is_some_and(|s| !s.is_empty())
                             || o.discovered
@@ -2608,8 +2634,12 @@ pub async fn reconcile_local_with_forest(
                     } else {
                         ("", "")
                     };
-                    let need_title = task.want_title
-                        && (!clean.is_empty() || task.clear_stale_on_empty);
+                    let allow_clear = task.clear_stale_on_empty
+                        && !(task.ag_kind == "agy"
+                            && task.had_prev_sid
+                            && !outcome.agy_row_found);
+                    let need_title =
+                        task.want_title && (!clean.is_empty() || allow_clear);
                     let need_claim = task.want_live_claim
                         && (!disc_sid.is_empty() || !disc_file.is_empty());
                     if !need_title && !need_claim {
@@ -2690,23 +2720,26 @@ pub async fn reconcile_local_with_forest(
                                             changed = true;
                                         }
                                     }
-                                } else if (live_now.is_empty() || task.ag_kind == "agy")
-                                    && (cur.title != *clean || cur.jsonl_title != *clean)
-                                {
-                                    let out = apply_event(
-                                        &cur,
-                                        ThreadEvent::EnrichTitle {
-                                            jsonl_title: Some(clean.clone()),
-                                            clear_jsonl_title: false,
-                                            title: Some(clean.clone()),
-                                            jsonl_title_checked_at: now,
-                                            session_discovery_checked_at: discovered_at,
-                                        },
-                                        &tctx,
-                                    )?;
-                                    if out.changed {
-                                        cur = out.next;
-                                        changed = true;
+                                } else if !clean.is_empty() {
+                                    let want_replace_title = (live_now.is_empty()
+                                        || task.ag_kind == "agy")
+                                        && cur.title != *clean;
+                                    if want_replace_title || cur.jsonl_title != *clean {
+                                        let out = apply_event(
+                                            &cur,
+                                            ThreadEvent::EnrichTitle {
+                                                jsonl_title: Some(clean.clone()),
+                                                clear_jsonl_title: false,
+                                                title: want_replace_title.then(|| clean.clone()),
+                                                jsonl_title_checked_at: now,
+                                                session_discovery_checked_at: discovered_at,
+                                            },
+                                            &tctx,
+                                        )?;
+                                        if out.changed {
+                                            cur = out.next;
+                                            changed = true;
+                                        }
                                     }
                                 }
                             }
@@ -4338,6 +4371,21 @@ pub async fn unload_local_thread_locked(
                 }
             }
 
+            if agent_kind == "agy" && !session_id.trim().is_empty() {
+                let sid_check = session_id.clone();
+                if let Ok(Some((root_cid, root_title))) =
+                    tokio::task::spawn_blocking(move || resolve_agy_root(&sid_check)).await
+                {
+                    if root_cid != session_id {
+                        session_id = root_cid;
+                        session_file.clear();
+                    }
+                    if discovered_title.is_empty() && !root_title.is_empty() {
+                        discovered_title = root_title;
+                    }
+                }
+            }
+
             let sf_clone = session_file.clone();
             session_file_exists = if sf_clone.is_empty() {
                 false
@@ -4460,7 +4508,22 @@ pub async fn unload_local_thread_locked(
                     })
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default();
-                (sid, sfile)
+                if sec_agent == "agy" && !sid.is_empty() {
+                    let sid_check = sid.clone();
+                    if let Ok(Some((root_cid, _))) =
+                        tokio::task::spawn_blocking(move || resolve_agy_root(&sid_check)).await
+                    {
+                        if root_cid != sid {
+                            (root_cid, String::new())
+                        } else {
+                            (sid, sfile)
+                        }
+                    } else {
+                        (sid, sfile)
+                    }
+                } else {
+                    (sid, sfile)
+                }
             };
             let sec_cwd = t
                 .map(|tm| tm.cwd.as_str())
@@ -6855,6 +6918,189 @@ mod tests {
                 ["content"]["mod"],
             "keep-dormant"
         );
+    }
+
+    #[tokio::test]
+    async fn agy_subagent_sid_switch_and_db_miss_preserve_parent_title() {
+        use rusqlite::Connection;
+
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_tmp = tmp.path().join("home");
+        let repo_dir = tmp.path().join("demo");
+        let agy_dir = home_tmp.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let _home_guard = crate::workers::sessions::TestHomeGuard::set(&home_tmp);
+
+        let db_path = agy_dir.join("conversation_summaries.db");
+        let uri_json =
+            serde_json::to_string(&vec![format!("file://{}", repo_dir.display())]).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    parent_conversation_id TEXT,
+                    workspace_uris TEXT,
+                    last_modified_time TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    "cid-root",
+                    "Parent Agy Session",
+                    "",
+                    uri_json,
+                    "2026-12-09 10:00:00+00:00"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    "cid-sub-1",
+                    "",
+                    "cid-root",
+                    uri_json,
+                    "2026-12-09 10:01:00+00:00"
+                ],
+            )
+            .unwrap();
+        }
+
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let events = EventBus::new(128);
+        let tab_locks = TabLockRegistry::new();
+        let git_pr = GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        );
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-1",
+                    "name": "demo",
+                    "folder": repo_str,
+                    "tabs": [{
+                        "id": "tb-agy",
+                        "name": "",
+                        "active": true,
+                        "root": { "id": "p-agy", "type": "block", "content": { "terminal": "term-agy" } }
+                    }]
+                }]
+            }),
+            vec![json!({
+                "address": "term-agy",
+                "program": "agy",
+                "agent": "agy",
+                "status": { "app": "antigravity", "state": "working" },
+                "turn": 1,
+                "cwd": repo_str,
+                "title": "⚙ demo",
+                "created_ms": 1_796_800_000_000i64,
+                "labels": { "keep.agent": "agy", "keep.session_id": "cid-root" }
+            })],
+        );
+        core_client.refresh_all().await.unwrap();
+        let mut rstate = ReconcileState::default();
+
+        // Step 1: initial reconcile picks up cid-root title.
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        let rec1 = store.get_thread("tb-agy").unwrap().unwrap();
+        assert_eq!(rec1.title, "Parent Agy Session");
+        assert_eq!(rec1.jsonl_title, "Parent Agy Session");
+
+        // Step 2: Subagent hook overwrites keep.session_id with cid-sub-1 (empty title in DB).
+        // Must follow parent_conversation_id and preserve Parent Agy Session!
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.get_mut("term-agy").unwrap()["labels"]["keep.session_id"] =
+                json!("cid-sub-1");
+        }
+        core_client.refresh_all().await.unwrap();
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        let rec2 = store.get_thread("tb-agy").unwrap().unwrap();
+        assert_eq!(rec2.title, "Parent Agy Session");
+        assert_eq!(rec2.jsonl_title, "Parent Agy Session");
+
+        // Step 3: Uncommitted DB race (subagent UUID not inserted yet while prev_sid != "").
+        // Must NOT wipe jsonl_title or flip to "demo".
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.get_mut("term-agy").unwrap()["labels"]["keep.session_id"] =
+                json!("cid-uncommitted");
+        }
+        core_client.refresh_all().await.unwrap();
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        let rec3 = store.get_thread("tb-agy").unwrap().unwrap();
+        assert_eq!(rec3.title, "Parent Agy Session");
+        assert_eq!(rec3.jsonl_title, "Parent Agy Session");
+
+        // Step 4: Unloading while terminal still carries cid-sub-1 normalizes snapshot.session_id to cid-root.
+        {
+            let mut st = mock.state.lock().unwrap();
+            let term = st.terminals.get_mut("term-agy").unwrap();
+            term["labels"]["keep.session_id"] = json!("cid-sub-1");
+            term["status"]["state"] = json!("idle");
+        }
+        core_client.refresh_all().await.unwrap();
+        assert!(matches!(
+            unload_local_thread(
+                &tab_locks,
+                &store,
+                &core_client,
+                &events,
+                "core-test",
+                "tb-agy",
+                true,
+            )
+            .await,
+            Ok(Some(_))
+        ));
+        let unloaded = store.get_thread("tb-agy").unwrap().unwrap();
+        let snap = unloaded.snapshot.expect("dormant snapshot");
+        assert_eq!(snap.session_id, "cid-root");
+        assert_eq!(unloaded.title, "Parent Agy Session");
     }
 
     #[tokio::test]

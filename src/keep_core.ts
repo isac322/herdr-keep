@@ -16,6 +16,7 @@ import {
   CLIENT_RELEASE_VERSION,
 } from "./keep_client.ts";
 import type {
+  AgentDef,
   ClassifiedThread,
   DaemonPeer,
   DaemonStatus,
@@ -379,14 +380,7 @@ export function copyToClipboard(text: string, cx: KeepCx | Record<string, any> |
   }
 }
 
-export interface AgentDef {
-  id: string;
-  name: string;
-  icon: string;
-  tint: boolean;
-  color: Color | null;
-  tile?: Color;
-}
+export type { AgentDef };
 
 export const AGENT_DEFS: Record<string, AgentDef> = {
   agy: { id: "agy", name: "Antigravity", icon: I("harness-antigravity.png"), tint: false, color: "#60a5fa" },
@@ -5617,11 +5611,16 @@ export function describeSessionToast({
   const tabPanes = panes().filter((p) => p.tab === id);
   const termMap = new Map(terminals().map((tm) => [tm.address, tm]));
   const agentMap = new Map(agents().map((a) => [a.address, a]));
-  const info = classifyThread(tab, sp, st.threads[id], s, st, tabPanes, termMap, Date.now(), agentMap);
+  const meta = lookupThreadMeta(st.threads, id);
+  const info = classifyThread(tab, sp, meta, s, st, tabPanes, termMap, Date.now(), agentMap);
   const proj = resolveEffectiveProject(sp, info.gitInfo, s.sidebarProjectGroupingMode);
   const projectName = proj.isScratch ? t("common.noProject") : String(proj.name || sp.name || "");
   const genericTitle =
-    !info.title || info.title === projectName || info.title === sp.name || /^Thread \d+$/.test(info.title);
+    !info.title ||
+    info.isUntitled ||
+    info.title === projectName ||
+    info.title === sp.name ||
+    /^Thread \d+$/.test(info.title);
   const parentTitle = genericTitle ? t("toast.newSession", { agent: info.agent.name }) : info.title;
   const view = rawDomainState().liveViews?.[id];
   const isChild =
@@ -8573,9 +8572,9 @@ const GENERIC_SHELL_OR_AGENT_TITLE_RE =
   /^(?:Thread\s+\d+|New thread|keep-dormant|Terminal|zsh|bash|sh|fish|tmux|login|Claude Code|OpenAI Codex|Codex|Antigravity|oh-my-pi|OmO)$/i;
 const USER_HOST_TITLE_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+(?::.*)?$/;
 const HARNESS_PREFIX_RE = /^(?:π|claude|codex|omp|omo|agy|opencode)\s*[>:|·-]\s*/i;
-// biome-ignore lint/suspicious/noMisleadingCharacterClass: matches spinner symbols individually
-const SPINNER_PREFIX_RE = /^[\s\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]+/;
-const WORKTREE_SLUG_TITLE_RE = /^keep-[a-z0-9]{6,}$/i;
+const SPINNER_PREFIX_RE =
+  /^(?:⚙\uFE0F|[\s\u2800-\u28ff\uE000-\uF8FF\u{F0000}-\u{FFFFD}✳✶✻✽✦✧✓✔✕✖✗✘⚙●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~⏸…❏])+/u;
+const WORKTREE_SLUG_TITLE_RE = /^(?:keep|t3)-(?:\d{8,}-[0-9a-f]{4,}(?:-[0-9a-f]{4,})?|[a-z0-9]{6,})$/i;
 
 function folderLeafName(p: string | null | undefined): string {
   const norm = normalizeFolderPath(p || "").replace(/\/+$/, "");
@@ -8617,8 +8616,7 @@ function isAutoTabPlaceholder(tabName: string | null | undefined, spaceName = ""
     WORKTREE_SLUG_TITLE_RE.test(n)
   )
     return true;
-  // biome-ignore lint/suspicious/noMisleadingCharacterClass: matches spinner symbols individually
-  if (/^[\u2800-\u28ff✓✔✕✖✗✘⚙\uFE0F●○◉◎◈◆◇⏳🔄◐◓◑◒•·▸▹*~]\s*/.test(n)) return true;
+  if (SPINNER_PREFIX_RE.test(n)) return true;
   if (spaceName && n === String(spaceName).trim()) return true;
   return false;
 }
@@ -8626,15 +8624,35 @@ function isAutoTabPlaceholder(tabName: string | null | undefined, spaceName = ""
 export function extractSessionTitleFromPane(
   panesOfTab: any[] = [],
   agentMap: Map<string, any> | null = null,
-  { cwd = "", spaceFolder = "" }: { cwd?: string; spaceFolder?: string } = {}
+  { cwd = "", spaceFolder = "" }: { cwd?: string; spaceFolder?: string } = {},
+  termMap: Map<string, any> | null = null
 ): string {
   for (const p of panesOfTab || []) {
     if (!p || p.mod || !p.terminal) continue;
     const effOpts = { cwd: p.cwd || cwd, spaceFolder };
     const ag = p.terminal && agentMap ? agentMap.get(p.terminal) : null;
-    const agTitle = ag?.title ? cleanHarnessTitle(ag.title, effOpts) : "";
+    const tm = p.terminal && termMap ? termMap.get(p.terminal) : null;
+    const termLeaf = String(p.terminal || "")
+      .split("/")
+      .pop();
+    const cleanNonTerminalTitle = (raw: unknown): string => {
+      const trimmed = String(raw || "").trim();
+      if (
+        !trimmed ||
+        trimmed === p.terminal ||
+        (Boolean(termLeaf) && trimmed === termLeaf) ||
+        Boolean(tm?.address && trimmed === tm.address) ||
+        Boolean(ag?.terminal && trimmed === ag.terminal)
+      ) {
+        return "";
+      }
+      return cleanHarnessTitle(trimmed, effOpts);
+    };
+    const agTitle = cleanNonTerminalTitle(ag?.title);
     if (agTitle) return agTitle;
-    const paneTitle = p.title ? cleanHarnessTitle(p.title, effOpts) : "";
+    const tmTitle = tm ? cleanNonTerminalTitle(tm.agent_title || tm.report?.title || tm.title) : "";
+    if (tmTitle) return tmTitle;
+    const paneTitle = cleanNonTerminalTitle(p.title);
     if (paneTitle) return paneTitle;
   }
   return "";
@@ -9275,37 +9293,67 @@ export function classifyThread(
   const workingSince = meta?.workingSince || tab?.working_since || (isWorkingNow ? statusSince : null) || null;
 
   const isManualTitle = meta?.titleSource === "manual";
+  const cleanOpts = { cwd: cwd || space?.folder || "", spaceFolder: space?.folder || "" };
   const rawTabName = String(tab?.name || "").trim();
   const prevLastSeen = String(meta?.lastSeenTabName ?? meta?._lastSeenTabName ?? "").trim();
   const tabNameUsable = Boolean(rawTabName && !isAutoTabPlaceholder(rawTabName, space?.name));
   const tabNameChangedFromHost = Boolean(tabNameUsable && rawTabName !== prevLastSeen);
-  const liveSessionTitle = isManualTitle
-    ? ""
-    : extractSessionTitleFromPane(panesOfTab, agentMap, {
-        cwd: cwd || space?.folder || "",
-        spaceFolder: space?.folder || "",
-      });
-  const fallbackTabOrDefault =
-    (tabNameUsable ? rawTabName : "") ||
-    (space?.name && space.name !== "No project" ? `${space.name}` : "") ||
-    `Thread ${tab?.index || 1}`;
-  const title = isManualTitle
+  const liveSessionTitle = isManualTitle ? "" : extractSessionTitleFromPane(panesOfTab, agentMap, cleanOpts, termMap);
+  const cleanedJsonlTitle =
+    meta?.jsonlTitle && !isManualTitle ? cleanHarnessTitle(meta.jsonlTitle, cleanOpts) : meta?.jsonlTitle || "";
+  const cleanedMetaTitle = meta?.title && !isManualTitle ? cleanHarnessTitle(meta.title, cleanOpts) : meta?.title || "";
+  const metaTitleUsable =
+    cleanedMetaTitle && !isAutoTabPlaceholder(cleanedMetaTitle, space?.name) ? cleanedMetaTitle : "";
+  const cleanedSnapTitle =
+    isUnloaded && meta?.snapshot?.title
+      ? isManualTitle
+        ? String(meta.snapshot.title).trim()
+        : cleanHarnessTitle(meta.snapshot.title, cleanOpts)
+      : "";
+  const snapTitleUsable =
+    cleanedSnapTitle && !isAutoTabPlaceholder(cleanedSnapTitle, space?.name) ? cleanedSnapTitle : "";
+
+  const resolvedTitle = isManualTitle
     ? (tabNameChangedFromHost ? rawTabName : "") ||
       (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
       (tabNameUsable ? rawTabName : "") ||
       meta?.title ||
-      "Thread"
+      ""
     : agentKind === "agy"
-      ? meta?.jsonlTitle ||
+      ? cleanedJsonlTitle ||
         liveSessionTitle ||
         (tabNameUsable ? rawTabName : "") ||
-        (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
-        fallbackTabOrDefault
+        metaTitleUsable ||
+        snapTitleUsable ||
+        ""
       : liveSessionTitle ||
-        meta?.jsonlTitle ||
+        cleanedJsonlTitle ||
         (tabNameUsable ? rawTabName : "") ||
-        (meta?.title && !isAutoTabPlaceholder(meta.title, space?.name) ? meta.title : "") ||
-        fallbackTabOrDefault;
+        metaTitleUsable ||
+        snapTitleUsable ||
+        "";
+
+  let title = resolvedTitle;
+  let isUntitled = false;
+  let promotedBranchTitle = false;
+  let untitledSubLabel: string | null = null;
+  if (!title) {
+    isUntitled = true;
+    const bTrim = String(branch || "").trim();
+    const isGenericBranch =
+      !bTrim ||
+      /^(?:main|master|develop|trunk|head)$/i.test(bTrim) ||
+      /^(?:keep|t3)[/-]\d{8,}(?:-[0-9a-f]{4,}){0,2}$/i.test(bTrim);
+    if (!isManualTitle && !isGenericBranch) {
+      title = bTrim;
+      promotedBranchTitle = true;
+      untitledSubLabel = t("thread.untitledWithAgent", { agent: agent.name });
+    } else if (isManualTitle) {
+      title = t("thread.untitled");
+    } else {
+      title = agentKind === "shell" ? t("thread.newShell") : t("thread.newAgentSession", { agent: agent.name });
+    }
+  }
 
   const baseItem: ClassifiedThread = {
     tabId: tab?.id || meta?.id,
@@ -9316,6 +9364,9 @@ export function classifyThread(
     tab,
     meta: meta || {},
     title,
+    isUntitled,
+    promotedBranchTitle,
+    untitledSubLabel,
     agentKind,
     agent,
     cwd,
@@ -10265,7 +10316,7 @@ export function selectThread(tabId: string): void {
       run("layout.show", { id: "panel" });
     }
   }
-  const meta = st.threads[tabId];
+  const meta = lookupThreadMeta(st.threads, tabId);
   const nextViewing = meta?.settled ? tabId : null;
   if ((st.ui?.viewingSettledTab || null) !== nextViewing) {
     setUi({ viewingSettledTab: nextViewing });
