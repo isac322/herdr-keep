@@ -1,3 +1,4 @@
+mod auto_fetch;
 pub mod fs_api;
 pub mod git_cmd;
 pub mod git_pr;

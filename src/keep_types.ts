@@ -231,7 +231,12 @@ export type KeepState = {
   [key: string]: any;
 };
 
-export type KeepSettings = Record<string, any>;
+export type GitAutoFetchOverride = { mode: "inherit" | "off" } | { mode: "custom"; minutes: number };
+
+export type KeepSettings = Record<string, any> & {
+  gitAutoFetchMinutes?: number;
+  projectGitAutoFetchOverrides?: Record<string, GitAutoFetchOverride | null>;
+};
 export type DaemonStatus = KeepClientStatusInfo & Record<string, any>;
 export type DaemonPeer = Record<string, any>;
 export type ClassifiedThread = Record<string, any>;

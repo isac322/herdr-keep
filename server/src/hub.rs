@@ -6,7 +6,7 @@ use crate::domain::project::{
 };
 use crate::domain::settings::{
     main_repo_root_from_common_dir, normalized_global_cleanup_rule, resolve_project_cleanup_rule,
-    validate_settings_patch,
+    validate_settings_patch, PROJECT_OVERRIDE_MAP_KEYS,
 };
 use crate::domain::terminal_tree::{
     detached_parent_tab_in_snapshot, has_live_descendants_in_snapshot, EffectiveThreadView,
@@ -61,6 +61,8 @@ const MACHINE_SCOPED_KEYS: &[&str] = &[
     "scratchBaseDir",
     "worktreeCleanup",
     "projectCleanupOverrides",
+    "gitAutoFetchMinutes",
+    "projectGitAutoFetchOverrides",
     "settledThreadCleanupAction",
     "unloadSettledWhenIdle",
     "unloadGraceSeconds",
@@ -2990,15 +2992,17 @@ fn alias_project_keys_in_settings_obj(obj: &mut Map<String, Value>, alias: &str)
             }
         }
     }
-    if let Some(Value::Object(ov)) = obj.get_mut("projectCleanupOverrides") {
-        let old = std::mem::take(ov);
-        for (k, v) in old {
-            let nk = if let Some(rest) = k.strip_prefix("local::") {
-                format!("{}{}", prefix, rest)
-            } else {
-                k
-            };
-            ov.insert(nk, v);
+    for &key in PROJECT_OVERRIDE_MAP_KEYS {
+        if let Some(Value::Object(ov)) = obj.get_mut(key) {
+            let old = std::mem::take(ov);
+            for (k, v) in old {
+                let nk = if let Some(rest) = k.strip_prefix("local::") {
+                    format!("{}{}", prefix, rest)
+                } else {
+                    k
+                };
+                ov.insert(nk, v);
+            }
         }
     }
 }
@@ -6424,6 +6428,57 @@ mod tests {
                 ["mbp::/Users/me/repo"]
                 .is_object()
         );
+    }
+
+    #[test]
+    fn test_peer_alias_translation_for_project_git_auto_fetch_overrides() {
+        let mut snap = MachineStateSnapshot {
+            machine: Some("mbp".into()),
+            core_id: "core-mbp".into(),
+            ..Default::default()
+        };
+        let local = json!({ "local::/Users/me/repo": { "mode": "custom", "minutes": 7 } });
+        let aliased = json!({ "mbp::/Users/me/repo": { "mode": "custom", "minutes": 7 } });
+        let key = "projectGitAutoFetchOverrides";
+        let payload = json!({
+            (key): local,
+            "__settingsOverrides": { (key): local }
+        });
+        apply_remote_patch_to_snapshot(
+            &mut snap,
+            5,
+            "update_settings",
+            "settings",
+            &payload,
+            "mbp",
+        );
+        assert_eq!(snap.settings[key], aliased);
+        assert_eq!(snap.settings_overrides[key], aliased);
+
+        let mut forwarded = json!({
+            "snapshot": {
+                "machine": "local",
+                "settings": { (key): local },
+                "settingsOverrides": { (key): local }
+            }
+        });
+        stamp_forwarded_response(&mut forwarded, "mbp");
+        assert_eq!(forwarded["snapshot"]["settings"][key], aliased);
+        assert_eq!(forwarded["snapshot"]["settingsOverrides"][key], aliased);
+
+        let mut request = DomainRequest::SettingsUpdate {
+            target: TargetSpec {
+                machine: Some("mbp".into()),
+                ..Default::default()
+            },
+            patch: snap.settings_overrides,
+        };
+        request.strip_peer_alias("mbp");
+        let DomainRequest::SettingsUpdate { target, patch } = request else {
+            unreachable!();
+        };
+        assert!(target.machine.is_none());
+        assert_eq!(patch, *json!({ (key): local }).as_object().unwrap());
     }
 
     #[tokio::test]

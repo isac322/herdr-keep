@@ -1,3 +1,4 @@
+use crate::domain::settings::PROJECT_OVERRIDE_MAP_KEYS;
 use crate::domain::terminal_tree::EffectiveThreadView;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1027,11 +1028,13 @@ impl DomainRequest {
                         }
                     }
                 }
-                if let Some(Value::Object(ref mut ov)) = patch.get_mut("projectCleanupOverrides") {
-                    let old_map = std::mem::take(ov);
-                    for (mut k, v) in old_map {
-                        rewrite_proj(&mut k);
-                        ov.insert(k, v);
+                for &key in PROJECT_OVERRIDE_MAP_KEYS {
+                    if let Some(Value::Object(ov)) = patch.get_mut(key) {
+                        let old_map = std::mem::take(ov);
+                        for (mut k, v) in old_map {
+                            rewrite_proj(&mut k);
+                            ov.insert(k, v);
+                        }
                     }
                 }
             }

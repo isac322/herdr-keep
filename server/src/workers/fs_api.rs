@@ -1085,7 +1085,7 @@ fn git_worktree_list_checked_out(repo_dir: &Path) -> BTreeMap<String, String> {
     git_worktree_list_details(repo_dir, repo_dir).0
 }
 
-fn resolve_main_repo_root(target: &Path) -> Result<(String, bool), String> {
+pub(crate) fn resolve_main_repo_root(target: &Path) -> Result<(String, bool), String> {
     let rev = run_git_blocking(
         Some(target),
         &[

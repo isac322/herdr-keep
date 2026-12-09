@@ -6747,6 +6747,90 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   host.rpcHandler = async () => ({});
 }
 
+// Settings → Storage: Git auto fetch stays independent of worktree cleanup.
+{
+  seedWorkspace();
+  const alphaKey = "local::/tmp/alpha";
+  const orphanKey = "local::/tmp/old-repo";
+  const fetchWithCleanupOff = {
+    worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, mode: "off" },
+    gitAutoFetchMinutes: 7,
+    projectGitAutoFetchOverrides: { [orphanKey]: { mode: "off" } },
+  };
+  core.updateSettings(fetchWithCleanupOff);
+  const { view, cx } = mountView("keep-settings", { tab: "storage" });
+  try {
+    const render = () => view.render(cx);
+    const latestMutation = () => JSON.parse(JSON.stringify(host.shared.get("keep.rpcOutbox").at(-1)));
+    const selected = (tree, id) => {
+      const { node, path } = findById(tree, id);
+      assert.ok(node, `${id} is rendered`);
+      assert.ok(
+        path.every((el) => el._meta.props.opacity !== 0),
+        `${id} is visible`
+      );
+      assert.ok(Object.hasOwn(node._meta.props, "font_semibold"), `${id} is selected`);
+    };
+    const clickProjectMode = (id, expected) => {
+      clickElement(render(), id);
+      const { method, params, projectOverrideDeltas } = latestMutation();
+      assert.equal(method, "settings.update");
+      assert.ok(!Object.hasOwn(params.patch, "projectCleanupOverrides"));
+      assert.deepEqual(projectOverrideDeltas.projectGitAutoFetchOverrides, { [alphaKey]: expected });
+      assert.deepEqual(params.patch.projectGitAutoFetchOverrides[alphaKey], expected ?? undefined);
+    };
+
+    const tree = render();
+    assert.ok(collectText(tree).includes(core.t("settings.pcFetchSection")));
+    assert.ok(collectText(tree).includes("old-repo"), "Orphan auto-fetch overrides remain editable");
+    selected(tree, "git-auto-fetch-7");
+    const alphaRow = collectIds(tree).find((id) => {
+      if (!/^pc-fetch-mode-\d+-row$/.test(id)) return false;
+      return collectText(findById(tree, id).node).includes("/tmp/alpha");
+    });
+    assert.ok(alphaRow, "The local project has an auto-fetch override row");
+    const modePrefix = alphaRow.slice(0, -"-row".length);
+    const intervalPrefix = modePrefix.replace("-mode-", "-interval-");
+    selected(tree, `${modePrefix}-inherit`);
+    assert.equal(findById(tree, `set-pc-fetch-reveal-${alphaKey}`).node._meta.props.h, 0);
+    clickProjectMode(`${modePrefix}-custom`, { mode: "custom", minutes: 7 });
+    selected(render(), `${intervalPrefix}-7`);
+    clickProjectMode(`${intervalPrefix}-30`, { mode: "custom", minutes: 30 });
+    clickProjectMode(`${modePrefix}-off`, { mode: "off" });
+    clickProjectMode(`${modePrefix}-inherit`, null);
+    assert.ok(!Object.hasOwn(core.getSettings().projectGitAutoFetchOverrides, alphaKey));
+
+    clickElement(render(), "git-auto-fetch-0");
+    assert.equal(latestMutation().method, "settings.update");
+    assert.deepEqual(latestMutation().params.patch, { gitAutoFetchMinutes: 0 });
+    selected(render(), "git-auto-fetch-0");
+    clickProjectMode(`${modePrefix}-custom`, { mode: "custom", minutes: 15 });
+    clickElement(render(), "git-auto-fetch-reset");
+    assert.equal(latestMutation().method, "settings.reset_machine");
+    assert.deepEqual(latestMutation().params, { key: "gitAutoFetchMinutes" });
+    selected(render(), "git-auto-fetch-15");
+
+    const peer = "gpu-box";
+    const peerKey = `${peer}::/tmp/peer-repo`;
+    core.mutateState((d) => {
+      d.projects[peerKey] = { key: peerKey, name: "peer-repo", folder: "/tmp/peer-repo", machine: peer };
+    });
+    view.targetMachine = peer;
+    clickElement(render(), "git-auto-fetch-15");
+    assert.deepEqual(latestMutation().params, { machine: peer, patch: { gitAutoFetchMinutes: 15 } });
+    clickElement(render(), "pc-fetch-mode-0-off");
+    assert.deepEqual(latestMutation().params, {
+      machine: peer,
+      patch: { projectGitAutoFetchOverrides: { "local::/tmp/peer-repo": { mode: "off" } } },
+    });
+    clickElement(render(), "git-auto-fetch-reset");
+    assert.equal(latestMutation().method, "settings.reset_machine");
+    assert.deepEqual(latestMutation().params, { machine: peer, key: "gitAutoFetchMinutes" });
+  } finally {
+    view.close?.();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 3b. Pillars 4–7 & Decisions #1A–#5A Verification (F-10..F-36)
 // ---------------------------------------------------------------------------
