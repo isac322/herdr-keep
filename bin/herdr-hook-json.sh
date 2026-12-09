@@ -9,6 +9,7 @@ fi
 
 sid=""
 sfile=""
+pending_sid=""
 if [ -n "$raw" ]; then
   parsed="$(printf '%s' "$raw" | tr '\n' ' ' | awk '
     function find_key(k,   pat, m) {
@@ -129,6 +130,7 @@ EOF
             }
           ' 2>/dev/null || true)
           if [ -n "$existing_sid" ] && [ "$existing_sid" != "$sid" ]; then
+            pending_sid="$sid"
             sid=""
           fi
         fi
@@ -137,9 +139,9 @@ EOF
   fi
 fi
 
-if [ -n "${HC_TERMINAL_ID:-}" ] && [ -n "$agent" ] && { [ -n "$sid" ] || [ -n "$sfile" ]; }; then
+if [ -n "${HC_TERMINAL_ID:-}" ] && [ -n "$agent" ] && { [ -n "$sid" ] || [ -n "$sfile" ] || [ -n "$pending_sid" ]; }; then
   script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-  "$script_dir/herdr-record-session.sh" "$agent" "$sid" "$sfile" </dev/null >/dev/null 2>&1 || true
+  "$script_dir/herdr-record-session.sh" "$agent" "$sid" "$sfile" "$pending_sid" </dev/null >/dev/null 2>&1 || true
 fi
 
 if [ "$agent" = "agy" ]; then

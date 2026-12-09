@@ -1620,6 +1620,7 @@ pub(crate) fn resolve_hook_labels_with_existing(
         }
     }
 
+    let mut pending_sid = String::new();
     if agent == "agy" {
         let existing_sid_clean = existing_sid.map(str::trim).filter(|s| !s.is_empty());
         let db_opt = agy_db_path.filter(|db| db.is_file());
@@ -1637,9 +1638,11 @@ pub(crate) fn resolve_hook_labels_with_existing(
                 Some(AgyConversationResolution::UnresolvedSubagent) => return None,
                 Some(AgyConversationResolution::NotFound) | None => {
                     if existing_sid_clean.is_some_and(|ex| ex != parent_cid) {
-                        return None;
+                        pending_sid = parent_cid;
+                        sid.clear();
+                    } else {
+                        sid = parent_cid;
                     }
-                    sid = parent_cid;
                 }
             }
         } else if explicit_subagent {
@@ -1658,7 +1661,7 @@ pub(crate) fn resolve_hook_labels_with_existing(
                     AgyConversationResolution::UnresolvedSubagent => return None,
                     AgyConversationResolution::NotFound => {
                         if existing_sid_clean.is_some_and(|ex| ex != sid) {
-                            return None;
+                            pending_sid = std::mem::take(&mut sid);
                         }
                     }
                 }
@@ -1668,7 +1671,7 @@ pub(crate) fn resolve_hook_labels_with_existing(
         sfile.clear();
     }
 
-    if sid.is_empty() && sfile.is_empty() {
+    if sid.is_empty() && sfile.is_empty() && pending_sid.is_empty() {
         return None;
     }
 
@@ -1676,6 +1679,11 @@ pub(crate) fn resolve_hook_labels_with_existing(
     labels.insert("keep.agent".to_string(), agent.to_string());
     if !sid.is_empty() {
         labels.insert("keep.session_id".to_string(), sid);
+        if agent == "agy" {
+            labels.insert("keep.pending_session_id".to_string(), String::new());
+        }
+    } else if !pending_sid.is_empty() {
+        labels.insert("keep.pending_session_id".to_string(), pending_sid);
     }
     if agent == "agy" {
         labels.insert("keep.session_file".to_string(), String::new());
@@ -2256,13 +2264,26 @@ mod tests {
             Some("cid-root"),
         )
         .is_none());
-        assert!(resolve_hook_labels_with_existing(
+        let uncommitted_switch = resolve_hook_labels_with_existing(
             "agy",
             r#"{"conversationId":"cid-uncommitted"}"#,
             Some(&db_path),
             Some("cid-root"),
         )
-        .is_none());
+        .expect("uncommitted switch retains candidate via keep.pending_session_id");
+        assert!(!uncommitted_switch.contains_key("keep.session_id"));
+        assert_eq!(
+            uncommitted_switch
+                .get("keep.pending_session_id")
+                .map(String::as_str),
+            Some("cid-uncommitted")
+        );
+        assert_eq!(
+            uncommitted_switch
+                .get("keep.session_file")
+                .map(String::as_str),
+            Some("")
+        );
 
         let fresh_uncommitted = resolve_hook_labels_with_existing(
             "agy",
@@ -2274,6 +2295,12 @@ mod tests {
         assert_eq!(
             fresh_uncommitted.get("keep.session_id").map(String::as_str),
             Some("cid-uncommitted")
+        );
+        assert_eq!(
+            fresh_uncommitted
+                .get("keep.pending_session_id")
+                .map(String::as_str),
+            Some("")
         );
         assert_eq!(
             fresh_uncommitted
@@ -2292,6 +2319,12 @@ mod tests {
         assert_eq!(
             sub_to_root.get("keep.session_id").map(String::as_str),
             Some("cid-root")
+        );
+        assert_eq!(
+            sub_to_root
+                .get("keep.pending_session_id")
+                .map(String::as_str),
+            Some("")
         );
         assert_eq!(
             sub_to_root.get("keep.session_file").map(String::as_str),

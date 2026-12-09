@@ -9,6 +9,7 @@ fi
 agent="${1:-}"
 sid="${2:-}"
 sfile="${3:-}"
+pending_sid="${4:-}"
 
 if [ -z "$agent" ]; then
   exit 0
@@ -40,6 +41,11 @@ if [ -n "$sid" ]; then
 fi
 if [ "$agent" = "agy" ]; then
   set -- "$@" "keep.session_file="
+  if [ -n "$pending_sid" ]; then
+    set -- "$@" "keep.pending_session_id=$pending_sid"
+  elif [ -n "$sid" ]; then
+    set -- "$@" "keep.pending_session_id="
+  fi
 elif [ -n "$sfile" ]; then
   set -- "$@" "keep.session_file=$sfile"
 fi

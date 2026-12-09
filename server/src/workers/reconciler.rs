@@ -53,6 +53,7 @@ pub struct ReconcileState {
     last_project_alias_scan_at: i64,
     pub tab_enrich_checked_at: HashMap<String, (i64, String)>,
     pub last_probed_raw_sid_by_tab: HashMap<String, String>,
+    pub pending_sid_first_seen_by_tab: HashMap<String, (String, i64)>,
     pub agy_meta_cache: HashMap<(String, String, String), (i64, String)>,
     pub session_probe_cache: HashMap<(String, String, String), (i64, String)>,
     pub tombstone_prune_grace_ms: i64,
@@ -77,6 +78,7 @@ impl Default for ReconcileState {
             last_project_alias_scan_at: 0,
             tab_enrich_checked_at: HashMap::new(),
             last_probed_raw_sid_by_tab: HashMap::new(),
+            pending_sid_first_seen_by_tab: HashMap::new(),
             agy_meta_cache: HashMap::new(),
             session_probe_cache: HashMap::new(),
             tombstone_prune_grace_ms: 30_000,
@@ -138,6 +140,8 @@ struct PendingEnrichTask {
     cur_live_sid: Option<String>,
     lead_term_addr: Option<String>,
     raw_label_sid: String,
+    pending_label_sid: String,
+    pending_expired: bool,
     has_stale_agy_sfile: bool,
     expected_lead_labels: BTreeMap<String, Option<String>>,
     agent_started_at_ms: Option<i64>,
@@ -583,7 +587,11 @@ fn collect_claimed_sessions(
     for p in &snap.panes {
         if let Some(term) = p.terminal.as_ref().and_then(|a| snap.terminals.get(a)) {
             let entry = claimed.entry(p.tab.clone()).or_default();
-            for key in ["keep.session_id", "t3.session_id"] {
+            for key in [
+                "keep.session_id",
+                "t3.session_id",
+                "keep.pending_session_id",
+            ] {
                 if let Some(val) = term.labels.get(key) {
                     let tr = val.trim();
                     if !tr.is_empty() {
@@ -943,16 +951,49 @@ fn enqueue_tab_probes(
         })
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
+    let pending_label_sid = if ag_kind == "agy" {
+        lead_term
+            .and_then(|t| t.labels.get("keep.pending_session_id"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let pending_expired = if !pending_label_sid.is_empty() && pending_label_sid != raw_label_sid {
+        let first_seen = match state.pending_sid_first_seen_by_tab.get(tab_id) {
+            Some((s, ts)) if s == &pending_label_sid => *ts,
+            _ => {
+                state
+                    .pending_sid_first_seen_by_tab
+                    .insert(tab_id.to_string(), (pending_label_sid.clone(), now));
+                now
+            }
+        };
+        now - first_seen >= 30_000
+    } else {
+        state.pending_sid_first_seen_by_tab.remove(tab_id);
+        false
+    };
+    let probe_sid = if !pending_label_sid.is_empty() {
+        pending_label_sid.clone()
+    } else {
+        sid.clone()
+    };
     let has_stale_agy_sfile = ag_kind == "agy"
         && lead_term.is_some_and(|t| {
             t.labels.contains_key("keep.session_file") || t.labels.contains_key("t3.session_file")
         });
     let expected_lead_labels: BTreeMap<String, Option<String>> = if ag_kind == "agy" {
         if let Some(lt) = lead_term {
-            ["keep.session_id", "keep.session_file", "t3.session_file"]
-                .iter()
-                .map(|k| ((*k).to_string(), lt.labels.get(*k).cloned()))
-                .collect()
+            [
+                "keep.session_id",
+                "keep.pending_session_id",
+                "keep.session_file",
+                "t3.session_file",
+            ]
+            .iter()
+            .map(|k| ((*k).to_string(), lt.labels.get(*k).cloned()))
+            .collect()
         } else {
             BTreeMap::new()
         }
@@ -979,8 +1020,8 @@ fn enqueue_tab_probes(
         .map(String::as_str)
         .unwrap_or(prev_sid);
     let had_prev_sid = !prev_sid.is_empty();
-    let sid_changed = !sid.is_empty() && sid != prev_sid;
-    let raw_sid_changed = !sid.is_empty() && sid != last_raw_sid;
+    let sid_changed = !probe_sid.is_empty() && probe_sid != prev_sid;
+    let raw_sid_changed = !probe_sid.is_empty() && probe_sid != last_raw_sid;
 
     let mut want_title =
         title_source != "manual" && (ag_kind == "agy" || live_pane_title.is_empty() || sid_changed);
@@ -988,7 +1029,7 @@ fn enqueue_tab_probes(
     let lead_fg_name = lead_term.map(|t| t.program.as_str()).unwrap_or("");
     // Skip cwd fallback on brand-new untouched or shell-only sessions so they never steal another tab's title.
     if want_title
-        && sid.is_empty()
+        && probe_sid.is_empty()
         && sfile.is_empty()
         && ((max_turn == 0 && status == "idle")
             || !can_scan_fallback_sessions(lead_reported, max_turn, lead_fg_name))
@@ -996,19 +1037,43 @@ fn enqueue_tab_probes(
         want_title = false;
     }
 
-    if want_title && !raw_sid_changed && last_checked > 0 && now - last_checked < 15_000 {
+    if want_title
+        && !raw_sid_changed
+        && !pending_expired
+        && last_checked > 0
+        && now - last_checked < 15_000
+    {
         want_title = false;
     }
 
     let want_agy_sync = ag_kind == "agy"
-        && !sid.is_empty()
+        && !probe_sid.is_empty()
         && (has_stale_agy_sfile
+            || !pending_label_sid.is_empty()
             || !cur_live_agent_ok
-            || cur_live_sid.as_deref() != Some(sid.as_str()))
-        && (raw_sid_changed || last_checked == 0 || now - last_checked >= 15_000);
+            || cur_live_sid.as_deref() != Some(probe_sid.as_str()))
+        && (raw_sid_changed
+            || pending_expired
+            || last_checked == 0
+            || now - last_checked >= 15_000);
+
+    let pending_retry_due = if !pending_label_sid.is_empty()
+        && pending_label_sid != raw_label_sid
+        && !pending_expired
+        && last_checked > 0
+        && now - last_checked < 15_000
+    {
+        Some(last_checked + 15_000)
+    } else {
+        None
+    };
+    let combined_due = match (live_claim_due, pending_retry_due) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
 
     if !want_title && !want_live_claim && !want_agy_sync {
-        return live_claim_due;
+        return combined_due;
     }
 
     let fg_pid = lead_term.and_then(|t| t.foreground_pid);
@@ -1020,7 +1085,7 @@ fn enqueue_tab_probes(
         .unwrap_or(eff_started_at);
 
     let key = if ag_kind == "agy" {
-        let filter = if sid.is_empty() {
+        let filter = if probe_sid.is_empty() {
             let claimed_by_tab = claimed_cache.get_or_insert_with(|| {
                 collect_claimed_sessions(snap_for_claims, threads_for_claims)
             });
@@ -1036,7 +1101,7 @@ fn enqueue_tab_probes(
         };
         Some(TitleProbeKey::Agy {
             cwd: tab_cwd,
-            sid: sid.clone(),
+            sid: probe_sid.clone(),
             space_folder: sp_folder.to_string(),
             filter,
         })
@@ -1102,10 +1167,10 @@ fn enqueue_tab_probes(
         state
             .tab_enrich_checked_at
             .insert(tab_id.to_string(), (now, sid.clone()));
-        if !sid.is_empty() {
+        if !probe_sid.is_empty() {
             state
                 .last_probed_raw_sid_by_tab
-                .insert(tab_id.to_string(), sid.clone());
+                .insert(tab_id.to_string(), probe_sid.clone());
         }
     }
     if let Some(k) = key {
@@ -1123,12 +1188,14 @@ fn enqueue_tab_probes(
             cur_live_sid,
             lead_term_addr: lead_term.map(|t| t.address.clone()),
             raw_label_sid,
+            pending_label_sid,
+            pending_expired,
             has_stale_agy_sfile,
             expected_lead_labels,
             agent_started_at_ms: Some(eff_started_at),
         });
     }
-    live_claim_due
+    combined_due
 }
 
 fn parse_dormant_pane_snapshot(
@@ -1934,9 +2001,10 @@ pub async fn reconcile_local_with_forest(
                                 .insert(term.address.clone(), cur_ag);
                             state.shell_idle_since_by_term.remove(&term.address);
                         } else if is_idle_shell_eligible_for_label_cleanup(term, Some(p)) {
-                            const STALE_AGENT_LABELS: [&str; 6] = [
+                            const STALE_AGENT_LABELS: [&str; 7] = [
                                 "keep.agent",
                                 "keep.session_id",
+                                "keep.pending_session_id",
                                 "keep.session_file",
                                 "t3.agent",
                                 "t3.session_id",
@@ -2473,6 +2541,9 @@ pub async fn reconcile_local_with_forest(
             .last_probed_raw_sid_by_tab
             .retain(|k, _| active_tab_ids.contains(k));
         state
+            .pending_sid_first_seen_by_tab
+            .retain(|k, _| active_tab_ids.contains(k));
+        state
             .live_claim_checked_at
             .retain(|k, _| active_tab_ids.contains(k));
         state
@@ -2680,6 +2751,7 @@ pub async fn reconcile_local_with_forest(
                             root_id: conversation_id,
                             ..
                         } => {
+                            state.pending_sid_first_seen_by_tab.remove(&t.tab_id);
                             if t.want_title || t.want_agy_sync {
                                 state
                                     .tab_enrich_checked_at
@@ -2694,7 +2766,16 @@ pub async fn reconcile_local_with_forest(
                             }
                         }
                         AgyConversationResolution::NotFound => {
-                            if t.want_title || t.want_agy_sync {
+                            if !t.pending_label_sid.is_empty() && !t.pending_expired {
+                                if t.want_title || t.want_agy_sync {
+                                    state
+                                        .tab_enrich_checked_at
+                                        .insert(t.tab_id.clone(), (now - 13_500, t.prev_sid.clone()));
+                                    let due = now + 1_500;
+                                    live_claim_due_at =
+                                        Some(live_claim_due_at.map(|c| c.min(due)).unwrap_or(due));
+                                }
+                            } else if t.want_title || t.want_agy_sync {
                                 let ts = if t.had_prev_sid { now - 13_500 } else { now };
                                 state
                                     .tab_enrich_checked_at
@@ -2738,10 +2819,26 @@ pub async fn reconcile_local_with_forest(
                         }));
                 let need_heal_agy_labels = t.ag_kind == "agy"
                     && t.lead_term_addr.is_some()
-                    && agy_root.is_some_and(|root_id| {
-                        t.has_stale_agy_sfile
-                            || (!t.raw_label_sid.is_empty() && t.raw_label_sid != root_id)
-                    });
+                    && match o.agy_resolution.as_ref() {
+                        Some(AgyConversationResolution::Root { conversation_id, .. })
+                        | Some(AgyConversationResolution::SubagentOfRoot {
+                            root_id: conversation_id,
+                            ..
+                        }) => {
+                            t.has_stale_agy_sfile
+                                || !t.pending_label_sid.is_empty()
+                                || (!t.raw_label_sid.is_empty()
+                                    && t.raw_label_sid != *conversation_id)
+                        }
+                        Some(AgyConversationResolution::UnresolvedSubagent) => {
+                            t.has_stale_agy_sfile || !t.pending_label_sid.is_empty()
+                        }
+                        Some(AgyConversationResolution::NotFound) => {
+                            !t.pending_label_sid.is_empty()
+                                && (t.pending_expired || t.pending_label_sid == t.raw_label_sid)
+                        }
+                        None => false,
+                    };
                 (need_title, need_claim, need_heal_agy_labels)
             };
 
@@ -2941,16 +3038,33 @@ pub async fn reconcile_local_with_forest(
                     }
 
                     if need_heal_agy_labels {
-                        if let (Some(term_addr), Some(root_id)) = (
-                            task.lead_term_addr.as_ref(),
-                            outcome
+                        if let Some(term_addr) = task.lead_term_addr.as_ref() {
+                            let resolved_root_id = outcome
                                 .agy_resolution
                                 .as_ref()
-                                .and_then(|r| r.resolved_root().map(|(cid, _)| cid)),
-                        ) {
+                                .and_then(|r| r.resolved_root().map(|(cid, _)| cid));
                             let mut patch = BTreeMap::new();
-                            if !task.raw_label_sid.is_empty() && task.raw_label_sid != root_id {
-                                patch.insert("keep.session_id".to_string(), root_id.to_string());
+                            if let Some(root_id) = resolved_root_id {
+                                if (!task.raw_label_sid.is_empty()
+                                    || !task.pending_label_sid.is_empty())
+                                    && task.raw_label_sid != root_id
+                                {
+                                    patch.insert("keep.session_id".to_string(), root_id.to_string());
+                                }
+                            }
+                            if !task.pending_label_sid.is_empty()
+                                && (resolved_root_id.is_some()
+                                    || matches!(
+                                        outcome.agy_resolution.as_ref(),
+                                        Some(AgyConversationResolution::UnresolvedSubagent)
+                                    )
+                                    || (matches!(
+                                        outcome.agy_resolution.as_ref(),
+                                        Some(AgyConversationResolution::NotFound)
+                                    ) && (task.pending_expired
+                                        || task.pending_label_sid == task.raw_label_sid)))
+                            {
+                                patch.insert("keep.pending_session_id".to_string(), String::new());
                             }
                             if task.has_stale_agy_sfile {
                                 if task
@@ -2982,9 +3096,19 @@ pub async fn reconcile_local_with_forest(
                                     .await
                                 {
                                     did_local_mutate = true;
-                                    state
-                                        .last_probed_raw_sid_by_tab
-                                        .insert(task.tab_id.clone(), root_id.to_string());
+                                    state.pending_sid_first_seen_by_tab.remove(&task.tab_id);
+                                    if let Some(root_id) = resolved_root_id {
+                                        state
+                                            .last_probed_raw_sid_by_tab
+                                            .insert(task.tab_id.clone(), root_id.to_string());
+                                    } else if !task.raw_label_sid.is_empty() {
+                                        state.last_probed_raw_sid_by_tab.insert(
+                                            task.tab_id.clone(),
+                                            task.raw_label_sid.clone(),
+                                        );
+                                    } else {
+                                        state.last_probed_raw_sid_by_tab.remove(&task.tab_id);
+                                    }
                                 }
                             }
                         }
@@ -4564,7 +4688,38 @@ pub async fn unload_local_thread_locked(
 
             if agent_kind == "agy" {
                 session_file.clear();
-                if !session_id.trim().is_empty() {
+                let pending_sid = labels
+                    .get("keep.pending_session_id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != session_id.trim());
+                let resolved_from_pending = if let Some(psid) = pending_sid {
+                    match tokio::task::spawn_blocking(move || {
+                        resolve_agy_conversation_default(&psid)
+                    })
+                    .await
+                    {
+                        Ok(
+                            AgyConversationResolution::Root {
+                                conversation_id,
+                                title,
+                            }
+                            | AgyConversationResolution::SubagentOfRoot {
+                                root_id: conversation_id,
+                                root_title: title,
+                            },
+                        ) => {
+                            session_id = conversation_id;
+                            if !title.is_empty() {
+                                discovered_title = title;
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !resolved_from_pending && !session_id.trim().is_empty() {
                     let sid_check = session_id.clone();
                     let live_sid_fallback = existing
                         .as_ref()
@@ -4760,28 +4915,50 @@ pub async fn unload_local_thread_locked(
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default();
                 if sec_agent == "agy" {
-                    if !sid.is_empty() {
+                    let sec_pending_sid = t
+                        .and_then(|tm| tm.labels.get("keep.pending_session_id"))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && s != &sid);
+                    if !sid.is_empty() || sec_pending_sid.is_some() {
                         let sid_check = sid.clone();
                         match tokio::task::spawn_blocking(move || {
-                            resolve_agy_conversation_default(&sid_check)
+                            let pending_res = sec_pending_sid
+                                .as_deref()
+                                .map(resolve_agy_conversation_default);
+                            let sid_res = (!sid_check.trim().is_empty())
+                                .then(|| resolve_agy_conversation_default(&sid_check));
+                            (pending_res, sid_res)
                         })
                         .await
                         {
-                            Ok(
-                                AgyConversationResolution::Root {
-                                    conversation_id, ..
-                                }
-                                | AgyConversationResolution::SubagentOfRoot {
-                                    root_id: conversation_id,
-                                    ..
-                                },
-                            ) => (conversation_id, String::new()),
-                            Ok(AgyConversationResolution::UnresolvedSubagent) => {
+                            Ok((
+                                Some(
+                                    AgyConversationResolution::Root {
+                                        conversation_id, ..
+                                    }
+                                    | AgyConversationResolution::SubagentOfRoot {
+                                        root_id: conversation_id,
+                                        ..
+                                    },
+                                ),
+                                _,
+                            )) => (conversation_id, String::new()),
+                            Ok((
+                                _,
+                                Some(
+                                    AgyConversationResolution::Root {
+                                        conversation_id, ..
+                                    }
+                                    | AgyConversationResolution::SubagentOfRoot {
+                                        root_id: conversation_id,
+                                        ..
+                                    },
+                                ),
+                            )) => (conversation_id, String::new()),
+                            Ok((_, Some(AgyConversationResolution::UnresolvedSubagent))) => {
                                 (String::new(), String::new())
                             }
-                            Ok(AgyConversationResolution::NotFound) | Err(_) => {
-                                (sid, String::new())
-                            }
+                            Ok((_, _)) | Err(_) => (sid, String::new()),
                         }
                     } else {
                         (String::new(), String::new())
@@ -7699,6 +7876,458 @@ mod tests {
         assert_eq!(snap.session_id, "cid-root");
         assert_eq!(snap.session_file, "");
         assert!(!snap.session_file_exists);
+    }
+
+    #[tokio::test]
+    async fn agy_pending_session_id_promotes_new_root_drops_subagent_expires_and_unloads() {
+        use rusqlite::Connection;
+
+        let _home_lock = crate::workers::sessions::TEST_HOME_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_tmp = tmp.path().join("home");
+        let repo_dir = tmp.path().join("demo");
+        let agy_dir = home_tmp.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let _home_guard = crate::workers::sessions::TestHomeGuard::set(&home_tmp);
+
+        let db_path = agy_dir.join("conversation_summaries.db");
+        let uri_json =
+            serde_json::to_string(&vec![format!("file://{}", repo_dir.display())]).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT,
+                    last_modified_time TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cid-root",
+                    "Root Session",
+                    "",
+                    0,
+                    "",
+                    uri_json,
+                    "2026-12-09 10:00:00+00:00"
+                ],
+            )
+            .unwrap();
+        }
+
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let store = std::sync::Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let events = EventBus::new(128);
+        let tab_locks = TabLockRegistry::new();
+        let git_pr = GitPrWorker::new(
+            std::sync::Arc::clone(&store),
+            events.clone(),
+            std::sync::Arc::new(|| "core-test".to_string()),
+        );
+        let (mock, core_client) = crate::core_client::test_mock::MockCore::start(
+            tmp.path(),
+            json!({
+                "spaces": [{
+                    "id": "sp-1",
+                    "name": "demo",
+                    "folder": repo_str,
+                    "tabs": [
+                        {
+                            "id": "tb-switch",
+                            "name": "",
+                            "active": true,
+                            "root": { "id": "p-switch", "type": "block", "content": { "terminal": "term-switch" } }
+                        },
+                        {
+                            "id": "tb-unload-ok",
+                            "name": "",
+                            "active": false,
+                            "root": { "id": "p-unload-ok", "type": "block", "content": { "terminal": "term-unload-ok" } }
+                        },
+                        {
+                            "id": "tb-unload-drop",
+                            "name": "",
+                            "active": false,
+                            "root": { "id": "p-unload-drop", "type": "block", "content": { "terminal": "term-unload-drop" } }
+                        }
+                    ]
+                }]
+            }),
+            vec![
+                json!({
+                    "address": "term-switch",
+                    "program": "agy",
+                    "agent": "agy",
+                    "status": { "app": "antigravity", "state": "idle" },
+                    "turn": 1,
+                    "cwd": repo_str,
+                    "title": "agy",
+                    "created_ms": 1_796_800_000_000i64,
+                    "labels": {
+                        "keep.agent": "agy",
+                        "keep.session_id": "cid-root"
+                    }
+                }),
+                json!({
+                    "address": "term-unload-ok",
+                    "program": "agy",
+                    "agent": "agy",
+                    "status": { "app": "antigravity", "state": "idle" },
+                    "turn": 1,
+                    "cwd": repo_str,
+                    "title": "agy",
+                    "created_ms": 1_796_800_000_000i64,
+                    "labels": {
+                        "keep.agent": "agy",
+                        "keep.session_id": "cid-root"
+                    }
+                }),
+                json!({
+                    "address": "term-unload-drop",
+                    "program": "agy",
+                    "agent": "agy",
+                    "status": { "app": "antigravity", "state": "idle" },
+                    "turn": 1,
+                    "cwd": repo_str,
+                    "title": "agy",
+                    "created_ms": 1_796_800_000_000i64,
+                    "labels": {
+                        "keep.agent": "agy",
+                        "keep.session_id": "cid-root"
+                    }
+                }),
+            ],
+        );
+        core_client.refresh_all().await.unwrap();
+        let mut rstate = ReconcileState::default();
+
+        // Initial reconcile attaches cid-root + Root Session across all tabs.
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        assert_eq!(
+            store.get_thread("tb-switch").unwrap().unwrap().title,
+            "Root Session"
+        );
+
+        // 1. Uncommitted new root candidate in keep.pending_session_id:
+        //    First tick (NotFound) must preserve Root Session, keep live_session_id=cid-root,
+        //    keep keep.pending_session_id intact, and schedule a 1.5s retry via live_claim_due_at.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.get_mut("term-switch").unwrap()["labels"]["keep.pending_session_id"] =
+                json!("cid-next");
+        }
+        core_client.refresh_all().await.unwrap();
+        let out_uncommitted = reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        assert!(
+            out_uncommitted.live_claim_due_at.is_some(),
+            "NotFound pending_session_id must schedule a short retry deadline"
+        );
+        let rec_pending = store.get_thread("tb-switch").unwrap().unwrap();
+        assert_eq!(rec_pending.title, "Root Session");
+        assert_eq!(rec_pending.jsonl_title, "Root Session");
+        assert_eq!(rec_pending.live_session_id.as_deref(), Some("cid-root"));
+        {
+            let st = mock.state.lock().unwrap();
+            let labels = st.terminals["term-switch"]["labels"].as_object().unwrap();
+            assert_eq!(
+                labels.get("keep.session_id").and_then(|v| v.as_str()),
+                Some("cid-root")
+            );
+            assert_eq!(
+                labels
+                    .get("keep.pending_session_id")
+                    .and_then(|v| v.as_str()),
+                Some("cid-next")
+            );
+        }
+
+        // Now cid-next commits as a Root row; simulate the 1.5s retry delay elapsing.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cid-next",
+                    "Next Root Session",
+                    "",
+                    0,
+                    "",
+                    uri_json,
+                    "2026-12-09 10:05:00+00:00"
+                ],
+            )
+            .unwrap();
+        }
+        for (ts, _) in rstate.tab_enrich_checked_at.values_mut() {
+            *ts -= 2_000;
+        }
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        let rec_promoted = store.get_thread("tb-switch").unwrap().unwrap();
+        assert_eq!(rec_promoted.title, "Next Root Session");
+        assert_eq!(rec_promoted.jsonl_title, "Next Root Session");
+        assert_eq!(rec_promoted.live_session_id.as_deref(), Some("cid-next"));
+        {
+            let st = mock.state.lock().unwrap();
+            let labels = st.terminals["term-switch"]["labels"].as_object().unwrap();
+            assert_eq!(
+                labels.get("keep.session_id").and_then(|v| v.as_str()),
+                Some("cid-next")
+            );
+            assert!(
+                !labels.contains_key("keep.pending_session_id"),
+                "confirmed pending_session_id promotion must delete keep.pending_session_id"
+            );
+        }
+
+        // 2. Uncommitted subagent that later commits as a child / orphan subagent:
+        //    Must NOT alter title or keep.session_id=cid-next, and must clear keep.pending_session_id.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.get_mut("term-switch").unwrap()["labels"]["keep.pending_session_id"] =
+                json!("cid-sub-late");
+        }
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cid-sub-late",
+                    "",
+                    "cid-next",
+                    1,
+                    "research",
+                    uri_json,
+                    "2026-12-09 10:06:00+00:00"
+                ],
+            )
+            .unwrap();
+        }
+        core_client.refresh_all().await.unwrap();
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        let rec_after_sub = store.get_thread("tb-switch").unwrap().unwrap();
+        assert_eq!(rec_after_sub.title, "Next Root Session");
+        assert_eq!(rec_after_sub.live_session_id.as_deref(), Some("cid-next"));
+        {
+            let st = mock.state.lock().unwrap();
+            let labels = st.terminals["term-switch"]["labels"].as_object().unwrap();
+            assert_eq!(
+                labels.get("keep.session_id").and_then(|v| v.as_str()),
+                Some("cid-next")
+            );
+            assert!(!labels.contains_key("keep.pending_session_id"));
+        }
+
+        // Also verify orphan subagent with empty parent drops keep.pending_session_id safely.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cid-orphan-late",
+                    "",
+                    "",
+                    0,
+                    "self",
+                    uri_json,
+                    "2026-12-09 10:06:30+00:00"
+                ],
+            )
+            .unwrap();
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.get_mut("term-switch").unwrap()["labels"]["keep.pending_session_id"] =
+                json!("cid-orphan-late");
+        }
+        core_client.refresh_all().await.unwrap();
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        {
+            let st = mock.state.lock().unwrap();
+            let labels = st.terminals["term-switch"]["labels"].as_object().unwrap();
+            assert_eq!(
+                labels.get("keep.session_id").and_then(|v| v.as_str()),
+                Some("cid-next")
+            );
+            assert!(!labels.contains_key("keep.pending_session_id"));
+        }
+        assert_eq!(
+            store.get_thread("tb-switch").unwrap().unwrap().title,
+            "Next Root Session"
+        );
+
+        // 3. Stale NotFound keep.pending_session_id expires after 30s and is deleted via CAS.
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.get_mut("term-switch").unwrap()["labels"]["keep.pending_session_id"] =
+                json!("cid-never-exists");
+        }
+        core_client.refresh_all().await.unwrap();
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        if let Some((_, first_ts)) = rstate.pending_sid_first_seen_by_tab.get_mut("tb-switch") {
+            *first_ts -= 35_000;
+        } else {
+            panic!("expected pending_sid_first_seen_by_tab entry for cid-never-exists");
+        }
+        reconcile_local_once(
+            &store,
+            &core_client,
+            &git_pr,
+            &events,
+            "core-test",
+            tmp.path(),
+            false,
+            &tab_locks,
+            &mut rstate,
+        )
+        .await;
+        {
+            let st = mock.state.lock().unwrap();
+            let labels = st.terminals["term-switch"]["labels"].as_object().unwrap();
+            assert_eq!(
+                labels.get("keep.session_id").and_then(|v| v.as_str()),
+                Some("cid-next")
+            );
+            assert!(
+                !labels.contains_key("keep.pending_session_id"),
+                "expired keep.pending_session_id must be cleared via CAS"
+            );
+        }
+
+        // 4. unload_local_thread before reconcile:
+        //    - confirmed Root in keep.pending_session_id switches snapshot to new root.
+        //    - NotFound/UnresolvedSubagent in keep.pending_session_id retains previous cid-root.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "cid-unload-root",
+                    "Unloaded Fresh Root",
+                    "",
+                    0,
+                    "",
+                    uri_json,
+                    "2026-12-09 10:07:00+00:00"
+                ],
+            )
+            .unwrap();
+        }
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.terminals.get_mut("term-unload-ok").unwrap()["labels"]["keep.pending_session_id"] =
+                json!("cid-unload-root");
+            st.terminals.get_mut("term-unload-drop").unwrap()["labels"]
+                ["keep.pending_session_id"] = json!("cid-orphan-late");
+        }
+        core_client.refresh_all().await.unwrap();
+
+        assert!(matches!(
+            unload_local_thread(
+                &tab_locks,
+                &store,
+                &core_client,
+                &events,
+                "core-test",
+                "tb-unload-ok",
+                true,
+            )
+            .await,
+            Ok(Some(_))
+        ));
+        let un_ok = store.get_thread("tb-unload-ok").unwrap().unwrap();
+        let snap_ok = un_ok.snapshot.expect("snapshot for tb-unload-ok");
+        assert_eq!(snap_ok.session_id, "cid-unload-root");
+        assert_eq!(snap_ok.session_file, "");
+
+        assert!(matches!(
+            unload_local_thread(
+                &tab_locks,
+                &store,
+                &core_client,
+                &events,
+                "core-test",
+                "tb-unload-drop",
+                true,
+            )
+            .await,
+            Ok(Some(_))
+        ));
+        let un_drop = store.get_thread("tb-unload-drop").unwrap().unwrap();
+        let snap_drop = un_drop.snapshot.expect("snapshot for tb-unload-drop");
+        assert_eq!(snap_drop.session_id, "cid-root");
+        assert_eq!(snap_drop.session_file, "");
     }
 
     #[tokio::test]
