@@ -2761,7 +2761,7 @@ export function getKeyScopeOverridesMap(
       if (hasOverrideInMap(machineSettingsMap[r.mk], fleetWc, key)) {
         let rs = cachedRemoteSettings.get(r.scope);
         if (!rs) {
-          rs = getMachineSettings(r.scope, fullSettings);
+          rs = getMachineSettings(r.scope);
           cachedRemoteSettings.set(r.scope, rs);
         }
         out.push({
@@ -7753,7 +7753,7 @@ export function resolveWorktreeBaseDir(
   settings: KeepSettings | null = null
 ): string {
   const s = settings || getSettings();
-  const ms = getMachineSettings(machine, s);
+  const ms = getMachineSettings(machine, settings);
   return resolveConfiguredBaseDir(
     ms?.worktreeBaseDir,
     ".keep-worktrees",
@@ -7769,7 +7769,7 @@ export function resolveScratchBaseDir(
   settings: KeepSettings | null = null
 ): string {
   const s = settings || getSettings();
-  const ms = getMachineSettings(machine, s);
+  const ms = getMachineSettings(machine, settings);
   return resolveConfiguredBaseDir(
     ms?.scratchBaseDir,
     ".herdr/scratch",
@@ -7797,7 +7797,7 @@ export async function resolveProjectsBaseDir(
   settings: KeepSettings | null = null
 ): Promise<string> {
   const s = settings || getSettings();
-  const ms = getMachineSettings(machine, s);
+  const ms = getMachineSettings(machine, settings);
   const baseHome = normalizeFolderPath(
     machineHome ?? (await resolveMachineHome(machine)) ?? (machine ? "~" : home() || "/")
   );
@@ -7809,7 +7809,7 @@ export async function resolveProjectsBaseDir(
   }
   const counts = new Map<string, number>();
   const st = getState();
-  for (const p of getAllProjects(st, spaces(), s)) {
+  for (const p of getAllProjects(st, spaces(), settings)) {
     if (p.isScratch || (p.machine ?? null) !== (machine ?? null) || !p.folder) continue;
     if (isHomeFolder(p.folder, baseHome) || isManagedWorktreePath(p.folder, ms, machine, baseHome)) continue;
     const par = parentDir(p.folder);
@@ -7984,8 +7984,8 @@ export async function discoverMachineRepos(
   const st = getState();
   const machineHome = await resolveMachineHome(machine);
   const baseHome = normalizeFolderPath(machineHome || (machine ? "~" : home() || "/"));
-  const projects = getAllProjects(st, spaces(), s);
-  const ms = getMachineSettings(machine, s);
+  const projects = getAllProjects(st, spaces());
+  const ms = getMachineSettings(machine);
 
   const specMap = new Map<string, number>();
   const addSpec = (rawPath: string, depth: number) => {
@@ -8673,8 +8673,7 @@ function resolvePersistedProjectTarget(
   if (!projectKey) return null;
   const st = getState();
   const allSpaces = spaces();
-  const s = getSettings();
-  const proj = getAllProjects(st, allSpaces, s).find((p) => p.key === projectKey || p.persistedKey === projectKey);
+  const proj = getAllProjects(st, allSpaces).find((p) => p.key === projectKey || p.persistedKey === projectKey);
   if (!proj || proj.isScratch || !proj.folder) return null;
   const pKey =
     proj.persistedKey ||
@@ -8897,10 +8896,9 @@ export async function removeProject(
 ): Promise<boolean> {
   if (!projectKey) return false;
   const st = getState();
-  const s = getSettings();
   const allSpaces = spaces();
-  const proj = getAllProjects(st, allSpaces, s).find((p) => p.key === projectKey || p.persistedKey === projectKey);
-  const unifiedBefore = findUnifiedProjectByKey(projectKey, st, allSpaces, s);
+  const proj = getAllProjects(st, allSpaces).find((p) => p.key === projectKey || p.persistedKey === projectKey);
+  const unifiedBefore = findUnifiedProjectByKey(projectKey, st, allSpaces);
   const targetSpaces = proj ? proj.spaceIds || [] : [];
   const pKey = proj?.persistedKey || (proj?.folder ? projectStorageKey(proj.machine, proj.folder) : projectKey);
   if (closeSpaces && !proj) return false;

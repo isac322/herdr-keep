@@ -13116,6 +13116,87 @@ assert.equal(
     );
     offView.close?.();
 
+    // All-scope cleanup lastRun entries interleave hosts round-robin so one host with 8+ entries does not hide peers
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "gpu-box", state: "connected", layout: "ready" },
+    ];
+    host.shared.set("keep.daemonStatus", { status: "connected" });
+    host.shared.set("keep.daemonPeers", [
+      { name: "gpu-box", core_id: "c-gpu", state: "connected", protocol_version: 2 },
+    ]);
+    core.mutateState((d) => {
+      const now = Date.now();
+      d.cleanup = {
+        running: false,
+        lastRun: {
+          finishedAt: now - 1000,
+          counts: { removed: 10, kept: 0, failed: 0 },
+          entries: Array.from({ length: 10 }, (_, i) => ({
+            tabId: `t-loc-${i}`,
+            title: `local-task-${i}`,
+            outcome: "deleted",
+            reason: "merged",
+          })),
+        },
+      };
+      d.cleanupByMachine = {
+        "gpu-box": {
+          running: false,
+          lastRun: {
+            finishedAt: now - 5000,
+            counts: { removed: 2, kept: 0, failed: 0 },
+            entries: [
+              { tabId: "t-rem-0", title: "peer-task-0", outcome: "deleted", reason: "merged" },
+              { tabId: "t-rem-1", title: "peer-task-1", outcome: "kept", reason: "dirty" },
+            ],
+          },
+        },
+      };
+    });
+    const { view: rrView, cx: rrCx } = mountView("keep-settings", { tab: "storage" });
+    await flushAsync();
+    const rrText = collectText(rrView.render(rrCx)).join(" ");
+    assert.ok(rrText.includes("local-task-0"), "24 (All-lastRun-fairness): keeps newest local entries");
+    assert.ok(
+      rrText.includes("@gpu-box · peer-task-0"),
+      "24 (All-lastRun-fairness): includes remote entries even when local has 10 entries"
+    );
+    rrView.close?.();
+
+    // Remote offline -> online transition re-probes CLI agents instead of getting stuck on Not found
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "gpu-box", state: "disconnected", layout: "ready" },
+    ];
+    host.shared.set("keep.daemonPeers", [
+      { name: "gpu-box", core_id: "c-gpu", state: "disconnected", protocol_version: 2 },
+    ]);
+    const { view: reView, cx: reCx } = mountView("keep-settings", { tab: "system", machine: "gpu-box" });
+    await flushAsync();
+    assert.equal(reView.agentsLoaded, false, "24 (Agent-online-reprobe): offline remote keeps agentsLoaded=false");
+    const offlineSysText = collectText(reView.render(reCx)).join(" ");
+    assert.ok(
+      offlineSysText.includes(core.t("settings.machineStateOffline")),
+      "24 (Agent-online-reprobe): offline remote displays Offline pill"
+    );
+    host.machines = [
+      { name: null, status: "connected" },
+      { name: "gpu-box", state: "connected", layout: "ready" },
+    ];
+    host.shared.set("keep.daemonPeers", [
+      { name: "gpu-box", core_id: "c-gpu", state: "connected", protocol_version: 2 },
+    ]);
+    reView.render(reCx);
+    await flushAsync();
+    const reOnlineText = collectText(reView.render(reCx)).join(" ");
+    assert.equal(reView.agentsLoaded, true, "24 (Agent-online-reprobe): online recovery completes agent probe");
+    assert.ok(
+      reOnlineText.includes(core.t("settings.agentReady")),
+      "24 (Agent-online-reprobe): re-probed online host shows Ready agents instead of stale Not found"
+    );
+    reView.close?.();
+
     console.log(
       "PASS (24): Bento Proposal 2 presets, Scope B switcher (1/2-3/4+ hosts), jump pill, overrides-only, reset & v0.7.1 fixes"
     );

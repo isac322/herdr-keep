@@ -10029,6 +10029,69 @@ console.log("PASS Part C: 2/2 cross-machine portability assertions");
     host.shared.delete("keep.remoteV2Peers");
     host.shared.delete("keep.remoteMachineEffective");
 
+    // Verify getKeyScopeOverridesMap, resolveScratchBaseDir, and resolveProjectsBaseDir honor fleet & peer layers
+    host.shared.set("keep.fleetSettings", {
+      scratchBaseDir: "~/fleet-scratch",
+      worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, mode: "custom", worktreeSettledAfterDays: 14 },
+    });
+    host.shared.set("keep.localSettingsOverrides", { scratchBaseDir: "~/local-only-scratch" });
+    core.updateSettings({ scratchBaseDir: "~/local-only-scratch" });
+    host.shared.set("keep.remoteV2Peers", { "gpu-box": true, "v1-peer-test": false });
+    host.shared.set("keep.remoteMachineEffective", {
+      "v1-peer-test": {
+        projectsBaseDir: "~/v1-repos",
+        scratchBaseDir: "~/v1-scratch",
+      },
+      "gpu-box": {
+        worktreeCleanup: { ...core.DEFAULT_WORKTREE_CLEANUP, mode: "custom", worktreeSettledAfterDays: 7 },
+      },
+    });
+    const prevRawRemote = host.shared.get("keep.settings") || {};
+    host.shared.set("keep.settings", {
+      ...prevRawRemote,
+      machineSettings: {
+        ...(prevRawRemote.machineSettings || {}),
+        "gpu-box": {
+          worktreeCleanup: { worktreeOnMerge: true },
+        },
+      },
+    });
+    assert.equal(
+      core.resolveScratchBaseDir("gpu-box", "/home/gpu"),
+      "/home/gpu/fleet-scratch",
+      "resolveScratchBaseDir applies fleetSettings over local override on remote v2 peer"
+    );
+    const ovMap = core.getKeyScopeOverridesMap(["worktreeCleanup", "worktreeCleanup.worktreeOnMerge"]);
+    assert.equal(
+      ovMap["worktreeCleanup.worktreeOnMerge"]?.find((e) => e.scope === "gpu-box")?.value,
+      true,
+      "getKeyScopeOverridesMap includes explicit remote worktreeOnMerge override"
+    );
+    assert.equal(
+      ovMap.worktreeCleanup?.find((e) => e.scope === "gpu-box")?.value?.worktreeOnMerge,
+      true,
+      "getKeyScopeOverridesMap returns remote worktreeCleanup override"
+    );
+    // Without an explicit fleet path override, remoteMachineEffective is honored for legacy peers
+    host.shared.set("keep.fleetSettings", {});
+    assert.equal(
+      core.resolveScratchBaseDir("v1-peer-test", "/home/v1"),
+      "/home/v1/v1-scratch",
+      "resolveScratchBaseDir reads remoteMachineEffective for legacy v1 peer"
+    );
+    assert.equal(
+      await core.resolveProjectsBaseDir("v1-peer-test", "/home/v1"),
+      "/home/v1/v1-repos",
+      "resolveProjectsBaseDir reads remoteMachineEffective projectsBaseDir"
+    );
+    host.shared.set("keep.settings", prevRawRemote);
+
+    host.shared.set("keep.rpcOutbox", []);
+    host.shared.delete("keep.fleetSettings");
+    host.shared.delete("keep.localSettingsOverrides");
+    host.shared.delete("keep.remoteV2Peers");
+    host.shared.delete("keep.remoteMachineEffective");
+
     // Original Lucide 24x24 icon parity & snooze preset ID verification
     assert.ok(core.DEFAULT_SNOOZE_PRESETS.every((p) => typeof p.id === "string" && p.id.length > 0));
     const triSvg = fs.readFileSync(path.join(REPO_ROOT, "src/icons/alert-triangle.svg"), "utf8");

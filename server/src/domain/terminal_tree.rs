@@ -707,7 +707,9 @@ impl LiveTerminalForest {
 
         // Ratchet shelved child snapshots down so resolved attention can re-trigger on a new alert,
         // while pre-existing blocked/working children remain suppressed.
-        if snap.connected {
+        // Wait until both Core connection and app document are loaded (F-09 parity) so an
+        // early empty-space rebuild during startup never discards imported baselines.
+        if snap.connected && snap.doc_loaded && snap.doc_version.unwrap_or(0) > 0 {
             self.settled_child_snapshot.retain(|tab_id, baseline| {
                 let Some(items) = self.children_by_tab.get(tab_id) else {
                     return false;
@@ -1147,6 +1149,8 @@ mod tests {
     fn mk_snap() -> CoreSnapshot {
         CoreSnapshot {
             connected: true,
+            doc_loaded: true,
+            doc_version: Some(1),
             spaces: vec![crate::core_client::CoreSpace {
                 id: "sp1".into(),
                 name: "repo".into(),
@@ -1677,5 +1681,65 @@ mod tests {
         let sig4 = forest.child_signals_for_tab("tb1");
         assert!(sig4.has_attention_children);
         assert!(sig4.has_new_unsettled_child);
+    }
+
+    #[test]
+    fn rebuild_preserves_imported_shelved_baseline_until_doc_loads() {
+        let mut snap = mk_snap();
+        snap.terminals.remove("t-sub-2");
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
+        let threads = BTreeMap::new();
+        let projects = BTreeMap::new();
+        let git_cache = BTreeMap::new();
+
+        let mut forest = LiveTerminalForest::default();
+        let mut initial_baselines = HashMap::new();
+        initial_baselines.insert(
+            "tb1".to_string(),
+            HashMap::from([("t-sub-1".to_string(), "awaiting_input".to_string())]),
+        );
+        forest.import_settled_children(initial_baselines);
+
+        // Startup window 1: terminal subscription is connected, but document is not loaded yet.
+        let mut unloaded_snap = CoreSnapshot {
+            connected: true,
+            doc_loaded: false,
+            doc_version: None,
+            ..Default::default()
+        };
+        forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_000);
+        assert_eq!(
+            forest
+                .settled_children_for_tab("tb1")
+                .and_then(|m| m.get("t-sub-1")),
+            Some(&"awaiting_input".to_string()),
+            "baseline must survive connected startup rebuilds before doc_loaded=true"
+        );
+
+        // Startup window 2: doc_loaded=true with doc_version=Some(0) still has no usable doc.
+        unloaded_snap.doc_loaded = true;
+        unloaded_snap.doc_version = Some(0);
+        forest.rebuild(&unloaded_snap, &threads, &projects, &git_cache, 1_500);
+        assert_eq!(
+            forest
+                .settled_children_for_tab("tb1")
+                .and_then(|m| m.get("t-sub-1")),
+            Some(&"awaiting_input".to_string()),
+            "baseline must survive doc_version=0 startup rebuilds"
+        );
+
+        // Document arrives with version >= 1: existing awaiting_input child stays suppressed.
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 2_000);
+        assert!(
+            !forest.child_signals_for_tab("tb1").has_attention_children,
+            "unchanged blocked child must stay suppressed once doc loads"
+        );
+
+        // Child resumes working -> awaiting_input again: triggers new escalation.
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "working".into();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 3_000);
+        snap.terminals.get_mut("t-sub-1").unwrap().status = "awaiting_input".into();
+        forest.rebuild(&snap, &threads, &projects, &git_cache, 4_000);
+        assert!(forest.child_signals_for_tab("tb1").has_attention_children);
     }
 }
