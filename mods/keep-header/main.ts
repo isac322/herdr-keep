@@ -32,6 +32,8 @@ import {
   resolveEffectiveProject,
   findLayoutNode,
   isPanelOpen,
+  getThreadFileStage,
+  fileStageSignature,
   toggleLeftSidebar,
   toggleRightPanel,
   pinThread,
@@ -359,7 +361,11 @@ export default class KeepHeader extends View {
       const fTrack = shared("keep.focusTrack") as Record<string, any> | null;
       const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
       const bannerNode = findLayoutNode(lTree?.root || lTree, "banner");
+      const termColNode = findLayoutNode(lTree?.root || lTree, "terminal-col");
+      const fileStageNode = findLayoutNode(lTree?.root || lTree, "file-stage");
+      const fileBottomNode = findLayoutNode(lTree?.root || lTree, "file-stage-bottom");
       const resolvedFocusTabId = resolveFocusedTab(f, allSpaces).tabId || "";
+      const activeFileStageSig = resolvedFocusTabId ? fileStageSignature(getThreadFileStage(resolvedFocusTabId)) : "";
       const syncSig = [
         f?.space || "",
         f?.tab || "",
@@ -370,6 +376,10 @@ export default class KeepHeader extends View {
         st.ui?.projectHomeBindingKey || "",
         subTabsNode ? (subTabsNode.hidden ? "1" : "0") : "none",
         bannerNode ? (bannerNode.hidden ? "1" : "0") : "none",
+        termColNode ? (termColNode.hidden ? "1" : "0") : "none",
+        fileStageNode ? (fileStageNode.hidden ? "1" : "0") : "none",
+        fileBottomNode ? (fileBottomNode.hidden ? "1" : "0") : "none",
+        activeFileStageSig,
         fRetain ? `${fRetain.tabId}:${fRetain.kind}:${fRetain.attempts}:${fRetain.lastSelectAt}` : "",
         fTrack
           ? `${fTrack.currentTab || ""}:${fTrack.prevTab || ""}:${fTrack.prevTabVanished ? 1 : 0}:${fTrack.prevTabTransitionKind || ""}:${fTrack.changedAt || 0}`
