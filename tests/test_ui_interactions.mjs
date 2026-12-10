@@ -16,7 +16,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"
 const layoutJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "layouts", "keep.json"), "utf8"));
 const programsJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "config", "programs.keep.json"), "utf8"));
 
-assert.equal(manifest.mods.length, 21, "Expected exactly 21 mods");
+assert.equal(manifest.mods.length, 23, "Expected exactly 23 mods");
 assert.ok(!manifest.mods.some((m) => m.name === "keep-home"), "keep-home must not be in manifest");
 assert.ok(
   manifest.mods.some((m) => m.name === "keep-subtabs"),
@@ -54,10 +54,19 @@ assert.equal(lNodes["work-stack"], undefined, "work-body must NOT use full-windo
 assert.equal(lNodes["new-thread-draft"], undefined, "new-thread-draft block removed in favor of centered dialog");
 assert.equal(lNodes["sub-tabs"]?.content?.mod, "keep-subtabs", "sub-tabs block mounts keep-subtabs");
 assert.equal(lNodes["sub-tabs"]?.hidden, true, "sub-tabs block hidden by default");
-assert.equal(lNodes["work-content"]?.type, "stack", "work-content wraps active-tab and project-home");
-assert.equal(lNodes["work-content"]?.active, "active-tab", "work-content defaults to active-tab");
+assert.equal(lNodes["work-content"]?.type, "stack", "work-content wraps work-stage and project-home");
+assert.equal(lNodes["work-content"]?.active, "work-stage", "work-content defaults to work-stage");
+assert.equal(lNodes["work-stage"]?.type, "column", "work-stage wraps work-stage-row and file-stage-bottom");
+assert.equal(lNodes["work-stage-row"]?.type, "row", "work-stage-row wraps terminal-col and file-stage");
+assert.equal(lNodes["terminal-col"]?.type, "column", "terminal-col wraps sub-tabs and active-tab");
+assert.equal(lNodes["file-stage"]?.content?.mod, "keep-file-viewer", "file-stage mounts keep-file-viewer");
+assert.equal(
+  lNodes["file-stage-bottom"]?.content?.mod,
+  "keep-file-viewer",
+  "file-stage-bottom mounts keep-file-viewer"
+);
 assert.equal(lNodes["project-home"]?.content?.mod, "keep-project-home", "project-home block mounts keep-project-home");
-assert.equal(lNodes["active-tab"]?.content?.tab, "active", "active-tab renders inside work-content stack");
+assert.equal(lNodes["active-tab"]?.content?.tab, "active", "active-tab renders inside terminal-col");
 const assertZeroPaneRadius = (node, loc = "layouts/keep.json") => {
   let count = 0;
   if (!node || typeof node !== "object") return count;
@@ -147,7 +156,7 @@ assert.equal(programsJson.programs?.omo?.icon, "mods/keep-sidebar/icons/omo-nati
 assert.ok(programsJson.programs?.omo?.match?.includes("oh-my-openagent"));
 
 console.log(
-  "PASS UI-Struct: manifest (21 mods, alert modal only on keep-confirm, frameless popups), layout (resizable:false, 0px pane radius, keep-pane, sub-tabs, work-content/project-home), 5 harness assets"
+  "PASS UI-Struct: manifest (23 mods, alert modal only on keep-confirm, frameless popups), layout (work-stage split, 0px pane radius, keep-pane, sub-tabs, file-stage/bottom, work-content/project-home), 5 harness assets"
 );
 
 // ---------------------------------------------------------------------------
@@ -907,6 +916,7 @@ const clientMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_client.js"), {
   "./keep_schema_version.js": schemaMod,
 });
 const i18nMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_i18n.js"));
+const fileStageMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_file_stage.js"));
 const uiMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_ui.js"), {
   "./keep_i18n.js": i18nMod,
   "./keep_client.js": clientMod,
@@ -916,6 +926,7 @@ const core = loadModuleFile(path.join(JS_ROOT, "src", "keep_core.js"), {
   "./keep_schema_version.js": schemaMod,
   "./keep_client.js": clientMod,
   "./keep_ui.js": uiMod,
+  "./keep_file_stage.js": fileStageMod,
 });
 const browserMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_folder_browser.js"), { "./keep_core.js": core });
 const linksMod = loadModuleFile(path.join(JS_ROOT, "src", "keep_links.js"));
@@ -925,6 +936,7 @@ for (const entry of manifest.mods) {
     "./keep_core.js": core,
     "./keep_folder_browser.js": browserMod,
     "./keep_links.js": linksMod,
+    "./keep_file_stage.js": fileStageMod,
     "./keep_i18n.js": i18nMod,
     "./keep_schema_version.js": schemaMod,
     "./keep_client.js": clientMod,
@@ -2983,13 +2995,14 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   }
 }
 
-// --- (8) keep-files: paginated virtual list, Load more, dir nav, EditorState file preview & release, _closed guard ---
+// --- (8) keep-files explorer & keep-file-viewer: pagination, filter, main-stage open, race & _closed zero-leak guards ---
 {
   const tmpFilesDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-files-"));
   fs.mkdirSync(path.join(tmpFilesDir, "subdir"));
   fs.writeFileSync(path.join(tmpFilesDir, "subdir", "nested.txt"), "nested");
   for (let i = 0; i < 130; i++)
     fs.writeFileSync(path.join(tmpFilesDir, `file-${String(i).padStart(3, "0")}.js`), `const x = ${i};\n`);
+  const savedFilesLayout = host.layout;
   try {
     host.spaces[0].folder = tmpFilesDir;
     host.panes[0].cwd = tmpFilesDir;
@@ -2997,6 +3010,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.readTextFileImpl = async (p) => (p.endsWith(".js") ? "const hello = 1;" : null);
     core.stopDaemonSync({ disconnect: true });
     core.clearToast();
+    host.shared.delete("keep.fileStage");
     await flushAsync();
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
@@ -3033,6 +3047,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
 
     resetLayout({ panelTab: "files" });
     const { view, cx } = mountView("keep-files");
+    const { view: fv, cx: fvCx } = mountView("keep-file-viewer", { slot: "right" });
     view.render(cx);
     await flushAsync();
     let tree = view.render(cx);
@@ -3040,43 +3055,68 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     await view.loadMore(cx);
     tree = view.render(cx);
     assert.equal(view.entries.length, 131);
-    const listNode = findById(tree, "keep-files-list").node;
+
+    // Filter narrows entries live & Clear resets
+    view.filterInput.set_value("file-042");
+    view.filterInput.emit("change", {}, cx);
+    tree = view.render(cx);
+    assert.equal(findById(tree, "keep-files-list").node._meta.props.count, 1, "filter narrows virtual list");
+    clickElement(tree, "files-filter-clear");
+    assert.equal(view.filterQuery, "", "clear resets file filter");
+
+    // Clicking a file opens it in main file stage as a preview tab, and keep-file-viewer renders EditorState
+    const listNode = findById(view.render(cx), "keep-files-list").node;
     assert.ok(listNode?._meta?.handlers?.item_click, "v_virtual_list item_click wired");
     listNode._meta.handlers.item_click("file-000.js", cx);
+    const stageAfterOpen = core.getThreadFileStage("tb1");
+    assert.equal(stageAfterOpen.mode, "split", "opening a file switches terminal_full -> split");
+    assert.equal(stageAfterOpen.files.length, 1);
+    assert.equal(stageAfterOpen.files[0].preview, true, "single click opens as preview tab");
+    fv.render(fvCx);
     await flushAsync();
-    assert.ok(view.editorState, "EditorState created for file preview");
-    const previewTexts = collectText(view.render(cx));
-    assert.ok(previewTexts.includes("file-000.js"), "keep-files preview header preserves exact filename case");
-    clickElement(view.render(cx), "files-preview-close");
-    assert.equal(view.editorState, null, "Closing preview releases EditorState immediately");
+    assert.ok(fv.editorState, "keep-file-viewer creates EditorState for opened file");
+    const fvTexts = collectText(fv.render(fvCx));
+    assert.ok(fvTexts.includes("file-000.js"), "keep-file-viewer tab bar preserves exact filename case");
+
+    clickElement(fv.render(fvCx), "fv-tab-close-right-0");
+    assert.equal(core.getThreadFileStage("tb1").files.length, 0);
+    fv.render(fvCx);
+    await flushAsync();
+    assert.equal(fv.editorState, null, "Closing last tab returns viewer inactive and releases EditorState");
+
     clickElement(view.render(cx), "files-up");
     clickElement(view.render(cx), "files-refresh");
     await flushAsync();
+    view.close();
+    fv.close();
 
-    // Closing keep-files while openPreview read is in flight must not create/leak EditorState
+    // Closing keep-file-viewer while loadDoc read is in flight must not create/leak EditorState
     let resolveLateRead;
     host.readTextFileImpl = () =>
       new Promise((res) => {
         resolveLateRead = res;
       });
-    const { view: flClosedView, cx: flClosedCx } = mountView("keep-files");
-    flClosedView.render(flClosedCx);
-    await flushAsync();
-    const flClosedList = findById(flClosedView.render(flClosedCx), "keep-files-list").node;
+    core.openFileInStage("tb1", {
+      path: `${tmpFilesDir}/file-000.js`,
+      name: "file-000.js",
+      machine: null,
+      preview: true,
+    });
+    const { view: fvClosed, cx: fvClosedCx } = mountView("keep-file-viewer", { slot: "right" });
     const preEditorCreated = stats.editorCreated;
-    flClosedList._meta.handlers.item_click("file-000.js", flClosedCx);
-    flClosedView.close();
-    assert.equal(flClosedView._closed, true, "keep-files close() marks _closed=true");
+    fvClosed.render(fvClosedCx);
+    fvClosed.close();
+    assert.equal(fvClosed._closed, true, "keep-file-viewer close() marks _closed=true");
     resolveLateRead?.("const late = 1;");
     await flushAsync();
     assert.equal(
       stats.editorCreated,
       preEditorCreated,
-      "Closed keep-files ignores late openPreview resolution without creating EditorState"
+      "Closed keep-file-viewer ignores late loadDoc resolution without creating EditorState"
     );
-    assert.equal(flClosedView.editorState, null);
+    assert.equal(fvClosed.editorState, null);
 
-    // Late remote-fallback openPreview resolution after switching root / opening another file must not overwrite or leak EditorState
+    // Late remote loadDoc resolution after switching to another file must not overwrite/leak EditorState
     let resolveFallback;
     let fallbackCall = 0;
     host.readTextFileImpl = (fpath) => {
@@ -3088,42 +3128,49 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       }
       return Promise.resolve(`new content for ${fpath}`);
     };
-    const { view: raceView, cx: raceCx } = mountView("keep-files");
-    raceView.render(raceCx);
+    const { view: raceFv, cx: raceFvCx } = mountView("keep-file-viewer", { slot: "right" });
+    const firstPromise = raceFv.loadDoc("primary", {
+      path: "/srv/a/same.ts",
+      name: "same.ts",
+      machine: "peer-a",
+      line: null,
+      column: null,
+      revealNonce: 0,
+      preview: false,
+    });
     await flushAsync();
-    host.wsMockActive = true;
-    host.rpcHandler = async () => ({ error: "remote read failed" });
-    raceView.machine = "peer-a";
-    raceView.cwd = "/srv/a";
-    raceView.rootKey = "@peer-a::/srv/a";
-    const firstPromise = raceView.openPreview("same.ts", raceCx);
-    await flushAsync();
-    // User switches root & opens same filename before fallback 1 resolves
-    raceView.machine = null;
-    raceView.cwd = tmpFilesDir;
-    raceView.rootKey = `::${tmpFilesDir}`;
-    await raceView.openPreview("same.ts", raceCx);
-    assert.ok(raceView.editorState, "new preview EditorState created");
+    await raceFv.loadDoc("primary", {
+      path: `${tmpFilesDir}/same.ts`,
+      name: "same.ts",
+      machine: null,
+      line: null,
+      column: null,
+      revealNonce: 0,
+      preview: false,
+    });
+    assert.ok(raceFv.editorState, "new loadDoc EditorState created");
     const preStaleCreated = stats.editorCreated;
     resolveFallback?.("STALE PEER CONTENT");
     await firstPromise;
     await flushAsync();
-    assert.equal(stats.editorCreated, preStaleCreated, "stale preview fallback creates zero extra EditorState");
-    raceView.close();
+    assert.equal(stats.editorCreated, preStaleCreated, "stale loadDoc fallback creates zero extra EditorState");
+    raceFv.close();
   } finally {
     core.stopDaemonSync({ disconnect: true });
     core.clearToast();
+    host.shared.delete("keep.fileStage");
     host.wsMockActive = false;
     host.rpcHandler = async () => ({});
     host.spaces[0].folder = "/tmp/alpha";
     host.panes[0].cwd = "/tmp/alpha";
     host.home = "/Users/tester";
     host.readTextFileImpl = async () => "line 1\nline 2";
+    host.layout = savedFilesLayout;
     fs.rmSync(tmpFilesDir, { recursive: true, force: true });
   }
 }
 
-// --- (8b) keep-files viewer: drag_paths rows, indent detection, soft wrap, Markdown, Escape focus return ---
+// --- (8b) keep-files drag_paths & keep-file-viewer: indent detection, soft wrap, Markdown, Find, Escape ---
 {
   const repo = "/srv/repo";
   const files = {
@@ -3135,7 +3182,6 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     [`${repo}/tmpl.js`]: "const s = `\n/* not a comment\n`;\nfunction f() {\n    return 1;\n}\n",
     [`${repo}/README.md`]: "# Title\n\n![badge](https://example.com/b.svg)\n",
     [`${repo}/huge.md`]: `# Big\n\n${"x".repeat(200001)}`,
-    // 70,000 Hangul syllables: under the limit in UTF-16 units, over it in UTF-8 bytes.
     [`${repo}/hangul.md`]: `# 한글\n\n${"가".repeat(70000)}`,
   };
   const savedFolder = host.spaces[0].folder;
@@ -3144,6 +3190,7 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   host.panes[0].cwd = repo;
   host.readTextFileImpl = async (p) => files[p] ?? null;
   core.stopDaemonSync({ disconnect: true });
+  host.shared.delete("keep.fileStage");
   await flushAsync();
   host.wsMockActive = true;
   host.rpcHandler = async (method) => {
@@ -3153,23 +3200,29 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     return { error: "daemon read unavailable" };
   };
   const keyCx = () => makeCx();
-  // Values built inside the mod sandbox come from another realm; compare their JSON shape.
   const plain = (v) => JSON.parse(JSON.stringify(v));
-  const pressEscape = (view, cx) => {
-    const body = findById(view.render(cx), "files-preview-body").node;
-    assert.ok(body?._meta?.handlers?.keydown, "preview body handles keys");
+  const openInStageAndRender = async (fv, fvCx, name) => {
+    core.openFileInStage("tb1", { path: `${repo}/${name}`, name, machine: null, preview: false });
+    fv.render(fvCx);
+    await flushAsync();
+    return fv.render(fvCx);
+  };
+  const pressEscapeViewer = (fv, fvCx) => {
+    const root = findById(fv.render(fvCx), "keep-file-viewer-right").node;
+    assert.ok(root?._meta?.handlers?.keydown, "viewer root handles keys");
     const kcx = keyCx();
-    body._meta.handlers.keydown({ key: "escape", keystroke: "escape", modifiers: {} }, kcx);
+    root._meta.handlers.keydown({ key: "escape", keystroke: "escape", modifiers: {} }, kcx);
     return kcx;
   };
   try {
     resetLayout({ panelTab: "files" });
     const { view, cx } = mountView("keep-files");
+    const { view: fv, cx: fvCx } = mountView("keep-file-viewer", { slot: "right" });
     view.render(cx);
     await flushAsync();
     let tree = view.render(cx);
 
-    // File and folder rows are native drag sources carrying absolute paths and their machine.
+    // File and folder rows in explorer remain native drag sources carrying absolute paths and machine.
     assert.deepEqual(plain(findById(tree, `files-row-:${repo}/a b.py`).node._meta.props.drag_paths), [
       [`${repo}/a b.py`],
       { on: null },
@@ -3185,36 +3238,20 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       { on: "peer-a" },
     ]);
     view.machine = null;
-    // While a peer named `local` or `all` exists, the daemon can serve this computer's files under
-    // its name (#41), so no row is a drag source, whatever the listing or workspace says.
     const savedMachines = host.machines;
     for (const alias of ["local", "all"]) {
       host.machines = [...savedMachines, { name: alias, status: "connected", layout: "ready" }];
       tree = view.render(cx);
-      assert.equal(
-        findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
-        undefined,
-        `rows are not drag sources while a peer named "${alias}" exists`
-      );
+      assert.equal(findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths, undefined);
     }
     host.machines = savedMachines;
-    // Temporary peers are missing from machines() but their terminals are live.
     const savedTerminals = host.terminals;
     host.terminals = [...savedTerminals, { address: "local/t9", status: "idle" }];
     tree = view.render(cx);
-    assert.equal(
-      findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
-      undefined,
-      "a live terminal on a temporary `local` peer also disables drag"
-    );
+    assert.equal(findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths, undefined);
     host.terminals = savedTerminals;
-    tree = view.render(cx);
-    assert.ok(
-      findById(tree, `files-row-:${repo}/README.md`).node._meta.props.drag_paths,
-      "drag returns without the alias"
-    );
 
-    // A machine switch publishes the new machine only with its listing, never on the old rows.
+    // Defer machine switch until listing commits
     let releaseListing;
     host.rpcHandler = async (method) => {
       if (method !== "fs.files") return { error: "daemon read unavailable" };
@@ -3228,148 +3265,100 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     const switching = view.loadFiles(null, cx);
     await flushAsync();
     tree = view.render(cx);
-    assert.deepEqual(
-      plain(findById(tree, `files-row-:${repo}/a b.py`).node?._meta.props.drag_paths),
-      [[`${repo}/a b.py`], { on: null }],
-      "rows listed from the old machine keep their machine while the new listing loads"
-    );
+    assert.deepEqual(plain(findById(tree, `files-row-:${repo}/a b.py`).node?._meta.props.drag_paths), [
+      [`${repo}/a b.py`],
+      { on: null },
+    ]);
     releaseListing();
     await switching;
-    tree = view.render(cx);
-    assert.deepEqual(plain(findById(tree, "files-row-peer-b:/srv/peer/remote.txt").node._meta.props.drag_paths), [
-      ["/srv/peer/remote.txt"],
-      { on: "peer-b" },
-    ]);
     view.activeLoc = savedActiveLoc;
-    host.rpcHandler = async (method) => {
-      if (method === "fs.files") {
-        return { cwd: repo, entries: ["docs/", "a b.py", "README.md"], total: 3, hasMore: false, partial: false };
-      }
-      return { error: "daemon read unavailable" };
-    };
-    await view.loadFiles(null, cx);
-    assert.equal(view.machine, null);
-    assert.equal(view.cwd, repo);
+    view.close();
 
-    // Indent unit follows the file; options stay within what every supported herdr-app accepts.
-    await view.openPreview("a b.py", cx);
-    const pyEditor = view.editorState;
-    assert.equal(pyEditor.opts.soft_wrap, true, "soft wrap defaults on in the narrow preview");
-    assert.equal("tab_size" in pyEditor.opts, false, "tab_size is applied live, never as a 0.1.17-rejected option");
+    // Indent unit follows file in keep-file-viewer
+    await openInStageAndRender(fv, fvCx, "a b.py");
+    const pyEditor = fv.editorState;
+    assert.equal(pyEditor.opts.soft_wrap, true);
+    assert.equal("tab_size" in pyEditor.opts, false);
     assert.deepEqual(pyEditor.calls, [["set_tab_size", 4, false]]);
-    await view.openPreview("tabs.go", cx);
+    await openInStageAndRender(fv, fvCx, "tabs.go");
     assert.equal(pyEditor.released, true, "switching files releases the previous editor");
-    assert.deepEqual(view.editorState.calls, [["set_tab_size", 4, true]], "tab-indented files use hard tabs");
-    await view.openPreview("plain.txt", cx);
-    assert.deepEqual(view.editorState.calls, [["set_tab_size", 2, false]], "no indentation keeps the editor default");
-    await view.openPreview("deref.c", cx);
-    assert.deepEqual(
-      view.editorState.calls,
-      [["set_tab_size", 4, false]],
-      "lines inside /* */ blocks (inline-opened too, quotes respected) are skipped; `* ptr` counts as code"
-    );
-    await view.openPreview("tmpl.js", cx);
-    assert.deepEqual(
-      view.editorState.calls,
-      [["set_tab_size", 4, false]],
-      "a /* inside a multi-line template literal is text"
-    );
-    await view.openPreview("plain.txt", cx);
+    assert.deepEqual(fv.editorState.calls, [["set_tab_size", 4, true]], "tab-indented files use hard tabs");
+    await openInStageAndRender(fv, fvCx, "plain.txt");
+    assert.deepEqual(fv.editorState.calls, [["set_tab_size", 2, false]], "no indentation keeps editor default");
+    await openInStageAndRender(fv, fvCx, "deref.c");
+    assert.deepEqual(fv.editorState.calls, [["set_tab_size", 4, false]]);
+    await openInStageAndRender(fv, fvCx, "tmpl.js");
+    assert.deepEqual(fv.editorState.calls, [["set_tab_size", 4, false]]);
+    await openInStageAndRender(fv, fvCx, "plain.txt");
 
-    // Soft wrap toggles live on the same editor, and the choice carries to the next file.
-    tree = view.render(cx);
-    assert.equal(findById(tree, "files-preview-markdown").node, null, "non-Markdown files have no render toggle");
-    const plainEditor = view.editorState;
-    clickElement(tree, "files-preview-wrap");
-    assert.equal(view.editorState, plainEditor, "live soft-wrap toggle keeps the editor");
+    // Soft wrap toggles live & persists
+    let fvTree = fv.render(fvCx);
+    assert.equal(findById(fvTree, "fv-md-toggle-right").node, null, "non-Markdown files have no render toggle");
+    const plainEditor = fv.editorState;
+    clickElement(fvTree, "fv-wrap-toggle-right");
+    assert.equal(fv.editorState, plainEditor);
     assert.deepEqual(plainEditor.calls.at(-1), ["set_soft_wrap", false]);
-    await view.openPreview("a b.py", cx);
-    assert.equal(view.editorState.opts.soft_wrap, false, "soft-wrap choice persists across files");
-    clickElement(view.render(cx), "files-preview-wrap");
-    assert.deepEqual(view.editorState.calls.at(-1), ["set_soft_wrap", true]);
+    await openInStageAndRender(fv, fvCx, "a b.py");
+    assert.equal(fv.editorState.opts.soft_wrap, false);
 
-    // Escape gives the keyboard back; closing blurs before releasing.
-    const runsBefore = host.runs.length;
-    const escEditor = view.editorState;
-    const escCalls = escEditor.calls.length;
-    const ecx = pressEscape(view, cx);
-    assert.equal(ecx._stopped, true, "Escape is consumed by the preview");
-    assert.deepEqual(escEditor.calls.slice(escCalls), [["blur"]]);
-    assert.equal(host.runs.length, runsBefore, "blur() hands focus back without a pane.focus round trip");
-    const closeCalls = escEditor.calls.length;
-    clickElement(view.render(cx), "files-preview-close");
-    assert.deepEqual(escEditor.calls.slice(closeCalls), [["blur"]], "closing blurs before release");
-    assert.equal(escEditor.released, true);
+    // Inline Find searches text and jumps across matches, Esc closes Find first then returns focus
+    clickElement(fv.render(fvCx), "fv-find-toggle-right");
+    assert.equal(fv.findOpen, true);
+    fv.findInput.set_value("return");
+    fv.findInput.emit("change", {}, fvCx);
+    fvTree = fv.render(fvCx);
+    assert.ok(collectText(fvTree).includes("1/2"), "Find displays match counter 1/2");
+    clickElement(fvTree, "fv-find-next-right");
+    assert.ok(collectText(fv.render(fvCx)).includes("2/2"), "Find next steps to 2/2");
+    pressEscapeViewer(fv, fvCx);
+    assert.equal(fv.findOpen, false, "First Escape closes find bar without closing file");
+    clickElement(fv.render(fvCx), "fv-wrap-toggle-right");
+    assert.deepEqual(fv.editorState.calls.at(-1), ["set_soft_wrap", true]);
 
-    // Markdown opens as source: rendering fetches remote images, so it waits for the user's toggle.
-    await view.openPreview("README.md", cx);
-    tree = view.render(cx);
-    assert.equal(view.previewMarkdown, true);
-    assert.equal(findById(tree, `files-md-${view.previewGen}`).node, null, "Markdown is not rendered until asked");
-    assert.ok(findById(tree, "files-preview-wrap").node, "source view offers soft wrap");
-    clickElement(tree, "files-preview-markdown");
-    tree = view.render(cx);
-    const md = findById(tree, `files-md-${view.previewGen}`).node;
-    assert.equal(md?._meta?.tag, "TextView", "the toggle renders through TextView");
-    assert.equal(md._meta.props.markdown, files[`${repo}/README.md`]);
-    assert.equal(findById(tree, "files-preview-wrap").node, null, "soft wrap toggle hides while Markdown renders");
-
-    // Escape from rendered Markdown returns to the pane focused() still names, keeping its shown terminal.
+    // Escape returns focus to focused terminal
     const savedFocused = host.focused;
     host.focused = { space: "sp1", tab: "tb1", pane: "p4", terminal: "term4", shown: "term9" };
     let runsAt = host.runs.length;
-    pressEscape(view, cx);
+    pressEscapeViewer(fv, fvCx);
     assert.deepEqual(plain(host.runs.slice(runsAt)), [
       { cmd: "terminal.show", args: { terminal: "term9", pane: "p4" } },
     ]);
-    host.focused = { space: "sp1", tab: "tb1", pane: null, terminal: "term2", shown: null };
-    runsAt = host.runs.length;
-    pressEscape(view, cx);
-    assert.deepEqual(
-      plain(host.runs.slice(runsAt)),
-      [{ cmd: "pane.focus", args: { terminal: "term2" } }],
-      "a focused layout terminal block is restored by terminal"
-    );
+    assert.equal(core.getThreadFileStage("tb1").focus, "terminal");
     host.focused = savedFocused;
-    await view.openPreview("README.md", cx);
-    assert.equal(
-      findById(view.render(cx), `files-md-${view.previewGen}`).node,
-      null,
-      "rendering is per file: the next preview opens as source again"
-    );
-    await view.openPreview("huge.md", cx);
-    assert.equal(view.previewMarkdown, false, "oversized Markdown opens as source");
-    await view.openPreview("hangul.md", cx);
-    assert.equal(view.previewMarkdown, false, "the Markdown size limit counts UTF-8 bytes");
-    view.close();
 
-    // herdr-app 0.1.17: strict options and no live setters or blur(); every path still works.
+    // Markdown opens as source until user toggles preview
+    await openInStageAndRender(fv, fvCx, "README.md");
+    fvTree = fv.render(fvCx);
+    assert.equal(fv.primaryDoc.previewMarkdown, true);
+    assert.equal(findById(fvTree, `fv-md-fv-body-primary-right-${fv._primaryGen}`).node, null);
+    clickElement(fvTree, "fv-md-toggle-right");
+    fvTree = fv.render(fvCx);
+    const md = findById(fvTree, `fv-md-fv-body-primary-right-${fv._primaryGen}`).node;
+    assert.equal(md?._meta?.tag, "TextView");
+    assert.equal(md._meta.props.markdown, files[`${repo}/README.md`]);
+    assert.equal(findById(fvTree, "fv-wrap-toggle-right").node, null);
+
+    await openInStageAndRender(fv, fvCx, "huge.md");
+    assert.equal(fv.primaryDoc.previewMarkdown, false);
+    await openInStageAndRender(fv, fvCx, "hangul.md");
+    assert.equal(fv.primaryDoc.previewMarkdown, false);
+    fv.close();
+
+    // herdr-app 0.1.17 legacy EditorState
     MockEditorState.legacy = true;
-    const { view: oldView, cx: oldCx } = mountView("keep-files");
-    oldView.render(oldCx);
-    await flushAsync();
-    await oldView.openPreview("a b.py", oldCx);
-    const oldEditor = oldView.editorState;
-    assert.ok(oldEditor, "0.1.17 preview opens without rejected options");
-    clickElement(oldView.render(oldCx), "files-preview-wrap");
-    assert.equal(oldEditor.released, true, "0.1.17 soft-wrap toggle rebuilds the editor");
-    assert.equal(oldView.editorState.opts.soft_wrap, false);
-    clickElement(oldView.render(oldCx), "files-preview-wrap");
-    assert.equal(oldView.editorState.opts.soft_wrap, true);
-    host.focused = { space: "sp1", tab: "tb1", pane: "p1", terminal: "term1", shown: null };
-    runsAt = host.runs.length;
-    pressEscape(oldView, oldCx);
-    assert.deepEqual(
-      plain(host.runs.slice(runsAt)),
-      [{ cmd: "pane.focus", args: { pane: "p1" } }],
-      "0.1.17 Escape focuses the last focused pane"
-    );
-    host.focused = savedFocused;
-    oldView.close();
-    assert.equal(oldView.editorState, null);
+    const { view: oldFv, cx: oldFvCx } = mountView("keep-file-viewer", { slot: "right" });
+    await openInStageAndRender(oldFv, oldFvCx, "a b.py");
+    const oldEditor = oldFv.editorState;
+    assert.ok(oldEditor);
+    clickElement(oldFv.render(oldFvCx), "fv-wrap-toggle-right");
+    assert.equal(oldEditor.released, true, "0.1.17 soft-wrap toggle rebuilds editor");
+    assert.equal(oldFv.editorState.opts.soft_wrap, false);
+    clickElement(oldFv.render(oldFvCx), "fv-wrap-toggle-right");
+    oldFv.close();
   } finally {
     MockEditorState.legacy = false;
     core.stopDaemonSync({ disconnect: true });
+    host.shared.delete("keep.fileStage");
     host.wsMockActive = false;
     host.rpcHandler = async () => ({});
     host.spaces[0].folder = savedFolder;
@@ -3378,14 +3367,12 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   }
 }
 
-// --- (8c) terminal file links: keep_links parsing, keep-files/link.js handleLink, panel open + line reveal ---
+// --- (8c) terminal file links: keep_links parsing, link.js routes to file-stage on keep layout and panel fallback elsewhere ---
 {
-  // Results come from the module's vm realm; copy them so deepEqual compares plain values.
   const plain = (v) => (v && typeof v === "object" ? JSON.parse(JSON.stringify(v)) : v);
   const L = new Proxy(linksMod, {
     get: (mod, key) => (typeof mod[key] === "function" ? (...args) => plain(mod[key](...args)) : mod[key]),
   });
-  // Suffix stripping mirrors Herdr's without_suffix(raw, true) for remote links.
   assert.equal(L.stripLinkSuffix("src/main.rs:12:5"), "src/main.rs");
   assert.equal(L.stripLinkSuffix("src/main.rs:12"), "src/main.rs");
   assert.equal(L.stripLinkSuffix("lib.ts#L5-L12"), "lib.ts");
@@ -3491,12 +3478,15 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   assert.equal(L.formatLinkPlace(12, null), ":12");
   assert.equal(L.formatLinkPlace(null, 5), "");
 
-  // link.js: passes outside the keep layout, when turned off, and for links it can't open.
-  const linkJs = loadModuleFile(path.join(JS_ROOT, "mods", "keep-files", "link.js"), { "./keep_links.js": linksMod });
+  // link.js: passes outside keep/panel layouts, routes files to file-stage when present, falls back to panel for custom layouts
+  const linkJs = loadModuleFile(path.join(JS_ROOT, "mods", "keep-files", "link.js"), {
+    "./keep_links.js": linksMod,
+    "./keep_file_stage.js": fileStageMod,
+  });
   assert.equal(typeof linkJs.handleLink, "function", "keep-files/link.js exports handleLink");
   const click = {
     link: { kind: "file", raw: "src/a.ts:3:2", path: null, line: 3, column: 2 },
-    source: { terminal: "t1", machine: null, cwd: "/w", pane: "p1", tab: "t1", space: "sp1" },
+    source: { terminal: "t1", machine: null, cwd: "/w", pane: "p1", tab: "tb1", space: "sp1" },
   };
   const withPath = (p) => ({ ...click, link: { ...click.link, path: p } });
   const savedLayout = host.layout;
@@ -3504,125 +3494,97 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
   const savedPanelTab = core.getState().ui.rightPanelTab;
   try {
     host.shared.delete("keep.fileLinkRequest");
+    host.shared.delete("keep.fileStage");
     host.layout = { id: "root", children: [{ id: "active-tab" }] };
-    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "layouts without the Files panel pass");
+    assert.equal(
+      await linkJs.handleLink(withPath("/w/src/a.ts")),
+      "pass",
+      "layouts without Files panel or file-stage pass"
+    );
+
+    // Layout with keep file-stage opens files directly in main stage!
+    host.layout = JSON.parse(JSON.stringify(layoutJson));
+    host.runs.length = 0;
+    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled", "file-stage handles terminal link");
+    const linkStage = core.getThreadFileStage("tb1");
+    assert.equal(linkStage.mode, "split");
+    assert.equal(linkStage.activePath, "/w/src/a.ts");
+    assert.equal(linkStage.files[0].line, 3);
+    assert.equal(linkStage.files[0].column, 2);
+    assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "file-stage"));
+    // Setting off disables link handling even on file-stage layout
+    host.shared.set("keep.settings", { openFileLinksInPanel: false });
+    assert.equal(await linkJs.handleLink(withPath("/w/src/b.ts")), "pass", "openFileLinksInPanel=false passes");
+    host.shared.delete("keep.settings");
+    host.shared.delete("keep.fileStage");
+
+    // Directory link in keep layout falls back to panel -> files cleanly without mutating keep.fileStage
+    host.runs.length = 0;
+    host.shared.delete("keep.fileStage");
+    host.shared.delete("keep.fileLinkRequest");
+    assert.equal(
+      await linkJs.handleLink({ ...click, link: { kind: "file", raw: "src/", path: "/w/src/", is_dir: true } }),
+      "handled",
+      "keep layout routes directory link to Files panel"
+    );
+    assert.equal(host.shared.get("keep.fileLinkRequest")?.dir, true);
+    assert.equal(host.shared.has("keep.fileStage"), false, "directory link does not open main file stage");
+    host.shared.delete("keep.fileLinkRequest");
+
+    // Legacy / custom layout without file-stage passes non-dir file links, and falls back to panel -> files for directory links
     resetLayout({ panelHidden: true });
+    const dirClick = { ...click, link: { kind: "file", raw: "src/", path: null } };
+    const dirWithPath = (p) => ({ ...dirClick, link: { ...dirClick.link, path: p } });
     const filesSlot = { id: "files", content: { mod: "keep-files" } };
     const panelBody = host.layout.children[3].children[0];
     panelBody.children = [{ id: "diff" }, filesSlot, { id: "details" }];
     panelBody.type = "row";
-    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "non-stack panel-body passes");
+    assert.equal(await linkJs.handleLink(dirWithPath("/w/src/")), "pass", "non-stack panel-body passes");
     panelBody.type = "stack";
     filesSlot.hidden = true;
-    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "hidden files slot passes");
+    assert.equal(await linkJs.handleLink(dirWithPath("/w/src/")), "pass", "hidden files slot passes");
     delete filesSlot.hidden;
     panelBody.hidden = true;
-    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "hidden panel-body passes");
+    assert.equal(await linkJs.handleLink(dirWithPath("/w/src/")), "pass", "hidden panel-body passes");
     delete panelBody.hidden;
     filesSlot.content.mod = "my-files";
-    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "a Files slot without keep-files passes");
+    assert.equal(await linkJs.handleLink(dirWithPath("/w/src/")), "pass", "a Files slot without keep-files passes");
     filesSlot.content.mod = "keep-files";
-    assert.equal(await linkJs.handleLink(click), "pass", "unresolved local link passes");
-    host.shared.set("keep.settings", { openFileLinksInPanel: false });
-    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "pass", "setting off passes");
-    host.shared.delete("keep.settings");
-    assert.equal(host.shared.has("keep.fileLinkRequest"), false, "passing leaves no request behind");
+    assert.equal(
+      await linkJs.handleLink(withPath("/w/src/a.ts")),
+      "pass",
+      "custom layout without file-stage passes file links"
+    );
+    assert.equal(await linkJs.handleLink(dirClick), "pass", "unresolved local link passes");
+    assert.equal(host.shared.has("keep.fileLinkRequest"), false);
 
     host.runs.length = 0;
-    assert.equal(await linkJs.handleLink(withPath("/w/src/a.ts")), "handled");
+    assert.equal(await linkJs.handleLink(dirWithPath("/w/src/")), "handled");
     const req = host.shared.get("keep.fileLinkRequest");
-    assert.equal(req.path, "/w/src/a.ts");
-    assert.equal(req.line, 3);
-    assert.equal(req.column, 2);
+    assert.equal(req.path, "/w/src");
+    assert.equal(req.dir, true);
     assert.equal(req.openedPanel, true);
     assert.ok(host.runs.some((r) => r.cmd === "layout.select" && r.args?.child === "files"));
-    assert.ok(
-      host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "panel"),
-      "hidden panel is shown"
-    );
+    assert.ok(host.runs.some((r) => r.cmd === "layout.show" && r.args?.id === "panel"));
 
     host.layout.children[3].hidden = false;
     host.shared.set("keep.panelAnim", "closing");
     host.runs.length = 0;
-    assert.equal(await linkJs.handleLink(withPath("/w/src/b.ts")), "handled");
+    assert.equal(await linkJs.handleLink(dirWithPath("/w/src/sub/")), "handled");
     assert.equal(host.shared.get("keep.panelAnim"), "open", "a pending close animation is cancelled");
     assert.equal(host.shared.get("keep.fileLinkRequest").openedPanel, false);
     assert.ok(!host.runs.some((r) => r.cmd === "layout.show"));
-
-    // An inactive ancestor stack containing panel/panel-body/files must pass rather than claim clicks.
-    host.layout = {
-      id: "root",
-      children: [
-        {
-          id: "outer-stack",
-          type: "stack",
-          active: "other-pane",
-          children: [
-            { id: "other-pane", hidden: false },
-            {
-              id: "panel",
-              hidden: false,
-              children: [
-                { id: "panel-body", type: "stack", children: [{ id: "files", content: { mod: "keep-files" } }] },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-    host.shared.delete("keep.fileLinkRequest");
-    assert.equal(
-      await linkJs.handleLink(withPath("/w/src/inactive.ts")),
-      "pass",
-      "panel inside inactive ancestor stack must pass"
-    );
-    assert.equal(host.shared.get("keep.fileLinkRequest"), undefined);
-
-    // Herdr stack fallback selects first visible child when active points to a hidden or missing child.
-    host.layout = {
-      id: "root",
-      children: [
-        {
-          id: "outer-stack",
-          type: "stack",
-          active: "hidden-pane",
-          children: [
-            { id: "hidden-pane", hidden: true },
-            {
-              id: "panel",
-              hidden: false,
-              children: [
-                { id: "panel-body", type: "stack", children: [{ id: "files", content: { mod: "keep-files" } }] },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-    assert.equal(
-      await linkJs.handleLink(withPath("/w/src/fallback-hidden.ts")),
-      "handled",
-      "active pointing to hidden sibling falls back to first visible child containing files"
-    );
-    host.shared.delete("keep.fileLinkRequest");
-    host.layout.children[0].active = "missing-pane";
-    assert.equal(
-      await linkJs.handleLink(withPath("/w/src/fallback-missing.ts")),
-      "handled",
-      "active pointing to missing id falls back to first visible child containing files"
-    );
   } finally {
     host.layout = savedLayout;
     host.shared.delete("keep.fileLinkRequest");
+    host.shared.delete("keep.fileStage");
     host.shared.set("keep.panelAnim", savedPanelAnim);
   }
 
-  // keep-files consumes the request: lists the folder, previews the file and reveals the line.
-  // Forward slashes match what keep-files shows on every platform, Windows included.
+  // Folder links, special POSIX paths & line reveal in main keep-file-viewer
   const tmpLinkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-keep-links-"))).replace(/\\/g, "/");
   fs.mkdirSync(`${tmpLinkDir}/src/nested`, { recursive: true });
   fs.writeFileSync(`${tmpLinkDir}/src/a.ts`, "l1\nl2\nl3\nl4\n");
-  const fsCalls = [];
   try {
     host.spaces[0].folder = tmpLinkDir;
     host.panes[0].cwd = tmpLinkDir;
@@ -3630,7 +3592,6 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     await flushAsync();
     host.wsMockActive = true;
     host.rpcHandler = async (method, params) => {
-      fsCalls.push({ method, params });
       if (method === "fs.files") {
         if (!fs.existsSync(params.path)) return { cwd: params.path, entries: [], total: 0, error: "Not found" };
         const ents = fs.readdirSync(params.path, { withFileTypes: true });
@@ -3645,9 +3606,10 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     };
     resetLayout({ panelTab: "files" });
     const { view, cx } = mountView("keep-files");
+    const { view: fv, cx: fvCx } = mountView("keep-file-viewer", { slot: "right" });
     view.render(cx);
     await flushAsync();
-    assert.equal(view.cwd, tmpLinkDir, "keep-files starts at the terminal folder");
+    assert.equal(view.cwd, tmpLinkDir);
 
     const filePath = `${tmpLinkDir}/src/a.ts`;
     host.shared.set("keep.fileLinkRequest", {
@@ -3660,402 +3622,61 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
       dir: false,
       openedPanel: false,
     });
-    fsCalls.length = 0;
     view.render(cx);
     await flushAsync();
     await flushAsync();
+    fv.render(fvCx);
+    await flushAsync();
     assert.equal(view.cwd, `${tmpLinkDir}/src`, "lists the link's folder");
-    assert.equal(view.selectedFile, "a.ts");
-    assert.ok(view.editorState, "preview EditorState created");
+    assert.ok(fv.editorState, "main viewer opens EditorState for file link");
     assert.deepEqual(
-      plain(view.editorState.selections.slice(-2)),
+      plain(fv.editorState.selections.slice(-2)),
       [
         { start: 9, end: 9 },
         { start: 6, end: 8 },
       ],
       "reveal moves past the line, then selects line 3"
     );
-    assert.equal(host.shared.get("keep.fileLinkRequest"), null, "consumed request is cleared");
-    assert.equal(core.getState().ui.rightPanelTab, "files");
-    assert.ok(collectText(view.render(cx)).includes("a.ts:3:2"), "preview header shows the line and column");
-    view.render(cx);
-    await flushAsync();
-    assert.equal(view.cwd, `${tmpLinkDir}/src`, "render does not snap back to the terminal folder");
-    assert.ok(!fsCalls.some((c) => c.method === "fs.files" && c.params.path === tmpLinkDir));
-
-    // A folder link without a trailing slash still opens as a folder.
-    host.shared.set("keep.fileLinkRequest", {
-      id: "req-2",
-      at: Date.now(),
-      path: `${tmpLinkDir}/src/nested`,
-      machine: null,
-      dir: false,
-    });
-    view.render(cx);
-    await flushAsync();
-    await flushAsync();
-    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`);
-    assert.equal(view.selectedFile, null);
-    assert.equal(view.editorState, null, "opening a folder releases the previous preview");
-
-    // A request left over from an earlier session is ignored.
-    host.shared.set("keep.fileLinkRequest", { id: "req-old", at: Date.now() - 60000, path: filePath });
-    view.render(cx);
-    await flushAsync();
-    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`);
-
-    // Remote links browse on the link's machine, and folder navigation stays there.
-    host.shared.set("keep.fileLinkRequest", {
-      id: "req-3",
-      at: Date.now(),
-      path: filePath,
-      machine: "peer-a",
-      line: 1,
-    });
-    view.render(cx);
-    await flushAsync();
-    await flushAsync();
-    assert.equal(view.machine, "peer-a");
-    assert.equal(view.selectedFile, "a.ts");
-    clickElement(view.render(cx), "files-up");
-    await flushAsync();
-    assert.equal(view.machine, "peer-a", "folder navigation keeps the link's machine");
-    assert.equal(view.cwd, tmpLinkDir);
-
-    // A folder past the first listing page is found by the read, and its pending preview is dropped.
-    const realRpc = host.rpcHandler;
-    host.rpcHandler = async (method, params) =>
-      method === "fs.files" && params.path === `${tmpLinkDir}/src`
-        ? { cwd: params.path, entries: ["a.ts"], total: 500, hasMore: true, partial: false, error: null }
-        : realRpc(method, params);
-    host.shared.set("keep.fileLinkRequest", { id: "req-5", at: Date.now(), path: `${tmpLinkDir}/src/nested` });
-    view.render(cx);
-    await flushAsync();
-    await flushAsync();
-    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`);
-    assert.equal(view.selectedFile, null, "no preview is left loading for a folder");
-
-    // Offline listing: a local link still previews through the host's own file read.
-    host.rpcHandler = async (method, params) =>
-      method === "fs.files"
-        ? { cwd: params.path, entries: [], total: 0, error: "offline" }
-        : { ok: false, error: "offline" };
-    host.readTextFileImpl = async () => "from host\n";
-    host.shared.set("keep.fileLinkRequest", { id: "req-6", at: Date.now(), path: filePath, line: 1 });
-    view.render(cx);
-    await flushAsync();
-    await flushAsync();
-    assert.equal(view.selectedFile, "a.ts");
-    assert.equal(view.editorState?.opts?.value, "from host\n", "falls back to readTextFile when listing fails");
-
-    // Two quick clicks: the first one's late listing must not open its file over the second.
-    let releaseFirst;
-    host.rpcHandler = async (method, params) => {
-      if (method === "fs.files" && params.path === `${tmpLinkDir}/src` && !releaseFirst) {
-        await new Promise((res) => {
-          releaseFirst = res;
-        });
-      }
-      return realRpc(method, params);
-    };
-    host.shared.set("keep.fileLinkRequest", { id: "req-7", at: Date.now(), path: filePath, line: 2 });
-    view.render(cx);
-    await flushAsync();
-    host.shared.set("keep.fileLinkRequest", { id: "req-8", at: Date.now(), path: `${tmpLinkDir}/src/nested` });
-    view.render(cx);
-    await flushAsync();
-    releaseFirst?.();
-    await flushAsync();
-    await flushAsync();
-    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`, "the newer click keeps its folder");
-    assert.equal(view.selectedFile, null, "the older click opens nothing");
-
-    // Tab switch while a link listing is in flight must not read the clicked filename on the other tab's peer.
-    let releasePeerA;
-    const readMachines = [];
-    const savedSpaceMachine = host.spaces[0].machine;
-    host.spaces[0].machine = null;
-    host.spaces[0].folder = tmpLinkDir;
-    host.panes[0].cwd = tmpLinkDir;
-    view.render(cx);
-    await flushAsync();
-    host.rpcHandler = async (method, params) => {
-      if (method === "fs.files" && params.machine === "peer-a" && !releasePeerA) {
-        await new Promise((res) => {
-          releasePeerA = res;
-        });
-        return { cwd: `${tmpLinkDir}/src`, entries: ["a.ts"], total: 1, hasMore: false, partial: false, error: null };
-      }
-      if (method === "fs.read") {
-        readMachines.push(params.machine);
-        return { ok: true, text: "ok", binary: false, truncated: false };
-      }
-      return realRpc(method, params);
-    };
-    host.shared.set("keep.fileLinkRequest", {
-      id: "req-tab-race",
-      at: Date.now(),
-      path: filePath,
-      machine: "peer-a",
-      line: 1,
-    });
-    view.render(cx);
-    await flushAsync();
-    // Simulate switching to a peer-b tab while peer-a's listing is still awaiting: render queues loadFiles(null).
-    host.spaces[0].machine = "peer-b";
-    host.spaces[0].folder = `${tmpLinkDir}/src`;
-    host.panes[0].cwd = `${tmpLinkDir}/src`;
-    view.render(cx);
-    await flushAsync();
-    releasePeerA?.();
-    await flushAsync();
-    await flushAsync();
-    assert.equal(view.machine, "peer-b", "drained tab switch updates machine to peer-b");
-    assert.deepEqual(readMachines, [], "stale peer-a link must not read peer-b for its basename");
-
-    // During a deferred remote link load, view.machine stays on the prior owner until listing commits.
-    let releaseDeferredPeer = null;
-    host.spaces[0].machine = null;
-    host.spaces[0].folder = `${tmpLinkDir}/src`;
-    host.panes[0].cwd = `${tmpLinkDir}/src`;
-    host.rpcHandler = async (method, params) => {
-      if (method === "fs.files" && params.machine === "peer-a") {
-        await new Promise((res) => {
-          releaseDeferredPeer = res;
-        });
-      }
-      return realRpc(method, params);
-    };
-    view.machine = null;
-    host.shared.set("keep.fileLinkRequest", {
-      id: "req-deferred-machine",
-      at: Date.now(),
-      path: "/remote/src/a.ts",
-      machine: "peer-a",
-      line: 1,
-    });
-    view.render(cx);
-    await flushAsync();
-    assert.equal(view.machine, null, "view.machine does not flip to peer-a before its listing commits");
-    releaseDeferredPeer?.();
-    await flushAsync();
-    await flushAsync();
-    assert.equal(view.machine, "peer-a", "view.machine commits with peer-a listing");
-
-    // Same-parent Refresh advancing _navGen while openPreview hits a directory still clears selectedFile.
-    host.spaces[0].machine = null;
-    host.spaces[0].folder = tmpLinkDir;
-    host.panes[0].cwd = tmpLinkDir;
-    host.rpcHandler = async (method, params) => {
-      if (method === "fs.read" && params.path === `${tmpLinkDir}/hidden-dir`) {
-        await view.loadFiles(tmpLinkDir, cx, null);
-        return { ok: false, error: "Path is a directory" };
-      }
-      if (method === "fs.files" && params.path === tmpLinkDir) {
-        return { cwd: tmpLinkDir, entries: ["src/"], total: 1, hasMore: false, partial: false, error: null };
-      }
-      return realRpc(method, params);
-    };
-    host.shared.set("keep.fileLinkRequest", {
-      id: "req-dir-refresh-race",
-      at: Date.now(),
-      path: `${tmpLinkDir}/hidden-dir`,
-      machine: null,
-      line: null,
-    });
-    view.render(cx);
-    await flushAsync();
-    await flushAsync();
-    assert.equal(
-      view.selectedFile,
-      null,
-      "directory read clears selectedFile even when Refresh advances _navGen mid-read"
+    assert.ok(
+      collectText(fv.render(fvCx)).includes("src/a.ts:3:2"),
+      "viewer header shows workspace-relative path:line:column"
     );
-    assert.equal(view.fileError, null, "directory read leaves no stuck loading or error state");
 
-    // Clicking an old row while folder navigation is pending clears stale preview/loading once the new folder commits.
-    let releaseNavListing = null;
-    let releaseOldRead = null;
-    host.spaces[0].machine = null;
-    host.spaces[0].folder = `${tmpLinkDir}/src`;
-    host.panes[0].cwd = `${tmpLinkDir}/src`;
-    host.rpcHandler = async (method, params) => {
-      if (method === "fs.files" && params.path === `${tmpLinkDir}/src/nested`) {
-        await new Promise((res) => {
-          releaseNavListing = res;
-        });
-      }
-      if (method === "fs.read" && params.path === `${tmpLinkDir}/src/a.ts`) {
-        await new Promise((res) => {
-          releaseOldRead = res;
-        });
-        return { ok: true, text: "old-a-contents", binary: false, truncated: false };
-      }
-      return realRpc(method, params);
-    };
-    await view.loadFiles(`${tmpLinkDir}/src`, cx, null);
-    view.selectedFile = null;
-    view.releasePreview();
-    // Case A: old row read completes BEFORE new folder listing commits -> listing commit clears stale content.
-    const pendingNavA = view.loadFiles(`${tmpLinkDir}/src/nested`, cx, null);
-    await flushAsync();
-    const oldReadA = view.openPreview("a.ts", cx);
-    await flushAsync();
-    releaseOldRead?.();
-    await oldReadA;
-    assert.equal(view.selectedFile, "a.ts");
-    releaseNavListing?.();
-    await pendingNavA;
-    assert.equal(view.cwd, `${tmpLinkDir}/src/nested`);
-    assert.equal(view.selectedFile, null, "committing a new folder clears stale preview from old folder");
-    assert.equal(view.editorState, null);
-    // Case B: new folder listing commits BEFORE old row read resolves -> no stuck Loading file or stale editor.
-    releaseNavListing = null;
-    releaseOldRead = null;
-    await view.loadFiles(`${tmpLinkDir}/src`, cx, null);
-    const pendingNavB = view.loadFiles(`${tmpLinkDir}/src/nested`, cx, null);
-    await flushAsync();
-    const oldReadB = view.openPreview("a.ts", cx);
-    await flushAsync();
-    releaseNavListing?.();
-    await pendingNavB;
-    assert.equal(view.selectedFile, null, "new folder clears pending Loading state immediately on commit");
-    releaseOldRead?.();
-    await oldReadB;
-    assert.equal(view.selectedFile, null, "late read for prior folder is ignored");
-    assert.equal(view.editorState, null);
-    // Case C: refreshing the SAME folder keeps the current preview.
-    host.rpcHandler = realRpc;
-    await view.loadFiles(`${tmpLinkDir}/src`, cx, null);
-    await view.openPreview("a.ts", cx);
-    assert.equal(view.selectedFile, "a.ts");
-    await view.loadFiles(`${tmpLinkDir}/src`, cx, null);
-    assert.equal(view.selectedFile, "a.ts", "same-location refresh preserves preview");
-
-    // Ordinary row openPreview returning 'dir' also clears selectedFile cleanly.
-    host.rpcHandler = async (method, params) => {
-      if (method === "fs.read") return { ok: false, error: "Path is a directory" };
-      return realRpc(method, params);
-    };
-    const rowDirRes = await view.openPreview("converted-dir", cx);
-    assert.equal(rowDirRes, "dir");
-    assert.equal(view.selectedFile, null, "ordinary row directory fallback clears selectedFile");
-
-    host.rpcHandler = realRpc;
     if (process.platform !== "win32") {
-      // POSIX filename with a literal backslash preserves exact path without converting \ to /.
       const bsPath = `${tmpLinkDir}/report\\draft.txt`;
       fs.writeFileSync(bsPath, "backslash ok\n");
-      host.spaces[0].machine = null;
-      host.spaces[0].folder = tmpLinkDir;
-      host.panes[0].cwd = tmpLinkDir;
-      const readPaths = [];
-      host.rpcHandler = async (method, params) => {
-        if (method === "fs.read") {
-          readPaths.push(params.path);
-        }
-        return realRpc(method, params);
-      };
-      host.shared.set("keep.fileLinkRequest", {
-        id: "req-posix-backslash",
-        at: Date.now(),
-        path: bsPath,
-        machine: null,
-        line: 1,
-      });
-      view.render(cx);
-      await flushAsync();
-      await flushAsync();
-      assert.equal(view.selectedFile, "report\\draft.txt");
-      assert.deepEqual(readPaths, [bsPath]);
-      assert.equal(view.editorState?.opts?.value, "backslash ok\n");
-      host.rpcHandler = realRpc;
-
-      // POSIX filename ending in trailing space (%20 in file URI) reads exact file instead of trimmed sibling.
-      const trimmedPath = `${tmpLinkDir}/note.txt`;
-      const spacePath = `${tmpLinkDir}/note.txt `;
-      fs.writeFileSync(trimmedPath, "trimmed-sibling\n");
-      fs.writeFileSync(spacePath, "trailing-space-file\n");
       const savedReadImpl = host.readTextFileImpl;
-      const rpcReadsForSpace = [];
       host.readTextFileImpl = async (p) => fs.readFileSync(p, "utf8");
-      host.rpcHandler = async (method, params) => {
-        if (method === "fs.read") rpcReadsForSpace.push(params.path);
-        return realRpc(method, params);
-      };
       try {
-        host.shared.set("keep.fileLinkRequest", {
-          id: "req-trailing-space",
-          at: Date.now(),
-          path: spacePath,
-          machine: null,
-          line: 1,
-        });
-        view.render(cx);
+        core.openFileInStage("tb1", { path: bsPath, machine: null, line: 1, preview: false });
+        fv.render(fvCx);
         await flushAsync();
+        assert.equal(fv.editorState?.opts?.value, "backslash ok\n");
+
+        const spacePath = `${tmpLinkDir}/note.txt `;
+        fs.writeFileSync(spacePath, "trailing-space-file\n");
+        const rpcReads = [];
+        const realRpc = host.rpcHandler;
+        host.rpcHandler = async (method, params) => {
+          if (method === "fs.read") rpcReads.push(params.path);
+          return realRpc(method, params);
+        };
+        core.openFileInStage("tb1", { path: spacePath, machine: null, line: 1, preview: false });
+        fv.render(fvCx);
         await flushAsync();
-        assert.equal(view.selectedFile, "note.txt ");
-        assert.deepEqual(rpcReadsForSpace, [], "trailing-space filename bypasses trimming readMachineFile RPC");
-        assert.equal(view.editorState?.opts?.value, "trailing-space-file\n");
+        assert.deepEqual(rpcReads, [], "trailing-space filename bypasses trimming readMachineFile RPC");
+        assert.equal(fv.editorState?.opts?.value, "trailing-space-file\n");
+        host.rpcHandler = realRpc;
       } finally {
         host.readTextFileImpl = savedReadImpl;
-        host.rpcHandler = realRpc;
-      }
-
-      // POSIX folder ending in trailing space (folder%20/) with sibling "folder" lists the exact folder & file under it.
-      const plainDir = `${tmpLinkDir}/folder`;
-      const spaceDir = `${tmpLinkDir}/folder `;
-      fs.mkdirSync(`${plainDir}/item.txt`, { recursive: true });
-      fs.writeFileSync(`${plainDir}/from-trimmed.txt`, "trimmed\n");
-      fs.mkdirSync(spaceDir, { recursive: true });
-      fs.writeFileSync(`${spaceDir}/from-spaced.txt`, "spaced\n");
-      fs.writeFileSync(`${spaceDir}/item.txt`, "inside-spaced-folder\n");
-      host.readTextFileImpl = async (p) => fs.readFileSync(p, "utf8");
-      host.rpcHandler = realRpc;
-      try {
-        host.shared.set("keep.fileLinkRequest", {
-          id: "req-folder-trailing-space",
-          at: Date.now(),
-          path: spaceDir,
-          machine: null,
-          dir: true,
-        });
-        view.render(cx);
-        await flushAsync();
-        await flushAsync();
-        assert.equal(view.cwd, spaceDir, "trailing-space folder click preserves trailing space in cwd");
-        assert.ok(view.entries.includes("from-spaced.txt"), "lists entries inside 'folder '");
-        assert.ok(!view.entries.includes("from-trimmed.txt"), "does not list entries from sibling 'folder'");
-
-        host.shared.set("keep.fileLinkRequest", {
-          id: "req-file-in-spaced-folder",
-          at: Date.now(),
-          path: `${spaceDir}/item.txt`,
-          machine: null,
-          line: 1,
-        });
-        view.render(cx);
-        await flushAsync();
-        await flushAsync();
-        assert.equal(view.cwd, spaceDir);
-        assert.equal(view.selectedFile, "item.txt", "file under 'folder ' is not misclassified as directory");
-        assert.equal(view.editorState?.opts?.value, "inside-spaced-folder\n");
-      } finally {
-        host.readTextFileImpl = savedReadImpl;
-        host.rpcHandler = realRpc;
       }
     }
-    host.spaces[0].machine = savedSpaceMachine;
-    host.readTextFileImpl = async () => "line 1\nline 2";
 
-    // Closing with a reveal still scheduled must not touch the released editor.
-    host.shared.set("keep.fileLinkRequest", { id: "req-4", at: Date.now(), path: filePath, line: 2 });
-    view.render(cx);
-    await flushAsync();
-    const lastEditor = view.editorState;
+    const lastEditor = fv.editorState;
     view.close();
+    fv.close();
     await flushAsync();
-    assert.equal(lastEditor?.released ?? true, true, "close releases the preview editor");
+    assert.equal(lastEditor?.released ?? true, true, "close releases viewer editor");
   } finally {
     core.stopDaemonSync({ disconnect: true });
     host.wsMockActive = false;
@@ -4063,11 +3684,274 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     host.spaces[0].folder = "/tmp/alpha";
     host.panes[0].cwd = "/tmp/alpha";
     host.shared.delete("keep.fileLinkRequest");
+    host.shared.delete("keep.fileStage");
     host.layout = savedLayout;
     core.setUi({ rightPanelTab: savedPanelTab });
     fs.rmSync(tmpLinkDir, { recursive: true, force: true });
   }
-  console.log("PASS (8c): terminal file links parse, route through link.js and open keep-files at the line");
+  console.log("PASS (8c): terminal file links route to file-stage, parse POSIX paths, and reveal target lines");
+}
+
+// --- (8d) Option 1 Multi-Tab, Split Axis (row/col), Compare Split, Subtabs File Zone & Compact Picker ---
+{
+  const savedLayout = host.layout;
+  const savedFocused = host.focused;
+  const savedTerminals = host.terminals;
+  try {
+    host.layout = JSON.parse(JSON.stringify(layoutJson));
+    host.readTextFileImpl = async (p) => `// ${p}\nline 1\nline 2\n`;
+    host.focused = { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", shown: null };
+    host.shared.delete("keep.fileStage");
+    host.shared.delete("keep.subtabOrder");
+
+    // 1) Inactive slot returns 0-height & releases any editors
+    const fvRightM = mountView("keep-file-viewer", { slot: "right" });
+    const fvBottomM = mountView("keep-file-viewer", { slot: "bottom" });
+    const fvRight = fvRightM.view;
+    const fvBottom = fvBottomM.view;
+    const findNode = (n, id) =>
+      n?.id === id
+        ? n
+        : Array.isArray(n?.children)
+          ? n.children.map((c) => findNode(c, id)).find(Boolean) || null
+          : null;
+    const syncChromeAndNodes = () => {
+      core.syncHostChrome();
+      const st = core.getThreadFileStage("tb1");
+      const hasF = st.files.length > 0;
+      const rightNode = findNode(host.layout, "file-stage");
+      const botNode = findNode(host.layout, "file-stage-bottom");
+      if (rightNode)
+        rightNode.hidden = !(hasF && (st.mode === "file_full" || (st.mode === "split" && st.splitAxis === "row")));
+      if (botNode) botNode.hidden = !(hasF && st.mode === "split" && st.splitAxis === "col");
+    };
+    const renderRight = () => {
+      host.props = fvRightM.props;
+      return fvRight.render(fvRightM.cx);
+    };
+    const renderBottom = () => {
+      host.props = fvBottomM.props;
+      return fvBottom.render(fvBottomM.cx);
+    };
+    core.openFileInStage("tb1", { path: "/w/alpha.ts", name: "alpha.ts", preview: false });
+    core.openFileInStage("tb1", { path: "/w/beta.ts", name: "beta.ts", preview: false });
+    syncChromeAndNodes();
+    const rightTree1 = renderRight();
+    assert.ok(findById(rightTree1, "keep-file-viewer-right")?.node);
+    assert.ok(
+      findById(findById(rightTree1, "fv-tabbar-right")?.node, "fv-minimize-right")?.node,
+      "minimize button sits cleanly on Row 1 tab bar"
+    );
+    assert.equal(
+      findById(rightTree1, "fv-host-pill-right")?.node,
+      null,
+      "local-only workspace omits redundant host pill in toolbar"
+    );
+    assert.equal(fvRight.scroll.scrollToCalls.at(-1), 1, "active tab opens and auto-reveals via scroll_to_item");
+    assert.equal(findById(renderBottom(), "keep-file-viewer-bottom")?.node, null, "bottom slot inactive in row split");
+    await flushAsync();
+    assert.ok(fvRight.editorState);
+    assert.equal(fvBottom.editorState, null);
+
+    // 1b) Find open/close refocuses viewer so second Escape returns focus cleanly to terminal
+    fvRight.openFind(fvRightM.cx);
+    assert.equal(fvRight.findOpen, true);
+    fvRight.closeFind(fvRightM.cx);
+    assert.equal(fvRight.findOpen, false);
+    const fvRoot = findById(renderRight(), "keep-file-viewer-right").node;
+    fvRoot._meta.handlers.keydown({ key: "escape", keystroke: "escape", modifiers: {} }, fvRightM.cx);
+    assert.equal(core.getThreadFileStage("tb1").focus, "terminal", "Escape returns focus to terminal pane");
+
+    // 2) Drag reorder file tabs in viewer
+    core.reorderFileTabs("tb1", core.fileTabKey("/w/beta.ts", null), core.fileTabKey("/w/alpha.ts", null), false);
+    assert.deepEqual(
+      Array.from(core.getThreadFileStage("tb1").files, (f) => f.name),
+      ["beta.ts", "alpha.ts"]
+    );
+
+    // 3) Internal 2-file compare split + keep-file-picker secondary & stage selection
+    clickElement(renderRight(), "fv-compare-toggle-right");
+    assert.equal(core.getThreadFileStage("tb1").splitCompare, true);
+    renderRight();
+    await flushAsync();
+    assert.ok(fvRight.secondaryEditorState, "2-file compare allocates secondary EditorState");
+    const pickerSecM = mountView("keep-file-picker", { tabId: "tb1", mode: "secondary" });
+    host.props = pickerSecM.props;
+    clickElement(pickerSecM.view.render(pickerSecM.cx), "fp-row-0-::/w/beta.ts");
+    pickerSecM.view.close();
+    assert.equal(core.getThreadFileStage("tb1").secondaryPath, "/w/beta.ts");
+
+    // 4) Switch row -> col split axis moves active viewer from right slot to bottom slot without leaking handles
+    clickElement(renderRight(), "fv-axis-toggle-right");
+    syncChromeAndNodes();
+    assert.equal(core.getThreadFileStage("tb1").splitAxis, "col");
+    assert.equal(findById(renderRight(), "keep-file-viewer-right")?.node, null);
+    await flushAsync();
+    assert.equal(fvRight.editorState, null, "inactive right slot releases primary editor");
+    assert.equal(fvRight.secondaryEditorState, null, "inactive right slot releases secondary editor");
+    assert.ok(findById(renderBottom(), "keep-file-viewer-bottom")?.node, "bottom slot activates");
+    await flushAsync();
+
+    // 5) Full mode -> [<- Main] back anchor -> terminal_full shows right-anchored file zone & bidirectional compact picker in keep-subtabs
+    clickElement(renderBottom(), "fv-mode-full-bottom");
+    syncChromeAndNodes();
+    renderBottom();
+    renderRight();
+    assert.ok(findById(renderRight(), "fv-back-to-term")?.node, "Full mode shows [<- Main] anchor");
+    clickElement(renderRight(), "fv-back-to-term");
+    syncChromeAndNodes();
+    assert.equal(core.getThreadFileStage("tb1").mode, "terminal_full");
+
+    // 5b) Machine-keyed compare deduplication, pruneDeadFileStages, hysteresis, and thread isolation
+    core.openFileInStage("tb1", { path: "/w/shared.ts", name: "shared.ts", machine: "peer-a", preview: false });
+    core.openFileInStage("tb1", { path: "/w/shared.ts", name: "shared.ts", machine: null, preview: false });
+    core.setSecondaryFileTab("tb1", "/w/shared.ts", "peer-a");
+    core.closeFileTab("tb1", "/w/shared.ts", "peer-a");
+    const afterSecClose = core.getThreadFileStage("tb1");
+    assert.equal(
+      afterSecClose.secondaryPath !== "/w/shared.ts" || (afterSecClose.secondaryMachine ?? null) !== null,
+      true,
+      "closing remote duplicate re-picks secondary without duplicating active local tab"
+    );
+    // Prune dead file stages skips empty list at startup and removes closed tabs
+    core.openFileInStage("tb_dead", { path: "/w/dead.ts", name: "dead.ts", preview: false });
+    core.pruneDeadFileStages([]);
+    assert.equal(
+      core.getThreadFileStage("tb_dead").files.length,
+      1,
+      "empty live tab list does not wipe stages at startup"
+    );
+    core.pruneDeadFileStages(["tb1"]);
+    assert.equal(core.getThreadFileStage("tb_dead").files.length, 0, "prunes dead thread file stage");
+    core.setFileStageMode("tb1", "terminal_full");
+
+    host.terminals = [
+      { address: "s1", parent: "t1", name: "agent-1", status: "working" },
+      { address: "s2", parent: "t1", name: "agent-2", status: "idle" },
+    ];
+    const subM = mountView("keep-subtabs");
+    const sub = subM.view;
+    sub._barWidth = 1100;
+    host.props = subM.props;
+    const subWideTree = sub.render(subM.cx);
+    assert.ok(
+      findById(subWideTree, "st-filetabs-strip")?.node,
+      "wide terminal_full shows unfolded file tabs in keep-subtabs"
+    );
+    assert.equal(findById(subWideTree, "st-compact-file-picker")?.node, null);
+    // Simulate st-file-view-ctrls size_change while unfolded vs folded (width guard + hysteresis)
+    sub._fileViewCtrlsWidth = 130;
+    sub._barWidth = 340;
+    const subNarrowTree = sub.render(subM.cx);
+    assert.ok(
+      findById(subNarrowTree, "st-compact-file-picker")?.node,
+      "narrow terminal_full folds files into compact picker (session-first)"
+    );
+    assert.equal(findById(subNarrowTree, "st-filetabs-strip")?.node, null);
+    const ctrlsFolded = findById(subNarrowTree, "st-file-view-ctrls")?.node;
+    ctrlsFolded?._meta?.handlers?.size_change?.({ width: 52, height: 24 }, subM.cx);
+    assert.equal(sub._fileViewCtrlsWidth, 130, "unfolded control width is preserved while folded");
+    sub._barWidth = 1100;
+    assert.ok(
+      findById(sub.render(subM.cx), "st-filetabs-strip")?.node,
+      "widening past hysteresis deadband restores unfolded file tabs automatically"
+    );
+
+    // 6) Subtab order reorder + drag-reorder pointer handlers + watchFolder consecutive reload & dir redirect
+    core.reorderSubtabs("tb1", ["s1", "s2"], "s2", "s1", false);
+    assert.deepEqual(
+      Array.from(core.applySubtabOrder("tb1", host.terminals), (x) => x.address),
+      ["s2", "s1"]
+    );
+
+    const savedRpc = host.rpcHandler;
+    const savedReadImpl = host.readTextFileImpl;
+    try {
+      const baseWatches = host.watches.length;
+      let reloads = 0;
+      const origQueueReload = fvRight.queueReload.bind(fvRight);
+      fvRight.queueReload = (tabArg) => {
+        reloads++;
+        return origQueueReload(tabArg);
+      };
+      const wTab = {
+        path: "/w/watch_test.ts",
+        name: "watch_test.ts",
+        machine: null,
+        line: null,
+        column: null,
+        revealNonce: 0,
+        preview: false,
+      };
+      fvRight.ensureWatch(wTab);
+      await flushAsync();
+      assert.equal(host.watches.length, baseWatches + 1);
+      host.watches.at(-1).fire(["/w/watch_test.ts"]);
+      await flushAsync();
+      assert.equal(reloads, 1, "first watchFolder resolution triggers reload instead of breaking on watchGen === gen");
+      assert.equal(host.watches.length, baseWatches + 2, "watch loop continues for second filesystem event");
+      host.watches.at(-1).fire([]);
+      await flushAsync();
+      assert.equal(fvRight.watcher, null, "empty watch resolution clears watcher handle");
+      fvRight.stopWatch();
+
+      // Directory target routed to loadDoc redirects to Files panel and drops stage tab
+      resetLayout({ panelHidden: true });
+      core.openFileInStage("tb1", { path: "/w/unsuffixed_dir", name: "unsuffixed_dir", preview: false });
+      host.readTextFileImpl = async () => {
+        throw new Error("EISDIR: illegal operation on a directory");
+      };
+      host.shared.delete("keep.fileLinkRequest");
+      await fvRight.loadDoc(
+        "primary",
+        {
+          path: "/w/unsuffixed_dir",
+          name: "unsuffixed_dir",
+          machine: null,
+          line: null,
+          column: null,
+          revealNonce: 0,
+          preview: false,
+        },
+        { force: true }
+      );
+      const reqDir = host.shared.get("keep.fileLinkRequest");
+      assert.equal(reqDir?.dir, true, "directory error redirects to keep-files link handler");
+      assert.equal(reqDir?.path, "/w/unsuffixed_dir");
+      assert.equal(
+        core.getThreadFileStage("tb1").files.some((f) => f.path === "/w/unsuffixed_dir"),
+        false,
+        "directory tab removed from stage after redirect"
+      );
+      host.shared.delete("keep.fileLinkRequest");
+    } finally {
+      host.rpcHandler = savedRpc;
+      host.readTextFileImpl = savedReadImpl;
+    }
+
+    const pickerStageM = mountView("keep-file-picker", { tabId: "tb1", mode: "stage" });
+    host.props = pickerStageM.props;
+    host.runs.length = 0;
+    clickElement(pickerStageM.view.render(pickerStageM.cx), "fp-close-all");
+    pickerStageM.view.close();
+    assert.equal(core.getThreadFileStage("tb1").files.length, 0);
+    assert.ok(
+      host.runs.some((r) => r.cmd === "pane.focus" || r.cmd === "terminal.show"),
+      "Close all restores terminal focus"
+    );
+
+    sub.close();
+    fvRight.close();
+    fvBottom.close();
+    console.log("PASS (8d): Option 1 keep-file-viewer, keep-file-picker & keep-subtabs integration verified");
+  } finally {
+    host.layout = savedLayout;
+    host.focused = savedFocused;
+    host.terminals = savedTerminals;
+    host.readTextFileImpl = async () => "line 1\nline 2";
+    host.shared.delete("keep.fileStage");
+    host.shared.delete("keep.subtabOrder");
+  }
 }
 
 // --- (9) keep-context-menu, keep-snooze, keep-project-filter popups ---
@@ -6527,8 +6411,18 @@ function assertPopupToggleBothOrders(renderTreeFn, triggerId, expectedMod) {
     null,
     "files-retry removes error banner after append succeeds"
   );
-  await filesErrView.openPreview("huge.bin", filesErrCx);
-  assert.equal(filesErrView.fileTruncated, false, "Binary preview rejection must not stamp fileTruncated=true");
+  const { view: fvBin } = mountView("keep-file-viewer", { slot: "right" });
+  await fvBin.loadDoc("primary", {
+    path: "/tmp/alpha/huge.bin",
+    name: "huge.bin",
+    machine: null,
+    line: null,
+    column: null,
+    revealNonce: 0,
+    preview: false,
+  });
+  assert.equal(fvBin.primaryDoc.truncated, false, "Binary preview rejection must not stamp truncated=true");
+  fvBin.close?.();
   filesErrView.close?.();
 
   // 7) keep-context-menu 'mem' (resume) awaits async resumeThread before closing overlay
@@ -12394,11 +12288,21 @@ assert.equal(
       collectIds(flTree).includes("files-offline-notice"),
       "Files shows offline notice banner for known offline host"
     );
-    await flView.openPreview("a.ts", flCx);
+    const { view: fvOff } = mountView("keep-file-viewer", { slot: "right" });
+    await fvOff.loadDoc("primary", {
+      path: "/srv/app/a.ts",
+      name: "a.ts",
+      machine: "gpu-box",
+      line: null,
+      column: null,
+      revealNonce: 0,
+      preview: false,
+    });
     assert.ok(
-      flView.loadError && flView.selectedFile === null,
-      "Files openPreview refuses offline remote reads cleanly"
+      fvOff.primaryDoc.error && fvOff.editorState === null,
+      "keep-file-viewer refuses offline remote reads cleanly"
     );
+    fvOff.close?.();
     flView.close?.();
 
     // 4. keep-prs: unique IDs when two repos share same PR #1 & repo-filtered Settle

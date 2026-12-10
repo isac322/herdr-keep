@@ -2065,6 +2065,17 @@ export function planSidebarMotion(
  * - enter: 0 start, 1 row fading in and taking clicks
  * - tint / exit: 0 start, 1 animating
  */
+export function fileExtensionColor(c: ThemePalette, ext: string): Color {
+  if (ext === "ts" || ext === "tsx" || ext === "mts" || ext === "cts" || ext === "js" || ext === "jsx") {
+    return c.accentText;
+  }
+  if (ext === "rs" || ext === "go") return c.blocked;
+  if (ext === "md" || ext === "markdown" || ext === "mdx") return c.done;
+  if (ext === "json" || ext === "jsonc" || ext === "toml" || ext === "yaml" || ext === "yml") return c.working;
+  if (ext === "sh" || ext === "bash" || ext === "zsh" || ext === "py") return c.indigo;
+  return c.muted;
+}
+
 export function sidebarMoveMarks(plan: SidebarMovePlan): number[] {
   const M = SIDEBAR_MOTION;
   switch (plan.kind) {

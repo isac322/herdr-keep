@@ -216,17 +216,6 @@
           }
         },
         {
-          "id": "sub-tabs",
-          "type": "block",
-          "size": {
-            "px": 34
-          },
-          "hidden": true,
-          "content": {
-            "mod": "keep-subtabs"
-          }
-        },
-        {
           "id": "work-body",
           "type": "row",
           "padding": 0,
@@ -239,36 +228,131 @@
             {
               "id": "work-content",
               "type": "stack",
-              "active": "active-tab",
+              "active": "work-stage",
               "children": [
                 {
-                  "id": "active-tab",
-                  "type": "block",
-                  "content": {
-                    "tab": "active",
-                    "pane": {
-                      "gap": 4,
-                      "radius": 0,
-                      "background": "background",
-                      "lone": false,
-                      "border": {
-                        "width": 0,
-                        "color": "border"
+                  "id": "work-stage",
+                  "type": "column",
+                  "padding": 0,
+                  "gap": 0,
+                  "resizable": true,
+                  "divider": {
+                    "width": 1,
+                    "color": "border",
+                    "hover": "accent",
+                    "active": "accent"
+                  },
+                  "children": [
+                    {
+                      "id": "work-stage-row",
+                      "type": "row",
+                      "size": {
+                        "weight": 1
                       },
-                      "focus": {
+                      "min": 180,
+                      "padding": 0,
+                      "gap": 0,
+                      "resizable": true,
+                      "divider": {
                         "width": 1,
-                        "color": "accent"
+                        "color": "border",
+                        "hover": "accent",
+                        "active": "accent"
                       },
-                      "header": {
-                        "content": {
-                          "mod": "keep-pane"
+                      "children": [
+                        {
+                          "id": "terminal-col",
+                          "type": "column",
+                          "size": {
+                            "weight": 1
+                          },
+                          "min": 220,
+                          "padding": 0,
+                          "gap": 0,
+                          "resizable": false,
+                          "divider": {
+                            "width": 0,
+                            "color": "border"
+                          },
+                          "children": [
+                            {
+                              "id": "sub-tabs",
+                              "type": "block",
+                              "size": {
+                                "px": 34
+                              },
+                              "hidden": true,
+                              "content": {
+                                "mod": "keep-subtabs"
+                              }
+                            },
+                            {
+                              "id": "active-tab",
+                              "type": "block",
+                              "size": {
+                                "weight": 1
+                              },
+                              "content": {
+                                "tab": "active",
+                                "pane": {
+                                  "gap": 4,
+                                  "radius": 0,
+                                  "background": "background",
+                                  "lone": false,
+                                  "border": {
+                                    "width": 0,
+                                    "color": "border"
+                                  },
+                                  "focus": {
+                                    "width": 1,
+                                    "color": "accent"
+                                  },
+                                  "header": {
+                                    "content": {
+                                      "mod": "keep-pane"
+                                    },
+                                    "height": 34,
+                                    "position": "top",
+                                    "reveal": "hover"
+                                  }
+                                }
+                              }
+                            }
+                          ]
                         },
-                        "height": 34,
-                        "position": "top",
-                        "reveal": "hover"
+                        {
+                          "id": "file-stage",
+                          "type": "block",
+                          "hidden": true,
+                          "size": {
+                            "weight": 1
+                          },
+                          "min": 240,
+                          "content": {
+                            "mod": "keep-file-viewer",
+                            "props": {
+                              "slot": "right"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "id": "file-stage-bottom",
+                      "type": "block",
+                      "hidden": true,
+                      "size": {
+                        "weight": 1
+                      },
+                      "min": 180,
+                      "content": {
+                        "mod": "keep-file-viewer",
+                        "props": {
+                          "slot": "bottom"
+                        }
                       }
                     }
-                  }
+                  ]
                 },
                 {
                   "id": "project-home",

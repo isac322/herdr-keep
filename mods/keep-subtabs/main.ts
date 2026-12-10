@@ -9,6 +9,7 @@ import {
   t,
   createViewScope,
   zedIconBtn,
+  zedBtn,
   zedPill,
   flexTruncateText,
   getState,
@@ -19,6 +20,19 @@ import {
   showSubAgent,
   detachChild,
   killChild,
+  capturePopupTriggerPress,
+  toggleAnchoredPopup,
+  getThreadFileStage,
+  applySubtabOrder,
+  reorderSubtabs,
+  activateFileTab,
+  pinFileTab,
+  closeFileTab,
+  setFileStageMode,
+  setFileStageFocus,
+  fileTabKey,
+  fileExtensionOf,
+  fileExtensionColor,
 } from "../../src/keep_core.ts";
 import type { ThemePalette, ViewScope } from "../../src/keep_types.ts";
 
@@ -67,10 +81,20 @@ function statusDot(c: ThemePalette, status: string | undefined): Element {
 export default class KeepSubtabs extends View {
   _scope!: ViewScope | null;
   scroll!: ScrollHandle | null;
+  fileScroll!: ScrollHandle | null;
   _lastTabId!: string;
   _lastActiveKey!: string;
   _hoveredChildAddr!: string | null;
   _childWidths!: Record<string, number>;
+  _fileTabWidths!: Record<string, number>;
+  _barWidth!: number;
+  _mainAnchorWidth!: number;
+  _fileViewCtrlsWidth!: number;
+  _compactFiles!: boolean;
+  _pickerPress!: { bounds: any; suppressOpen: boolean } | null;
+  _dragCandidate!: { key: string; startX: number } | null;
+  _dragActive!: { key: string; targetKey: string | null; after: boolean } | null;
+  _lastDragCommitAt!: number;
   _wheelIdx!: number;
   _lastWheelOffsetX!: number;
   _lastWheelDir!: number;
@@ -100,10 +124,20 @@ export default class KeepSubtabs extends View {
   init(_props: Record<string, any> | undefined, cx: AsyncContext): void {
     this._scope = createViewScope(this, cx);
     this.scroll = ScrollHandle.new();
+    this.fileScroll = ScrollHandle.new();
     this._lastTabId = "";
     this._lastActiveKey = "";
     this._hoveredChildAddr = null;
     this._childWidths = {};
+    this._fileTabWidths = {};
+    this._barWidth = -1;
+    this._mainAnchorWidth = 68;
+    this._fileViewCtrlsWidth = 108;
+    this._compactFiles = false;
+    this._pickerPress = null;
+    this._dragCandidate = null;
+    this._dragActive = null;
+    this._lastDragCommitAt = 0;
     this._wheelIdx = 0;
     this._lastWheelOffsetX = -1;
     this._lastWheelDir = 0;
@@ -123,9 +157,15 @@ export default class KeepSubtabs extends View {
     this._scope = null;
     this.scroll?.release();
     this.scroll = null;
+    this.fileScroll?.release();
+    this.fileScroll = null;
     this._hoveredChildAddr = null;
     this._childWidths = {};
+    this._fileTabWidths = {};
     this._availSlotWidth = -1;
+    this._pickerPress = null;
+    this._dragCandidate = null;
+    this._dragActive = null;
   }
 
   render(_cx: Context): Element {
@@ -146,18 +186,40 @@ export default class KeepSubtabs extends View {
     }
 
     const view = getEffectiveThreadView(tab.id, st);
-    const children: SubtabChild[] = resolveSubtabChildren(tab.id, st);
+    const children: SubtabChild[] = applySubtabOrder(tab.id, resolveSubtabChildren(tab.id, st));
     const shownAddr = typeof f?.shown === "string" && f.shown ? f.shown : null;
-    if (children.length === 0 && !shownAddr) {
+    const fileStage = getThreadFileStage(tab.id);
+    const openFiles = fileStage.files;
+    const hasFiles = openFiles.length > 0;
+    const effStageMode = hasFiles ? fileStage.mode : "terminal_full";
+    const effAxis = fileStage.splitAxis === "col" ? "col" : "row";
+    const showRightFileZone = effStageMode === "terminal_full" && hasFiles;
+    const needsSubtabs =
+      effStageMode !== "file_full" &&
+      (children.length > 0 ||
+        Boolean(shownAddr) ||
+        (effModeNeedsRow(effStageMode, effAxis) && hasFiles) ||
+        showRightFileZone);
+    if (!needsSubtabs) {
       this._hoveredChildAddr = null;
       this._childWidths = {};
+      this._fileTabWidths = {};
+      this._dragCandidate = null;
+      this._dragActive = null;
       return div().id("keep-subtabs-empty").w_full().h(0);
+    }
+
+    function effModeNeedsRow(m: string, ax: string): boolean {
+      return m === "split" && ax === "row";
     }
 
     if (tab.id !== this._lastTabId) {
       this._lastTabId = tab.id;
       this._hoveredChildAddr = null;
       this._childWidths = {};
+      this._fileTabWidths = {};
+      this._dragCandidate = null;
+      this._dragActive = null;
     } else {
       const liveSet = new Set(children.map((ch) => ch.address));
       if (this._hoveredChildAddr && !liveSet.has(this._hoveredChildAddr)) {
@@ -166,14 +228,20 @@ export default class KeepSubtabs extends View {
       for (const addr of Object.keys(this._childWidths)) {
         if (!liveSet.has(addr)) delete this._childWidths[addr];
       }
+      const liveFiles = new Set(openFiles.map((ft) => fileTabKey(ft.path, ft.machine)));
+      for (const fk of Object.keys(this._fileTabWidths)) {
+        if (!liveFiles.has(fk)) delete this._fileTabWidths[fk];
+      }
     }
+
+    const focusIsTerminal = !(hasFiles && effStageMode !== "terminal_full" && fileStage.focus === "files");
 
     const activeChildIdx = shownAddr ? children.findIndex((child) => child.address === shownAddr) : -1;
     const activeKey = `${tab.id}::${shownAddr || ""}:${activeChildIdx}`;
     let pendingAutoScrollOffX: number | null = null;
     if (activeKey !== this._lastActiveKey) {
       this._lastActiveKey = activeKey;
-      this._wheelIdx = activeChildIdx >= 0 ? activeChildIdx : 0;
+      this._wheelIdx = Math.max(activeChildIdx, 0);
       this._lastWheelOffsetX = -1;
       this._lastWheelDir = 0;
       this._lastStepTargetIdx = -1;
@@ -365,6 +433,22 @@ export default class KeepSubtabs extends View {
       notifyIfOverflowChanged(sz.width, c2);
     };
 
+    const shouldCompactFiles = (): boolean => {
+      if (!showRightFileZone || this._barWidth <= 0) return false;
+      let sessChildrenW = 0;
+      for (const ch of children) sessChildrenW += this._childWidths[ch.address] || 110;
+      const sessNaturalW = this._mainAnchorWidth + (children.length > 0 ? 13 + sessChildrenW : 0) + 16;
+      let filesNaturalW = 0;
+      for (const ft of openFiles) {
+        filesNaturalW += this._fileTabWidths[fileTabKey(ft.path, ft.machine)] || 124;
+      }
+      const fileZoneNaturalW = 17 + filesNaturalW + Math.max(96, this._fileViewCtrlsWidth) + 12;
+      const total = sessNaturalW + fileZoneNaturalW;
+      return this._compactFiles ? total > this._barWidth - 28 : total > this._barWidth - 8;
+    };
+    const compactFiles = shouldCompactFiles();
+    this._compactFiles = compactFiles;
+
     const mainAnchor = h_flex()
       .id("subtab-main")
       .h_full()
@@ -374,12 +458,20 @@ export default class KeepSubtabs extends View {
       .items_center()
       .bg(mainActive ? c.raised : c.chrome)
       .border_b(2)
-      .border_color(mainActive ? c.accent : TRANSPARENT)
+      .border_color(mainActive ? (focusIsTerminal ? c.accent : c.borderStrong) : TRANSPARENT)
       .cursor_pointer()
       .hover((sh) => {
         if (!mainActive) sh.bg(c.hover);
       })
-      .on_click(() => showSubAgent(tab.id, null))
+      .on_size_change((sz: Size) => {
+        if (!sz || sz.width <= 0) return;
+        const zoom = Number(hostSettings?.()?.zoom) || 1;
+        this._mainAnchorWidth = sz.width / zoom;
+      })
+      .on_click(() => {
+        if (hasFiles) setFileStageFocus(tab.id, "terminal");
+        showSubAgent(tab.id, null);
+      })
       .child(statusDot(c, ownStatus))
       .child(
         flexTruncateText(t("subtabs.parentTab"), {
@@ -391,6 +483,206 @@ export default class KeepSubtabs extends View {
         })
       );
 
+    const activeFileEntry =
+      openFiles.find(
+        (ft) => ft.path === fileStage.activePath && (ft.machine ?? null) === (fileStage.activeMachine ?? null)
+      ) ||
+      openFiles[0] ||
+      null;
+
+    const rightFileZoneEl =
+      showRightFileZone && activeFileEntry
+        ? h_flex()
+            .id("subtabs-file-zone")
+            .flex_none()
+            .h_full()
+            .items_center()
+            .gap(4)
+            .child(div().id("subtabs-file-zone-divider").flex_none().w(1).h(18).mx(4).bg(c.borderStrong))
+            .when(compactFiles, (el) => {
+              const ext = fileExtensionOf(activeFileEntry.name);
+              const ec = fileExtensionColor(c, ext);
+              const extra = openFiles.length > 1 ? ` (+${openFiles.length - 1})` : "";
+              return el.child(
+                h_flex()
+                  .id("st-compact-file-picker")
+                  .h(24)
+                  .px(8)
+                  .gap(5)
+                  .flex_none()
+                  .items_center()
+                  .bg(c.raised)
+                  .cursor_pointer()
+                  .tooltip(t("files.openFilesSwitch"))
+                  .hover((sh) => sh.bg(c.hover))
+                  .on_mouse_down("left", (ev) => {
+                    this._pickerPress = capturePopupTriggerPress("st-compact-file-picker", ev);
+                  })
+                  .on_click((_ev, c2) => {
+                    const press = this._pickerPress || { bounds: null, suppressOpen: false };
+                    this._pickerPress = null;
+                    if (press.suppressOpen) return;
+                    toggleAnchoredPopup({
+                      triggerId: "st-compact-file-picker",
+                      pressState: press,
+                      mod: "keep-file-picker",
+                      props: { tabId: tab.id, mode: "stage" },
+                      width: 280,
+                      align: "right",
+                    });
+                    c2.notify();
+                  })
+                  .child(
+                    div()
+                      .flex_none()
+                      .text_size(Math.max(8.5, UI.fsMeta - 1))
+                      .font_semibold()
+                      .text_color(ec)
+                      .child(ext)
+                  )
+                  .child(
+                    div()
+                      .flex_none()
+                      .text_size(UI.fsMeta)
+                      .font_medium()
+                      .text_color(c.fg)
+                      .child(`${activeFileEntry.name}${extra}`)
+                  )
+                  .child(svg(I("chevron-down")).w(11).h(11).flex_none().text_color(c.dim))
+              );
+            })
+            .when(!compactFiles, (el) =>
+              el.child(
+                h_flex()
+                  .id("st-filetabs-strip")
+                  .flex_none()
+                  .h_full()
+                  .gap(1)
+                  .items_center()
+                  .track_scroll(this.fileScroll!)
+                  .children(
+                    openFiles.map((ft, fIdx) => {
+                      const fk = fileTabKey(ft.path, ft.machine);
+                      const ext = fileExtensionOf(ft.name);
+                      const ec = fileExtensionColor(c, ext);
+                      return h_flex()
+                        .id(`st-filetab-${fIdx}`)
+                        .h_full()
+                        .flex_none()
+                        .pl(8)
+                        .pr(5)
+                        .gap(5)
+                        .items_center()
+                        .bg(c.chrome)
+                        .cursor_pointer()
+                        .hover((sh) => sh.bg(c.hover))
+                        .on_size_change((sz: Size, c2: Context) => {
+                          if (!sz || sz.width <= 0) return;
+                          const zoom = Number(hostSettings?.()?.zoom) || 1;
+                          const wLog = sz.width / zoom;
+                          if (Math.abs(wLog - (this._fileTabWidths[fk] ?? -1)) > 0.5) {
+                            this._fileTabWidths[fk] = wLog;
+                            if (shouldCompactFiles() !== this._compactFiles) c2.notify();
+                          }
+                        })
+                        .on_mouse_down("middle", (_ev, c2) => {
+                          closeFileTab(tab.id, ft.path, ft.machine);
+                          c2.notify();
+                        })
+                        .on_click((ev, c2) => {
+                          if (ev.click_count >= 2 && ft.preview) {
+                            pinFileTab(tab.id, ft.path, ft.machine);
+                          } else {
+                            activateFileTab(tab.id, ft.path, ft.machine, { ensureVisible: true, focusFiles: true });
+                          }
+                          c2.notify();
+                        })
+                        .child(
+                          div()
+                            .flex_none()
+                            .text_size(Math.max(8.5, UI.fsMeta - 1))
+                            .font_semibold()
+                            .text_color(ec)
+                            .child(ext)
+                        )
+                        .child(
+                          flexTruncateText(ft.name, {
+                            size: UI.fsMeta,
+                            weight: "medium",
+                            color: c.muted,
+                            flex: false,
+                            maxW: 136,
+                            childEl: div()
+                              .when(ft.preview, (el2) => el2.italic())
+                              .text_size(UI.fsMeta)
+                              .font_medium()
+                              .text_color(c.muted)
+                              .truncate()
+                              .child(ft.name),
+                          })
+                        )
+                        .child(
+                          zedIconBtn(c, {
+                            id: `st-filetab-close-${fIdx}`,
+                            icon: "x",
+                            tip: t("common.close"),
+                            size: 16,
+                            iconSize: 10,
+                            quiet: true,
+                            onMouseDown: (_e, c2) => c2.stop_propagation(),
+                            onClick: (_e, c2) => {
+                              c2.stop_propagation();
+                              closeFileTab(tab.id, ft.path, ft.machine);
+                              c2.notify();
+                            },
+                          })
+                        );
+                    })
+                  )
+              )
+            )
+            .child(
+              h_flex()
+                .id("st-file-view-ctrls")
+                .flex_none()
+                .gap(2)
+                .items_center()
+                .on_size_change((sz: Size) => {
+                  if (!sz || sz.width <= 0 || this._compactFiles) return;
+                  const zoom = Number(hostSettings?.()?.zoom) || 1;
+                  this._fileViewCtrlsWidth = sz.width / zoom;
+                })
+                .child(
+                  zedBtn(c, {
+                    id: "st-file-mode-split",
+                    icon: effAxis === "col" ? "panel-bottom" : "panel-right",
+                    label: compactFiles ? undefined : t("files.splitView"),
+                    tooltip: t("files.splitView"),
+                    size: "xs",
+                    variant: "ghost",
+                    onClick: (_ev, c2) => {
+                      setFileStageMode(tab.id, "split");
+                      c2.notify();
+                    },
+                  })
+                )
+                .child(
+                  zedBtn(c, {
+                    id: "st-file-mode-full",
+                    icon: "arrow-up-right",
+                    label: compactFiles ? undefined : t("files.fullView"),
+                    tooltip: t("files.fullView"),
+                    size: "xs",
+                    variant: "ghost",
+                    onClick: (_ev, c2) => {
+                      setFileStageMode(tab.id, "file_full");
+                      c2.notify();
+                    },
+                  })
+                )
+            )
+        : null;
+
     return h_flex()
       .id("keep-subtabs-bar")
       .size_full()
@@ -398,8 +690,19 @@ export default class KeepSubtabs extends View {
       .gap(0)
       .items_center()
       .bg(c.chrome)
+      .on_size_change((sz: Size, c2: Context) => {
+        if (!sz || sz.width <= 0) return;
+        const zoom = Number(hostSettings?.()?.zoom) || 1;
+        const nextW = sz.width / zoom;
+        if (Math.abs(nextW - this._barWidth) > 1) {
+          this._barWidth = nextW;
+          c2.notify();
+        }
+      })
       .child(mainAnchor)
-      .child(div().id("subtabs-anchor-divider").flex_none().w(1).h(16).mx(6).bg(c.borderStrong))
+      .when(children.length > 0, (el) =>
+        el.child(div().id("subtabs-anchor-divider").flex_none().w(1).h(16).mx(6).bg(c.borderStrong))
+      )
       .child(
         h_flex()
           .id("keep-subtabs-strip-slot")
@@ -423,6 +726,69 @@ export default class KeepSubtabs extends View {
               .items_center()
               .track_scroll(this.scroll!)
               .on_size_change(onStripSize)
+              .on_window_mouse_move((ev, c2) => {
+                if (!this._dragCandidate && !this._dragActive) return;
+                if (ev.pressed_button !== "left") {
+                  this._dragCandidate = null;
+                  if (this._dragActive) {
+                    this._dragActive = null;
+                    c2.notify();
+                  }
+                  return;
+                }
+                if (this._dragCandidate && !this._dragActive) {
+                  if (Math.abs(ev.position.x - this._dragCandidate.startX) < 6) return;
+                  this._dragActive = { key: this._dragCandidate.key, targetKey: null, after: false };
+                }
+                if (this._dragActive && children.length > 1) {
+                  const offX = Number(this.scroll?.offset()?.x) || 0;
+                  const relX = ev.local_position.x + offX;
+                  const dragIdx = children.findIndex((ch) => ch.address === this._dragActive!.key);
+                  let cursor = 0;
+                  let nextTarget: string | null = null;
+                  let nextAfter = false;
+                  for (let idx = 0; idx < children.length; idx++) {
+                    const ch = children[idx];
+                    const w = this._childWidths[ch.address] || 110;
+                    if (relX <= cursor + w || idx === children.length - 1) {
+                      if (ch.address !== this._dragActive.key) {
+                        nextTarget = ch.address;
+                        if (dragIdx >= 0 && idx === dragIdx + 1) {
+                          nextAfter = relX > cursor + Math.min(w * 0.35, 36);
+                        } else if (dragIdx >= 0 && idx === dragIdx - 1) {
+                          nextAfter = relX >= cursor + w - Math.min(w * 0.35, 36);
+                        } else {
+                          nextAfter = relX > cursor + w / 2;
+                        }
+                      }
+                      break;
+                    }
+                    cursor += w;
+                  }
+                  if (this._dragActive.targetKey !== nextTarget || this._dragActive.after !== nextAfter) {
+                    this._dragActive = { ...this._dragActive, targetKey: nextTarget, after: nextAfter };
+                    c2.notify();
+                  }
+                }
+              })
+              .on_window_mouse_up("left", (_ev, c2) => {
+                const active = this._dragActive;
+                this._dragCandidate = null;
+                this._dragActive = null;
+                if (active) {
+                  this._lastDragCommitAt = Date.now();
+                  if (active.targetKey && active.targetKey !== active.key) {
+                    reorderSubtabs(
+                      tab.id,
+                      children.map((ch) => ch.address),
+                      active.key,
+                      active.targetKey,
+                      active.after
+                    );
+                  }
+                }
+                c2.notify();
+              })
               .on_scroll_wheel((ev, c2) => {
                 if (!this.scroll || totalItems <= 0) return;
                 const dx = Number(ev?.delta?.x) || 0;
@@ -454,6 +820,9 @@ export default class KeepSubtabs extends View {
                   const contextText = rawCtx && rawCtx !== label ? rawCtx : null;
                   const active = shownAddr === child.address;
                   const hovered = this._hoveredChildAddr === child.address;
+                  const dragLeft = this._dragActive?.targetKey === child.address && !this._dragActive.after;
+                  const dragRight = this._dragActive?.targetKey === child.address && this._dragActive.after;
+                  const draggingSelf = this._dragActive?.key === child.address;
 
                   return div()
                     .id(`subtab-slot-${tab.id}::${child.address}`)
@@ -477,8 +846,11 @@ export default class KeepSubtabs extends View {
                         .flex_none()
                         .items_center()
                         .bg(active ? c.raised : c.chrome)
+                        .when(draggingSelf, (el) => el.opacity(0.5))
                         .border_b(2)
-                        .border_color(active ? c.accent : TRANSPARENT)
+                        .border_color(active ? (focusIsTerminal ? c.accent : c.borderStrong) : TRANSPARENT)
+                        .when(dragLeft, (el) => el.border_l(2).border_color(c.accent))
+                        .when(dragRight, (el) => el.border_r(2).border_color(c.accent))
                         .cursor_pointer()
                         .hover((sh) => {
                           if (!active) sh.bg(c.hover);
@@ -494,7 +866,14 @@ export default class KeepSubtabs extends View {
                             c2?.notify?.();
                           }
                         })
-                        .on_click(() => showSubAgent(tab.id, child.address))
+                        .on_mouse_down("left", (ev) => {
+                          this._dragCandidate = { key: child.address, startX: ev.position.x };
+                        })
+                        .on_click(() => {
+                          if (Date.now() - this._lastDragCommitAt < 120) return;
+                          if (hasFiles) setFileStageFocus(tab.id, "terminal");
+                          showSubAgent(tab.id, child.address);
+                        })
                         .child(
                           h_flex()
                             .gap(6)
@@ -546,6 +925,7 @@ export default class KeepSubtabs extends View {
                             .overflow_hidden()
                             .spring("width", { response: 150, damping: 1 })
                             .transition("opacity", { duration: 110, easing: "ease-out" })
+                            .on_mouse_down("left", (_e, c2) => c2.stop_propagation())
                             .child(
                               h_flex()
                                 .id(`subtab-actions-${idx}`)
@@ -641,6 +1021,7 @@ export default class KeepSubtabs extends View {
                 )
             )
           )
-      );
+      )
+      .when(Boolean(rightFileZoneEl), (el) => el.child(rightFileZoneEl!));
   }
 }

@@ -36,6 +36,40 @@ import type {
   WorktreeCleanupRule,
 } from "./keep_types.ts";
 import {
+  FILE_STAGE_KEY,
+  SUBTAB_ORDER_KEY,
+  fileTabKey,
+  fileExtensionOf,
+  basenameOfPath,
+  emptyThreadFileStage,
+  readFileStageStore,
+  getThreadFileStage,
+  openFileInStage,
+  pinFileTab,
+  activateFileTab,
+  closeFileTab,
+  closeAllFileTabs,
+  reorderFileTabs,
+  setFileStageMode,
+  setFileSplitAxis,
+  setFileStageFocus,
+  toggleFileSplitCompare,
+  setSecondaryFileTab,
+  readSubtabOrderStore,
+  applySubtabOrder,
+  reorderSubtabs,
+  pruneDeadFileStages,
+  fileStageSignature,
+} from "./keep_file_stage.ts";
+import type {
+  OpenFileTab,
+  FileStageMode,
+  FileSplitAxis,
+  FileStageFocus,
+  ThreadFileStage,
+  FileStageStore,
+} from "./keep_file_stage.ts";
+import {
   I,
   hostUiFontSize,
   hostCodeFont,
@@ -86,9 +120,37 @@ import {
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
+  fileExtensionColor,
 } from "./keep_ui.ts";
 import type { SidebarUserMove } from "./keep_ui.ts";
 
+export {
+  FILE_STAGE_KEY,
+  SUBTAB_ORDER_KEY,
+  fileTabKey,
+  fileExtensionOf,
+  basenameOfPath,
+  emptyThreadFileStage,
+  readFileStageStore,
+  getThreadFileStage,
+  openFileInStage,
+  pinFileTab,
+  activateFileTab,
+  closeFileTab,
+  closeAllFileTabs,
+  reorderFileTabs,
+  setFileStageMode,
+  setFileSplitAxis,
+  setFileStageFocus,
+  toggleFileSplitCompare,
+  setSecondaryFileTab,
+  readSubtabOrderStore,
+  applySubtabOrder,
+  reorderSubtabs,
+  pruneDeadFileStages,
+  fileStageSignature,
+};
+export type { OpenFileTab, FileStageMode, FileSplitAxis, FileStageFocus, ThreadFileStage, FileStageStore };
 export {
   CLIENT_SCHEMA_VERSION,
   CLIENT_RELEASE_VERSION,
@@ -140,6 +202,7 @@ export {
   SIDEBAR_MOTION,
   planSidebarMotion,
   sidebarMoveMarks,
+  fileExtensionColor,
 };
 
 import {
@@ -8957,6 +9020,15 @@ export function openProjectHome(
   return true;
 }
 
+function workStageStackChildId(lTree?: Record<string, any> | null): "work-stage" | "active-tab" {
+  const tree = lTree !== undefined ? lTree : (layout() as Record<string, any> | null);
+  const wc = findLayoutNode(tree?.root || tree, "work-content");
+  if (Array.isArray(wc?.children) && wc.children.some((c: any) => c?.id === "work-stage")) {
+    return "work-stage";
+  }
+  return "active-tab";
+}
+
 export function closeProjectHome(opts: { restorePrev?: boolean } = {}): boolean {
   const curUi = getUi();
   if (!curUi.projectHomeKey) return false;
@@ -8967,7 +9039,7 @@ export function closeProjectHome(opts: { restorePrev?: boolean } = {}): boolean 
     projectHomeBindingKey: null,
     projectHomePrevTabId: null,
   });
-  run("layout.select", { stack: "work-content", child: "active-tab" });
+  run("layout.select", { stack: "work-content", child: workStageStackChildId() });
   if (opts.restorePrev !== false && prevTab) {
     const isLivePrev = spaces().some(
       (sp: any) => Array.isArray(sp?.tabs) && sp.tabs.some((tb: any) => tb?.id === prevTab)
@@ -10780,7 +10852,7 @@ export function selectThread(tabId: string): void {
   if (st.ui?.projectHomeKey) {
     _homeOpenedFocusTab = undefined;
     setUi({ projectHomeKey: null, projectHomeBindingKey: null, projectHomePrevTabId: null });
-    run("layout.select", { stack: "work-content", child: "active-tab" });
+    run("layout.select", { stack: "work-content", child: workStageStackChildId() });
     if (_projectHomeHidPanel) {
       _projectHomeHidPanel = false;
       run("layout.show", { id: "panel" });
@@ -11115,9 +11187,53 @@ export function syncHostChrome(
       }
     }
   }
+  const liveTabIds: string[] = [];
+  for (const sp of allSpaces) {
+    if (!Array.isArray(sp?.tabs)) continue;
+    for (const tb of sp.tabs) {
+      if (tb?.id) liveTabIds.push(tb.id);
+    }
+  }
+  if (liveTabIds.length > 0 && !checking()) {
+    pruneDeadFileStages(liveTabIds);
+  }
+
+  const fsStage = activeTabId ? getThreadFileStage(activeTabId) : emptyThreadFileStage();
+  const hasOpenFiles = fsStage.files.length > 0;
+  const effStageMode = !homeOpen && hasOpenFiles ? fsStage.mode : "terminal_full";
+  const effSplitAxis = fsStage.splitAxis === "col" ? "col" : "row";
+
+  const workStageNode = findLayoutNode(lTree?.root || lTree, "work-stage");
+  if (workStageNode) {
+    const wantTerminalColHidden = effStageMode === "file_full";
+    const wantFileRightHidden = !(effStageMode === "file_full" || (effStageMode === "split" && effSplitAxis === "row"));
+    const wantFileBottomHidden = !(effStageMode === "split" && effSplitAxis === "col");
+
+    const termColNode = findLayoutNode(workStageNode, "terminal-col");
+    if (termColNode) {
+      if (wantTerminalColHidden && !termColNode.hidden) run("layout.hide", { id: "terminal-col" });
+      else if (!wantTerminalColHidden && termColNode.hidden) run("layout.show", { id: "terminal-col" });
+    }
+    const fileRightNode = findLayoutNode(workStageNode, "file-stage");
+    if (fileRightNode) {
+      if (wantFileRightHidden && !fileRightNode.hidden) run("layout.hide", { id: "file-stage" });
+      else if (!wantFileRightHidden && fileRightNode.hidden) run("layout.show", { id: "file-stage" });
+    }
+    const fileBottomNode = findLayoutNode(workStageNode, "file-stage-bottom");
+    if (fileBottomNode) {
+      if (wantFileBottomHidden && !fileBottomNode.hidden) run("layout.hide", { id: "file-stage-bottom" });
+      else if (!wantFileBottomHidden && fileBottomNode.hidden) run("layout.show", { id: "file-stage-bottom" });
+    }
+  }
+
   const subtabChildren = activeTabId ? resolveSubtabChildren(activeTabId, nextState, panesArg, termsArg) : [];
   const subTabsNeeded = Boolean(
-    !homeOpen && (subtabChildren.length > 0 || (typeof activeFocused?.shown === "string" && activeFocused.shown))
+    !homeOpen &&
+      effStageMode !== "file_full" &&
+      (subtabChildren.length > 0 ||
+        (typeof activeFocused?.shown === "string" && activeFocused.shown) ||
+        (effStageMode === "split" && effSplitAxis === "row" && hasOpenFiles) ||
+        (effStageMode === "terminal_full" && hasOpenFiles))
   );
   const subTabsNode = findLayoutNode(lTree?.root || lTree, "sub-tabs");
   if (subTabsNode) {
@@ -11126,7 +11242,7 @@ export function syncHostChrome(
   }
   const workContentNode = findLayoutNode(lTree?.root || lTree, "work-content");
   if (workContentNode) {
-    const desiredWorkChild = homeOpen ? "project-home" : "active-tab";
+    const desiredWorkChild = homeOpen ? "project-home" : workStageStackChildId(lTree);
     if (workContentNode.active && workContentNode.active !== desiredWorkChild) {
       run("layout.select", { stack: "work-content", child: desiredWorkChild });
     }
@@ -11182,6 +11298,18 @@ export function findLayoutNode(node: any, id: string): Record<string, any> | nul
     if (hit) return hit;
   }
   return null;
+}
+
+export function focusActiveTerminalPane(tabId: string | null | undefined): void {
+  const f = focused();
+  if (f?.shown && f.pane) {
+    run("terminal.show", { terminal: f.shown, pane: f.pane });
+  } else if (f?.pane) {
+    run("pane.focus", { pane: f.pane });
+  } else if (tabId) {
+    const targetPane = panes().find((p) => p?.tab === tabId && p.terminal);
+    if (targetPane?.pane) run("pane.focus", { pane: targetPane.pane });
+  }
 }
 
 function resolveOptionVisibility(
@@ -11945,7 +12073,7 @@ export async function createNewThread({
   if (getUi().projectHomeKey) {
     _homeOpenedFocusTab = undefined;
     setUi({ projectHomeKey: null, projectHomeBindingKey: null, projectHomePrevTabId: null });
-    run("layout.select", { stack: "work-content", child: "active-tab" });
+    run("layout.select", { stack: "work-content", child: workStageStackChildId() });
     if (_projectHomeHidPanel) {
       _projectHomeHidPanel = false;
       run("layout.show", { id: "panel" });

@@ -3,6 +3,7 @@
 import { layout, run, setShared, shared } from "herdr";
 import type { LinkClick } from "herdr";
 import { FILE_LINK_REQUEST_KEY, resolveFileLink } from "../../src/keep_links.ts";
+import { openFileInStage } from "../../src/keep_file_stage.ts";
 
 interface LayoutNode {
   id?: string;
@@ -45,9 +46,31 @@ function findVisibleNode(
 }
 
 export async function handleLink(click: LinkClick): Promise<"handled" | "pass"> {
-  // Herdr adds link mods to every personal layout; only one whose panel stack mounts keep-files can show the file.
+  if ((shared("keep.settings") as Record<string, unknown> | null)?.openFileLinksInPanel === false) return "pass";
   const tree = layout() as (LayoutNode & { root?: LayoutNode }) | null;
-  const panel = findVisibleNode(tree?.root || tree, "panel", true);
+  const rootNode = tree?.root || tree;
+  const targetTabId = click.source?.tab || null;
+  const fileStageNode = findVisibleNode(rootNode, "file-stage", true);
+  const target = resolveFileLink(click);
+
+  // Route non-directory terminal file links into the Option 1 main file stage when present.
+  if (fileStageNode && targetTabId && target && !target.dir) {
+    const stage = openFileInStage(targetTabId, {
+      path: target.path,
+      machine: target.machine,
+      line: target.line,
+      column: target.column,
+      preview: false,
+      switchMode: "split_if_terminal",
+      focusFiles: true,
+    });
+    const showNodeId = stage.mode === "split" && stage.splitAxis === "col" ? "file-stage-bottom" : "file-stage";
+    run("layout.show", { id: showNodeId });
+    return "handled";
+  }
+
+  // Fallback for directory links or custom layouts mounting keep-files only in the right panel:
+  const panel = findVisibleNode(rootNode, "panel", true);
   let panelBody: LayoutNode | null = null;
   if (panel?.id === "panel-body") panelBody = panel.hidden !== true ? panel : null;
   else if (panel) {
@@ -62,10 +85,8 @@ export async function handleLink(click: LinkClick): Promise<"handled" | "pass"> 
   }
   const files = panelBody?.type === "stack" ? (panelBody.children || []).find((c) => c?.id === "files") : null;
   if (!panel || !files || files.hidden === true || files.content?.mod !== "keep-files") return "pass";
-  if ((shared("keep.settings") as Record<string, unknown> | null)?.openFileLinksInPanel === false) return "pass";
 
-  const target = resolveFileLink(click);
-  if (!target) return "pass";
+  if (!target || (!fileStageNode && !target.dir)) return "pass";
 
   const openedPanel = Boolean(panel.hidden);
   setShared(FILE_LINK_REQUEST_KEY, {
